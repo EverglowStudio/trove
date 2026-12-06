@@ -16,7 +16,7 @@ use weft_storage::{
     },
 };
 
-pub(super) const FORMAT: i32 = 5;
+pub(super) const FORMAT: i32 = 6;
 const STATE: &str = "trove_search_watermark";
 const DOCUMENT: &str = "trove_search_document";
 const POSTING: &str = "trove_search_posting";
@@ -36,7 +36,7 @@ pub(super) struct State {
     format: i32,
     incarnation: String,
     pub version: ItemReadVersion,
-    body_cursor: Option<ItemBodyChangeCursor>,
+    pub body_cursor: Option<ItemBodyChangeCursor>,
     /// A durable scan cursor or the finished-scan marker during catch-up.
     /// None is a complete, visible generation.
     building_after: Option<String>,

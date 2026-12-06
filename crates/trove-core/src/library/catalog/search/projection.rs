@@ -18,7 +18,7 @@ use weft_storage::Store;
 pub use crate::library::catalog::facts::ALIASES_PROPERTY;
 
 const MAX_FIELD_CHARS: usize = 1024;
-const MAX_BODY_CHUNKS: usize = 16;
+const BODY_WINDOW_OVERLAP_CHARS: usize = 128;
 const MAX_PATH_DEPTH: usize = 256;
 pub(super) const INPUT_BATCH: usize = 64;
 
@@ -31,6 +31,122 @@ enum DirectoryField {
 
 fn field_value(value: &str) -> String {
     value.trim().chars().take(MAX_FIELD_CHARS).collect()
+}
+
+/// Split an arbitrarily long `trove:work_body` into overlapping, word-boundary-safe
+/// windows of at most `MAX_FIELD_CHARS` chars so neither words nor multi-word/CJK
+/// phrases up to `BODY_WINDOW_OVERLAP_CHARS` are split or truncated past 16 KiB.
+pub(super) fn for_each_body_window(text: &str, mut visit: impl FnMut(&str, bool)) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed.chars().count() <= MAX_FIELD_CHARS {
+        visit(trimmed, true);
+        return;
+    }
+    let mut pieces: Vec<&str> = Vec::new();
+    for word in trimmed.split_whitespace() {
+        if word.chars().count() <= MAX_FIELD_CHARS {
+            pieces.push(word);
+        } else {
+            // Split oversized unbroken runs (e.g. continuous CJK paragraphs) on
+            // punctuation first, then overlapping char slices if still > MAX_FIELD_CHARS.
+            let mut seg_start = 0;
+            for (idx, ch) in word.char_indices() {
+                if matches!(
+                    ch,
+                    '。' | '！' | '？' | '；' | '，' | '、' | '.' | ',' | ';' | '!' | '?'
+                ) {
+                    let seg_end = idx + ch.len_utf8();
+                    let seg = &word[seg_start..seg_end];
+                    push_bounded_slices(seg, &mut pieces);
+                    seg_start = seg_end;
+                }
+            }
+            if seg_start < word.len() {
+                push_bounded_slices(&word[seg_start..], &mut pieces);
+            }
+        }
+    }
+
+    let mut window: Vec<(&str, usize)> = Vec::new();
+    let mut window_chars = 0usize;
+    let mut buf = String::new();
+    let flush = |window: &[(&str, usize)], buf: &mut String, visit: &mut dyn FnMut(&str, bool)| {
+        if window.is_empty() {
+            return;
+        }
+        buf.clear();
+        for (idx, (piece, _)) in window.iter().enumerate() {
+            if idx > 0 {
+                buf.push(' ');
+            }
+            buf.push_str(piece);
+        }
+        visit(buf.as_str(), false);
+    };
+
+    for piece in pieces {
+        let len = piece.chars().count();
+        let added = if window.is_empty() { len } else { len + 1 };
+        if !window.is_empty() && window_chars + added > MAX_FIELD_CHARS {
+            flush(&window, &mut buf, &mut visit);
+            // Retain trailing pieces up to BODY_WINDOW_OVERLAP_CHARS so phrases
+            // spanning the boundary remain intact in the next window.
+            let mut keep_from = window.len();
+            let mut kept_chars = 0usize;
+            while keep_from > 0 {
+                let prev_len = window[keep_from - 1].1;
+                let extra = if kept_chars == 0 {
+                    prev_len
+                } else {
+                    prev_len + 1
+                };
+                if kept_chars + extra > BODY_WINDOW_OVERLAP_CHARS
+                    || kept_chars + extra + 1 + len > MAX_FIELD_CHARS
+                {
+                    break;
+                }
+                kept_chars += extra;
+                keep_from -= 1;
+            }
+            window.drain(..keep_from);
+            window_chars = kept_chars;
+        }
+        let added = if window.is_empty() { len } else { len + 1 };
+        window.push((piece, len));
+        window_chars += added;
+    }
+    flush(&window, &mut buf, &mut visit);
+}
+
+fn push_bounded_slices<'a>(segment: &'a str, out: &mut Vec<&'a str>) {
+    let char_offsets: Vec<usize> = segment.char_indices().map(|(i, _)| i).collect();
+    if char_offsets.len() <= MAX_FIELD_CHARS {
+        if !segment.is_empty() {
+            out.push(segment);
+        }
+        return;
+    }
+    let step = MAX_FIELD_CHARS
+        .saturating_sub(BODY_WINDOW_OVERLAP_CHARS)
+        .max(1);
+    let mut pos = 0usize;
+    while pos < char_offsets.len() {
+        let end = (pos + MAX_FIELD_CHARS).min(char_offsets.len());
+        let byte_start = char_offsets[pos];
+        let byte_end = if end == char_offsets.len() {
+            segment.len()
+        } else {
+            char_offsets[end]
+        };
+        out.push(&segment[byte_start..byte_end]);
+        if end == char_offsets.len() {
+            break;
+        }
+        pos += step;
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -115,6 +231,15 @@ pub(super) struct Document {
     /// directory-scope visibility.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     extra_dependencies: Vec<String>,
+    /// Owned `trove:work_body` item IDs whose full text is indexed into postings
+    /// by streaming and verified on demand without duplicating multi-MiB blobs
+    /// inside `trove_search_document`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) body_items: Vec<String>,
+    #[serde(skip)]
+    body_keys: BTreeSet<String>,
+    #[serde(skip)]
+    body_literals: BTreeMap<String, i32>,
 }
 
 impl Document {
@@ -136,19 +261,37 @@ impl Document {
         }
     }
 
-    fn push_body_chunks(&mut self, text: &str) {
-        let mut chars = text.trim().chars().peekable();
-        for _ in 0..MAX_BODY_CHUNKS {
-            if chars.peek().is_none() {
-                break;
-            }
-            let chunk: String = chars.by_ref().take(MAX_FIELD_CHARS).collect();
-            self.push(SearchField::Summary, &chunk, &[]);
+    fn push_body_item(&mut self, id: String) {
+        self.push_dependency(id.clone());
+        if !self.body_items.contains(&id) {
+            self.body_items.push(id);
         }
     }
 
+    /// Stream an entire `trove:work_body` text through word-boundary-safe windows,
+    /// extracting all posting keys and Han literal priorities without retaining
+    /// the raw body text or truncating at a fixed chunk count.
+    fn index_body_text(&mut self, text: &str) {
+        for_each_body_window(text, |window, is_whole| {
+            let parsed = SearchText::new(window);
+            parsed.keys(&mut self.body_keys);
+            parsed.literals(false, |term, matched| {
+                let effective = if !is_whole && matched == super::SearchMatch::Exact {
+                    super::SearchMatch::Original
+                } else {
+                    matched
+                };
+                let priority = Rank::priority(effective, SearchField::Summary);
+                self.body_literals
+                    .entry(term.to_owned())
+                    .and_modify(|current| *current = (*current).min(priority))
+                    .or_insert(priority);
+            });
+        });
+    }
+
     pub fn keys(&self) -> BTreeSet<String> {
-        let mut keys = BTreeSet::new();
+        let mut keys = self.body_keys.clone();
         for field in &self.fields {
             field.text.keys(&mut keys);
         }
@@ -156,7 +299,7 @@ impl Document {
     }
 
     pub fn literal_priorities(&self) -> BTreeMap<String, i32> {
-        let mut priorities = BTreeMap::<String, i32>::new();
+        let mut priorities = self.body_literals.clone();
         for field in self
             .fields
             .iter()
@@ -186,6 +329,60 @@ impl Document {
             }
         }
         priorities
+    }
+
+    pub fn hit_body_text(
+        &self,
+        text: &str,
+        query: &QueryText,
+        evidence: Option<&SearchEvidence<'_>>,
+    ) -> Option<(Rank, SearchHit)> {
+        let mut best: Option<(Rank, String)> = None;
+        for_each_body_window(text, |window, is_whole| {
+            let parsed = SearchText::new(window);
+            let Some(mut matched_as) = parsed.matches(query) else {
+                return;
+            };
+            if !is_whole && matched_as == super::SearchMatch::Exact {
+                matched_as = super::SearchMatch::Original;
+            }
+            let rank = Rank {
+                summary: true,
+                matched_as,
+                field: SearchField::Summary,
+                id: self.item_id.clone(),
+            };
+            let snippet: String = window.chars().take(192).collect();
+            let replace = match &best {
+                None => true,
+                Some((current_rank, current_snippet)) => {
+                    rank < *current_rank || (rank == *current_rank && snippet < *current_snippet)
+                }
+            };
+            if replace {
+                best = Some((rank, snippet));
+            }
+        });
+        let (rank, snippet) = best?;
+        let allowed = |field: &Field| field.visible(&self.item_id, evidence);
+        let title = self
+            .fields
+            .iter()
+            .filter(|field| allowed(field))
+            .filter(|candidate| {
+                matches!(candidate.kind, SearchField::Title | SearchField::FileName)
+            })
+            .min_by_key(|candidate| (candidate.kind, &candidate.value))
+            .map_or_else(|| snippet.clone(), |candidate| candidate.value.clone());
+        let hit = SearchHit {
+            item_id: self.item_id.clone(),
+            kind: self.kind,
+            title,
+            field: SearchField::Summary,
+            matched_as: rank.matched_as,
+            snippet,
+        };
+        Some((rank, hit))
     }
 
     pub fn dependencies(&self) -> impl Iterator<Item = &String> {
@@ -512,7 +709,6 @@ struct Labels {
     aliases: Relations,
     profiles: Relations,
     bodies: Relations,
-    body_texts: BTreeMap<String, String>,
     properties: Properties,
 }
 
@@ -540,24 +736,6 @@ impl Labels {
         let bodies = reader
             .related(&work_ids, HAS_BODY_RELATION, Outgoing, &[WORK_BODY_TYPE])
             .await?;
-        let mut body_texts = BTreeMap::new();
-        for body_id in targets(&bodies) {
-            let key = ItemBodyKey {
-                space: reader.space.clone(),
-                item_id: body_id.clone(),
-            };
-            match reader.store.item_body_get(&key).await {
-                Ok(snapshot) => {
-                    if let Some(text) = snapshot.text
-                        && !text.trim().is_empty()
-                    {
-                        body_texts.insert(body_id, text);
-                    }
-                }
-                Err(ItemError::NotFound | ItemError::BodyNotReady) => {}
-                Err(error) => return Err(item_error(error)),
-            }
-        }
         let mut tag_ids = ids(TAG_TYPE);
         tag_ids.extend(targets(&tags));
         let mut aliases = reader
@@ -604,7 +782,6 @@ impl Labels {
             aliases,
             profiles,
             bodies,
-            body_texts,
             properties: reader.properties(&property_ids).await?,
         })
     }
@@ -640,10 +817,7 @@ impl Labels {
         }
         if doc.kind == SearchKind::Work {
             for body in self.bodies.get(&item.id).into_iter().flatten() {
-                doc.push_dependency(body.item.id.clone());
-                if let Some(text) = self.body_texts.get(&body.item.id) {
-                    doc.push_body_chunks(text);
-                }
+                doc.push_body_item(body.item.id.clone());
             }
         }
         for relations in [&self.aliases, &self.profiles] {
@@ -842,14 +1016,35 @@ pub(super) async fn documents(
             kind,
             fields: Vec::new(),
             extra_dependencies: Vec::new(),
+            body_items: Vec::new(),
+            body_keys: BTreeSet::new(),
+            body_literals: BTreeMap::new(),
         };
         if kind == SearchKind::File {
             occurrences.apply(&mut doc, item);
         } else {
             labels.apply(&mut doc, item);
+            // Stream each owned `trove:work_body` one at a time, releasing the
+            // raw String immediately after extracting its posting keys.
+            let body_ids = doc.body_items.clone();
+            for body_id in body_ids {
+                let key = ItemBodyKey {
+                    space: reader.space.clone(),
+                    item_id: body_id,
+                };
+                match reader.store.item_body_get(&key).await {
+                    Ok(snapshot) => {
+                        if let Some(text) = snapshot.text {
+                            doc.index_body_text(&text);
+                        }
+                    }
+                    Err(ItemError::NotFound | ItemError::BodyNotReady) => {}
+                    Err(error) => return Err(item_error(error)),
+                }
+            }
         }
         directory_fields(&mut doc, &paths, &item.id);
-        if !doc.fields.is_empty() {
+        if !doc.fields.is_empty() || !doc.body_keys.is_empty() {
             documents.push(doc);
         }
     }
@@ -962,4 +1157,44 @@ pub(super) async fn affected_by_edges(
         }
     }
     Ok(affected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn body_windows_cover_uncapped_body_and_preserve_boundary_spanning_terms() {
+        // Place a phrase squarely across the 1024-char window boundary and deep keywords past 22 KiB.
+        let prefix = "alpha ".repeat(169); // ~1014 chars
+        let mut body = String::new();
+        body.push_str(&prefix);
+        body.push_str("crimson horizon ");
+        body.push_str(&"fillerword ".repeat(2200)); // > 24 KiB
+        body.push_str("deeparchivebeacon 星海档案馆");
+        assert!(body.len() > 22_000);
+
+        let mut windows = Vec::new();
+        for_each_body_window(&body, |window, is_whole| {
+            assert!(!is_whole);
+            windows.push(window.to_owned());
+        });
+        assert!(
+            windows.len() > 20,
+            "must not truncate past 16 chunks, got {}",
+            windows.len()
+        );
+        assert!(
+            windows.iter().any(|w| w.contains("crimson horizon")),
+            "overlapping windows must preserve phrases crossing 1024-char boundaries"
+        );
+        assert!(
+            windows.iter().any(|w| w.contains("deeparchivebeacon")),
+            "deep ASCII tail past 22 KiB must be indexed"
+        );
+        assert!(
+            windows.iter().any(|w| w.contains("星海档案馆")),
+            "deep Han tail past 22 KiB must be indexed"
+        );
+    }
 }

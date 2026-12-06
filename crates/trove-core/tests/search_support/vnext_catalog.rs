@@ -71,6 +71,13 @@ impl Fixture {
                         Default::default(),
                     ),
                     record(
+                        "work-peer",
+                        WORK_TYPE,
+                        "Harbor Almanac",
+                        Some("vnext-work-2"),
+                        Default::default(),
+                    ),
+                    record(
                         "member",
                         ARTIFACT_TYPE,
                         "Primary member",
@@ -215,10 +222,29 @@ impl Fixture {
             assert_eq!(body_hit.hits[0].field, SearchField::Summary);
         }
 
-        // 2. Body-only edit (no graph change_head advance) incrementally updates search index!
+        // 2. Body-only edit (no graph change_head advance) incrementally updates search index
+        //    AND invalidates existing continuation cursors via body_cursor!
+        let first_page = catalog
+            .search(SearchRequest {
+                limit: 1,
+                ..request("Harbor")
+            })
+            .await
+            .unwrap();
+        let next_cursor = first_page
+            .next
+            .expect("need a continuation cursor across two Harbor works");
         let version_before = library.state().await.unwrap().applied_version;
-        let mut updated_body = "Introductory notes for the harbor archive. ".repeat(60);
-        updated_body.push_str("updated-body-token-solstice");
+        // Keep the first 2 KiB identical to `long_body` so `trove:summary` on the Work does NOT
+        // change (graph version stays unchanged and ONLY `body_cursor` advances), while placing:
+        // - a phrase spanning a 1024-char window boundary (~char 3072),
+        // - an ASCII keyword past 22 KiB, and
+        // - a Han literal past 22 KiB.
+        let mut updated_body = "Introductory notes for the harbor archive. ".repeat(71); // 3053 chars (identical first 2 KiB)
+        updated_body.push_str("boundaryphrase crimson horizon ");
+        updated_body.push_str(&"archival filler paragraph text. ".repeat(750)); // > 24 KiB
+        updated_body.push_str("updated-body-token-solstice deeparchivebeacon 星海档案馆");
+        assert!(updated_body.len() > 24_000);
         let reused = catalog
             .upsert_work_body(&self.work, &updated_body, Some("markdown"))
             .await
@@ -230,10 +256,33 @@ impl Fixture {
             version_before,
             "body-only edit keeps graph version unchanged"
         );
+        let stale_cursor = catalog
+            .search(SearchRequest {
+                after: next_cursor,
+                limit: 1,
+                ..request("Harbor")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            stale_cursor.code,
+            weft_core::ErrorCode::Aborted,
+            "body-only mutation must invalidate search continuation cursors"
+        );
         assert_eq!(catalog.search(request("zephyr")).await.unwrap().total, 0);
-        let solstice = catalog.search(request("solstice")).await.unwrap();
-        assert_eq!(solstice.total, 1);
-        assert_eq!(solstice.hits[0].item_id, self.work);
+        for deep_query in [
+            "solstice",
+            "crimson horizon",
+            "deeparchivebeacon",
+            "星海档案馆",
+        ] {
+            let hit = catalog.search(request(deep_query)).await.unwrap();
+            assert_eq!(
+                hit.total, 1,
+                "expected uncapped windowed body search to match {deep_query:?}"
+            );
+            assert_eq!(hit.hits[0].item_id, self.work);
+        }
 
         // 3. `trove:source_location` filename + relative path & `trove:representation` name are searchable.
         let loc_hit = catalog.search(request("lantern harbor")).await.unwrap();

@@ -112,6 +112,7 @@ impl Rank {
 struct Cursor {
     binding: String,
     version: ItemReadVersion,
+    body_cursor: Option<ItemBodyChangeCursor>,
     rank: Rank,
 }
 
@@ -331,7 +332,7 @@ async fn page(
         if cursor.binding != binding {
             return Err(cursor_error());
         }
-        if cursor.version != version {
+        if cursor.version != version || cursor.body_cursor != state.body_cursor {
             return Err(item_error(ItemError::StaleVersion));
         }
         Some(cursor.rank)
@@ -398,8 +399,8 @@ async fn page(
             if !admitted.contains(&document.item_id) {
                 return Err(item_error(ItemError::StaleVersion));
             }
-            let (rank, hit) = document
-                .hit(query, None)
+            let (rank, hit) = match_document(store, space, &document, query, None)
+                .await?
                 .filter(|(rank, _)| Rank::priority(rank.matched_as, rank.field) == priority)
                 .ok_or_else(|| ConnectError::internal("catalog literal rank is inconsistent"))?;
             found.insert(rank, hit);
@@ -463,7 +464,9 @@ async fn page(
             .iter()
             .filter(|doc| admitted.contains(&doc.item_id))
         {
-            if let Some((rank, hit)) = document.hit(query, evidence.as_ref()) {
+            if let Some((rank, hit)) =
+                match_document(store, space, document, query, evidence.as_ref()).await?
+            {
                 total += 1;
                 if after.as_ref().is_none_or(|after| &rank > after) {
                     found.insert(rank, hit);
@@ -480,6 +483,7 @@ async fn page(
         let cursor = Cursor {
             binding,
             version: version.clone(),
+            body_cursor: state.body_cursor.clone(),
             rank: found
                 .last_key_value()
                 .expect("nonempty page retains a continuation")
@@ -500,6 +504,53 @@ async fn page(
         hits: found.into_values().collect(),
         next,
     })
+}
+
+async fn match_document(
+    store: &Store,
+    space: &ItemSpaceKey,
+    document: &projection::Document,
+    query: &QueryText,
+    evidence: Option<&SearchEvidence<'_>>,
+) -> Result<Option<(Rank, SearchHit)>, ConnectError> {
+    let mut best = document.hit(query, evidence);
+    // Any non-Summary field or exact Summary hit already outranks or ties `work_body`.
+    let needs_body = !document.body_items.is_empty()
+        && match &best {
+            None => true,
+            Some((rank, _)) => rank.summary && rank.matched_as > SearchMatch::Exact,
+        };
+    if !needs_body {
+        return Ok(best);
+    }
+    for body_id in &document.body_items {
+        let key = ItemBodyKey {
+            space: space.clone(),
+            item_id: body_id.clone(),
+        };
+        match store.item_body_get(&key).await {
+            Ok(snapshot) => {
+                if let Some(text) = snapshot.text
+                    && let Some(candidate) = document.hit_body_text(&text, query, evidence)
+                {
+                    let replace = match &best {
+                        None => true,
+                        Some((cur_rank, cur_hit)) => {
+                            candidate.0 < *cur_rank
+                                || (candidate.0 == *cur_rank
+                                    && candidate.1.snippet < cur_hit.snippet)
+                        }
+                    };
+                    if replace {
+                        best = Some(candidate);
+                    }
+                }
+            }
+            Err(ItemError::NotFound | ItemError::BodyNotReady) => {}
+            Err(error) => return Err(item_error(error)),
+        }
+    }
+    Ok(best)
 }
 
 async fn evidence<'a>(
