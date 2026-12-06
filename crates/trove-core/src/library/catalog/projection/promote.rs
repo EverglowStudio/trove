@@ -781,7 +781,7 @@ impl Catalog<'_> {
 }
 
 fn is_trusted_local_provider(value: &str) -> bool {
-    value == "local" || value == LOCAL_IMPORT_PROVIDER
+    value == "local" || value == "trove.local" || value == LOCAL_IMPORT_PROVIDER
 }
 
 fn is_trusted_local_item(item: &Item) -> bool {
