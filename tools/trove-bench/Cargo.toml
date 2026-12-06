@@ -49,7 +49,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 trove-core = { path = "../../crates/trove-core" }
 trove-host = { path = "../../crates/trove-host" }
-trove-management = { path = "../../crates/trove-management" }
+trove-management = { path = "../../crates/trove-management", features = ["postgres"] }
 unicode-normalization = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v7"] }

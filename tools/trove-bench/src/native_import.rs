@@ -1,6 +1,7 @@
 //! Site-agnostic normalized SQLite bundle importer and view/performance benchmark for Trove Schema v3.
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "macos")]
 #[path = "native_import/bench.rs"]
 mod bench;
 #[path = "native_import/bundle.rs"]
@@ -33,6 +34,7 @@ enum Command {
     /// Import a normalized SQLite bundle into a Trove SQLite or PostgreSQL library.
     Import(importer::ImportArgs),
     /// Run view materialization, lookup/getattr, cold listing, live refresh, and search benchmarks.
+    #[cfg(target_os = "macos")]
     Bench(bench::BenchArgs),
 }
 
@@ -50,6 +52,7 @@ fn main() -> Result<(), bundle::BoxError> {
                     let report = importer::run(args).await?;
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 }
+                #[cfg(target_os = "macos")]
                 Command::Bench(args) => {
                     let report = bench::run(args).await?;
                     println!("{}", serde_json::to_string_pretty(&report)?);

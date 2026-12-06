@@ -1,5 +1,6 @@
+#[cfg(target_os = "macos")]
+use super::bench::{self, BenchArgs};
 use super::{
-    bench::{self, BenchArgs},
     bundle::BoxError,
     importer::{self, ImportArgs, TargetArgs},
     views::{IMPORTED_FILE_VIEW_ID, OBJECTS_VIEW_ID, RATED_VIEW_ID},
@@ -630,6 +631,7 @@ async fn full_bundle_import_views_cas_ready_resume_and_search_inner() {
     owner.close().await.unwrap();
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn bench_read_only_and_mutate_live_verify_refresh_hotswap_and_unchanged() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -645,6 +647,7 @@ fn bench_read_only_and_mutate_live_verify_refresh_hotswap_and_unchanged() {
     });
 }
 
+#[cfg(target_os = "macos")]
 async fn bench_read_only_and_mutate_live_verify_refresh_hotswap_and_unchanged_inner() {
     let fx = SyntheticFixture::build().await;
     importer::run(fx.import_args(true)).await.unwrap();

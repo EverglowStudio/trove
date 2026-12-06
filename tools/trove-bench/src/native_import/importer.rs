@@ -229,7 +229,7 @@ pub async fn resolve_existing_space(sqlite_url: &str) -> Result<Option<String>, 
     let rows = db
         .query_all_raw(Statement::from_string(
             DbBackend::Sqlite,
-            "SELECT workspace_id FROM weft_item_spaces WHERE app_id = 'trove' ORDER BY space_id ASC LIMIT 2",
+            "SELECT workspace_id FROM weft_item_space WHERE app_id = 'trove' ORDER BY workspace_id ASC LIMIT 2",
         ))
         .await;
     let _ = db.close().await;
