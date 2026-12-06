@@ -246,7 +246,6 @@ pub struct Row {
     pub fingerprint: String,
     // Derived from edges in the same frozen transaction, outside the source row fingerprint.
     pub has_view_children: bool,
-    pub date_properties: trove_core::library::ItemProperties,
 }
 
 impl Row {
@@ -530,14 +529,13 @@ impl Source {
                 .and_where(Expr::tuple(columns).gt(Expr::tuple(cursor.into_iter().map(Expr::val))));
         }
         let tx = self.tx()?;
-        let mut rows = tx
+        let rows = tx
             .query_all(&query)
             .await
             .map_err(|_| Failure("source_page"))?
             .iter()
             .map(|row| table.decode(row))
             .collect::<Result<Vec<_>>>()?;
-        historical::attach(tx, &mut rows).await?;
         Ok(rows)
     }
 
@@ -697,9 +695,7 @@ impl Source {
             .await
             .map_err(|_| Failure("source_reference"))?
             .ok_or(Failure("source_reference"))?;
-        let mut decoded = table.decode(&row)?;
-        historical::attach(self.tx()?, std::slice::from_mut(&mut decoded)).await?;
-        Ok(decoded)
+        table.decode(&row)
     }
 
     /// Resolve a persisted source identity without walking the current page range.
@@ -726,9 +722,7 @@ impl Source {
         let Some(row) = rows.first() else {
             return Ok(None);
         };
-        let mut row = table.decode(row)?;
-        historical::attach(self.tx()?, std::slice::from_mut(&mut row)).await?;
-        Ok(Some(row))
+        Ok(Some(table.decode(row)?))
     }
 }
 
@@ -934,7 +928,6 @@ impl Table {
             table: self,
             key: self.field_key(&fields)?,
             fingerprint: digest(&fields)?,
-            date_properties: Default::default(),
             has_view_children: self.name == "view_nodes"
                 && result
                     .try_get("", "has_view_children")

@@ -1,7 +1,14 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
-    catalog::{AUTHOR_TYPE, AUTHORED_RELATION, Assertion, WORK_FILE_RELATION},
+    catalog::{
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION, Assertion,
+        LOCATED_AT_RELATION, SOURCE_LOCATION_TYPE, WORK_ARTIFACT_RELATION, WORK_FILE_RELATION,
+        facts::{
+            Facts, MediaFacts, MediaKind, MediaRole, PresentationFacts, SOURCE_PARENT_DIR,
+            SOURCE_ROOT_ID, fact_properties,
+        },
+    },
     views::saved::CREATED_VIEW,
 };
 use weft_core::{
@@ -38,29 +45,6 @@ async fn seed(library: &Library) -> BTreeMap<String, String> {
         )]
         .into(),
     )];
-    for relation in [
-        presets::ARTIFACT_RELATION,
-        "file-store:source_artifact",
-        "file-store:source_view",
-        "file-store:source_path",
-        "file-store:path_blob",
-    ] {
-        records.push(typed_item(
-            relation,
-            &[RELATION_SCHEMA_TYPE],
-            [(
-                SCHEMA_DEFINITION_PROPERTY.into(),
-                serde_json::to_value(ItemRelationDefinition {
-                    name: relation.into(),
-                    source_types: Vec::new(),
-                    target_types: Vec::new(),
-                    cardinality: ItemSchemaCardinality::Many,
-                })
-                .unwrap(),
-            )]
-            .into(),
-        ));
-    }
     for (work, snapshot) in [
         ("work-a", "snapshot-a"),
         ("work-a2", "snapshot-a"),
@@ -237,6 +221,7 @@ async fn walk(library: &Library, id: &str) -> Vec<(DirectoryKey, ViewEntry)> {
                     assert!(matches!(
                         &entry.identity,
                         EntryIdentity::SourceOccurrence { .. }
+                            | EntryIdentity::LocationOccurrence { .. }
                     ));
                 }
                 rows.push((directory.clone(), entry));
@@ -755,34 +740,27 @@ async fn saved_program_reads_native_and_stash_leaves_without_creator_groups() {
     let ids = seed(&library).await;
     let mut records = vec![typed_item("creator", &[AUTHOR_TYPE], ItemProperties::new())];
     for provider in ["source-a", "source-b"] {
+        let rel_path = format!("{provider}/original/same.jpg");
+        let parent_dir = format!("{provider}/original");
         records.push(typed_item(
             &format!("{provider}-work"),
             &[WORK_TYPE],
             [(SOURCE_PROVIDER.into(), json!(provider))].into(),
         ));
-        records.push(item(
+        records.push(typed_item(
             &format!("{provider}-artifact"),
-            "artifact",
-            ItemProperties::new(),
+            &[ARTIFACT_TYPE],
+            [(SOURCE_PROVIDER.into(), json!(provider))].into(),
         ));
-        records.push(item(
-            &format!("{provider}-view"),
-            provider,
-            ItemProperties::new(),
-        ));
-        records.push(item(
-            &format!("{provider}-path"),
-            "same.jpg",
-            ItemProperties::new(),
-        ));
-        records.push(item(
-            &format!("{provider}-source"),
-            "source",
+        records.push(typed_item(
+            &format!("{provider}-location"),
+            &[SOURCE_LOCATION_TYPE],
             [
                 (SOURCE_PROVIDER.into(), json!(provider)),
-                (SOURCE_KEY.into(), json!(format!("{provider}:source"))),
-                (SOURCE_REL_PATH.into(), json!("original/same.jpg")),
-                (SOURCE_DIR_COMPONENTS.into(), json!(["original"])),
+                (SOURCE_ROOT_ID.into(), json!(provider)),
+                (SOURCE_PARENT_DIR.into(), json!(parent_dir)),
+                (SOURCE_REL_PATH.into(), json!(rel_path)),
+                (SOURCE_DIR_COMPONENTS.into(), json!([provider, "original"])),
             ]
             .into(),
         ));
@@ -793,26 +771,44 @@ async fn saved_program_reads_native_and_stash_leaves_without_creator_groups() {
         .unwrap()
         .created_items;
     let mut links = Vec::new();
+    let rep_props = fact_properties(&Facts {
+        media: Some(MediaFacts {
+            kind: MediaKind::Image,
+            mime: Some("image/jpeg".into()),
+            role: MediaRole::Primary,
+            display_unit_ref: None,
+            page_ordinal: None,
+        }),
+        presentation: Some(PresentationFacts {
+            original_name: Some("same.jpg".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .unwrap();
     for provider in ["source-a", "source-b"] {
-        for (from, to, relation) in [
-            ("work", "artifact", presets::ARTIFACT_RELATION),
-            ("source", "artifact", "file-store:source_artifact"),
-            ("source", "view", "file-store:source_view"),
-            ("source", "path", "file-store:source_path"),
-        ] {
-            links.push(link(
-                &format!("{provider}-{relation}"),
-                ItemRef::Id(native[&format!("{provider}-{from}")].clone()),
-                ItemRef::Id(native[&format!("{provider}-{to}")].clone()),
-                relation,
-            ));
-        }
         links.push(link(
-            &format!("{provider}-file"),
-            ItemRef::Id(native[&format!("{provider}-path")].clone()),
-            ItemRef::Id(ids["file-a"].clone()),
-            "file-store:path_blob",
+            &format!("{provider}-has-artifact"),
+            ItemRef::Id(native[&format!("{provider}-work")].clone()),
+            ItemRef::Id(native[&format!("{provider}-artifact")].clone()),
+            WORK_ARTIFACT_RELATION,
         ));
+        links.push(link(
+            &format!("{provider}-located-at"),
+            ItemRef::Id(native[&format!("{provider}-artifact")].clone()),
+            ItemRef::Id(native[&format!("{provider}-location")].clone()),
+            LOCATED_AT_RELATION,
+        ));
+        links.push(ItemMutation::Link {
+            temp_id: format!("{provider}-file"),
+            parent: ItemRef::Id(native[&format!("{provider}-artifact")].clone()),
+            child: ItemRef::Id(ids["file-a"].clone()),
+            relation: ARTIFACT_FILE_RELATION.into(),
+            types: Vec::new(),
+            name: "same.jpg".into(),
+            order: ItemOrderTarget::End,
+            properties: rep_props.clone(),
+        });
         library
             .catalog()
             .link(
@@ -850,12 +846,12 @@ async fn saved_program_reads_native_and_stash_leaves_without_creator_groups() {
         query_ids(&library, stash_matching.query.clone()).await,
         [ids["work-a"].clone(), ids["work-a2"].clone()].into()
     );
-    let (file_definition, file_matching) = file_store_program("mixed-files", "snapshot-a").unwrap();
-    assert_eq!(file_matching.result_unit, ResultUnit::Artifact);
-    let Operation::PreserveSourceTree { source, .. } = &file_definition.tree.operation else {
-        panic!("source tree root must not add a wrapper branch");
-    };
-    assert_eq!(source.namespace_relation, "file-store:source_view");
+    let (file_definition, file_matching) = location_program("mixed-files", "snapshot-a").unwrap();
+    assert_eq!(file_matching.result_unit, ResultUnit::Work);
+    assert!(matches!(
+        &file_definition.tree.operation,
+        Operation::LocationTree { .. }
+    ));
     let saved = library.saved_views();
     saved.initialize().await.unwrap();
     let mut rows = Vec::new();
@@ -877,53 +873,53 @@ async fn saved_program_reads_native_and_stash_leaves_without_creator_groups() {
     );
     let mut actual = BTreeSet::new();
     for entry in files {
-        let EntryIdentity::SourceOccurrence {
-            namespace,
-            source,
-            path,
-            file,
-            components,
-            ..
-        } = &entry.identity
-        else {
-            unreachable!()
-        };
-        assert_eq!(
-            components,
-            &vec!["original".to_string(), "same.jpg".to_string()]
-        );
-        let source_item = library.get(source.clone()).await.unwrap();
-        let provider = source_item.properties[SOURCE_PROVIDER].as_str().unwrap();
-        assert!(actual.insert(provider.to_owned()));
-        if provider == "stash" {
-            assert_eq!(file, &ids["file-b"]);
-        } else {
-            assert_eq!(namespace, &native[&format!("{provider}-view")]);
-            assert_eq!(source, &native[&format!("{provider}-source")]);
-            assert_eq!(path, &native[&format!("{provider}-path")]);
-            assert_eq!(file, &ids["file-a"]);
+        match &entry.identity {
+            EntryIdentity::SourceOccurrence {
+                source,
+                file,
+                components,
+                ..
+            } => {
+                assert_eq!(
+                    components,
+                    &vec!["original".to_string(), "same.jpg".to_string()]
+                );
+                let source_item = library.get(source.clone()).await.unwrap();
+                let provider = source_item.properties[SOURCE_PROVIDER].as_str().unwrap();
+                assert_eq!(provider, "stash");
+                assert_eq!(file, &ids["file-b"]);
+                assert!(actual.insert(provider.to_owned()));
+            }
+            EntryIdentity::LocationOccurrence {
+                work,
+                artifact,
+                location,
+                file,
+                root_id,
+                components,
+                ..
+            } => {
+                let provider = root_id.as_deref().unwrap();
+                assert_eq!(work, &native[&format!("{provider}-work")]);
+                assert_eq!(artifact, &native[&format!("{provider}-artifact")]);
+                assert_eq!(location, &native[&format!("{provider}-location")]);
+                assert_eq!(file, &ids["file-a"]);
+                assert_eq!(
+                    components,
+                    &vec![
+                        provider.to_string(),
+                        "original".to_string(),
+                        "same.jpg".to_string(),
+                    ]
+                );
+                assert!(actual.insert(provider.to_owned()));
+            }
+            other => panic!("unexpected entry identity: {other:?}"),
         }
     }
     assert_eq!(
         actual,
         ["source-a".into(), "source-b".into(), "stash".into()].into()
-    );
-    // Exactly three real namespaces and three original/ directories; no wrapper branches.
-    let directories: Vec<_> = rows
-        .iter()
-        .filter_map(|(_, entry)| match &entry.target {
-            ViewTarget::Directory { key } => Some(key),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(directories.len(), 6);
-    assert!(
-        directories
-            .iter()
-            .all(|key| key.groups.iter().all(|group| matches!(
-                &group.value,
-                GroupValue::Branch { .. } | GroupValue::SourcePath { .. }
-            )))
     );
     drop(library);
     owner.close().await.unwrap();

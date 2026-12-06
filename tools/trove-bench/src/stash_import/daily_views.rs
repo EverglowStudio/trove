@@ -1,5 +1,6 @@
 //! Daily entry points backed by the current imported Library, not retired runtime state.
 use super::*;
+use trove_core::library::catalog::{ARTIFACT_FILE_RELATION, FILE_TYPE};
 
 #[derive(Debug, Serialize)]
 pub struct Selection {
@@ -17,7 +18,7 @@ async fn save_program(
     let saved = library.saved_views();
     let receipt = saved
         .create(
-            format!("stash:daily-view:v2:{key}"),
+            format!("stash:daily-view:v3:{key}"),
             None,
             definition.clone(),
             matching.clone(),
@@ -41,7 +42,7 @@ async fn save_program(
     Ok(id)
 }
 
-fn file_store_matching(
+fn catalog_matching(
     definition: &ViewDefinition,
     snapshot: &str,
     date_type: bool,
@@ -85,61 +86,59 @@ pub(super) async fn save(
     stash: &str,
 ) -> Result<Vec<Selection>> {
     let mut selections = Vec::new();
-    let native = presets::native();
+    let native = presets::native_with_providers(providers);
     let date = presets::date_type_with_providers(providers);
-    let date_key = digest(&(key, providers))?;
+    let provider_key = digest(&(key, providers))?;
     for (name, mut definition) in [("date-type", date), ("native", native)] {
         let date_type = name == "date-type";
-        let key = if date_type { date_key.as_str() } else { key };
-        let version = if date_type { 9 } else { 2 };
-        // The date preset identity routes mounted leaves to their member
-        // file numbers and the corresponding removal authority.
-        if !date_type {
-            definition.identity = ViewRef {
-                id: format!("stash:daily:{name}:{key}"),
-                version,
-            };
-        }
+        let version = definition.identity.version;
         definition.query = QueryRef {
             id: if date_type {
                 "stash:daily-query:date-type".into()
             } else {
-                format!("stash:daily-query:{name}:{key}")
+                format!("stash:daily-query:{name}:{provider_key}")
             },
             version,
         };
-        let matching = file_store_matching(&definition, snapshot, date_type)?;
-        let key = if date_type {
-            format!("{name}:v{version}:{key}")
-        } else {
-            format!("{name}:{key}")
-        };
-        let item_id = save_program(library, &key, definition, matching).await?;
+        let matching = catalog_matching(&definition, snapshot, date_type)?;
+        let command_key = format!("{name}:v{version}:{provider_key}");
+        let item_id = save_program(library, &command_key, definition, matching).await?;
         selections.push(Selection {
             item_id,
             name: name.into(),
             path: vec![],
         });
     }
-    let (definition, matching) = source_tree::file_store_program(&format!("fs:{key}"), snapshot)?;
-    let item_id = save_program(library, &format!("source:{key}"), definition, matching).await?;
+    let (definition, matching) = source_tree::location_program(&format!("loc:{key}"), snapshot)?;
+    let item_id = save_program(library, &format!("location:{key}"), definition, matching).await?;
     selections.push(Selection {
         item_id,
         name: "imported-file".into(),
-        path: vec!["imported-files".into()],
+        path: vec![],
     });
 
     let query = QueryRef {
         id: format!("stash:daily-objects-query:{key}"),
-        version: 2,
+        version: 3,
     };
     let registry = QueryRegistry::new(vec![QuerySpec {
         identity: query.clone(),
         scope: ItemQueryScope::All,
-        predicate: ItemPredicate::from(ItemFilter {
-            types: vec!["file-store:blob".into()],
-            properties: Vec::new(),
-        })
+        predicate: ItemPredicate::Or {
+            predicates: vec![
+                ItemFilter {
+                    types: vec![FILE_TYPE.into()],
+                    properties: Vec::new(),
+                }
+                .into(),
+                ItemPredicate::Exists {
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    direction: ItemRelationDirection::Incoming,
+                    edge_predicate: ItemEdgePredicate::default(),
+                    target_predicate: Box::new(ItemPredicate::default()),
+                },
+            ],
+        }
         .into(),
         result_unit: ResultUnit::Artifact,
     }])
@@ -150,7 +149,7 @@ pub(super) async fn save(
     let definition = ViewDefinition {
         identity: ViewRef {
             id: format!("stash:daily-objects:{key}"),
-            version: 2,
+            version: 3,
         },
         query,
         unit: DateUnitSelector::Identity,
@@ -214,7 +213,6 @@ mod tests {
                     "group_as_work_in_date_type": i < 5,
                     "date_keep_videos_flat": i == 4,
                     "date_creator_split_at": (i == 3).then_some(500),
-                    "date_fold_historical_video": i == 6,
                     "date_source_label": if i < 9 {
                         serde_json::json!({"separator":".","max_chars":18})
                     } else {
@@ -253,7 +251,8 @@ mod tests {
             .await
             .unwrap();
         let library = Library::local(reopened.files().owner(), marker.workspace);
-        let file_id = publish_sample(&library, &reopened, fixture.directory.path()).await;
+        let (file_id, file_hash) =
+            publish_sample(&library, &reopened, fixture.directory.path()).await;
         assert_eq!(
             report
                 .daily_views
@@ -272,38 +271,77 @@ mod tests {
         let saved = library.saved_views();
         for selection in report.daily_views {
             let plan = saved.open(selection.item_id.clone()).await.unwrap();
-            if selection.name == "date-type" {
-                assert!(selection.path.is_empty());
-                assert_eq!(plan.definition.providers.len(), 14);
-                assert_eq!(plan.definition.identity, presets::date_type().identity);
-                assert_eq!(plan.root.view, presets::DATE_TYPE_VIEW);
-                assert_eq!(plan.matching.result_unit, ResultUnit::Artifact);
-                assert!(plan.has_partitioned_import_days(&plan.root));
-                let lookup = |directory, name: &str| {
-                    saved.lookup(
-                        selection.item_id.clone(),
-                        ViewLookupRequest {
-                            view: plan.definition.identity.clone(),
-                            directory,
-                            generation: plan.generation.clone(),
-                            name: name.into(),
-                        },
-                    )
-                };
-                let mut directory = plan.root.clone();
-                for name in ["2026-12-03", "video"] {
-                    let entry = lookup(directory, name).await.unwrap().entry.unwrap();
-                    let ViewTarget::Directory { key } = entry.target else {
-                        panic!("expected a directory");
+            match selection.name.as_str() {
+                "date-type" => {
+                    assert!(selection.path.is_empty());
+                    assert_eq!(plan.definition.providers.len(), 14);
+                    assert_eq!(plan.definition.identity, presets::date_type().identity);
+                    assert_eq!(plan.root.view, presets::DATE_TYPE_VIEW);
+                    assert_eq!(plan.matching.result_unit, ResultUnit::Artifact);
+                    assert!(plan.has_partitioned_import_days(&plan.root));
+                    let lookup = |directory, name: &str| {
+                        saved.lookup(
+                            selection.item_id.clone(),
+                            ViewLookupRequest {
+                                view: plan.definition.identity.clone(),
+                                directory,
+                                generation: plan.generation.clone(),
+                                name: name.into(),
+                            },
+                        )
                     };
-                    directory = key;
+                    let mut directory = plan.root.clone();
+                    for name in ["2026-12-03", "video"] {
+                        let entry = lookup(directory, name).await.unwrap().entry.unwrap();
+                        let ViewTarget::Directory { key } = entry.target else {
+                            panic!("expected a directory");
+                        };
+                        directory = key;
+                    }
+                    let entry = lookup(directory, "fixture-live.sample author sample.mp4")
+                        .await
+                        .unwrap()
+                        .entry
+                        .unwrap();
+                    assert!(
+                        matches!(entry.target, ViewTarget::File { item } if item.id == file_id)
+                    );
                 }
-                let entry = lookup(directory, "fixture-live sample.mp4")
-                    .await
-                    .unwrap()
-                    .entry
-                    .unwrap();
-                assert!(matches!(entry.target, ViewTarget::File { item } if item.id == file_id));
+                "native" => {
+                    assert!(selection.path.is_empty());
+                    assert_eq!(plan.definition.providers.len(), 14);
+                    assert_eq!(plan.definition.identity, presets::native().identity);
+                    assert_eq!(plan.root.view, presets::NATIVE_VIEW);
+                    assert!(plan.has_partitioned_native(&plan.root));
+                }
+                "imported-file" => {
+                    assert!(selection.path.is_empty());
+                    assert!(matches!(
+                        plan.definition.tree.operation,
+                        Operation::LocationTree { .. }
+                    ));
+                }
+                "_objects" => {
+                    assert!(selection.path.is_empty());
+                    let entry = saved
+                        .lookup(
+                            selection.item_id.clone(),
+                            ViewLookupRequest {
+                                view: plan.definition.identity.clone(),
+                                directory: plan.root.clone(),
+                                generation: plan.generation.clone(),
+                                name: file_hash.clone(),
+                            },
+                        )
+                        .await
+                        .unwrap()
+                        .entry
+                        .unwrap();
+                    assert!(
+                        matches!(entry.target, ViewTarget::File { item } if item.id == file_id)
+                    );
+                }
+                _ => {}
             }
         }
         drop(library);
@@ -315,7 +353,7 @@ mod tests {
         library: &Library,
         host: &TroveHost,
         directory: &std::path::Path,
-    ) -> String {
+    ) -> (String, String) {
         let input = directory.join("sample.mp4");
         std::fs::write(&input, b"daily view publication fixture").unwrap();
         let manifest = host
@@ -327,7 +365,7 @@ mod tests {
             .await
             .unwrap();
         let file = ItemFile {
-            hash: manifest.hash,
+            hash: manifest.hash.clone(),
             size: manifest.size,
             media_type: "video/mp4".into(),
         };
@@ -368,6 +406,6 @@ mod tests {
             )
             .await
             .unwrap();
-        item_id.clone()
+        (item_id.clone(), manifest.hash)
     }
 }

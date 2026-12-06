@@ -220,6 +220,20 @@ fn expected_directory(plan: &ViewPlan, id: &str) -> Result<DirectoryKey> {
     })
 }
 
+fn time_value_mtime_ns(value: &TimeValue) -> Option<i64> {
+    match value {
+        TimeValue::Instant { utc_ms } => utc_ms.checked_mul(1_000_000),
+        TimeValue::CivilDate { year, month, day } => {
+            date_layout::calendar_mtime_ns(DateGroupKey::Day {
+                year: i16::try_from(*year).ok()?,
+                month: u8::try_from(*month).ok()?,
+                day: u8::try_from(*day).ok()?,
+            })
+        }
+        TimeValue::LocalDateTime { .. } | TimeValue::Unknown { .. } => None,
+    }
+}
+
 fn expected_entry(plan: &ViewPlan, work: &Work, oracle: &Oracle) -> Result<ViewEntry> {
     let key = expected_directory(plan, &work.id)?;
     let identity = EntryIdentity::Directory { key: key.clone() };
@@ -244,12 +258,15 @@ fn expected_entry(plan: &ViewPlan, work: &Work, oracle: &Oracle) -> Result<ViewE
         .iter()
         .position(|candidate| candidate == &serialized)
         .ok_or(Failure("published_expected_name_identity"))?;
+    let mtime_ns =
+        time_value_mtime_ns(&work.published).or_else(|| time_value_mtime_ns(&work.content_created));
     Ok(ViewEntry {
         identity,
         name: numbered_name(&work.base, index)?,
         target: ViewTarget::Directory { key },
         field_used: work.field_used.map(str::to_owned),
         date_family: work.date_family,
+        mtime_ns,
     })
 }
 

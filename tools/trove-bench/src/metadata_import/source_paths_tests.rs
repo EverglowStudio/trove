@@ -418,7 +418,6 @@ async fn component_projection_over_full_owner_budget_fails_without_truncation_or
         key: "[1]".into(),
         fingerprint: "a".repeat(64),
         has_view_children: false,
-        date_properties: Default::default(),
     };
     // Find an original complete owner that fitted v7, but whose required new
     // component array crosses the unchanged compact-JSON 16 KiB boundary.

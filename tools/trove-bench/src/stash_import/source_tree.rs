@@ -278,41 +278,71 @@ pub(super) fn program(key: &str, snapshot: &str) -> Result<(ViewDefinition, Comp
     tree_program(key, source, metadata::snapshot_predicate(snapshot))
 }
 
-pub(super) fn file_store_program(
+pub(super) fn location_program(
     key: &str,
     snapshot: &str,
 ) -> Result<(ViewDefinition, CompiledQuery)> {
-    let spec = [ProviderViewSpec {
-        id: "source".into(),
-        label: "source".into(),
-        short_code: None,
-        layout: NativeViewLayout::SourceTree,
-        creator_role: None,
-        group_as_work_in_date_type: false,
-        date_keep_videos_flat: false,
-        date_work_folder_hash_suffix: false,
-        date_creator_split_at: None,
-        date_fold_historical_video: false,
-        date_source_label: None,
-    }];
-    let Operation::Branch { branches, .. } = presets::native_with_providers(&spec).tree.operation
-    else {
-        return Err(Failure("source_tree_preset"));
+    let query = QueryRef {
+        id: format!("stash:location-query:{key}"),
+        version: 3,
     };
-    let source = branches
-        .into_iter()
-        .find_map(|branch| match branch.next.operation {
-            Operation::PreserveSourceTree { source, .. } => Some(source),
-            _ => None,
-        })
-        .ok_or(Failure("source_tree_preset"))?;
-    tree_program(
-        key,
-        source,
-        ItemPredicate::Not {
-            predicate: Box::new(metadata::snapshot_predicate(snapshot)),
+    let exclude = ItemPredicate::Not {
+        predicate: Box::new(metadata::snapshot_predicate(snapshot)),
+    };
+    let registry = QueryRegistry::new(vec![QuerySpec {
+        identity: query.clone(),
+        scope: ItemQueryScope::All,
+        predicate: ItemPredicate::And {
+            predicates: vec![
+                ItemFilter {
+                    types: vec![WORK_TYPE.into()],
+                    properties: Vec::new(),
+                }
+                .into(),
+                exclude,
+            ],
+        }
+        .into(),
+        result_unit: ResultUnit::Work,
+    }])
+    .map_err(|_| Failure("source_tree_query"))?;
+    let matching = registry
+        .compile(&query)
+        .map_err(|_| Failure("source_tree_query"))?;
+    Ok((
+        ViewDefinition {
+            identity: ViewRef {
+                id: format!("stash:location-tree:{key}"),
+                version: 3,
+            },
+            query,
+            unit: DateUnitSelector::Identity,
+            dates: DatePolicy {
+                fields: vec![presets::field(
+                    TimeField::Published,
+                    DateSourceSelector::Unit,
+                )],
+                reduce: DateSourceReduce::Earliest,
+                group_tz: DateTimeZone::Named { name: "UTC".into() },
+            },
+            minimum_date: None,
+            order: vec![ItemQueryOrder::Title {
+                direction: ItemSortDirection::Asc,
+            }],
+            providers: Vec::new(),
+            tree: Node {
+                id: "source:locations".into(),
+                operation: Operation::LocationTree {
+                    tree: presets::location_tree_spec(),
+                    name: NameTemplate {
+                        tokens: vec![NameToken::OriginalName],
+                        separator: " ".into(),
+                    },
+                },
+            },
         },
-    )
+        matching,
+    ))
 }
 
 fn tree_program(
