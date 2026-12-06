@@ -281,9 +281,7 @@ pub(super) fn candidates_with(
                     )?,
                     ..Candidate::default()
                 });
-                if !prefix
-                    && let Some((stem, _)) = date_layout::split_ascii_extension(&value)
-                {
+                if !prefix && let Some((stem, _)) = date_layout::split_ascii_extension(&value) {
                     result.push(Candidate {
                         unit: empty_title.clone(),
                         owner: string_predicate(

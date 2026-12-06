@@ -1909,12 +1909,7 @@ fn prepare_location_steps(
     Ok((selection, steps))
 }
 
-fn dir_property_range(
-    path: &[String],
-    dir: &str,
-    after: &str,
-    inclusive: bool,
-) -> ItemPredicate {
+fn dir_property_range(path: &[String], dir: &str, after: &str, inclusive: bool) -> ItemPredicate {
     use crate::library::{ItemFilter, ItemPropertyFilter, ItemPropertyOperator, ItemScalar};
     let mut properties = Vec::new();
     if dir.is_empty() {

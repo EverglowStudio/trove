@@ -557,8 +557,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
             }
             executed.into_iter().map(|item| item.entry).collect()
         } else {
-            let mut entries: Vec<ViewEntry> =
-                executed.into_iter().map(|item| item.entry).collect();
+            let mut entries: Vec<ViewEntry> = executed.into_iter().map(|item| item.entry).collect();
             if !matches!(
                 &node.operation,
                 Operation::Group {
@@ -628,8 +627,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
             }
             executed.into_iter().map(|item| item.entry).collect()
         } else {
-            let mut entries: Vec<ViewEntry> =
-                executed.into_iter().map(|item| item.entry).collect();
+            let mut entries: Vec<ViewEntry> = executed.into_iter().map(|item| item.entry).collect();
             let mut bases = BTreeMap::<String, Vec<usize>>::new();
             for (index, entry) in entries.iter().enumerate() {
                 let (base, _) = readable_names::parse(&entry.name)?;
@@ -1135,13 +1133,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 plan.definition.providers.clone(),
             )
             .await?;
-        let entries = location_entries(
-            rows,
-            directory,
-            node,
-            name,
-            &plan.definition.providers,
-        )?;
+        let entries = location_entries(rows, directory, node, name, &plan.definition.providers)?;
         number_entries(entries, base)
     }
 
@@ -1444,7 +1436,13 @@ impl<'a, R: ViewRead> Views<'a, R> {
         selection: &Selection,
         name: &names::NameTemplate,
         ids: Vec<String>,
-    ) -> Result<(BTreeMap<String, names::NameFacts>, BTreeMap<String, Option<i64>>), ConnectError> {
+    ) -> Result<
+        (
+            BTreeMap<String, names::NameFacts>,
+            BTreeMap<String, Option<i64>>,
+        ),
+        ConnectError,
+    > {
         let owners = ids
             .iter()
             .cloned()
@@ -1534,11 +1532,9 @@ impl<'a, R: ViewRead> Views<'a, R> {
         rows.into_iter()
             .map(|row| {
                 let (label, mtime_ns, escaped) = match (key, &row.key) {
-                    (_, GroupValue::Date { key: date_key }) => (
-                        row.title,
-                        date_layout::calendar_mtime_ns(*date_key),
-                        false,
-                    ),
+                    (_, GroupValue::Date { key: date_key }) => {
+                        (row.title, date_layout::calendar_mtime_ns(*date_key), false)
+                    }
                     (Grouping::NamedRelation { name, .. }, GroupValue::Item { id }) => {
                         let mut naming = facts.remove(id).ok_or_else(plan::stale)?;
                         let mtime = work_mtimes.get(id).copied().flatten();
@@ -1937,8 +1933,8 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         page.entries,
                     )
                     .await?;
-                let escaped =
-                    !date_layout::is_date_work_template(name) && !date_layout::is_date_flat_template(name);
+                let escaped = !date_layout::is_date_work_template(name)
+                    && !date_layout::is_date_flat_template(name);
                 Ok((
                     entries
                         .into_iter()
@@ -2579,9 +2575,7 @@ impl<R: ViewRead> Views<'_, R> {
             };
 
             // Merge presentation facts: Work collection -> Artifact -> Edge override.
-            let mut presentation = work_facts
-                .map(|f| f.presentation)
-                .unwrap_or_default();
+            let mut presentation = work_facts.map(|f| f.presentation).unwrap_or_default();
             if let Some(art) = art_facts.map(|f| f.presentation) {
                 if art.original_name.is_some() {
                     presentation.original_name = art.original_name;
@@ -2908,11 +2902,7 @@ fn directory_entry(key: DirectoryKey, name: String) -> ViewEntry {
     directory_entry_with_mtime(key, name, None)
 }
 
-fn directory_entry_with_mtime(
-    key: DirectoryKey,
-    name: String,
-    mtime_ns: Option<i64>,
-) -> ViewEntry {
+fn directory_entry_with_mtime(key: DirectoryKey, name: String, mtime_ns: Option<i64>) -> ViewEntry {
     ViewEntry {
         identity: EntryIdentity::Directory { key: key.clone() },
         target: ViewTarget::Directory { key },
@@ -2924,10 +2914,14 @@ fn directory_entry_with_mtime(
 }
 
 fn inherited_calendar_mtime(directory: &DirectoryKey) -> Option<i64> {
-    directory.groups.iter().rev().find_map(|group| match group.value {
-        GroupValue::Date { key } => date_layout::calendar_mtime_ns(key),
-        _ => None,
-    })
+    directory
+        .groups
+        .iter()
+        .rev()
+        .find_map(|group| match group.value {
+            GroupValue::Date { key } => date_layout::calendar_mtime_ns(key),
+            _ => None,
+        })
 }
 pub(crate) fn digest(value: &impl Serialize) -> Result<String, ConnectError> {
     Ok(

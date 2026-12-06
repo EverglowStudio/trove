@@ -408,10 +408,8 @@ impl Catalog<'_> {
                 let revision = Value::from(default_revision_counter());
                 let set_source_provider = !item.properties.contains_key(SOURCE_PROVIDER);
                 if set_source_provider {
-                    item.properties.insert(
-                        SOURCE_PROVIDER.into(),
-                        properties[SOURCE_PROVIDER].clone(),
-                    );
+                    item.properties
+                        .insert(SOURCE_PROVIDER.into(), properties[SOURCE_PROVIDER].clone());
                 }
                 item.properties
                     .insert(SUBSCRIPTION_CONFIG_PROPERTY.into(), config.clone());

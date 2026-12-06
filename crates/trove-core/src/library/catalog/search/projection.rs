@@ -691,7 +691,12 @@ impl Occurrences {
             .await?;
         let artifact_ids = targets(&bindings);
         let works = reader
-            .related(&artifact_ids, WORK_ARTIFACT_RELATION, Incoming, &[WORK_TYPE])
+            .related(
+                &artifact_ids,
+                WORK_ARTIFACT_RELATION,
+                Incoming,
+                &[WORK_TYPE],
+            )
             .await?;
         let locations = reader
             .related(

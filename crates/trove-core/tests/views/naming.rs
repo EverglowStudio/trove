@@ -104,12 +104,7 @@ async fn saved_members_fixture() {
             .apply(
                 format!("member-{id}"),
                 None,
-                vec![item(
-                    file,
-                    properties,
-                    vec![ARTIFACT_TYPE.into()],
-                    "media",
-                )],
+                vec![item(file, properties, vec![ARTIFACT_TYPE.into()], "media")],
             )
             .await
             .unwrap()

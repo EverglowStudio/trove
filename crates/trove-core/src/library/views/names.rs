@@ -44,7 +44,9 @@ fn is_space_separator(value: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NameToken {
-    Literal { value: String },
+    Literal {
+        value: String,
+    },
     Title,
     Creator,
     DateCreator,
@@ -439,10 +441,13 @@ pub fn resolved_extension(facts: &NameFacts) -> Option<String> {
         .as_deref()
         .and_then(date_layout::split_ascii_extension)
         .map(|(_, ext)| ext.to_ascii_lowercase());
-    let mime_raw = facts
-        .mime
-        .as_deref()
-        .map(|raw| raw.split(';').next().unwrap_or(raw).trim().to_ascii_lowercase());
+    let mime_raw = facts.mime.as_deref().map(|raw| {
+        raw.split(';')
+            .next()
+            .unwrap_or(raw)
+            .trim()
+            .to_ascii_lowercase()
+    });
     let mime_ext = mime_raw.as_deref().and_then(mime_to_extension);
 
     match (original_ext, mime_raw.as_deref(), mime_ext) {
@@ -521,10 +526,7 @@ fn same_media_family(ext: &str, mime: &str) -> bool {
             "mp4" | "m4v" | "mkv" | "webm" | "mov" | "avi" | "mpeg" | "mpg" | "ts" | "wmv" | "flv"
         )
     } else if mime.starts_with("audio/") {
-        matches!(
-            ext,
-            "mp3" | "m4a" | "wav" | "flac" | "ogg" | "opus" | "aac"
-        )
+        matches!(ext, "mp3" | "m4a" | "wav" | "flac" | "ogg" | "opus" | "aac")
     } else {
         false
     }

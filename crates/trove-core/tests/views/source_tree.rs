@@ -60,7 +60,10 @@ async fn native_location_tree_fixture() {
             "leaf.jpg",
             [
                 (SOURCE_PROVIDER.into(), serde_json::json!("local")),
-                (SOURCE_PARENT_DIR.into(), serde_json::json!("organized/2026")),
+                (
+                    SOURCE_PARENT_DIR.into(),
+                    serde_json::json!("organized/2026"),
+                ),
                 (
                     SOURCE_REL_PATH.into(),
                     serde_json::json!("organized/2026/leaf.jpg"),
@@ -74,7 +77,10 @@ async fn native_location_tree_fixture() {
             "leaf.jpg",
             [
                 (SOURCE_PROVIDER.into(), serde_json::json!("local")),
-                (SOURCE_PARENT_DIR.into(), serde_json::json!("organized/2026")),
+                (
+                    SOURCE_PARENT_DIR.into(),
+                    serde_json::json!("organized/2026"),
+                ),
                 (
                     SOURCE_REL_PATH.into(),
                     serde_json::json!("organized/2026/leaf.jpg"),
@@ -307,7 +313,8 @@ async fn native_location_tree_fixture() {
 }
 
 #[tokio::test]
-async fn native_supports_all_seven_layouts_unknown_providers_partitioned_refresh_and_ext_isolation() {
+async fn native_supports_all_seven_layouts_unknown_providers_partitioned_refresh_and_ext_isolation()
+{
     boxed_fixture(all_native_layouts_fixture).await;
 }
 
@@ -439,7 +446,12 @@ async fn all_native_layouts_fixture() {
 
     let mut records = vec![
         composite::file(),
-        item("Alice", ItemProperties::new(), vec![AUTHOR_TYPE.into()], "alice"),
+        item(
+            "Alice",
+            ItemProperties::new(),
+            vec![AUTHOR_TYPE.into()],
+            "alice",
+        ),
         item(
             "Main Channel",
             ItemProperties::new(),
@@ -447,28 +459,108 @@ async fn all_native_layouts_fixture() {
             "channel",
         ),
         // 1. CreatorWorks
-        item("Sketchbook", work_props("p_works", "2026-04-10T10:00:00+08:00"), vec![WORK_TYPE.into()], "w_works"),
-        item("a", art_props("p_works", MediaKind::Image), vec![ARTIFACT_TYPE.into()], "a_works"),
+        item(
+            "Sketchbook",
+            work_props("p_works", "2026-04-10T10:00:00+08:00"),
+            vec![WORK_TYPE.into()],
+            "w_works",
+        ),
+        item(
+            "a",
+            art_props("p_works", MediaKind::Image),
+            vec![ARTIFACT_TYPE.into()],
+            "a_works",
+        ),
         // 2. CreatorMediaHybrid: one pure-video work (flat) + one image work (folder)
-        item("Solo Clip", work_props("p_hybrid", "2026-04-11T10:00:00+08:00"), vec![WORK_TYPE.into()], "w_hyb_vid"),
-        item("a", art_props("p_hybrid", MediaKind::Video), vec![ARTIFACT_TYPE.into()], "a_hyb_vid"),
-        item("Photo Set", work_props("p_hybrid", "2026-04-12T10:00:00+08:00"), vec![WORK_TYPE.into()], "w_hyb_img"),
-        item("a", art_props("p_hybrid", MediaKind::Image), vec![ARTIFACT_TYPE.into()], "a_hyb_img"),
+        item(
+            "Solo Clip",
+            work_props("p_hybrid", "2026-04-11T10:00:00+08:00"),
+            vec![WORK_TYPE.into()],
+            "w_hyb_vid",
+        ),
+        item(
+            "a",
+            art_props("p_hybrid", MediaKind::Video),
+            vec![ARTIFACT_TYPE.into()],
+            "a_hyb_vid",
+        ),
+        item(
+            "Photo Set",
+            work_props("p_hybrid", "2026-04-12T10:00:00+08:00"),
+            vec![WORK_TYPE.into()],
+            "w_hyb_img",
+        ),
+        item(
+            "a",
+            art_props("p_hybrid", MediaKind::Image),
+            vec![ARTIFACT_TYPE.into()],
+            "a_hyb_img",
+        ),
         // 3. CreatorFlat
-        item("Flat Reel", work_props("p_cflat", "2026-04-13T10:00:00+08:00"), vec![WORK_TYPE.into()], "w_cflat"),
-        item("a", art_props("p_cflat", MediaKind::Video), vec![ARTIFACT_TYPE.into()], "a_cflat"),
+        item(
+            "Flat Reel",
+            work_props("p_cflat", "2026-04-13T10:00:00+08:00"),
+            vec![WORK_TYPE.into()],
+            "w_cflat",
+        ),
+        item(
+            "a",
+            art_props("p_cflat", MediaKind::Video),
+            vec![ARTIFACT_TYPE.into()],
+            "a_cflat",
+        ),
         // 4. ChannelDateFlat
-        item("Broadcast", work_props("p_chan", "2026-04-14T10:00:00+08:00"), vec![WORK_TYPE.into()], "w_chan"),
-        item("a", art_props("p_chan", MediaKind::Video), vec![ARTIFACT_TYPE.into()], "a_chan"),
+        item(
+            "Broadcast",
+            work_props("p_chan", "2026-04-14T10:00:00+08:00"),
+            vec![WORK_TYPE.into()],
+            "w_chan",
+        ),
+        item(
+            "a",
+            art_props("p_chan", MediaKind::Video),
+            vec![ARTIFACT_TYPE.into()],
+            "a_chan",
+        ),
         // 5. YearFlat
-        item("Annual Movie", work_props("p_year", "2025-07-04T10:00:00+08:00"), vec![WORK_TYPE.into()], "w_year"),
-        item("a", art_props("p_year", MediaKind::Video), vec![ARTIFACT_TYPE.into()], "a_year"),
+        item(
+            "Annual Movie",
+            work_props("p_year", "2025-07-04T10:00:00+08:00"),
+            vec![WORK_TYPE.into()],
+            "w_year",
+        ),
+        item(
+            "a",
+            art_props("p_year", MediaKind::Video),
+            vec![ARTIFACT_TYPE.into()],
+            "a_year",
+        ),
         // 6. FlatWorks
-        item("Standalone", work_props("p_flat", "2026-04-15T10:00:00+08:00"), vec![WORK_TYPE.into()], "w_flat"),
-        item("a", art_props("p_flat", MediaKind::Video), vec![ARTIFACT_TYPE.into()], "a_flat"),
+        item(
+            "Standalone",
+            work_props("p_flat", "2026-04-15T10:00:00+08:00"),
+            vec![WORK_TYPE.into()],
+            "w_flat",
+        ),
+        item(
+            "a",
+            art_props("p_flat", MediaKind::Video),
+            vec![ARTIFACT_TYPE.into()],
+            "a_flat",
+        ),
         // 7. Unknown provider auto-grouped by trove:source_provider (NOT dumped into "other")
-        item("Mystery Clip", work_props("custom_feed", "2026-04-16T10:00:00+08:00"), vec![WORK_TYPE.into()], "w_unk"),
-        item("a", art_props("custom_feed", MediaKind::Video), vec![ARTIFACT_TYPE.into()], "a_unk"),
+        item(
+            "Mystery Clip",
+            work_props("custom_feed", "2026-04-16T10:00:00+08:00"),
+            vec![WORK_TYPE.into()],
+            "w_unk",
+        ),
+        item(
+            "a",
+            art_props("custom_feed", MediaKind::Video),
+            vec![ARTIFACT_TYPE.into()],
+            "a_unk",
+        ),
     ];
     let ids = library
         .apply("records".into(), None, std::mem::take(&mut records))
@@ -480,27 +572,153 @@ async fn all_native_layouts_fixture() {
         .into_iter()
         .collect::<ItemProperties>();
     let links = vec![
-        link("aw1", &ids["alice"], &ids["w_works"], AUTHORED_RELATION, creator_edge.clone()),
-        link("aw2", &ids["alice"], &ids["w_hyb_vid"], AUTHORED_RELATION, creator_edge.clone()),
-        link("aw3", &ids["alice"], &ids["w_hyb_img"], AUTHORED_RELATION, creator_edge.clone()),
-        link("aw4", &ids["alice"], &ids["w_cflat"], AUTHORED_RELATION, creator_edge),
-        link("cw1", &ids["channel"], &ids["w_chan"], IN_COLLECTION_RELATION, ItemProperties::new()),
-        link("wa1", &ids["w_works"], &ids["a_works"], presets::ARTIFACT_RELATION, ItemProperties::new()),
-        link("wa2", &ids["w_hyb_vid"], &ids["a_hyb_vid"], presets::ARTIFACT_RELATION, ItemProperties::new()),
-        link("wa3", &ids["w_hyb_img"], &ids["a_hyb_img"], presets::ARTIFACT_RELATION, ItemProperties::new()),
-        link("wa4", &ids["w_cflat"], &ids["a_cflat"], presets::ARTIFACT_RELATION, ItemProperties::new()),
-        link("wa5", &ids["w_chan"], &ids["a_chan"], presets::ARTIFACT_RELATION, ItemProperties::new()),
-        link("wa6", &ids["w_year"], &ids["a_year"], presets::ARTIFACT_RELATION, ItemProperties::new()),
-        link("wa7", &ids["w_flat"], &ids["a_flat"], presets::ARTIFACT_RELATION, ItemProperties::new()),
-        link("wa8", &ids["w_unk"], &ids["a_unk"], presets::ARTIFACT_RELATION, ItemProperties::new()),
-        link("rf1", &ids["a_works"], &ids["file"], presets::FILE_RELATION, rep_props("p_works", MediaKind::Image, "image/jpeg", "p1.jpg")),
-        link("rf2", &ids["a_hyb_vid"], &ids["file"], presets::FILE_RELATION, rep_props("p_hybrid", MediaKind::Video, "video/mp4", "solo.mp4")),
-        link("rf3", &ids["a_hyb_img"], &ids["file"], presets::FILE_RELATION, rep_props("p_hybrid", MediaKind::Image, "image/png", "photo.png")),
-        link("rf4", &ids["a_cflat"], &ids["file"], presets::FILE_RELATION, rep_props("p_cflat", MediaKind::Video, "video/mp4", "reel.mp4")),
-        link("rf5", &ids["a_chan"], &ids["file"], presets::FILE_RELATION, rep_props("p_chan", MediaKind::Video, "video/mp4", "msg.mp4")),
-        link("rf6", &ids["a_year"], &ids["file"], presets::FILE_RELATION, rep_props("p_year", MediaKind::Video, "video/mp4", "movie.mp4")),
-        link("rf7", &ids["a_flat"], &ids["file"], presets::FILE_RELATION, rep_props("p_flat", MediaKind::Video, "video/mp4", "one.mp4")),
-        link("rf8", &ids["a_unk"], &ids["file"], presets::FILE_RELATION, rep_props("custom_feed", MediaKind::Video, "video/mp4", "unk.mp4")),
+        link(
+            "aw1",
+            &ids["alice"],
+            &ids["w_works"],
+            AUTHORED_RELATION,
+            creator_edge.clone(),
+        ),
+        link(
+            "aw2",
+            &ids["alice"],
+            &ids["w_hyb_vid"],
+            AUTHORED_RELATION,
+            creator_edge.clone(),
+        ),
+        link(
+            "aw3",
+            &ids["alice"],
+            &ids["w_hyb_img"],
+            AUTHORED_RELATION,
+            creator_edge.clone(),
+        ),
+        link(
+            "aw4",
+            &ids["alice"],
+            &ids["w_cflat"],
+            AUTHORED_RELATION,
+            creator_edge,
+        ),
+        link(
+            "cw1",
+            &ids["channel"],
+            &ids["w_chan"],
+            IN_COLLECTION_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "wa1",
+            &ids["w_works"],
+            &ids["a_works"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "wa2",
+            &ids["w_hyb_vid"],
+            &ids["a_hyb_vid"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "wa3",
+            &ids["w_hyb_img"],
+            &ids["a_hyb_img"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "wa4",
+            &ids["w_cflat"],
+            &ids["a_cflat"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "wa5",
+            &ids["w_chan"],
+            &ids["a_chan"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "wa6",
+            &ids["w_year"],
+            &ids["a_year"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "wa7",
+            &ids["w_flat"],
+            &ids["a_flat"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "wa8",
+            &ids["w_unk"],
+            &ids["a_unk"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "rf1",
+            &ids["a_works"],
+            &ids["file"],
+            presets::FILE_RELATION,
+            rep_props("p_works", MediaKind::Image, "image/jpeg", "p1.jpg"),
+        ),
+        link(
+            "rf2",
+            &ids["a_hyb_vid"],
+            &ids["file"],
+            presets::FILE_RELATION,
+            rep_props("p_hybrid", MediaKind::Video, "video/mp4", "solo.mp4"),
+        ),
+        link(
+            "rf3",
+            &ids["a_hyb_img"],
+            &ids["file"],
+            presets::FILE_RELATION,
+            rep_props("p_hybrid", MediaKind::Image, "image/png", "photo.png"),
+        ),
+        link(
+            "rf4",
+            &ids["a_cflat"],
+            &ids["file"],
+            presets::FILE_RELATION,
+            rep_props("p_cflat", MediaKind::Video, "video/mp4", "reel.mp4"),
+        ),
+        link(
+            "rf5",
+            &ids["a_chan"],
+            &ids["file"],
+            presets::FILE_RELATION,
+            rep_props("p_chan", MediaKind::Video, "video/mp4", "msg.mp4"),
+        ),
+        link(
+            "rf6",
+            &ids["a_year"],
+            &ids["file"],
+            presets::FILE_RELATION,
+            rep_props("p_year", MediaKind::Video, "video/mp4", "movie.mp4"),
+        ),
+        link(
+            "rf7",
+            &ids["a_flat"],
+            &ids["file"],
+            presets::FILE_RELATION,
+            rep_props("p_flat", MediaKind::Video, "video/mp4", "one.mp4"),
+        ),
+        link(
+            "rf8",
+            &ids["a_unk"],
+            &ids["file"],
+            presets::FILE_RELATION,
+            rep_props("custom_feed", MediaKind::Video, "video/mp4", "unk.mp4"),
+        ),
     ];
     library.apply("links".into(), None, links).await.unwrap();
 
@@ -517,56 +735,129 @@ async fn all_native_layouts_fixture() {
 
     // Root contains configured providers + built-in "local" + auto-grouped "custom_feed" (never "other").
     let root_entries = page(&views, &plan, plan.root.clone(), String::new(), 128).await;
-    let root_names: BTreeSet<&str> = root_entries.entries.iter().map(|e| e.name.as_str()).collect();
+    let root_names: BTreeSet<&str> = root_entries
+        .entries
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
     assert!(root_names.contains("local"));
     assert!(root_names.contains("custom_feed"));
     assert!(!root_names.contains("other"));
 
     // Verify CreatorMediaHybrid: under Alice, Photo Set is a directory AND Solo Clip is a flat file!
-    let p_hybrid = directory(root_entries.entries.iter().find(|e| e.name == "p_hybrid").unwrap());
+    let p_hybrid = directory(
+        root_entries
+            .entries
+            .iter()
+            .find(|e| e.name == "p_hybrid")
+            .unwrap(),
+    );
     let alice_entry = readable::lookup(&views, &plan, p_hybrid, "Alice").await;
     assert!(alice_entry.mtime_ns.is_some());
     let hybrid_items = page(&views, &plan, directory(&alice_entry), String::new(), 128).await;
     assert_eq!(hybrid_items.entries.len(), 2);
-    assert!(hybrid_items.entries.iter().any(|e| matches!(e.target, ViewTarget::Directory { .. }) && e.name.contains("Photo Set")));
-    assert!(hybrid_items.entries.iter().any(|e| matches!(e.target, ViewTarget::File { .. }) && e.name.ends_with(".mp4")));
+    assert!(
+        hybrid_items
+            .entries
+            .iter()
+            .any(|e| matches!(e.target, ViewTarget::Directory { .. })
+                && e.name.contains("Photo Set"))
+    );
+    assert!(
+        hybrid_items
+            .entries
+            .iter()
+            .any(|e| matches!(e.target, ViewTarget::File { .. }) && e.name.ends_with(".mp4"))
+    );
 
     // Verify CreatorFlat: under Alice, Flat Reel is a flat file.
-    let p_cflat = directory(root_entries.entries.iter().find(|e| e.name == "p_cflat").unwrap());
+    let p_cflat = directory(
+        root_entries
+            .entries
+            .iter()
+            .find(|e| e.name == "p_cflat")
+            .unwrap(),
+    );
     let cflat_alice = readable::lookup(&views, &plan, p_cflat, "Alice").await;
     let cflat_files = page(&views, &plan, directory(&cflat_alice), String::new(), 128).await;
     assert_eq!(cflat_files.entries.len(), 1);
-    assert!(matches!(cflat_files.entries[0].target, ViewTarget::File { .. }));
+    assert!(matches!(
+        cflat_files.entries[0].target,
+        ViewTarget::File { .. }
+    ));
 
     // Verify ChannelDateFlat: Main Channel -> 2026-04-14 -> flat file.
-    let p_chan = directory(root_entries.entries.iter().find(|e| e.name == "p_chan").unwrap());
+    let p_chan = directory(
+        root_entries
+            .entries
+            .iter()
+            .find(|e| e.name == "p_chan")
+            .unwrap(),
+    );
     let chan = readable::lookup(&views, &plan, p_chan, "Main Channel").await;
     let day = readable::lookup(&views, &plan, directory(&chan), "2026-04-14").await;
     assert!(day.mtime_ns.is_some());
     let chan_files = page(&views, &plan, directory(&day), String::new(), 128).await;
     assert_eq!(chan_files.entries.len(), 1);
-    assert!(matches!(chan_files.entries[0].target, ViewTarget::File { .. }));
+    assert!(matches!(
+        chan_files.entries[0].target,
+        ViewTarget::File { .. }
+    ));
 
     // Verify YearFlat: 2025 -> flat file.
-    let p_year = directory(root_entries.entries.iter().find(|e| e.name == "p_year").unwrap());
+    let p_year = directory(
+        root_entries
+            .entries
+            .iter()
+            .find(|e| e.name == "p_year")
+            .unwrap(),
+    );
     let y2025 = readable::lookup(&views, &plan, p_year, "2025").await;
     assert!(y2025.mtime_ns.is_some());
     let year_files = page(&views, &plan, directory(&y2025), String::new(), 128).await;
     assert_eq!(year_files.entries.len(), 1);
-    assert!(matches!(year_files.entries[0].target, ViewTarget::File { .. }));
+    assert!(matches!(
+        year_files.entries[0].target,
+        ViewTarget::File { .. }
+    ));
 
     // Verify FlatWorks: Standalone is directly a Work directory under p_flat (no creator level).
-    let p_flat = directory(root_entries.entries.iter().find(|e| e.name == "p_flat").unwrap());
+    let p_flat = directory(
+        root_entries
+            .entries
+            .iter()
+            .find(|e| e.name == "p_flat")
+            .unwrap(),
+    );
     let flat_works = page(&views, &plan, p_flat, String::new(), 128).await;
     assert_eq!(flat_works.entries.len(), 1);
-    assert!(matches!(flat_works.entries[0].target, ViewTarget::Directory { .. }));
+    assert!(matches!(
+        flat_works.entries[0].target,
+        ViewTarget::Directory { .. }
+    ));
     assert!(flat_works.entries[0].name.contains("Standalone"));
-    let flat_work_files = page(&views, &plan, directory(&flat_works.entries[0]), String::new(), 128).await;
+    let flat_work_files = page(
+        &views,
+        &plan,
+        directory(&flat_works.entries[0]),
+        String::new(),
+        128,
+    )
+    .await;
     assert_eq!(flat_work_files.entries.len(), 1);
-    assert!(matches!(flat_work_files.entries[0].target, ViewTarget::File { .. }));
+    assert!(matches!(
+        flat_work_files.entries[0].target,
+        ViewTarget::File { .. }
+    ));
 
     // Verify unknown provider "custom_feed" auto-groups cleanly.
-    let custom = directory(root_entries.entries.iter().find(|e| e.name == "custom_feed").unwrap());
+    let custom = directory(
+        root_entries
+            .entries
+            .iter()
+            .find(|e| e.name == "custom_feed")
+            .unwrap(),
+    );
     let custom_works = page(&views, &plan, custom, String::new(), 128).await;
     assert_eq!(custom_works.entries.len(), 1);
     assert!(custom_works.entries[0].name.contains("Mystery Clip"));

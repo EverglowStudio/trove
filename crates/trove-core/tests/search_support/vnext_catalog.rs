@@ -70,8 +70,20 @@ impl Fixture {
                         Some("vnext-work-1"),
                         Default::default(),
                     ),
-                    record("member", ARTIFACT_TYPE, "Primary member", None, Default::default()),
-                    record("sibling", ARTIFACT_TYPE, "Sibling member", None, Default::default()),
+                    record(
+                        "member",
+                        ARTIFACT_TYPE,
+                        "Primary member",
+                        None,
+                        Default::default(),
+                    ),
+                    record(
+                        "sibling",
+                        ARTIFACT_TYPE,
+                        "Sibling member",
+                        None,
+                        Default::default(),
+                    ),
                     record(
                         "location",
                         SOURCE_LOCATION_TYPE,
@@ -228,7 +240,10 @@ impl Fixture {
         assert_eq!(loc_hit.total, 1);
         assert_eq!(loc_hit.hits[0].item_id, self.file);
         assert_eq!(loc_hit.hits[0].snippet, "lantern-harbor.jpg");
-        let path_hit = catalog.search(request("albums spring lantern")).await.unwrap();
+        let path_hit = catalog
+            .search(request("albums spring lantern"))
+            .await
+            .unwrap();
         assert_eq!(path_hit.total, 1);
         assert_eq!(path_hit.hits[0].item_id, self.file);
         assert_eq!(path_hit.hits[0].snippet, LOC_PATH);
@@ -255,11 +270,19 @@ impl Fixture {
             .await
             .unwrap();
         assert_eq!(
-            catalog.search(request("lantern harbor")).await.unwrap().total,
+            catalog
+                .search(request("lantern harbor"))
+                .await
+                .unwrap()
+                .total,
             0
         );
         assert_eq!(
-            catalog.search(request("vintage camera")).await.unwrap().total,
+            catalog
+                .search(request("vintage camera"))
+                .await
+                .unwrap()
+                .total,
             0
         );
         let sibling = catalog.search(request("shared aurora")).await.unwrap();
@@ -276,7 +299,11 @@ impl Fixture {
         assert_eq!(after_reopen.total, 1);
         assert_eq!(after_reopen.hits[0].item_id, self.work);
         assert_eq!(
-            catalog.search(request("lantern harbor")).await.unwrap().total,
+            catalog
+                .search(request("lantern harbor"))
+                .await
+                .unwrap()
+                .total,
             0
         );
 
@@ -296,21 +323,37 @@ impl Fixture {
             .await
             .unwrap();
         assert_eq!(
-            catalog.search(request("lantern harbor")).await.unwrap().total,
+            catalog
+                .search(request("lantern harbor"))
+                .await
+                .unwrap()
+                .total,
             1
         );
         assert_eq!(
-            catalog.search(request("vintage camera")).await.unwrap().total,
+            catalog
+                .search(request("vintage camera"))
+                .await
+                .unwrap()
+                .total,
             1
         );
         catalog.rebuild_search().await.unwrap();
         assert_eq!(catalog.search(request("solstice")).await.unwrap().total, 1);
         assert_eq!(
-            catalog.search(request("lantern harbor")).await.unwrap().total,
+            catalog
+                .search(request("lantern harbor"))
+                .await
+                .unwrap()
+                .total,
             1
         );
         assert_eq!(
-            catalog.search(request("vintage camera")).await.unwrap().total,
+            catalog
+                .search(request("vintage camera"))
+                .await
+                .unwrap()
+                .total,
             1
         );
     }

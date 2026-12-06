@@ -506,10 +506,38 @@ mod tests {
     #[test]
     fn reserves_literal_parenthesized_name_and_orders_by_import_artifact_variant() {
         let mut entries = [
-            file_entry("b-late", "lc.org [26-03-14 12.00] clip.jpg", 2000, "art-1", "original", false),
-            file_entry("b-early-resized", "lc.org [26-03-14 12.00] clip.jpg", 1000, "art-1", "resized", false),
-            file_entry("b-early-orig", "lc.org [26-03-14 12.00] clip.jpg", 1000, "art-1", "original", false),
-            file_entry("b-literal", "lc.org [26-03-14 12.00] clip (2).jpg", 3000, "art-9", "original", false),
+            file_entry(
+                "b-late",
+                "lc.org [26-03-14 12.00] clip.jpg",
+                2000,
+                "art-1",
+                "original",
+                false,
+            ),
+            file_entry(
+                "b-early-resized",
+                "lc.org [26-03-14 12.00] clip.jpg",
+                1000,
+                "art-1",
+                "resized",
+                false,
+            ),
+            file_entry(
+                "b-early-orig",
+                "lc.org [26-03-14 12.00] clip.jpg",
+                1000,
+                "art-1",
+                "original",
+                false,
+            ),
+            file_entry(
+                "b-literal",
+                "lc.org [26-03-14 12.00] clip (2).jpg",
+                3000,
+                "art-9",
+                "original",
+                false,
+            ),
         ];
         assign_materialized(&mut entries).unwrap();
         let names: Vec<_> = entries.into_iter().map(|e| e.entry.name).collect();
@@ -553,6 +581,9 @@ mod tests {
         let mut entries = [make_dir("w2", 200), make_dir("w1", 100)];
         assign_materialized(&mut entries).unwrap();
         assert_eq!(entries[1].entry.name, "px.artist [26-03-14 12.30] title");
-        assert_eq!(entries[0].entry.name, "px.artist [26-03-14 12.30] title (2)");
+        assert_eq!(
+            entries[0].entry.name,
+            "px.artist [26-03-14 12.30] title (2)"
+        );
     }
 }

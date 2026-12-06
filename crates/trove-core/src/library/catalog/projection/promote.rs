@@ -69,7 +69,10 @@ impl Catalog<'_> {
             });
         }
 
-        let source_artifact = self.library.get(request.source_artifact_id.to_owned()).await?;
+        let source_artifact = self
+            .library
+            .get(request.source_artifact_id.to_owned())
+            .await?;
         if !source_artifact.summary.alive
             || source_artifact.summary.kind != ItemContentKind::Metadata
             || !source_artifact
@@ -106,7 +109,8 @@ impl Catalog<'_> {
             _ => None,
         };
         let source_work_tags = if let Some(work) = &source_work {
-            self.children_all(&work.summary.id, WORK_TAG_RELATION).await?
+            self.children_all(&work.summary.id, WORK_TAG_RELATION)
+                .await?
         } else {
             Vec::new()
         };
@@ -207,11 +211,7 @@ impl Catalog<'_> {
                 if edge_is_preferred(edge) {
                     target_has_preferred = true;
                 }
-                let file_sig = entry
-                    .item
-                    .file
-                    .as_ref()
-                    .map(|f| (f.hash.clone(), f.size));
+                let file_sig = entry.item.file.as_ref().map(|f| (f.hash.clone(), f.size));
                 target_by_variant.insert(edge_variant_key(edge).to_owned(), file_sig);
             }
 
@@ -222,11 +222,7 @@ impl Catalog<'_> {
                     continue;
                 };
                 let variant = edge_variant_key(edge);
-                let src_sig = entry
-                    .item
-                    .file
-                    .as_ref()
-                    .map(|f| (f.hash.clone(), f.size));
+                let src_sig = entry.item.file.as_ref().map(|f| (f.hash.clone(), f.size));
                 if let Some(existing_sig) = target_by_variant.get(variant) {
                     if *existing_sig != src_sig {
                         return Ok(PromotionOutcome::Conflict {
@@ -289,11 +285,7 @@ impl Catalog<'_> {
             }
 
             // Merge user curation (rating100, user_note, tags) without overwriting existing values.
-            carry_curation_properties(
-                &source_artifact,
-                &target_artifact,
-                &mut mutations,
-            );
+            carry_curation_properties(&source_artifact, &target_artifact, &mut mutations);
             if let Some(src_work) = &source_work {
                 carry_curation_properties(src_work, &target_work, &mut mutations);
             }

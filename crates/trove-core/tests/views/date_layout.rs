@@ -132,7 +132,12 @@ async fn create_works(
         })
         .unwrap();
         mutations.push(item(&title, work_props, vec![WORK_TYPE.into()], &work_temp));
-        mutations.push(item(&art_temp, art_props, vec![ARTIFACT_TYPE.into()], &art_temp));
+        mutations.push(item(
+            &art_temp,
+            art_props,
+            vec![ARTIFACT_TYPE.into()],
+            &art_temp,
+        ));
         mutations.push(ItemMutation::Link {
             temp_id: format!("{work_temp}:creator"),
             parent: ItemRef::Id(ids["creator"].clone()),
@@ -268,10 +273,7 @@ fn compiled_plan_digest_includes_renderer_version_and_is_invariant_to_provider_o
     let mut def_b = def_a.clone();
     def_b.providers = providers;
 
-    let matching = presets::registry()
-        .unwrap()
-        .compile(&def_a.query)
-        .unwrap();
+    let matching = presets::registry().unwrap().compile(&def_a.query).unwrap();
     let state = trove_core::library::views::read::ViewReadState {
         space: ItemSpaceKey {
             app_id: "trove".into(),

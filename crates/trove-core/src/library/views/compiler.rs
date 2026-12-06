@@ -437,9 +437,9 @@ impl QueryRead for ViewCompiler<'_> {
             });
         }
         self.read(move |store| {
-            Box::pin(async move {
-                versioned_read!(@stamped store, request, expected, item_properties)
-            })
+            Box::pin(
+                async move { versioned_read!(@stamped store, request, expected, item_properties) },
+            )
         })
         .await
     }

@@ -371,12 +371,24 @@ pub(crate) fn strip_leading_date<'a>(stem: &'a str, fact: Option<&TimeFact>) -> 
     let yy = year.rem_euclid(100);
     let mut patterns = Vec::with_capacity(14);
     if let Some((hour, minute)) = hour_min {
-        patterns.push(format!("[{year:04}-{month:02}-{day:02} {hour:02}.{minute:02}]"));
-        patterns.push(format!("[{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}]"));
-        patterns.push(format!("[{yy:02}-{month:02}-{day:02} {hour:02}.{minute:02}]"));
-        patterns.push(format!("[{yy:02}-{month:02}-{day:02} {hour:02}:{minute:02}]"));
-        patterns.push(format!("{year:04}-{month:02}-{day:02} {hour:02}.{minute:02}"));
-        patterns.push(format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}"));
+        patterns.push(format!(
+            "[{year:04}-{month:02}-{day:02} {hour:02}.{minute:02}]"
+        ));
+        patterns.push(format!(
+            "[{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}]"
+        ));
+        patterns.push(format!(
+            "[{yy:02}-{month:02}-{day:02} {hour:02}.{minute:02}]"
+        ));
+        patterns.push(format!(
+            "[{yy:02}-{month:02}-{day:02} {hour:02}:{minute:02}]"
+        ));
+        patterns.push(format!(
+            "{year:04}-{month:02}-{day:02} {hour:02}.{minute:02}"
+        ));
+        patterns.push(format!(
+            "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}"
+        ));
         patterns.push(format!("{yy:02}-{month:02}-{day:02} {hour:02}.{minute:02}"));
         patterns.push(format!("{yy:02}-{month:02}-{day:02} {hour:02}:{minute:02}"));
     }
@@ -400,9 +412,8 @@ pub(crate) fn strip_leading_date<'a>(stem: &'a str, fact: Option<&TimeFact>) -> 
             if !separated {
                 continue;
             }
-            let trimmed = rest.trim_start_matches(|ch: char| {
-                ch.is_whitespace() || matches!(ch, '-' | '_' | '|')
-            });
+            let trimmed = rest
+                .trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, '-' | '_' | '|'));
             if !trimmed.is_empty() {
                 return trimmed;
             }

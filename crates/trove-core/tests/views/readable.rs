@@ -116,7 +116,10 @@ fn readable_components_preserve_nfc_and_escape_raw_bytes_without_splitting_atoms
         ("a".repeat(246), format!("{}…", "a".repeat(242))),
         ("🦋".repeat(100), format!("{}…", "🦋".repeat(60))),
         ("%".repeat(100), format!("{}…", "%25".repeat(80))),
-        ("e\u{301}".repeat(100), format!("{}e…", "e%CC%81".repeat(34))),
+        (
+            "e\u{301}".repeat(100),
+            format!("{}e…", "e%CC%81".repeat(34)),
+        ),
         (
             format!("{}//", "a".repeat(241)),
             format!("{}…", "a".repeat(241)),

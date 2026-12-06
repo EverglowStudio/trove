@@ -1605,12 +1605,7 @@ async fn strict_calendar_fixture() {
                 None,
                 vec![
                     item(key, work, vec![WORK_TYPE.into()], "work"),
-                    item(
-                        "source A",
-                        artifact,
-                        vec![ARTIFACT_TYPE.into()],
-                        "artifact",
-                    ),
+                    item("source A", artifact, vec![ARTIFACT_TYPE.into()], "artifact"),
                 ],
             )
             .await
@@ -2178,12 +2173,7 @@ async fn date_type_work_names_fixture() {
                     vec![ARTIFACT_TYPE.into()],
                     "artifact",
                 ),
-                item(
-                    "video",
-                    video_props,
-                    vec![ARTIFACT_TYPE.into()],
-                    "video",
-                ),
+                item("video", video_props, vec![ARTIFACT_TYPE.into()], "video"),
                 ItemMutation::Create {
                     temp_id: "file".into(),
                     kind: ItemContentKind::File,
@@ -2360,7 +2350,14 @@ async fn date_type_work_names_fixture() {
             .iter()
             .map(|entry| entry.name.as_str())
             .collect::<BTreeSet<_>>(),
-        ["附件.zip", "data.json", "ugoira.zip", "cover.jpg", "cover (2).jpg"].into(),
+        [
+            "附件.zip",
+            "data.json",
+            "ugoira.zip",
+            "cover.jpg",
+            "cover (2).jpg"
+        ]
+        .into(),
     );
     assert!(files.entries.iter().all(|entry| matches!(&entry.identity, EntryIdentity::Representation { work, file, .. } if work == &ids["work"] && file == &ids["file"])));
     drop(views);

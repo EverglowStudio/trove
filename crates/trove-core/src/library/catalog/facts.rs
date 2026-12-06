@@ -5,7 +5,9 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use weft_core::{
     ConnectError,
-    items::{ItemMutation, ItemPropertyMutation, ItemPropertyPathSegment, ItemPropertyValue, ItemRef},
+    items::{
+        ItemMutation, ItemPropertyMutation, ItemPropertyPathSegment, ItemPropertyValue, ItemRef,
+    },
 };
 
 pub const TAG_SCOPE_REF: &str = "trove:tag_scope_ref";

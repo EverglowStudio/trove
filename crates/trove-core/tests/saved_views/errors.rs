@@ -945,11 +945,10 @@ async fn static_terminal_validation_preserves_exact_program_without_index_admiss
     };
     assert_ne!(query, query.normalized().unwrap());
     for (index, (definition, matching)) in terminal_programs(&step).into_iter().enumerate() {
-        let expected_hash = blake3::hash(
-            &serde_json::to_vec(&(RENDERER_VERSION, &definition, &matching)).unwrap(),
-        )
-        .to_hex()
-        .to_string();
+        let expected_hash =
+            blake3::hash(&serde_json::to_vec(&(RENDERER_VERSION, &definition, &matching)).unwrap())
+                .to_hex()
+                .to_string();
         let item_id = saved
             .create(
                 format!("exact-{index}"),

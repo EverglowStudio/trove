@@ -119,7 +119,12 @@ async fn fixture(library: &Library) -> BTreeMap<String, String> {
             ItemProperties::new(),
             vec![WORK_TYPE.into()],
         ),
-        item("artifact", "artifact", ItemProperties::new(), vec![ARTIFACT_TYPE.into()]),
+        item(
+            "artifact",
+            "artifact",
+            ItemProperties::new(),
+            vec![ARTIFACT_TYPE.into()],
+        ),
         item(
             "other-artifact",
             "other artifact",
@@ -275,11 +280,9 @@ fn compiled_plan_keeps_exact_validation_and_hash_without_capturing_old_head() {
     let first = ViewPlan::from_compiled(definition.clone(), matching.clone(), &state).unwrap();
     assert_eq!(
         first.generation.plan,
-        blake3::hash(
-            &serde_json::to_vec(&(RENDERER_VERSION, &definition, &matching)).unwrap()
-        )
-        .to_hex()
-        .to_string()
+        blake3::hash(&serde_json::to_vec(&(RENDERER_VERSION, &definition, &matching)).unwrap())
+            .to_hex()
+            .to_string()
     );
     let next = ViewPlan::from_compiled(
         definition.clone(),

@@ -6,7 +6,8 @@ use weft_core::files::FileStore;
 const PROVIDER: &str = "fixture.stream";
 
 #[tokio::test]
-async fn dynamic_date_names_order_collisions_cleanly_preserve_literal_suffixes_and_avoid_crdt_writes() {
+async fn dynamic_date_names_order_collisions_cleanly_preserve_literal_suffixes_and_avoid_crdt_writes()
+ {
     boxed_fixture(dynamic_date_names_fixture).await;
 }
 
