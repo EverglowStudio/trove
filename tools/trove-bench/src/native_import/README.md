@@ -1,0 +1,214 @@
+# `native_import`
+
+Site-agnostic, resumable, clustered-shard-order importer and view/performance benchmark for Trove Schema v3 libraries (SQLite or PostgreSQL).
+
+## Normalized SQLite Bundle Schema
+
+`native_import import --bundle <PATH>` opens the bundle read-only (`sqlite://<path>?mode=ro`) and expects the following normalized tables:
+
+```sql
+CREATE TABLE provider_specs (
+    provider_id TEXT PRIMARY KEY,
+    spec_json   TEXT NOT NULL
+);
+
+CREATE TABLE authors (
+    id              INTEGER PRIMARY KEY,
+    source_provider TEXT NOT NULL,
+    external_ns     TEXT NOT NULL,
+    external_val    TEXT NOT NULL,
+    title           TEXT NOT NULL,
+    aliases_json    TEXT,
+    source_url      TEXT,
+    ext_json        TEXT
+);
+
+CREATE TABLE collections (
+    id              INTEGER PRIMARY KEY,
+    source_provider TEXT NOT NULL,
+    external_ns     TEXT NOT NULL,
+    external_val    TEXT NOT NULL,
+    title           TEXT NOT NULL,
+    source_url      TEXT,
+    ext_json        TEXT
+);
+
+CREATE TABLE tags (
+    id              INTEGER PRIMARY KEY,
+    source_provider TEXT NOT NULL,
+    external_ns     TEXT NOT NULL,
+    external_val    TEXT NOT NULL,
+    title           TEXT NOT NULL,
+    translated_name TEXT,
+    ext_json        TEXT
+);
+
+CREATE TABLE works (
+    id                    INTEGER PRIMARY KEY,
+    source_provider       TEXT NOT NULL,
+    primary_author_key    TEXT,
+    external_ns           TEXT NOT NULL,
+    external_val          TEXT NOT NULL,
+    title                 TEXT NOT NULL,
+    summary               TEXT,
+    published_ms          INTEGER,
+    published_local       TEXT,
+    published_granularity TEXT,
+    source_url            TEXT,
+    source_host           TEXT,
+    ext_json              TEXT
+);
+
+CREATE TABLE work_bodies (
+    work_id      INTEGER PRIMARY KEY,
+    body_text    TEXT NOT NULL,
+    content_kind TEXT NOT NULL DEFAULT 'text'
+);
+
+CREATE TABLE artifacts (
+    id               INTEGER PRIMARY KEY,
+    work_id          INTEGER,
+    source_provider  TEXT NOT NULL,
+    import_day       TEXT,
+    external_ns      TEXT NOT NULL,
+    external_val     TEXT NOT NULL,
+    title            TEXT NOT NULL,
+    original_name    TEXT,
+    media_kind       TEXT NOT NULL,
+    media_mime       TEXT,
+    media_role       TEXT NOT NULL DEFAULT 'primary',
+    page_ordinal     INTEGER,
+    width            INTEGER,
+    height           INTEGER,
+    duration_ms      INTEGER,
+    first_import_ms  INTEGER,
+    latest_import_ms INTEGER,
+    source_url       TEXT,
+    source_host      TEXT,
+    rating100        INTEGER,
+    collection_name  TEXT,
+    ext_json         TEXT
+);
+
+CREATE TABLE files (
+    id                 INTEGER PRIMARY KEY,
+    artifact_id        INTEGER NOT NULL,
+    variant_key        TEXT NOT NULL DEFAULT 'original',
+    is_preferred       INTEGER NOT NULL DEFAULT 1,
+    media_role         TEXT NOT NULL DEFAULT 'primary',
+    media_mime         TEXT,
+    original_name      TEXT,
+    size_bytes         INTEGER NOT NULL,
+    blake3_hex         TEXT NOT NULL,
+    sha256_hex         TEXT,
+    source_hashes_json TEXT,
+    width              INTEGER,
+    height             INTEGER,
+    duration_ms        INTEGER,
+    ext_json           TEXT
+);
+
+CREATE TABLE source_locations (
+    id              INTEGER PRIMARY KEY,
+    artifact_id     INTEGER NOT NULL,
+    source_provider TEXT NOT NULL,
+    root_id         TEXT NOT NULL,
+    parent_dir      TEXT NOT NULL,
+    rel_path        TEXT NOT NULL,
+    external_ns     TEXT NOT NULL,
+    external_val    TEXT NOT NULL
+);
+
+CREATE TABLE edges (
+    id         INTEGER PRIMARY KEY,
+    relation   TEXT NOT NULL,
+    from_table TEXT NOT NULL,
+    from_id    INTEGER NOT NULL,
+    to_table   TEXT NOT NULL,
+    to_id      INTEGER NOT NULL,
+    role       TEXT,
+    props_json TEXT
+);
+
+-- Optional (may be absent or empty)
+CREATE TABLE ingest_ledger (
+    id            INTEGER PRIMARY KEY,
+    provider_id   TEXT NOT NULL,
+    account_scope TEXT NOT NULL,
+    target_key    TEXT NOT NULL,
+    version_pin   TEXT,
+    blake3_hex    TEXT NOT NULL,
+    size_bytes    INTEGER NOT NULL,
+    external_ns   TEXT,
+    external_val  TEXT
+);
+```
+
+### Column Notes
+
+- `provider_specs.spec_json`: JSON-serialized `trove_core::library::views::ProviderViewSpec`.
+- `works.published_ms` / `published_local` / `published_granularity`:
+  - `published_granularity = "local"` (or `"local_datetime"`) with `published_local` encodes `TimeValue::LocalDateTime` into `trove:date_facts` without timezone shift, preserving literal `HH.MM` in dynamic view names.
+  - `published_granularity = "day"` (or `"date"` / `"civil_date"`) encodes `TimeValue::CivilDate` into `trove:date_facts` and indexed `trove:date:published_day`.
+  - Otherwise `published_ms` encodes `TimeValue::Instant` into `trove:date_facts` and indexed `trove:time:published_ms`, or `published_local` is parsed via `trove_core::library::catalog::normalize::normalize_time`.
+- `ext_json`: Optional JSON object strictly validated against the 4 KiB `MAX_EXT_BYTES` budget (`trove:ext`).
+- `files`: Strictly one `trove:file` item (`ItemContentKind::File`) per `(artifact_id, variant_key)` for write-ownership isolation, linked via `trove:representation`.
+- `edges.relation`: Supports `trove:authored_by` / `trove:authored` (normalized to `trove:authored` with direction `author -> work`), `trove:in_collection` (normalized to `collection -> work`), `trove:tagged` (normalized to `catalog -> tag`), `trove:related_to`, `trove:reply_to`, `trove:thumbnail_of`, and `trove:subtitle_of`.
+
+## Clustered Shard-Locality Write Order
+
+Rows are imported in strict clustered order to maximize shard locality and minimize page scatter:
+
+1. `authors` (`ORDER BY source_provider, external_val, id`)
+2. `collections` (`ORDER BY source_provider, external_val, id`)
+3. `tags` (`ORDER BY source_provider, external_val, id`)
+4. `works` (`ORDER BY source_provider, COALESCE(primary_author_key, ''), external_val, id`)
+5. `work_bodies` (`ORDER BY work_id`) + `trove:has_body` + `EditItemBody`
+6. `artifacts` (`ORDER BY source_provider, COALESCE(import_day, ''), external_val, id`) + `trove:has_artifact`
+7. `files` (`ORDER BY artifact_id, variant_key, id`) + `trove:representation`
+8. `source_locations` (`ORDER BY source_provider, root_id, parent_dir, rel_path, id`) + `trove:located_at`
+9. `edges` (`ORDER BY from_table, from_id, relation, to_table, to_id, id`)
+
+## Daily Views
+
+When `--save-views` or `--views-only` is passed, `native_import` initializes `SavedViews` and creates or replaces in place:
+
+- `date-type`: `presets::date_type_with_providers(&provider_specs)`
+- `native`: `presets::native_with_providers(&provider_specs)`
+- `imported-file`: `Operation::LocationTree` over `presets::location_tree_spec()`
+- `_objects`: `Operation::Members` (`NameToken::FileHash`) over `trove:file` / incoming `trove:representation`
+- `rated`: works carrying `trove:rating100 >= 0`
+- `recently-deleted`: host-managed mount directory (not a `trove:saved_view` item; reported as managed by `trove-host`).
+
+## Usage
+
+```bash
+# Import bundle into SQLite with CAS adoption, Ready registration, and daily views
+native_import import \
+  --bundle ./normalized_bundle.sqlite3 \
+  --target-sqlite ./library.sqlite \
+  --cas-target-root ./cas \
+  --cas-source-root ./source-cas \
+  --register-ready \
+  --save-views \
+  --batch-size 512 \
+  --checkpoint-every 25 \
+  --json-report ./import-report.json
+
+# Hot-swap saved views only from updated provider_specs
+native_import import \
+  --bundle ./normalized_bundle.sqlite3 \
+  --target-sqlite ./library.sqlite \
+  --views-only
+
+# Benchmark read-only views, hot lookup/getattr, cold dir listing, and search
+native_import bench \
+  --target-sqlite ./library.sqlite \
+  --search-query "example"
+
+# Run full live-mutation benchmarks (incremental refresh, rule hot-swap, ext Unchanged)
+native_import bench \
+  --target-sqlite ./library.sqlite \
+  --mutate-live \
+  --json-report ./bench-report.json
+```

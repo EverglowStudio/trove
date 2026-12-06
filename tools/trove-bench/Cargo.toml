@@ -29,6 +29,10 @@ path = "src/metadata_transfer_view_probe.rs"
 name = "catalog_search_probe"
 path = "src/catalog_search_probe.rs"
 
+[[bin]]
+name = "native_import"
+path = "src/native_import.rs"
+
 [dependencies]
 blake3 = "1"
 bytes = "1"
@@ -55,6 +59,8 @@ weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "572897c
 weft-file-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "572897caa40886adab7573f0818e01e7925348c4" }
 weft-ingest = { git = "https://github.com/EverglowStudio/weft.git", rev = "572897caa40886adab7573f0818e01e7925348c4" }
 weft-media = { git = "https://github.com/EverglowStudio/weft.git", rev = "572897caa40886adab7573f0818e01e7925348c4" }
+weft-mount-bridge = { git = "https://github.com/EverglowStudio/weft.git", rev = "572897caa40886adab7573f0818e01e7925348c4" }
+weft-mount-catalog = { git = "https://github.com/EverglowStudio/weft.git", rev = "572897caa40886adab7573f0818e01e7925348c4" }
 weft-plugin-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "572897caa40886adab7573f0818e01e7925348c4" }
 weft-storage = { git = "https://github.com/EverglowStudio/weft.git", rev = "572897caa40886adab7573f0818e01e7925348c4" }
 

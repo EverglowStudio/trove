@@ -4280,6 +4280,8 @@ dependencies = [
  "weft-file-host",
  "weft-ingest",
  "weft-media",
+ "weft-mount-bridge",
+ "weft-mount-catalog",
  "weft-plugin-host",
  "weft-storage",
 ]
