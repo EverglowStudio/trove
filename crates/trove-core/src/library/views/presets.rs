@@ -871,7 +871,9 @@ pub fn native_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
             label,
             predicate,
             date_sources: vec![provider_dates(provider)],
-            independent: false,
+            // `trove:source_provider` is single-valued and provider IDs are
+            // strictly unique, so sibling provider branches are disjoint.
+            independent: true,
             next,
         });
     }
@@ -883,7 +885,7 @@ pub fn native_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
         label: "local".into(),
         predicate: local_predicate,
         date_sources: vec![provider_dates("local")],
-        independent: false,
+        independent: true,
         next: source_tree_node("local"),
     });
 
@@ -901,9 +903,9 @@ pub fn native_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
                     Branch {
                         id: "registered".into(),
                         label: "registered".into(),
-                        predicate: plan::predicate_or(registered_predicates),
+                        predicate: ItemPredicate::default(),
                         date_sources: Vec::new(),
-                        independent: false,
+                        independent: true,
                         next: node(
                             "native:providers",
                             Operation::Branch {
@@ -915,9 +917,11 @@ pub fn native_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
                     Branch {
                         id: "unregistered".into(),
                         label: "unregistered".into(),
-                        predicate: ItemPredicate::default(),
+                        predicate: ItemPredicate::Not {
+                            predicate: Box::new(plan::predicate_or(registered_predicates)),
+                        },
                         date_sources: Vec::new(),
-                        independent: false,
+                        independent: true,
                         next: node(
                             "native:unknown_providers",
                             Operation::Group {
@@ -1089,7 +1093,10 @@ fn date_creator_branches(providers: &[ProviderViewSpec], type_group: &str) -> Ve
                 label: spec.effective_label().into(),
                 predicate: plan::predicate_and(property(SOURCE_PROVIDER, &spec.id), has_creator),
                 date_sources: Vec::new(),
-                independent: false,
+                // Sibling creator branches match distinct single-valued
+                // `trove:source_provider` IDs; downstream `work`/`files`
+                // branches keep `independent: false` to exclude all of them.
+                independent: true,
                 next: tree,
             })
         })

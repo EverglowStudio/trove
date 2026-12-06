@@ -701,6 +701,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                                     node,
                                     selection.clone(),
                                     &base,
+                                    false,
                                 ))
                                 .await?
                             }
@@ -793,7 +794,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
             ))
             .await?
         } else if let Ok((base, _)) = readable_names::parse(&request.name) {
-            Box::pin(self.name_bucket(&plan, &request.directory, node, selection, &base))
+            Box::pin(self.name_bucket(&plan, &request.directory, node, selection, &base, true))
                 .await?
                 .into_iter()
                 .find(|entry| entry.name == request.name)
@@ -920,6 +921,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
         node: &Node,
         selection: Selection,
         base: &str,
+        include_mtimes: bool,
     ) -> Result<Vec<ViewEntry>, ConnectError> {
         let mut pending = vec![(directory.clone(), node, selection)];
         let mut matches = Vec::new();
@@ -985,6 +987,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         key,
                         next,
                         rows,
+                        include_mtimes,
                     ))
                     .await?
                     .into_iter()
@@ -1018,6 +1021,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         key,
                         next,
                         rows,
+                        include_mtimes,
                     ))
                     .await?
                     .into_iter()
@@ -1520,6 +1524,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
         key: &Grouping,
         next: &Node,
         rows: Vec<GroupRow>,
+        include_mtimes: bool,
     ) -> Result<Vec<ExecutedEntry>, ConnectError> {
         let DirectoryRead {
             plan,
@@ -1542,7 +1547,8 @@ impl<'a, R: ViewRead> Views<'a, R> {
         } else {
             (BTreeMap::new(), BTreeMap::new())
         };
-        let group_mtimes = if uses_semantic_group_mtimes(plan)
+        let group_mtimes = if include_mtimes
+            && uses_semantic_group_mtimes(plan)
             && matches!(key, Grouping::Relation { .. } | Grouping::Property { .. })
             && !rows.is_empty()
         {
@@ -1837,6 +1843,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     key,
                     next,
                     page.entries,
+                    true,
                 ))
                 .await?;
                 Ok((entries, page.through, page.has_more))
@@ -1884,6 +1891,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         key,
                         next,
                         page.entries,
+                        true,
                     ))
                     .await?;
                     if page.has_more {

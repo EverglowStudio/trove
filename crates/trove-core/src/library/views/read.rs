@@ -1516,10 +1516,11 @@ impl<R: QueryRead> ViewRead for R {
             weft_core::items::DateTimeZone::Fixed { seconds }
                 if i64::from(seconds) == date_layout::UTC_PLUS_8_SECS
         );
-        let can_batch_unit_dates = !selection.is_composite()
-            && is_utc_plus_8
-            && !selection.dates.fields.is_empty()
-            && selection.dates.fields.iter().all(|field| {
+        let unit_prefix_len = selection
+            .dates
+            .fields
+            .iter()
+            .take_while(|field| {
                 field.source == DateSourceSelector::Unit
                     && field.instant_path.as_deref().is_none_or(
                         |path| matches!(path, [key] if HYDRATION_PATHS.contains(&key.as_str())),
@@ -1527,9 +1528,15 @@ impl<R: QueryRead> ViewRead for R {
                     && field.civil_path.as_deref().is_none_or(
                         |path| matches!(path, [key] if HYDRATION_PATHS.contains(&key.as_str())),
                     )
-            });
+            })
+            .count();
+        let all_unit_dates =
+            !selection.dates.fields.is_empty() && unit_prefix_len == selection.dates.fields.len();
+        let can_batch_unit_dates =
+            !selection.is_composite() && is_utc_plus_8 && unit_prefix_len > 0;
 
         if can_batch_unit_dates {
+            let unit_fields = &selection.dates.fields[..unit_prefix_len];
             match key {
                 Grouping::Relation { steps } | Grouping::NamedRelation { steps, .. }
                     if !steps.is_empty() =>
@@ -1544,21 +1551,28 @@ impl<R: QueryRead> ViewRead for R {
                         .into_iter()
                         .collect();
                     if !target_ids.is_empty() && target_ids.len() <= 128 {
-                        batch_relation_group_mtimes(
-                            self,
-                            selection,
-                            steps,
-                            &target_ids,
-                            &mut out,
-                            &mut resolved,
-                        )
-                        .await?;
+                        for chunk in target_ids.chunks(32) {
+                            batch_relation_group_mtimes(
+                                self,
+                                selection,
+                                steps,
+                                chunk,
+                                unit_fields,
+                                all_unit_dates,
+                                &mut out,
+                                &mut resolved,
+                            )
+                            .await?;
+                        }
                     }
                 }
                 Grouping::Property {
                     source: DateSourceSelector::Unit,
                     path,
-                } if path.len() == 1 && HYDRATION_PATHS.contains(&path[0].as_str()) => {
+                } if all_unit_dates
+                    && path.len() == 1
+                    && HYDRATION_PATHS.contains(&path[0].as_str()) =>
+                {
                     batch_property_group_mtimes(
                         self,
                         selection,
@@ -1687,15 +1701,18 @@ async fn hydrate_unit_properties<R: QueryRead>(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn batch_relation_group_mtimes<R: QueryRead>(
     library: &R,
     selection: &Selection,
     steps: &[DateRelationStep],
     target_ids: &[String],
+    unit_fields: &[weft_core::items::DateField],
+    all_unit_dates: bool,
     out: &mut std::collections::BTreeMap<String, i64>,
     resolved: &mut std::collections::BTreeSet<String>,
 ) -> Result<(), ConnectError> {
-    const MAX_PAGES: usize = 4;
+    const MAX_PAGES: usize = 6;
     let mut narrowed_steps = steps.to_vec();
     let Some(last) = narrowed_steps.last_mut() else {
         return Ok(());
@@ -1752,7 +1769,7 @@ async fn batch_relation_group_mtimes<R: QueryRead>(
     let unit_mtimes: std::collections::BTreeMap<&str, i64> = hydrated
         .iter()
         .filter_map(|(id, props)| {
-            date_layout::properties_calendar_mtime_ns(props, &selection.dates.fields)
+            date_layout::properties_calendar_mtime_ns(props, unit_fields)
                 .map(|mtime| (id.as_str(), mtime))
         })
         .collect();
@@ -1762,8 +1779,23 @@ async fn batch_relation_group_mtimes<R: QueryRead>(
         }) else {
             continue;
         };
-        if let Some(mtime_ns) = group_units
-            .get(target_id)
+        let units = group_units.get(target_id);
+        if !all_unit_dates {
+            // When lower-priority related date fields exist, only resolve this
+            // group in batch if every member unit carries a higher-priority
+            // unit date; otherwise leave it for the exact Tier 2 calendar probe.
+            let Some(units) = units else {
+                continue;
+            };
+            if units.is_empty()
+                || !units
+                    .iter()
+                    .all(|uid| unit_mtimes.contains_key(uid.as_str()))
+            {
+                continue;
+            }
+        }
+        if let Some(mtime_ns) = units
             .into_iter()
             .flatten()
             .filter_map(|uid| unit_mtimes.get(uid.as_str()).copied())
