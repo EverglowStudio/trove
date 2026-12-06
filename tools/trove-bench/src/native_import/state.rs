@@ -1,6 +1,9 @@
 //! Sidecar resumable state store mapping normalized bundle rows to canonical Trove Item/Edge UUIDs.
 use super::bundle::BoxError;
-use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement, Value};
+use sea_orm::{
+    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend,
+    SqliteTransactionMode, Statement, TransactionOptions, TransactionTrait, Value,
+};
 use std::{collections::BTreeMap, path::Path};
 
 pub struct ImportState {
@@ -31,7 +34,9 @@ impl ImportState {
             Some(p) => sqlite_rwc_url(p)?,
             None => "sqlite::memory:".to_owned(),
         };
-        let db = Database::connect(url).await?;
+        let mut opts = ConnectOptions::new(url);
+        opts.max_connections(1).min_connections(1);
+        let db = Database::connect(opts).await?;
         for ddl in [
             "PRAGMA journal_mode=WAL;",
             "PRAGMA synchronous=NORMAL;",
@@ -152,84 +157,56 @@ impl ImportState {
         if entries.is_empty() {
             return Ok(());
         }
-        self.db
-            .execute_raw(Statement::from_string(DbBackend::Sqlite, "BEGIN IMMEDIATE"))
+        let tx = self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
             .await?;
-        let res = async {
-            for (table, row_id, item_id) in entries {
-                self.db
-                    .execute_raw(Statement::from_sql_and_values(
-                        DbBackend::Sqlite,
-                        "INSERT OR REPLACE INTO item_map (tbl, row_id, item_id) VALUES (?, ?, ?)",
-                        vec![
-                            Value::from(table.as_str()),
-                            Value::from(*row_id),
-                            Value::from(item_id.as_str()),
-                        ],
-                    ))
-                    .await?;
-            }
-            Ok::<_, BoxError>(())
+        for (table, row_id, item_id) in entries {
+            tx.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT OR REPLACE INTO item_map (tbl, row_id, item_id) VALUES (?, ?, ?)",
+                vec![
+                    Value::from(table.as_str()),
+                    Value::from(*row_id),
+                    Value::from(item_id.as_str()),
+                ],
+            ))
+            .await?;
         }
-        .await;
-        match res {
-            Ok(()) => {
-                self.db
-                    .execute_raw(Statement::from_string(DbBackend::Sqlite, "COMMIT"))
-                    .await?;
-                for (table, row_id, item_id) in entries {
-                    self.items.insert((table.clone(), *row_id), item_id.clone());
-                }
-                Ok(())
-            }
-            Err(err) => {
-                let _ = self
-                    .db
-                    .execute_raw(Statement::from_string(DbBackend::Sqlite, "ROLLBACK"))
-                    .await;
-                Err(err)
-            }
+        tx.commit().await?;
+        for (table, row_id, item_id) in entries {
+            self.items.insert((table.clone(), *row_id), item_id.clone());
         }
+        Ok(())
     }
 
     pub async fn record_edges(&mut self, entries: &[(i64, String)]) -> Result<(), BoxError> {
         if entries.is_empty() {
             return Ok(());
         }
-        self.db
-            .execute_raw(Statement::from_string(DbBackend::Sqlite, "BEGIN IMMEDIATE"))
+        let tx = self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
             .await?;
-        let res = async {
-            for (edge_row_id, edge_id) in entries {
-                self.db
-                    .execute_raw(Statement::from_sql_and_values(
-                        DbBackend::Sqlite,
-                        "INSERT OR REPLACE INTO edge_map (edge_row_id, edge_id) VALUES (?, ?)",
-                        vec![Value::from(*edge_row_id), Value::from(edge_id.as_str())],
-                    ))
-                    .await?;
-            }
-            Ok::<_, BoxError>(())
+        for (edge_row_id, edge_id) in entries {
+            tx.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT OR REPLACE INTO edge_map (edge_row_id, edge_id) VALUES (?, ?)",
+                vec![Value::from(*edge_row_id), Value::from(edge_id.as_str())],
+            ))
+            .await?;
         }
-        .await;
-        match res {
-            Ok(()) => {
-                self.db
-                    .execute_raw(Statement::from_string(DbBackend::Sqlite, "COMMIT"))
-                    .await?;
-                for (edge_row_id, edge_id) in entries {
-                    self.edges.insert(*edge_row_id, edge_id.clone());
-                }
-                Ok(())
-            }
-            Err(err) => {
-                let _ = self
-                    .db
-                    .execute_raw(Statement::from_string(DbBackend::Sqlite, "ROLLBACK"))
-                    .await;
-                Err(err)
-            }
+        tx.commit().await?;
+        for (edge_row_id, edge_id) in entries {
+            self.edges.insert(*edge_row_id, edge_id.clone());
         }
+        Ok(())
     }
 
     pub async fn record_body(&mut self, work_id: i64, content_hash: &str) -> Result<(), BoxError> {
