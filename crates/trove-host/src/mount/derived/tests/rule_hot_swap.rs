@@ -217,11 +217,7 @@ async fn exercise_rule_hot_swap() {
     let plan_v1 = saved.open(view_id.clone()).await.unwrap();
 
     // Initialize mount + catalog and install generation v1 on a boundary.
-    let namespace = Arc::new(Namespace::for_mount(
-        owner.clone(),
-        host.management(),
-        None,
-    ));
+    let namespace = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
     let mut options = config.options();
     options.derived_namespace = Some(namespace.clone());
     let mount = host.files().initialize_mount(options).await.unwrap();
@@ -258,7 +254,13 @@ async fn exercise_rule_hot_swap() {
     let name_v2 = "b2.Creator One Autumn Walk.mp4";
 
     // Verify v1 filename on `page`/`lookup` and keep an open file handle across the swap.
-    let v1_dir_chain = lookup_chain(&mount, &session, &info.root, &["date-type", "2026-07-01", "video"]).await;
+    let v1_dir_chain = lookup_chain(
+        &mount,
+        &session,
+        &info.root,
+        &["date-type", "2026-07-01", "video"],
+    )
+    .await;
     assert_eq!(
         list_names(&mount, &session, v1_dir_chain.last().unwrap()).await,
         vec![name_v1]
@@ -357,8 +359,7 @@ async fn exercise_rule_hot_swap() {
     // Old generation stays `Retiring` while `old_handle` holds it open; new is `Current`.
     let generations = catalog.derived_generations(mount_id).await.unwrap();
     assert!(generations.iter().any(|row| {
-        row.binding.generation_id == root_v2.canonical_item_id
-            && row.phase == DerivedPhase::Current
+        row.binding.generation_id == root_v2.canonical_item_id && row.phase == DerivedPhase::Current
     }));
     assert!(generations.iter().any(|row| {
         row.binding.generation_id == root_v1.canonical_item_id
@@ -367,8 +368,13 @@ async fn exercise_rule_hot_swap() {
 
     // New generation immediately exposes the new filename on `page` and `lookup`,
     // and rejects the old filename with NotFound.
-    let v2_dir_chain =
-        lookup_chain(&mount, &session, &info.root, &["date-type", "2026-07-01", "video"]).await;
+    let v2_dir_chain = lookup_chain(
+        &mount,
+        &session,
+        &info.root,
+        &["date-type", "2026-07-01", "video"],
+    )
+    .await;
     assert_eq!(
         list_names(&mount, &session, v2_dir_chain.last().unwrap()).await,
         vec![name_v2]
@@ -494,8 +500,13 @@ async fn exercise_rule_hot_swap() {
     )
     .await;
     assert_ne!(root_v3.canonical_item_id, root_v2.canonical_item_id);
-    let v3_dir_chain =
-        lookup_chain(&mount, &session, &info.root, &["date-type", "2026-07-01", "video"]).await;
+    let v3_dir_chain = lookup_chain(
+        &mount,
+        &session,
+        &info.root,
+        &["date-type", "2026-07-01", "video"],
+    )
+    .await;
     assert_eq!(
         list_names(&mount, &session, v3_dir_chain.last().unwrap()).await,
         vec![name_v1]

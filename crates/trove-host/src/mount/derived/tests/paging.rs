@@ -252,7 +252,10 @@ fn pending_pages_enforces_byte_budget_with_fifo_eviction_and_oversized_cap() {
         .iter()
         .map(|row| row.directory.key.clone())
         .collect();
-    assert_eq!(retained_keys, vec![b"dir-second".to_vec(), b"dir-third".to_vec()]);
+    assert_eq!(
+        retained_keys,
+        vec![b"dir-second".to_vec(), b"dir-third".to_vec()]
+    );
 
     // An oversized directory (> max_entries, <= max_bytes) evicts enough ordinary
     // slots so total bytes across ordinary + oversized stays within max_bytes.

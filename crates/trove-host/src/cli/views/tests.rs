@@ -177,52 +177,73 @@ fn classify_boundary_hot_swaps_plan_digest_and_rejects_structural_mismatches() {
         BoundaryAction::InitialPublish
     );
     assert_eq!(
-        classify_boundary(std::slice::from_ref(&current), FIRST, parent, "native", &plan_v1)
-            .unwrap(),
+        classify_boundary(
+            std::slice::from_ref(&current),
+            FIRST,
+            parent,
+            "native",
+            &plan_v1
+        )
+        .unwrap(),
         BoundaryAction::KeepCurrent
     );
     // Changing only the compiled plan digest (rule/preset hot-swap) succeeds
     // even while an older generation is still retiring.
     assert_eq!(
-        classify_boundary(&[retiring, current.clone()], FIRST, parent, "native", &plan_v2).unwrap(),
+        classify_boundary(
+            &[retiring, current.clone()],
+            FIRST,
+            parent,
+            "native",
+            &plan_v2
+        )
+        .unwrap(),
         BoundaryAction::HotSwap {
             current_generation_id: "gen-1".into(),
         }
     );
 
     // Structural mismatches remain hard rejections.
-    assert!(classify_boundary(
-        std::slice::from_ref(&current),
-        FIRST,
-        OccurrenceId(18),
-        "native",
-        &plan_v2,
-    )
-    .is_err());
-    assert!(classify_boundary(
-        std::slice::from_ref(&current),
-        FIRST,
-        parent,
-        "renamed",
-        &plan_v2,
-    )
-    .is_err());
-    assert!(classify_boundary(
-        std::slice::from_ref(&current),
-        FIRST,
-        parent,
-        "native",
-        &fixture_plan(derived::FORMAT + 1, 'b', b"root-a"),
-    )
-    .is_err());
-    assert!(classify_boundary(
-        std::slice::from_ref(&current),
-        FIRST,
-        parent,
-        "native",
-        &fixture_plan(derived::FORMAT, 'b', b"root-b"),
-    )
-    .is_err());
+    assert!(
+        classify_boundary(
+            std::slice::from_ref(&current),
+            FIRST,
+            OccurrenceId(18),
+            "native",
+            &plan_v2,
+        )
+        .is_err()
+    );
+    assert!(
+        classify_boundary(
+            std::slice::from_ref(&current),
+            FIRST,
+            parent,
+            "renamed",
+            &plan_v2,
+        )
+        .is_err()
+    );
+    assert!(
+        classify_boundary(
+            std::slice::from_ref(&current),
+            FIRST,
+            parent,
+            "native",
+            &fixture_plan(derived::FORMAT + 1, 'b', b"root-a"),
+        )
+        .is_err()
+    );
+    assert!(
+        classify_boundary(
+            std::slice::from_ref(&current),
+            FIRST,
+            parent,
+            "native",
+            &fixture_plan(derived::FORMAT, 'b', b"root-b"),
+        )
+        .is_err()
+    );
 
     // An unsettled boundary with no Current generation is rejected.
     let preparing = fixture_generation(

@@ -458,8 +458,7 @@ async fn scope(
     }
     if plan.has_partitioned_native(root) {
         if let Some(added) = retained::native_added_changes(f, s) {
-            let Some(works) =
-                retained::read_native_added_works(store, key, version, added).await?
+            let Some(works) = retained::read_native_added_works(store, key, version, added).await?
             else {
                 return Ok(Scope::Full);
             };

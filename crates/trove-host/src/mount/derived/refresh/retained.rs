@@ -2,9 +2,8 @@
 //! retained Work is updated without moving between partitions.
 use super::*;
 use trove_core::library::catalog::{
-    ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHORED_RELATION, CATALOG_TYPE,
-    IN_COLLECTION_RELATION, LOCATED_AT_RELATION, WORK_ARTIFACT_RELATION, WORK_TYPE,
-    facts::SOURCE_PROVIDER,
+    ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHORED_RELATION, CATALOG_TYPE, IN_COLLECTION_RELATION,
+    LOCATED_AT_RELATION, WORK_ARTIFACT_RELATION, WORK_TYPE, facts::SOURCE_PROVIDER,
 };
 use weft_storage::{
     items::publication::{publication_edges_from, publication_edges_to, publication_item},

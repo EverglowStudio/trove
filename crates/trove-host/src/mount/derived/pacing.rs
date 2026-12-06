@@ -8,9 +8,7 @@ use std::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use weft_core::service::Owner;
-use weft_mount_catalog::{
-    CatalogStore, DerivedGeneration, DerivedPhase, MAX_DERIVED_GENERATIONS,
-};
+use weft_mount_catalog::{CatalogStore, DerivedGeneration, DerivedPhase, MAX_DERIVED_GENERATIONS};
 use weft_storage::items::ItemSpaceKey;
 
 /// Default coalescing window during rapid ingestion bursts.
@@ -155,7 +153,10 @@ impl RefreshCoalescer {
         self.force_flush = true;
     }
 
-    pub(crate) fn take_pressure_transition(&mut self, level: PressureLevel) -> Option<PressureLevel> {
+    pub(crate) fn take_pressure_transition(
+        &mut self,
+        level: PressureLevel,
+    ) -> Option<PressureLevel> {
         if level != self.last_pressure_level {
             self.last_pressure_level = level;
             Some(level)
@@ -240,11 +241,11 @@ impl RefreshCoalescer {
                 // Adaptive burst scaling: consecutive back-to-back refreshes scale up
                 // smoothly within `[coalesce_window, backpressure_window]`.
                 let scale = 1u32.checked_shl(state.burst_count.min(2)).unwrap_or(4);
-                let window = self
-                    .policy
-                    .coalesce_window
-                    .saturating_mul(scale)
-                    .min(self.policy.backpressure_window.max(self.policy.coalesce_window));
+                let window = self.policy.coalesce_window.saturating_mul(scale).min(
+                    self.policy
+                        .backpressure_window
+                        .max(self.policy.coalesce_window),
+                );
                 if elapsed >= window {
                     PacingAction::ProceedNow
                 } else {
@@ -331,8 +332,9 @@ impl LivePacingDriver {
                         .item_query_snapshot()
                         .await
                         .map_err(|_| weft_core::ConnectError::unavailable("item snapshot"))?;
-                    let state =
-                        weft_storage::Store::item_state_in_transaction(&tx, &key).await.ok();
+                    let state = weft_storage::Store::item_state_in_transaction(&tx, &key)
+                        .await
+                        .ok();
                     let _ = tx.rollback().await;
                     Ok(state.map(|row| row.change_head))
                 })

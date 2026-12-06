@@ -180,14 +180,13 @@ async fn selected_occurrence() {
         .lookup(mount_id, root.occurrence_id, "2026-06-02")
         .await
         .unwrap();
-    let expected_day_mtime = trove_core::library::views::date_layout::calendar_mtime_ns(
-        DateGroupKey::Day {
+    let expected_day_mtime =
+        trove_core::library::views::date_layout::calendar_mtime_ns(DateGroupKey::Day {
             year: 2026,
             month: 6,
             day: 2,
-        },
-    )
-    .unwrap();
+        })
+        .unwrap();
     let day_attrs = store
         .attributes_native(mount_id, day.occurrence_id, day.native_incarnation)
         .await

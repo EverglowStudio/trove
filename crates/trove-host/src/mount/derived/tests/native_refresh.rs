@@ -488,14 +488,22 @@ async fn assert_matches_full(
     partial_root: Entry,
     compile_floor_ns: i64,
 ) -> Entry {
-    let (partial_order, partial_tree) =
-        snapshot_tree(catalog, mount_id, partial_root.occurrence_id, compile_floor_ns).await;
+    let (partial_order, partial_tree) = snapshot_tree(
+        catalog,
+        mount_id,
+        partial_root.occurrence_id,
+        compile_floor_ns,
+    )
+    .await;
     let full_ref = complete_full_native(catalog, mount_id, request, snapshot).await;
     let full_root =
         generation::install_generation(catalog, full_ref, Some(partial_root.stamp())).await;
     let (full_order, full_tree) =
         snapshot_tree(catalog, mount_id, full_root.occurrence_id, compile_floor_ns).await;
-    assert_eq!(partial_order, full_order, "display order diverged from full");
+    assert_eq!(
+        partial_order, full_order,
+        "display order diverged from full"
+    );
     assert_eq!(
         partial_tree, full_tree,
         "partial refresh output diverged from full recompilation"
@@ -510,12 +518,7 @@ async fn assert_matches_full(
     full_root
 }
 
-async fn lookup_path(
-    catalog: &CatalogStore,
-    mount: &str,
-    root: &Entry,
-    path: &str,
-) -> Entry {
+async fn lookup_path(catalog: &CatalogStore, mount: &str, root: &Entry, path: &str) -> Entry {
     let mut current = root.clone();
     for component in path.split('/') {
         current = catalog
@@ -633,11 +636,7 @@ impl NativeHarness {
         assert!(plan.has_partitioned_native(&plan.root));
         assert!(plan.is_partitioned(&plan.root));
 
-        let namespace = Arc::new(Namespace::for_mount(
-            owner.clone(),
-            host.management(),
-            None,
-        ));
+        let namespace = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
         let encoded = saved_plan(&plan, &plan.root).unwrap();
         assert!(namespace.live_directories(&encoded));
         assert!(namespace.foreground_refresh(&encoded));
@@ -695,7 +694,8 @@ async fn exercise_native_additive_and_enrichment() {
 
     // Verify semantic mtime_ns propagated to native provider directories and capture
     // CoW-shared control subtree identity inside `Beta/Creator B`.
-    let beta_creator_initial = lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
+    let beta_creator_initial =
+        lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
     let gamma_initial = lookup_path(&h.catalog, &h.mount_id, &h.root, "gamma").await;
     let gamma_attrs = h
         .catalog
@@ -706,15 +706,17 @@ async fn exercise_native_additive_and_enrichment() {
         )
         .await
         .unwrap();
-    let expected_july_01_mtime = trove_core::library::views::date_layout::calendar_mtime_ns(
-        DateGroupKey::Day {
+    let expected_july_01_mtime =
+        trove_core::library::views::date_layout::calendar_mtime_ns(DateGroupKey::Day {
             year: 2026,
             month: 7,
             day: 1,
-        },
-    )
-    .unwrap();
-    assert_eq!(gamma_attrs.attributes.modify_time_ns, expected_july_01_mtime);
+        })
+        .unwrap();
+    assert_eq!(
+        gamma_attrs.attributes.modify_time_ns,
+        expected_july_01_mtime
+    );
 
     // 1. Live additive ingestion into `alpha` and `local` while pinned.
     Box::pin(publish_work_media(
@@ -915,8 +917,7 @@ async fn exercise_native_hybrid_rename_and_visibility() {
         .await
         .unwrap()
         .unwrap();
-    let beta_creator_before =
-        lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
+    let beta_creator_before = lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
     h.root = Box::pin(complete_partial_native(
         &h.catalog,
         &h.mount_id,
@@ -926,8 +927,7 @@ async fn exercise_native_hybrid_rename_and_visibility() {
         &["alpha"],
     ))
     .await;
-    let beta_creator_after =
-        lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
+    let beta_creator_after = lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
     assert_eq!(beta_creator_after.file_id, beta_creator_before.file_id);
     assert_eq!(
         beta_creator_after.native_incarnation,
@@ -1209,11 +1209,7 @@ async fn exercise_native_full_fallbacks() {
         },
     )
     .unwrap();
-    let namespace = Arc::new(Namespace::for_mount(
-        owner.clone(),
-        host.management(),
-        None,
-    ));
+    let namespace = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
     let mut options = config.options();
     options.derived_namespace = Some(namespace.clone());
     let mount = host.files().initialize_mount(options).await.unwrap();

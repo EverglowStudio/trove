@@ -270,6 +270,7 @@ async fn a_materialized_mount_file_blocks_release_until_its_rows_are_pruned() {
                 canonical_item_id: output.item_id.clone(),
                 file: output.file.clone(),
             },
+            mtime_ns: None,
         }))));
     let mount = uuid::Uuid::now_v7().to_string();
     catalog

@@ -100,9 +100,9 @@ fn cached_directory_bytes(
         + version.epoch.len()
         + version.plan.len()
         + directory.key.len();
-    entries
-        .iter()
-        .fold(overhead, |acc, entry| acc.saturating_add(derived_entry_bytes(entry)))
+    entries.iter().fold(overhead, |acc, entry| {
+        acc.saturating_add(derived_entry_bytes(entry))
+    })
 }
 
 struct PendingPages {

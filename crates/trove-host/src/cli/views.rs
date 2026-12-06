@@ -183,7 +183,13 @@ pub(super) async fn publish(
                 &selection.item_id,
             ))
             .await?;
-        match classify_boundary(&generations, &boundary_id, parent, &selection.name, &encoded)? {
+        match classify_boundary(
+            &generations,
+            &boundary_id,
+            parent,
+            &selection.name,
+            &encoded,
+        )? {
             BoundaryAction::KeepCurrent => continue,
             BoundaryAction::HotSwap {
                 current_generation_id,

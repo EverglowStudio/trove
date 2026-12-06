@@ -789,11 +789,11 @@ mod tests {
         let crypto_provider = tokio_rustls::rustls::crypto::ring::default_provider();
         let mut tls_cfg =
             tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-        .unwrap();
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .unwrap();
         tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -19,14 +19,14 @@ pub(super) fn acceptor(cert: &rcgen::Certificate, key: &rcgen::KeyPair) -> TlsAc
     #[allow(deprecated)]
     let crypto_provider = rustls::crypto::ring::default_provider();
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![cert.der().clone()],
-        rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-    )
-    .unwrap();
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+        .unwrap();
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     TlsAcceptor::from(Arc::new(tls))
 }
