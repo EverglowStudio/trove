@@ -710,7 +710,7 @@ async fn local_date_view_excludes_observed_companions_and_preserves_attachment_b
         )
         .await
         .unwrap();
-    expected.insert(("other".into(), "fixture film.info.json".into()), file_id);
+    expected.insert(("other".into(), "fixture. Attachment.json".into()), file_id);
 
     let saved = library.saved_views();
     let (view_id, plan) = open_local_date_view(&library).await;

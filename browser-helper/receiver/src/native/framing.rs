@@ -22,6 +22,7 @@ impl Pipe {
             FcntlArg::F_SETFL(OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK),
         )
         .map_err(|_| Error::Disconnected)?;
+        #[allow(deprecated)]
         AsyncFd::new(fd).map(Self).map_err(|_| Error::Disconnected)
     }
 }
