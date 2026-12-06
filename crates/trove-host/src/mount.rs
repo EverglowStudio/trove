@@ -170,6 +170,7 @@ pub(crate) struct Lifetime {
     stop: CancellationToken,
     failure: watch::Receiver<Option<Error>>,
     mounted: watch::Receiver<Option<Arc<MountHost>>>,
+    namespace: watch::Receiver<Option<Arc<derived::Namespace>>>,
 }
 
 struct MountCommands<M, U, R> {
@@ -183,6 +184,7 @@ struct Signals {
     ready: oneshot::Sender<Result<Mounted>>,
     failure: watch::Sender<Option<Error>>,
     mounted: watch::Sender<Option<Arc<MountHost>>>,
+    namespace: watch::Sender<Option<Arc<derived::Namespace>>>,
 }
 
 impl Lifetime {
@@ -217,11 +219,13 @@ impl Lifetime {
         let (ready, opening) = oneshot::channel();
         let (failure, failed) = watch::channel(None);
         let (mounted, attached) = watch::channel(None);
+        let (namespace_tx, namespace_rx) = watch::channel(None);
         let task = tokio::spawn(worker(Signals {
             stop: stop.clone(),
             ready,
             failure,
             mounted,
+            namespace: namespace_tx,
         }));
         Self {
             opening: weft_core::task::Owned::observe(
@@ -236,6 +240,7 @@ impl Lifetime {
             stop,
             failure: failed,
             mounted: attached,
+            namespace: namespace_rx,
         }
     }
 
@@ -273,15 +278,19 @@ impl TroveHost {
         &self,
         request: derived::Publication,
     ) -> Result<weft_mount_catalog::GenerationPublication> {
-        let mount = self.attached_mount()?;
+        let (mount, namespace) = self.attached_mount_and_namespace()?;
+        if let Some(namespace) = namespace {
+            namespace.notify_immediate_flush();
+        }
         derived::publish(&mount, request).await.map_err(Error::from)
     }
 
     pub async fn refresh_views(&self) -> Result<bool> {
-        self.attached_mount()?
-            .refresh_derived()
-            .await
-            .map_err(Error::from)
+        let (mount, namespace) = self.attached_mount_and_namespace()?;
+        if let Some(namespace) = namespace {
+            namespace.notify_immediate_flush();
+        }
+        mount.refresh_derived().await.map_err(Error::from)
     }
 
     /// Observe failed derived candidates while the last published generation
@@ -291,6 +300,12 @@ impl TroveHost {
     }
 
     fn attached_mount(&self) -> Result<Arc<MountHost>> {
+        self.attached_mount_and_namespace().map(|(mount, _)| mount)
+    }
+
+    fn attached_mount_and_namespace(
+        &self,
+    ) -> Result<(Arc<MountHost>, Option<Arc<derived::Namespace>>)> {
         let admission = self.admission.lock().expect("Trove host admission");
         if admission.close.is_some() {
             return Err(Error::Invalid("host closing"));
@@ -302,8 +317,13 @@ impl TroveHost {
         if lifetime.stop.is_cancelled() {
             return Err(Error::MountCancelled);
         }
-        let mounted = lifetime.mounted.borrow().clone();
-        mounted.ok_or(Error::Invalid("mount is not attached"))
+        let mounted = lifetime
+            .mounted
+            .borrow()
+            .clone()
+            .ok_or(Error::Invalid("mount is not attached"))?;
+        let namespace = lifetime.namespace.borrow().clone();
+        Ok((mounted, namespace))
     }
 
     /// Explicitly initialize a new mount domain inside this existing library,
@@ -373,15 +393,22 @@ where
         ready,
         failure,
         mounted: attached,
+        namespace: attached_namespace,
     } = signals;
     let mut host: Option<Arc<MountHost>> = None;
     let mut listener: Option<transport::Listener> = None;
     let mut attempted = false;
-    let namespace = Arc::new(derived::Namespace::for_mount(
+    let pacer = derived::pacing::RefreshPacer::live(
         files.owner(),
-        management.clone(),
-        config.remote.as_ref(),
-    ));
+        weft_mount_catalog::CatalogStore::new(&files.platform()),
+        config.mount_id.clone(),
+        stop.clone(),
+        derived::pacing::RefreshPolicy::default(),
+    );
+    let namespace = Arc::new(
+        derived::Namespace::for_mount(files.owner(), management.clone(), config.remote.as_ref())
+            .with_pacer(Arc::new(pacer)),
+    );
     let result = async {
         cancelled(&stop)?;
         let directory = filesystem::Directory::prepare(config.path.clone(), files.root().into()).await?;
@@ -440,6 +467,7 @@ where
     }.await;
     if result.is_ok() {
         attached.send_replace(host.clone());
+        attached_namespace.send_replace(Some(namespace.clone()));
     }
     let reclamation = host
         .as_ref()
@@ -482,6 +510,7 @@ where
         Err(error) => Err(error),
     };
     attached.send_replace(None);
+    attached_namespace.send_replace(None);
     retain_failure(&failure, &result);
     if let Some(reclamation) = reclamation {
         result = Error::combine(result, reclamation.close().await);

@@ -1,0 +1,1353 @@
+//! Generalized `PartitionedViewRefresh` for `native`: live pinned additive
+//! ingestion (incremental browse-while-importing), non-view metadata enrichment
+//! (`Unchanged`), hybrid layout transitions, visibility changes, conservative
+//! `Full` fallbacks, CoW subtree reuse, and item-for-item equivalence with full
+//! recompilation.
+use super::*;
+use crate::mount::tests as mount_tests;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+use trove_core::library::{
+    ItemOrderTarget, ItemProperties, ItemQuery,
+    catalog::{
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, ExternalId, HAS_BODY_RELATION,
+        LOCATED_AT_RELATION, SOURCE_LOCATION_TYPE, WORK_ARTIFACT_RELATION, WORK_BODY_TYPE,
+        WORK_TYPE,
+        facts::{
+            EXT_PROPERTY, Facts, MediaFacts, MediaKind, MediaRole, PresentationFacts,
+            SOURCE_PARENT_DIR, SOURCE_PROVIDER, SOURCE_REL_PATH, SOURCE_ROOT_ID, SUMMARY_PROPERTY,
+            SourceFacts, TimeField, fact_properties,
+        },
+        projection::{PublicationMetadata, PublishedFile},
+    },
+    views::{NativeViewLayout, ProviderViewSpec, presets},
+};
+use weft_mount_catalog::{
+    CatalogStore, DerivedPhase, DerivedReuse, Entry, EntryKind, GenerationRootRef,
+};
+
+const JULY_01: i64 = 1_782_835_200_000;
+const DAY_MS: i64 = 86_400_000;
+const JULY_02: i64 = JULY_01 + DAY_MS;
+
+fn id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
+fn native_providers() -> Vec<ProviderViewSpec> {
+    vec![
+        ProviderViewSpec {
+            id: "alpha".into(),
+            label: "Alpha".into(),
+            short_code: Some("al".into()),
+            layout: NativeViewLayout::CreatorMediaHybrid,
+            creator_role: None,
+            group_as_work_in_date_type: false,
+            date_keep_videos_flat: false,
+            date_source_label: None,
+            date_creator_split_at: None,
+        },
+        ProviderViewSpec {
+            id: "beta".into(),
+            label: "Beta".into(),
+            short_code: Some("bt".into()),
+            layout: NativeViewLayout::CreatorWorks,
+            creator_role: None,
+            group_as_work_in_date_type: false,
+            date_keep_videos_flat: false,
+            date_source_label: None,
+            date_creator_split_at: None,
+        },
+    ]
+}
+
+async fn import_file_item(
+    library: &Library,
+    owner: &Owner,
+    scratch: &Path,
+    name: &str,
+    media_type: &str,
+    bytes: &[u8],
+) -> (String, ItemFile) {
+    std::fs::write(scratch, bytes).unwrap();
+    let manifest = owner.files().unwrap().import_file(scratch).await.unwrap();
+    let file = ItemFile {
+        hash: manifest.hash,
+        size: manifest.size,
+        media_type: media_type.into(),
+    };
+    let item_id = library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "file".into(),
+                kind: ItemContentKind::File,
+                types: vec![],
+                title: name.into(),
+                properties: Default::default(),
+                file: Some(file.clone()),
+            }],
+        )
+        .await
+        .unwrap()
+        .created_items
+        .remove("file")
+        .unwrap();
+    (item_id, file)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_work_media(
+    library: &Library,
+    owner: &Owner,
+    scratch: &Path,
+    provider: &str,
+    author_key: &str,
+    author_title: &str,
+    work_key: &str,
+    work_title: &str,
+    media_key: &str,
+    filename: &str,
+    kind: &str,
+    bytes: &[u8],
+    published_at_ms: i64,
+) -> (String, String) {
+    let media_type = match kind {
+        "video" => "video/mp4",
+        "image" => "image/jpeg",
+        _ => "application/octet-stream",
+    };
+    let (file_id, file) =
+        import_file_item(library, owner, scratch, filename, media_type, bytes).await;
+    let payload = serde_json::json!({
+        "author": {
+            "external_id": { "namespace": provider, "value": author_key },
+            "title": author_title,
+            "role": "creator",
+        },
+        "work": {
+            "external_id": { "namespace": provider, "value": work_key },
+            "title": work_title,
+            "published_at_ms": published_at_ms,
+        },
+        "media": {
+            "external_id": { "namespace": provider, "value": media_key },
+            "name": filename,
+            "kind": kind,
+        }
+    });
+    let metadata = PublicationMetadata::parse(&serde_json::to_vec(&payload).unwrap()).unwrap();
+    library
+        .catalog()
+        .project_metadata(
+            provider,
+            PublishedFile {
+                item_id: &file_id,
+                file: Some(&file),
+                first_published_at_ms: Some(published_at_ms),
+                ..Default::default()
+            },
+            &metadata,
+        )
+        .await
+        .unwrap();
+    let looked_up = library
+        .catalog()
+        .lookup(
+            Some(WORK_TYPE.into()),
+            ExternalId {
+                namespace: provider.into(),
+                value: work_key.into(),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap();
+    let work_id = looked_up.entries[0].item.id.clone();
+    (work_id, file_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_local_location_work(
+    library: &Library,
+    owner: &Owner,
+    scratch: &Path,
+    work_title: &str,
+    parent_dir: &str,
+    filename: &str,
+    bytes: &[u8],
+    timestamp_ms: i64,
+) -> String {
+    let (file_id, _file) = import_file_item(
+        library,
+        owner,
+        scratch,
+        filename,
+        "application/octet-stream",
+        bytes,
+    )
+    .await;
+    let rel_path = format!("{parent_dir}/{filename}");
+    let work_props: ItemProperties = [
+        (SOURCE_PROVIDER.into(), serde_json::json!("local")),
+        (TimeField::Published.property().into(), timestamp_ms.into()),
+    ]
+    .into();
+    let artifact_props: ItemProperties = [
+        (SOURCE_PROVIDER.into(), serde_json::json!("local")),
+        (
+            TimeField::FirstImport.property().into(),
+            timestamp_ms.into(),
+        ),
+        (
+            TimeField::LatestImport.property().into(),
+            timestamp_ms.into(),
+        ),
+    ]
+    .into();
+    let loc_props: ItemProperties = [
+        (SOURCE_ROOT_ID.into(), serde_json::json!("local-root-1")),
+        (SOURCE_PARENT_DIR.into(), serde_json::json!(parent_dir)),
+        (SOURCE_REL_PATH.into(), serde_json::json!(rel_path)),
+    ]
+    .into();
+    let edge_props = fact_properties(&Facts {
+        source: Some(SourceFacts {
+            provider: Some("local".into()),
+            key: format!("local:{rel_path}"),
+        }),
+        media: Some(MediaFacts {
+            kind: MediaKind::Document,
+            mime: Some("application/octet-stream".into()),
+            role: MediaRole::Primary,
+            display_unit_ref: None,
+            page_ordinal: Some(1),
+        }),
+        presentation: Some(PresentationFacts {
+            original_name: Some(filename.into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    let applied = library
+        .apply(
+            id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "work".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into()],
+                    title: work_title.into(),
+                    properties: work_props,
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "artifact".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![ARTIFACT_TYPE.into()],
+                    title: filename.into(),
+                    properties: artifact_props,
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "loc".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![SOURCE_LOCATION_TYPE.into()],
+                    title: filename.into(),
+                    properties: loc_props,
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "wa".into(),
+                    parent: ItemRef::Temp("work".into()),
+                    child: ItemRef::Temp("artifact".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: vec![],
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "af".into(),
+                    parent: ItemRef::Temp("artifact".into()),
+                    child: ItemRef::Id(file_id),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: vec![],
+                    name: String::new(),
+                    properties: edge_props,
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "al".into(),
+                    parent: ItemRef::Temp("artifact".into()),
+                    child: ItemRef::Temp("loc".into()),
+                    relation: LOCATED_AT_RELATION.into(),
+                    types: vec![],
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    applied.created_items["work"].clone()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TreeEntrySnapshot {
+    kind: EntryKind,
+    file: Option<ItemFile>,
+    /// Semantic directory mtime when present (distinct from wall-clock compile time).
+    semantic_mtime_ns: Option<i64>,
+}
+
+/// Snapshot every directory and file under `root` in exact display order,
+/// capturing semantic directory mtimes (strictly older than `compile_floor_ns`)
+/// and canonical file payloads.
+async fn snapshot_tree(
+    catalog: &CatalogStore,
+    mount: &str,
+    root: OccurrenceId,
+    compile_floor_ns: i64,
+) -> (Vec<String>, BTreeMap<String, TreeEntrySnapshot>) {
+    let mut order = Vec::new();
+    let mut entries = BTreeMap::new();
+    let mut stack = vec![(String::new(), root)];
+    while let Some((prefix, parent)) = stack.pop() {
+        let mut after = String::new();
+        let mut children = Vec::new();
+        loop {
+            let page = catalog.page(mount, parent, &after, 64).await.unwrap();
+            children.extend(page.entries);
+            if !page.has_more {
+                break;
+            }
+            after = page.through;
+        }
+        for child in &children {
+            let path = format!("{prefix}{}", child.name);
+            order.push(path.clone());
+            let semantic_mtime_ns = if child.kind == EntryKind::Directory {
+                let attrs = catalog
+                    .attributes_native(mount, child.occurrence_id, child.native_incarnation)
+                    .await
+                    .unwrap();
+                (attrs.attributes.modify_time_ns < compile_floor_ns)
+                    .then_some(attrs.attributes.modify_time_ns)
+            } else {
+                None
+            };
+            let prev = entries.insert(
+                path,
+                TreeEntrySnapshot {
+                    kind: child.kind,
+                    file: child.file.clone(),
+                    semantic_mtime_ns,
+                },
+            );
+            assert!(prev.is_none());
+        }
+        for child in children.into_iter().rev() {
+            if child.kind == EntryKind::Directory {
+                stack.push((format!("{prefix}{}/", child.name), child.occurrence_id));
+            }
+        }
+    }
+    (order, entries)
+}
+
+fn now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64
+}
+
+async fn current_binding(catalog: &CatalogStore, mount_id: &str) -> DerivedBinding {
+    catalog
+        .derived_generations(mount_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.phase == DerivedPhase::Current)
+        .unwrap()
+        .binding
+}
+
+fn decode_dirty_providers(dirty_subtrees: &BTreeSet<Vec<u8>>) -> BTreeSet<String> {
+    dirty_subtrees
+        .iter()
+        .map(|raw| {
+            let key: DirectoryKey = decode(raw, MAX_DERIVED_KEY_BYTES).unwrap();
+            match &key.groups.last().unwrap().value {
+                GroupValue::Branch { id } => id.clone(),
+                GroupValue::Scalar {
+                    value: trove_core::library::ItemScalar::String(id),
+                } => id.clone(),
+                GroupValue::Missing => "unknown".into(),
+                other => panic!("unexpected native partition key: {other:?}"),
+            }
+        })
+        .collect()
+}
+
+async fn complete_partial_native(
+    catalog: &CatalogStore,
+    mount_id: &str,
+    request: &DerivedMount,
+    snapshot: &DerivedSnapshot<'_>,
+    old: Entry,
+    expected_providers: &[&str],
+) -> Entry {
+    let previous = current_binding(catalog, mount_id).await;
+    let DerivedRefresh::Partial {
+        plan,
+        dirty_directories,
+        dirty_subtrees,
+        root_append,
+    } = snapshot
+        .reader
+        .plan_refresh(&previous, &snapshot.input)
+        .await
+        .unwrap()
+    else {
+        panic!("expected DerivedRefresh::Partial for native providers {expected_providers:?}");
+    };
+    assert!(
+        root_append.is_none(),
+        "native root must re-list its small provider root rather than ASCII-merging"
+    );
+    let expected: BTreeSet<String> = expected_providers.iter().map(|s| (*s).to_owned()).collect();
+    assert_eq!(decode_dirty_providers(&dirty_subtrees), expected);
+    assert_eq!(dirty_directories.len(), 1 + expected.len());
+
+    let candidate = catalog
+        .begin_derived_using(mount_id, request, Some(snapshot))
+        .await
+        .unwrap();
+    let next = Box::pin(catalog.complete_derived_using(
+        mount_id,
+        &candidate.binding,
+        &plan,
+        Some(DerivedReuse {
+            previous: &previous,
+            dirty_directories: &dirty_directories,
+            dirty_subtrees: &dirty_subtrees,
+            root_append: None,
+        }),
+        Some(snapshot),
+    ))
+    .await
+    .unwrap();
+    Box::pin(generation::install_generation(
+        catalog,
+        next,
+        Some(old.stamp()),
+    ))
+    .await
+}
+
+async fn complete_full_native(
+    catalog: &CatalogStore,
+    mount_id: &str,
+    request: &DerivedMount,
+    snapshot: &DerivedSnapshot<'_>,
+) -> GenerationRootRef {
+    let candidate = catalog
+        .begin_derived_using(mount_id, request, Some(snapshot))
+        .await
+        .unwrap();
+    let plan = snapshot
+        .reader
+        .prepare(&request.plan, &snapshot.input)
+        .await
+        .unwrap();
+    Box::pin(catalog.complete_derived_using(
+        mount_id,
+        &candidate.binding,
+        &plan,
+        None,
+        Some(snapshot),
+    ))
+    .await
+    .unwrap()
+}
+
+async fn assert_matches_full(
+    catalog: &CatalogStore,
+    mount_id: &str,
+    request: &DerivedMount,
+    snapshot: &DerivedSnapshot<'_>,
+    partial_root: Entry,
+    compile_floor_ns: i64,
+) -> Entry {
+    let (partial_order, partial_tree) =
+        snapshot_tree(catalog, mount_id, partial_root.occurrence_id, compile_floor_ns).await;
+    let full_ref = complete_full_native(catalog, mount_id, request, snapshot).await;
+    let full_root =
+        generation::install_generation(catalog, full_ref, Some(partial_root.stamp())).await;
+    let (full_order, full_tree) =
+        snapshot_tree(catalog, mount_id, full_root.occurrence_id, compile_floor_ns).await;
+    assert_eq!(partial_order, full_order, "display order diverged from full");
+    assert_eq!(
+        partial_tree, full_tree,
+        "partial refresh output diverged from full recompilation"
+    );
+    // Confirm semantic mtimes were genuinely captured and verified across both trees.
+    assert!(
+        partial_tree
+            .values()
+            .any(|row| row.semantic_mtime_ns.is_some()),
+        "expected semantic directory mtimes in native tree"
+    );
+    full_root
+}
+
+async fn lookup_path(
+    catalog: &CatalogStore,
+    mount: &str,
+    root: &Entry,
+    path: &str,
+) -> Entry {
+    let mut current = root.clone();
+    for component in path.split('/') {
+        current = catalog
+            .lookup(mount, current.occurrence_id, component)
+            .await
+            .unwrap();
+    }
+    current
+}
+
+struct NativeHarness {
+    _tmp: tempfile::TempDir,
+    host: Arc<crate::TroveHost>,
+    mount: Arc<weft_file_host::mount::MountHost>,
+    catalog: CatalogStore,
+    namespace: Arc<Namespace>,
+    library: Library,
+    space: ItemSpaceKey,
+    mount_id: String,
+    request: DerivedMount,
+    root: Entry,
+    scratch: std::path::PathBuf,
+    alpha_work_id: String,
+    gamma_work_id: String,
+    compile_floor_ns: i64,
+}
+
+impl NativeHarness {
+    async fn new() -> Self {
+        let compile_floor_ns = now_ns();
+        let tmp = tempfile::tempdir().unwrap();
+        let host = crate::TroveHost::initialize(mount_tests::library(&tmp.path().join("library")))
+            .await
+            .unwrap();
+        let config = mount_tests::config(&host, tmp.path().join("unused")).await;
+        let owner = host.files().owner();
+        let library = Library::local(owner.clone(), &config.workspace_id);
+        let space = library.space();
+        library.catalog().initialize().await.unwrap();
+        library.saved_views().initialize().await.unwrap();
+
+        let scratch = tmp.path().join("scratch.bin");
+        let (alpha_work_id, _) = Box::pin(publish_work_media(
+            &library,
+            &owner,
+            &scratch,
+            "alpha",
+            "creator-a",
+            "Creator A",
+            "alpha-w1",
+            "Solo Clip",
+            "alpha-m1",
+            "solo.mp4",
+            "video",
+            b"alpha-video-1",
+            JULY_01,
+        ))
+        .await;
+        Box::pin(publish_work_media(
+            &library,
+            &owner,
+            &scratch,
+            "beta",
+            "creator-b",
+            "Creator B",
+            "beta-w1",
+            "Control Gallery",
+            "beta-m1",
+            "page1.jpg",
+            "image",
+            b"beta-image-1",
+            JULY_01,
+        ))
+        .await;
+        Box::pin(publish_local_location_work(
+            &library,
+            &owner,
+            &scratch,
+            "Local Doc",
+            "archive/notes",
+            "readme.bin",
+            b"local-doc-1",
+            JULY_01,
+        ))
+        .await;
+        let (gamma_work_id, _) = Box::pin(publish_work_media(
+            &library,
+            &owner,
+            &scratch,
+            "gamma",
+            "creator-g",
+            "Creator G",
+            "gamma-w1",
+            "Dynamic Item",
+            "gamma-m1",
+            "item.jpg",
+            "image",
+            b"gamma-image-1",
+            JULY_01,
+        ))
+        .await;
+
+        let providers = native_providers();
+        let def = presets::native_with_providers(&providers);
+        let matching = presets::registry().unwrap().compile(&def.query).unwrap();
+        let plan = ViewPlan::from_compiled(
+            def,
+            matching,
+            &read::ViewReadState {
+                space: space.clone(),
+                version: (&library.state().await.unwrap()).into(),
+            },
+        )
+        .unwrap();
+        assert!(plan.has_partitioned_native(&plan.root));
+        assert!(plan.is_partitioned(&plan.root));
+
+        let namespace = Arc::new(Namespace::for_mount(
+            owner.clone(),
+            host.management(),
+            None,
+        ));
+        let encoded = saved_plan(&plan, &plan.root).unwrap();
+        assert!(namespace.live_directories(&encoded));
+        assert!(namespace.foreground_refresh(&encoded));
+
+        let mut options = config.options();
+        options.derived_namespace = Some(namespace.clone());
+        let mount = host.files().initialize_mount(options).await.unwrap();
+        let catalog = CatalogStore::open(&host.files().platform())
+            .await
+            .unwrap()
+            .with_derived_namespace(Some(namespace.clone()));
+        let mount_id = config.mount_id.clone();
+        let request = DerivedMount {
+            boundary_id: id(),
+            parent: OccurrenceId::ROOT,
+            name: "native".into(),
+            plan: encoded,
+        };
+        let prepared = Box::pin(mount.prepare_derived(request.clone()))
+            .await
+            .unwrap();
+        let root = Box::pin(generation::install_generation(&catalog, prepared, None)).await;
+        Self {
+            _tmp: tmp,
+            host,
+            mount,
+            catalog,
+            namespace,
+            library,
+            space,
+            mount_id,
+            request,
+            root,
+            scratch,
+            alpha_work_id,
+            gamma_work_id,
+            compile_floor_ns,
+        }
+    }
+
+    async fn close(self) {
+        self.mount.close().await.unwrap();
+        self.host.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_incremental_refresh_additive_pinned_and_enrichment_matches_full() {
+    Box::pin(exercise_native_additive_and_enrichment()).await;
+}
+
+async fn exercise_native_additive_and_enrichment() {
+    let mut h = Box::pin(NativeHarness::new()).await;
+    let owner = h.host.files().owner();
+
+    // Verify semantic mtime_ns propagated to native provider directories and capture
+    // CoW-shared control subtree identity inside `Beta/Creator B`.
+    let beta_creator_initial = lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
+    let gamma_initial = lookup_path(&h.catalog, &h.mount_id, &h.root, "gamma").await;
+    let gamma_attrs = h
+        .catalog
+        .attributes_native(
+            &h.mount_id,
+            gamma_initial.occurrence_id,
+            gamma_initial.native_incarnation,
+        )
+        .await
+        .unwrap();
+    let expected_july_01_mtime = trove_core::library::views::date_layout::calendar_mtime_ns(
+        DateGroupKey::Day {
+            year: 2026,
+            month: 7,
+            day: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(gamma_attrs.attributes.modify_time_ns, expected_july_01_mtime);
+
+    // 1. Live additive ingestion into `alpha` and `local` while pinned.
+    Box::pin(publish_work_media(
+        &h.library,
+        &owner,
+        &h.scratch,
+        "alpha",
+        "creator-a",
+        "Creator A",
+        "alpha-w2",
+        "Second Clip",
+        "alpha-m2",
+        "second.mp4",
+        "video",
+        b"alpha-video-2",
+        JULY_02,
+    ))
+    .await;
+    Box::pin(publish_local_location_work(
+        &h.library,
+        &owner,
+        &h.scratch,
+        "Local Photo",
+        "archive/photos",
+        "shot.bin",
+        b"local-photo-2",
+        JULY_02,
+    ))
+    .await;
+    let snapshot = h
+        .namespace
+        .pin(&h.request.plan, &h.space)
+        .await
+        .unwrap()
+        .unwrap();
+    // Commit another Work AFTER pinning to prove snapshot isolation.
+    Box::pin(publish_work_media(
+        &h.library,
+        &owner,
+        &h.scratch,
+        "gamma",
+        "creator-g",
+        "Creator G",
+        "gamma-w2",
+        "Post-Pin Work",
+        "gamma-m2",
+        "post.jpg",
+        "image",
+        b"gamma-post-pin",
+        JULY_02,
+    ))
+    .await;
+
+    h.root = Box::pin(complete_partial_native(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        &["alpha", "local"],
+    ))
+    .await;
+    // Untouched `Beta` subtree was CoW-shared (child keeps exact file_id & native_incarnation).
+    let beta_creator_after_add =
+        lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
+    assert_eq!(beta_creator_after_add.file_id, beta_creator_initial.file_id);
+    assert_eq!(
+        beta_creator_after_add.native_incarnation,
+        beta_creator_initial.native_incarnation
+    );
+    h.root = Box::pin(assert_matches_full(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        h.compile_floor_ns,
+    ))
+    .await;
+    drop(snapshot);
+
+    // Catch up the post-pin `gamma` work via partial refresh (only `gamma` dirty!).
+    let snapshot = h
+        .namespace
+        .pin(&h.request.plan, &h.space)
+        .await
+        .unwrap()
+        .unwrap();
+    h.root = Box::pin(complete_partial_native(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        &["gamma"],
+    ))
+    .await;
+    h.root = Box::pin(assert_matches_full(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        h.compile_floor_ns,
+    ))
+    .await;
+    drop(snapshot);
+
+    // 2. Non-view enrichment (`trove:ext`, `trove:summary`, `trove:work_body`) -> Unchanged!
+    h.library
+        .apply(
+            id(),
+            None,
+            vec![
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(h.alpha_work_id.clone()),
+                    key: EXT_PROPERTY.into(),
+                    value: Some(serde_json::json!({ "likes": 42 })),
+                },
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(h.alpha_work_id.clone()),
+                    key: SUMMARY_PROPERTY.into(),
+                    value: Some("Slow-batch enriched summary".into()),
+                },
+                ItemMutation::Create {
+                    temp_id: "body".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_BODY_TYPE.into()],
+                    title: "Solo Clip body".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "body-edge".into(),
+                    parent: ItemRef::Id(h.alpha_work_id.clone()),
+                    child: ItemRef::Temp("body".into()),
+                    relation: HAS_BODY_RELATION.into(),
+                    types: vec![],
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let snapshot = h
+        .namespace
+        .pin(&h.request.plan, &h.space)
+        .await
+        .unwrap()
+        .unwrap();
+    let prev = current_binding(&h.catalog, &h.mount_id).await;
+    let unchanged = snapshot
+        .reader
+        .plan_refresh(&prev, &snapshot.input)
+        .await
+        .unwrap();
+    assert!(
+        matches!(unchanged, DerivedRefresh::Unchanged(_)),
+        "expected Unchanged for ext/summary/work_body enrichment, got {unchanged:?}"
+    );
+    drop(snapshot);
+
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_incremental_refresh_hybrid_rename_and_visibility_matches_full() {
+    Box::pin(exercise_native_hybrid_rename_and_visibility()).await;
+}
+
+async fn exercise_native_hybrid_rename_and_visibility() {
+    let mut h = Box::pin(NativeHarness::new()).await;
+    let owner = h.host.files().owner();
+
+    // 1. CreatorMediaHybrid: adding an image to the existing single-video Work in `alpha`
+    // transitions it from flat video -> multi-file work folder via Partial refresh!
+    Box::pin(publish_work_media(
+        &h.library,
+        &owner,
+        &h.scratch,
+        "alpha",
+        "creator-a",
+        "Creator A",
+        "alpha-w1",
+        "Solo Clip",
+        "alpha-m1-img",
+        "still.jpg",
+        "image",
+        b"alpha-still-image",
+        JULY_01,
+    ))
+    .await;
+    let snapshot = h
+        .namespace
+        .pin(&h.request.plan, &h.space)
+        .await
+        .unwrap()
+        .unwrap();
+    let beta_creator_before =
+        lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
+    h.root = Box::pin(complete_partial_native(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        &["alpha"],
+    ))
+    .await;
+    let beta_creator_after =
+        lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
+    assert_eq!(beta_creator_after.file_id, beta_creator_before.file_id);
+    assert_eq!(
+        beta_creator_after.native_incarnation,
+        beta_creator_before.native_incarnation
+    );
+    let (_, hybrid_tree) = Box::pin(snapshot_tree(
+        &h.catalog,
+        &h.mount_id,
+        h.root.occurrence_id,
+        h.compile_floor_ns,
+    ))
+    .await;
+    // Both `solo.mp4` and `still.jpg` now live inside a Work directory under `Alpha/Creator A/`.
+    assert!(
+        hybrid_tree.keys().any(|p| p.starts_with("Alpha/Creator A/")
+            && p.contains("Solo Clip")
+            && p.ends_with("/still.jpg")),
+        "expected hybrid work directory containing still.jpg in {hybrid_tree:?}"
+    );
+    h.root = Box::pin(assert_matches_full(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        h.compile_floor_ns,
+    ))
+    .await;
+    drop(snapshot);
+
+    // 2. Existing Work title edit in unregistered provider `gamma` -> Partial refresh (only `gamma`)!
+    h.library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::SetTitle {
+                item: ItemRef::Id(h.gamma_work_id.clone()),
+                title: "Renamed Dynamic Item".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    let snapshot = h
+        .namespace
+        .pin(&h.request.plan, &h.space)
+        .await
+        .unwrap()
+        .unwrap();
+    h.root = Box::pin(complete_partial_native(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        &["gamma"],
+    ))
+    .await;
+    h.root = Box::pin(assert_matches_full(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        h.compile_floor_ns,
+    ))
+    .await;
+    drop(snapshot);
+
+    // 3. Managed delete & restore via `Management` authority -> Partial refresh (only `alpha`)!
+    use trove_management::{
+        api::{
+            PublicationFile, RestoreMemberRequest, TrashMember, TrashMemberRequest, TrashOrigin,
+        },
+        recently_deleted::TrashScope,
+    };
+    let alpha_artifacts = h
+        .library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Children {
+                    parent: h.alpha_work_id.clone(),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                },
+                predicate: ItemPredicate::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            16,
+        )
+        .await
+        .unwrap();
+    let target_artifact = alpha_artifacts.entries[0].item.id.clone();
+    let bindings = h
+        .library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Children {
+                    parent: target_artifact.clone(),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                },
+                predicate: ItemPredicate::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            4,
+        )
+        .await
+        .unwrap();
+    let binding_edge_id = bindings.entries[0].edge.as_ref().unwrap().id.clone();
+    let file_item = &bindings.entries[0].item;
+    let file_bytes = file_item.file.as_ref().unwrap();
+    let scope = TrashScope::library_owner(&h.space.workspace_id).unwrap();
+    let management = h.host.management();
+    let receipt = management
+        .delete_member(
+            &scope,
+            TrashMemberRequest {
+                workspace_id: h.space.workspace_id.clone(),
+                command_id: id(),
+                member: Some(TrashMember {
+                    work_id: h.alpha_work_id.clone(),
+                    artifact_id: target_artifact,
+                    binding_id: binding_edge_id,
+                    file_id: file_item.id.clone(),
+                    file: Some(PublicationFile {
+                        hash: file_bytes.hash.clone(),
+                        size: file_bytes.size,
+                        media_type: file_bytes.media_type.clone(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .into(),
+                origin: Some(TrashOrigin {
+                    view_version: 1,
+                    parent_json: serde_json::to_vec(&DirectoryKey {
+                        library: h.space.clone(),
+                        view: DATE_TYPE_VIEW.into(),
+                        node: "date_type:video".into(),
+                        groups: Vec::new(),
+                    })
+                    .unwrap(),
+                    name: file_item.title.clone(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let snapshot = h
+        .namespace
+        .pin(&h.request.plan, &h.space)
+        .await
+        .unwrap()
+        .unwrap();
+    h.root = Box::pin(complete_partial_native(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        &["alpha"],
+    ))
+    .await;
+    h.root = Box::pin(assert_matches_full(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        h.compile_floor_ns,
+    ))
+    .await;
+    drop(snapshot);
+
+    management
+        .restore_member(
+            &scope,
+            RestoreMemberRequest {
+                command_id: id(),
+                key: receipt.key,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let snapshot = h
+        .namespace
+        .pin(&h.request.plan, &h.space)
+        .await
+        .unwrap()
+        .unwrap();
+    h.root = Box::pin(complete_partial_native(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        &["alpha"],
+    ))
+    .await;
+    h.root = Box::pin(assert_matches_full(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        h.compile_floor_ns,
+    ))
+    .await;
+    drop(snapshot);
+
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_refresh_falls_back_to_full_on_unprovable_cross_provider_or_overflow_changes() {
+    Box::pin(exercise_native_full_fallbacks()).await;
+}
+
+async fn exercise_native_full_fallbacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = crate::TroveHost::initialize(mount_tests::library(&tmp.path().join("library")))
+        .await
+        .unwrap();
+    let config = mount_tests::config(&host, tmp.path().join("unused")).await;
+    let owner = host.files().owner();
+    let library = Library::local(owner.clone(), &config.workspace_id);
+    let space = library.space();
+    library.catalog().initialize().await.unwrap();
+    library.saved_views().initialize().await.unwrap();
+
+    let scratch = tmp.path().join("scratch.bin");
+    let (work_a, _) = publish_work_media(
+        &library,
+        &owner,
+        &scratch,
+        "alpha",
+        "creator-a",
+        "Creator A",
+        "w-move",
+        "Movable Work",
+        "m-move",
+        "move.mp4",
+        "video",
+        b"move-video",
+        JULY_01,
+    )
+    .await;
+    let (work_del, _) = publish_work_media(
+        &library,
+        &owner,
+        &scratch,
+        "beta",
+        "creator-b",
+        "Creator B",
+        "w-del",
+        "Deletable Work",
+        "m-del",
+        "del.jpg",
+        "image",
+        b"del-image",
+        JULY_01,
+    )
+    .await;
+
+    let providers = native_providers();
+    let def = presets::native_with_providers(&providers);
+    let matching = presets::registry().unwrap().compile(&def.query).unwrap();
+    let plan = ViewPlan::from_compiled(
+        def,
+        matching,
+        &read::ViewReadState {
+            space: space.clone(),
+            version: (&library.state().await.unwrap()).into(),
+        },
+    )
+    .unwrap();
+    let namespace = Arc::new(Namespace::for_mount(
+        owner.clone(),
+        host.management(),
+        None,
+    ));
+    let mut options = config.options();
+    options.derived_namespace = Some(namespace.clone());
+    let mount = host.files().initialize_mount(options).await.unwrap();
+    let catalog = CatalogStore::open(&host.files().platform())
+        .await
+        .unwrap()
+        .with_derived_namespace(Some(namespace.clone()));
+    let mount_id = &config.mount_id;
+    let request = DerivedMount {
+        boundary_id: id(),
+        parent: OccurrenceId::ROOT,
+        name: "native".into(),
+        plan: saved_plan(&plan, &plan.root).unwrap(),
+    };
+    let mut root = generation::install_generation(
+        &catalog,
+        mount.prepare_derived(request.clone()).await.unwrap(),
+        None,
+    )
+    .await;
+
+    // Fallback 1: Editing `trove:source_provider` moves a Work across partitions (`alpha` -> `beta`).
+    library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::SetProperty {
+                item: ItemRef::Id(work_a),
+                key: SOURCE_PROVIDER.into(),
+                value: Some("beta".into()),
+            }],
+        )
+        .await
+        .unwrap();
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    let prev = current_binding(&catalog, mount_id).await;
+    let decision = snapshot
+        .reader
+        .plan_refresh(&prev, &snapshot.input)
+        .await
+        .unwrap();
+    assert!(matches!(decision, DerivedRefresh::Full(_)));
+    let full = complete_full_native(&catalog, mount_id, &request, &snapshot).await;
+    root = generation::install_generation(&catalog, full, Some(root.stamp())).await;
+    drop(snapshot);
+
+    // Fallback 2: Renaming an Author (`AUTHOR_TYPE`) can affect multiple providers.
+    let authors = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::All,
+                predicate: trove_core::library::ItemFilter {
+                    types: vec![AUTHOR_TYPE.into()],
+                    properties: vec![],
+                }
+                .into(),
+                order: Vec::new(),
+            },
+            String::new(),
+            16,
+        )
+        .await
+        .unwrap();
+    let author_id = authors.entries[0].item.id.clone();
+    library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::SetTitle {
+                item: ItemRef::Id(author_id),
+                title: "Creator Renamed".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    let prev = current_binding(&catalog, mount_id).await;
+    let decision = snapshot
+        .reader
+        .plan_refresh(&prev, &snapshot.input)
+        .await
+        .unwrap();
+    assert!(matches!(decision, DerivedRefresh::Full(_)));
+    let full = complete_full_native(&catalog, mount_id, &request, &snapshot).await;
+    root = generation::install_generation(&catalog, full, Some(root.stamp())).await;
+    drop(snapshot);
+
+    // Fallback 3: Hard-deleting an existing Work forces full recompilation.
+    library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(work_del),
+            }],
+        )
+        .await
+        .unwrap();
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    let prev = current_binding(&catalog, mount_id).await;
+    let decision = snapshot
+        .reader
+        .plan_refresh(&prev, &snapshot.input)
+        .await
+        .unwrap();
+    assert!(matches!(decision, DerivedRefresh::Full(_)));
+    let full = complete_full_native(&catalog, mount_id, &request, &snapshot).await;
+    root = generation::install_generation(&catalog, full, Some(root.stamp())).await;
+    drop(snapshot);
+
+    // Fallback 4: Single-batch ItemChangeSummary overflow (> 256 items) forces Full.
+    let overflow: Vec<_> = (0..260)
+        .map(|i| ItemMutation::Create {
+            temp_id: format!("bulk-{i}"),
+            kind: ItemContentKind::Metadata,
+            types: vec![],
+            title: format!("bulk-{i}"),
+            properties: Default::default(),
+            file: None,
+        })
+        .collect();
+    library.apply(id(), None, overflow).await.unwrap();
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    let prev = current_binding(&catalog, mount_id).await;
+    let decision = snapshot
+        .reader
+        .plan_refresh(&prev, &snapshot.input)
+        .await
+        .unwrap();
+    assert!(matches!(decision, DerivedRefresh::Full(_)));
+    let full = complete_full_native(&catalog, mount_id, &request, &snapshot).await;
+    let _root = generation::install_generation(&catalog, full, Some(root.stamp())).await;
+    drop(snapshot);
+
+    mount.close().await.unwrap();
+    host.close().await.unwrap();
+}

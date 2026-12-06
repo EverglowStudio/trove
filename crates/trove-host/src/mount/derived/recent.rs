@@ -211,11 +211,8 @@ fn file(entry: &RecentlyDeletedEntry) -> CatalogResult<ItemFile> {
 }
 
 fn entry(workspace: &str, value: &RecentlyDeletedEntry) -> CatalogResult<DerivedEntry> {
-    let key = value
-        .deletion
-        .as_option()
-        .and_then(|r| r.key.as_option())
-        .ok_or(CatalogError::Invalid)?;
+    let deletion = value.deletion.as_option().ok_or(CatalogError::Invalid)?;
+    let key = deletion.key.as_option().ok_or(CatalogError::Invalid)?;
     if key.workspace_id != workspace || key.deletion_revision == 0 {
         return Err(CatalogError::Conflict);
     }
@@ -224,6 +221,9 @@ fn entry(workspace: &str, value: &RecentlyDeletedEntry) -> CatalogResult<Derived
     if weft_mount_catalog::normalize_name(name)? != *name {
         return Err(CatalogError::Invalid);
     }
+    let mtime_ns = (deletion.trashed_at_ms > 0)
+        .then(|| deletion.trashed_at_ms.checked_mul(1_000_000))
+        .flatten();
     let identity = encode(key, MAX_DERIVED_KEY_BYTES)?;
     Ok(DerivedEntry {
         name: name.clone(),
@@ -233,5 +233,6 @@ fn entry(workspace: &str, value: &RecentlyDeletedEntry) -> CatalogResult<Derived
             file: file(value)?,
         },
         identity,
+        mtime_ns,
     })
 }

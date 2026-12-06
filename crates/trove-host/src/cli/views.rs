@@ -9,7 +9,54 @@ use trove_host::{
     Error, Result, TroveHost,
     mount::{Mounted, derived},
 };
-use weft_mount_catalog::{CatalogStore, DerivedPhase, OccurrenceId, normalize_name};
+use weft_mount_catalog::{
+    CatalogStore, DerivedGeneration, DerivedPhase, DerivedPlan, OccurrenceId, normalize_name,
+};
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundaryAction {
+    KeepCurrent,
+    HotSwap { current_generation_id: String },
+    InitialPublish,
+}
+
+fn classify_boundary(
+    generations: &[DerivedGeneration],
+    boundary_id: &str,
+    parent: OccurrenceId,
+    name: &str,
+    encoded: &DerivedPlan,
+) -> Result<BoundaryAction> {
+    if let Some(current) = generations.iter().find(|generation| {
+        generation.boundary_id == boundary_id && generation.phase == DerivedPhase::Current
+    }) {
+        // Parent, directory name, format, and directory root stay pinned to the
+        // existing mount boundary. A changed compiled plan digest hot-swaps the
+        // boundary atomically to a new generation without mutating media items.
+        if current.parent != parent
+            || current.name != name
+            || current.binding.plan.format != encoded.format
+            || current.binding.plan.root != encoded.root
+        {
+            return Err(Error::Invalid(
+                "--view differs from its existing mount boundary",
+            ));
+        }
+        if current.binding.plan.digest == encoded.digest {
+            return Ok(BoundaryAction::KeepCurrent);
+        }
+        return Ok(BoundaryAction::HotSwap {
+            current_generation_id: current.binding.generation_id.clone(),
+        });
+    }
+    if generations
+        .iter()
+        .any(|generation| generation.boundary_id == boundary_id)
+    {
+        return Err(Error::Invalid("saved View publication is not settled"));
+    }
+    Ok(BoundaryAction::InitialPublish)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Selection {
@@ -136,50 +183,66 @@ pub(super) async fn publish(
                 &selection.item_id,
             ))
             .await?;
-        if let Some(current) = generations.iter().find(|generation| {
-            generation.boundary_id == boundary_id && generation.phase == DerivedPhase::Current
-        }) {
-            // The host restores and refreshes this exact saved boundary. Calling
-            // publish again would compile the current input and create a new generation,
-            // even with an unchanged operation UUID. Read versions may advance;
-            // the immutable program and directory identity must still match.
-            if current.parent != parent
-                || current.name != selection.name
-                || current.binding.plan.format != encoded.format
-                || current.binding.plan.digest != encoded.digest
-                || current.binding.plan.root != encoded.root
-            {
-                return Err(Error::Invalid(
-                    "--view differs from its existing mount boundary",
-                ));
-            }
-            continue;
-        }
-        if generations
-            .iter()
-            .any(|generation| generation.boundary_id == boundary_id)
-        {
-            return Err(Error::Invalid("saved View publication is not settled"));
-        }
-        host.publish_view(derived::Publication {
-            operation_id: host
-                .management()
-                .store
-                .reserve_named_uuid(identity_key(
-                    b"publication",
-                    mount_id,
+        match classify_boundary(&generations, &boundary_id, parent, &selection.name, &encoded)? {
+            BoundaryAction::KeepCurrent => continue,
+            BoundaryAction::HotSwap {
+                current_generation_id,
+            } => {
+                let existing = catalog
+                    .applied_lookup(mount_id, parent, &selection.name)
+                    .await
+                    .map_err(weft_file_host::Error::from)?;
+                let Some(entry) =
+                    existing.filter(|entry| entry.canonical_item_id == current_generation_id)
+                else {
+                    return Err(Error::Invalid(
+                        "--view differs from its existing mount boundary",
+                    ));
+                };
+                let operation_id = host
+                    .management()
+                    .store
+                    .reserve_named_uuid(swap_operation_key(
+                        mount_id,
+                        parent,
+                        &boundary_id,
+                        &current_generation_id,
+                        &encoded.digest,
+                    ))
+                    .await?;
+                host.publish_view(derived::Publication {
+                    operation_id,
+                    boundary_id,
                     parent,
-                    &selection.item_id,
-                ))
-                .await?,
-            boundary_id,
-            parent,
-            name: selection.name.clone(),
-            plan,
-            directory,
-            expected: None,
-        })
-        .await?;
+                    name: selection.name.clone(),
+                    plan,
+                    directory,
+                    expected: Some(entry.stamp()),
+                })
+                .await?;
+            }
+            BoundaryAction::InitialPublish => {
+                host.publish_view(derived::Publication {
+                    operation_id: host
+                        .management()
+                        .store
+                        .reserve_named_uuid(identity_key(
+                            b"publication",
+                            mount_id,
+                            parent,
+                            &selection.item_id,
+                        ))
+                        .await?,
+                    boundary_id,
+                    parent,
+                    name: selection.name.clone(),
+                    plan,
+                    directory,
+                    expected: None,
+                })
+                .await?;
+            }
+        }
     }
     Ok(())
 }
@@ -188,6 +251,28 @@ fn identity_key(domain: &[u8], mount_id: &str, parent: OccurrenceId, item_id: &s
     let mut digest = Sha256::new();
     digest.update(b"trove-daemon:saved-view:v1\0");
     for part in [domain, mount_id.as_bytes(), item_id.as_bytes()] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part);
+    }
+    digest.update(parent.0.to_be_bytes());
+    digest.finalize().into()
+}
+
+fn swap_operation_key(
+    mount_id: &str,
+    parent: OccurrenceId,
+    boundary_id: &str,
+    current_generation_id: &str,
+    target_digest: &str,
+) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"trove-daemon:saved-view:swap:v1\0");
+    for part in [
+        mount_id.as_bytes(),
+        boundary_id.as_bytes(),
+        current_generation_id.as_bytes(),
+        target_digest.as_bytes(),
+    ] {
         digest.update((part.len() as u64).to_be_bytes());
         digest.update(part);
     }

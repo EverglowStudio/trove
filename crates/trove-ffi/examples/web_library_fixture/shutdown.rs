@@ -96,6 +96,7 @@ impl Stdin {
                 Err(_) => return Err(Error::new("stdin 读取失败")),
             }
         }
+        #[allow(deprecated)]
         let input =
             AsyncFd::new(self.file.as_fd()).map_err(|_| Error::new("stdin 事件注册失败"))?;
         loop {

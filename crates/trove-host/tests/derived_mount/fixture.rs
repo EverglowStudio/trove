@@ -3,15 +3,12 @@ use super::{Result, check, harness::WAIT, id, record};
 use serde_json::json;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 use trove_core::library::{
-    catalog::{WORK_TYPE, facts::*, normalize::normalize_time, schema},
+    catalog::{ARTIFACT_TYPE, WORK_TYPE, facts::*, normalize::normalize_time, schema},
     views::{presets, *},
     *,
 };
 use trove_host::TroveHost;
 use trove_management::api::*;
-use weft_core::items::{
-    ItemRelationDefinition, ItemSchemaCardinality, RELATION_SCHEMA_TYPE, SCHEMA_DEFINITION_PROPERTY,
-};
 use weft_core::service::Owner;
 use weft_plugin_host::{PluginHandle, Registration};
 use weft_storage::sea_orm::{SqliteTransactionMode, TransactionOptions, TransactionTrait};
@@ -69,11 +66,6 @@ impl Fixture {
             .get(&schema_key)
             .ok_or("latest-import schema receipt missing")?
             .clone();
-        relations(
-            &library,
-            &[presets::ARTIFACT_RELATION, presets::FILE_RELATION],
-        )
-        .await?;
         let root = library
             .apply(
                 id(),
@@ -236,32 +228,6 @@ pub fn link(
     }
 }
 
-pub async fn relations(library: &Library, names: &[&str]) -> Result<()> {
-    let mutations = names
-        .iter()
-        .enumerate()
-        .map(|(index, name)| {
-            Ok(item(
-                &format!("relation-{index}"),
-                name,
-                vec![RELATION_SCHEMA_TYPE.into()],
-                [(
-                    SCHEMA_DEFINITION_PROPERTY.into(),
-                    serde_json::to_value(ItemRelationDefinition {
-                        name: (*name).into(),
-                        source_types: Vec::new(),
-                        target_types: Vec::new(),
-                        cardinality: ItemSchemaCardinality::Many,
-                    })?,
-                )]
-                .into(),
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    library.apply(id(), None, mutations).await?;
-    Ok(())
-}
-
 pub fn facts(provider: &str, key: &str, imported: bool) -> Result<ItemProperties> {
     Ok(fact_properties(&Facts {
         source: Some(SourceFacts {
@@ -359,7 +325,7 @@ pub async fn change_units(
                                 records.push(item(
                                     &artifact,
                                     "fixture artifact",
-                                    Vec::new(),
+                                    vec![ARTIFACT_TYPE.into()],
                                     facts(PROVIDER, &artifact, true)?,
                                 ));
                             }

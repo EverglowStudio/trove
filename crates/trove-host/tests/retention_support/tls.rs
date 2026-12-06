@@ -16,9 +16,9 @@ use tokio_rustls::{TlsAcceptor, rustls};
 use weft_core::CancellationToken;
 
 pub(super) fn acceptor(cert: &rcgen::Certificate, key: &rcgen::KeyPair) -> TlsAcceptor {
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
+    #[allow(deprecated)]
+    let crypto_provider = rustls::crypto::ring::default_provider();
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider))
     .with_safe_default_protocol_versions()
     .unwrap()
     .with_no_client_auth()

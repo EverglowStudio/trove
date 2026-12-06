@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, path::Path};
 use trove_core::library::{
     ItemFilter, ItemPropertyFilter, ItemPropertyOperator, ItemQuery, ItemScalar,
     catalog::{
-        facts::{FactOrigin, TimeValue},
+        facts::TimeField,
         projection::{PublicationMetadata, PublishedFile},
     },
 };
@@ -20,7 +20,7 @@ const JULY_02: i64 = JULY_01 + DAY_MS;
 const OTHER_SNAPSHOT: &str = "stash:snapshot";
 
 fn mounted_name(name: &str) -> String {
-    format!("fixture {name}")
+    format!("fixture. {name}")
 }
 
 fn id() -> String {
@@ -110,10 +110,8 @@ fn daily_definition() -> (ViewDefinition, CompiledQuery) {
         creator_role: None,
         group_as_work_in_date_type: false,
         date_keep_videos_flat: false,
-        date_work_folder_hash_suffix: false,
         date_source_label: None,
         date_creator_split_at: Some(500),
-        date_fold_historical_video: false,
     }]);
     definition.identity.id = "daily-date-view".into();
     definition.query.id = "daily-artifacts".into();
@@ -138,7 +136,7 @@ fn daily_definition() -> (ViewDefinition, CompiledQuery) {
     (definition, matching)
 }
 
-async fn pin_historical_day(library: &Library, file: &str, day: &str, instant: i64) {
+async fn set_import_time(library: &Library, file: &str, instant: i64) {
     let owners = library
         .query(
             ItemQuery {
@@ -156,26 +154,16 @@ async fn pin_historical_day(library: &Library, file: &str, day: &str, instant: i
         .unwrap();
     assert_eq!(owners.entries.len(), 1);
     let artifact = &owners.entries[0].item.id;
-    let history = date_layout::historical_import_properties(
-        day,
-        FactOrigin {
-            source_key: "fixture:history".into(),
-            field: "date".into(),
-        },
-        &TimeValue::Instant { utc_ms: instant },
-    )
-    .unwrap();
-    assert!(history.contains_key(date_layout::HISTORICAL_IMPORT_DAY));
     library
         .apply(
             id(),
             None,
-            history
+            [TimeField::FirstImport, TimeField::LatestImport]
                 .into_iter()
-                .map(|(key, value)| ItemMutation::SetProperty {
+                .map(|field| ItemMutation::SetProperty {
                     item: ItemRef::Id(artifact.clone()),
-                    key,
-                    value: Some(value),
+                    key: field.property().into(),
+                    value: Some(instant.into()),
                 })
                 .collect(),
         )
@@ -406,7 +394,7 @@ async fn pinned_import_days() {
         },
     )
     .unwrap();
-    assert!(plan.has_partitioned_import_days(&plan.root));
+    assert!(plan.is_partitioned(&plan.root));
     let namespace = Arc::new(Namespace::new(owner.clone()));
     let mut options = config.options();
     options.derived_namespace = Some(namespace.clone());
@@ -463,7 +451,7 @@ async fn pinned_import_days() {
     assert_mounted_body(&mount, &info.session, &info.root, "a.mp4", b"publication A").await;
     drop(snapshot);
 
-    pin_historical_day(&library, &b, "2026-07-02", raw_b).await;
+    set_import_time(&library, &b, JULY_02).await;
     let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
     library
         .apply(
@@ -523,12 +511,12 @@ async fn pinned_import_days() {
     let latest = generation::install_generation(&catalog, next.unwrap(), Some(full.stamp())).await;
     let files = all_files(&catalog, mount_id, latest.occurrence_id).await;
     assert_eq!(files.len(), 3);
-    assert!(!files.contains_key("2026-07-02/video/fixture a.mp4"));
+    assert!(!files.contains_key("2026-07-02/video/fixture. a.mp4"));
     assert_body(&owner, &files, "b.mp4", b"publication B").await;
     assert_body(&owner, &files, "c.mp4", b"publication C").await;
     drop(snapshot);
 
-    let b_version = &files["2026-07-02/video/fixture b.mp4"];
+    let b_version = &files["2026-07-02/video/fixture. b.mp4"];
     library
         .catalog()
         .project_metadata(
@@ -559,8 +547,8 @@ async fn pinned_import_days() {
         generation::install_generation(&catalog, moved.unwrap(), Some(latest.stamp())).await;
     let after_move = all_files(&catalog, mount_id, moved.occurrence_id).await;
     assert_eq!(after_move.len(), 3);
-    assert!(!after_move.contains_key("2026-07-02/video/fixture b.mp4"));
-    assert_eq!(&after_move["2026-07-04/video/fixture b.mp4"], b_version);
+    assert!(!after_move.contains_key("2026-07-02/video/fixture. b.mp4"));
+    assert_eq!(&after_move["2026-07-04/video/fixture. b.mp4"], b_version);
     assert_body(&owner, &after_move, "c.mp4", b"publication C").await;
     drop(snapshot);
     #[cfg(target_os = "macos")]
@@ -613,7 +601,7 @@ async fn retained_day() {
         JULY_02,
     )
     .await;
-    pin_historical_day(&library, &member, "2026-07-03", JULY_02).await;
+    set_import_time(&library, &member, JULY_02 + DAY_MS).await;
 
     let saved = library.saved_views();
     saved.initialize().await.unwrap();
@@ -661,7 +649,7 @@ async fn retained_day() {
         .await
         .unwrap();
     let original = catalog
-        .lookup(mount_id, video.occurrence_id, "fixture selected.mp4")
+        .lookup(mount_id, video.occurrence_id, "fixture. selected.mp4")
         .await
         .unwrap();
     let selected = catalog
@@ -711,8 +699,8 @@ async fn retained_day() {
     let remaining = all_files(&catalog, mount_id, after_delete.occurrence_id).await;
     assert_eq!(remaining.len(), 1);
     assert_eq!(
-        remaining["2026-07-01/video/fixture control.mp4"],
-        files["2026-07-01/video/fixture control.mp4"]
+        remaining["2026-07-01/video/fixture. control.mp4"],
+        files["2026-07-01/video/fixture. control.mp4"]
     );
     drop(snapshot);
 
@@ -822,7 +810,7 @@ async fn retained_day() {
     let additional = all_files(&catalog, mount_id, with_member.occurrence_id).await;
     assert_eq!(additional.len(), 3);
     assert_eq!(
-        &additional["2026-07-04/video/fixture new member.mp4"],
+        &additional["2026-07-04/video/fixture. Edited Work.mp4"],
         restored_file.file.as_ref().unwrap()
     );
     let (_, full) = complete_full(&catalog, mount_id, &request, &snapshot).await;

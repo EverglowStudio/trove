@@ -4510,9 +4510,10 @@ mod tests {
         let cert_pem = cert.cert.pem();
         let key_der = rustls_pki_types_private_key(cert.signing_key.serialize_der());
         let cert_der = cert.cert.der().clone();
-        let mut tls_cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
-        ))
+        #[allow(deprecated)]
+        let crypto_provider = tokio_rustls::rustls::crypto::ring::default_provider();
+        let mut tls_cfg =
+            tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()

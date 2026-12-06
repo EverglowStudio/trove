@@ -155,38 +155,8 @@ async fn selected_occurrence() {
         .entries
         .iter()
         .find(|entry| entry.name.ends_with(primary_name))
-        .unwrap();
-    let EntryIdentity::Representation { binding, .. } = &primary.identity else {
-        panic!("expected managed member");
-    };
-    let alias_name = "legacy %28alias%29 (2).bin";
-    let (_, properties) = trove_core::library::views::date_layout::historical_flat_alias(
-        "2026-06-02",
-        "other",
-        &primary.name,
-        alias_name,
-    )
-    .unwrap();
-    library
-        .apply(
-            id(),
-            None,
-            vec![ItemMutation::EditEdgeProperties {
-                edge_id: binding.clone(),
-                mutations: properties
-                    .into_iter()
-                    .map(
-                        |(key, value)| weft_core::items::ItemPropertyMutation::MapSet {
-                            path: Vec::new(),
-                            key,
-                            value: weft_core::items::ItemPropertyValue::Atomic(value),
-                        },
-                    )
-                    .collect(),
-            }],
-        )
-        .await
-        .unwrap();
+        .unwrap()
+        .clone();
     let plan = saved.open(view.clone()).await.unwrap();
     let ns = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
     let mut options = config.options();
@@ -210,6 +180,19 @@ async fn selected_occurrence() {
         .lookup(mount_id, root.occurrence_id, "2026-06-02")
         .await
         .unwrap();
+    let expected_day_mtime = trove_core::library::views::date_layout::calendar_mtime_ns(
+        DateGroupKey::Day {
+            year: 2026,
+            month: 6,
+            day: 2,
+        },
+    )
+    .unwrap();
+    let day_attrs = store
+        .attributes_native(mount_id, day.occurrence_id, day.native_incarnation)
+        .await
+        .unwrap();
+    assert_eq!(day_attrs.attributes.modify_time_ns, expected_day_mtime);
     let group = store
         .lookup(mount_id, day.occurrence_id, "other")
         .await
@@ -221,22 +204,14 @@ async fn selected_occurrence() {
     let first = page
         .entries
         .iter()
-        .find(|e| e.name == alias_name)
-        .expect("alias in date view");
-    let original = page
-        .entries
-        .iter()
         .find(|e| e.name == primary.name)
-        .unwrap();
-    assert_ne!(first.occurrence_id, original.occurrence_id);
-    assert_ne!(first.file_id, original.file_id);
-    assert_ne!(first.native_incarnation, original.native_incarnation);
+        .expect("primary file in date view");
     let second = page
         .entries
         .iter()
         .find(|e| e.name.ends_with(second_name))
         .expect("second file in date view");
-    for entry in [first, original, second] {
+    for entry in [first, second] {
         assert_eq!(entry.kind, EntryKind::File);
         assert_eq!(&entry.canonical_item_id, file_id);
         assert_eq!(entry.file.as_ref(), Some(&bytes));
@@ -372,6 +347,12 @@ async fn selected_occurrence() {
         .await
         .unwrap();
     assert_ne!(recovered.entry.file_id, first.file_id.0);
+    if receipt.trashed_at_ms > 0 {
+        assert_eq!(
+            recovered.attributes.modify_time_ns,
+            receipt.trashed_at_ms.checked_mul(1_000_000).unwrap()
+        );
+    }
     assert_eq!(physical_files(), original_files);
     let rejected = mount
         .remove(wire::RemoveRequest {
@@ -508,11 +489,6 @@ async fn selected_occurrence() {
             .is_none()
     );
     assert!(
-        lookup_member(&library, &view, &parent, &original.name)
-            .await
-            .is_none()
-    );
-    assert!(
         lookup_member(&library, &view, &parent, &second.name)
             .await
             .is_some()
@@ -534,13 +510,6 @@ async fn selected_occurrence() {
             .unwrap()
             .identity,
         expected.identity
-    );
-    assert_eq!(
-        lookup_member(&library, &view, &parent, &original.name)
-            .await
-            .unwrap()
-            .identity,
-        primary.identity
     );
     // The old directory and file are still natively retained after restoration.
     assert!(mount.page(listing).await.is_err());

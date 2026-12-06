@@ -3,8 +3,8 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::views::{
-    DateGroupKey, GroupValue, ImportDayPartitions, SourceTree, ViewFootprint, ViewLookupRequest,
-    read::HYDRATION_PATHS,
+    DateGroupKey, GroupValue, ImportDayPartitions, PartitionedViewRefresh, SourceTree,
+    ViewFootprint, ViewLookupRequest, read::HYDRATION_PATHS,
 };
 use weft_core::service::StorageFuture;
 use weft_mount_catalog::DerivedRootAppend;
@@ -17,6 +17,8 @@ enum Scope {
     Directories(Vec<DirectoryKey>),
     ImportDays(Vec<String>),
     RetainedImportDays(ImportDayPartitions),
+    NativeWorks(Vec<String>),
+    RetainedNative(PartitionedViewRefresh),
     Full,
 }
 
@@ -33,8 +35,8 @@ impl Namespace {
         let expected = target.version.clone();
         let from = current.input.version.clone();
         let footprint = Arc::new(ViewFootprint::of(&plan, &root).map_err(catalog_error)?);
-        let paths = if from != expected && plan.has_partitioned_import_days(&root) {
-            self.import_day_changes(&plan, &root, footprint, target, snapshot, from)
+        let paths = if from != expected && plan.is_partitioned(&root) {
+            Box::pin(self.partitioned_changes(&plan, &root, footprint, target, snapshot, from))
                 .await?
         } else {
             let candidate = plan.clone();
@@ -65,11 +67,13 @@ impl Namespace {
             }
         };
         let Some((keys, subtrees, root_append)) = paths else {
-            return Ok(DerivedRefresh::Full(
-                self.prepare_view(&current.plan, target, snapshot).await?,
-            ));
+            let prepared = self.prepare_view(&current.plan, target, snapshot).await?;
+            if let Some(pacer) = &self.pacer {
+                pacer.record_refresh(&current.plan.digest, target.version.change_head);
+            }
+            return Ok(DerivedRefresh::Full(prepared));
         };
-        if keys.is_empty() {
+        if keys.is_empty() && subtrees.is_empty() {
             let rebound = plan
                 .with_input_version(&target.space, &target.version)
                 .map_err(catalog_error)?;
@@ -86,8 +90,12 @@ impl Namespace {
             .collect::<CatalogResult<BTreeSet<_>>>()?;
         keys.extend(dirty_subtrees.iter().cloned());
         keys.insert(current.plan.root.key.clone());
+        let prepared = self.prepare_view(&current.plan, target, snapshot).await?;
+        if let Some(pacer) = &self.pacer {
+            pacer.record_refresh(&current.plan.digest, target.version.change_head);
+        }
         Ok(DerivedRefresh::Partial {
-            plan: self.prepare_view(&current.plan, target, snapshot).await?,
+            plan: prepared,
             dirty_directories: keys,
             dirty_subtrees,
             root_append,
@@ -120,7 +128,7 @@ impl Namespace {
         })
     }
 
-    async fn import_day_changes(
+    async fn partitioned_changes(
         &self,
         plan: &ViewPlan,
         root: &DirectoryKey,
@@ -128,15 +136,16 @@ impl Namespace {
         target: &DerivedInputVersion,
         snapshot: Option<&ItemReadSnapshot>,
         mut from: ItemReadVersion,
-    ) -> CatalogResult<Option<ImportDayRefresh>> {
+    ) -> CatalogResult<Option<PartitionedRefresh>> {
+        let is_import_days = plan.has_partitioned_import_days(root);
         let rebound = plan
             .with_input_version(&target.space, &target.version)
             .map_err(catalog_error)?;
         let compiler = self.compiler(target, snapshot);
         let views = compiler.views(&rebound).map_err(catalog_error)?;
         let identity = &rebound.definition.identity;
-        let mut days = BTreeMap::<String, ViewEntry>::new();
-        let mut subtrees = BTreeMap::new();
+        let mut root_entries = BTreeMap::<Vec<u8>, ViewEntry>::new();
+        let mut subtrees = BTreeMap::<Vec<u8>, DirectoryKey>::new();
         let mut direction = ItemSortDirection::Asc;
         let mut check_calendar = false;
 
@@ -148,7 +157,7 @@ impl Namespace {
             let Some((through, scope)) = self
                 .read_refresh(snapshot, move |store| {
                     Box::pin(async move {
-                        import_day_page(store, &input, &from, &candidate, &boundary, &footprint)
+                        partitioned_page(store, &input, &from, &candidate, &boundary, &footprint)
                             .await
                     })
                 })
@@ -159,61 +168,88 @@ impl Namespace {
             from = through;
             let partitions = match scope {
                 Scope::Unchanged => continue,
-                Scope::ImportDays(artifacts) => views
-                    .import_day_partitions(identity, artifacts)
-                    .await
-                    .map_err(catalog_error)?,
+                Scope::ImportDays(ids) | Scope::NativeWorks(ids) => {
+                    Box::pin(views.partitioned_refresh(identity, ids))
+                        .await
+                        .map_err(catalog_error)?
+                }
                 Scope::RetainedImportDays(partitions) => {
                     check_calendar = true;
-                    partitions
+                    PartitionedViewRefresh::from(partitions)
                 }
+                Scope::RetainedNative(partitions) => partitions,
                 Scope::Directories(_) | Scope::Full => return Ok(None),
             };
             direction = partitions.direction;
-            days.extend(
-                partitions
-                    .days
-                    .into_iter()
-                    .map(|day| (day.name.clone(), day)),
-            );
+            for root_entry in partitions.root_entries {
+                let ViewTarget::Directory { key } = &root_entry.target else {
+                    return Err(CatalogError::Conflict);
+                };
+                root_entries.insert(encode(key, MAX_DERIVED_KEY_BYTES)?, root_entry);
+            }
             for subtree in partitions.subtrees {
                 subtrees.insert(encode(&subtree, MAX_DERIVED_KEY_BYTES)?, subtree);
             }
         }
 
-        let mut days_remain = true;
-        if check_calendar {
-            for day in days.values() {
-                // An emptied day requires enumerating the calendar again.
-                let current = views
+        let merge_calendar = if is_import_days {
+            let mut days_remain = true;
+            if check_calendar {
+                for day in root_entries.values() {
+                    // An emptied day requires enumerating the calendar again.
+                    let current = views
+                        .lookup(ViewLookupRequest {
+                            view: identity.clone(),
+                            directory: root.clone(),
+                            generation: rebound.generation.clone(),
+                            name: day.name.clone(),
+                        })
+                        .await
+                        .map_err(catalog_error)?;
+                    if current.entry.as_ref() != Some(day) {
+                        days_remain = false;
+                        break;
+                    }
+                }
+            }
+            // `merge_root` orders by ASCII name, whereas `unknown-date` always
+            // sorts after all dated days. Fall back to root re-listing when
+            // `unknown-date` is present in the calendar.
+            if days_remain && !root_entries.is_empty() {
+                let unknown = views
                     .lookup(ViewLookupRequest {
                         view: identity.clone(),
                         directory: root.clone(),
                         generation: rebound.generation.clone(),
-                        name: day.name.clone(),
+                        name: "unknown-date".into(),
                     })
                     .await
                     .map_err(catalog_error)?;
-                if current.entry.as_ref() != Some(day) {
+                if unknown.entry.is_some() {
                     days_remain = false;
-                    break;
                 }
             }
-        }
-        import_day_refresh(
+            days_remain
+        } else {
+            // `native` root preserves registered provider declaration order plus
+            // sorted unregistered providers, so it re-lists its small root while
+            // CoW-sharing every untouched provider subtree.
+            false
+        };
+        partitioned_refresh_result(
             root,
-            ImportDayPartitions {
+            PartitionedViewRefresh {
                 direction,
-                days: days.into_values().collect(),
+                root_entries: root_entries.into_values().collect(),
                 subtrees: subtrees.into_values().collect(),
             },
-            days_remain,
+            merge_calendar,
         )
         .map(Some)
     }
 }
 
-async fn import_day_page(
+async fn partitioned_page(
     store: &Store,
     target: &DerivedInputVersion,
     from: &ItemReadVersion,
@@ -252,27 +288,27 @@ async fn import_day_page(
     }
 }
 
-type ImportDayRefresh = (
+type PartitionedRefresh = (
     Vec<DirectoryKey>,
     Vec<DirectoryKey>,
     Option<DerivedRootAppend>,
 );
 
-fn import_day_refresh(
+fn partitioned_refresh_result(
     root: &DirectoryKey,
-    partitions: ImportDayPartitions,
+    partitions: PartitionedViewRefresh,
     merge_calendar: bool,
-) -> CatalogResult<ImportDayRefresh> {
+) -> CatalogResult<PartitionedRefresh> {
     let keys = partitions
-        .days
+        .root_entries
         .iter()
-        .map(|day| match &day.target {
+        .map(|entry| match &entry.target {
             ViewTarget::Directory { key } => Ok(key.clone()),
             _ => Err(CatalogError::Conflict),
         })
         .collect::<CatalogResult<Vec<_>>>()?;
-    // This saved calendar admits only days from June 2026 forward.
-    // Their ISO names retain the same order as the calendar.
+    // Four-digit zero-padded ISO day names preserve chronological order under
+    // ASCII merge when no `unknown-date` directory exists.
     let root_append = if merge_calendar
         && keys.iter().all(|key| {
             key.groups.last().is_some_and(|binding| {
@@ -280,7 +316,7 @@ fn import_day_refresh(
                     &binding.value,
                     GroupValue::Date {
                         key: DateGroupKey::Day {
-                            year: 2026..=9999,
+                            year: 1000..=9999,
                             ..
                         }
                     },
@@ -289,7 +325,7 @@ fn import_day_refresh(
         }) {
         Some(DerivedRootAppend {
             entries: partitions
-                .days
+                .root_entries
                 .into_iter()
                 .map(|day| entry(day, root))
                 .collect::<CatalogResult<_>>()?,
@@ -418,6 +454,38 @@ async fn scope(
                 .and_then(|members| plan.retained_import_day_partitions(members))
                 .filter(|partitions| !partitions.days.is_empty());
             return Ok(partitions.map_or(Scope::Full, Scope::RetainedImportDays));
+        }
+    }
+    if plan.has_partitioned_native(root) {
+        if let Some(added) = retained::native_added_changes(f, s) {
+            let Some(works) =
+                retained::read_native_added_works(store, key, version, added).await?
+            else {
+                return Ok(Scope::Full);
+            };
+            return Ok(if works.is_empty() {
+                Scope::Unchanged
+            } else {
+                Scope::NativeWorks(works)
+            });
+        }
+        if let Some(changes) = retained::visibility_changes(f, s) {
+            let works =
+                retained::read_native_visibility_works(store, key, version, changes).await?;
+            let partitions = works
+                .as_deref()
+                .and_then(|works| plan.retained_native_partitions(works))
+                .filter(|partitions| !partitions.subtrees.is_empty());
+            return Ok(partitions.map_or(Scope::Full, Scope::RetainedNative));
+        }
+        if let Some(changes) = retained::native_publication_changes(f, s) {
+            let works =
+                retained::read_native_publication_works(store, key, version, changes).await?;
+            let partitions = works
+                .as_deref()
+                .and_then(|works| plan.retained_native_partitions(works))
+                .filter(|partitions| !partitions.subtrees.is_empty());
+            return Ok(partitions.map_or(Scope::Full, Scope::RetainedNative));
         }
     }
     if f.has_adaptive || !plan.has_local_anchors() {

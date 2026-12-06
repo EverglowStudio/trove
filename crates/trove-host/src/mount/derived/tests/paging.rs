@@ -202,3 +202,140 @@ fn assert_names(page: &DerivedPage, range: Range<usize>) {
         range.map(title).collect::<Vec<_>>(),
     );
 }
+
+fn synthetic_cached_directory(tag: &str, count: usize, name_len: usize) -> CachedDirectory {
+    let entries: Vec<DerivedEntry> = (0..count)
+        .map(|index| DerivedEntry {
+            identity: format!("{tag}-id-{index:04}").into_bytes(),
+            name: format!("{tag}-{index:04}-{}", "x".repeat(name_len)),
+            target: DerivedTarget::Directory(DerivedDirectory {
+                key: format!("{tag}-key-{index:04}").into_bytes(),
+            }),
+            mtime_ns: None,
+        })
+        .collect();
+    CachedDirectory::new(
+        uuid::Uuid::now_v7().to_string(),
+        ViewGeneration {
+            epoch: "epoch-1".into(),
+            change_head: 1,
+            plan: "a".repeat(64),
+        },
+        DerivedDirectory {
+            key: format!("dir-{tag}").into_bytes(),
+        },
+        Arc::new(entries),
+    )
+}
+
+#[test]
+fn pending_pages_enforces_byte_budget_with_fifo_eviction_and_oversized_cap() {
+    assert_eq!(MAX_PENDING_PAGE_BYTES, 64 * 1024 * 1024);
+
+    let first = synthetic_cached_directory("first", 4, 32);
+    let second = synthetic_cached_directory("second", 4, 32);
+    let third = synthetic_cached_directory("third", 4, 32);
+    let max_bytes = first.bytes + second.bytes + 64;
+
+    let mut cache = PendingPages::with_limits(16, 256, max_bytes);
+    cache.insert(first).unwrap();
+    cache.insert(second).unwrap();
+    assert_eq!(cache.ordinary.len(), 2);
+    assert!(cache.total_bytes() <= max_bytes);
+
+    // Inserting a third ordinary directory exceeds max_bytes -> evicts oldest FIFO.
+    cache.insert(third).unwrap();
+    assert_eq!(cache.ordinary.len(), 2);
+    assert!(cache.total_bytes() <= max_bytes);
+    let retained_keys: Vec<_> = cache
+        .ordinary
+        .iter()
+        .map(|row| row.directory.key.clone())
+        .collect();
+    assert_eq!(retained_keys, vec![b"dir-second".to_vec(), b"dir-third".to_vec()]);
+
+    // An oversized directory (> max_entries, <= max_bytes) evicts enough ordinary
+    // slots so total bytes across ordinary + oversized stays within max_bytes.
+    let mut small_limit_cache = PendingPages::with_limits(16, 2, max_bytes);
+    let o1 = synthetic_cached_directory("o1", 2, 16);
+    let o2 = synthetic_cached_directory("o2", 2, 16);
+    let oversized = synthetic_cached_directory("big", 5, 32);
+    assert!(oversized.bytes <= max_bytes);
+    small_limit_cache.insert(o1).unwrap();
+    small_limit_cache.insert(o2).unwrap();
+    small_limit_cache.insert(oversized).unwrap();
+    assert!(small_limit_cache.oversized.is_some());
+    assert!(small_limit_cache.total_bytes() <= max_bytes);
+
+    // A single directory larger than max_bytes is never retained so host RSS stays capped.
+    let huge = synthetic_cached_directory("huge", 32, 128);
+    assert!(huge.bytes > max_bytes);
+    let before_bytes = small_limit_cache.total_bytes();
+    small_limit_cache.insert(huge).unwrap();
+    assert_eq!(small_limit_cache.total_bytes(), before_bytes);
+    assert!(
+        !small_limit_cache
+            .iter()
+            .any(|row| row.directory.key == b"dir-huge")
+    );
+}
+
+#[tokio::test]
+async fn wide_directory_exceeding_byte_budget_still_pages_to_completion_without_caching() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("budget.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let library = Library::local(owner.clone(), "byte-budget-paging");
+    library.catalog().initialize().await.unwrap();
+    let count = 200usize;
+    let mutations: Vec<_> = (0..count)
+        .map(|index| ItemMutation::Create {
+            temp_id: title(index),
+            title: title(index),
+            kind: ItemContentKind::File,
+            types: vec![presets::FILE_RELATION.into()],
+            properties: Default::default(),
+            file: Some(ItemFile {
+                hash: format!("{index:064x}"),
+                size: 1,
+                media_type: "application/octet-stream".into(),
+            }),
+        })
+        .collect();
+    for chunk in mutations.chunks(64) {
+        library
+            .apply(uuid::Uuid::now_v7().to_string(), None, chunk.to_vec())
+            .await
+            .unwrap();
+    }
+    let namespace = Namespace::new(owner.clone());
+    // Set an explicit tiny byte budget smaller than the materialized 200-entry directory.
+    *namespace.pending_pages.lock().unwrap() = PendingPages::with_limits(16, 256, 512);
+    let files = ItemPredicate::from(ItemFilter {
+        types: vec![presets::FILE_RELATION.into()],
+        properties: Vec::new(),
+    });
+    let bound = binding(&library, &namespace, files).await;
+
+    let mut after = String::new();
+    let mut collected = Vec::new();
+    let mut pages = 0;
+    loop {
+        let page = namespace
+            .page(&bound, &bound.plan.root, &after, 64)
+            .await
+            .unwrap();
+        assert_eq!(namespace.pending_pages.lock().unwrap().total_bytes(), 0);
+        collected.extend(page.entries.into_iter().map(|entry| entry.name));
+        pages += 1;
+        if !page.has_more {
+            break;
+        }
+        after = page.through;
+    }
+    assert!(pages >= 4);
+    assert_eq!(collected, (0..count).map(title).collect::<Vec<_>>());
+    drop(namespace);
+    drop(library);
+    owner.close().await.unwrap();
+}

@@ -1,8 +1,10 @@
-//! Recover affected date anchors when a binding is hidden or revealed.
+//! Recover affected partition anchors when a binding is hidden/revealed or a
+//! retained Work is updated without moving between partitions.
 use super::*;
 use trove_core::library::catalog::{
-    ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHORED_RELATION, CATALOG_TYPE, WORK_ARTIFACT_RELATION,
-    WORK_TYPE,
+    ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHORED_RELATION, CATALOG_TYPE,
+    IN_COLLECTION_RELATION, LOCATED_AT_RELATION, WORK_ARTIFACT_RELATION, WORK_TYPE,
+    facts::SOURCE_PROVIDER,
 };
 use weft_storage::{
     items::publication::{publication_edges_from, publication_edges_to, publication_item},
@@ -13,6 +15,19 @@ pub(super) struct MemberChanges {
     members: BTreeSet<String>,
     owners: BTreeSet<String>,
     existing_works: BTreeSet<String>,
+}
+
+pub(super) struct NativeAddedChanges {
+    works: BTreeSet<String>,
+    unresolved_artifacts: BTreeSet<String>,
+    created_candidates: BTreeSet<String>,
+}
+
+pub(super) struct NativePublicationChanges {
+    existing_works: BTreeSet<String>,
+    works: BTreeSet<String>,
+    unresolved_artifacts: BTreeSet<String>,
+    created_candidates: BTreeSet<String>,
 }
 
 pub(super) fn visibility_changes(
@@ -194,6 +209,321 @@ async fn exclusive_work(
     }
     for relation in [WORK_ARTIFACT_RELATION, ARTIFACT_FILE_RELATION] {
         if !publication_edges_to(tx, space, id, relation, None, 1)
+            .await?
+            .is_empty()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn native_added_changes(
+    footprint: &ViewFootprint,
+    summary: &ItemChangeSummary,
+) -> Option<NativeAddedChanges> {
+    if summary.existing_edges_changed || summary.touched_item_ids != summary.created_item_ids {
+        return None;
+    }
+    let mut works = BTreeSet::new();
+    let mut unresolved_artifacts = BTreeSet::new();
+    for edge in &summary.added_edges {
+        match edge.relation.as_str() {
+            WORK_ARTIFACT_RELATION => {
+                works.insert(edge.parent.clone());
+            }
+            AUTHORED_RELATION | IN_COLLECTION_RELATION => {
+                works.insert(edge.child.clone());
+            }
+            ARTIFACT_FILE_RELATION | LOCATED_AT_RELATION => {
+                unresolved_artifacts.insert(edge.parent.clone());
+            }
+            relation if !footprint.relations.contains(relation) => continue,
+            _ => return None,
+        }
+    }
+    let created_candidates = if summary.touched_types.contains(WORK_TYPE) {
+        summary
+            .created_item_ids
+            .iter()
+            .filter(|id| !works.contains(*id))
+            .cloned()
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    Some(NativeAddedChanges {
+        works,
+        unresolved_artifacts,
+        created_candidates,
+    })
+}
+
+pub(super) fn native_publication_changes(
+    footprint: &ViewFootprint,
+    summary: &ItemChangeSummary,
+) -> Option<NativePublicationChanges> {
+    // Editing `trove:source_provider` on an existing Work can move it across
+    // top-level provider partitions and requires full recompilation.
+    if summary.existing_edges_changed
+        || summary.properties.contains(SOURCE_PROVIDER)
+        || (summary.files_changed
+            && (summary.file_item_ids.is_empty()
+                || !summary.file_item_ids.is_subset(&summary.created_item_ids)))
+    {
+        return None;
+    }
+    let existing_works: BTreeSet<_> = summary
+        .touched_item_ids
+        .difference(&summary.created_item_ids)
+        .cloned()
+        .collect();
+    if existing_works.is_empty() || !existing_works.is_disjoint(&summary.membership_item_ids) {
+        return None;
+    }
+    let mut works = existing_works.clone();
+    let mut unresolved_artifacts = BTreeSet::new();
+    for edge in &summary.added_edges {
+        match edge.relation.as_str() {
+            WORK_ARTIFACT_RELATION => {
+                works.insert(edge.parent.clone());
+            }
+            AUTHORED_RELATION | IN_COLLECTION_RELATION => {
+                works.insert(edge.child.clone());
+            }
+            ARTIFACT_FILE_RELATION | LOCATED_AT_RELATION => {
+                unresolved_artifacts.insert(edge.parent.clone());
+            }
+            relation if !footprint.relations.contains(relation) => continue,
+            _ => return None,
+        }
+    }
+    let created_candidates = if summary.touched_types.contains(WORK_TYPE) {
+        summary
+            .created_item_ids
+            .iter()
+            .filter(|id| !works.contains(*id))
+            .cloned()
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    Some(NativePublicationChanges {
+        existing_works,
+        works,
+        unresolved_artifacts,
+        created_candidates,
+    })
+}
+
+pub(super) async fn read_native_added_works(
+    store: &Store,
+    space: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    changes: NativeAddedChanges,
+) -> ItemResult<Option<Vec<String>>> {
+    let tx = store.item_query_snapshot().await?;
+    let result = read_native_added_works_at(&tx, space, version, changes).await;
+    tx.rollback().await?;
+    result
+}
+
+async fn read_native_added_works_at(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    changes: NativeAddedChanges,
+) -> ItemResult<Option<Vec<String>>> {
+    let state = Store::item_state_in_transaction(tx, space).await?;
+    if ItemReadVersion::from(&state) != *version {
+        return Err(ItemError::StaleVersion);
+    }
+    resolve_native_work_ids(
+        tx,
+        space,
+        changes.works,
+        changes.unresolved_artifacts,
+        changes.created_candidates,
+    )
+    .await
+    .map(|resolved| resolved.map(|ids| ids.into_iter().collect()))
+}
+
+pub(super) async fn read_native_publication_works(
+    store: &Store,
+    space: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    changes: NativePublicationChanges,
+) -> ItemResult<Option<Vec<ItemProperties>>> {
+    let tx = store.item_query_snapshot().await?;
+    let result = read_native_publication_works_at(&tx, space, version, changes).await;
+    tx.rollback().await?;
+    result
+}
+
+async fn read_native_publication_works_at(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    changes: NativePublicationChanges,
+) -> ItemResult<Option<Vec<ItemProperties>>> {
+    let state = Store::item_state_in_transaction(tx, space).await?;
+    if ItemReadVersion::from(&state) != *version {
+        return Err(ItemError::StaleVersion);
+    }
+    for id in &changes.existing_works {
+        if !exclusive_native_work(tx, space, id).await? {
+            return Ok(None);
+        }
+    }
+    let Some(works) = resolve_native_work_ids(
+        tx,
+        space,
+        changes.works,
+        changes.unresolved_artifacts,
+        changes.created_candidates,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    read_work_properties(tx, space, works).await
+}
+
+pub(super) async fn read_native_visibility_works(
+    store: &Store,
+    space: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    changes: MemberChanges,
+) -> ItemResult<Option<Vec<ItemProperties>>> {
+    let tx = store.item_query_snapshot().await?;
+    let result = read_native_visibility_works_at(&tx, space, version, changes).await;
+    tx.rollback().await?;
+    result
+}
+
+async fn read_native_visibility_works_at(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    changes: MemberChanges,
+) -> ItemResult<Option<Vec<ItemProperties>>> {
+    let state = Store::item_state_in_transaction(tx, space).await?;
+    if ItemReadVersion::from(&state) != *version {
+        return Err(ItemError::StaleVersion);
+    }
+    if changes.owners.len() > MAX_CHANGE_SUMMARY_IDS
+        || changes.members.len() > MAX_CHANGE_SUMMARY_IDS
+    {
+        return Ok(None);
+    }
+    let mut works = BTreeSet::new();
+    for owner in &changes.owners {
+        let Some(item) = publication_item(tx, space, owner).await? else {
+            return Ok(None);
+        };
+        if item.summary.types.iter().any(|kind| kind == WORK_TYPE) {
+            works.insert(owner.clone());
+        }
+    }
+    let Some(works) =
+        resolve_native_work_ids(tx, space, works, changes.members, BTreeSet::new()).await?
+    else {
+        return Ok(None);
+    };
+    read_work_properties(tx, space, works).await
+}
+
+async fn resolve_native_work_ids(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    mut works: BTreeSet<String>,
+    unresolved_artifacts: BTreeSet<String>,
+    created_candidates: BTreeSet<String>,
+) -> ItemResult<Option<BTreeSet<String>>> {
+    if works.len() > MAX_CHANGE_SUMMARY_IDS
+        || unresolved_artifacts.len() > MAX_CHANGE_SUMMARY_IDS
+        || created_candidates.len() > MAX_CHANGE_SUMMARY_IDS
+    {
+        return Ok(None);
+    }
+    let mut edges_read = 0usize;
+    for artifact in unresolved_artifacts {
+        let mut after = None;
+        loop {
+            let limit = MAX_ITEM_PAGE.min((MAX_CHANGE_SUMMARY_IDS + 1 - edges_read) as u32);
+            let page = publication_edges_to(
+                tx,
+                space,
+                &artifact,
+                WORK_ARTIFACT_RELATION,
+                after.as_deref(),
+                limit,
+            )
+            .await?;
+            edges_read += page.len();
+            if edges_read > MAX_CHANGE_SUMMARY_IDS {
+                return Ok(None);
+            }
+            after = page.last().map(|edge| edge.id.clone());
+            let more = page.len() == limit as usize;
+            works.extend(page.into_iter().map(|edge| edge.parent));
+            if works.len() > MAX_CHANGE_SUMMARY_IDS {
+                return Ok(None);
+            }
+            if !more {
+                break;
+            }
+        }
+    }
+    for id in created_candidates {
+        if works.contains(&id) {
+            continue;
+        }
+        let Some(item) = publication_item(tx, space, &id).await? else {
+            return Ok(None);
+        };
+        if item.summary.types.iter().any(|kind| kind == WORK_TYPE) {
+            works.insert(id);
+            if works.len() > MAX_CHANGE_SUMMARY_IDS {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(works))
+}
+
+async fn read_work_properties(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    works: BTreeSet<String>,
+) -> ItemResult<Option<Vec<ItemProperties>>> {
+    let mut properties = Vec::with_capacity(works.len());
+    for id in works {
+        let Some(item) = publication_item(tx, space, &id).await? else {
+            return Ok(None);
+        };
+        properties.push(item.properties);
+    }
+    Ok(Some(properties))
+}
+
+async fn exclusive_native_work(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    id: &str,
+) -> ItemResult<bool> {
+    if !exclusive_work(tx, space, id).await? {
+        return Ok(false);
+    }
+    if !publication_edges_to(tx, space, id, LOCATED_AT_RELATION, None, 1)
+        .await?
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    for relation in [AUTHORED_RELATION, IN_COLLECTION_RELATION] {
+        if !publication_edges_from(tx, space, id, relation, None, 1)
             .await?
             .is_empty()
         {

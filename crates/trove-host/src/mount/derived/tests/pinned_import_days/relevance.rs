@@ -8,16 +8,16 @@ use trove_core::library::{
     catalog::{
         ARTIFACT_FILE_RELATION, ExternalId, Record, SUBSCRIPTION_CONFIG_PROPERTY,
         SUBSCRIPTION_REVISION_PROPERTY, SubscriptionConfig, SubscriptionDraft, SubscriptionKind,
-        TAG_TYPE, facts::SOURCE_PROVIDER,
+        TAG_TYPE, WORK_ARTIFACT_RELATION, facts::SOURCE_PROVIDER,
     },
 };
-use weft_core::items::{DIRECTORY_RELATION, ItemPropertyMutation, ItemPropertyValue};
+use weft_core::items::DIRECTORY_RELATION;
 use weft_file_host::mount::MountHost;
 
 const PROVIDER: &str = "fixture";
 const TAG: &str = "archive-tag";
-const CONTROL: &str = "2026-07-01/video/fixture old.mp4";
-const RENAMED: &str = "2026-07-01/video/renamed.mp4";
+const CONTROL: &str = "2026-07-01/video/fixture. old.mp4";
+const RENAMED: &str = "2026-07-01/video/fixture. renamed.mp4";
 
 struct DateFixture {
     host: Arc<crate::TroveHost>,
@@ -111,7 +111,7 @@ impl DateFixture {
             },
         )
         .unwrap();
-        assert!(plan.has_partitioned_import_days(&plan.root));
+        assert!(plan.is_partitioned(&plan.root));
         let namespace = Arc::new(Namespace::for_mount(owner, host.management(), None));
         let mut options = config.options();
         options.derived_namespace = Some(namespace.clone());
@@ -360,7 +360,7 @@ async fn publication_then_subscription_edit() {
     assert_eq!(unchanged.native_incarnation, control.native_incarnation);
     let changed = all_files(catalog, mount, next.occurrence_id).await;
     assert_eq!(changed.len(), 2);
-    assert!(changed.contains_key("2026-07-02/video/fixture new.mp4"));
+    assert!(changed.contains_key("2026-07-02/video/fixture. new.mp4"));
     let (_, full) = complete_full(catalog, mount, &fixture.request, &snapshot).await;
     let rebuilt = generation::install_generation(catalog, full.unwrap(), Some(next.stamp())).await;
     assert_eq!(
@@ -417,34 +417,43 @@ async fn existing_placement_changes() {
     let [binding] = bindings.entries.as_slice() else {
         panic!("expected exactly one original media binding");
     };
-    let (artifact, edge) =
-        date_layout::historical_flat_name("2026-07-01", "video", "renamed.mp4").unwrap();
-    let mut mutations: Vec<_> = artifact
-        .into_iter()
-        .map(|(key, value)| ItemMutation::SetProperty {
-            item: ItemRef::Id(binding.item.id.clone()),
-            key,
-            value: Some(value),
-        })
-        .collect();
-    mutations.push(ItemMutation::EditEdgeProperties {
-        edge_id: binding.edge.as_ref().unwrap().id.clone(),
-        mutations: edge
-            .into_iter()
-            .map(|(key, value)| ItemPropertyMutation::MapSet {
-                path: Vec::new(),
-                key,
-                value: ItemPropertyValue::Atomic(value),
-            })
-            .collect(),
-    });
-    fixture.library.apply(id(), None, mutations).await.unwrap();
+    let works = fixture
+        .library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Parents {
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    child: binding.item.id.clone(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap();
+    let [work] = works.entries.as_slice() else {
+        panic!("expected exactly one owning Work");
+    };
+    fixture
+        .library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::SetTitle {
+                item: ItemRef::Id(work.item.id.clone()),
+                title: "renamed.mp4".into(),
+            }],
+        )
+        .await
+        .unwrap();
     fixture.edit_subscription(true).await;
     let renamed = install_full_for_unproved_change(&fixture, &fixture.root).await;
     let files = all_files(catalog, mount, renamed.occurrence_id).await;
     assert!(!files.contains_key(CONTROL));
     assert_eq!(files[RENAMED], old.file.unwrap());
-    assert!(files.contains_key("2026-07-02/video/fixture peer.mp4"));
+    assert!(files.contains_key("2026-07-02/video/fixture. peer.mp4"));
 
     // A File without a date facet can still be a visible representation. The
     // File's old placement cannot be established from its current Item alone.
@@ -473,6 +482,6 @@ async fn existing_placement_changes() {
     let replaced = install_full_for_unproved_change(&fixture, &renamed).await;
     let files = all_files(catalog, mount, replaced.occurrence_id).await;
     assert_eq!(files[RENAMED], new_body);
-    assert!(files.contains_key("2026-07-03/video/fixture later.mp4"));
+    assert!(files.contains_key("2026-07-03/video/fixture. later.mp4"));
     fixture.close().await;
 }

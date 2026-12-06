@@ -164,9 +164,11 @@ async fn compilation_rejects_stale_input_and_rebinds_the_saved_definition_after_
 
 mod generation;
 mod managed_trash;
+mod native_refresh;
 mod paging;
 mod pinned_import_days;
 mod refresh_scope;
+mod rule_hot_swap;
 
 async fn published_names(
     catalog: &weft_mount_catalog::CatalogStore,

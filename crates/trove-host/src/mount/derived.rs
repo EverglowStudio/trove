@@ -23,6 +23,7 @@ use weft_storage::{
     items::{ItemError, ItemSpaceKey},
 };
 
+pub(super) mod pacing;
 pub(super) mod recent;
 mod refresh;
 #[cfg(test)]
@@ -36,6 +37,9 @@ const MAX_CACHED_ENTRIES: usize = 250_000;
 // Two full pages let the paging regression cross the budget in SQLite.
 #[cfg(test)]
 const MAX_CACHED_ENTRIES: usize = 256;
+/// Hard in-memory byte cap for cached pending directory materializations so
+/// wide directories across concurrent views cannot blow host RSS.
+pub const MAX_PENDING_PAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CURSOR_BYTES: usize = 4096;
 
 struct CachedDirectory {
@@ -43,19 +47,112 @@ struct CachedDirectory {
     version: ViewGeneration,
     directory: DerivedDirectory,
     entries: Arc<Vec<DerivedEntry>>,
+    bytes: usize,
 }
 
-#[derive(Default)]
+impl CachedDirectory {
+    fn new(
+        generation_id: String,
+        version: ViewGeneration,
+        directory: DerivedDirectory,
+        entries: Arc<Vec<DerivedEntry>>,
+    ) -> Self {
+        let bytes = cached_directory_bytes(&generation_id, &version, &directory, &entries);
+        Self {
+            generation_id,
+            version,
+            directory,
+            entries,
+            bytes,
+        }
+    }
+}
+
+fn derived_entry_bytes(entry: &DerivedEntry) -> usize {
+    let target = match &entry.target {
+        DerivedTarget::Directory(dir) => dir.key.len(),
+        DerivedTarget::File {
+            canonical_item_id,
+            file,
+        } => canonical_item_id.len() + file.hash.len() + file.media_type.len(),
+        DerivedTarget::MemberFile {
+            member_id,
+            canonical_item_id,
+            file,
+        } => member_id.len() + canonical_item_id.len() + file.hash.len() + file.media_type.len(),
+        DerivedTarget::GuardedFile {
+            object_id,
+            access_key,
+            file,
+        } => object_id.len() + access_key.len() + file.hash.len() + file.media_type.len(),
+    };
+    std::mem::size_of::<DerivedEntry>() + entry.identity.len() + entry.name.len() + target
+}
+
+fn cached_directory_bytes(
+    generation_id: &str,
+    version: &ViewGeneration,
+    directory: &DerivedDirectory,
+    entries: &[DerivedEntry],
+) -> usize {
+    let overhead = std::mem::size_of::<CachedDirectory>()
+        + generation_id.len()
+        + version.epoch.len()
+        + version.plan.len()
+        + directory.key.len();
+    entries
+        .iter()
+        .fold(overhead, |acc, entry| acc.saturating_add(derived_entry_bytes(entry)))
+}
+
 struct PendingPages {
     ordinary: VecDeque<CachedDirectory>,
-    // One continuation can retain up to MAX_DIRECTORY_ENTRIES. Ordinary
-    // child directories use their own budget during depth-first traversal.
+    // One continuation can retain up to MAX_DIRECTORY_ENTRIES while staying
+    // within `max_bytes`. Ordinary child directories use their own budget
+    // during depth-first traversal.
     oversized: Option<CachedDirectory>,
+    max_directories: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl Default for PendingPages {
+    fn default() -> Self {
+        Self::with_limits(
+            MAX_CACHED_DIRECTORIES,
+            MAX_CACHED_ENTRIES,
+            MAX_PENDING_PAGE_BYTES,
+        )
+    }
 }
 
 impl PendingPages {
+    fn with_limits(max_directories: usize, max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            ordinary: VecDeque::new(),
+            oversized: None,
+            max_directories,
+            max_entries,
+            max_bytes,
+        }
+    }
+
     fn iter(&self) -> impl Iterator<Item = &CachedDirectory> {
         self.ordinary.iter().chain(self.oversized.iter())
+    }
+
+    fn ordinary_bytes(&self) -> usize {
+        self.ordinary
+            .iter()
+            .fold(0usize, |acc, row| acc.saturating_add(row.bytes))
+    }
+
+    fn oversized_bytes(&self) -> usize {
+        self.oversized.as_ref().map_or(0, |row| row.bytes)
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.ordinary_bytes().saturating_add(self.oversized_bytes())
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&CachedDirectory) -> bool) {
@@ -66,20 +163,42 @@ impl PendingPages {
     }
 
     fn insert(&mut self, directory: CachedDirectory) -> CatalogResult<()> {
+        // Never retain a single directory that alone exceeds the byte budget;
+        // subsequent pages cleanly re-materialize to keep host RSS bounded.
+        if directory.bytes > self.max_bytes {
+            return Ok(());
+        }
         let len = directory.entries.len();
-        if len > MAX_CACHED_ENTRIES {
+        if len > self.max_entries {
+            let mut ordinary_bytes = self.ordinary_bytes();
+            while ordinary_bytes.saturating_add(directory.bytes) > self.max_bytes {
+                let Some(oldest) = self.ordinary.pop_front() else {
+                    break;
+                };
+                ordinary_bytes = ordinary_bytes.saturating_sub(oldest.bytes);
+            }
             self.oversized = Some(directory);
             return Ok(());
         }
-        let mut total = len
+        let mut total_entries = len
             + self
                 .ordinary
                 .iter()
                 .map(|row| row.entries.len())
                 .sum::<usize>();
-        while self.ordinary.len() >= MAX_CACHED_DIRECTORIES || total > MAX_CACHED_ENTRIES {
-            let oldest = self.ordinary.pop_front().ok_or(CatalogError::Conflict)?;
-            total -= oldest.entries.len();
+        let mut total_bytes = self.total_bytes().saturating_add(directory.bytes);
+        while self.ordinary.len() >= self.max_directories
+            || total_entries > self.max_entries
+            || total_bytes > self.max_bytes
+        {
+            if let Some(oldest) = self.ordinary.pop_front() {
+                total_entries -= oldest.entries.len();
+                total_bytes = total_bytes.saturating_sub(oldest.bytes);
+            } else if let Some(oversized) = self.oversized.take() {
+                total_bytes = total_bytes.saturating_sub(oversized.bytes);
+            } else {
+                return Err(CatalogError::Conflict);
+            }
         }
         self.ordinary.push_back(directory);
         Ok(())
@@ -142,11 +261,12 @@ impl PageCursor {
 pub struct Namespace {
     owner: Arc<Owner>,
     authority: Option<Authority>,
+    pacer: Option<Arc<pacing::RefreshPacer>>,
     pub(super) recent_changes: tokio::sync::Notify,
     pending_pages: Mutex<PendingPages>,
 }
 
-struct PinnedDateReader<'a> {
+struct PinnedViewReader<'a> {
     namespace: &'a Namespace,
     reads: ViewReadSnapshot,
 }
@@ -173,8 +293,20 @@ impl Namespace {
         Self {
             owner,
             authority,
+            pacer: None,
             recent_changes: tokio::sync::Notify::new(),
             pending_pages: Mutex::default(),
+        }
+    }
+
+    pub(super) fn with_pacer(mut self, pacer: Arc<pacing::RefreshPacer>) -> Self {
+        self.pacer = Some(pacer);
+        self
+    }
+
+    pub(super) fn notify_immediate_flush(&self) {
+        if let Some(pacer) = &self.pacer {
+            pacer.notify_immediate_flush();
         }
     }
 
@@ -261,18 +393,17 @@ impl Namespace {
                 entries
             }
             None => Arc::new(
-                views
-                    .materialize_directory(
-                        &plan.definition.identity,
-                        &key,
-                        &plan.generation,
-                        MAX_DIRECTORY_ENTRIES,
-                    )
-                    .await
-                    .map_err(catalog_error)?
-                    .into_iter()
-                    .map(|value| entry(value, &key))
-                    .collect::<CatalogResult<Vec<_>>>()?,
+                Box::pin(views.materialize_directory(
+                    &plan.definition.identity,
+                    &key,
+                    &plan.generation,
+                    MAX_DIRECTORY_ENTRIES,
+                ))
+                .await
+                .map_err(catalog_error)?
+                .into_iter()
+                .map(|value| entry(value, &key))
+                .collect::<CatalogResult<Vec<_>>>()?,
             ),
         };
         if offset > entries.len() {
@@ -313,12 +444,12 @@ impl Namespace {
         if !has_more {
             cache.retain(|row| !matches(row));
         } else if !cache.iter().any(matches) {
-            cache.insert(CachedDirectory {
-                generation_id: binding.generation_id.clone(),
-                version: plan.generation,
-                directory: directory.clone(),
+            cache.insert(CachedDirectory::new(
+                binding.generation_id.clone(),
+                plan.generation,
+                directory.clone(),
                 entries,
-            })?;
+            ))?;
         }
         Ok(result)
     }
@@ -355,7 +486,7 @@ impl DerivedNamespace for Namespace {
         let Ok(root) = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES) else {
             return false;
         };
-        plan.has_partitioned_import_days(&root)
+        plan.is_partitioned(&root)
     }
 
     fn pin<'a>(
@@ -366,6 +497,9 @@ impl DerivedNamespace for Namespace {
         Box::pin(async move {
             if !self.foreground_refresh(encoded) {
                 return Ok(None);
+            }
+            if let Some(pacer) = &self.pacer {
+                pacer.wait_before_pin(&encoded.digest, space).await;
             }
             let key = space.clone();
             let reads = self
@@ -378,7 +512,7 @@ impl DerivedNamespace for Namespace {
                     space: space.clone(),
                     version: reads.version().clone(),
                 },
-                reader: Box::new(PinnedDateReader {
+                reader: Box::new(PinnedViewReader {
                     namespace: self,
                     reads: ViewReadSnapshot::new(reads),
                 }),
@@ -495,7 +629,7 @@ impl DerivedNamespace for Namespace {
     }
 }
 
-impl DerivedNamespace for PinnedDateReader<'_> {
+impl DerivedNamespace for PinnedViewReader<'_> {
     fn plan_refresh<'a>(
         &'a self,
         current: &'a DerivedBinding,
@@ -710,6 +844,7 @@ fn entry(value: ViewEntry, parent: &DirectoryKey) -> CatalogResult<DerivedEntry>
         identity: encode(&value.identity, MAX_DERIVED_KEY_BYTES)?,
         name: value.name,
         target,
+        mtime_ns: value.mtime_ns.filter(|&ns| ns >= 0),
     })
 }
 

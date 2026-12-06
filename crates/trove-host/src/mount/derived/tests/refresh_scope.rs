@@ -318,7 +318,12 @@ async fn rated_and_source_selectors_check_namespace_titles_removal_file_facts_an
     );
     // This artifact is a child of a Work. Its own UUID cannot name the Work's
     // member directory, even if title is a dependency of the mounted plan.
-    let artifact = apply(&lib, vec![item("artifact", &[])]).await["artifact"].clone();
+    let artifact = apply(
+        &lib,
+        vec![item("artifact", &[trove_core::library::catalog::ARTIFACT_TYPE])],
+    )
+    .await["artifact"]
+        .clone();
     apply(
         &lib,
         vec![ItemMutation::Link {

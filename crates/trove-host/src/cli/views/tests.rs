@@ -106,3 +106,154 @@ fn publication_identity_is_stable_and_scoped_to_the_actual_mount_root_and_view()
         identity_key(b"boundary", MOUNT, OccurrenceId(18), FIRST)
     );
 }
+
+fn fixture_plan(format: u32, digest_char: char, root: &[u8]) -> DerivedPlan {
+    DerivedPlan {
+        format,
+        bytes: b"{}".to_vec(),
+        digest: digest_char.to_string().repeat(64),
+        root: weft_mount_catalog::DerivedDirectory { key: root.to_vec() },
+    }
+}
+
+fn fixture_generation(
+    boundary_id: &str,
+    generation_id: &str,
+    parent: OccurrenceId,
+    name: &str,
+    plan: DerivedPlan,
+    phase: DerivedPhase,
+) -> DerivedGeneration {
+    DerivedGeneration {
+        boundary_id: boundary_id.into(),
+        parent,
+        name: name.into(),
+        binding: weft_mount_catalog::DerivedBinding {
+            generation_id: generation_id.into(),
+            input: weft_mount_catalog::DerivedInputVersion {
+                space: weft_storage::items::ItemSpaceKey {
+                    app_id: "trove".into(),
+                    workspace_id: "ws".into(),
+                },
+                version: weft_storage::items::ItemReadVersion {
+                    epoch: "epoch-1".into(),
+                    change_head: 1,
+                },
+            },
+            plan,
+        },
+        phase,
+        dirty: weft_mount_catalog::CatalogCursor {
+            epoch: "epoch-1".into(),
+            through: 1,
+        },
+    }
+}
+
+#[test]
+fn classify_boundary_hot_swaps_plan_digest_and_rejects_structural_mismatches() {
+    let parent = OccurrenceId(17);
+    let plan_v1 = fixture_plan(derived::FORMAT, 'a', b"root-a");
+    let plan_v2 = fixture_plan(derived::FORMAT, 'b', b"root-a");
+    let current = fixture_generation(
+        FIRST,
+        "gen-1",
+        parent,
+        "native",
+        plan_v1.clone(),
+        DerivedPhase::Current,
+    );
+    let retiring = fixture_generation(
+        FIRST,
+        "gen-0",
+        parent,
+        "native",
+        fixture_plan(derived::FORMAT, '0', b"root-a"),
+        DerivedPhase::Retiring,
+    );
+
+    assert_eq!(
+        classify_boundary(&[], FIRST, parent, "native", &plan_v1).unwrap(),
+        BoundaryAction::InitialPublish
+    );
+    assert_eq!(
+        classify_boundary(std::slice::from_ref(&current), FIRST, parent, "native", &plan_v1)
+            .unwrap(),
+        BoundaryAction::KeepCurrent
+    );
+    // Changing only the compiled plan digest (rule/preset hot-swap) succeeds
+    // even while an older generation is still retiring.
+    assert_eq!(
+        classify_boundary(&[retiring, current.clone()], FIRST, parent, "native", &plan_v2).unwrap(),
+        BoundaryAction::HotSwap {
+            current_generation_id: "gen-1".into(),
+        }
+    );
+
+    // Structural mismatches remain hard rejections.
+    assert!(classify_boundary(
+        std::slice::from_ref(&current),
+        FIRST,
+        OccurrenceId(18),
+        "native",
+        &plan_v2,
+    )
+    .is_err());
+    assert!(classify_boundary(
+        std::slice::from_ref(&current),
+        FIRST,
+        parent,
+        "renamed",
+        &plan_v2,
+    )
+    .is_err());
+    assert!(classify_boundary(
+        std::slice::from_ref(&current),
+        FIRST,
+        parent,
+        "native",
+        &fixture_plan(derived::FORMAT + 1, 'b', b"root-a"),
+    )
+    .is_err());
+    assert!(classify_boundary(
+        std::slice::from_ref(&current),
+        FIRST,
+        parent,
+        "native",
+        &fixture_plan(derived::FORMAT, 'b', b"root-b"),
+    )
+    .is_err());
+
+    // An unsettled boundary with no Current generation is rejected.
+    let preparing = fixture_generation(
+        FIRST,
+        "gen-pending",
+        parent,
+        "native",
+        plan_v1.clone(),
+        DerivedPhase::Preparing,
+    );
+    assert!(classify_boundary(&[preparing], FIRST, parent, "native", &plan_v1).is_err());
+}
+
+#[test]
+fn swap_operation_key_is_deterministic_and_supports_round_trip_rule_changes() {
+    let parent = OccurrenceId(17);
+    let d1 = "a".repeat(64);
+    let d2 = "b".repeat(64);
+    let swap_1_to_2 = swap_operation_key(MOUNT, parent, FIRST, "gen-1", &d2);
+    assert_eq!(
+        swap_1_to_2,
+        swap_operation_key(MOUNT, parent, FIRST, "gen-1", &d2)
+    );
+    // Reverting D2 -> D1 -> D2 uses the new current generation ID so replay
+    // never collides with an earlier swap's expected stamp.
+    let swap_2_to_1 = swap_operation_key(MOUNT, parent, FIRST, "gen-2", &d1);
+    let swap_3_to_2 = swap_operation_key(MOUNT, parent, FIRST, "gen-3", &d2);
+    assert_ne!(swap_1_to_2, swap_2_to_1);
+    assert_ne!(swap_1_to_2, swap_3_to_2);
+    assert_ne!(
+        swap_1_to_2,
+        swap_operation_key(MOUNT, OccurrenceId(18), FIRST, "gen-1", &d2)
+    );
+}

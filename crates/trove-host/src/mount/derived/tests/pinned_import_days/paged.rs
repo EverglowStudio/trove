@@ -223,7 +223,7 @@ async fn paged_import_days() {
         },
     )
     .unwrap();
-    assert!(plan.has_partitioned_import_days(&plan.root));
+    assert!(plan.is_partitioned(&plan.root));
     let management = host.management();
     let namespace = Arc::new(Namespace::for_mount(
         owner.clone(),
@@ -257,7 +257,7 @@ async fn paged_import_days() {
     let existing = lookup_path(&catalog, mount_id, &old, "2026-07-02/video")
         .await
         .unwrap();
-    let original_path = "2026-07-03/video/fixture selected.mp4";
+    let original_path = "2026-07-03/video/fixture. selected.mp4";
     let original = lookup_path(&catalog, mount_id, &old, original_path)
         .await
         .unwrap();
@@ -373,9 +373,9 @@ async fn paged_import_days() {
     assert_eq!(restored.canonical_item_id, original.canonical_item_id);
     let actual = all_files(&catalog, mount_id, after_restore.occurrence_id).await;
     assert_eq!(actual.len(), MEDIA_COUNT + 3);
-    assert!(actual.contains_key("2026-07-02/video/fixture member-000.mp4"));
-    assert!(actual.contains_key("2026-07-02/other/fixture member-001.jpg"));
-    assert!(actual.contains_key("2026-07-04/other/fixture member-133.jpg"));
+    assert!(actual.contains_key("2026-07-02/video/fixture. member-000.mp4"));
+    assert!(actual.contains_key("2026-07-02/other/fixture. member-001.jpg"));
+    assert!(actual.contains_key("2026-07-04/other/fixture. member-133.jpg"));
 
     let (_, result) = complete_full(&catalog, mount_id, &request, &snapshot).await;
     let rebuilt =
