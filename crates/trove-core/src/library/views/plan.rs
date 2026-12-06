@@ -3,6 +3,11 @@ use crate::library::{ItemPredicate, ItemQuery, ItemQueryScope, ItemSpaceState};
 use std::collections::BTreeSet;
 use weft_core::ConnectError;
 
+/// Semantic version of the view renderer and dynamic naming rules.
+/// Included in `ViewPlan::compiled_hash` so renderer upgrades trigger a clean
+/// `publish_derived` generation swap without mutating CRDT items.
+pub const RENDERER_VERSION: u32 = 2;
+
 /// The UI and expected-directory producer consume this same immutable plan.
 /// It owns no pool, watch task, filesystem entry, or unbounded result cache.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -163,8 +168,10 @@ impl ViewPlan {
         {
             return Err(invalid("invalid compiled query references"));
         }
-        let encoded =
-            serde_json::to_vec(&(definition, matching)).map_err(|_| invalid("view encoding"))?;
+        let mut canonical = definition.clone();
+        canonical.providers.sort_by(|a, b| a.id.cmp(&b.id));
+        let encoded = serde_json::to_vec(&(RENDERER_VERSION, &canonical, matching))
+            .map_err(|_| invalid("view encoding"))?;
         if encoded.len() > 4 * 1024 * 1024 {
             return Err(invalid("view exceeds 4 MiB"));
         }
@@ -214,6 +221,16 @@ impl ViewPlan {
                             components: bc,
                         },
                     ) => a.node != b.node || av != bv || !bc.starts_with(ac),
+                    (
+                        GroupValue::LocationPath {
+                            root_id: ar,
+                            components: ac,
+                        },
+                        GroupValue::LocationPath {
+                            root_id: br,
+                            components: bc,
+                        },
+                    ) => a.node != b.node || ar != br || !bc.starts_with(ac),
                     _ => true,
                 }
             })
@@ -244,10 +261,14 @@ pub(crate) fn child_key(
 ) -> DirectoryKey {
     let next = group_next(next, &value);
     let mut groups = parent.groups.clone();
-    if matches!(&value, GroupValue::SourcePath { .. })
+    if (matches!(&value, GroupValue::SourcePath { .. })
         && groups.last().is_some_and(|group| {
             group.node == node.id && matches!(&group.value, GroupValue::SourcePath { .. })
-        })
+        }))
+        || (matches!(&value, GroupValue::LocationPath { .. })
+            && groups.last().is_some_and(|group| {
+                group.node == node.id && matches!(&group.value, GroupValue::LocationPath { .. })
+            }))
     {
         groups.pop();
     }
@@ -439,6 +460,24 @@ fn validate_node(
                 || source.component_path.len() > 32
             {
                 return Err(invalid("invalid source tree selector"));
+            }
+            name.render(&names::NameFacts::default())?;
+        }
+        Operation::LocationTree { tree, name } => {
+            if tree.max_depth == 0
+                || tree.max_depth > 256
+                || tree.location.is_empty()
+                || tree.location.len() > 3
+                || tree.file_relation.is_empty()
+                || tree.roles.is_empty()
+                || tree.roles.len() > 16
+                || tree.parent_dir_path.is_empty()
+                || tree.parent_dir_path.len() > 32
+                || tree.rel_path.is_empty()
+                || tree.rel_path.len() > 32
+                || tree.root_id_path.len() > 32
+            {
+                return Err(invalid("invalid location tree selector"));
             }
             name.render(&names::NameFacts::default())?;
         }

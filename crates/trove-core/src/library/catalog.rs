@@ -31,18 +31,26 @@ pub const CATALOG_TYPE: &str = "trove:catalog";
 pub const AUTHOR_TYPE: &str = "trove:author";
 pub const PERSON_TYPE: &str = "trove:person";
 pub const PUBLIC_IDENTITY_TYPE: &str = "trove:public_identity";
+pub const COLLECTION_TYPE: &str = "trove:collection";
 pub const WORK_TYPE: &str = "trove:work";
-pub const ARTIFACT_TYPE: &str = "file-store:artifact";
+pub const WORK_BODY_TYPE: &str = "trove:work_body";
+pub const ARTIFACT_TYPE: &str = "trove:artifact";
+pub const FILE_TYPE: &str = "trove:file";
+pub const SOURCE_LOCATION_TYPE: &str = "trove:source_location";
 pub const TAG_TYPE: &str = "trove:tag";
 
 pub const PERSON_IDENTITY_RELATION: &str = "trove:identity";
 pub const AUTHORED_RELATION: &str = "trove:authored";
-pub const WORK_FILE_RELATION: &str = "trove:file";
-pub const WORK_ARTIFACT_RELATION: &str = "file-store:artifact";
-pub const ARTIFACT_FILE_RELATION: &str = "file-store:blob";
+pub const IN_COLLECTION_RELATION: &str = "trove:in_collection";
+pub const HAS_BODY_RELATION: &str = "trove:has_body";
+pub const WORK_ARTIFACT_RELATION: &str = "trove:has_artifact";
+pub const ARTIFACT_FILE_RELATION: &str = "trove:representation";
+pub const LOCATED_AT_RELATION: &str = "trove:located_at";
 pub const WORK_TAG_RELATION: &str = "trove:tagged";
 pub const TAG_PARENT_RELATION: &str = "trove:tag_parent";
 pub const TAG_ALIAS_RELATION: &str = "trove:tag_alias";
+pub const RELATED_TO_RELATION: &str = "trove:related_to";
+pub const WORK_FILE_RELATION: &str = "trove:file";
 
 pub const EXTERNAL_ID_PROPERTY: &str = "trove:external_id";
 pub const SOURCE_PROPERTY: &str = "trove:source";
@@ -149,6 +157,63 @@ pub fn record_mutation(temp_id: String, record: Record) -> Result<ItemMutation, 
         properties,
         file: None,
     })
+}
+
+/// Build a `trove:work_body` Text item mutation for long work bodies (> 2 KiB).
+pub fn work_body_mutation(
+    temp_id: String,
+    title: String,
+    format: Option<&str>,
+) -> Result<ItemMutation, ConnectError> {
+    let mut properties = ItemProperties::new();
+    if let Some(format) = format {
+        nonempty(format, 32, "work body format")?;
+        properties.insert(facts::BODY_FORMAT_PROPERTY.into(), format.into());
+    }
+    Ok(ItemMutation::Create {
+        temp_id,
+        kind: ItemContentKind::Text,
+        types: vec![CATALOG_TYPE.into(), WORK_BODY_TYPE.into()],
+        title,
+        properties,
+        file: None,
+    })
+}
+
+/// Build a `trove:source_location` item mutation with indexed parent directory
+/// and directory components derived from `rel_path`.
+pub fn source_location_mutation(
+    temp_id: String,
+    root_id: Option<&str>,
+    rel_path: &str,
+    external_id: Option<ExternalId>,
+) -> Result<ItemMutation, ConnectError> {
+    nonempty(rel_path, 4096, "source relative path")?;
+    let components: Vec<String> = rel_path.split('/').map(str::to_owned).collect();
+    super::views::validate_components(&components, 256)?;
+    let mut properties = ItemProperties::new();
+    if let Some(root_id) = root_id {
+        nonempty(root_id, 256, "source root id")?;
+        properties.insert(facts::SOURCE_ROOT_ID.into(), root_id.into());
+    }
+    properties.insert(facts::SOURCE_REL_PATH.into(), rel_path.into());
+    properties.insert(
+        facts::SOURCE_PARENT_DIR.into(),
+        normalize::source_parent_dir(rel_path).into(),
+    );
+    properties.insert(
+        facts::SOURCE_DIR_COMPONENTS.into(),
+        serde_json::json!(normalize::source_directory_components(rel_path)),
+    );
+    record_mutation(
+        temp_id,
+        Record {
+            type_id: SOURCE_LOCATION_TYPE.into(),
+            title: components.last().cloned().unwrap_or_default(),
+            external_id,
+            properties,
+        },
+    )
 }
 
 /// Construct one independent source assertion for a normal shared graph batch.
@@ -274,18 +339,6 @@ impl<'a> Catalog<'a> {
             .client
             .item_apply(schema::subscriptions().command(space.clone())?)
             .await?;
-        self.library
-            .client
-            .item_apply(super::views::date_layout::name_schema().command(space.clone())?)
-            .await?;
-        self.library
-            .saved_views()
-            .initialize_historical_flat_aliases()
-            .await?;
-        self.library
-            .saved_views()
-            .initialize_historical_import_days()
-            .await?;
         let installed = self
             .library
             .client
@@ -316,11 +369,21 @@ impl<'a> Catalog<'a> {
         target: String,
         assertion: Assertion,
     ) -> Result<ItemMutationResult, ConnectError> {
-        if relation == WORK_FILE_RELATION {
+        if relation == WORK_FILE_RELATION || relation == ARTIFACT_FILE_RELATION {
             let file = self.library.get(target.clone()).await?;
             if file.summary.kind != ItemContentKind::File {
                 return Err(ConnectError::invalid_argument(
-                    "work file target must have File content",
+                    "file relation target must have File content",
+                ));
+            }
+        } else if relation == HAS_BODY_RELATION {
+            let body = self.library.get(target.clone()).await?;
+            if !matches!(
+                body.summary.kind,
+                ItemContentKind::Text | ItemContentKind::Structured
+            ) {
+                return Err(ConnectError::invalid_argument(
+                    "work body target must have Text or Structured content",
                 ));
             }
         }

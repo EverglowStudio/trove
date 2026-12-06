@@ -9,10 +9,6 @@ fn supported_leaf(node: &Node) -> bool {
         Operation::Representations { name, .. } => matches!(
             name.tokens.as_slice(),
             [names::NameToken::OriginalName | names::NameToken::WorkLeaf]
-                | [
-                    names::NameToken::DateSourceLabel,
-                    names::NameToken::OriginalName
-                ]
         ),
         _ => false,
     }
@@ -180,11 +176,10 @@ impl<R: ViewRead> Views<'_, R> {
                 if page.has_more || page.entries.len() > limit as usize {
                     return Ok(None);
                 }
-                Ok(Some(representation_entries(
-                    page.entries,
-                    name,
-                    &plan.definition.providers,
-                )?))
+                let entries = self
+                    .hydrate_representation_entries(plan, selection, page.entries, name)
+                    .await?;
+                Ok(Some(entries.into_iter().map(|item| item.entry).collect()))
             }
             _ => Ok(None),
         }

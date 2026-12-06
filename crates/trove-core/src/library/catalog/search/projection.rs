@@ -4,23 +4,21 @@ use super::{
 };
 use crate::library::catalog::{
     ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION, EXTERNAL_ID_PROPERTY,
-    PERSON_IDENTITY_RELATION, PERSON_TYPE, PUBLIC_IDENTITY_TYPE, TAG_ALIAS_RELATION, TAG_TYPE,
-    WORK_ARTIFACT_RELATION, WORK_TAG_RELATION, WORK_TYPE,
-    facts::{PRESENTATION_FACTS, SOURCE_REL_PATH},
-    projection::SUMMARY_PROPERTY,
+    HAS_BODY_RELATION, LOCATED_AT_RELATION, PERSON_IDENTITY_RELATION, PERSON_TYPE,
+    PUBLIC_IDENTITY_TYPE, SOURCE_LOCATION_TYPE, TAG_ALIAS_RELATION, TAG_TYPE,
+    WORK_ARTIFACT_RELATION, WORK_BODY_TYPE, WORK_TAG_RELATION, WORK_TYPE,
+    facts::{PRESENTATION_FACTS, SOURCE_REL_PATH, SUMMARY_PROPERTY},
 };
-use crate::library::views::date_layout::{self, ASSIGNED_LEAF, FLAT_ALIAS_LEAF};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use weft_core::{ConnectError, items::*};
 use weft_storage::Store;
 
-pub const ALIASES_PROPERTY: &str = "trove:aliases";
-const SOURCE_ARTIFACT: &str = "file-store:source_artifact";
-const SOURCE_PATH: &str = "file-store:source_path";
-const PATH_BLOB: &str = "file-store:path_blob";
+pub use crate::library::catalog::facts::ALIASES_PROPERTY;
+
 const MAX_FIELD_CHARS: usize = 1024;
+const MAX_BODY_CHUNKS: usize = 16;
 const MAX_PATH_DEPTH: usize = 256;
 pub(super) const INPUT_BATCH: usize = 64;
 
@@ -112,6 +110,11 @@ pub(super) struct Document {
     pub item_id: String,
     kind: SearchKind,
     fields: Vec<Field>,
+    /// Auxiliary owned dependency IDs (such as `trove:work_body`) tracked in
+    /// `trove_search_dependency` for incremental invalidation without restricting
+    /// directory-scope visibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_dependencies: Vec<String>,
 }
 
 impl Document {
@@ -125,6 +128,23 @@ impl Document {
             return;
         }
         self.fields.push(Field::new(kind, value, evidence, None));
+    }
+
+    fn push_dependency(&mut self, id: String) {
+        if !self.extra_dependencies.contains(&id) {
+            self.extra_dependencies.push(id);
+        }
+    }
+
+    fn push_body_chunks(&mut self, text: &str) {
+        let mut chars = text.trim().chars().peekable();
+        for _ in 0..MAX_BODY_CHUNKS {
+            if chars.peek().is_none() {
+                break;
+            }
+            let chunk: String = chars.by_ref().take(MAX_FIELD_CHARS).collect();
+            self.push(SearchField::Summary, &chunk, &[]);
+        }
     }
 
     pub fn keys(&self) -> BTreeSet<String> {
@@ -170,6 +190,13 @@ impl Document {
 
     pub fn dependencies(&self) -> impl Iterator<Item = &String> {
         self.fields.iter().flat_map(|field| &field.evidence)
+    }
+
+    pub fn index_dependencies(&self) -> impl Iterator<Item = &String> {
+        self.fields
+            .iter()
+            .flat_map(|field| &field.evidence)
+            .chain(&self.extra_dependencies)
     }
 
     pub fn directory_name_parents(&self) -> impl Iterator<Item = &String> {
@@ -484,6 +511,8 @@ struct Labels {
     tags: Relations,
     aliases: Relations,
     profiles: Relations,
+    bodies: Relations,
+    body_texts: BTreeMap<String, String>,
     properties: Properties,
 }
 
@@ -508,6 +537,27 @@ impl Labels {
         let tags = reader
             .related(&work_ids, WORK_TAG_RELATION, Outgoing, &[TAG_TYPE])
             .await?;
+        let bodies = reader
+            .related(&work_ids, HAS_BODY_RELATION, Outgoing, &[WORK_BODY_TYPE])
+            .await?;
+        let mut body_texts = BTreeMap::new();
+        for body_id in targets(&bodies) {
+            let key = ItemBodyKey {
+                space: reader.space.clone(),
+                item_id: body_id.clone(),
+            };
+            match reader.store.item_body_get(&key).await {
+                Ok(snapshot) => {
+                    if let Some(text) = snapshot.text
+                        && !text.trim().is_empty()
+                    {
+                        body_texts.insert(body_id, text);
+                    }
+                }
+                Err(ItemError::NotFound | ItemError::BodyNotReady) => {}
+                Err(error) => return Err(item_error(error)),
+            }
+        }
         let mut tag_ids = ids(TAG_TYPE);
         tag_ids.extend(targets(&tags));
         let mut aliases = reader
@@ -553,6 +603,8 @@ impl Labels {
             tags,
             aliases,
             profiles,
+            bodies,
+            body_texts,
             properties: reader.properties(&property_ids).await?,
         })
     }
@@ -584,6 +636,14 @@ impl Labels {
                 && let Some(summary) = properties.get(SUMMARY_PROPERTY).and_then(Value::as_str)
             {
                 doc.push(SearchField::Summary, summary, &[]);
+            }
+        }
+        if doc.kind == SearchKind::Work {
+            for body in self.bodies.get(&item.id).into_iter().flatten() {
+                doc.push_dependency(body.item.id.clone());
+                if let Some(text) = self.body_texts.get(&body.item.id) {
+                    doc.push_body_chunks(text);
+                }
             }
         }
         for relations in [&self.aliases, &self.profiles] {
@@ -618,10 +678,9 @@ impl Labels {
 struct Occurrences {
     bindings: Relations,
     works: Relations,
-    path_bindings: Relations,
-    path_sources: Relations,
-    source_artifacts: Relations,
-    source_properties: Properties,
+    artifact_properties: Properties,
+    locations: Relations,
+    location_properties: Properties,
 }
 
 impl Occurrences {
@@ -630,85 +689,47 @@ impl Occurrences {
         let bindings = reader
             .related(files, ARTIFACT_FILE_RELATION, Incoming, &[ARTIFACT_TYPE])
             .await?;
+        let artifact_ids = targets(&bindings);
         let works = reader
+            .related(&artifact_ids, WORK_ARTIFACT_RELATION, Incoming, &[WORK_TYPE])
+            .await?;
+        let locations = reader
             .related(
-                &targets(&bindings),
-                WORK_ARTIFACT_RELATION,
-                Incoming,
-                &[WORK_TYPE],
+                &artifact_ids,
+                LOCATED_AT_RELATION,
+                Outgoing,
+                &[SOURCE_LOCATION_TYPE],
             )
             .await?;
-        let path_bindings = reader.related(files, PATH_BLOB, Incoming, &[]).await?;
-        let path_sources = reader
-            .related(&targets(&path_bindings), SOURCE_PATH, Incoming, &[])
-            .await?;
-        let source_ids = targets(&path_sources);
-        let source_artifacts = reader
-            .related(&source_ids, SOURCE_ARTIFACT, Outgoing, &[ARTIFACT_TYPE])
-            .await?;
-        let source_properties = reader.properties(&source_ids).await?;
+        let artifact_properties = reader.properties(&artifact_ids).await?;
+        let location_properties = reader.properties(&targets(&locations)).await?;
         Ok(Self {
             bindings,
             works,
-            path_bindings,
-            path_sources,
-            source_artifacts,
-            source_properties,
+            artifact_properties,
+            locations,
+            location_properties,
         })
     }
 
     fn apply(&self, doc: &mut Document, item: &ItemSummary) {
-        let mut owners = BTreeMap::<_, BTreeSet<_>>::new();
         for binding in self.bindings.get(&item.id).into_iter().flatten() {
             for work in self.works.get(&binding.item.id).into_iter().flatten() {
                 let evidence = [binding.item.id.clone(), work.item.id.clone()];
-                owners
-                    .entry(&binding.item.id)
-                    .or_default()
-                    .insert(&work.item.id);
                 doc.push(SearchField::FileName, &binding.edge.name, &evidence);
-                for property in [ASSIGNED_LEAF, FLAT_ALIAS_LEAF] {
-                    if let Some(key) = binding
-                        .edge
-                        .properties
-                        .get(property)
-                        .and_then(Value::as_str)
-                    {
-                        doc.push(
-                            SearchField::FileName,
-                            &date_layout::display_name(key),
-                            &evidence,
-                        );
-                    }
-                }
-                if let Some(name) =
-                    date_layout::historical_video_display_name(&binding.edge.properties)
-                {
-                    doc.push(SearchField::FileName, &name, &evidence);
-                }
                 push_presentation(doc, &binding.edge.properties, &evidence, true);
-            }
-        }
-        for path in self.path_bindings.get(&item.id).into_iter().flatten() {
-            for source in self.path_sources.get(&path.item.id).into_iter().flatten() {
-                let Some(properties) = self.source_properties.get(&source.item.id) else {
-                    continue;
-                };
-                for artifact in self
-                    .source_artifacts
-                    .get(&source.item.id)
-                    .into_iter()
-                    .flatten()
-                {
-                    for work in owners.get(&artifact.item.id).into_iter().flatten() {
+                if let Some(art_props) = self.artifact_properties.get(&binding.item.id) {
+                    push_presentation(doc, art_props, &evidence, true);
+                }
+                for location in self.locations.get(&binding.item.id).into_iter().flatten() {
+                    if let Some(loc_props) = self.location_properties.get(&location.item.id) {
                         push_presentation(
                             doc,
-                            properties,
+                            loc_props,
                             &[
-                                path.item.id.clone(),
-                                source.item.id.clone(),
-                                artifact.item.id.clone(),
-                                (*work).clone(),
+                                location.item.id.clone(),
+                                binding.item.id.clone(),
+                                work.item.id.clone(),
                             ],
                             true,
                         );
@@ -815,6 +836,7 @@ pub(super) async fn documents(
             item_id: item.id.clone(),
             kind,
             fields: Vec::new(),
+            extra_dependencies: Vec::new(),
         };
         if kind == SearchKind::File {
             occurrences.apply(&mut doc, item);
@@ -848,7 +870,6 @@ pub(super) async fn affected_by_edges(
     let mut tags = touched.clone();
     let mut authors = touched.clone();
     let mut artifacts = touched.clone();
-    let mut paths = touched.clone();
     for direction in [Incoming, Outgoing] {
         tags.extend(targets(
             &reader
@@ -869,17 +890,21 @@ pub(super) async fn affected_by_edges(
             &[ARTIFACT_TYPE][..],
             &mut artifacts,
         ),
-        (SOURCE_PATH, Outgoing, &[][..], &mut paths),
     ] {
         into.extend(targets(
             &reader.related(touched, relation, direction, types).await?,
         ));
     }
+    artifacts.extend(targets(
+        &reader
+            .related(touched, LOCATED_AT_RELATION, Incoming, &[ARTIFACT_TYPE])
+            .await?,
+    ));
     for (ids, relation, direction, types) in [
         (&tags, WORK_TAG_RELATION, Incoming, &[WORK_TYPE][..]),
         (&authors, AUTHORED_RELATION, Outgoing, &[WORK_TYPE][..]),
+        (touched, HAS_BODY_RELATION, Incoming, &[WORK_TYPE][..]),
         (&artifacts, ARTIFACT_FILE_RELATION, Outgoing, &[][..]),
-        (&paths, PATH_BLOB, Outgoing, &[][..]),
     ] {
         affected.extend(targets(
             &reader.related(ids, relation, direction, types).await?,

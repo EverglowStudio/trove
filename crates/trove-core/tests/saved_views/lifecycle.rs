@@ -467,10 +467,11 @@ async fn paging_lifecycle() {
     })
     .await
     .unwrap();
-    assert_eq!(rest.entries.len(), 2);
+    assert_eq!(rest.entries.len(), 3);
     assert!(!rest.has_more);
     assert_eq!(first.entries[0].name, "0001.jpg");
     assert_eq!(rest.entries[1].name, "0130.jpg");
+    assert_eq!(rest.entries[2].name, "cover.jpg");
     let bindings = first
         .entries
         .iter()
@@ -491,7 +492,7 @@ async fn paging_lifecycle() {
             _ => panic!("expected full binding identity"),
         })
         .collect::<BTreeSet<_>>();
-    assert_eq!(bindings.len(), 130);
+    assert_eq!(bindings.len(), 131);
     assert_eq!(
         boxed_fixture(|| saved.lookup(
             item_id.clone(),

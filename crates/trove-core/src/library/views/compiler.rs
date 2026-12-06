@@ -13,12 +13,25 @@ use weft_core::{
 use weft_storage::{ItemReadSnapshot, Store};
 
 const MAX_PINNED_COUNTS: usize = 512;
+const MAX_PINNED_HYDRATION: usize = 4096;
 
-/// Adaptive parent counts are repeated while compiling their descendants.
-/// Keep the checked results with the immutable Item reads that produced them.
+type SummaryCacheKey = (String, String, String);
+type PropertyCacheKey = ([u8; 32], bool, String);
+type RelatedCacheKey = ([u8; 32], String);
+
+#[derive(Default)]
+struct HydrationCache {
+    summaries: Mutex<HashMap<SummaryCacheKey, ItemSummary>>,
+    properties: Mutex<HashMap<PropertyCacheKey, Vec<ItemPropertyReadValue>>>,
+    related: Mutex<HashMap<RelatedCacheKey, ItemFirstRelated>>,
+}
+
+/// Adaptive parent counts and repeated work/creator hydration reads are shared
+/// across descendants compiled from one immutable pinned Item snapshot.
 pub struct ViewReadSnapshot {
     reads: ItemReadSnapshot,
     counts: Mutex<HashMap<[u8; 32], DateCount>>,
+    hydration: HydrationCache,
 }
 
 impl ViewReadSnapshot {
@@ -26,6 +39,7 @@ impl ViewReadSnapshot {
         Self {
             reads,
             counts: Mutex::default(),
+            hydration: HydrationCache::default(),
         }
     }
 
@@ -38,6 +52,7 @@ pub struct ViewCompiler<'a> {
     source: ReadFrom<'a>,
     state: ViewReadState,
     counts: Option<&'a Mutex<HashMap<[u8; 32], DateCount>>>,
+    hydration: Option<&'a HydrationCache>,
 }
 
 enum ReadFrom<'a> {
@@ -51,6 +66,7 @@ impl<'a> ViewCompiler<'a> {
             source: ReadFrom::Owner(owner),
             state: ViewReadState { space, version },
             counts: None,
+            hydration: None,
         }
     }
 
@@ -62,12 +78,14 @@ impl<'a> ViewCompiler<'a> {
                 version: reads.version().clone(),
             },
             counts: None,
+            hydration: None,
         }
     }
 
     pub fn pinned_for_compilation(snapshot: &'a ViewReadSnapshot, space: ItemSpaceKey) -> Self {
         Self {
             counts: Some(&snapshot.counts),
+            hydration: Some(&snapshot.hydration),
             ..Self::pinned(snapshot.items(), space)
         }
     }
@@ -159,6 +177,74 @@ impl QueryRead for ViewCompiler<'_> {
     ) -> Result<ItemList, ConnectError> {
         let space = self.space();
         let version = self.state.version.clone();
+        if let Some(cache) = self.hydration
+            && after.is_empty()
+            && query.scope == ItemQueryScope::All
+            && query.order.is_empty()
+            && let ItemPredicate::Ids { ids } = &query.predicate
+            && ids.len() <= limit as usize
+        {
+            let mut found = Vec::new();
+            let mut missing = Vec::new();
+            {
+                let map = cache
+                    .summaries
+                    .lock()
+                    .map_err(|_| ConnectError::internal("view summary cache"))?;
+                for id in ids {
+                    let key = (space.app_id.clone(), space.workspace_id.clone(), id.clone());
+                    if let Some(item) = map.get(&key) {
+                        found.push(ItemEntry {
+                            item: item.clone(),
+                            edge: None,
+                        });
+                    } else {
+                        missing.push(id.clone());
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                let fetch_space = space.clone();
+                let fetch_query = ItemQuery {
+                    scope: ItemQueryScope::All,
+                    predicate: ItemPredicate::Ids { ids: missing },
+                    order: Vec::new(),
+                };
+                let fetched = self
+                    .read(move |store| {
+                        Box::pin(async move {
+                            store
+                                .item_query_checked(&fetch_space, &version, &fetch_query, "", limit)
+                                .await
+                                .map_err(item_error)
+                        })
+                    })
+                    .await?;
+                let mut map = cache
+                    .summaries
+                    .lock()
+                    .map_err(|_| ConnectError::internal("view summary cache"))?;
+                if map.len() + fetched.entries.len() > MAX_PINNED_HYDRATION {
+                    map.clear();
+                }
+                for entry in fetched.entries {
+                    let key = (
+                        space.app_id.clone(),
+                        space.workspace_id.clone(),
+                        entry.item.id.clone(),
+                    );
+                    map.insert(key, entry.item.clone());
+                    found.push(entry);
+                }
+            }
+            found.sort_by(|a, b| a.item.id.cmp(&b.item.id));
+            found.dedup_by(|a, b| a.item.id == b.item.id);
+            return Ok(ItemList {
+                entries: found,
+                through: String::new(),
+                has_more: false,
+            });
+        }
         self.read(move |store| {
             Box::pin(async move {
                 store
@@ -272,13 +358,91 @@ impl QueryRead for ViewCompiler<'_> {
         }
         Ok(count)
     }
-    versioned_read!(
-        properties_raw,
-        item_properties,
-        ReadItemProperties,
-        ItemPropertiesPage,
-        stamped
-    );
+    async fn properties_raw(
+        &self,
+        request: ReadItemProperties,
+    ) -> Result<ItemPropertiesPage, ConnectError> {
+        if request.space != self.state.space {
+            return Err(plan::invalid("view request belongs to another space"));
+        }
+        let expected = self.state.version.clone();
+        if let Some(cache) = self.hydration
+            && !request.request.owners.is_empty()
+            && request.request.expected == expected
+        {
+            let path_key = *blake3::hash(
+                &serde_json::to_vec(&(&request.space, &request.request.paths))
+                    .map_err(|_| plan::invalid("property cache encoding"))?,
+            )
+            .as_bytes();
+            let owner_key = |owner: &ItemPropertyOwner| match owner {
+                ItemPropertyOwner::Item { id } => (path_key, false, id.clone()),
+                ItemPropertyOwner::Edge { id } => (path_key, true, id.clone()),
+            };
+            let mut cached = Vec::with_capacity(request.request.owners.len());
+            let mut missing = Vec::new();
+            {
+                let map = cache
+                    .properties
+                    .lock()
+                    .map_err(|_| ConnectError::internal("view property cache"))?;
+                for owner in &request.request.owners {
+                    if let Some(values) = map.get(&owner_key(owner)) {
+                        cached.push(Some(ItemPropertyEntry {
+                            owner: owner.clone(),
+                            values: values.clone(),
+                        }));
+                    } else {
+                        cached.push(None);
+                        missing.push(owner.clone());
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                let fetch = ReadItemProperties {
+                    space: request.space.clone(),
+                    request: ItemPropertyReadRequest {
+                        owners: missing,
+                        paths: request.request.paths.clone(),
+                        expected: expected.clone(),
+                    },
+                };
+                let fetched = self
+                    .read(move |store| {
+                        Box::pin(async move {
+                            versioned_read!(@stamped store, fetch, expected, item_properties)
+                        })
+                    })
+                    .await?;
+                let mut map = cache
+                    .properties
+                    .lock()
+                    .map_err(|_| ConnectError::internal("view property cache"))?;
+                if map.len() + fetched.entries.len() > MAX_PINNED_HYDRATION {
+                    map.clear();
+                }
+                let mut fetched_iter = fetched.entries.into_iter();
+                for slot in &mut cached {
+                    if slot.is_none()
+                        && let Some(entry) = fetched_iter.next()
+                    {
+                        map.insert(owner_key(&entry.owner), entry.values.clone());
+                        *slot = Some(entry);
+                    }
+                }
+            }
+            return Ok(ItemPropertiesPage {
+                version: self.state.version.clone(),
+                entries: cached.into_iter().flatten().collect(),
+            });
+        }
+        self.read(move |store| {
+            Box::pin(async move {
+                versioned_read!(@stamped store, request, expected, item_properties)
+            })
+        })
+        .await
+    }
     versioned_read!(
         assertions_raw,
         item_selection_assertions,
@@ -286,13 +450,84 @@ impl QueryRead for ViewCompiler<'_> {
         ItemAssertionPage,
         stamped
     );
-    versioned_read!(
-        first_related_raw,
-        item_first_related,
-        FirstRelated,
-        ItemFirstRelatedPage,
-        stamped
-    );
+    async fn first_related_raw(
+        &self,
+        request: FirstRelated,
+    ) -> Result<ItemFirstRelatedPage, ConnectError> {
+        if request.space != self.state.space {
+            return Err(plan::invalid("view request belongs to another space"));
+        }
+        let expected = self.state.version.clone();
+        if let Some(cache) = self.hydration
+            && !request.request.unit_ids.is_empty()
+            && request.request.expected == expected
+        {
+            let step_key = *blake3::hash(
+                &serde_json::to_vec(&(&request.space, &request.request.steps))
+                    .map_err(|_| plan::invalid("related cache encoding"))?,
+            )
+            .as_bytes();
+            let mut cached = Vec::with_capacity(request.request.unit_ids.len());
+            let mut missing = Vec::new();
+            {
+                let map = cache
+                    .related
+                    .lock()
+                    .map_err(|_| ConnectError::internal("view related cache"))?;
+                for unit_id in &request.request.unit_ids {
+                    if let Some(entry) = map.get(&(step_key, unit_id.clone())) {
+                        cached.push(Some(entry.clone()));
+                    } else {
+                        cached.push(None);
+                        missing.push(unit_id.clone());
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                let fetch = FirstRelated {
+                    space: request.space.clone(),
+                    request: ItemFirstRelatedRequest {
+                        unit_ids: missing,
+                        steps: request.request.steps.clone(),
+                        expected: expected.clone(),
+                    },
+                };
+                let fetched = self
+                    .read(move |store| {
+                        Box::pin(async move {
+                            versioned_read!(@stamped store, fetch, expected, item_first_related)
+                        })
+                    })
+                    .await?;
+                let mut map = cache
+                    .related
+                    .lock()
+                    .map_err(|_| ConnectError::internal("view related cache"))?;
+                if map.len() + fetched.entries.len() > MAX_PINNED_HYDRATION {
+                    map.clear();
+                }
+                let mut fetched_iter = fetched.entries.into_iter();
+                for slot in &mut cached {
+                    if slot.is_none()
+                        && let Some(entry) = fetched_iter.next()
+                    {
+                        map.insert((step_key, entry.unit_id.clone()), entry.clone());
+                        *slot = Some(entry);
+                    }
+                }
+            }
+            return Ok(ItemFirstRelatedPage {
+                version: self.state.version.clone(),
+                entries: cached.into_iter().flatten().collect(),
+            });
+        }
+        self.read(move |store| {
+            Box::pin(async move {
+                versioned_read!(@stamped store, request, expected, item_first_related)
+            })
+        })
+        .await
+    }
     versioned_read!(
         lookup_group_raw,
         item_selection_group_lookup,

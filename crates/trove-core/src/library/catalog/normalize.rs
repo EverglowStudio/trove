@@ -3,6 +3,15 @@ use super::facts::*;
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Timelike};
 use weft_core::ConnectError;
 
+/// Exact normalized parent directory path of one source-relative path.
+/// Returns an empty string for root-level files without a '/' separator.
+pub fn source_parent_dir(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((directories, _)) => directories.to_owned(),
+        None => String::new(),
+    }
+}
+
 /// Indexed raw directory components of one Source path, excluding its final
 /// file component. Keep first occurrences of byte-identical strings only; do
 /// not normalize, trim, expand prefixes or infer a path from a display name.

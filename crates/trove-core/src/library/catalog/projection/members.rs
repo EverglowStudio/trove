@@ -1,15 +1,14 @@
 use super::*;
-use crate::library::views::date_layout::{
-    FOLDER_CLAIM, HISTORICAL_DATE_EXCLUDED, HISTORICAL_IMPORT_DAY, WORK_FOLDER, WORK_OWNER,
-};
 use facts::{MediaFacts, PresentationFacts};
-use weft_core::items::{ItemPropertyMutation, ItemPropertyValue};
+use weft_core::items::{ItemPropertyMutation, ItemPropertyPathSegment, ItemPropertyValue};
 
 struct BindingPublication<'a> {
     name: &'a str,
+    variant_key: &'a str,
+    explicit_preferred: Option<bool>,
     assertion: Assertion,
     facts: Facts,
-    reimport_is_new: bool,
+    ext: Option<&'a Map<String, Value>>,
 }
 
 impl Catalog<'_> {
@@ -22,7 +21,7 @@ impl Catalog<'_> {
         file: &Item,
         mutations: &mut Vec<ItemMutation>,
     ) -> Result<(), ConnectError> {
-        // Import scopes and the CAS hash are independent of the logical member.
+        // Import scopes and CAS hashes are independent of the logical member.
         let external_id = public.member_external_id(provider)?;
         let key = external_id.key()?;
         let existing = self
@@ -58,11 +57,6 @@ impl Catalog<'_> {
             observed_time(&existing, TimeField::FirstImport).or(publication.first_published_at_ms);
         let previous_import = observed_time(&existing, TimeField::LatestImport).or(first_import);
         let latest_import = previous_import.max(publication.reimported_at_ms);
-        let reimport_is_new = latest_import > previous_import;
-        let retain_historical_placement = !reimport_is_new
-            && existing
-                .as_ref()
-                .is_some_and(|item| item.properties.contains_key(HISTORICAL_IMPORT_DAY));
         let media = MediaFacts {
             kind: public.media.kind,
             mime: public.media.mime.clone(),
@@ -70,11 +64,16 @@ impl Catalog<'_> {
             display_unit_ref: None,
             page_ordinal: public.media.page_ordinal,
         };
+        let collection = public
+            .media
+            .collection
+            .clone()
+            .or_else(|| public.work.collection.clone());
         let presentation = PresentationFacts {
             original_name: Some(public.media.name.clone()),
             provider_work_id: Some(public.work.external_id.value.clone()),
             provider_file_id: Some(public.media.external_id.value.clone()),
-            collection: public.media.collection.clone(),
+            collection,
             binding_key: Some(external_id.value.clone()),
             ..PresentationFacts::default()
         };
@@ -103,47 +102,51 @@ impl Catalog<'_> {
             presentation: Some(presentation.clone()),
             ..Facts::default()
         };
-        let (date_names, binding_names) = if retain_historical_placement {
-            (ItemProperties::new(), ItemProperties::new())
-        } else {
-            self.publication_name(
-                publication,
-                public,
-                existing.as_ref(),
-                latest_import,
-                &external_id.value,
-                &artifact_facts,
-            )
-            .await?
-        };
+        let mut extra_media_props = ItemProperties::new();
+        if let Some(width) = public.media.width {
+            extra_media_props.insert(facts::WIDTH.into(), width.into());
+        }
+        if let Some(height) = public.media.height {
+            extra_media_props.insert(facts::HEIGHT.into(), height.into());
+        }
+        if let Some(duration_ms) = public.media.duration_ms {
+            extra_media_props.insert(facts::DURATION_MS.into(), duration_ms.into());
+        }
+        if let Some(url) = &public.media.source_url {
+            extra_media_props.insert(facts::SOURCE_URL.into(), url.clone().into());
+        }
+        if let Some(host) = derive_source_host(
+            public.media.source_host.as_deref(),
+            public.media.source_url.as_deref(),
+        ) {
+            extra_media_props.insert(facts::SOURCE_HOST.into(), host.into());
+        }
         let artifact = match existing {
             Some(existing) => {
-                if !retain_historical_placement {
-                    for property in [HISTORICAL_IMPORT_DAY, FOLDER_CLAIM, WORK_FOLDER, WORK_OWNER] {
-                        if existing.properties.contains_key(property)
-                            && !date_names.contains_key(property)
-                        {
-                            mutations.push(ItemMutation::SetProperty {
-                                item: ItemRef::Id(existing.summary.id.clone()),
-                                key: property.into(),
-                                value: None,
-                            });
-                        }
-                    }
-                }
                 let mut properties = facts::fact_properties(&artifact_facts)?;
-                properties.extend(date_names);
-                update_properties(&existing, properties, mutations);
+                properties.extend(extra_media_props.clone());
+                if let Some(ext) = &public.media.ext
+                    && !ext.is_empty()
+                {
+                    properties.insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
+                }
+                update_properties(&existing, properties, mutations)?;
                 ItemRef::Id(existing.summary.id)
             }
             None => {
+                let mut initial_props = extra_media_props.clone();
+                if let Some(ext) = &public.media.ext
+                    && !ext.is_empty()
+                {
+                    initial_props.insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
+                }
                 mutations.push(record_with_facts_mutation(
                     "artifact".into(),
                     Record {
                         type_id: ARTIFACT_TYPE.into(),
                         title: public.media.name.clone(),
                         external_id: Some(external_id),
-                        properties: date_names,
+                        properties: initial_props,
                     },
                     &artifact_facts,
                 )?);
@@ -159,6 +162,11 @@ impl Catalog<'_> {
             mutations,
         )
         .await?;
+        let variant_key = public
+            .media
+            .variant_key
+            .as_deref()
+            .unwrap_or(facts::DEFAULT_VARIANT_KEY);
         let binding = Facts {
             times: import_times(
                 &source,
@@ -178,14 +186,16 @@ impl Catalog<'_> {
             file,
             BindingPublication {
                 name: &public.media.name,
+                variant_key,
+                explicit_preferred: public.media.is_preferred,
                 assertion: Assertion {
                     source: provider.into(),
                     confirmed: false,
                     role: None,
-                    properties: binding_names,
+                    properties: extra_media_props,
                 },
                 facts: binding,
-                reimport_is_new,
+                ext: public.media.ext.as_ref().filter(|ext| !ext.is_empty()),
             },
             mutations,
         )
@@ -201,12 +211,14 @@ impl Catalog<'_> {
     ) -> Result<(), ConnectError> {
         let BindingPublication {
             name,
-            assertion,
+            variant_key,
+            explicit_preferred,
+            mut assertion,
             facts,
-            reimport_is_new,
+            ext,
         } = publication;
-        if let ItemRef::Id(parent) = &artifact {
-            let existing = self
+        let existing_entries = if let ItemRef::Id(parent) = &artifact {
+            let page = self
                 .library
                 .query(
                     ItemQuery {
@@ -218,81 +230,192 @@ impl Catalog<'_> {
                         order: Vec::new(),
                     },
                     String::new(),
-                    2,
+                    128,
                 )
                 .await?;
-            match existing.entries.as_slice() {
-                [] => {}
-                [entry] => {
-                    let same_content = entry
-                        .item
-                        .file
-                        .as_ref()
-                        .zip(file.summary.file.as_ref())
-                        .is_some_and(|(a, b)| a.hash == b.hash && a.size == b.size);
-                    if !same_content {
-                        return Err(ConnectError::failed_precondition(
-                            "publication member is already bound to different bytes",
-                        ));
-                    }
-                    let edge = entry
-                        .edge
-                        .as_ref()
-                        .ok_or_else(|| ConnectError::internal("missing publication binding"))?;
-                    if edge.name != name {
-                        mutations.push(ItemMutation::SetEdgeName {
-                            edge_id: edge.id.clone(),
-                            name: name.into(),
-                        });
-                    }
-                    let mut properties = assertion.properties;
-                    properties.extend(facts::fact_properties(&facts)?);
-                    let mut changes: Vec<_> = properties
-                        .into_iter()
-                        .filter(|(key, value)| edge.properties.get(key) != Some(value))
-                        .map(|(key, value)| ItemPropertyMutation::MapSet {
-                            path: Vec::new(),
-                            key,
-                            value: ItemPropertyValue::Atomic(value),
-                        })
-                        .collect();
-                    if reimport_is_new
-                        && edge.child == file.summary.id
-                        && edge.properties.contains_key(HISTORICAL_DATE_EXCLUDED)
-                    {
-                        changes.push(ItemPropertyMutation::MapDelete {
-                            path: Vec::new(),
-                            key: HISTORICAL_DATE_EXCLUDED.into(),
-                        });
-                    }
-                    if !changes.is_empty() {
-                        mutations.push(ItemMutation::EditEdgeProperties {
-                            edge_id: edge.id.clone(),
-                            mutations: changes,
-                        });
-                    }
-                    return Ok(());
+            if page.has_more {
+                return Err(ConnectError::resource_exhausted(
+                    "artifact representation budget exceeded",
+                ));
+            }
+            page.entries
+        } else {
+            Vec::new()
+        };
+
+        let matching: Vec<_> = existing_entries
+            .iter()
+            .filter(|entry| {
+                entry.edge.as_ref().is_some_and(|edge| {
+                    edge_variant_key(edge) == variant_key
+                })
+            })
+            .collect();
+
+        match matching.as_slice() {
+            [] => {
+                let any_preferred = existing_entries
+                    .iter()
+                    .any(|entry| entry.edge.as_ref().is_some_and(edge_is_preferred));
+                let is_preferred = explicit_preferred.unwrap_or(!any_preferred);
+                if is_preferred {
+                    clear_other_preferred(&existing_entries, None, mutations);
                 }
-                _ => {
+                assertion
+                    .properties
+                    .insert(facts::VARIANT_KEY.into(), variant_key.into());
+                assertion
+                    .properties
+                    .insert(facts::IS_PREFERRED.into(), is_preferred.into());
+                if let Some(ext) = ext {
+                    assertion
+                        .properties
+                        .insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
+                }
+                let mut link_mutation = assertion_with_facts_mutation(
+                    format!("artifact-file-{}", mutations.len()),
+                    ARTIFACT_FILE_RELATION.into(),
+                    artifact,
+                    ItemRef::Id(file.summary.id.clone()),
+                    assertion,
+                    &facts,
+                )?;
+                if let ItemMutation::Link { name: label, .. } = &mut link_mutation {
+                    *label = name.into();
+                }
+                mutations.push(link_mutation);
+                Ok(())
+            }
+            [entry] => {
+                let same_content = entry
+                    .item
+                    .file
+                    .as_ref()
+                    .zip(file.summary.file.as_ref())
+                    .is_some_and(|(a, b)| a.hash == b.hash && a.size == b.size);
+                if !same_content {
                     return Err(ConnectError::failed_precondition(
-                        "ambiguous publication binding",
+                        "publication member is already bound to different bytes",
                     ));
                 }
+                let edge = entry
+                    .edge
+                    .as_ref()
+                    .ok_or_else(|| ConnectError::internal("missing publication binding"))?;
+                if edge.name != name {
+                    mutations.push(ItemMutation::SetEdgeName {
+                        edge_id: edge.id.clone(),
+                        name: name.into(),
+                    });
+                }
+                let is_preferred = explicit_preferred.unwrap_or_else(|| {
+                    edge.properties
+                        .get(facts::IS_PREFERRED)
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true)
+                });
+                if is_preferred {
+                    clear_other_preferred(&existing_entries, Some(edge.id.as_str()), mutations);
+                }
+                let mut properties = assertion.properties;
+                properties.insert(facts::VARIANT_KEY.into(), variant_key.into());
+                properties.insert(facts::IS_PREFERRED.into(), is_preferred.into());
+                properties.extend(facts::fact_properties(&facts)?);
+                let mut changes: Vec<_> = properties
+                    .into_iter()
+                    .filter(|(key, value)| edge.properties.get(key) != Some(value))
+                    .map(|(key, value)| ItemPropertyMutation::MapSet {
+                        path: Vec::new(),
+                        key,
+                        value: ItemPropertyValue::Atomic(value),
+                    })
+                    .collect();
+                if let Some(patch) = ext {
+                    let existing_ext = edge
+                        .properties
+                        .get(facts::EXT_PROPERTY)
+                        .and_then(Value::as_object);
+                    let mut merged = existing_ext.cloned().unwrap_or_default();
+                    let mut changed_ext = Vec::new();
+                    for (key, value) in patch {
+                        if merged.get(key) != Some(value) {
+                            merged.insert(key.clone(), value.clone());
+                            changed_ext.push((key.clone(), value.clone()));
+                        }
+                    }
+                    facts::validate_ext(&merged)?;
+                    if !changed_ext.is_empty() {
+                        if existing_ext.is_none() {
+                            changes.push(ItemPropertyMutation::MapSet {
+                                path: Vec::new(),
+                                key: facts::EXT_PROPERTY.into(),
+                                value: ItemPropertyValue::Json(Value::Object(merged)),
+                            });
+                        } else {
+                            let path = vec![ItemPropertyPathSegment::Key(
+                                facts::EXT_PROPERTY.into(),
+                            )];
+                            for (key, value) in changed_ext {
+                                changes.push(ItemPropertyMutation::MapSet {
+                                    path: path.clone(),
+                                    key,
+                                    value: ItemPropertyValue::Atomic(value),
+                                });
+                            }
+                        }
+                    }
+                }
+                if !changes.is_empty() {
+                    mutations.push(ItemMutation::EditEdgeProperties {
+                        edge_id: edge.id.clone(),
+                        mutations: changes,
+                    });
+                }
+                Ok(())
             }
+            _ => Err(ConnectError::failed_precondition(
+                "ambiguous publication binding",
+            )),
         }
-        let mut assertion = assertion_with_facts_mutation(
-            "artifact-file".into(),
-            ARTIFACT_FILE_RELATION.into(),
-            artifact,
-            ItemRef::Id(file.summary.id.clone()),
-            assertion,
-            &facts,
-        )?;
-        if let ItemMutation::Link { name: label, .. } = &mut assertion {
-            *label = name.into();
+    }
+}
+
+pub(super) fn edge_variant_key(edge: &crate::library::ItemEdge) -> &str {
+    edge.properties
+        .get(facts::VARIANT_KEY)
+        .and_then(Value::as_str)
+        .unwrap_or(facts::DEFAULT_VARIANT_KEY)
+}
+
+pub(super) fn edge_is_preferred(edge: &crate::library::ItemEdge) -> bool {
+    edge.properties
+        .get(facts::IS_PREFERRED)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn clear_other_preferred(
+    entries: &[crate::library::ItemEntry],
+    keep_edge_id: Option<&str>,
+    mutations: &mut Vec<ItemMutation>,
+) {
+    for entry in entries {
+        let Some(edge) = &entry.edge else {
+            continue;
+        };
+        if keep_edge_id == Some(edge.id.as_str()) {
+            continue;
         }
-        mutations.push(assertion);
-        Ok(())
+        if edge_is_preferred(edge) {
+            mutations.push(ItemMutation::EditEdgeProperties {
+                edge_id: edge.id.clone(),
+                mutations: vec![ItemPropertyMutation::MapSet {
+                    path: Vec::new(),
+                    key: facts::IS_PREFERRED.into(),
+                    value: ItemPropertyValue::Atomic(Value::Bool(false)),
+                }],
+            });
+        }
     }
 }
 

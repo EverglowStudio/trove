@@ -215,7 +215,7 @@ async fn direct_representation_fixture() {
                 item(
                     "artifact",
                     ItemProperties::new(),
-                    vec!["fixture:artifact".into()],
+                    vec![ARTIFACT_TYPE.into()],
                     "artifact",
                 ),
                 file(),
@@ -350,11 +350,7 @@ async fn direct_occurrence_fixture() {
     .unwrap();
     let library = Library::new(Client::direct(owner.clone()), "occurrences");
     initialize(&library).await;
-    relations(
-        &library,
-        &["file-store:source_path", "file-store:path_blob"],
-    )
-    .await;
+    relations(&library, &["fixture:source_path", "fixture:path_blob"]).await;
     let raw = format!("original/{}/leaf.jpg", "Cafe\u{301}🦋".repeat(50));
     let mut mutations = vec![
         item("path", ItemProperties::new(), Vec::new(), "path"),
@@ -383,7 +379,7 @@ async fn direct_occurrence_fixture() {
         "file",
         &ids["path"],
         &ids["file"],
-        "file-store:path_blob",
+        "fixture:path_blob",
         ItemProperties::new(),
     )];
     for key in ["civil", "instant", "early"] {
@@ -391,7 +387,7 @@ async fn direct_occurrence_fixture() {
             key,
             &ids[key],
             &ids["path"],
-            "file-store:source_path",
+            "fixture:source_path",
             ItemProperties::new(),
         ));
     }
@@ -414,8 +410,8 @@ async fn direct_occurrence_fixture() {
                 scope: ItemQueryScope::All,
                 order: vec![],
             },
-            path: step("file-store:source_path"),
-            file: step("file-store:path_blob"),
+            path: step("fixture:source_path"),
+            file: step("fixture:path_blob"),
         },
         result_unit: ResultUnit::Occurrence,
     }])

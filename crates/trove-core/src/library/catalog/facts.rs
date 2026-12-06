@@ -1,15 +1,23 @@
 //! Source-owned facts. Raw evidence is never a substitute for a narrow projection.
 use super::super::ItemProperties;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use weft_core::ConnectError;
+use weft_core::{
+    ConnectError,
+    items::{ItemMutation, ItemPropertyMutation, ItemPropertyPathSegment, ItemPropertyValue, ItemRef},
+};
 
 pub const TAG_SCOPE_REF: &str = "trove:tag_scope_ref";
 pub const PROVIDER_TAG_REF: &str = "trove:provider_tag_ref";
 pub const PROVIDER_TAG_KEY: &str = "trove:provider_tag_key";
 pub const SOURCE_PROVIDER: &str = "trove:source_provider";
 pub const SOURCE_KEY: &str = "trove:source_key";
-/// Original coordinate inside the exact source View; never a display path.
+pub const SOURCE_URL: &str = "trove:source_url";
+pub const SOURCE_HOST: &str = "trove:source_host";
+pub const SOURCE_ROOT_ID: &str = "trove:source_root_id";
+pub const SOURCE_PARENT_DIR: &str = "trove:source_parent_dir";
+/// Original coordinate inside the exact source tree; never a display path.
 pub const SOURCE_REL_PATH: &str = "trove:source_rel_path";
 pub const SOURCE_DIR_COMPONENTS: &str = "trove:source_dir_components";
 pub const MEDIA_KIND: &str = "trove:media_kind";
@@ -17,8 +25,28 @@ pub const MEDIA_MIME: &str = "trove:media_mime";
 pub const MEDIA_ROLE: &str = "trove:media_role";
 pub const DISPLAY_UNIT_REF: &str = "trove:display_unit_ref";
 pub const PAGE_ORDINAL: &str = "trove:page_ordinal";
+pub const WIDTH: &str = "trove:width";
+pub const HEIGHT: &str = "trove:height";
+pub const DURATION_MS: &str = "trove:duration_ms";
+pub const RATING100: &str = "trove:rating100";
+pub const VARIANT_KEY: &str = "trove:variant_key";
+pub const IS_PREFERRED: &str = "trove:is_preferred";
+pub const ALIASES_PROPERTY: &str = "trove:aliases";
+pub const IS_PAID: &str = "trove:is_paid";
+pub const VISIBILITY: &str = "trove:visibility";
+pub const EXT_PROPERTY: &str = "trove:ext";
+pub const SUMMARY_PROPERTY: &str = "trove:summary";
+pub const BODY_FORMAT_PROPERTY: &str = "trove:body_format";
+pub const USER_NOTE_PROPERTY: &str = "trove:user_note";
 pub const DATE_FACTS: &str = "trove:date_facts";
 pub const PRESENTATION_FACTS: &str = "trove:presentation_facts";
+
+/// Default variant key when a provider publishes a single representation.
+pub const DEFAULT_VARIANT_KEY: &str = "original";
+/// Hard serialized byte cap for `properties["trove:ext"]` (4 KiB).
+pub const MAX_EXT_BYTES: usize = 4 * 1024;
+/// Inline `trove:summary` byte cap (2 KiB). Longer text spills lazily to `trove:work_body`.
+pub const MAX_SUMMARY_BYTES: usize = 2 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -466,4 +494,78 @@ pub fn fact_property_mutations(
             }),
     );
     Ok(mutations)
+}
+
+/// Validate that a `trove:ext` map has safe keys and stays within the 4 KiB
+/// serialized byte budget.
+pub fn validate_ext(ext: &Map<String, Value>) -> Result<(), ConnectError> {
+    for key in ext.keys() {
+        super::nonempty(key, 256, "ext property key")?;
+    }
+    let bytes = serde_json::to_vec(ext)
+        .map_err(|_| ConnectError::invalid_argument("invalid trove:ext payload"))?;
+    if bytes.len() > MAX_EXT_BYTES {
+        return Err(ConnectError::invalid_argument(
+            "trove:ext exceeds 4 KiB limit",
+        ));
+    }
+    Ok(())
+}
+
+/// Build field-level `MapSet` patch mutations for `properties["trove:ext"]` so
+/// concurrent writers on separate keys merge without clobbering the object.
+/// Validates that the merged object stays within `MAX_EXT_BYTES` (4 KiB).
+pub fn ext_patch_mutations(
+    item: ItemRef,
+    existing: Option<&Map<String, Value>>,
+    patch: &Map<String, Value>,
+) -> Result<Vec<ItemMutation>, ConnectError> {
+    if patch.is_empty() {
+        return Ok(Vec::new());
+    }
+    validate_ext(patch)?;
+    let mut merged = existing.cloned().unwrap_or_default();
+    let mut changed = Vec::new();
+    for (key, value) in patch {
+        if merged.get(key) != Some(value) {
+            merged.insert(key.clone(), value.clone());
+            changed.push((key.clone(), value.clone()));
+        }
+    }
+    validate_ext(&merged)?;
+    if changed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let property_mutations = if existing.is_none() {
+        // Initialize as an editable LoroMap container so subsequent updates
+        // can patch individual sub-keys concurrently.
+        vec![ItemPropertyMutation::MapSet {
+            path: Vec::new(),
+            key: EXT_PROPERTY.into(),
+            value: ItemPropertyValue::Json(Value::Object(merged)),
+        }]
+    } else {
+        let path = vec![ItemPropertyPathSegment::Key(EXT_PROPERTY.into())];
+        changed
+            .into_iter()
+            .map(|(key, value)| ItemPropertyMutation::MapSet {
+                path: path.clone(),
+                key,
+                value: ItemPropertyValue::Atomic(value),
+            })
+            .collect()
+    };
+    Ok(vec![ItemMutation::EditProperties {
+        item,
+        mutations: property_mutations,
+    }])
+}
+
+/// Truncate text at a valid UTF-8 character boundary within `MAX_SUMMARY_BYTES`.
+pub fn truncate_summary(text: &str) -> &str {
+    if text.len() <= MAX_SUMMARY_BYTES {
+        text
+    } else {
+        &text[..text.floor_char_boundary(MAX_SUMMARY_BYTES)]
+    }
 }

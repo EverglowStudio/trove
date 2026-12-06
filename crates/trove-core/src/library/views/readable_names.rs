@@ -8,7 +8,7 @@ use unicode_normalization::is_nfc;
 use weft_core::ConnectError;
 
 pub(super) const BUCKET_LIMIT: u32 = 128;
-pub(super) const BASE_BYTES: usize = 248;
+pub(super) const BASE_BYTES: usize = 245;
 const METADATA_BYTES: usize = 96;
 const CANDIDATE_LIMIT: usize = 256;
 const RESERVED: &str = ".weft-publish-";
@@ -161,13 +161,15 @@ pub(super) fn split_extension(value: &str) -> (&str, &str) {
 
 pub(super) fn validate_template(template: &NameTemplate) -> Result<(), ConnectError> {
     template.render(&NameFacts::default())?;
-    if !matches!(template.tokens.last(), Some(NameToken::Title))
-        || template
-            .tokens
-            .iter()
-            .filter(|token| matches!(token, NameToken::Title))
-            .count()
-            != 1
+    if !matches!(
+        template.tokens.last(),
+        Some(NameToken::Title | NameToken::DateTitle)
+    ) || template
+        .tokens
+        .iter()
+        .filter(|token| matches!(token, NameToken::Title | NameToken::DateTitle))
+        .count()
+        != 1
         || (template.tokens.len() > 1 && template.separator.is_empty())
     {
         return Err(invalid(
@@ -188,6 +190,9 @@ pub(super) fn render_with(
     providers: &[super::presets::ProviderViewSpec],
 ) -> Result<String, ConnectError> {
     validate_template(template)?;
+    if super::date_layout::is_date_work_template(template) {
+        return super::date_layout::render_date_work_folder(facts, providers);
+    }
     let raw = template.render_with(facts, providers)?;
     let base = component(&raw)?;
     if !base.ends_with(ELLIPSIS) {
@@ -452,13 +457,13 @@ mod tests {
     #[test]
     fn truncation_preserves_encoded_scalars_and_ordinal_budget() {
         for raw in [
-            "a".repeat(248),
-            "a".repeat(249),
+            "a".repeat(BASE_BYTES),
+            "a".repeat(BASE_BYTES + 1),
             "界".repeat(100),
             "😀".repeat(100),
             "…".repeat(40),
             "é".repeat(100) + "e\u{301}",
-            "a".repeat(241) + "e\u{301}" + &"z".repeat(20),
+            "a".repeat(BASE_BYTES - 7) + "e\u{301}" + &"z".repeat(20),
         ] {
             let base = component(&raw).unwrap();
             assert!(base.len() <= BASE_BYTES);
@@ -472,8 +477,8 @@ mod tests {
                 assert_eq!(parse(&name).unwrap(), (base.clone(), index));
             }
         }
-        let base = component(&"a".repeat(248)).unwrap();
-        assert_eq!(numbered(&base, 127).unwrap().len(), 254);
+        let base = component(&"a".repeat(BASE_BYTES)).unwrap();
+        assert_eq!(numbered(&base, 127).unwrap().len(), BASE_BYTES + 6);
         assert_eq!(
             decode("literal%E2%80%A6").unwrap(),
             ("literal…".into(), false)
@@ -483,36 +488,42 @@ mod tests {
 
     #[test]
     fn materialized_ordinals_preserve_extensions_and_disambiguate_truncated_bases() {
-        let common = "é".repeat(123) + "x";
+        let common = "é".repeat(122);
         let bases = [
             format!("{common}A"),
             format!("{common}B"),
-            format!("{}.vid", "x".repeat(244)),
-            format!("s.{}", "x".repeat(246)),
-            component(&format!("{}e\u{301}!", "😀".repeat(20))).unwrap(),
+            format!("{}.vid", "x".repeat(BASE_BYTES - 4)),
+            format!("s.{}", "x".repeat(BASE_BYTES - 2)),
+            component(&format!("{}e\u{301}!", "😀".repeat(60))).unwrap(),
         ];
         let mut used = BTreeSet::new();
         for base in &bases {
-            assert_eq!(base.len(), 248);
+            assert!(base.len() <= BASE_BYTES);
+            assert!(base.len() >= BASE_BYTES - 3);
             for rank in 0..128 {
                 assert_eq!(
                     numbered_materialized(base, rank, &used).unwrap(),
                     numbered(base, rank).unwrap(),
                 );
             }
-            for rank in 9_999..=10_005 {
+            for rank in 99_999_999..=100_000_005 {
                 let name = numbered_materialized(base, rank, &used).unwrap();
-                assert!(name.contains('~'));
-                assert!(unescape(name.split_once('~').unwrap().0).is_ok());
+                assert!(name.contains('~') || base.len() + format!(" ({})", rank + 1).len() <= 255);
+                if let Some((prefix, _)) = name.split_once('~') {
+                    assert!(unescape(prefix).is_ok());
+                }
                 assert!(is_nfc(&name) && name.len() <= 255);
                 assert!(!name.is_empty() && !name.contains(['/', '\0']));
                 assert!(!matches!(name.as_str(), "." | "..") && !name.starts_with(RESERVED));
                 let ext = if base.ends_with(".vid") { ".vid" } else { "" };
                 assert!(name.ends_with(&format!(" ({}){ext}", rank + 1)));
+                let hashed = name.contains('~');
                 assert!(used.insert(name));
                 // Force the shortest hash spelling to collide with an existing name.
-                let widened = numbered_materialized(base, rank, &used).unwrap();
-                assert!(used.insert(widened));
+                if hashed {
+                    let widened = numbered_materialized(base, rank, &used).unwrap();
+                    assert!(used.insert(widened));
+                }
             }
         }
     }
@@ -549,8 +560,8 @@ mod tests {
         ] {
             assert!(parse(name).is_err(), "{name:?}");
         }
-        assert!(decode(&"a".repeat(249)).is_err());
-        assert!(parse(&format!("{} (128)", "a".repeat(249))).is_err());
+        assert!(decode(&"a".repeat(BASE_BYTES + 1)).is_err());
+        assert!(parse(&format!("{} (128)", "a".repeat(BASE_BYTES + 1))).is_err());
         assert!(numbered("valid", 128).is_err());
         assert!(numbered("valid", usize::MAX).is_err());
         assert!(numbered("already (2)", 1).is_err());

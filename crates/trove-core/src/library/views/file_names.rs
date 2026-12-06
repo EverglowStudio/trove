@@ -1,6 +1,6 @@
 //! Reversible file labels and bounded candidates over their proven fact owner.
-use super::{date_layout::DateLeaf, presets::ProviderViewSpec};
-use super::{names::*, readable_names as labels};
+use super::presets::ProviderViewSpec;
+use super::{date_layout, names::*, readable_names as labels};
 use crate::library::{
     ItemEdgePredicate, ItemFilter, ItemPredicate, ItemPropertyFilter, ItemPropertyOperator,
     ItemScalar, catalog::facts::*,
@@ -18,6 +18,8 @@ pub(super) enum Context {
 
 #[derive(Clone, Default)]
 pub(super) struct Candidate {
+    /// Additional predicate targeting the selected unit (e.g. Work title for `WorkFileLeaf`).
+    pub unit: ItemPredicate,
     pub owner: ItemPredicate,
     pub file: ItemPredicate,
     /// An actual source-relative path leaf, not presentation metadata.
@@ -29,38 +31,13 @@ pub(super) fn render(template: &NameTemplate, facts: &NameFacts) -> Result<Strin
     render_with(template, facts, &[])
 }
 
-pub(super) fn is_flat_date(template: &NameTemplate) -> bool {
-    matches!(
-        template.tokens.as_slice(),
-        [NameToken::DateLeaf {
-            layout: DateLeaf::FlatFile
-        }]
-    )
-}
-
 pub(super) fn render_with(
     template: &NameTemplate,
     facts: &NameFacts,
     providers: &[ProviderViewSpec],
 ) -> Result<String, ConnectError> {
-    if let [NameToken::DateLeaf { layout }] = template.tokens.as_slice()
-        && let Some(fallback) = layout.fallback()
-    {
-        if let Some(name) = facts.date_leaf_names.get(layout) {
-            if name.len() <= labels::BASE_BYTES {
-                labels::parse(name)?;
-            }
-            return Ok(name.clone());
-        }
-        if *layout == DateLeaf::FlatFile {
-            return render_with(&fallback, facts, providers);
-        }
-        return Err(super::plan::invalid("missing assigned date work leaf"));
-    }
-    if let [NameToken::DateLeaf { layout }] = template.tokens.as_slice()
-        && let Some(name) = facts.date_leaf_names.get(layout)
-    {
-        return super::date_layout::indexed_leaf(name);
+    if date_layout::is_date_flat_template(template) {
+        return date_layout::render_date_flat(facts, providers);
     }
     let raw = template.render_with(facts, providers)?;
     let base = component(&raw)?;
@@ -182,94 +159,28 @@ pub(super) fn candidates_with(
     context: Context,
     providers: &[ProviderViewSpec],
 ) -> Result<Vec<Candidate>, ConnectError> {
-    if let [NameToken::DateLeaf { layout }] = template.tokens.as_slice()
-        && base.len() > labels::BASE_BYTES
-    {
-        let mut candidates = vec![Candidate {
-            owner: string_predicate(
-                vec![layout.property().into()],
-                if layout.fallback().is_some() {
-                    base.into()
-                } else {
-                    labels::unescape(base)?
-                },
-                false,
-            )?,
-            ..Candidate::default()
-        }];
-        if *layout == DateLeaf::FlatFile && matches!(context, Context::Binding) {
-            candidates.push(Candidate {
-                owner: string_predicate(
-                    vec![super::date_layout::FLAT_ALIAS_LEAF.into()],
-                    base.into(),
-                    false,
-                )?,
-                ..Candidate::default()
-            });
-        }
-        return Ok(candidates);
-    }
     labels::parse(base)?;
-    if let [NameToken::DateLeaf { layout }] = template.tokens.as_slice()
-        && let Some(fallback) = layout.fallback()
-    {
-        let mut candidates = if *layout == DateLeaf::FlatFile {
-            candidates_with(base, &fallback, context, providers)?
-        } else {
-            Vec::new()
-        };
-        for candidate in &mut candidates {
-            candidate.owner = super::plan::predicate_and(
-                std::mem::take(&mut candidate.owner),
-                ItemPredicate::Not {
-                    predicate: Box::new(super::date_layout::present(layout.property())),
-                },
-            );
-        }
-        candidates.push(Candidate {
-            owner: string_predicate(vec![layout.property().into()], base.into(), false)?,
-            ..Candidate::default()
-        });
-        if *layout == DateLeaf::FlatFile && matches!(context, Context::Binding) {
-            candidates.push(Candidate {
-                owner: string_predicate(
-                    vec![super::date_layout::FLAT_ALIAS_LEAF.into()],
-                    base.into(),
-                    false,
-                )?,
-                ..Candidate::default()
-            });
-        }
-        return Ok(candidates);
-    }
-    let anchor = template
-        .tokens
-        .iter()
-        .enumerate()
-        .find(|(_, token)| matches!(token, NameToken::DateLeaf { .. }))
-        .map(|(index, token)| (index, token.clone()))
-        .or_else(|| {
-            [
-                NameToken::FileHash,
-                NameToken::WorkLeaf,
-                NameToken::OriginalName,
-                NameToken::Title,
-                NameToken::ProviderCode,
-                NameToken::Creator,
-            ]
-            .into_iter()
-            .filter(|token| {
-                !matches!(token, NameToken::Title | NameToken::Creator)
-                    || matches!(context, Context::Member)
-            })
-            .find_map(|token| {
-                template
-                    .tokens
-                    .iter()
-                    .position(|candidate| *candidate == token)
-                    .map(|index| (index, token))
-            })
-        });
+    let anchor = [
+        NameToken::FileHash,
+        NameToken::WorkLeaf,
+        NameToken::WorkFileLeaf,
+        NameToken::OriginalName,
+        NameToken::Title,
+        NameToken::ProviderCode,
+        NameToken::Creator,
+    ]
+    .into_iter()
+    .filter(|token| {
+        !matches!(token, NameToken::Title | NameToken::Creator)
+            || matches!(context, Context::Member)
+    })
+    .find_map(|token| {
+        template
+            .tokens
+            .iter()
+            .position(|candidate| *candidate == token)
+            .map(|index| (index, token))
+    });
     let Some((index, token)) = anchor else {
         // A two-digit publication year alone has thousands of possible source
         // years and offsets. It cannot be expanded into a bounded indexed set.
@@ -290,17 +201,14 @@ pub(super) fn candidates_with(
     for (value, prefix) in fragments(base, template, index)? {
         if value.contains('\0')
             && (matches!(context, Context::Source)
-                || matches!(token, NameToken::Title | NameToken::Creator))
+                || matches!(
+                    token,
+                    NameToken::Title | NameToken::Creator | NameToken::WorkFileLeaf
+                ))
         {
             continue;
         }
         match token {
-            NameToken::DateLeaf { layout } => {
-                result.push(Candidate {
-                    owner: string_predicate(vec![layout.property().into()], value, prefix)?,
-                    ..Candidate::default()
-                });
-            }
             NameToken::FileHash => {
                 if !value.is_empty()
                     && value.len() <= 64
@@ -333,6 +241,93 @@ pub(super) fn candidates_with(
                     });
                 }
             }
+            NameToken::WorkFileLeaf => {
+                if prefix {
+                    result.push(Candidate {
+                        unit: ItemPredicate::Title {
+                            value: value.clone(),
+                            prefix: true,
+                        },
+                        ..Candidate::default()
+                    });
+                } else {
+                    result.push(Candidate {
+                        unit: ItemPredicate::Title {
+                            value: value.clone(),
+                            prefix: false,
+                        },
+                        ..Candidate::default()
+                    });
+                    if let Some((stem, _)) = date_layout::split_ascii_extension(&value) {
+                        result.push(Candidate {
+                            unit: ItemPredicate::Title {
+                                value: stem.to_owned(),
+                                prefix: false,
+                            },
+                            ..Candidate::default()
+                        });
+                    }
+                }
+                let empty_title = ItemPredicate::Title {
+                    value: String::new(),
+                    prefix: false,
+                };
+                result.push(Candidate {
+                    unit: empty_title.clone(),
+                    owner: string_predicate(
+                        vec![PRESENTATION_FACTS.into(), "original_name".into()],
+                        value.clone(),
+                        prefix,
+                    )?,
+                    ..Candidate::default()
+                });
+                if !prefix
+                    && let Some((stem, _)) = date_layout::split_ascii_extension(&value)
+                {
+                    result.push(Candidate {
+                        unit: empty_title.clone(),
+                        owner: string_predicate(
+                            vec![PRESENTATION_FACTS.into(), "original_name".into()],
+                            stem.to_owned(),
+                            false,
+                        )?,
+                        ..Candidate::default()
+                    });
+                    result.push(Candidate {
+                        unit: empty_title.clone(),
+                        owner: string_predicate(
+                            vec![PRESENTATION_FACTS.into(), "original_name".into()],
+                            format!("{stem}."),
+                            true,
+                        )?,
+                        ..Candidate::default()
+                    });
+                }
+                if (!prefix && value == "unknown-file")
+                    || (prefix && "unknown-file".starts_with(&value))
+                {
+                    result.push(Candidate {
+                        unit: empty_title.clone(),
+                        owner: ItemPredicate::Not {
+                            predicate: Box::new(string_predicate(
+                                vec![PRESENTATION_FACTS.into(), "original_name".into()],
+                                String::new(),
+                                true,
+                            )?),
+                        },
+                        ..Candidate::default()
+                    });
+                    result.push(Candidate {
+                        unit: empty_title,
+                        owner: string_predicate(
+                            vec![PRESENTATION_FACTS.into(), "original_name".into()],
+                            String::new(),
+                            false,
+                        )?,
+                        ..Candidate::default()
+                    });
+                }
+            }
             NameToken::OriginalName | NameToken::WorkLeaf => {
                 if matches!(token, NameToken::WorkLeaf) {
                     if (!prefix && value == "ugoira.zip")
@@ -340,6 +335,14 @@ pub(super) fn candidates_with(
                     {
                         result.push(Candidate {
                             owner: property(MEDIA_ROLE, ItemScalar::String("ugoira".into())),
+                            ..Candidate::default()
+                        });
+                    }
+                    if (!prefix && (value == "cover" || value.starts_with("cover.")))
+                        || (prefix && ("cover".starts_with(&value) || value.starts_with("cover.")))
+                    {
+                        result.push(Candidate {
+                            owner: property(MEDIA_ROLE, ItemScalar::String("cover".into())),
                             ..Candidate::default()
                         });
                     }
@@ -353,6 +356,10 @@ pub(super) fn candidates_with(
                                             property(
                                                 MEDIA_ROLE,
                                                 ItemScalar::String("ugoira".into()),
+                                            ),
+                                            property(
+                                                MEDIA_ROLE,
+                                                ItemScalar::String("cover".into()),
                                             ),
                                             property(
                                                 MEDIA_ROLE,
@@ -406,7 +413,7 @@ pub(super) fn candidates_with(
                     // same read point; there is no unindexed scan fallback.
                     result.push(Candidate {
                         owner: super::plan::predicate_and(
-                            fallback,
+                            fallback.clone(),
                             string_predicate(
                                 vec![PRESENTATION_FACTS.into(), "original_name".into()],
                                 value.clone(),
@@ -415,6 +422,33 @@ pub(super) fn candidates_with(
                         ),
                         ..Candidate::default()
                     });
+                    if matches!(token, NameToken::WorkLeaf)
+                        && !prefix
+                        && let Some((stem, _)) = date_layout::split_ascii_extension(&value)
+                    {
+                        result.push(Candidate {
+                            owner: super::plan::predicate_and(
+                                fallback.clone(),
+                                string_predicate(
+                                    vec![PRESENTATION_FACTS.into(), "original_name".into()],
+                                    stem.to_owned(),
+                                    false,
+                                )?,
+                            ),
+                            ..Candidate::default()
+                        });
+                        result.push(Candidate {
+                            owner: super::plan::predicate_and(
+                                fallback,
+                                string_predicate(
+                                    vec![PRESENTATION_FACTS.into(), "original_name".into()],
+                                    format!("{stem}."),
+                                    true,
+                                )?,
+                            ),
+                            ..Candidate::default()
+                        });
+                    }
                     if (!prefix && value == "unknown-file")
                         || (prefix && "unknown-file".starts_with(&value))
                     {

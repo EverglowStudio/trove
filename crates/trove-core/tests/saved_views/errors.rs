@@ -314,9 +314,10 @@ async fn static_matching_validation_preserves_exact_program_without_index_admiss
     .compile(&definition.query)
     .unwrap();
     assert_ne!(matching.query, matching.query.normalized().unwrap());
-    let expected_hash = blake3::hash(&serde_json::to_vec(&(&definition, &matching)).unwrap())
-        .to_hex()
-        .to_string();
+    let expected_hash =
+        blake3::hash(&serde_json::to_vec(&(RENDERER_VERSION, &definition, &matching)).unwrap())
+            .to_hex()
+            .to_string();
     let saved = library.saved_views();
     let item_id = saved
         .create(
@@ -614,7 +615,7 @@ async fn existing_general_view_definition_can_be_saved_without_changing_builtins
             .iter()
             .filter(|mutation| matches!(mutation, ItemMutation::Create { .. }))
             .count(),
-        52
+        80
     );
     drop(library);
     owner.close().await.unwrap();
@@ -684,11 +685,11 @@ fn terminal_programs(step: &DateRelationStep) -> Vec<(ViewDefinition, CompiledQu
         (
             "fixture:occurrence-path",
             step.clone(),
-            plain("file-store:path_blob"),
+            plain("fixture:path_blob"),
         ),
         (
             "fixture:occurrence-file",
-            plain("file-store:source_path"),
+            plain("fixture:source_path"),
             step.clone(),
         ),
     ] {
@@ -944,9 +945,11 @@ async fn static_terminal_validation_preserves_exact_program_without_index_admiss
     };
     assert_ne!(query, query.normalized().unwrap());
     for (index, (definition, matching)) in terminal_programs(&step).into_iter().enumerate() {
-        let expected_hash = blake3::hash(&serde_json::to_vec(&(&definition, &matching)).unwrap())
-            .to_hex()
-            .to_string();
+        let expected_hash = blake3::hash(
+            &serde_json::to_vec(&(RENDERER_VERSION, &definition, &matching)).unwrap(),
+        )
+        .to_hex()
+        .to_string();
         let item_id = saved
             .create(
                 format!("exact-{index}"),

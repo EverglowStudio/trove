@@ -89,8 +89,10 @@ pub struct RepresentationPage {
 
 /// Additional bounded filename candidates. `owner` means the same terminal
 /// binding Edge for representations and the exact Source Item for occurrences.
-#[derive(Clone, Debug)]
+/// `unit` restricts the selected unit (e.g. Work title for `WorkFileLeaf`).
+#[derive(Clone, Debug, Default)]
 pub struct FileNamePredicate {
+    pub unit: ItemPredicate,
     pub owner: ItemPredicate,
     pub file: ItemPredicate,
 }
@@ -200,6 +202,37 @@ pub struct SourceTreePage {
     pub has_more: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "bounded result pages expose their file occurrence as a public row"
+)]
+pub enum LocationTreeRow {
+    Directory {
+        components: Vec<String>,
+        name: String,
+    },
+    File {
+        work: String,
+        artifact: String,
+        location: String,
+        binding: String,
+        file: ItemSummary,
+        components: Vec<String>,
+        root_id: Option<String>,
+        properties: ItemProperties,
+        relative_path: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LocationTreePage {
+    pub entries: Vec<LocationTreeRow>,
+    pub through: String,
+    pub has_more: bool,
+}
+
 /// These operations are SQL pages/snapshots, not callbacks per candidate. The
 /// Library implementation borrows its existing Client and accepted-work owner.
 #[allow(async_fn_in_trait)]
@@ -282,25 +315,81 @@ pub trait ViewRead {
     async fn namespace_title_budget(&self, _bases: Vec<String>) -> Result<bool, ConnectError> {
         Ok(false)
     }
+
+    /// Batch-load ItemSummaries for up to 128 Item IDs at the current generation.
+    async fn item_summaries(
+        &self,
+        _ids: Vec<String>,
+        _generation: &ViewGeneration,
+    ) -> Result<std::collections::BTreeMap<String, ItemSummary>, ConnectError> {
+        Ok(std::collections::BTreeMap::new())
+    }
+
+    /// Compute latest semantic mtime_ns per group key for `native` directory entries.
+    async fn group_latest_mtimes(
+        &self,
+        _selection: &Selection,
+        _key: &Grouping,
+        _groups: &[GroupValue],
+    ) -> Result<std::collections::BTreeMap<String, i64>, ConnectError> {
+        Ok(std::collections::BTreeMap::new())
+    }
+
+    /// List subdirectories and direct files under a `LocationTree` directory.
+    async fn location_children(
+        &self,
+        _selection: Selection,
+        _tree: LocationTreeSpec,
+        _components: Vec<String>,
+        _after: String,
+        _limit: u32,
+    ) -> Result<LocationTreePage, ConnectError> {
+        Err(plan::invalid("location tree read is not supported"))
+    }
+
+    /// Cold lookup of matching subdirectories and files in a `LocationTree` directory.
+    async fn location_lookup(
+        &self,
+        _selection: Selection,
+        _tree: LocationTreeSpec,
+        _components: Vec<String>,
+        _base: String,
+        _name: names::NameTemplate,
+        _providers: Vec<presets::ProviderViewSpec>,
+    ) -> Result<Vec<LocationTreeRow>, ConnectError> {
+        Err(plan::invalid("location tree lookup is not supported"))
+    }
 }
 
-pub const HYDRATION_PATHS: [&str; 16] = [
+/// Narrow property set hydrated by view templates and collision sorting.
+/// Deliberately excludes non-view properties (`trove:ext`, `trove:summary`,
+/// `trove:body_format`, `trove:user_note`) so slow-batch metadata enrichment
+/// stays outside `ViewFootprint.properties` and hits `Scope::Unchanged`.
+pub const HYDRATION_PATHS: [&str; 24] = [
     "trove:source_rel_path",
+    "trove:source_parent_dir",
+    "trove:source_root_id",
     "trove:source_provider",
     "trove:source_key",
+    "trove:source_host",
     "trove:media_kind",
     "trove:media_mime",
     "trove:media_role",
     "trove:display_unit_ref",
     "trove:page_ordinal",
+    "trove:variant_key",
+    "trove:is_preferred",
     "trove:presentation_facts",
     "trove:date_facts",
     "trove:role",
-    date_layout::DateLeaf::CreatorFlat.property(),
-    date_layout::DateLeaf::CreatorPage.property(),
-    date_layout::DateLeaf::HistoricalVideo.property(),
-    date_layout::ASSIGNED_LEAF,
-    date_layout::FLAT_ALIAS_LEAF,
+    "trove:time:first_import_ms",
+    "trove:date:first_import_day",
+    "trove:time:latest_import_ms",
+    "trove:date:latest_import_day",
+    "trove:time:published_ms",
+    "trove:date:published_day",
+    "trove:time:content_created_ms",
+    "trove:date:content_created_day",
 ];
 
 impl Selection {
@@ -1392,24 +1481,94 @@ impl<R: QueryRead> ViewRead for R {
         }
         Ok(matched.into_values().collect())
     }
+
+    async fn item_summaries(
+        &self,
+        ids: Vec<String>,
+        _generation: &ViewGeneration,
+    ) -> Result<std::collections::BTreeMap<String, ItemSummary>, ConnectError> {
+        summaries(self, ids).await
+    }
+
+    async fn group_latest_mtimes(
+        &self,
+        selection: &Selection,
+        key: &Grouping,
+        groups: &[GroupValue],
+    ) -> Result<std::collections::BTreeMap<String, i64>, ConnectError> {
+        let mut out = std::collections::BTreeMap::new();
+        let selector = match selector(key) {
+            Ok(sel) => sel,
+            Err(_) => return Ok(out),
+        };
+        for value in groups {
+            let Ok(group_key_val) = group_key(value) else {
+                continue;
+            };
+            let mut narrowed = selection.clone();
+            if narrowed.groups.len() >= 8 {
+                continue;
+            }
+            narrowed.groups.push(ItemGroupConstraint {
+                selector: selector.clone(),
+                key: group_key_val,
+            });
+            let Ok(page) = Box::pin(self.groups(
+                narrowed,
+                Grouping::Calendar {
+                    granularity: DateGranularity::Day,
+                },
+                None,
+                crate::library::ItemSortDirection::Desc,
+                String::new(),
+                1,
+            ))
+            .await
+            else {
+                continue;
+            };
+            if let Some(GroupRow {
+                key: GroupValue::Date { key: day },
+                ..
+            }) = page.entries.first()
+                && let Some(mtime_ns) = date_layout::calendar_mtime_ns(*day)
+                && let Ok(identity) = serde_json::to_string(value)
+            {
+                out.insert(identity, mtime_ns);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn location_children(
+        &self,
+        selection: Selection,
+        tree: LocationTreeSpec,
+        components: Vec<String>,
+        after: String,
+        limit: u32,
+    ) -> Result<LocationTreePage, ConnectError> {
+        read_location_children(self, selection, tree, components, after, limit).await
+    }
+
+    async fn location_lookup(
+        &self,
+        selection: Selection,
+        tree: LocationTreeSpec,
+        components: Vec<String>,
+        base: String,
+        name: names::NameTemplate,
+        providers: Vec<presets::ProviderViewSpec>,
+    ) -> Result<Vec<LocationTreeRow>, ConnectError> {
+        read_location_lookup(self, selection, tree, components, base, name, providers).await
+    }
 }
 
 pub(super) fn direct_binding_step(
     policy: &BindingPolicy,
 ) -> Result<(DateRelationStep, Vec<ItemQueryOrder>), ConnectError> {
-    use crate::library::{ItemEdgePredicate, ItemPropertyState};
-
     let (relation, roles, order) = policy.parts();
-    let mut step = binding_step(relation, &roles)?;
-    if *policy == BindingPolicy::DateType {
-        let eligible = ItemEdgePredicate::PropertyState {
-            property: super::date_layout::HISTORICAL_DATE_EXCLUDED.into(),
-            state: ItemPropertyState::Missing,
-        };
-        step.edge_predicate = crate::library::ItemEdgePredicate::And {
-            predicates: vec![step.edge_predicate, eligible],
-        };
-    }
+    let step = binding_step(relation, &roles)?;
     Ok((step, order))
 }
 
@@ -1486,6 +1645,9 @@ async fn read_bindings<R: QueryRead>(
         *step = binding.clone();
     }
     if let Some(filter) = filter {
+        if filter.unit != ItemPredicate::default() {
+            selection.narrow_units(filter.unit);
+        }
         let terminal = steps
             .last_mut()
             .ok_or_else(|| plan::invalid("empty binding path"))?;
@@ -1713,4 +1875,708 @@ pub(crate) fn calendar_name(key: DateGroupKey) -> String {
         DateGroupKey::Day { year, month, day } => format!("{year:04}-{month:02}-{day:02}"),
         DateGroupKey::Unknown => "unknown-date".into(),
     }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocationCursor {
+    files: bool,
+    after: String,
+    #[serde(default)]
+    inclusive: bool,
+}
+
+fn prepare_location_steps(
+    mut selection: Selection,
+    tree: &LocationTreeSpec,
+) -> Result<(Selection, Vec<DateRelationStep>), ConnectError> {
+    let binding = binding_step(&tree.file_relation, &tree.roles)?;
+    let has_file = ItemPredicate::Exists {
+        relation: binding.relation,
+        direction: binding.direction,
+        edge_predicate: binding.edge_predicate,
+        target_predicate: Box::new(binding.target_predicate),
+    };
+    let mut steps = tree.location.clone();
+    if steps.len() >= 2 {
+        let idx = steps.len() - 2;
+        let artifact_step = &mut steps[idx];
+        artifact_step.target_predicate =
+            plan::predicate_and(artifact_step.target_predicate.clone(), has_file);
+    } else {
+        selection.narrow_units(has_file);
+    }
+    Ok((selection, steps))
+}
+
+fn dir_property_range(
+    path: &[String],
+    dir: &str,
+    after: &str,
+    inclusive: bool,
+) -> ItemPredicate {
+    use crate::library::{ItemFilter, ItemPropertyFilter, ItemPropertyOperator, ItemScalar};
+    let mut properties = Vec::new();
+    if dir.is_empty() {
+        properties.push(ItemPropertyFilter {
+            path: path.to_vec(),
+            operator: ItemPropertyOperator::Gt,
+            value: ItemScalar::String(String::new()),
+        });
+    } else {
+        properties.push(ItemPropertyFilter {
+            path: path.to_vec(),
+            operator: ItemPropertyOperator::Gte,
+            value: ItemScalar::String(format!("{dir}/")),
+        });
+        properties.push(ItemPropertyFilter {
+            path: path.to_vec(),
+            operator: ItemPropertyOperator::Lt,
+            value: ItemScalar::String(format!("{dir}0")),
+        });
+    }
+    if !after.is_empty() {
+        properties.push(ItemPropertyFilter {
+            path: path.to_vec(),
+            operator: if inclusive {
+                ItemPropertyOperator::Gte
+            } else {
+                ItemPropertyOperator::Gt
+            },
+            value: ItemScalar::String(after.to_owned()),
+        });
+    }
+    ItemFilter {
+        types: Vec::new(),
+        properties,
+    }
+    .into()
+}
+
+fn dir_eq_predicate(path: &[String], dir: &str) -> ItemPredicate {
+    use crate::library::{ItemFilter, ItemPropertyFilter, ItemPropertyOperator, ItemScalar};
+    ItemFilter {
+        types: Vec::new(),
+        properties: vec![ItemPropertyFilter {
+            path: path.to_vec(),
+            operator: ItemPropertyOperator::Eq,
+            value: ItemScalar::String(dir.to_owned()),
+        }],
+    }
+    .into()
+}
+
+async fn exact_parent_dir_exists<R: QueryRead>(
+    library: &R,
+    selection: &Selection,
+    location_steps: &[DateRelationStep],
+    parent_dir_path: &[String],
+    target_dir: &str,
+) -> Result<bool, ConnectError> {
+    let mut steps = location_steps.to_vec();
+    let last = steps
+        .last_mut()
+        .ok_or_else(|| plan::invalid("empty location path"))?;
+    last.target_predicate = plan::predicate_and(
+        last.target_predicate.clone(),
+        dir_eq_predicate(parent_dir_path, target_dir),
+    );
+    let page = library
+        .groups_raw(SelectionGroups {
+            space: library.space(),
+            request: ItemGroupRequest {
+                scope: selection.scope()?,
+                selector: ItemGroupSelector::Property {
+                    source: DateSourceSelector::Related {
+                        steps,
+                        owner: weft_core::items::DateSourceOwner::Target,
+                    },
+                    path: parent_dir_path.to_vec(),
+                },
+                direction: crate::library::ItemSortDirection::Asc,
+                after: String::new(),
+                limit: 1,
+            },
+        })
+        .await?;
+    check_version(
+        &selection.generation,
+        &page.version.epoch,
+        page.version.change_head,
+    )?;
+    Ok(!page.entries.is_empty())
+}
+
+async fn read_location_children<R: QueryRead>(
+    library: &R,
+    selection: Selection,
+    tree: LocationTreeSpec,
+    components: Vec<String>,
+    after: String,
+    limit: u32,
+) -> Result<LocationTreePage, ConnectError> {
+    plan::page_limit(&after, limit)?;
+    if !components.is_empty() {
+        super::validate_components(&components, usize::from(tree.max_depth))?;
+    }
+    let mut cursor: LocationCursor = if after.is_empty() {
+        LocationCursor::default()
+    } else {
+        serde_json::from_str(&after).map_err(|_| plan::invalid("invalid location tree cursor"))?
+    };
+    let (selection, location_steps) = prepare_location_steps(selection, &tree)?;
+    let dir = components.join("/");
+    let dir_prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    let mut entries = Vec::new();
+
+    if !cursor.files {
+        let had_initial_after = !cursor.after.is_empty();
+        let mut scan_after = cursor.after.clone();
+        let mut scan_inclusive = cursor.inclusive;
+        let mut seen_children = std::collections::BTreeSet::new();
+        loop {
+            let remaining = (limit as usize).saturating_sub(entries.len());
+            if remaining == 0 {
+                break;
+            }
+            let mut steps = location_steps.clone();
+            let last = steps
+                .last_mut()
+                .ok_or_else(|| plan::invalid("empty location path"))?;
+            last.target_predicate = plan::predicate_and(
+                last.target_predicate.clone(),
+                dir_property_range(&tree.parent_dir_path, &dir, &scan_after, scan_inclusive),
+            );
+            let page = library
+                .groups_raw(SelectionGroups {
+                    space: library.space(),
+                    request: ItemGroupRequest {
+                        scope: selection.scope()?,
+                        selector: ItemGroupSelector::Property {
+                            source: DateSourceSelector::Related {
+                                steps,
+                                owner: weft_core::items::DateSourceOwner::Target,
+                            },
+                            path: tree.parent_dir_path.clone(),
+                        },
+                        direction: crate::library::ItemSortDirection::Asc,
+                        after: String::new(),
+                        limit: remaining.clamp(1, 128) as u32,
+                    },
+                })
+                .await?;
+            check_version(
+                &selection.generation,
+                &page.version.epoch,
+                page.version.change_head,
+            )?;
+            if page.entries.is_empty() {
+                cursor = LocationCursor {
+                    files: true,
+                    after: String::new(),
+                    inclusive: false,
+                };
+                break;
+            }
+            let mut last_raw: Option<String> = None;
+            let mut last_jump: Option<String> = None;
+            for key in page.entries {
+                let ItemGroupKey::Scalar {
+                    value: crate::library::ItemScalar::String(p),
+                } = key
+                else {
+                    continue;
+                };
+                let rest = if dir.is_empty() {
+                    p.as_str()
+                } else if let Some(rest) = p.strip_prefix(&dir_prefix) {
+                    rest
+                } else {
+                    continue;
+                };
+                let (child, has_nested) = match rest.split_once('/') {
+                    Some((child, _)) => (child, true),
+                    None => (rest, false),
+                };
+                if child.is_empty() {
+                    continue;
+                }
+                let full_child = if dir.is_empty() {
+                    child.to_owned()
+                } else {
+                    format!("{dir}/{child}")
+                };
+                let already_emitted = seen_children.contains(child)
+                    || (has_nested
+                        && had_initial_after
+                        && exact_parent_dir_exists(
+                            library,
+                            &selection,
+                            &location_steps,
+                            &tree.parent_dir_path,
+                            &full_child,
+                        )
+                        .await?);
+                if !already_emitted {
+                    seen_children.insert(child.to_owned());
+                    let mut child_components = components.clone();
+                    child_components.push(child.to_owned());
+                    entries.push(LocationTreeRow::Directory {
+                        components: child_components,
+                        name: child.to_owned(),
+                    });
+                    if entries.len() == limit as usize {
+                        let next_cursor = if has_nested {
+                            LocationCursor {
+                                files: false,
+                                after: format!("{full_child}0"),
+                                inclusive: true,
+                            }
+                        } else {
+                            LocationCursor {
+                                files: false,
+                                after: p,
+                                inclusive: false,
+                            }
+                        };
+                        return Ok(LocationTreePage {
+                            entries,
+                            through: serde_json::to_string(&next_cursor)
+                                .map_err(|_| plan::invalid("location cursor encoding"))?,
+                            has_more: true,
+                        });
+                    }
+                }
+                if has_nested {
+                    last_jump = Some(format!("{full_child}0"));
+                } else {
+                    last_jump = None;
+                }
+                last_raw = Some(p);
+            }
+            if !page.has_more {
+                cursor = LocationCursor {
+                    files: true,
+                    after: String::new(),
+                    inclusive: false,
+                };
+                break;
+            }
+            if let Some(jump) = last_jump {
+                scan_after = jump;
+                scan_inclusive = true;
+            } else if let Some(raw) = last_raw {
+                scan_after = raw;
+                scan_inclusive = false;
+            } else {
+                cursor = LocationCursor {
+                    files: true,
+                    after: String::new(),
+                    inclusive: false,
+                };
+                break;
+            }
+        }
+    }
+
+    if entries.len() == limit as usize {
+        return Ok(LocationTreePage {
+            entries,
+            through: serde_json::to_string(&cursor)
+                .map_err(|_| plan::invalid("location cursor encoding"))?,
+            has_more: true,
+        });
+    }
+
+    // Phase 2: direct files whose `SOURCE_PARENT_DIR == dir`.
+    let mut file_steps = location_steps;
+    let last = file_steps
+        .last_mut()
+        .ok_or_else(|| plan::invalid("empty location path"))?;
+    last.target_predicate = plan::predicate_and(
+        last.target_predicate.clone(),
+        dir_eq_predicate(&tree.parent_dir_path, &dir),
+    );
+    let page = library
+        .assertions_raw(SelectionAssertions {
+            space: library.space(),
+            request: ItemAssertionRequest {
+                selection: selection.assertion_selection(file_steps)?,
+                order: Vec::new(),
+                identity: None,
+                after: cursor.after,
+                limit: limit - entries.len() as u32,
+            },
+        })
+        .await?;
+    check_version(
+        &selection.generation,
+        &page.version.epoch,
+        page.version.change_head,
+    )?;
+    let files =
+        hydrate_location_files(library, &selection, &tree, &components, page.entries).await?;
+    entries.extend(files);
+    let through = if page.has_more {
+        serde_json::to_string(&LocationCursor {
+            files: true,
+            after: page.through,
+            inclusive: false,
+        })
+        .map_err(|_| plan::invalid("location cursor encoding"))?
+    } else {
+        String::new()
+    };
+    Ok(LocationTreePage {
+        entries,
+        through,
+        has_more: page.has_more,
+    })
+}
+
+async fn read_location_lookup<R: QueryRead>(
+    library: &R,
+    selection: Selection,
+    tree: LocationTreeSpec,
+    components: Vec<String>,
+    base: String,
+    name: names::NameTemplate,
+    providers: Vec<presets::ProviderViewSpec>,
+) -> Result<Vec<LocationTreeRow>, ConnectError> {
+    if !components.is_empty() {
+        super::validate_components(&components, usize::from(tree.max_depth))?;
+    }
+    let (selection, location_steps) = prepare_location_steps(selection, &tree)?;
+    let dir = components.join("/");
+    let dir_prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    let mut rows = Vec::new();
+    let (value, prefix) = readable_names::decode(&base)?;
+
+    // 1. Subdirectory lookup via indexed `SOURCE_PARENT_DIR`.
+    if !value.is_empty() && !value.contains('/') {
+        let mut steps = location_steps.clone();
+        let last = steps
+            .last_mut()
+            .ok_or_else(|| plan::invalid("empty location path"))?;
+        let target_prefix = if dir.is_empty() {
+            value.clone()
+        } else {
+            format!("{dir}/{value}")
+        };
+        let predicate = if prefix {
+            file_names::string_predicate(tree.parent_dir_path.clone(), target_prefix, true)?
+        } else {
+            plan::predicate_or(vec![
+                dir_eq_predicate(&tree.parent_dir_path, &target_prefix),
+                dir_property_range(&tree.parent_dir_path, &target_prefix, "", false),
+            ])
+        };
+        last.target_predicate = plan::predicate_and(last.target_predicate.clone(), predicate);
+        let page = library
+            .groups_raw(SelectionGroups {
+                space: library.space(),
+                request: ItemGroupRequest {
+                    scope: selection.scope()?,
+                    selector: ItemGroupSelector::Property {
+                        source: DateSourceSelector::Related {
+                            steps,
+                            owner: weft_core::items::DateSourceOwner::Target,
+                        },
+                        path: tree.parent_dir_path.clone(),
+                    },
+                    direction: crate::library::ItemSortDirection::Asc,
+                    after: String::new(),
+                    limit: if prefix {
+                        readable_names::BUCKET_LIMIT
+                    } else {
+                        1
+                    },
+                },
+            })
+            .await?;
+        check_version(
+            &selection.generation,
+            &page.version.epoch,
+            page.version.change_head,
+        )?;
+        let mut dirs = std::collections::BTreeSet::new();
+        for key in page.entries {
+            let ItemGroupKey::Scalar {
+                value: crate::library::ItemScalar::String(p),
+            } = key
+            else {
+                continue;
+            };
+            let rest = if dir.is_empty() {
+                p.as_str()
+            } else if let Some(rest) = p.strip_prefix(&dir_prefix) {
+                rest
+            } else {
+                continue;
+            };
+            let child = rest.split('/').next().unwrap_or_default();
+            if !child.is_empty() && dirs.insert(child.to_owned()) {
+                let mut child_components = components.clone();
+                child_components.push(child.to_owned());
+                rows.push(LocationTreeRow::Directory {
+                    components: child_components,
+                    name: child.to_owned(),
+                });
+            }
+        }
+    }
+
+    // 2. Direct file lookup via `SOURCE_PARENT_DIR == dir` + leaf candidate predicate.
+    let mut candidates =
+        file_names::candidates_with(&base, &name, file_names::Context::Source, &providers)?;
+    let mut seen_files = std::collections::BTreeSet::new();
+    for candidate in &mut candidates {
+        if let Some((leaf, leaf_prefix)) = candidate.leaf.take() {
+            let rel = if dir.is_empty() {
+                leaf
+            } else {
+                format!("{dir}/{leaf}")
+            };
+            candidate.owner = plan::predicate_and(
+                candidate.owner.clone(),
+                file_names::string_predicate(tree.rel_path.clone(), rel, leaf_prefix)?,
+            );
+        }
+    }
+    for chunk in candidates.chunks(16) {
+        let mut steps = location_steps.clone();
+        let last = steps
+            .last_mut()
+            .ok_or_else(|| plan::invalid("empty location path"))?;
+        let owner_or = ItemPredicate::Or {
+            predicates: chunk.iter().map(|c| c.owner.clone()).collect(),
+        };
+        last.target_predicate = plan::predicate_and(
+            plan::predicate_and(
+                last.target_predicate.clone(),
+                dir_eq_predicate(&tree.parent_dir_path, &dir),
+            ),
+            owner_or,
+        );
+        let page = library
+            .assertions_raw(SelectionAssertions {
+                space: library.space(),
+                request: ItemAssertionRequest {
+                    selection: selection.assertion_selection(steps)?,
+                    order: Vec::new(),
+                    identity: None,
+                    after: String::new(),
+                    limit: readable_names::BUCKET_LIMIT,
+                },
+            })
+            .await?;
+        check_version(
+            &selection.generation,
+            &page.version.epoch,
+            page.version.change_head,
+        )?;
+        if page.has_more {
+            return Err(super::executor::name_capacity());
+        }
+        let files =
+            hydrate_location_files(library, &selection, &tree, &components, page.entries).await?;
+        for row in files {
+            if let LocationTreeRow::File {
+                ref work,
+                ref artifact,
+                ref location,
+                ref binding,
+                ..
+            } = row
+                && seen_files.insert((
+                    work.clone(),
+                    artifact.clone(),
+                    location.clone(),
+                    binding.clone(),
+                ))
+            {
+                rows.push(row);
+            }
+        }
+    }
+    Ok(rows)
+}
+
+async fn hydrate_location_files<R: QueryRead>(
+    library: &R,
+    selection: &Selection,
+    tree: &LocationTreeSpec,
+    parent_components: &[String],
+    assertions: Vec<weft_core::items::ItemAssertion>,
+) -> Result<Vec<LocationTreeRow>, ConnectError> {
+    if assertions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut loc_ids = std::collections::BTreeSet::new();
+    let mut artifact_ids = std::collections::BTreeSet::new();
+    for row in &assertions {
+        loc_ids.insert(row.edge.child.clone());
+        artifact_ids.insert(row.edge.parent.clone());
+    }
+    // 1. Batch-read hydrated properties for locations & artifacts (chunked by 128).
+    let mut prop_map = std::collections::BTreeMap::<String, ItemProperties>::new();
+    let all_owners: Vec<PropertyOwner> = loc_ids
+        .iter()
+        .chain(artifact_ids.iter())
+        .cloned()
+        .map(|id| PropertyOwner::Item { id })
+        .collect();
+    for chunk in all_owners.chunks(128) {
+        let rows = library
+            .properties(chunk.to_vec(), &selection.generation)
+            .await?;
+        for row in rows {
+            if let PropertyOwner::Item { id } = row.owner {
+                prop_map.insert(id, row.properties);
+            }
+        }
+    }
+    // 2. Batch-resolve preferred File representation per Artifact.
+    let binding = binding_step(&tree.file_relation, &tree.roles)?;
+    let expected = read_version(&selection.generation);
+    let mut preferred = std::collections::BTreeMap::<
+        String,
+        (Option<bool>, weft_core::items::ItemEdge, ItemSummary),
+    >::new();
+    let art_vec: Vec<String> = artifact_ids.into_iter().collect();
+    for chunk in art_vec.chunks(64) {
+        let mut after = String::new();
+        loop {
+            let page = library
+                .assertions_raw(SelectionAssertions {
+                    space: library.space(),
+                    request: ItemAssertionRequest {
+                        selection: ItemAssertionSelection {
+                            scope: ItemSelectionScope {
+                                selection: ItemSelection::Query {
+                                    query: ItemQuery {
+                                        scope: crate::library::ItemQueryScope::All,
+                                        predicate: ItemPredicate::Ids {
+                                            ids: chunk.to_vec(),
+                                        },
+                                        order: Vec::new(),
+                                    },
+                                },
+                                groups: Vec::new(),
+                                unit_predicate: ItemPredicate::default(),
+                                generation: serde_json::to_string(&selection.generation)
+                                    .map_err(|_| plan::invalid("generation encoding"))?,
+                            },
+                            steps: vec![binding.clone()],
+                            groups: Vec::new(),
+                            dates: None,
+                            expected: expected.clone(),
+                        },
+                        order: Vec::new(),
+                        identity: None,
+                        after: after.clone(),
+                        limit: 128,
+                    },
+                })
+                .await?;
+            check_version(
+                &selection.generation,
+                &page.version.epoch,
+                page.version.change_head,
+            )?;
+            for row in page.entries {
+                if row.item.file.is_none() {
+                    continue;
+                }
+                let is_pref = row
+                    .edge
+                    .properties
+                    .get(crate::library::catalog::facts::IS_PREFERRED)
+                    .and_then(serde_json::Value::as_bool);
+                let rank = |pref: Option<bool>| match pref {
+                    Some(true) => 0u8,
+                    None => 1u8,
+                    Some(false) => 2u8,
+                };
+                preferred
+                    .entry(row.unit_id.clone())
+                    .and_modify(|current| {
+                        if (rank(is_pref), &row.edge.id) < (rank(current.0), &current.1.id) {
+                            *current = (is_pref, row.edge.clone(), row.item.clone());
+                        }
+                    })
+                    .or_insert((is_pref, row.edge, row.item));
+            }
+            if !page.has_more {
+                break;
+            }
+            after = page.through;
+        }
+    }
+
+    let rel_key = tree
+        .rel_path
+        .first()
+        .map(String::as_str)
+        .unwrap_or(crate::library::catalog::facts::SOURCE_REL_PATH);
+    let root_key = tree.root_id_path.first().map(String::as_str);
+
+    let mut out = Vec::with_capacity(assertions.len());
+    for row in assertions {
+        let artifact_id = row.edge.parent;
+        let location_id = row.edge.child;
+        let work_id = row.unit_id;
+        let Some((_, file_edge, file)) = preferred.get(&artifact_id) else {
+            continue;
+        };
+        let loc_props = prop_map.get(&location_id);
+        let Some(relative_path) = loc_props
+            .and_then(|p| p.get(rel_key))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let file_components: Vec<String> = relative_path.split('/').map(str::to_owned).collect();
+        super::validate_components(&file_components, usize::from(tree.max_depth))?;
+        if file_components.len() != parent_components.len() + 1
+            || !file_components.starts_with(parent_components)
+        {
+            continue;
+        }
+        let root_id = root_key
+            .and_then(|key| loc_props?.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let mut merged = prop_map.get(&artifact_id).cloned().unwrap_or_default();
+        for (k, v) in &file_edge.properties {
+            if HYDRATION_PATHS.contains(&k.as_str()) {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        merged.insert(
+            crate::library::catalog::facts::SOURCE_REL_PATH.into(),
+            relative_path.clone().into(),
+        );
+        out.push(LocationTreeRow::File {
+            work: work_id,
+            artifact: artifact_id,
+            location: location_id,
+            binding: file_edge.id.clone(),
+            file: file.clone(),
+            components: file_components,
+            root_id,
+            properties: merged,
+            relative_path,
+        });
+    }
+    Ok(out)
 }

@@ -112,19 +112,19 @@ fn readable_components_preserve_nfc_and_escape_raw_bytes_without_splitting_atoms
         assert_eq!(directory_component(raw).unwrap(), expected);
     }
     for (raw, expected) in [
-        ("a".repeat(248), "a".repeat(248)),
-        ("a".repeat(249), format!("{}…", "a".repeat(245))),
-        ("🦋".repeat(100), format!("{}…", "🦋".repeat(61))),
-        ("%".repeat(100), format!("{}…", "%25".repeat(81))),
-        ("e\u{301}".repeat(100), format!("{}…", "e%CC%81".repeat(35))),
+        ("a".repeat(245), "a".repeat(245)),
+        ("a".repeat(246), format!("{}…", "a".repeat(242))),
+        ("🦋".repeat(100), format!("{}…", "🦋".repeat(60))),
+        ("%".repeat(100), format!("{}…", "%25".repeat(80))),
+        ("e\u{301}".repeat(100), format!("{}e…", "e%CC%81".repeat(34))),
         (
-            format!("{}//", "a".repeat(244)),
-            format!("{}…", "a".repeat(244)),
+            format!("{}//", "a".repeat(241)),
+            format!("{}…", "a".repeat(241)),
         ),
     ] {
         let name = directory_component(&raw).unwrap();
         assert_eq!(name, expected);
-        assert!(name.len() <= 248);
+        assert!(name.len() <= 245);
     }
 }
 
@@ -150,11 +150,11 @@ fn file_components_preserve_extensions_and_escape_literal_suffixes() {
     }
     assert_eq!(
         file_component(&format!("{}.mp4", "x".repeat(300))).unwrap(),
-        format!("{}….mp4", "x".repeat(241))
+        format!("{}….mp4", "x".repeat(238))
     );
     let nfd = file_component(&format!("{}.mp4", "e\u{301}".repeat(100))).unwrap();
-    assert_eq!(nfd, format!("{}e….mp4", "e%CC%81".repeat(34)));
-    assert!(nfd.len() <= 248);
+    assert_eq!(nfd, format!("{}….mp4", "e%CC%81".repeat(34)));
+    assert!(nfd.len() <= 245);
     for (extension, encoded) in [
         ("abcdefghijklmnopq", ".abcdefghijklmnopq"),
         ("图像", ".图像"),
@@ -163,7 +163,7 @@ fn file_components_preserve_extensions_and_escape_literal_suffixes() {
     ] {
         assert_eq!(
             file_component(&format!("{}.{extension}", "x".repeat(300))).unwrap(),
-            format!("{}…{encoded}", "x".repeat(248 - encoded.len() - 3))
+            format!("{}…{encoded}", "x".repeat(245 - encoded.len() - 3))
         );
     }
 }
@@ -345,11 +345,11 @@ async fn long_compound_member_names_fixture() {
     for (metadata, expected) in [
         (
             "pv 2026".to_owned(),
-            format!("pv 2026 {}🦋…", "🦋%2F".repeat(33)),
+            format!("pv 2026 {}…", "🦋%2F".repeat(33)),
         ),
         (
             "m".repeat(120),
-            format!("{}… {}…", "m".repeat(93), "🦋%2F".repeat(21)),
+            format!("{}… {}🦋…", "m".repeat(93), "🦋%2F".repeat(20)),
         ),
     ] {
         let (registry, definition) = member_view(vec![
@@ -358,7 +358,7 @@ async fn long_compound_member_names_fixture() {
         ]);
         let views = Views::new(&library, registry, vec![definition.clone()]).unwrap();
         let plan = views.open(&definition.identity).await.unwrap();
-        assert!(expected.len() <= 248);
+        assert!(expected.len() <= 245);
         let cold = lookup(&views, &plan, plan.root.clone(), &expected).await;
         assert_eq!(cold.name, expected);
         assert_eq!(item_directory_id(&cold), id);
@@ -394,9 +394,9 @@ async fn member_capacity_fixture(file_members: bool) {
     let library = Library::new(Client::direct(owner.clone()), "capacity");
     boxed_fixture(|| initialize(&library)).await;
     let title = if file_members {
-        format!("{}.mp4", "x".repeat(244))
+        format!("{}.mp4", "x".repeat(241))
     } else {
-        "x".repeat(248)
+        "x".repeat(245)
     };
     let record = |temp: &str| {
         if file_members {
@@ -444,13 +444,13 @@ async fn member_capacity_fixture(file_members: bool) {
         if index == 0 {
             title.clone()
         } else if file_members {
-            format!("{} ({}).mp4", "x".repeat(244), index + 1)
+            format!("{} ({}).mp4", "x".repeat(241), index + 1)
         } else {
             format!("{title} ({})", index + 1)
         }
     };
     let last_name = name_at(127);
-    assert_eq!(last_name.len(), 254);
+    assert_eq!(last_name.len(), 251);
     let last = lookup(&views, &plan, plan.root.clone(), &last_name).await;
     assert_eq!(member_item_id(&last), ids.last().unwrap());
     let all = entries(&views, &plan, plan.root.clone(), 128).await;
@@ -458,7 +458,7 @@ async fn member_capacity_fixture(file_members: bool) {
     for (i, id) in ids.iter().enumerate() {
         let name = name_at(i);
         assert_eq!(member_item_id(&all[&name]), id);
-        assert!(name.len() <= 254);
+        assert!(name.len() <= 251);
     }
     library
         .apply("over-capacity".into(), None, vec![record("extra")])
@@ -718,7 +718,12 @@ async fn mixed_file_directory_fixture() {
                     vec![WORK_TYPE.into()],
                     "ungrouped",
                 ),
-                item("artifact", ItemProperties::new(), Vec::new(), "artifact"),
+                item(
+                    "artifact",
+                    ItemProperties::new(),
+                    vec![ARTIFACT_TYPE.into()],
+                    "artifact",
+                ),
                 composite::file(),
             ],
         )
@@ -1018,7 +1023,7 @@ async fn file_member_names_fixture() {
     }
     let mut nfd_ids = [ids["nfd-a"].clone(), ids["nfd-b"].clone()];
     nfd_ids.sort();
-    let prefix = format!("{}e…", "e%CC%81".repeat(34));
+    let prefix = format!("{}…", "e%CC%81".repeat(34));
     expected.insert(format!("{prefix}.mp4"), nfd_ids[0].clone());
     expected.insert(format!("{prefix} (2).mp4"), nfd_ids[1].clone());
 

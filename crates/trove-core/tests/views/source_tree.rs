@@ -1,116 +1,210 @@
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[tokio::test]
-async fn native_source_tree_uses_view_namespaces_and_preserves_duplicate_source_rows() {
-    boxed_fixture(native_source_tree_fixture).await;
+async fn native_location_tree_serves_local_and_source_tree_providers_with_cold_lookup() {
+    boxed_fixture(native_location_tree_fixture).await;
 }
 
-async fn native_source_tree_fixture() {
+async fn native_location_tree_fixture() {
     let temp = tempfile::tempdir().unwrap();
-    let db = format!("sqlite:{}", temp.path().join("sources.db").display());
+    let db = format!("sqlite:{}", temp.path().join("location-tree.db").display());
     let owner = Owner::open(&db).await.unwrap();
-    let library = Library::new(Client::direct(owner.clone()), "sources");
+    let library = Library::new(Client::direct(owner.clone()), "location-tree");
     initialize(&library).await;
-    composite::relations(
-        &library,
-        &[
-            "file-store:source_artifact",
-            "file-store:source_view",
-            "file-store:source_path",
-            "file-store:path_blob",
-        ],
-    )
-    .await;
-    let component = "Cafe\u{301}🦋".repeat(60);
-    let raw = format!("original/{component}/leaf.jpg");
-    let facts = fact_properties(&Facts {
-        source: Some(SourceFacts {
-            provider: Some("cloud".into()),
-            key: "work".into(),
+
+    let preferred_file = ItemMutation::Create {
+        temp_id: "preferred-file".into(),
+        kind: ItemContentKind::File,
+        types: Vec::new(),
+        title: "preferred.jpg".into(),
+        properties: ItemProperties::new(),
+        file: Some(ItemFile {
+            hash: "aa".repeat(32),
+            size: 100,
+            media_type: "image/jpeg".into(),
         }),
-        ..Default::default()
-    })
-    .unwrap();
-    let mut records = vec![
-        item("work", facts, vec![WORK_TYPE.into()], "work"),
-        item("artifact", ItemProperties::new(), Vec::new(), "artifact"),
-        item("imported-files", ItemProperties::new(), Vec::new(), "v1"),
-        // Same display label never merges canonical source View identities.
-        item("imported-files", ItemProperties::new(), Vec::new(), "v2"),
-        item("path", ItemProperties::new(), Vec::new(), "path"),
+    };
+    let secondary_file = ItemMutation::Create {
+        temp_id: "secondary-file".into(),
+        kind: ItemContentKind::File,
+        types: Vec::new(),
+        title: "resized.webp".into(),
+        properties: ItemProperties::new(),
+        file: Some(ItemFile {
+            hash: "bb".repeat(32),
+            size: 50,
+            media_type: "image/webp".into(),
+        }),
+    };
+    let records = vec![
         item(
-            "unrelated path",
-            ItemProperties::new(),
-            Vec::new(),
-            "other-path",
+            "Local Work",
+            [(SOURCE_PROVIDER.into(), serde_json::json!("local"))].into(),
+            vec![WORK_TYPE.into()],
+            "local-work",
         ),
-        composite::file(),
-    ];
-    for key in ["s1", "s2", "s3", "s4"] {
-        records.push(item(
-            key,
+        item(
+            "Local Artifact 1",
+            [(SOURCE_PROVIDER.into(), serde_json::json!("local"))].into(),
+            vec![ARTIFACT_TYPE.into()],
+            "local-art-1",
+        ),
+        item(
+            "Local Artifact 2",
+            [(SOURCE_PROVIDER.into(), serde_json::json!("local"))].into(),
+            vec![ARTIFACT_TYPE.into()],
+            "local-art-2",
+        ),
+        item(
+            "leaf.jpg",
             [
-                (SOURCE_REL_PATH.into(), serde_json::json!(raw)),
+                (SOURCE_PROVIDER.into(), serde_json::json!("local")),
+                (SOURCE_PARENT_DIR.into(), serde_json::json!("organized/2026")),
                 (
-                    SOURCE_DIR_COMPONENTS.into(),
-                    serde_json::json!(source_directory_components(&raw)),
+                    SOURCE_REL_PATH.into(),
+                    serde_json::json!("organized/2026/leaf.jpg"),
                 ),
             ]
             .into(),
-            Vec::new(),
-            key,
-        ));
-    }
+            vec![SOURCE_LOCATION_TYPE.into()],
+            "loc-1",
+        ),
+        item(
+            "leaf.jpg",
+            [
+                (SOURCE_PROVIDER.into(), serde_json::json!("local")),
+                (SOURCE_PARENT_DIR.into(), serde_json::json!("organized/2026")),
+                (
+                    SOURCE_REL_PATH.into(),
+                    serde_json::json!("organized/2026/leaf.jpg"),
+                ),
+            ]
+            .into(),
+            vec![SOURCE_LOCATION_TYPE.into()],
+            "loc-2",
+        ),
+        item(
+            "Cloud Work",
+            [(SOURCE_PROVIDER.into(), serde_json::json!("cloud"))].into(),
+            vec![WORK_TYPE.into()],
+            "cloud-work",
+        ),
+        item(
+            "Cloud Artifact",
+            [(SOURCE_PROVIDER.into(), serde_json::json!("cloud"))].into(),
+            vec![ARTIFACT_TYPE.into()],
+            "cloud-art",
+        ),
+        item(
+            "remote.mp4",
+            [
+                (SOURCE_PROVIDER.into(), serde_json::json!("cloud")),
+                (SOURCE_PARENT_DIR.into(), serde_json::json!("drive/clips")),
+                (
+                    SOURCE_REL_PATH.into(),
+                    serde_json::json!("drive/clips/remote.mp4"),
+                ),
+            ]
+            .into(),
+            vec![SOURCE_LOCATION_TYPE.into()],
+            "cloud-loc",
+        ),
+        preferred_file,
+        secondary_file,
+    ];
     let ids = library
         .apply("records".into(), None, records)
         .await
         .unwrap()
         .created_items;
-    let mut links = vec![
+
+    let mut rep_preferred = ItemProperties::new();
+    rep_preferred.insert(MEDIA_KIND.into(), serde_json::json!("image"));
+    rep_preferred.insert(MEDIA_ROLE.into(), serde_json::json!("primary"));
+    rep_preferred.insert(VARIANT_KEY.into(), serde_json::json!("original"));
+    rep_preferred.insert(IS_PREFERRED.into(), serde_json::json!(true));
+
+    let mut rep_secondary = ItemProperties::new();
+    rep_secondary.insert(MEDIA_KIND.into(), serde_json::json!("image"));
+    rep_secondary.insert(MEDIA_ROLE.into(), serde_json::json!("primary"));
+    rep_secondary.insert(VARIANT_KEY.into(), serde_json::json!("resized"));
+    rep_secondary.insert(IS_PREFERRED.into(), serde_json::json!(false));
+
+    let links = vec![
         link(
-            "work",
-            &ids["work"],
-            &ids["artifact"],
+            "lw1",
+            &ids["local-work"],
+            &ids["local-art-1"],
             presets::ARTIFACT_RELATION,
             ItemProperties::new(),
         ),
         link(
-            "file",
-            &ids["path"],
-            &ids["file"],
-            "file-store:path_blob",
+            "lw2",
+            &ids["local-work"],
+            &ids["local-art-2"],
+            presets::ARTIFACT_RELATION,
             ItemProperties::new(),
         ),
-        // An unrelated Path to the same File must never supply a Source path.
         link(
-            "other-file",
-            &ids["other-path"],
-            &ids["file"],
-            "file-store:path_blob",
+            "lr1-sec",
+            &ids["local-art-1"],
+            &ids["secondary-file"],
+            presets::FILE_RELATION,
+            rep_secondary,
+        ),
+        link(
+            "lr1-pref",
+            &ids["local-art-1"],
+            &ids["preferred-file"],
+            presets::FILE_RELATION,
+            rep_preferred.clone(),
+        ),
+        link(
+            "lr2-pref",
+            &ids["local-art-2"],
+            &ids["preferred-file"],
+            presets::FILE_RELATION,
+            rep_preferred.clone(),
+        ),
+        link(
+            "ll1",
+            &ids["local-art-1"],
+            &ids["loc-1"],
+            LOCATED_AT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "ll2",
+            &ids["local-art-2"],
+            &ids["loc-2"],
+            LOCATED_AT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "cw",
+            &ids["cloud-work"],
+            &ids["cloud-art"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "cr",
+            &ids["cloud-art"],
+            &ids["preferred-file"],
+            presets::FILE_RELATION,
+            rep_preferred,
+        ),
+        link(
+            "cl",
+            &ids["cloud-art"],
+            &ids["cloud-loc"],
+            LOCATED_AT_RELATION,
             ItemProperties::new(),
         ),
     ];
-    for (s, v) in [("s1", "v1"), ("s2", "v1"), ("s3", "v2"), ("s4", "v1")] {
-        for (suffix, target, relation) in [
-            ("a", "artifact", "file-store:source_artifact"),
-            ("v", v, "file-store:source_view"),
-            ("p", "path", "file-store:source_path"),
-        ] {
-            links.push(link(
-                &format!("{s}-{suffix}"),
-                &ids[s],
-                &ids[target],
-                relation,
-                ItemProperties::new(),
-            ));
-        }
-    }
-    let edges = library
-        .apply("links".into(), None, links)
-        .await
-        .unwrap()
-        .created_edges;
+    library.apply("links".into(), None, links).await.unwrap();
+
     let views = library.views_with_providers(&test_providers()).unwrap();
     let plan = views
         .open(&ViewRef {
@@ -119,336 +213,399 @@ async fn native_source_tree_fixture() {
         })
         .await
         .unwrap();
-    let providers = page(&views, &plan, plan.root.clone(), String::new(), 128).await;
-    let cloud = directory(
-        providers
-            .entries
-            .iter()
-            .find(|row| row.name == "cloud")
-            .unwrap(),
-    );
-    let mut namespace_ids = [ids["v1"].clone(), ids["v2"].clone()];
-    namespace_ids.sort();
-    for (name, id) in ["imported-files", "imported-files (2)"]
-        .into_iter()
-        .zip(&namespace_ids)
-    {
-        let entry = boxed_fixture(|| {
-            views.lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory: cloud.clone(),
-                generation: plan.generation.clone(),
-                name: name.into(),
-            })
-        })
-        .await
-        .unwrap()
-        .entry
-        .unwrap();
-        assert_eq!(entry.name, name);
-        assert!(matches!(
-            &directory(&entry).groups.last().unwrap().value,
-            GroupValue::SourcePath { namespace, components }
-                if namespace == id && components.is_empty()
-        ));
-    }
-    let first = page(&views, &plan, cloud.clone(), String::new(), 1).await;
-    assert!(first.has_more);
-    let second = page(&views, &plan, cloud.clone(), first.through, 1).await;
-    assert!(!second.has_more);
-    let namespaces = [first.entries[0].clone(), second.entries[0].clone()];
-    let complete_namespaces = page(&views, &plan, cloud.clone(), String::new(), 2).await;
-    assert!(!complete_namespaces.has_more);
-    assert_eq!(complete_namespaces.entries.as_slice(), &namespaces);
+    let roots = page(&views, &plan, plan.root.clone(), String::new(), 128).await;
+    let local = directory(roots.entries.iter().find(|r| r.name == "local").unwrap());
+    let cloud = directory(roots.entries.iter().find(|r| r.name == "cloud").unwrap());
+
+    // Cold lookup inside built-in "local" before listing any directory.
+    let organized = readable::lookup(&views, &plan, local.clone(), "organized").await;
+    let organized_key = directory(&organized);
     assert_eq!(
-        namespaces
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from(["imported-files", "imported-files (2)"])
+        page(&views, &plan, local.clone(), String::new(), 128)
+            .await
+            .entries,
+        vec![organized]
     );
-    let mut moved_directory = None;
-    for namespace in namespaces {
-        assert_eq!(
-            boxed_fixture(|| views.lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory: cloud.clone(),
-                generation: plan.generation.clone(),
-                name: namespace.name.clone()
-            }))
-            .await
-            .unwrap()
-            .entry,
-            Some(namespace.clone())
-        );
-        let root = directory(&namespace);
-        let GroupValue::SourcePath { namespace: v, .. } = root.groups.last().unwrap().value.clone()
-        else {
-            panic!("expected Source namespace key");
+    let year = readable::lookup(&views, &plan, organized_key.clone(), "2026").await;
+    let year_key = directory(&year);
+    plan.validate_descendant(&local, &year_key).unwrap();
+
+    // Two distinct locations with the same leaf name disambiguate cleanly and select the preferred File.
+    let first_leaf = readable::lookup(&views, &plan, year_key.clone(), "leaf.jpg").await;
+    let second_leaf = readable::lookup(&views, &plan, year_key.clone(), "leaf (2).jpg").await;
+    for entry in [&first_leaf, &second_leaf] {
+        let EntryIdentity::LocationOccurrence { file, .. } = &entry.identity else {
+            panic!("expected LocationOccurrence identity");
         };
-        // A complete component must resolve before listing its parent.
-        let original = boxed_fixture(|| {
-            views.lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory: root.clone(),
-                generation: plan.generation.clone(),
-                name: "original".into(),
-            })
-        })
-        .await
-        .unwrap()
-        .entry
-        .unwrap();
-        assert_eq!(original.name, "original");
-        let originals = page(&views, &plan, root.clone(), String::new(), 128).await;
-        assert_eq!(originals.entries, vec![original.clone()]);
-        let long_name = directory_component(&component).unwrap();
-        assert!(long_name.starts_with("Cafe%CC%81%F0%9F%A6%8B"));
-        assert!(long_name.ends_with('…'));
-        assert!(long_name.len() <= 248);
-        // A truncated raw NFD component is resolved by its decoded raw prefix.
-        let cold_nested = boxed_fixture(|| {
-            views.lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory: directory(&original),
-                generation: plan.generation.clone(),
-                name: long_name.clone(),
-            })
-        })
-        .await
-        .unwrap()
-        .entry
-        .unwrap();
-        let nested = page(
-            &views,
-            &plan,
-            directory(&originals.entries[0]),
-            String::new(),
-            128,
-        )
-        .await;
-        assert_eq!(nested.entries, vec![cold_nested]);
-        assert_eq!(
-            boxed_fixture(|| views.lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory: directory(&originals.entries[0]),
-                generation: plan.generation.clone(),
-                name: nested.entries[0].name.clone(),
-            }))
-            .await
-            .unwrap()
-            .entry
-            .as_ref(),
-            Some(&nested.entries[0])
-        );
-        // A different readable prefix cannot select this raw component.
-        assert!(
-            boxed_fixture(|| views.lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory: directory(&originals.entries[0]),
-                generation: plan.generation.clone(),
-                name: "wrong…".into(),
-            }))
-            .await
-            .unwrap()
-            .entry
-            .is_none()
-        );
-        // The same component is not an immediate child of the namespace root.
-        assert!(
-            boxed_fixture(|| views.lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory: root.clone(),
-                generation: plan.generation.clone(),
-                name: nested.entries[0].name.clone(),
-            }))
-            .await
-            .unwrap()
-            .entry
-            .is_none()
-        );
-        let nested_key = directory(&nested.entries[0]);
-        plan.validate_descendant(&root, &nested_key).unwrap();
-        assert_eq!(nested_key.groups.len(), root.groups.len());
-        let mut foreign_root = root.clone();
-        if let GroupValue::SourcePath { namespace, .. } =
-            &mut foreign_root.groups.last_mut().unwrap().value
-        {
-            *namespace = if v == ids["v1"] {
-                ids["v2"].clone()
-            } else {
-                ids["v1"].clone()
-            };
-        }
-        assert!(
-            plan.validate_descendant(&foreign_root, &nested_key)
-                .is_err()
-        );
-        let mut deep = root.clone();
-        if let GroupValue::SourcePath { components, .. } =
-            &mut deep.groups.last_mut().unwrap().value
-        {
-            *components = vec!["x".into(); 256];
-        }
-        // Depth does not multiply the full path into every ancestor binding.
-        assert!(serde_json::to_vec(&deep).unwrap().len() < 16 * 1024);
-        plan.validate_descendant(&root, &deep).unwrap();
-        assert_eq!(nested.entries[0].name, long_name);
-        assert!(
-            matches!(&nested_key.groups.last().unwrap().value, GroupValue::SourcePath { namespace, components }
-            if namespace == &v && components == &vec!["original".to_string(), component.clone()])
-        );
-        let mut sources = if v == ids["v1"] {
-            moved_directory = Some(nested_key.clone());
-            vec![ids["s1"].clone(), ids["s2"].clone(), ids["s4"].clone()]
-        } else {
-            assert_eq!(v, ids["v2"]);
-            vec![ids["s3"].clone()]
-        };
-        sources.sort();
-        let mut cold = BTreeMap::new();
-        // Resolve file names before listing this directory, including the last
-        // duplicate whose candidate lies beyond either one- or two-row pages.
-        for (index, source) in sources.into_iter().enumerate() {
-            let name = if index == 0 {
-                "leaf.jpg".to_owned()
-            } else {
-                format!("leaf ({}).jpg", index + 1)
-            };
-            let leaf = readable::lookup(&views, &plan, nested_key.clone(), &name).await;
-            assert_eq!(leaf.name, name);
-            assert_eq!(
-                leaf.identity,
-                EntryIdentity::SourceOccurrence {
-                    namespace: v.clone(),
-                    source,
-                    path: ids["path"].clone(),
-                    binding: edges["file"].clone(),
-                    file: ids["file"].clone(),
-                    components: raw.split('/').map(str::to_owned).collect(),
-                }
-            );
-            assert!(matches!(leaf.target, ViewTarget::File { .. }));
-            cold.insert(name, leaf);
-        }
-        for limit in [1, 2] {
-            assert_eq!(
-                readable::entries(&views, &plan, nested_key.clone(), limit).await,
-                cold
-            );
-        }
-        // Other namespaces cannot contribute candidates to this file bucket.
-        if v == ids["v2"] {
-            assert!(
-                boxed_fixture(|| views.lookup(ViewLookupRequest {
-                    view: plan.definition.identity.clone(),
-                    directory: nested_key,
-                    generation: plan.generation.clone(),
-                    name: "leaf (2).jpg".into(),
-                }))
-                .await
-                .unwrap()
-                .entry
-                .is_none()
-            );
-        }
+        assert_eq!(file, &ids["preferred-file"]);
     }
-    let key = moved_directory.unwrap();
+    assert_eq!(
+        readable::entries(&views, &plan, year_key.clone(), 1).await,
+        BTreeMap::from([
+            ("leaf.jpg".into(), first_leaf),
+            ("leaf (2).jpg".into(), second_leaf),
+        ])
+    );
+
+    // Configured SourceTree provider "cloud" resolves drive/clips/remote.mp4.
+    let drive = readable::lookup(&views, &plan, cloud, "drive").await;
+    let clips = readable::lookup(&views, &plan, directory(&drive), "clips").await;
+    let remote = readable::lookup(&views, &plan, directory(&clips), "remote.mp4").await;
+    assert!(matches!(
+        remote.identity,
+        EntryIdentity::LocationOccurrence { ref location, .. } if location == &ids["cloud-loc"]
+    ));
+
+    // Moving a source_location removes it from the old directory immediately.
     library
         .apply(
-            "source-moved".into(),
+            "move-loc".into(),
             None,
-            ["s1", "s2", "s3", "s4"]
-                .into_iter()
-                .flat_map(|source| {
-                    [
-                        ItemMutation::SetProperty {
-                            item: ItemRef::Id(ids[source].clone()),
-                            key: SOURCE_REL_PATH.into(),
-                            value: Some(serde_json::json!("elsewhere/new-name.jpg")),
-                        },
-                        ItemMutation::SetProperty {
-                            item: ItemRef::Id(ids[source].clone()),
-                            key: SOURCE_DIR_COMPONENTS.into(),
-                            value: Some(serde_json::json!(["elsewhere"])),
-                        },
-                    ]
-                })
-                .collect(),
+            vec![
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(ids["cloud-loc"].clone()),
+                    key: SOURCE_PARENT_DIR.into(),
+                    value: Some(serde_json::json!("archive")),
+                },
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(ids["cloud-loc"].clone()),
+                    key: SOURCE_REL_PATH.into(),
+                    value: Some(serde_json::json!("archive/moved.mp4")),
+                },
+            ],
         )
         .await
         .unwrap();
-    let mut parent = key.clone();
-    let GroupValue::SourcePath { components, .. } = &mut parent.groups.last_mut().unwrap().value
-    else {
-        panic!("expected Source path key");
-    };
-    let component = components.pop().unwrap();
-    let name = directory_component(&component).unwrap();
-    let lookup = ViewLookupRequest {
-        view: plan.definition.identity.clone(),
-        directory: parent.clone(),
-        generation: plan.generation.clone(),
-        name,
-    };
-    let current = views.open(&plan.definition.identity).await.unwrap();
+    let updated = views.open(&plan.definition.identity).await.unwrap();
+    let updated_roots = page(&views, &updated, updated.root.clone(), String::new(), 128).await;
+    let updated_cloud = directory(
+        updated_roots
+            .entries
+            .iter()
+            .find(|r| r.name == "cloud")
+            .unwrap(),
+    );
     assert!(
         boxed_fixture(|| views.lookup(ViewLookupRequest {
-            generation: current.generation,
-            ..lookup.clone()
+            view: updated.definition.identity.clone(),
+            directory: updated_cloud.clone(),
+            generation: updated.generation.clone(),
+            name: "drive".into(),
         }))
         .await
         .unwrap()
         .entry
         .is_none()
     );
-    // Two namespaces are visible, but their indexed *global* title bucket
-    // can still exceed 128 due to unrelated Items. The page must fail exactly
-    // like cold lookup.
-    library
-        .apply(
-            "unrelated-namespace-titles".into(),
-            None,
-            (0..127)
-                .map(|n| {
-                    item(
-                        "imported-files",
-                        ItemProperties::new(),
-                        Vec::new(),
-                        &format!("alias-{n}"),
-                    )
-                })
-                .collect(),
+    let archive = readable::lookup(&views, &updated, updated_cloud, "archive").await;
+    let moved = readable::lookup(&views, &updated, directory(&archive), "moved.mp4").await;
+    assert_eq!(moved.name, "moved.mp4");
+
+    drop(views);
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_supports_all_seven_layouts_unknown_providers_partitioned_refresh_and_ext_isolation() {
+    boxed_fixture(all_native_layouts_fixture).await;
+}
+
+async fn all_native_layouts_fixture() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("native-layouts.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let library = Library::new(Client::direct(owner.clone()), "native-layouts");
+    initialize(&library).await;
+
+    let providers = vec![
+        ProviderViewSpec {
+            id: "p_works".into(),
+            label: "p_works".into(),
+            short_code: Some("pw".into()),
+            layout: NativeViewLayout::CreatorWorks,
+            creator_role: None,
+            group_as_work_in_date_type: true,
+            date_keep_videos_flat: false,
+            date_creator_split_at: None,
+            date_source_label: None,
+        },
+        ProviderViewSpec {
+            id: "p_hybrid".into(),
+            label: "p_hybrid".into(),
+            short_code: Some("ph".into()),
+            layout: NativeViewLayout::CreatorMediaHybrid,
+            creator_role: None,
+            group_as_work_in_date_type: true,
+            date_keep_videos_flat: true,
+            date_creator_split_at: None,
+            date_source_label: None,
+        },
+        ProviderViewSpec {
+            id: "p_cflat".into(),
+            label: "p_cflat".into(),
+            short_code: Some("pf".into()),
+            layout: NativeViewLayout::CreatorFlat,
+            creator_role: None,
+            group_as_work_in_date_type: false,
+            date_keep_videos_flat: true,
+            date_creator_split_at: None,
+            date_source_label: None,
+        },
+        ProviderViewSpec {
+            id: "p_chan".into(),
+            label: "p_chan".into(),
+            short_code: Some("pc".into()),
+            layout: NativeViewLayout::ChannelDateFlat,
+            creator_role: None,
+            group_as_work_in_date_type: false,
+            date_keep_videos_flat: false,
+            date_creator_split_at: None,
+            date_source_label: None,
+        },
+        ProviderViewSpec {
+            id: "p_year".into(),
+            label: "p_year".into(),
+            short_code: Some("py".into()),
+            layout: NativeViewLayout::YearFlat,
+            creator_role: None,
+            group_as_work_in_date_type: false,
+            date_keep_videos_flat: true,
+            date_creator_split_at: None,
+            date_source_label: None,
+        },
+        ProviderViewSpec {
+            id: "p_flat".into(),
+            label: "p_flat".into(),
+            short_code: Some("pl".into()),
+            layout: NativeViewLayout::FlatWorks,
+            creator_role: None,
+            group_as_work_in_date_type: false,
+            date_keep_videos_flat: false,
+            date_creator_split_at: None,
+            date_source_label: None,
+        },
+    ];
+
+    let work_props = |provider: &str, pub_date: &str| {
+        fact_properties(&Facts {
+            source: Some(SourceFacts {
+                provider: Some(provider.into()),
+                key: "fixture-work".into(),
+            }),
+            times: vec![publication(pub_date)],
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let art_props = |provider: &str, kind: MediaKind| {
+        fact_properties(&Facts {
+            source: Some(SourceFacts {
+                provider: Some(provider.into()),
+                key: format!("{provider}-art"),
+            }),
+            media: Some(MediaFacts {
+                kind,
+                mime: None,
+                role: MediaRole::Primary,
+                display_unit_ref: None,
+                page_ordinal: None,
+            }),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let rep_props = |provider: &str, kind: MediaKind, mime: &str, original: &str| {
+        fact_properties(&Facts {
+            source: Some(SourceFacts {
+                provider: Some(provider.into()),
+                key: format!("{provider}-rep"),
+            }),
+            media: Some(MediaFacts {
+                kind,
+                mime: Some(mime.into()),
+                role: MediaRole::Primary,
+                display_unit_ref: None,
+                page_ordinal: None,
+            }),
+            presentation: Some(PresentationFacts {
+                original_name: Some(original.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+
+    let mut records = vec![
+        composite::file(),
+        item("Alice", ItemProperties::new(), vec![AUTHOR_TYPE.into()], "alice"),
+        item(
+            "Main Channel",
+            ItemProperties::new(),
+            vec![COLLECTION_TYPE.into()],
+            "channel",
+        ),
+        // 1. CreatorWorks
+        item("Sketchbook", work_props("p_works", "2026-04-10T10:00:00+08:00"), vec![WORK_TYPE.into()], "w_works"),
+        item("a", art_props("p_works", MediaKind::Image), vec![ARTIFACT_TYPE.into()], "a_works"),
+        // 2. CreatorMediaHybrid: one pure-video work (flat) + one image work (folder)
+        item("Solo Clip", work_props("p_hybrid", "2026-04-11T10:00:00+08:00"), vec![WORK_TYPE.into()], "w_hyb_vid"),
+        item("a", art_props("p_hybrid", MediaKind::Video), vec![ARTIFACT_TYPE.into()], "a_hyb_vid"),
+        item("Photo Set", work_props("p_hybrid", "2026-04-12T10:00:00+08:00"), vec![WORK_TYPE.into()], "w_hyb_img"),
+        item("a", art_props("p_hybrid", MediaKind::Image), vec![ARTIFACT_TYPE.into()], "a_hyb_img"),
+        // 3. CreatorFlat
+        item("Flat Reel", work_props("p_cflat", "2026-04-13T10:00:00+08:00"), vec![WORK_TYPE.into()], "w_cflat"),
+        item("a", art_props("p_cflat", MediaKind::Video), vec![ARTIFACT_TYPE.into()], "a_cflat"),
+        // 4. ChannelDateFlat
+        item("Broadcast", work_props("p_chan", "2026-04-14T10:00:00+08:00"), vec![WORK_TYPE.into()], "w_chan"),
+        item("a", art_props("p_chan", MediaKind::Video), vec![ARTIFACT_TYPE.into()], "a_chan"),
+        // 5. YearFlat
+        item("Annual Movie", work_props("p_year", "2025-07-04T10:00:00+08:00"), vec![WORK_TYPE.into()], "w_year"),
+        item("a", art_props("p_year", MediaKind::Video), vec![ARTIFACT_TYPE.into()], "a_year"),
+        // 6. FlatWorks
+        item("Standalone", work_props("p_flat", "2026-04-15T10:00:00+08:00"), vec![WORK_TYPE.into()], "w_flat"),
+        item("a", art_props("p_flat", MediaKind::Video), vec![ARTIFACT_TYPE.into()], "a_flat"),
+        // 7. Unknown provider auto-grouped by trove:source_provider (NOT dumped into "other")
+        item("Mystery Clip", work_props("custom_feed", "2026-04-16T10:00:00+08:00"), vec![WORK_TYPE.into()], "w_unk"),
+        item("a", art_props("custom_feed", MediaKind::Video), vec![ARTIFACT_TYPE.into()], "a_unk"),
+    ];
+    let ids = library
+        .apply("records".into(), None, std::mem::take(&mut records))
+        .await
+        .unwrap()
+        .created_items;
+
+    let creator_edge = [(ROLE_PROPERTY.into(), serde_json::json!("creator"))]
+        .into_iter()
+        .collect::<ItemProperties>();
+    let links = vec![
+        link("aw1", &ids["alice"], &ids["w_works"], AUTHORED_RELATION, creator_edge.clone()),
+        link("aw2", &ids["alice"], &ids["w_hyb_vid"], AUTHORED_RELATION, creator_edge.clone()),
+        link("aw3", &ids["alice"], &ids["w_hyb_img"], AUTHORED_RELATION, creator_edge.clone()),
+        link("aw4", &ids["alice"], &ids["w_cflat"], AUTHORED_RELATION, creator_edge),
+        link("cw1", &ids["channel"], &ids["w_chan"], IN_COLLECTION_RELATION, ItemProperties::new()),
+        link("wa1", &ids["w_works"], &ids["a_works"], presets::ARTIFACT_RELATION, ItemProperties::new()),
+        link("wa2", &ids["w_hyb_vid"], &ids["a_hyb_vid"], presets::ARTIFACT_RELATION, ItemProperties::new()),
+        link("wa3", &ids["w_hyb_img"], &ids["a_hyb_img"], presets::ARTIFACT_RELATION, ItemProperties::new()),
+        link("wa4", &ids["w_cflat"], &ids["a_cflat"], presets::ARTIFACT_RELATION, ItemProperties::new()),
+        link("wa5", &ids["w_chan"], &ids["a_chan"], presets::ARTIFACT_RELATION, ItemProperties::new()),
+        link("wa6", &ids["w_year"], &ids["a_year"], presets::ARTIFACT_RELATION, ItemProperties::new()),
+        link("wa7", &ids["w_flat"], &ids["a_flat"], presets::ARTIFACT_RELATION, ItemProperties::new()),
+        link("wa8", &ids["w_unk"], &ids["a_unk"], presets::ARTIFACT_RELATION, ItemProperties::new()),
+        link("rf1", &ids["a_works"], &ids["file"], presets::FILE_RELATION, rep_props("p_works", MediaKind::Image, "image/jpeg", "p1.jpg")),
+        link("rf2", &ids["a_hyb_vid"], &ids["file"], presets::FILE_RELATION, rep_props("p_hybrid", MediaKind::Video, "video/mp4", "solo.mp4")),
+        link("rf3", &ids["a_hyb_img"], &ids["file"], presets::FILE_RELATION, rep_props("p_hybrid", MediaKind::Image, "image/png", "photo.png")),
+        link("rf4", &ids["a_cflat"], &ids["file"], presets::FILE_RELATION, rep_props("p_cflat", MediaKind::Video, "video/mp4", "reel.mp4")),
+        link("rf5", &ids["a_chan"], &ids["file"], presets::FILE_RELATION, rep_props("p_chan", MediaKind::Video, "video/mp4", "msg.mp4")),
+        link("rf6", &ids["a_year"], &ids["file"], presets::FILE_RELATION, rep_props("p_year", MediaKind::Video, "video/mp4", "movie.mp4")),
+        link("rf7", &ids["a_flat"], &ids["file"], presets::FILE_RELATION, rep_props("p_flat", MediaKind::Video, "video/mp4", "one.mp4")),
+        link("rf8", &ids["a_unk"], &ids["file"], presets::FILE_RELATION, rep_props("custom_feed", MediaKind::Video, "video/mp4", "unk.mp4")),
+    ];
+    library.apply("links".into(), None, links).await.unwrap();
+
+    let views = library.views_with_providers(&providers).unwrap();
+    let plan = views
+        .open(&ViewRef {
+            id: presets::NATIVE_VIEW.into(),
+            version: 1,
+        })
+        .await
+        .unwrap();
+    assert!(plan.has_partitioned_native(&plan.root));
+    assert!(plan.is_partitioned(&plan.root));
+
+    // Root contains configured providers + built-in "local" + auto-grouped "custom_feed" (never "other").
+    let root_entries = page(&views, &plan, plan.root.clone(), String::new(), 128).await;
+    let root_names: BTreeSet<&str> = root_entries.entries.iter().map(|e| e.name.as_str()).collect();
+    assert!(root_names.contains("local"));
+    assert!(root_names.contains("custom_feed"));
+    assert!(!root_names.contains("other"));
+
+    // Verify CreatorMediaHybrid: under Alice, Photo Set is a directory AND Solo Clip is a flat file!
+    let p_hybrid = directory(root_entries.entries.iter().find(|e| e.name == "p_hybrid").unwrap());
+    let alice_entry = readable::lookup(&views, &plan, p_hybrid, "Alice").await;
+    assert!(alice_entry.mtime_ns.is_some());
+    let hybrid_items = page(&views, &plan, directory(&alice_entry), String::new(), 128).await;
+    assert_eq!(hybrid_items.entries.len(), 2);
+    assert!(hybrid_items.entries.iter().any(|e| matches!(e.target, ViewTarget::Directory { .. }) && e.name.contains("Photo Set")));
+    assert!(hybrid_items.entries.iter().any(|e| matches!(e.target, ViewTarget::File { .. }) && e.name.ends_with(".mp4")));
+
+    // Verify CreatorFlat: under Alice, Flat Reel is a flat file.
+    let p_cflat = directory(root_entries.entries.iter().find(|e| e.name == "p_cflat").unwrap());
+    let cflat_alice = readable::lookup(&views, &plan, p_cflat, "Alice").await;
+    let cflat_files = page(&views, &plan, directory(&cflat_alice), String::new(), 128).await;
+    assert_eq!(cflat_files.entries.len(), 1);
+    assert!(matches!(cflat_files.entries[0].target, ViewTarget::File { .. }));
+
+    // Verify ChannelDateFlat: Main Channel -> 2026-04-14 -> flat file.
+    let p_chan = directory(root_entries.entries.iter().find(|e| e.name == "p_chan").unwrap());
+    let chan = readable::lookup(&views, &plan, p_chan, "Main Channel").await;
+    let day = readable::lookup(&views, &plan, directory(&chan), "2026-04-14").await;
+    assert!(day.mtime_ns.is_some());
+    let chan_files = page(&views, &plan, directory(&day), String::new(), 128).await;
+    assert_eq!(chan_files.entries.len(), 1);
+    assert!(matches!(chan_files.entries[0].target, ViewTarget::File { .. }));
+
+    // Verify YearFlat: 2025 -> flat file.
+    let p_year = directory(root_entries.entries.iter().find(|e| e.name == "p_year").unwrap());
+    let y2025 = readable::lookup(&views, &plan, p_year, "2025").await;
+    assert!(y2025.mtime_ns.is_some());
+    let year_files = page(&views, &plan, directory(&y2025), String::new(), 128).await;
+    assert_eq!(year_files.entries.len(), 1);
+    assert!(matches!(year_files.entries[0].target, ViewTarget::File { .. }));
+
+    // Verify FlatWorks: Standalone is directly a Work directory under p_flat (no creator level).
+    let p_flat = directory(root_entries.entries.iter().find(|e| e.name == "p_flat").unwrap());
+    let flat_works = page(&views, &plan, p_flat, String::new(), 128).await;
+    assert_eq!(flat_works.entries.len(), 1);
+    assert!(matches!(flat_works.entries[0].target, ViewTarget::Directory { .. }));
+    assert!(flat_works.entries[0].name.contains("Standalone"));
+    let flat_work_files = page(&views, &plan, directory(&flat_works.entries[0]), String::new(), 128).await;
+    assert_eq!(flat_work_files.entries.len(), 1);
+    assert!(matches!(flat_work_files.entries[0].target, ViewTarget::File { .. }));
+
+    // Verify unknown provider "custom_feed" auto-groups cleanly.
+    let custom = directory(root_entries.entries.iter().find(|e| e.name == "custom_feed").unwrap());
+    let custom_works = page(&views, &plan, custom, String::new(), 128).await;
+    assert_eq!(custom_works.entries.len(), 1);
+    assert!(custom_works.entries[0].name.contains("Mystery Clip"));
+
+    // Verify generalized partitioned_refresh returns native partitions & footprint excludes ext/summary!
+    let footprint = ViewFootprint::of(&plan, &plan.root).unwrap();
+    assert!(!footprint.properties.contains(EXT_PROPERTY));
+    assert!(!footprint.properties.contains(SUMMARY_PROPERTY));
+    assert!(!footprint.properties.contains(BODY_FORMAT_PROPERTY));
+    assert!(!footprint.properties.contains(USER_NOTE_PROPERTY));
+    assert!(footprint.properties.contains(SOURCE_PROVIDER));
+    assert!(footprint.properties.contains(SOURCE_PARENT_DIR));
+
+    let partitions = views
+        .partitioned_refresh(
+            &plan.definition.identity,
+            vec![ids["w_hyb_vid"].clone(), ids["w_unk"].clone()],
         )
         .await
         .unwrap();
-    let current = views.open(&plan.definition.identity).await.unwrap();
-    let request = ViewPageRequest {
-        view: plan.definition.identity.clone(),
-        directory: cloud.clone(),
-        generation: Some(current.generation.clone()),
-        after: String::new(),
-        limit: 128,
-    };
-    assert_eq!(
-        boxed_fixture(|| views.page(request.clone()))
-            .await
-            .unwrap_err()
-            .code,
-        weft_core::ErrorCode::ResourceExhausted
+    assert!(partitions.root_entries.iter().any(|e| e.name == "p_hybrid"));
+    assert!(
+        partitions
+            .root_entries
+            .iter()
+            .any(|e| e.name == "custom_feed")
     );
-    assert_eq!(
-        boxed_fixture(|| views.lookup(ViewLookupRequest {
-            view: plan.definition.identity.clone(),
-            directory: cloud,
-            generation: current.generation,
-            name: "imported-files".into(),
-        }))
-        .await
-        .unwrap_err()
-        .code,
-        weft_core::ErrorCode::ResourceExhausted
-    );
+    assert_eq!(partitions.subtrees.len(), 2);
+    // Unaffected configured providers are NOT included in the dirty root_entries/subtrees.
+    assert!(!partitions.root_entries.iter().any(|e| e.name == "p_flat"));
+
+    // Verify synchronous `plan.retained_native_partitions` computes the same provider subtrees
+    // from retained work properties before an edit/delete.
+    let w_flat_props = library.get(ids["w_flat"].clone()).await.unwrap().properties;
+    let retained = plan.retained_native_partitions(&[w_flat_props]).unwrap();
+    assert_eq!(retained.root_entries.len(), 1);
+    assert_eq!(retained.root_entries[0].name, "p_flat");
+    assert_eq!(retained.subtrees.len(), 1);
+
     drop(views);
     drop(library);
     owner.close().await.unwrap();

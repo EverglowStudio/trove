@@ -78,35 +78,97 @@ pub(super) async fn index_presentation(
 }
 
 pub fn schema() -> SchemaSet {
-    let mut set = SchemaSet::new("trove:catalog:schema:v2");
+    let mut set = SchemaSet::new("trove:catalog:schema:v3");
     for name in [
         CATALOG_TYPE,
         PERSON_TYPE,
         PUBLIC_IDENTITY_TYPE,
         AUTHOR_TYPE,
+        COLLECTION_TYPE,
         WORK_TYPE,
+        WORK_BODY_TYPE,
+        ARTIFACT_TYPE,
+        FILE_TYPE,
+        SOURCE_LOCATION_TYPE,
         TAG_TYPE,
     ] {
         set.item_type(name);
     }
-    for (name, source, target) in [
+    for (name, source, target, cardinality) in [
         (
             PERSON_IDENTITY_RELATION,
-            PERSON_TYPE,
-            Some(PUBLIC_IDENTITY_TYPE),
-        ),
-        (AUTHORED_RELATION, AUTHOR_TYPE, Some(WORK_TYPE)),
-        (WORK_FILE_RELATION, WORK_TYPE, None),
-        (WORK_TAG_RELATION, WORK_TYPE, Some(TAG_TYPE)),
-        (TAG_PARENT_RELATION, TAG_TYPE, Some(TAG_TYPE)),
-        (TAG_ALIAS_RELATION, TAG_TYPE, Some(TAG_TYPE)),
-    ] {
-        set.relation(
-            name,
-            &[source],
-            target.as_slice(),
+            &[PERSON_TYPE][..],
+            &[PUBLIC_IDENTITY_TYPE][..],
             ItemSchemaCardinality::Many,
-        );
+        ),
+        (
+            AUTHORED_RELATION,
+            &[AUTHOR_TYPE][..],
+            &[WORK_TYPE][..],
+            ItemSchemaCardinality::Many,
+        ),
+        (
+            IN_COLLECTION_RELATION,
+            &[COLLECTION_TYPE][..],
+            &[WORK_TYPE][..],
+            ItemSchemaCardinality::Many,
+        ),
+        (
+            HAS_BODY_RELATION,
+            &[WORK_TYPE][..],
+            &[WORK_BODY_TYPE][..],
+            ItemSchemaCardinality::One,
+        ),
+        (
+            WORK_ARTIFACT_RELATION,
+            &[WORK_TYPE][..],
+            &[ARTIFACT_TYPE][..],
+            ItemSchemaCardinality::Many,
+        ),
+        (
+            ARTIFACT_FILE_RELATION,
+            &[ARTIFACT_TYPE][..],
+            &[][..],
+            ItemSchemaCardinality::Many,
+        ),
+        (
+            LOCATED_AT_RELATION,
+            &[ARTIFACT_TYPE][..],
+            &[SOURCE_LOCATION_TYPE][..],
+            ItemSchemaCardinality::Many,
+        ),
+        (
+            WORK_TAG_RELATION,
+            &[CATALOG_TYPE][..],
+            &[TAG_TYPE][..],
+            ItemSchemaCardinality::Many,
+        ),
+        (
+            TAG_PARENT_RELATION,
+            &[TAG_TYPE][..],
+            &[TAG_TYPE][..],
+            ItemSchemaCardinality::Many,
+        ),
+        (
+            TAG_ALIAS_RELATION,
+            &[TAG_TYPE][..],
+            &[TAG_TYPE][..],
+            ItemSchemaCardinality::Many,
+        ),
+        (
+            RELATED_TO_RELATION,
+            &[CATALOG_TYPE][..],
+            &[CATALOG_TYPE][..],
+            ItemSchemaCardinality::Many,
+        ),
+        (
+            WORK_FILE_RELATION,
+            &[WORK_TYPE][..],
+            &[][..],
+            ItemSchemaCardinality::Many,
+        ),
+    ] {
+        set.relation(name, source, target, cardinality);
     }
     for (name, value_type) in [
         (EXTERNAL_ID_PROPERTY, ItemSchemaValueType::String),
@@ -118,21 +180,35 @@ pub fn schema() -> SchemaSet {
         (PROVIDER_TAG_KEY, ItemSchemaValueType::String),
         (SOURCE_PROVIDER, ItemSchemaValueType::String),
         (SOURCE_KEY, ItemSchemaValueType::String),
+        (SOURCE_URL, ItemSchemaValueType::String),
+        (SOURCE_HOST, ItemSchemaValueType::String),
+        (SOURCE_ROOT_ID, ItemSchemaValueType::String),
+        (SOURCE_PARENT_DIR, ItemSchemaValueType::String),
         (SOURCE_REL_PATH, ItemSchemaValueType::String),
         (MEDIA_KIND, ItemSchemaValueType::String),
         (MEDIA_MIME, ItemSchemaValueType::String),
         (MEDIA_ROLE, ItemSchemaValueType::String),
         (DISPLAY_UNIT_REF, ItemSchemaValueType::Ref),
         (PAGE_ORDINAL, ItemSchemaValueType::Integer),
+        (WIDTH, ItemSchemaValueType::Integer),
+        (HEIGHT, ItemSchemaValueType::Integer),
+        (DURATION_MS, ItemSchemaValueType::Integer),
+        (RATING100, ItemSchemaValueType::Integer),
+        (VARIANT_KEY, ItemSchemaValueType::String),
+        (IS_PREFERRED, ItemSchemaValueType::Bool),
+        (IS_PAID, ItemSchemaValueType::Bool),
+        (VISIBILITY, ItemSchemaValueType::String),
     ] {
         set.property(name, value_type, ItemSchemaCardinality::One, true);
     }
-    set.property(
-        SOURCE_DIR_COMPONENTS,
-        ItemSchemaValueType::String,
-        ItemSchemaCardinality::Many,
-        true,
-    );
+    for name in [SOURCE_DIR_COMPONENTS, ALIASES_PROPERTY] {
+        set.property(
+            name,
+            ItemSchemaValueType::String,
+            ItemSchemaCardinality::Many,
+            true,
+        );
+    }
     for field in TimeField::ALL {
         for property in [field.property(), field.civil_property()] {
             set.property(
@@ -143,13 +219,15 @@ pub fn schema() -> SchemaSet {
             );
         }
     }
-    for name in [DATE_FACTS, PRESENTATION_FACTS] {
-        set.property(
-            name,
-            ItemSchemaValueType::Object,
-            ItemSchemaCardinality::One,
-            false,
-        );
+    for (name, value_type) in [
+        (EXT_PROPERTY, ItemSchemaValueType::Object),
+        (SUMMARY_PROPERTY, ItemSchemaValueType::String),
+        (BODY_FORMAT_PROPERTY, ItemSchemaValueType::String),
+        (USER_NOTE_PROPERTY, ItemSchemaValueType::String),
+        (DATE_FACTS, ItemSchemaValueType::Object),
+        (PRESENTATION_FACTS, ItemSchemaValueType::Object),
+    ] {
+        set.property(name, value_type, ItemSchemaCardinality::One, false);
     }
     set
 }

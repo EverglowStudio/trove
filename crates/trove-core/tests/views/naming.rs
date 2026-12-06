@@ -107,7 +107,7 @@ async fn saved_members_fixture() {
                 vec![item(
                     file,
                     properties,
-                    vec!["fixture:artifact".into()],
+                    vec![ARTIFACT_TYPE.into()],
                     "media",
                 )],
             )
@@ -158,21 +158,45 @@ async fn saved_members_fixture() {
         after: String::new(),
         limit: 8,
     };
-    let days = saved
-        .page(view.clone(), list(plan.root.clone()))
-        .await
-        .unwrap();
+    let mut day_entries = Vec::new();
+    let mut after = String::new();
+    loop {
+        let mut req = list(plan.root.clone());
+        req.after = after;
+        let page = saved.page(view.clone(), req).await.unwrap();
+        day_entries.extend(page.entries);
+        if !page.has_more {
+            break;
+        }
+        after = page.through;
+    }
     assert_eq!(
-        days.entries
+        day_entries
             .iter()
             .map(|entry| entry.name.as_str())
             .collect::<Vec<_>>(),
-        ["2026-06-02", "2026-06-01"],
+        ["2026-06-02", "2026-06-01", "2026-05-31"],
     );
+    // Semantic UTC+8 end-of-day mtime_ns is strictly descending across days.
+    assert!(day_entries[0].mtime_ns > day_entries[1].mtime_ns);
+    assert!(day_entries[1].mtime_ns > day_entries[2].mtime_ns);
     let mut members = BTreeSet::new();
     for (day, kind, name) in [
-        (&days.entries[0], "other", "st.素材组 note.pdf"),
-        (&days.entries[1], "video", "st.素材组 clip.mp4"),
+        (
+            &day_entries[0],
+            "other",
+            "st.素材组 [20-02-01] Old source message.pdf",
+        ),
+        (
+            &day_entries[1],
+            "video",
+            "st.素材组 [20-02-01] Old source message.mp4",
+        ),
+        (
+            &day_entries[2],
+            "video",
+            "st.素材组 [20-02-01] Old source message.mp4",
+        ),
     ] {
         let types = saved
             .page(view.clone(), list(directory(day)))
@@ -344,7 +368,12 @@ async fn published_members_fixture() {
             .unwrap()
             .entry
             .unwrap();
-        let entry = lookup(directory(&kind), &format!("st.素材组 {name}"))
+        let expected_leaf = if media_kind == MediaKind::Video {
+            "st.素材组 [20-02-01 08.00] Source work.mp4"
+        } else {
+            "st.素材组 [20-02-01 08.00] Source work.pdf"
+        };
+        let entry = lookup(directory(&kind), expected_leaf)
             .await
             .unwrap()
             .entry
@@ -380,7 +409,7 @@ async fn date_type_video_names_fixture() {
     .unwrap();
     let library = Library::new(Client::direct(owner.clone()), "video-name");
     initialize(&library).await;
-    composite::relations(&library, &["file-store:source_artifact"]).await;
+    composite::relations(&library, &["fixture:source_artifact"]).await;
     let provider = |key: &str| SourceFacts {
         provider: Some("stream".into()),
         key: key.into(),
@@ -391,7 +420,7 @@ async fn date_type_video_names_fixture() {
             None,
             vec![
                 item(
-                    "Work title does not name this binding",
+                    "",
                     fact_properties(&Facts {
                         source: Some(provider("work")),
                         media: Some(MediaFacts {
@@ -430,7 +459,7 @@ async fn date_type_video_names_fixture() {
                         ..Default::default()
                     })
                     .unwrap(),
-                    vec!["fixture:artifact".into()],
+                    vec![ARTIFACT_TYPE.into()],
                     "artifact",
                 ),
                 item("neighbor A", ItemProperties::new(), Vec::new(), "s1"),
@@ -453,7 +482,7 @@ async fn date_type_video_names_fixture() {
             source,
             &ids[source],
             &ids["artifact"],
-            "file-store:source_artifact",
+            "fixture:source_artifact",
             ItemProperties::new(),
         ));
     }
@@ -515,11 +544,11 @@ async fn date_type_video_names_fixture() {
     );
     let mut duplicate_bindings = ["first", "second", "third"].map(|key| edges[key].clone());
     duplicate_bindings.sort();
-    let mut expected = ["st clip.mp4", "st clip (2).mp4", "st clip (3).mp4"]
+    let mut expected = ["st. clip.mp4", "st. clip (2).mp4", "st. clip (3).mp4"]
         .into_iter()
         .zip(duplicate_bindings)
         .collect::<BTreeMap<_, _>>();
-    expected.insert("st unknown-file", edges["unknown"].clone());
+    expected.insert("st. untitled.mp4", edges["unknown"].clone());
     // Resolve every filename before the video directory has been listed.
     let mut cold = BTreeMap::new();
     for (name, binding) in expected {

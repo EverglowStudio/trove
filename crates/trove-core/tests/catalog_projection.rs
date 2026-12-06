@@ -10,7 +10,10 @@ use trove_core::library::{
     Library,
     catalog::{
         facts::*,
-        projection::{PublicationMetadata, PublishedFile, SUMMARY_PROPERTY},
+        projection::{
+            MAX_EXT_BYTES, MAX_SUMMARY_BYTES, PromotionOutcome, PromotionRequest,
+            PublicationMetadata, PublishedFile, SUMMARY_PROPERTY,
+        },
         *,
     },
 };
@@ -795,6 +798,481 @@ async fn authorless_public_metadata_projects_work_media_and_tags_without_author(
     assert_eq!(work_edges[0].child, file_id);
     let tag_edges = edges(&library, &work_id, WORK_TAG_RELATION).await;
     assert_eq!(tag_edges.len(), 2);
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn vnext_ext_cap_lazy_work_body_and_multi_variant_representations() {
+    let temp = tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("vnext.sqlite").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let manifest = import(&owner, temp.path()).await;
+    let alt_path = temp.path().join("input-alt");
+    fs::write(&alt_path, b"second variant bytes for quality upgrade").unwrap();
+    let alt_manifest = owner.files().unwrap().import_file(alt_path).await.unwrap();
+    let library = Library::local(owner.clone(), SPACE);
+    let catalog = library.catalog();
+    catalog.initialize().await.unwrap();
+    let orig_file = publish(&library, &manifest, "orig.mp4").await;
+    let hd_file = publish(&library, &alt_manifest, "hd.mp4").await;
+
+    // 1. Oversized `trove:ext` (> 4 KiB) is rejected at parse time.
+    let mut oversized = envelope("media/ext-too-big/0");
+    oversized["work"]["ext"] = json!({ "blob": "x".repeat(MAX_EXT_BYTES + 16) });
+    assert_eq!(
+        PublicationMetadata::parse(&serde_json::to_vec(&oversized).unwrap())
+            .err()
+            .unwrap()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+
+    // 2. Short summary (<= 2 KiB) stays inline on Work with zero `trove:work_body` created.
+    let mut short = envelope("media/vnext/0");
+    short["work"]["external_id"] = serde_json::to_value(external("entry/vnext/1")).unwrap();
+    short["work"]["summary"] = json!("Short inline summary");
+    short["work"]["source_url"] = json!("https://example.invalid/posts/1");
+    short["work"]["source_host"] = json!("example.invalid");
+    short["work"]["collection"] = json!("favorites");
+    short["work"]["ext"] = json!({ "alpha": 1, "keep": "original" });
+    short["media"]["kind"] = json!("video");
+    short["media"]["mime"] = json!("video/mp4");
+    short["media"]["width"] = json!(1920);
+    short["media"]["height"] = json!(1080);
+    short["media"]["duration_ms"] = json!(12_500);
+    short["media"]["variant_key"] = json!("original");
+    short["media"]["is_preferred"] = json!(true);
+    let short_meta = PublicationMetadata::parse(&serde_json::to_vec(&short).unwrap()).unwrap();
+    catalog
+        .project_metadata(
+            PROVIDER,
+            PublishedFile {
+                item_id: &orig_file,
+                first_published_at_ms: Some(1_796_227_200_000),
+                ..PublishedFile::default()
+            },
+            &short_meta,
+        )
+        .await
+        .unwrap();
+
+    let work_id = lookup(&library, WORK_TYPE, "entry/vnext/1").await;
+    assert!(edges(&library, &work_id, HAS_BODY_RELATION).await.is_empty());
+    let work = library.get(work_id.clone()).await.unwrap();
+    assert_eq!(work.properties[SOURCE_URL], "https://example.invalid/posts/1");
+    assert_eq!(work.properties[SOURCE_HOST], "example.invalid");
+    assert_eq!(work.properties[EXT_PROPERTY]["alpha"], 1);
+    assert_eq!(work.properties[EXT_PROPERTY]["keep"], "original");
+
+    // 3. Field-level `ext_patch_mutations` updates one key without clobbering siblings,
+    //    and a second projection with > 2 KiB body lazily creates a `trove:work_body`
+    //    plus a second `trove:representation` variant on the SAME `trove:artifact`.
+    let patch_mutations = ext_patch_mutations(
+        ItemRef::Id(work_id.clone()),
+        work.properties.get(EXT_PROPERTY).and_then(Value::as_object),
+        &serde_json::from_value(json!({ "beta": "added" })).unwrap(),
+    )
+    .unwrap();
+    library
+        .apply("ext-field-patch".into(), None, patch_mutations)
+        .await
+        .unwrap();
+    let long_body = "Long body paragraph for lazy text storage. ".repeat(80);
+    assert!(long_body.len() > MAX_SUMMARY_BYTES);
+    let mut second_variant = short.clone();
+    second_variant["work"]["body"] = json!(long_body);
+    second_variant["work"]["body_format"] = json!("markdown");
+    second_variant["work"]["ext"] = json!({ "gamma": true });
+    second_variant["media"]["variant_key"] = json!("1080p");
+    second_variant["media"]["is_preferred"] = json!(false);
+    let second_meta =
+        PublicationMetadata::parse(&serde_json::to_vec(&second_variant).unwrap()).unwrap();
+    catalog
+        .project_metadata(
+            PROVIDER,
+            PublishedFile {
+                item_id: &hd_file,
+                first_published_at_ms: Some(1_796_227_260_000),
+                ..PublishedFile::default()
+            },
+            &second_meta,
+        )
+        .await
+        .unwrap();
+
+    let updated_work = library.get(work_id.clone()).await.unwrap();
+    assert_eq!(updated_work.properties[BODY_FORMAT_PROPERTY], "markdown");
+    assert!(
+        updated_work.properties[SUMMARY_PROPERTY]
+            .as_str()
+            .unwrap()
+            .len()
+            <= MAX_SUMMARY_BYTES
+    );
+    assert_eq!(updated_work.properties[EXT_PROPERTY]["alpha"], 1);
+    assert_eq!(updated_work.properties[EXT_PROPERTY]["keep"], "original");
+    assert_eq!(updated_work.properties[EXT_PROPERTY]["beta"], "added");
+    assert_eq!(updated_work.properties[EXT_PROPERTY]["gamma"], true);
+    let body_edges = edges(&library, &work_id, HAS_BODY_RELATION).await;
+    assert_eq!(body_edges.len(), 1);
+    let body_item = library.get(body_edges[0].child.clone()).await.unwrap();
+    assert_eq!(body_item.summary.kind, ItemContentKind::Text);
+    assert!(body_item.summary.types.iter().any(|t| t == WORK_BODY_TYPE));
+
+    let artifact_edges = edges(&library, &work_id, WORK_ARTIFACT_RELATION).await;
+    assert_eq!(artifact_edges.len(), 1);
+    let reps = edges(&library, &artifact_edges[0].child, ARTIFACT_FILE_RELATION).await;
+    assert_eq!(reps.len(), 2);
+    assert!(reps.iter().any(|e| {
+        e.child == orig_file
+            && e.properties[VARIANT_KEY] == "original"
+            && e.properties[IS_PREFERRED] == true
+            && e.properties[WIDTH] == 1920
+            && e.properties[HEIGHT] == 1080
+            && e.properties[DURATION_MS] == 12_500
+    }));
+    assert!(reps.iter().any(|e| {
+        e.child == hd_file
+            && e.properties[VARIANT_KEY] == "1080p"
+            && e.properties[IS_PREFERRED] == false
+    }));
+
+    // Write-ownership isolation: neither File item gained metadata properties.
+    assert!(library.get(orig_file).await.unwrap().properties.is_empty());
+    assert!(library.get(hd_file).await.unwrap().properties.is_empty());
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn atomic_three_branch_local_to_provider_promotion() {
+    let temp = tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("promote.sqlite").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let manifest_a = import(&owner, temp.path()).await;
+    let alt_path = temp.path().join("input-b");
+    fs::write(&alt_path, b"second local variant bytes").unwrap();
+    let manifest_b = owner.files().unwrap().import_file(alt_path).await.unwrap();
+    let library = Library::local(owner.clone(), SPACE);
+    let catalog = library.catalog();
+    catalog.initialize().await.unwrap();
+
+    let file_a = publish(&library, &manifest_a, "local-a.mp4").await;
+    let file_b = publish(&library, &manifest_b, "local-b.mp4").await;
+
+    // Seed two local shells (work + artifact + representation + source_location + tag).
+    let seed = library
+        .apply(
+            "seed-local-shells".into(),
+            None,
+            vec![
+                record_mutation(
+                    "tag".into(),
+                    Record {
+                        type_id: TAG_TYPE.into(),
+                        title: "Curated".into(),
+                        external_id: None,
+                        properties: Default::default(),
+                    },
+                )
+                .unwrap(),
+                record_mutation(
+                    "work-a".into(),
+                    Record {
+                        type_id: WORK_TYPE.into(),
+                        title: "Local Clip A".into(),
+                        external_id: Some(ExternalId {
+                            namespace: "local".into(),
+                            value: "work-a".into(),
+                        }),
+                        properties: [(SOURCE_PROVIDER.into(), "local".into())].into(),
+                    },
+                )
+                .unwrap(),
+                record_mutation(
+                    "art-a".into(),
+                    Record {
+                        type_id: ARTIFACT_TYPE.into(),
+                        title: "Local Clip A".into(),
+                        external_id: Some(ExternalId {
+                            namespace: "local".into(),
+                            value: "art-a".into(),
+                        }),
+                        properties: [(SOURCE_PROVIDER.into(), "local".into())].into(),
+                    },
+                )
+                .unwrap(),
+                record_mutation(
+                    "loc-a".into(),
+                    Record {
+                        type_id: SOURCE_LOCATION_TYPE.into(),
+                        title: "clip-a.mp4".into(),
+                        external_id: None,
+                        properties: [
+                            (SOURCE_PROVIDER.into(), "local".into()),
+                            (SOURCE_PARENT_DIR.into(), "inbox".into()),
+                            (SOURCE_REL_PATH.into(), "inbox/clip-a.mp4".into()),
+                        ]
+                        .into(),
+                    },
+                )
+                .unwrap(),
+                ItemMutation::Link {
+                    temp_id: "wa".into(),
+                    parent: ItemRef::Temp("work-a".into()),
+                    child: ItemRef::Temp("art-a".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "ra".into(),
+                    parent: ItemRef::Temp("art-a".into()),
+                    child: ItemRef::Id(file_a.clone()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: "clip-a.mp4".into(),
+                    properties: [
+                        (VARIANT_KEY.into(), "original".into()),
+                        (IS_PREFERRED.into(), true.into()),
+                        (MEDIA_KIND.into(), "video".into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "la".into(),
+                    parent: ItemRef::Temp("art-a".into()),
+                    child: ItemRef::Temp("loc-a".into()),
+                    relation: LOCATED_AT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "ta".into(),
+                    parent: ItemRef::Temp("work-a".into()),
+                    child: ItemRef::Temp("tag".into()),
+                    relation: WORK_TAG_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [
+                        (SOURCE_PROPERTY.into(), "user".into()),
+                        (CONFIRMED_PROPERTY.into(), true.into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+                record_mutation(
+                    "work-b".into(),
+                    Record {
+                        type_id: WORK_TYPE.into(),
+                        title: "Local Clip B".into(),
+                        external_id: Some(ExternalId {
+                            namespace: "local".into(),
+                            value: "work-b".into(),
+                        }),
+                        properties: [(SOURCE_PROVIDER.into(), "local".into())].into(),
+                    },
+                )
+                .unwrap(),
+                record_mutation(
+                    "art-b".into(),
+                    Record {
+                        type_id: ARTIFACT_TYPE.into(),
+                        title: "Local Clip B".into(),
+                        external_id: Some(ExternalId {
+                            namespace: "local".into(),
+                            value: "art-b".into(),
+                        }),
+                        properties: [(SOURCE_PROVIDER.into(), "local".into())].into(),
+                    },
+                )
+                .unwrap(),
+                record_mutation(
+                    "loc-b".into(),
+                    Record {
+                        type_id: SOURCE_LOCATION_TYPE.into(),
+                        title: "clip-b.mp4".into(),
+                        external_id: None,
+                        properties: [
+                            (SOURCE_PROVIDER.into(), "local".into()),
+                            (SOURCE_PARENT_DIR.into(), "archive".into()),
+                            (SOURCE_REL_PATH.into(), "archive/clip-b.mp4".into()),
+                        ]
+                        .into(),
+                    },
+                )
+                .unwrap(),
+                ItemMutation::Link {
+                    temp_id: "wb".into(),
+                    parent: ItemRef::Temp("work-b".into()),
+                    child: ItemRef::Temp("art-b".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "rb".into(),
+                    parent: ItemRef::Temp("art-b".into()),
+                    child: ItemRef::Id(file_b.clone()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: "clip-b.mp4".into(),
+                    properties: [
+                        (VARIANT_KEY.into(), "1080p".into()),
+                        (IS_PREFERRED.into(), false.into()),
+                        (MEDIA_KIND.into(), "video".into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "lb".into(),
+                    parent: ItemRef::Temp("art-b".into()),
+                    child: ItemRef::Temp("loc-b".into()),
+                    relation: LOCATED_AT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let art_a = seed.created_items["art-a"].clone();
+    let work_a = seed.created_items["work-a"].clone();
+    let art_b = seed.created_items["art-b"].clone();
+    let tag_id = seed.created_items["tag"].clone();
+
+    let mut payload = envelope("media/promo/0");
+    payload["work"]["external_id"] = serde_json::to_value(external("entry/promo/1")).unwrap();
+    payload["media"]["kind"] = json!("video");
+    payload["media"]["mime"] = json!("video/mp4");
+    let metadata = PublicationMetadata::parse(&serde_json::to_vec(&payload).unwrap()).unwrap();
+    let version = library.state().await.unwrap().applied_version;
+
+    // Branch 1: target deleted suppression fence prevents any graph mutation.
+    let suppressed = catalog
+        .promote_local_member(PromotionRequest {
+            source_artifact_id: &art_a,
+            provider: PROVIDER,
+            metadata: &metadata,
+            view: None,
+            target_deleted: true,
+            expected_version: version.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        suppressed,
+        PromotionOutcome::SuppressedByDeletion { .. }
+    ));
+    assert_eq!(library.state().await.unwrap().applied_version, version);
+
+    // Branch 2: create canonical entity, migrate representation + location + user tag, retire local shell.
+    let created = catalog
+        .promote_local_member(PromotionRequest {
+            source_artifact_id: &art_a,
+            provider: PROVIDER,
+            metadata: &metadata,
+            view: None,
+            target_deleted: false,
+            expected_version: version.clone(),
+        })
+        .await
+        .unwrap();
+    let PromotionOutcome::CreatedCanonical {
+        work_id: canonical_work,
+        artifact_id: canonical_artifact,
+        retired_artifact_id,
+        retired_work_id,
+    } = created
+    else {
+        panic!("expected CreatedCanonical, got {created:?}");
+    };
+    assert_ne!(canonical_artifact, art_a);
+    assert_eq!(retired_artifact_id, art_a);
+    assert_eq!(retired_work_id.as_deref(), Some(work_a.as_str()));
+    assert!(!library.get(art_a.clone()).await.unwrap().summary.alive);
+    assert!(!library.get(work_a).await.unwrap().summary.alive);
+    assert!(
+        edges(&library, &canonical_work, WORK_TAG_RELATION)
+            .await
+            .iter()
+            .any(|e| e.child == tag_id)
+    );
+    assert_eq!(
+        edges(&library, &canonical_artifact, LOCATED_AT_RELATION)
+            .await
+            .len(),
+        1
+    );
+
+    // Stale expected_version is rejected with Aborted.
+    assert_eq!(
+        catalog
+            .promote_local_member(PromotionRequest {
+                source_artifact_id: &art_b,
+                provider: PROVIDER,
+                metadata: &metadata,
+                view: None,
+                target_deleted: false,
+                expected_version: version,
+            })
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Aborted
+    );
+
+    // Branch 3: merge second local shell (different variant_key + location) into existing canonical Artifact.
+    let current = library.state().await.unwrap().applied_version;
+    let merged = catalog
+        .promote_local_member(PromotionRequest {
+            source_artifact_id: &art_b,
+            provider: PROVIDER,
+            metadata: &metadata,
+            view: None,
+            target_deleted: false,
+            expected_version: current,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        merged,
+        PromotionOutcome::MergedIntoExisting {
+            work_id: canonical_work.clone(),
+            artifact_id: canonical_artifact.clone(),
+            retired_artifact_id: art_b.clone(),
+            retired_work_id: Some(seed.created_items["work-b"].clone()),
+            added_variants: vec!["1080p".into()],
+            added_locations: 1,
+        }
+    );
+    assert_eq!(
+        edges(&library, &canonical_artifact, ARTIFACT_FILE_RELATION)
+            .await
+            .len(),
+        2
+    );
+    assert_eq!(
+        edges(&library, &canonical_artifact, LOCATED_AT_RELATION)
+            .await
+            .len(),
+        2
+    );
+    assert!(!library.get(art_b).await.unwrap().summary.alive);
 
     drop(library);
     owner.close().await.unwrap();

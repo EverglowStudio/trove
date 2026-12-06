@@ -14,10 +14,7 @@ use trove_core::library::{
 use weft_core::{
     ErrorCode,
     client::Client,
-    items::{
-        ItemPropertyMutation, ItemPropertyValue, ItemRelationDefinition, ItemSchemaCardinality,
-        MAX_ITEM_PROPERTIES_BYTES, RELATION_SCHEMA_TYPE, SCHEMA_DEFINITION_PROPERTY,
-    },
+    items::{ItemPropertyMutation, ItemPropertyValue, MAX_ITEM_PROPERTIES_BYTES},
     service::Owner,
 };
 
@@ -37,9 +34,8 @@ fn compile(definition: &ViewDefinition) -> CompiledQuery {
 
 async fn initialize(library: &Library) {
     let catalog = library.catalog().initialize().await.unwrap();
-    // Catalog's existing 52 definitions are independent of saved-view schemas;
-    // the importer's separate additional schema is not changed by this feature.
-    assert_eq!(catalog.created_items.len(), 52);
+    // Catalog v3 definitions are independent of saved-view schemas.
+    assert_eq!(catalog.created_items.len(), 80);
     let saved = library.saved_views().initialize().await.unwrap();
     assert_eq!(saved.created_items.len(), 3);
     let retried = library.saved_views().initialize().await.unwrap();
@@ -79,32 +75,6 @@ fn link(
 
 async fn fixture(library: &Library) -> BTreeMap<String, String> {
     initialize(library).await;
-    let relations = [presets::ARTIFACT_RELATION, presets::FILE_RELATION]
-        .into_iter()
-        .enumerate()
-        .map(|(i, name)| {
-            item(
-                &format!("relation-{i}"),
-                name,
-                [(
-                    SCHEMA_DEFINITION_PROPERTY.into(),
-                    serde_json::to_value(ItemRelationDefinition {
-                        name: name.into(),
-                        source_types: Vec::new(),
-                        target_types: Vec::new(),
-                        cardinality: ItemSchemaCardinality::Many,
-                    })
-                    .unwrap(),
-                )]
-                .into(),
-                vec![RELATION_SCHEMA_TYPE.into()],
-            )
-        })
-        .collect();
-    library
-        .apply("relations".into(), None, relations)
-        .await
-        .unwrap();
     let published = TimeField::Published.property();
     let mut records = vec![
         item(
@@ -149,12 +119,12 @@ async fn fixture(library: &Library) -> BTreeMap<String, String> {
             ItemProperties::new(),
             vec![WORK_TYPE.into()],
         ),
-        item("artifact", "artifact", ItemProperties::new(), Vec::new()),
+        item("artifact", "artifact", ItemProperties::new(), vec![ARTIFACT_TYPE.into()]),
         item(
             "other-artifact",
             "other artifact",
             ItemProperties::new(),
-            Vec::new(),
+            vec![ARTIFACT_TYPE.into()],
         ),
     ];
     records.push(ItemMutation::Create {
@@ -215,6 +185,13 @@ async fn fixture(library: &Library) -> BTreeMap<String, String> {
         &ids["file"],
         presets::FILE_RELATION,
         binding_properties(131, &ids["latest"], &ids["artifact"], MediaRole::Cover),
+    ));
+    bindings.push(link(
+        "thumbnail",
+        &ids["artifact"],
+        &ids["file"],
+        presets::FILE_RELATION,
+        binding_properties(132, &ids["latest"], &ids["artifact"], MediaRole::Thumbnail),
     ));
     bindings.push(link(
         "other",
@@ -298,9 +275,11 @@ fn compiled_plan_keeps_exact_validation_and_hash_without_capturing_old_head() {
     let first = ViewPlan::from_compiled(definition.clone(), matching.clone(), &state).unwrap();
     assert_eq!(
         first.generation.plan,
-        blake3::hash(&serde_json::to_vec(&(&definition, &matching)).unwrap())
-            .to_hex()
-            .to_string()
+        blake3::hash(
+            &serde_json::to_vec(&(RENDERER_VERSION, &definition, &matching)).unwrap()
+        )
+        .to_hex()
+        .to_string()
     );
     let next = ViewPlan::from_compiled(
         definition.clone(),

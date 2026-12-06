@@ -1,6 +1,9 @@
 //! Project a provider's public metadata onto an already published File.
-mod date_names;
 mod members;
+mod promote;
+
+pub use super::facts::{MAX_EXT_BYTES, MAX_SUMMARY_BYTES, SUMMARY_PROPERTY};
+pub use promote::{PromotionOutcome, PromotionRequest};
 
 use super::{
     facts::{self, FactOrigin, Facts, MediaKind, MediaRole, SourceFacts, TimeField, TimeInput},
@@ -9,17 +12,20 @@ use super::{
 };
 use crate::library::{ItemFile, views::ProviderViewSpec};
 use serde::de::{IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::fmt;
 use weft_core::{
     ErrorCode,
-    items::{ItemPredicate, ItemVersion, MAX_ITEM_TITLE_BYTES},
+    items::{
+        EditItemBody, ItemBodyKey, ItemPredicate, ItemVersion, MAX_ITEM_BODY_BYTES,
+        MAX_ITEM_TITLE_BYTES,
+    },
 };
 
-pub const SUMMARY_PROPERTY: &str = "trove:summary";
 const PUBLICATION_PROVIDER: &str = "trove:publication_provider";
 const LOCAL_IMPORT_PROVIDER: &str = "weft.local-import";
 const MAX_PUBLIC_METADATA_BYTES: usize = 1024 * 1024; // Weft target control message limit.
+const WORK_BODY_TEMP_ID: &str = "work-body";
 
 // Require a JSON object at each record boundary. Serde's derived struct
 // deserializer also accepts positional arrays, including for ExternalId.
@@ -86,6 +92,14 @@ struct PublicAuthor {
     external_id: ExternalId,
     #[serde(default, deserialize_with = "present")]
     title: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    role: Option<String>,
+    #[serde(default)]
+    aliases: Vec<String>,
+    #[serde(default, deserialize_with = "present")]
+    source_url: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    ext: Option<Map<String, Value>>,
 }
 
 #[derive(Deserialize)]
@@ -97,9 +111,25 @@ struct PublicWork {
     #[serde(default, deserialize_with = "present")]
     summary: Option<String>,
     #[serde(default, deserialize_with = "present")]
+    body: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    body_format: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     published_at: Option<String>,
     #[serde(default, deserialize_with = "present")]
     published_at_ms: Option<i64>,
+    #[serde(default, deserialize_with = "present")]
+    source_url: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    source_host: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    collection: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    is_paid: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    visibility: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    ext: Option<Map<String, Value>>,
 }
 
 #[derive(Deserialize)]
@@ -118,6 +148,22 @@ struct PublicMedia {
     page_ordinal: Option<i64>,
     #[serde(default, deserialize_with = "present")]
     collection: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    variant_key: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    is_preferred: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    width: Option<i64>,
+    #[serde(default, deserialize_with = "present")]
+    height: Option<i64>,
+    #[serde(default, deserialize_with = "present")]
+    duration_ms: Option<i64>,
+    #[serde(default, deserialize_with = "present")]
+    source_url: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    source_host: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    ext: Option<Map<String, Value>>,
 }
 
 #[derive(Deserialize)]
@@ -161,6 +207,14 @@ enum EdgePresentation<'a> {
     Plain,
     InitialFilename(&'a str),
     CreatorRole(&'a str),
+}
+
+fn derive_source_host(source_host: Option<&str>, source_url: Option<&str>) -> Option<String> {
+    if let Some(host) = source_host {
+        return Some(host.trim().to_ascii_lowercase());
+    }
+    let parsed = url::Url::parse(source_url?).ok()?;
+    parsed.host_str().map(str::to_ascii_lowercase)
 }
 
 impl PublicationMetadata {
@@ -236,10 +290,24 @@ impl PublicationMetadata {
         let mut metadata: PublicMetadata = object(&mut json)
             .and_then(|value| json.end().map(|()| value))
             .map_err(|_| ConnectError::invalid_argument("invalid public publication metadata"))?;
-        if let Some(author) = metadata.author.as_ref() {
+        if let Some(author) = metadata.author.as_mut() {
             author.external_id.key()?;
             if let Some(title) = &author.title {
                 nonempty(title, MAX_ITEM_TITLE_BYTES, "author title")?;
+            }
+            if let Some(role) = &author.role {
+                nonempty(role, 128, "author role")?;
+            }
+            author.aliases.sort_unstable();
+            author.aliases.dedup();
+            for alias in &author.aliases {
+                nonempty(alias, MAX_ITEM_TITLE_BYTES, "author alias")?;
+            }
+            if let Some(url) = &author.source_url {
+                nonempty(url, 4096, "author source url")?;
+            }
+            if let Some(ext) = &author.ext {
+                facts::validate_ext(ext)?;
             }
         }
         metadata.work.external_id.key()?;
@@ -254,9 +322,32 @@ impl PublicationMetadata {
             }
         }
         if let Some(summary) = &metadata.work.summary
-            && summary.contains('\0')
+            && (summary.contains('\0') || summary.len() > MAX_ITEM_BODY_BYTES)
         {
             return Err(ConnectError::invalid_argument("invalid work summary"));
+        }
+        if let Some(body) = &metadata.work.body
+            && (body.contains('\0') || body.len() > MAX_ITEM_BODY_BYTES)
+        {
+            return Err(ConnectError::invalid_argument("invalid work body"));
+        }
+        if let Some(format) = &metadata.work.body_format {
+            nonempty(format, 32, "work body format")?;
+        }
+        if let Some(url) = &metadata.work.source_url {
+            nonempty(url, 4096, "work source url")?;
+        }
+        if let Some(host) = &metadata.work.source_host {
+            nonempty(host, 255, "work source host")?;
+        }
+        if let Some(collection) = &metadata.work.collection {
+            nonempty(collection, MAX_ITEM_TITLE_BYTES, "work collection")?;
+        }
+        if let Some(visibility) = &metadata.work.visibility {
+            nonempty(visibility, 64, "work visibility")?;
+        }
+        if let Some(ext) = &metadata.work.ext {
+            facts::validate_ext(ext)?;
         }
         nonempty(&metadata.media.name, MAX_ITEM_TITLE_BYTES, "media filename")?;
         if metadata.media.name.contains(['/', '\\'])
@@ -273,6 +364,27 @@ impl PublicationMetadata {
         }
         if let Some(collection) = &metadata.media.collection {
             nonempty(collection, MAX_ITEM_TITLE_BYTES, "media collection")?;
+        }
+        if let Some(variant) = &metadata.media.variant_key {
+            nonempty(variant, 128, "media variant key")?;
+        }
+        for (value, label) in [
+            (metadata.media.width, "media width"),
+            (metadata.media.height, "media height"),
+            (metadata.media.duration_ms, "media duration"),
+        ] {
+            if value.is_some_and(|n| n < 0) {
+                return Err(ConnectError::invalid_argument(format!("invalid {label}")));
+            }
+        }
+        if let Some(url) = &metadata.media.source_url {
+            nonempty(url, 4096, "media source url")?;
+        }
+        if let Some(host) = &metadata.media.source_host {
+            nonempty(host, 255, "media source host")?;
+        }
+        if let Some(ext) = &metadata.media.ext {
+            facts::validate_ext(ext)?;
         }
         metadata.tags.sort_unstable();
         metadata.tags.dedup();
@@ -302,6 +414,14 @@ impl PublicationMetadata {
                 published_at: None,
                 published_at_ms: None,
                 summary: None,
+                body: None,
+                body_format: None,
+                source_url: None,
+                source_host: None,
+                collection: None,
+                is_paid: None,
+                visibility: None,
+                ext: None,
             },
             media: PublicMedia {
                 external_id,
@@ -321,6 +441,14 @@ impl PublicationMetadata {
                 },
                 page_ordinal: None,
                 collection: collection.map(str::to_owned),
+                variant_key: None,
+                is_preferred: None,
+                width: None,
+                height: None,
+                duration_ms: None,
+                source_url: None,
+                source_host: None,
+                ext: None,
             },
             tags: Vec::new(),
         })
@@ -397,6 +525,28 @@ impl PublicWork {
         ))
     }
 
+    /// Return the full body text only when it exceeds `MAX_SUMMARY_BYTES` (2 KiB)
+    /// and therefore needs a lazy `trove:work_body` Text subitem.
+    fn long_body(&self) -> Option<&str> {
+        if let Some(body) = self.body.as_deref() {
+            (body.len() > MAX_SUMMARY_BYTES).then_some(body)
+        } else if let Some(summary) = self.summary.as_deref() {
+            (summary.len() > MAX_SUMMARY_BYTES).then_some(summary)
+        } else {
+            None
+        }
+    }
+
+    fn inline_summary(&self) -> Option<String> {
+        if let Some(summary) = self.summary.as_deref() {
+            Some(facts::truncate_summary(summary).to_owned())
+        } else {
+            self.body
+                .as_deref()
+                .map(|body| facts::truncate_summary(body).to_owned())
+        }
+    }
+
     fn properties(&self, provider: &str) -> Result<ItemProperties, ConnectError> {
         let key = self.external_id.key()?;
         let times = self.published_fact(&key).into_iter().collect();
@@ -408,8 +558,30 @@ impl PublicWork {
             times,
             ..Facts::default()
         })?;
-        if let Some(summary) = &self.summary {
-            properties.insert(SUMMARY_PROPERTY.into(), summary.clone().into());
+        if let Some(summary) = self.inline_summary() {
+            properties.insert(SUMMARY_PROPERTY.into(), summary.into());
+        }
+        if let Some(format) = &self.body_format {
+            properties.insert(facts::BODY_FORMAT_PROPERTY.into(), format.clone().into());
+        }
+        if let Some(url) = &self.source_url {
+            properties.insert(facts::SOURCE_URL.into(), url.clone().into());
+        }
+        if let Some(host) =
+            derive_source_host(self.source_host.as_deref(), self.source_url.as_deref())
+        {
+            properties.insert(facts::SOURCE_HOST.into(), host.into());
+        }
+        if let Some(is_paid) = self.is_paid {
+            properties.insert(facts::IS_PAID.into(), is_paid.into());
+        }
+        if let Some(visibility) = &self.visibility {
+            properties.insert(facts::VISIBILITY.into(), visibility.clone().into());
+        }
+        if let Some(ext) = &self.ext
+            && !ext.is_empty()
+        {
+            properties.insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
         }
         Ok(properties)
     }
@@ -432,7 +604,18 @@ fn update_properties(
     item: &Item,
     mut properties: ItemProperties,
     mutations: &mut Vec<ItemMutation>,
-) {
+) -> Result<(), ConnectError> {
+    if let Some(Value::Object(patch)) = properties.remove(facts::EXT_PROPERTY) {
+        let existing_ext = item
+            .properties
+            .get(facts::EXT_PROPERTY)
+            .and_then(Value::as_object);
+        mutations.extend(facts::ext_patch_mutations(
+            ItemRef::Id(item.summary.id.clone()),
+            existing_ext,
+            &patch,
+        )?);
+    }
     if let Some(dates) = properties
         .get_mut(facts::DATE_FACTS)
         .and_then(Value::as_object_mut)
@@ -468,6 +651,7 @@ fn update_properties(
             });
         }
     }
+    Ok(())
 }
 
 impl Catalog<'_> {
@@ -529,6 +713,7 @@ impl Catalog<'_> {
         let mutations = self
             .publication_mutations(provider, file, public, None)
             .await?;
+        let mut created_work_body = None;
         if mutations.is_empty() {
             // Each query has its own snapshot. A no-op requires one consistent version.
             if self.library.state().await?.applied_version != version {
@@ -536,21 +721,207 @@ impl Catalog<'_> {
                     "catalog changed while reading the publication",
                 ));
             }
+        } else {
+            // Weft binds command replay to the expected version and mutations.
+            let payload = serde_json::to_vec(&(&version, &mutations))
+                .map_err(|_| ConnectError::internal("invalid publication command"))?;
+            let command = format!("trove:catalog:publication:{}", blake3::hash(&payload));
+            let result = self
+                .library
+                .apply(command, Some(version), mutations)
+                .await?;
+            if !result.receipt.applied || !result.receipt.durable {
+                return Err(ConnectError::failed_precondition(
+                    "publication was not applied",
+                ));
+            }
+            created_work_body = result.created_items.get(WORK_BODY_TEMP_ID).cloned();
+        }
+        if let Some(long_body) = public.0.work.long_body() {
+            let body_id = if let Some(id) = created_work_body {
+                id
+            } else {
+                let works = self
+                    .lookup(
+                        Some(WORK_TYPE.into()),
+                        public.0.work.external_id.clone(),
+                        String::new(),
+                        2,
+                    )
+                    .await?;
+                let [work] = works.entries.as_slice() else {
+                    return Err(ConnectError::failed_precondition(
+                        "work missing after publication",
+                    ));
+                };
+                self.find_work_body(&work.item.id)
+                    .await?
+                    .map(|item| item.summary.id)
+                    .ok_or_else(|| {
+                        ConnectError::failed_precondition("work body missing after publication")
+                    })?
+            };
+            self.write_work_body_text(&body_id, long_body).await?;
+        }
+        Ok(())
+    }
+
+    /// Lazily create or update a `trove:work`'s body.
+    ///
+    /// - When `text.len() <= MAX_SUMMARY_BYTES` (2 KiB): stores `text` inline
+    ///   in `trove:summary` on the `trove:work` Metadata item and creates no
+    ///   `trove:work_body` item. Returns `Ok(None)`.
+    /// - When `text.len() > MAX_SUMMARY_BYTES`: stores a 2 KiB UTF-8 prefix in
+    ///   `trove:summary`, lazily creates (or reuses) the single `trove:work_body`
+    ///   (`ItemContentKind::Text`) linked via `trove:has_body`, and writes the
+    ///   full text into its body document. Returns `Ok(Some(work_body_id))`.
+    pub async fn upsert_work_body(
+        &self,
+        work_id: &str,
+        text: &str,
+        format: Option<&str>,
+    ) -> Result<Option<String>, ConnectError> {
+        if text.contains('\0') || text.len() > MAX_ITEM_BODY_BYTES {
+            return Err(ConnectError::invalid_argument("invalid work body text"));
+        }
+        if let Some(format) = format {
+            nonempty(format, 32, "work body format")?;
+        }
+        let work = self.get(work_id.to_owned()).await?;
+        if !work.summary.types.iter().any(|ty| ty == WORK_TYPE) {
+            return Err(ConnectError::invalid_argument("item is not a trove:work"));
+        }
+        let summary = facts::truncate_summary(text);
+        let mut mutations = Vec::new();
+        if work
+            .properties
+            .get(SUMMARY_PROPERTY)
+            .and_then(Value::as_str)
+            != Some(summary)
+        {
+            mutations.push(ItemMutation::SetProperty {
+                item: ItemRef::Id(work_id.to_owned()),
+                key: SUMMARY_PROPERTY.into(),
+                value: Some(summary.into()),
+            });
+        }
+        if text.len() <= MAX_SUMMARY_BYTES {
+            if !mutations.is_empty() {
+                let payload = serde_json::to_vec(&(work_id, &mutations))
+                    .map_err(|_| ConnectError::internal("invalid work summary command"))?;
+                let cmd = format!("trove:catalog:work-summary:{}", blake3::hash(&payload));
+                self.library.apply(cmd, None, mutations).await?;
+            }
+            return Ok(None);
+        }
+        let existing_body = self.find_work_body(work_id).await?;
+        let existing_id = existing_body.as_ref().map(|item| item.summary.id.clone());
+        match existing_body {
+            Some(body) => {
+                if let Some(format) = format
+                    && body
+                        .properties
+                        .get(facts::BODY_FORMAT_PROPERTY)
+                        .and_then(Value::as_str)
+                        != Some(format)
+                {
+                    mutations.push(ItemMutation::SetProperty {
+                        item: ItemRef::Id(body.summary.id),
+                        key: facts::BODY_FORMAT_PROPERTY.into(),
+                        value: Some(format.into()),
+                    });
+                }
+            }
+            None => {
+                mutations.push(work_body_mutation(
+                    WORK_BODY_TEMP_ID.into(),
+                    work.summary.title.clone(),
+                    format,
+                )?);
+                mutations.push(assertion_mutation(
+                    "work-body-edge".into(),
+                    HAS_BODY_RELATION.into(),
+                    ItemRef::Id(work_id.to_owned()),
+                    ItemRef::Temp(WORK_BODY_TEMP_ID.into()),
+                    Assertion {
+                        source: "trove:work_body".into(),
+                        confirmed: true,
+                        role: None,
+                        properties: Default::default(),
+                    },
+                )?);
+            }
+        }
+        let body_id = if !mutations.is_empty() {
+            let payload = serde_json::to_vec(&(work_id, &mutations))
+                .map_err(|_| ConnectError::internal("invalid work body command"))?;
+            let cmd = format!("trove:catalog:work-body-link:{}", blake3::hash(&payload));
+            let applied = self.library.apply(cmd, None, mutations).await?;
+            existing_id
+                .or_else(|| applied.created_items.get(WORK_BODY_TEMP_ID).cloned())
+                .ok_or_else(|| ConnectError::internal("missing created work body item"))?
+        } else {
+            existing_id.ok_or_else(|| ConnectError::internal("missing existing work body item"))?
+        };
+        self.write_work_body_text(&body_id, text).await?;
+        Ok(Some(body_id))
+    }
+
+    async fn find_work_body(&self, work_id: &str) -> Result<Option<Item>, ConnectError> {
+        let page = self
+            .library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: work_id.to_owned(),
+                        relation: HAS_BODY_RELATION.into(),
+                    },
+                    predicate: ItemFilter {
+                        types: vec![WORK_BODY_TYPE.into()],
+                        properties: Vec::new(),
+                    }
+                    .into(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                2,
+            )
+            .await?;
+        match page.entries.as_slice() {
+            [] => Ok(None),
+            [entry] => Ok(Some(self.library.get(entry.item.id.clone()).await?)),
+            _ => Err(ConnectError::failed_precondition(
+                "work has multiple trove:work_body items",
+            )),
+        }
+    }
+
+    async fn write_work_body_text(
+        &self,
+        body_item_id: &str,
+        text: &str,
+    ) -> Result<(), ConnectError> {
+        let key = ItemBodyKey {
+            space: self.library.space(),
+            item_id: body_item_id.to_owned(),
+        };
+        let current = self.library.client.item_body_get(key.clone()).await?;
+        if current.text.as_deref() == Some(text) {
             return Ok(());
         }
-        // Weft binds command replay to the expected version and mutations.
-        let payload = serde_json::to_vec(&(&version, &mutations))
-            .map_err(|_| ConnectError::internal("invalid publication command"))?;
-        let command = format!("trove:catalog:publication:{}", blake3::hash(&payload));
-        let result = self
-            .library
-            .apply(command, Some(version), mutations)
+        let command_id = format!(
+            "trove:catalog:work-body:{}",
+            blake3::hash(format!("{body_item_id}\0{text}").as_bytes()).to_hex()
+        );
+        self.library
+            .client
+            .item_body_edit(EditItemBody {
+                key,
+                command_id,
+                expected_version: Some(current.state.applied_version),
+                text: text.to_owned(),
+            })
             .await?;
-        if !result.receipt.applied || !result.receipt.durable {
-            return Err(ConnectError::failed_precondition(
-                "publication was not applied",
-            ));
-        }
         Ok(())
     }
 
@@ -573,17 +944,35 @@ impl Catalog<'_> {
         if publication.file.is_some() && file.summary.file.as_ref() != publication.file {
             return Err(ConnectError::aborted("published File version has changed"));
         }
-        // One canonical File may be shared by independent media members. The
-        // source identity and presentation belong to their Artifacts and edges.
+        let source_provider = publication.view_source(provider).unwrap_or(provider);
         let mut mutations = Vec::new();
         let author = if let Some(author) = &public.author {
+            let mut author_props =
+                ItemProperties::from([(facts::SOURCE_PROVIDER.into(), source_provider.into())]);
+            if publication.view_source(provider).is_some() {
+                author_props.insert(PUBLICATION_PROVIDER.into(), provider.into());
+            }
+            if !author.aliases.is_empty() {
+                author_props.insert(
+                    facts::ALIASES_PROPERTY.into(),
+                    serde_json::json!(author.aliases),
+                );
+            }
+            if let Some(url) = &author.source_url {
+                author_props.insert(facts::SOURCE_URL.into(), url.clone().into());
+            }
+            if let Some(ext) = &author.ext
+                && !ext.is_empty()
+            {
+                author_props.insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
+            }
             Some(
                 self.publication_record(
                     "author".into(),
                     PUBLIC_IDENTITY_TYPE,
                     &author.external_id,
                     author.title.as_deref(),
-                    [(facts::SOURCE_PROVIDER.into(), provider.into())].into(),
+                    author_props,
                     &mut mutations,
                 )
                 .await?,
@@ -591,9 +980,7 @@ impl Catalog<'_> {
         } else {
             None
         };
-        let mut work_properties = public
-            .work
-            .properties(publication.view_source(provider).unwrap_or(provider))?;
+        let mut work_properties = public.work.properties(source_provider)?;
         if publication.view_source(provider).is_some() {
             work_properties.insert(PUBLICATION_PROVIDER.into(), provider.into());
         }
@@ -628,18 +1015,62 @@ impl Catalog<'_> {
             )
             .await?
         };
-        if let Some(author) = author {
-            self.publication_edge(
-                AUTHORED_RELATION,
-                &author,
-                &work,
-                provider,
-                EdgePresentation::CreatorRole(
+        if public.work.long_body().is_some() {
+            let existing_body = match &work {
+                ItemRef::Id(work_id) => self.find_work_body(work_id).await?,
+                ItemRef::Temp(_) => None,
+            };
+            match existing_body {
+                Some(body) => {
+                    if let Some(format) = public.work.body_format.as_deref()
+                        && body
+                            .properties
+                            .get(facts::BODY_FORMAT_PROPERTY)
+                            .and_then(Value::as_str)
+                            != Some(format)
+                    {
+                        mutations.push(ItemMutation::SetProperty {
+                            item: ItemRef::Id(body.summary.id),
+                            key: facts::BODY_FORMAT_PROPERTY.into(),
+                            value: Some(format.into()),
+                        });
+                    }
+                }
+                None => {
+                    mutations.push(work_body_mutation(
+                        WORK_BODY_TEMP_ID.into(),
+                        public.work.title.clone(),
+                        public.work.body_format.as_deref(),
+                    )?);
+                    self.publication_edge(
+                        HAS_BODY_RELATION,
+                        &work,
+                        &ItemRef::Temp(WORK_BODY_TEMP_ID.into()),
+                        provider,
+                        EdgePresentation::Plain,
+                        &mut mutations,
+                    )
+                    .await?;
+                }
+            }
+        }
+        if let Some(author_ref) = author {
+            let role = public
+                .author
+                .as_ref()
+                .and_then(|author| author.role.as_deref())
+                .or_else(|| {
                     publication
                         .view
                         .map(ProviderViewSpec::effective_creator_role)
-                        .unwrap_or("author"),
-                ),
+                })
+                .unwrap_or("author");
+            self.publication_edge(
+                AUTHORED_RELATION,
+                &author_ref,
+                &work,
+                provider,
+                EdgePresentation::CreatorRole(role),
                 &mut mutations,
             )
             .await?;
@@ -660,13 +1091,18 @@ impl Catalog<'_> {
                 namespace: provider.into(),
                 value: tag.clone(),
             };
+            let mut tag_props =
+                ItemProperties::from([(facts::SOURCE_PROVIDER.into(), source_provider.into())]);
+            if publication.view_source(provider).is_some() {
+                tag_props.insert(PUBLICATION_PROVIDER.into(), provider.into());
+            }
             let target = self
                 .publication_record(
                     format!("tag-{index}"),
                     TAG_TYPE,
                     &external_id,
                     Some(tag),
-                    [(facts::SOURCE_PROVIDER.into(), provider.into())].into(),
+                    tag_props,
                     &mut mutations,
                 )
                 .await?;
@@ -859,7 +1295,7 @@ fn update_publication_record(
             check_binding(item, facts::SOURCE_PROVIDER, source)?;
         }
     }
-    update_properties(item, properties, mutations);
+    update_properties(item, properties, mutations)?;
     let id = ItemRef::Id(item.summary.id.clone());
     if let Some(title) = title
         && type_id == WORK_TYPE

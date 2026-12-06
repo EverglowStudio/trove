@@ -240,22 +240,25 @@ impl ViewFootprint {
     }
     fn name(&mut self, name: &NameTemplate) {
         // Even a literal name goes through typed fact hydration and validation.
+        // Non-view properties (`trove:ext`, `trove:summary`, `trove:user_note`,
+        // `trove:body_format`) are intentionally absent from HYDRATION_PATHS so
+        // slow-batch metadata enrichment hits Scope::Unchanged.
         self.properties
             .extend(read::HYDRATION_PATHS.into_iter().map(str::to_owned));
         for token in &name.tokens {
             match token {
-                NameToken::Title => self.reads_work_titles = true,
-                NameToken::Creator | NameToken::DateCreator => {
+                NameToken::Title | NameToken::WorkFileLeaf => self.reads_work_titles = true,
+                NameToken::DateTitle | NameToken::DateBody => {
+                    self.reads_work_titles = true;
+                    self.grouping(&presets::creator_group("creator"));
+                }
+                NameToken::Creator | NameToken::DateCreator | NameToken::DateSourceLabel => {
                     self.grouping(&presets::creator_group("creator"));
                 }
                 NameToken::FileHash => self.reads_files = true,
-                NameToken::DateLeaf { layout } => {
-                    self.properties.insert(layout.property().into());
-                }
                 NameToken::Literal { .. }
                 | NameToken::ProviderCode
                 | NameToken::SourceLabel
-                | NameToken::DateSourceLabel
                 | NameToken::Publication
                 | NameToken::DatePublication
                 | NameToken::OriginalName
@@ -311,10 +314,6 @@ impl ViewFootprint {
                 let (relation, _, order) = policy.parts();
                 self.relations.insert(relation.into());
                 self.relations.insert(presets::ARTIFACT_RELATION.into());
-                if *policy == BindingPolicy::DateType {
-                    self.properties
-                        .insert(date_layout::HISTORICAL_DATE_EXCLUDED.into());
-                }
                 self.orders(&order);
                 self.reads_files = true;
             }
@@ -329,6 +328,15 @@ impl ViewFootprint {
                 self.path(&source.path);
                 self.path(&source.component_path);
                 self.reads_namespace_titles = true;
+                self.reads_files = true;
+            }
+            Operation::LocationTree { tree, name } => {
+                self.name(name);
+                self.steps(&tree.location);
+                self.relations.insert(tree.file_relation.clone());
+                self.path(&tree.root_id_path);
+                self.path(&tree.parent_dir_path);
+                self.path(&tree.rel_path);
                 self.reads_files = true;
             }
             Operation::Occurrences { name } => {
@@ -372,6 +380,26 @@ impl ViewPlan {
         work.target_predicate = target_predicate.as_ref().clone();
         presets::date_type_predicate(work)
             .is_ok_and(|expected| expected == self.matching.query.predicate)
+    }
+
+    /// True when this view matches the canonical `native` layout partitioned by
+    /// `trove:source_provider`, enabling incremental provider-partition refresh.
+    pub fn has_partitioned_native(&self, root: &DirectoryKey) -> bool {
+        let mut expected = presets::native_with_providers(&self.definition.providers);
+        expected.identity = self.definition.identity.clone();
+        expected.query = self.definition.query.clone();
+        *root == self.root
+            && self.definition == expected
+            && self.matching.result_unit == ResultUnit::Work
+            && self.matching.query.scope == ItemQueryScope::All
+            && self.matching.binding.is_none()
+            && self.matching.occurrence.is_none()
+            && owner_local(&self.matching.query.predicate)
+    }
+
+    /// True when either `date-type` or `native` partitioned incremental refresh applies.
+    pub fn is_partitioned(&self, root: &DirectoryKey) -> bool {
+        self.has_partitioned_import_days(root) || self.has_partitioned_native(root)
     }
 
     /// Candidate directories use the same key constructor as the live executor.

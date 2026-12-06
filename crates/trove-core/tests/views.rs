@@ -54,9 +54,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             creator_role: None,
             group_as_work_in_date_type: true,
             date_keep_videos_flat: false,
-            date_work_folder_hash_suffix: false,
             date_creator_split_at: None,
-            date_fold_historical_video: false,
             date_source_label: None,
         },
         ProviderViewSpec {
@@ -67,9 +65,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             creator_role: None,
             group_as_work_in_date_type: true,
             date_keep_videos_flat: false,
-            date_work_folder_hash_suffix: false,
             date_creator_split_at: None,
-            date_fold_historical_video: false,
             date_source_label: None,
         },
         ProviderViewSpec {
@@ -80,9 +76,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             creator_role: Some("uploader".into()),
             group_as_work_in_date_type: true,
             date_keep_videos_flat: false,
-            date_work_folder_hash_suffix: false,
             date_creator_split_at: None,
-            date_fold_historical_video: false,
             date_source_label: None,
         },
         ProviderViewSpec {
@@ -93,9 +87,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             creator_role: None,
             group_as_work_in_date_type: false,
             date_keep_videos_flat: false,
-            date_work_folder_hash_suffix: false,
             date_creator_split_at: None,
-            date_fold_historical_video: false,
             date_source_label: Some(DateSourceLabel {
                 code: None,
                 separator: Some(".".into()),
@@ -110,9 +102,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             creator_role: None,
             group_as_work_in_date_type: false,
             date_keep_videos_flat: false,
-            date_work_folder_hash_suffix: false,
             date_creator_split_at: None,
-            date_fold_historical_video: false,
             date_source_label: None,
         },
     ]
@@ -158,29 +148,7 @@ fn link(
 }
 async fn initialize(library: &Library) {
     library.catalog().initialize().await.unwrap();
-    let mut relations: Vec<ItemMutation> = [presets::ARTIFACT_RELATION, presets::FILE_RELATION]
-        .into_iter()
-        .enumerate()
-        .map(|(i, name)| {
-            item(
-                name,
-                [(
-                    SCHEMA_DEFINITION_PROPERTY.into(),
-                    serde_json::to_value(ItemRelationDefinition {
-                        name: name.into(),
-                        source_types: Vec::new(),
-                        target_types: Vec::new(),
-                        cardinality: ItemSchemaCardinality::Many,
-                    })
-                    .unwrap(),
-                )]
-                .into(),
-                vec![RELATION_SCHEMA_TYPE.into()],
-                &format!("relation-{i}"),
-            )
-        })
-        .collect();
-    relations.push(item(
+    let relations = vec![item(
         "fixture:artifact",
         [(
             SCHEMA_DEFINITION_PROPERTY.into(),
@@ -192,7 +160,7 @@ async fn initialize(library: &Library) {
         .into(),
         vec![TYPE_SCHEMA_TYPE.into()],
         "artifact-type",
-    ));
+    )];
     library
         .apply("fixture-relations".into(), None, relations)
         .await
@@ -236,7 +204,7 @@ fn names_preserve_source_local_precision_and_work_leaf_policy() {
     );
     assert_eq!(
         publication_name(Some(&publication("2023-11-26T12:00:00"))),
-        "unknown-date"
+        "23-11-26 12:00"
     );
     assert_eq!(
         publication_name(Some(&publication("invalid"))),
@@ -369,11 +337,16 @@ async fn native_library_fixture() {
             "work",
         ),
         item("same title", work_props, vec![WORK_TYPE.into()], "other"),
-        item("artifact", ItemProperties::new(), Vec::new(), "artifact"),
+        item(
+            "artifact",
+            ItemProperties::new(),
+            vec![ARTIFACT_TYPE.into()],
+            "artifact",
+        ),
         item(
             "other artifact",
             ItemProperties::new(),
-            Vec::new(),
+            vec![ARTIFACT_TYPE.into()],
             "other-artifact",
         ),
     ];
@@ -560,9 +533,10 @@ async fn native_library_fixture() {
     assert_eq!(first.entries[0].name, "0001.jpg");
     let rest =
         boxed_fixture(|| page(&views, &plan, files.clone(), first.through.clone(), 128)).await;
-    assert_eq!(rest.entries.len(), 2);
+    assert_eq!(rest.entries.len(), 3);
     assert!(!rest.has_more);
     assert_eq!(rest.entries[1].name, "0130.jpg");
+    assert_eq!(rest.entries[2].name, "cover.jpg");
     let identities = first
         .entries
         .iter()
@@ -581,7 +555,7 @@ async fn native_library_fixture() {
             _ => panic!("expected binding identity"),
         })
         .collect::<BTreeSet<_>>();
-    assert_eq!(identities.len(), 130);
+    assert_eq!(identities.len(), 131);
     let leaf = &rest.entries[1];
     assert_eq!(
         boxed_fixture(|| views.lookup(ViewLookupRequest {
@@ -1072,10 +1046,11 @@ fn explicit_thresholds_and_builtin_fixed_lists_are_separate_policies() {
     let mut providers = test_providers();
     providers
         .iter_mut()
-        .find(|provider| provider.id == "stream")
+        .find(|provider| provider.id == "alpha")
         .unwrap()
-        .date_fold_historical_video = true;
+        .date_creator_split_at = Some(500);
     let definition = presets::date_type_with_providers(&providers);
+    assert!(definition.minimum_date.is_none());
     let Operation::Group {
         key: Grouping::Calendar {
             granularity: DateGranularity::Day,
@@ -1112,18 +1087,14 @@ fn explicit_thresholds_and_builtin_fixed_lists_are_separate_policies() {
             .iter()
             .map(|branch| branch.id.as_str())
             .collect::<Vec<_>>(),
-        ["historical-folded", "historical-flat", "files"]
+        ["creator-alpha", "files"]
     );
     assert!(matches!(
         video[0].next.operation,
         Operation::Group {
-            key: Grouping::Property { .. },
+            key: Grouping::Relation { .. },
             ..
         }
-    ));
-    assert!(matches!(
-        video[1].next.operation,
-        Operation::Representations { .. }
     ));
     let Operation::Branch {
         branches: other,
@@ -1132,24 +1103,16 @@ fn explicit_thresholds_and_builtin_fixed_lists_are_separate_policies() {
     else {
         panic!()
     };
+    assert_eq!(
+        other
+            .iter()
+            .map(|branch| branch.id.as_str())
+            .collect::<Vec<_>>(),
+        ["creator-alpha", "work", "files"]
+    );
     let work = other.iter().find(|branch| branch.id == "work").unwrap();
-    let Operation::Branch {
-        branches: layouts,
-        directories: false,
-    } = &work.next.operation
-    else {
-        panic!("date work layouts must remain at the same directory level");
-    };
-    assert_eq!(layouts[0].id, "assigned");
     assert!(matches!(
-        layouts[0].next.operation,
-        Operation::Group {
-            key: Grouping::Property { .. },
-            ..
-        }
-    ));
-    assert!(matches!(
-        layouts[1].next.operation,
+        work.next.operation,
         Operation::Group {
             key: Grouping::NamedRelation { .. },
             ..
@@ -1238,7 +1201,7 @@ async fn builtin_date_type_fixture() {
                         ..Default::default()
                     })
                     .unwrap(),
-                    vec!["fixture:artifact".into()],
+                    vec![ARTIFACT_TYPE.into()],
                     &format!("a-{index}"),
                 ));
             }
@@ -1292,7 +1255,7 @@ async fn builtin_date_type_fixture() {
                     ids[&format!("w-{index}")].clone(),
                     (
                         edges[&format!("af-{index}")].clone(),
-                        format!("unknown-source {branch}-{index:04}.bin"),
+                        format!("fixture. {branch}-{index:04}.bin"),
                     ),
                 );
             }
@@ -1414,9 +1377,6 @@ async fn daily_unknown_calendar_fixture() {
         .created_items;
     let (registry, mut definition) = adaptive_view(800, ResultUnit::Work);
     definition.identity.id = "test:daily-unknown".into();
-    let Operation::Branch { branches, .. } = presets::native().tree.operation else {
-        unreachable!();
-    };
     let types_node = "daily:types".to_owned();
     let mut tree = Node {
         id: types_node.clone(),
@@ -1444,7 +1404,27 @@ async fn daily_unknown_calendar_fixture() {
                     label: "other".into(),
                     predicate: ItemPredicate::default(),
                     date_sources: Vec::new(),
-                    next: branches.into_iter().next().unwrap().next,
+                    next: Node {
+                        id: "daily:other:works".into(),
+                        operation: Operation::Members {
+                            name: NameTemplate {
+                                tokens: vec![NameToken::Publication, NameToken::Title],
+                                separator: " ".into(),
+                            },
+                            open: MemberOpen::Directory {
+                                next: Box::new(Node {
+                                    id: "daily:other:files".into(),
+                                    operation: Operation::ExpandWork {
+                                        policy: presets::representations(),
+                                        name: NameTemplate {
+                                            tokens: vec![NameToken::WorkLeaf],
+                                            separator: " ".into(),
+                                        },
+                                    },
+                                }),
+                            },
+                        },
+                    },
                 },
             ],
         },
@@ -1628,7 +1608,7 @@ async fn strict_calendar_fixture() {
                     item(
                         "source A",
                         artifact,
-                        vec!["fixture:artifact".into()],
+                        vec![ARTIFACT_TYPE.into()],
                         "artifact",
                     ),
                 ],
@@ -1673,7 +1653,7 @@ async fn strict_calendar_fixture() {
         .apply(
             "source-b".into(),
             None,
-            vec![item("source B", b, vec!["fixture:artifact".into()], "b")],
+            vec![item("source B", b, vec![ARTIFACT_TYPE.into()], "b")],
         )
         .await
         .unwrap();
@@ -1694,6 +1674,7 @@ async fn strict_calendar_fixture() {
 
     let views = library.views().unwrap();
     let mut definition = presets::native();
+    definition.dates = presets::default_dates();
     definition.minimum_date = Some(MinimumDate {
         field: presets::field(TimeField::FirstImport, presets::artifact_dates()),
         day: DateGroupKey::Day {
@@ -2194,13 +2175,13 @@ async fn date_type_work_names_fixture() {
                 item(
                     "asset",
                     artifact_props,
-                    vec!["fixture:artifact".into()],
+                    vec![ARTIFACT_TYPE.into()],
                     "artifact",
                 ),
                 item(
                     "video",
                     video_props,
-                    vec!["fixture:artifact".into()],
+                    vec![ARTIFACT_TYPE.into()],
                     "video",
                 ),
                 ItemMutation::Create {
@@ -2336,7 +2317,7 @@ async fn date_type_work_names_fixture() {
             .find(|entry| entry.name == "video")
             .unwrap(),
     );
-    let direct = readable::lookup(&views, &plan, video, "bt clip.mp4").await;
+    let direct = readable::lookup(&views, &plan, video, "bt.作者 [23-11-26 12.00] 标题.mp4").await;
     assert!(
         matches!(&direct.identity, EntryIdentity::Representation { artifact, .. } if artifact == &ids["video"])
     );
@@ -2349,11 +2330,7 @@ async fn date_type_work_names_fixture() {
     );
     let works = page(&views, &plan, other.clone(), String::new(), 128).await;
     assert_eq!(works.entries.len(), 1);
-    assert!(
-        works.entries[0]
-            .name
-            .starts_with("bt 23-11-26 12:00 作者 标题")
-    );
+    assert_eq!(works.entries[0].name, "bt.作者 [23-11-26 12.00] 标题");
     assert_eq!(
         boxed_fixture(|| views.lookup(ViewLookupRequest {
             view: plan.definition.identity.clone(),
@@ -2375,7 +2352,7 @@ async fn date_type_work_names_fixture() {
         128,
     )
     .await;
-    assert_eq!(files.entries.len(), 6);
+    assert_eq!(files.entries.len(), 7);
     assert_eq!(files.entries[0].name, "0001.jpg");
     assert_eq!(files.entries[1].name, "0002.jpg");
     assert_eq!(
@@ -2383,7 +2360,7 @@ async fn date_type_work_names_fixture() {
             .iter()
             .map(|entry| entry.name.as_str())
             .collect::<BTreeSet<_>>(),
-        ["附件.zip", "data.json", "ugoira.zip", "cover.jpg"].into(),
+        ["附件.zip", "data.json", "ugoira.zip", "cover.jpg", "cover (2).jpg"].into(),
     );
     assert!(files.entries.iter().all(|entry| matches!(&entry.identity, EntryIdentity::Representation { work, file, .. } if work == &ids["work"] && file == &ids["file"])));
     drop(views);

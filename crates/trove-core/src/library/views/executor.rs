@@ -1,3 +1,4 @@
+use self::date_names::{DateCollisionKey, ExecutedEntry};
 use super::{read::*, *};
 use crate::library::{ItemPredicate, ItemProperties, catalog::facts::*};
 use serde::{Deserialize, Serialize};
@@ -23,14 +24,6 @@ struct OptionalCursor {
     after: String,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AliasCursor {
-    after: String,
-    window: u32,
-    consumed: usize,
-}
-
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BranchCursor {
@@ -49,6 +42,25 @@ pub struct ImportDayPartitions {
     pub direction: crate::library::ItemSortDirection,
     pub days: Vec<ViewEntry>,
     pub subtrees: Vec<DirectoryKey>,
+}
+
+/// Generalized partitioned incremental refresh target for both `date-type`
+/// (day + media_kind partitions) and `native` (provider partitions).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartitionedViewRefresh {
+    pub direction: crate::library::ItemSortDirection,
+    pub root_entries: Vec<ViewEntry>,
+    pub subtrees: Vec<DirectoryKey>,
+}
+
+impl From<ImportDayPartitions> for PartitionedViewRefresh {
+    fn from(value: ImportDayPartitions) -> Self {
+        Self {
+            direction: value.direction,
+            root_entries: value.days,
+            subtrees: value.subtrees,
+        }
+    }
 }
 
 impl ViewPlan {
@@ -78,6 +90,7 @@ impl ViewPlan {
                 continue;
             };
             let label = read::calendar_name(key);
+            let mtime_ns = date_layout::calendar_mtime_ns(key);
             let day = plan::child_key(&self.root, calendar, GroupValue::Date { key }, next);
             let provider = properties
                 .get(SOURCE_PROVIDER)
@@ -113,11 +126,112 @@ impl ViewPlan {
                     });
             }
             days.entry(label.clone())
-                .or_insert_with(|| directory_entry(day, label));
+                .or_insert_with(|| directory_entry_with_mtime(day, label, mtime_ns));
         }
         Some(ImportDayPartitions {
             direction: *direction,
             days: days.into_values().collect(),
+            subtrees: subtrees.into_values().collect(),
+        })
+    }
+
+    /// Identify affected `native` provider partitions from retained Work
+    /// properties, including works whose last binding was hidden or removed.
+    pub fn retained_native_partitions(
+        &self,
+        works: &[ItemProperties],
+    ) -> Option<PartitionedViewRefresh> {
+        if !self.has_partitioned_native(&self.root) {
+            return None;
+        }
+        let root_node = &self.definition.tree;
+        let Operation::Branch {
+            branches: root_arms,
+            directories: false,
+        } = &root_node.operation
+        else {
+            return None;
+        };
+        let registered_arm = root_arms.iter().find(|b| b.id == "registered")?;
+        let unregistered_arm = root_arms.iter().find(|b| b.id == "unregistered")?;
+        let Operation::Branch {
+            branches: provider_branches,
+            directories: true,
+        } = &registered_arm.next.operation
+        else {
+            return None;
+        };
+        let Operation::Group {
+            direction,
+            next: unknown_next,
+            ..
+        } = &unregistered_arm.next.operation
+        else {
+            return None;
+        };
+
+        let reg_parent = plan::child_key(
+            &self.root,
+            root_node,
+            GroupValue::Branch {
+                id: registered_arm.id.clone(),
+            },
+            &registered_arm.next,
+        );
+        let unreg_parent = plan::child_key(
+            &self.root,
+            root_node,
+            GroupValue::Branch {
+                id: unregistered_arm.id.clone(),
+            },
+            &unregistered_arm.next,
+        );
+
+        let mut root_entries = BTreeMap::new();
+        let mut subtrees = BTreeMap::new();
+        for properties in works {
+            let provider = match properties.get(SOURCE_PROVIDER) {
+                Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                Some(_) => return None,
+                None => None,
+            };
+            if let Some(provider_id) = provider
+                && let Some(branch) = provider_branches.iter().find(|b| b.id == provider_id)
+            {
+                let label = readable_names::component(&branch.label).ok()?;
+                let key = plan::child_key(
+                    &reg_parent,
+                    &registered_arm.next,
+                    GroupValue::Branch {
+                        id: branch.id.clone(),
+                    },
+                    &branch.next,
+                );
+                subtrees.entry(label.clone()).or_insert_with(|| key.clone());
+                root_entries
+                    .entry(label.clone())
+                    .or_insert_with(|| directory_entry(key, label));
+            } else {
+                let (value, label) = match provider {
+                    Some(id) => (
+                        GroupValue::Scalar {
+                            value: crate::library::ItemScalar::String(id.to_owned()),
+                        },
+                        readable_names::component(id).ok()?,
+                    ),
+                    None => (GroupValue::Missing, "unknown".to_owned()),
+                };
+                let key =
+                    plan::child_key(&unreg_parent, &unregistered_arm.next, value, unknown_next);
+                subtrees.entry(label.clone()).or_insert_with(|| key.clone());
+                root_entries
+                    .entry(label.clone())
+                    .or_insert_with(|| directory_entry(key, label));
+            }
+        }
+        Some(PartitionedViewRefresh {
+            direction: *direction,
+            root_entries: root_entries.into_values().collect(),
             subtrees: subtrees.into_values().collect(),
         })
     }
@@ -264,8 +378,9 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         id: branch.id.clone(),
                     };
                     subtrees.push(plan::child_key(&day, next, branch_key, &branch.next));
+                    let mtime_ns = date_layout::calendar_mtime_ns(key);
                     days.entry(row.title.clone())
-                        .or_insert_with(|| directory_entry(day, row.title));
+                        .or_insert_with(|| directory_entry_with_mtime(day, row.title, mtime_ns));
                 }
                 if !page.has_more {
                     break;
@@ -278,6 +393,80 @@ impl<'a, R: ViewRead> Views<'a, R> {
             days: days.into_values().collect(),
             subtrees,
         })
+    }
+
+    /// Find the provider partition subtrees reached by newly added or updated
+    /// Work anchors in a `native` view.
+    pub async fn native_partitions(
+        &self,
+        view: &ViewRef,
+        works: Vec<String>,
+    ) -> Result<PartitionedViewRefresh, ConnectError> {
+        let plan = self.open(view).await?;
+        if !plan.has_partitioned_native(&plan.root) {
+            return Err(plan::invalid("view is not a partitioned native view"));
+        }
+        let mut all_properties = Vec::with_capacity(works.len());
+        let unique: Vec<PropertyOwner> = works
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|id| PropertyOwner::Item { id })
+            .collect();
+        for chunk in unique.chunks(128) {
+            let rows = self
+                .reader
+                .properties(chunk.to_vec(), &plan.generation)
+                .await?;
+            for row in rows {
+                all_properties.push(row.properties);
+            }
+        }
+        let mut partitions = plan
+            .retained_native_partitions(&all_properties)
+            .ok_or_else(|| plan::invalid("unable to resolve native partitions"))?;
+        // Ensure unknown provider entries carry the same latest-member mtime as page/lookup.
+        let (_, root_selection) = self.resolve(&plan, &plan.root).await?;
+        for entry in &mut partitions.root_entries {
+            if let EntryIdentity::Directory { key } = &entry.identity
+                && let Some(GroupBinding {
+                    value: group_val @ (GroupValue::Scalar { .. } | GroupValue::Missing),
+                    ..
+                }) = key.groups.last()
+            {
+                let mtimes = self
+                    .reader
+                    .group_latest_mtimes(
+                        &root_selection,
+                        &Grouping::Property {
+                            source: DateSourceSelector::Unit,
+                            path: vec![SOURCE_PROVIDER.into()],
+                        },
+                        std::slice::from_ref(group_val),
+                    )
+                    .await?;
+                if let Ok(id) = serde_json::to_string(group_val) {
+                    entry.mtime_ns = mtimes.get(&id).copied();
+                }
+            }
+        }
+        Ok(partitions)
+    }
+
+    /// Generalized partitioned incremental refresh for both `date-type` and `native`.
+    pub async fn partitioned_refresh(
+        &self,
+        view: &ViewRef,
+        item_ids: Vec<String>,
+    ) -> Result<PartitionedViewRefresh, ConnectError> {
+        let plan = self.open(view).await?;
+        if plan.has_partitioned_import_days(&plan.root) {
+            Ok(self.import_day_partitions(view, item_ids).await?.into())
+        } else if plan.has_partitioned_native(&plan.root) {
+            self.native_partitions(view, item_ids).await
+        } else {
+            Err(plan::invalid("view does not support partitioned refresh"))
+        }
     }
 
     /// Check a compiled directory against the live input before serving it again.
@@ -329,11 +518,11 @@ impl<'a, R: ViewRead> Views<'a, R> {
             return Err(plan::stale());
         }
         let (node, selection) = self.resolve_layout(&plan, directory).await?;
-        let mut entries = Vec::new();
+        let mut executed = Vec::new();
         let mut after = String::new();
         loop {
             let (page, through, has_more) = self
-                .execute(
+                .execute_entries(
                     &plan,
                     directory,
                     node,
@@ -342,12 +531,12 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     128,
                 )
                 .await?;
-            if page.len() > 128 || page.len() > max_entries as usize - entries.len() {
+            if page.len() > 128 || page.len() > max_entries as usize - executed.len() {
                 return Err(ConnectError::resource_exhausted(
                     "materialized directory entry limit",
                 ));
             }
-            entries.extend(page);
+            executed.extend(page);
             if !has_more {
                 break;
             }
@@ -356,17 +545,31 @@ impl<'a, R: ViewRead> Views<'a, R> {
             }
             after = through;
         }
-        if date_names::enabled(&plan) {
-            date_names::assign_materialized(&mut entries)?;
-        } else if !matches!(
-            &node.operation,
-            Operation::Group {
-                key: Grouping::Calendar { .. },
-                ..
+        let entries = if date_names::enabled(&plan) {
+            if !matches!(
+                &node.operation,
+                Operation::Group {
+                    key: Grouping::Calendar { .. },
+                    ..
+                }
+            ) {
+                date_names::assign_materialized(&mut executed)?;
             }
-        ) {
-            assign_materialized_names(&mut entries)?;
-        }
+            executed.into_iter().map(|item| item.entry).collect()
+        } else {
+            let mut entries: Vec<ViewEntry> =
+                executed.into_iter().map(|item| item.entry).collect();
+            if !matches!(
+                &node.operation,
+                Operation::Group {
+                    key: Grouping::Calendar { .. },
+                    ..
+                }
+            ) {
+                assign_materialized_names(&mut entries)?;
+            }
+            entries
+        };
         self.check_read_state(&plan).await?;
         Ok(entries)
     }
@@ -386,8 +589,8 @@ impl<'a, R: ViewRead> Views<'a, R> {
         // These operations contain the generic reader's complete query futures.
         // Keep them out of the public page/lookup state machines, including
         // construction while a saved-view or native callback is being polled.
-        let (mut entries, through, has_more) = self
-            .execute(
+        let (mut executed, through, has_more) = self
+            .execute_entries(
                 &plan,
                 &request.directory,
                 node,
@@ -396,17 +599,8 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 request.limit,
             )
             .await?;
-        if entries.len() > request.limit as usize {
+        if executed.len() > request.limit as usize {
             return Err(name_capacity());
-        }
-        let mut bases = BTreeMap::<String, Vec<usize>>::new();
-        let date_names = date_names::enabled(&plan);
-        for (index, entry) in entries.iter().enumerate() {
-            if date_names && date_names::wide_key(&entry.name) {
-                continue;
-            }
-            let (base, _) = readable_names::parse(&entry.name)?;
-            bases.entry(base).or_default().push(index);
         }
         // Only an exhausted *initial* listing bounds every sibling, including
         // the other arms of a transparent branch. A final continuation does not.
@@ -418,96 +612,91 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 ..
             }
         );
-        if !calendar && !bases.is_empty() {
-            let complete = complete
-                && Box::pin(self.complete_name_proof(&plan, node, &request.directory, &bases))
-                    .await?;
-            if complete {
-                for (base, slots) in &bases {
-                    // Use the cold allocator, but retain the listing's display order.
-                    let mut ordered = BTreeMap::<_, Vec<usize>>::new();
-                    for &slot in slots {
-                        ordered
-                            .entry(identity_key(&entries[slot])?)
-                            .or_default()
-                            .push(slot);
-                    }
-                    assign_bucket(base, ordered, |siblings, name| {
-                        for slot in siblings {
-                            entries[slot].name.clone_from(&name);
-                        }
-                    })?;
-                }
-            } else {
-                let mut batched = if bases.len() > 1 {
-                    let labels = bases.keys().cloned().collect::<Vec<_>>();
-                    Box::pin(self.batch_name_buckets(
-                        &plan,
-                        &request.directory,
+        let entries = if date_names::enabled(&plan) {
+            if !calendar && !executed.is_empty() {
+                self.date_page_resolve(
+                    DirectoryRead {
+                        plan: &plan,
+                        directory: &request.directory,
                         node,
-                        &selection,
-                        &labels,
-                    ))
-                    .await?
-                } else {
-                    BTreeMap::new()
-                };
-                for (base, slots) in bases {
-                    let bucket = match batched.remove(&base) {
-                        Some(bucket) => bucket,
-                        None => {
-                            Box::pin(self.name_bucket(
-                                &plan,
-                                &request.directory,
-                                node,
-                                selection.clone(),
-                                &base,
-                            ))
-                            .await?
+                    },
+                    &selection,
+                    &mut executed,
+                    complete,
+                )
+                .await?;
+            }
+            executed.into_iter().map(|item| item.entry).collect()
+        } else {
+            let mut entries: Vec<ViewEntry> =
+                executed.into_iter().map(|item| item.entry).collect();
+            let mut bases = BTreeMap::<String, Vec<usize>>::new();
+            for (index, entry) in entries.iter().enumerate() {
+                let (base, _) = readable_names::parse(&entry.name)?;
+                bases.entry(base).or_default().push(index);
+            }
+            if !calendar && !bases.is_empty() {
+                let complete = complete
+                    && Box::pin(self.complete_name_proof(&plan, node, &request.directory, &bases))
+                        .await?;
+                if complete {
+                    for (base, slots) in &bases {
+                        // Use the cold allocator, but retain the listing's display order.
+                        let mut ordered = BTreeMap::<_, Vec<usize>>::new();
+                        for &slot in slots {
+                            ordered
+                                .entry(identity_key(&entries[slot])?)
+                                .or_default()
+                                .push(slot);
                         }
+                        assign_bucket(base, ordered, |siblings, name| {
+                            for slot in siblings {
+                                entries[slot].name.clone_from(&name);
+                            }
+                        })?;
+                    }
+                } else {
+                    let mut batched = if bases.len() > 1 {
+                        let labels = bases.keys().cloned().collect::<Vec<_>>();
+                        Box::pin(self.batch_name_buckets(
+                            &plan,
+                            &request.directory,
+                            node,
+                            &selection,
+                            &labels,
+                        ))
+                        .await?
+                    } else {
+                        BTreeMap::new()
                     };
-                    for slot in slots {
-                        let entry = &mut entries[slot];
-                        entry.name = bucket
-                            .iter()
-                            .find(|candidate| candidate.identity == entry.identity)
-                            .ok_or_else(plan::stale)?
-                            .name
-                            .clone();
+                    for (base, slots) in bases {
+                        let bucket = match batched.remove(&base) {
+                            Some(bucket) => bucket,
+                            None => {
+                                Box::pin(self.name_bucket(
+                                    &plan,
+                                    &request.directory,
+                                    node,
+                                    selection.clone(),
+                                    &base,
+                                ))
+                                .await?
+                            }
+                        };
+                        for slot in slots {
+                            let entry = &mut entries[slot];
+                            entry.name = bucket
+                                .iter()
+                                .find(|candidate| candidate.identity == entry.identity)
+                                .ok_or_else(plan::stale)?
+                                .name
+                                .clone();
+                        }
                     }
                 }
             }
-        }
-        if date_names {
-            for entry in &mut entries {
-                let (base, disambiguate) = if date_names::wide_key(&entry.name) {
-                    (entry.name.clone(), true)
-                } else {
-                    let (base, rank) = readable_names::parse(&entry.name)?;
-                    (base, rank != 0)
-                };
-                let literal = date_names::literal(&base);
-                if disambiguate || date_names::has_normalization_alias(&literal) {
-                    let bucket = Box::pin(self.date_allocated_bucket(
-                        DirectoryRead {
-                            plan: &plan,
-                            directory: &request.directory,
-                            node,
-                        },
-                        &selection,
-                        &literal,
-                    ))
-                    .await?;
-                    entry.name = bucket
-                        .into_iter()
-                        .find(|candidate| candidate.identity == entry.identity)
-                        .ok_or_else(plan::stale)?
-                        .name;
-                } else {
-                    entry.name = literal;
-                }
-            }
-        }
+            entries
+        };
         // A snapshot result is discarded if any graph/source/schema fact changed
         // while formatting the bounded page. No mixed-generation success escapes.
         plan.check_read_state(&self.reader.state().await?)?;
@@ -537,9 +726,6 @@ impl<'a, R: ViewRead> Views<'a, R> {
     }
 
     pub async fn lookup(&self, mut request: ViewLookupRequest) -> Result<ViewLookup, ConnectError> {
-        if request.view.id == presets::DATE_TYPE_VIEW {
-            date_names::normalize(&mut request.name);
-        }
         if request.name.is_empty() || request.name.len() > 255 || request.name.contains(['/', '\0'])
         {
             return Err(plan::invalid("invalid lookup component"));
@@ -566,38 +752,24 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 flat
             };
         }
-        let entry = if date_names::enabled(&plan) && date_names::needs_literal_lookup(&request.name)
-        {
-            let mut direct = BTreeMap::new();
-            for key in date_names::literal_bases(&request.name)? {
-                let bucket = Box::pin(self.name_bucket(
-                    &plan,
-                    &request.directory,
+        let entry = if date_names::enabled(&plan) {
+            date_names::normalize(&mut request.name);
+            if request.name.is_empty()
+                || request.name.len() > 255
+                || request.name.contains(['/', '\0'])
+            {
+                return Err(plan::invalid("invalid lookup component"));
+            }
+            Box::pin(self.date_lookup(
+                DirectoryRead {
+                    plan: &plan,
+                    directory: &request.directory,
                     node,
-                    selection.clone(),
-                    &key,
-                ))
-                .await?;
-                date_names::collect_named(&mut direct, bucket, &request.name)?;
-            }
-            if let Some(entry) = direct.into_values().next() {
-                Some(entry)
-            } else if let Some(base) = date_names::unnumber(&request.name) {
-                Box::pin(self.date_allocated_bucket(
-                    DirectoryRead {
-                        plan: &plan,
-                        directory: &request.directory,
-                        node,
-                    },
-                    &selection,
-                    &base,
-                ))
-                .await?
-                .into_iter()
-                .find(|entry| entry.name == request.name)
-            } else {
-                None
-            }
+                },
+                &selection,
+                &request.name,
+            ))
+            .await?
         } else if let Ok((base, _)) = readable_names::parse(&request.name) {
             Box::pin(self.name_bucket(&plan, &request.directory, node, selection, &base))
                 .await?
@@ -675,6 +847,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     }
                     (name, file_names::Context::Source)
                 }
+                Operation::LocationTree { name, .. } => (name, file_names::Context::Source),
                 // A dynamic child or group can impose a separate lookup bound.
                 // Its entries alone are not proof about that lookup.
                 Operation::Adaptive { .. }
@@ -688,8 +861,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 [names::NameToken::Title
                     | names::NameToken::OriginalName
                     | names::NameToken::WorkLeaf
-                    | names::NameToken::FileHash
-                    | names::NameToken::DateLeaf { .. }]
+                    | names::NameToken::FileHash]
             ) {
                 return Ok(false);
             }
@@ -727,25 +899,10 @@ impl<'a, R: ViewRead> Views<'a, R> {
         selection: Selection,
         base: &str,
     ) -> Result<Vec<ViewEntry>, ConnectError> {
-        let wide_date = date_names::enabled(plan) && date_names::wide_key(base);
         let mut pending = vec![(directory.clone(), node, selection)];
         let mut matches = Vec::new();
         while let Some((directory, node, mut selection)) = pending.pop() {
             let directory = &directory;
-            if wide_date
-                && !matches!(
-                    &node.operation,
-                    Operation::Representations { .. }
-                        | Operation::Branch {
-                            directories: false,
-                            ..
-                        }
-                        | Operation::Adaptive { .. }
-                        | Operation::OptionalLevel { .. },
-                )
-            {
-                continue;
-            }
             let entries = match &node.operation {
                 Operation::Members { name, open } => {
                     Box::pin(self.member_name_bucket(
@@ -782,9 +939,10 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     if self.reader.count(selection, 1).await?.value == 0 {
                         Vec::new()
                     } else {
-                        vec![directory_entry(
+                        vec![directory_entry_with_mtime(
                             plan::child_key(directory, node, GroupValue::Date { key }, next),
                             base.into(),
+                            date_layout::calendar_mtime_ns(key),
                         )]
                     }
                 }
@@ -808,6 +966,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     ))
                     .await?
                     .into_iter()
+                    .map(|item| item.entry)
                     .filter(|row| row.name == base)
                     .collect()
                 }
@@ -821,16 +980,12 @@ impl<'a, R: ViewRead> Views<'a, R> {
                             },
                         )?),
                     });
-                    let rows = if wide_date {
-                        Vec::new()
-                    } else {
-                        Box::pin(self.reader.group_name_candidates(
-                            known.clone(),
-                            key.clone(),
-                            base.into(),
-                        ))
-                        .await?
-                    };
+                    let rows = Box::pin(self.reader.group_name_candidates(
+                        known.clone(),
+                        key.clone(),
+                        base.into(),
+                    ))
+                    .await?;
                     let entries = Box::pin(self.group_entries(
                         DirectoryRead {
                             plan,
@@ -844,6 +999,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     ))
                     .await?
                     .into_iter()
+                    .map(|item| item.entry)
                     .filter(|row| row.name == base)
                     .collect::<Vec<_>>();
                     let child = plan::child_key(directory, node, GroupValue::Missing, next);
@@ -873,10 +1029,11 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     branches,
                     directories: true,
                 } => {
+                    let inherited_mtime = inherited_calendar_mtime(directory);
                     let mut entries = Vec::new();
                     for branch in branches {
                         if readable_names::component(&branch.label)? == base {
-                            entries.push(directory_entry(
+                            entries.push(directory_entry_with_mtime(
                                 plan::child_key(
                                     directory,
                                     node,
@@ -886,6 +1043,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                                     &branch.next,
                                 ),
                                 base.into(),
+                                inherited_mtime,
                             ));
                         }
                     }
@@ -921,6 +1079,20 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     ))
                     .await?
                 }
+                Operation::LocationTree { tree, name } => {
+                    Box::pin(self.location_name_bucket(
+                        DirectoryRead {
+                            plan,
+                            directory,
+                            node,
+                        },
+                        &selection,
+                        tree,
+                        name,
+                        base,
+                    ))
+                    .await?
+                }
                 Operation::ExpandWork { name, .. }
                 | Operation::Representations { name, .. }
                 | Operation::Occurrences { name } => {
@@ -935,7 +1107,42 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 return Err(name_capacity());
             }
         }
-        bucket_entries(matches, base, wide_date)
+        number_entries(matches, base)
+    }
+
+    async fn location_name_bucket(
+        &self,
+        context: DirectoryRead<'_>,
+        selection: &Selection,
+        tree: &LocationTreeSpec,
+        name: &names::NameTemplate,
+        base: &str,
+    ) -> Result<Vec<ViewEntry>, ConnectError> {
+        let DirectoryRead {
+            plan,
+            directory,
+            node,
+        } = context;
+        let components = location_components(directory, node);
+        let rows = self
+            .reader
+            .location_lookup(
+                selection.clone(),
+                tree.clone(),
+                components,
+                base.to_owned(),
+                name.clone(),
+                plan.definition.providers.clone(),
+            )
+            .await?;
+        let entries = location_entries(
+            rows,
+            directory,
+            node,
+            name,
+            &plan.definition.providers,
+        )?;
+        number_entries(entries, base)
     }
 
     async fn source_name_bucket(
@@ -1073,10 +1280,6 @@ impl<'a, R: ViewRead> Views<'a, R> {
         } else {
             file_names::Context::Binding
         };
-        let wide_date = date_names::enabled(plan) && date_names::wide_key(base);
-        if wide_date && !matches!(name.tokens.as_slice(), [names::NameToken::DateLeaf { .. }]) {
-            return Ok(Vec::new());
-        }
         let mut candidates =
             file_names::candidates_with(base, name, context, &plan.definition.providers)?;
         for candidate in &mut candidates {
@@ -1104,8 +1307,11 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         readable_names::BUCKET_LIMIT,
                     ))
                     .await?;
+                    let hydrated = self
+                        .hydrate_representation_entries(plan, selection, page.entries, name)
+                        .await?;
                     (
-                        representation_entries(page.entries, name, &plan.definition.providers)?,
+                        hydrated.into_iter().map(|item| item.entry).collect(),
                         page.has_more,
                     )
                 }
@@ -1118,8 +1324,11 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         readable_names::BUCKET_LIMIT,
                     ))
                     .await?;
+                    let hydrated = self
+                        .hydrate_representation_entries(plan, selection, page.entries, name)
+                        .await?;
                     (
-                        representation_entries(page.entries, name, &plan.definition.providers)?,
+                        hydrated.into_iter().map(|item| item.entry).collect(),
                         page.has_more,
                     )
                 }
@@ -1151,7 +1360,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 return Err(name_capacity());
             }
         }
-        bucket_entries(entries.into_values().collect(), base, wide_date)
+        number_entries(entries.into_values().collect(), base)
     }
 
     async fn member_entries(
@@ -1167,7 +1376,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
             directory,
             node,
         } = context;
-        let mut facts = Box::pin(self.item_name_facts(
+        let (mut facts, mtimes) = Box::pin(self.item_name_facts(
             plan,
             selection,
             name,
@@ -1177,6 +1386,10 @@ impl<'a, R: ViewRead> Views<'a, R> {
         let mut entries = Vec::with_capacity(rows.len());
         for row in rows {
             let mut naming = facts.remove(&row.item.id).ok_or_else(plan::stale)?;
+            let mtime_ns = match open {
+                MemberOpen::Directory { .. } => mtimes.get(&row.item.id).copied().flatten(),
+                MemberOpen::File => None,
+            };
             naming.title = row.item.title.clone();
             naming.file_hash = row.item.file.as_ref().map(|file| file.hash.clone());
             let rendered = match open {
@@ -1219,6 +1432,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 name: rendered,
                 field_used: row.field_used,
                 date_family: row.family,
+                mtime_ns,
             });
         }
         Ok(entries)
@@ -1230,29 +1444,33 @@ impl<'a, R: ViewRead> Views<'a, R> {
         selection: &Selection,
         name: &names::NameTemplate,
         ids: Vec<String>,
-    ) -> Result<BTreeMap<String, names::NameFacts>, ConnectError> {
+    ) -> Result<(BTreeMap<String, names::NameFacts>, BTreeMap<String, Option<i64>>), ConnectError> {
         let owners = ids
             .iter()
             .cloned()
             .map(|id| PropertyOwner::Item { id })
             .collect::<Vec<_>>();
-        let facts = property_map(
+        let raw_props = property_map(
             self.reader
                 .properties(owners.clone(), &plan.generation)
                 .await?,
             &owners,
         )?;
-        let mut facts = ids
-            .into_iter()
-            .map(|id| {
-                let naming = name_facts(&facts[&PropertyOwner::Item { id: id.clone() }])?;
-                Ok((id, naming))
-            })
-            .collect::<Result<BTreeMap<_, _>, ConnectError>>()?;
+        let mut facts = BTreeMap::new();
+        let mut mtimes = BTreeMap::new();
+        for id in ids {
+            let props = &raw_props[&PropertyOwner::Item { id: id.clone() }];
+            mtimes.insert(id.clone(), date_layout::work_mtime_ns(props));
+            facts.insert(id, name_facts(props)?);
+        }
         if name.tokens.iter().any(|token| {
             matches!(
                 token,
-                names::NameToken::Creator | names::NameToken::DateCreator
+                names::NameToken::Creator
+                    | names::NameToken::DateCreator
+                    | names::NameToken::DateSourceLabel
+                    | names::NameToken::DateTitle
+                    | names::NameToken::DateBody
             )
         }) {
             let owners = facts
@@ -1270,7 +1488,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 naming.creator = creators.remove(id).ok_or_else(plan::stale)?;
             }
         }
-        Ok(facts)
+        Ok((facts, mtimes))
     }
 
     async fn group_entries(
@@ -1280,13 +1498,13 @@ impl<'a, R: ViewRead> Views<'a, R> {
         key: &Grouping,
         next: &Node,
         rows: Vec<GroupRow>,
-    ) -> Result<Vec<ViewEntry>, ConnectError> {
+    ) -> Result<Vec<ExecutedEntry>, ConnectError> {
         let DirectoryRead {
             plan,
             directory,
             node,
         } = context;
-        let mut facts = if let Grouping::NamedRelation { name, .. } = key {
+        let (mut facts, work_mtimes) = if let Grouping::NamedRelation { name, .. } = key {
             let owners = rows
                 .iter()
                 .filter_map(|row| match &row.key {
@@ -1295,27 +1513,54 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 })
                 .collect::<Vec<_>>();
             if owners.is_empty() {
-                BTreeMap::new()
+                (BTreeMap::new(), BTreeMap::new())
             } else {
                 Box::pin(self.item_name_facts(plan, selection, name, owners)).await?
             }
+        } else {
+            (BTreeMap::new(), BTreeMap::new())
+        };
+        let group_mtimes = if plan.definition.identity.id == presets::NATIVE_VIEW
+            && matches!(key, Grouping::Relation { .. } | Grouping::Property { .. })
+            && !rows.is_empty()
+        {
+            let values: Vec<GroupValue> = rows.iter().map(|row| row.key.clone()).collect();
+            self.reader
+                .group_latest_mtimes(selection, key, &values)
+                .await?
         } else {
             BTreeMap::new()
         };
         rows.into_iter()
             .map(|row| {
-                let label = match (key, &row.key) {
-                    (_, GroupValue::Date { .. }) => row.title,
+                let (label, mtime_ns, escaped) = match (key, &row.key) {
+                    (_, GroupValue::Date { key: date_key }) => (
+                        row.title,
+                        date_layout::calendar_mtime_ns(*date_key),
+                        false,
+                    ),
                     (Grouping::NamedRelation { name, .. }, GroupValue::Item { id }) => {
                         let mut naming = facts.remove(id).ok_or_else(plan::stale)?;
+                        let mtime = work_mtimes.get(id).copied().flatten();
                         naming.title = row.title;
-                        readable_names::render_with(name, &naming, &plan.definition.providers)?
+                        let rendered =
+                            readable_names::render_with(name, &naming, &plan.definition.providers)?;
+                        (rendered, mtime, !date_layout::is_date_work_template(name))
                     }
-                    _ => group_name(&row)?,
+                    _ => {
+                        let mtime = serde_json::to_string(&row.key)
+                            .ok()
+                            .and_then(|id| group_mtimes.get(&id).copied());
+                        (group_name(&row)?, mtime, true)
+                    }
                 };
-                Ok(directory_entry(
-                    plan::child_key(directory, node, row.key, next),
-                    label,
+                Ok(ExecutedEntry::plain(
+                    directory_entry_with_mtime(
+                        plan::child_key(directory, node, row.key, next),
+                        label,
+                        mtime_ns,
+                    ),
+                    escaped,
                 ))
             })
             .collect()
@@ -1391,7 +1636,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
 
     // A transparent branch recursively polls its children. Construct each selected
     // page future on the heap before polling so parent levels only hold their cursor.
-    fn execute<'p>(
+    fn execute_entries<'p>(
         &'p self,
         plan: &'p ViewPlan,
         directory: &'p DirectoryKey,
@@ -1399,7 +1644,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
         selection: Selection,
         after: String,
         limit: u32,
-    ) -> impl Future<Output = Result<(Vec<ViewEntry>, String, bool), ConnectError>> + 'p {
+    ) -> impl Future<Output = Result<(Vec<ExecutedEntry>, String, bool), ConnectError>> + 'p {
         if let Operation::Branch {
             branches,
             directories: false,
@@ -1428,7 +1673,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
         branches: &[Branch],
         after: String,
         limit: u32,
-    ) -> Result<(Vec<ViewEntry>, String, bool), ConnectError> {
+    ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
         let DirectoryRead {
             plan,
             directory,
@@ -1458,7 +1703,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
             );
             let (_, branch_selection) = self.resolve(plan, &child).await?;
             let (page, through, more) = self
-                .execute(
+                .execute_entries(
                     plan,
                     &child,
                     &branch.next,
@@ -1495,7 +1740,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
         selection: Selection,
         after: String,
         limit: u32,
-    ) -> Result<(Vec<ViewEntry>, String, bool), ConnectError> {
+    ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
         match &node.operation {
             Operation::Branch { branches, .. } => {
                 let start = if after.is_empty() {
@@ -1509,6 +1754,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 };
                 // Fixed configured branches are not dynamic SQL groups and do not
                 // run an N+1 existence/count query merely to render a directory.
+                let inherited_mtime = inherited_calendar_mtime(directory);
                 let selected = branches
                     .iter()
                     .skip(start)
@@ -1517,16 +1763,20 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 let entries = selected
                     .iter()
                     .map(|branch| {
-                        Ok(directory_entry(
-                            plan::child_key(
-                                directory,
-                                node,
-                                GroupValue::Branch {
-                                    id: branch.id.clone(),
-                                },
-                                &branch.next,
+                        Ok(ExecutedEntry::plain(
+                            directory_entry_with_mtime(
+                                plan::child_key(
+                                    directory,
+                                    node,
+                                    GroupValue::Branch {
+                                        id: branch.id.clone(),
+                                    },
+                                    &branch.next,
+                                ),
+                                readable_names::component(&branch.label)?,
+                                inherited_mtime,
                             ),
-                            readable_names::component(&branch.label)?,
+                            true,
                         ))
                     })
                     .collect::<Result<Vec<_>, ConnectError>>()?;
@@ -1644,7 +1894,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 narrow(&mut missing, key, &GroupValue::Missing)?;
                 let virtual_parent = plan::child_key(directory, node, GroupValue::Missing, next);
                 let (members, through, has_more) = self
-                    .execute(
+                    .execute_entries(
                         plan,
                         &virtual_parent,
                         next,
@@ -1687,7 +1937,16 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         page.entries,
                     )
                     .await?;
-                Ok((entries, page.through, page.has_more))
+                let escaped =
+                    !date_layout::is_date_work_template(name) && !date_layout::is_date_flat_template(name);
+                Ok((
+                    entries
+                        .into_iter()
+                        .map(|entry| ExecutedEntry::plain(entry, escaped))
+                        .collect(),
+                    page.through,
+                    page.has_more,
+                ))
             }
             Operation::ExpandWork { policy, name } => {
                 if plan.matching.result_unit != ResultUnit::Work {
@@ -1695,78 +1954,22 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 }
                 let page = self
                     .reader
-                    .representations(selection, policy.clone(), None, after, limit)
+                    .representations(selection.clone(), policy.clone(), None, after, limit)
                     .await?;
-                Ok((
-                    representation_entries(page.entries, name, &plan.definition.providers)?,
-                    page.through,
-                    page.has_more,
-                ))
+                let entries = self
+                    .hydrate_representation_entries(plan, &selection, page.entries, name)
+                    .await?;
+                Ok((entries, page.through, page.has_more))
             }
             Operation::Representations { policy, name } => {
-                let filter = match name.tokens.as_slice() {
-                    [names::NameToken::DateLeaf { layout }]
-                        if *layout != date_layout::DateLeaf::FlatFile =>
-                    {
-                        Some(FileNamePredicate {
-                            owner: date_layout::present(layout.property()),
-                            file: ItemPredicate::default(),
-                        })
-                    }
-                    _ => None,
-                };
-                let cursor = if let Some(encoded) = after.strip_prefix("alias:") {
-                    if !file_names::is_flat_date(name) {
-                        return Err(plan::invalid("alias cursor requires a flat date directory"));
-                    }
-                    let cursor: AliasCursor = serde_json::from_str(encoded)
-                        .map_err(|_| plan::invalid("invalid alias cursor"))?;
-                    plan::page_limit(&cursor.after, cursor.window)?;
-                    if cursor.consumed == 0 || cursor.consumed >= 2 * cursor.window as usize {
-                        return Err(plan::invalid("alias cursor is outside its page"));
-                    }
-                    cursor
-                } else {
-                    AliasCursor {
-                        after,
-                        window: limit,
-                        consumed: 0,
-                    }
-                };
                 let page = self
                     .reader
-                    .bindings(
-                        selection,
-                        policy.clone(),
-                        filter,
-                        cursor.after.clone(),
-                        cursor.window,
-                    )
+                    .bindings(selection.clone(), policy.clone(), None, after, limit)
                     .await?;
-                let entries =
-                    representation_entries(page.entries, name, &plan.definition.providers)?;
-                if cursor.consumed > 0 && cursor.consumed >= entries.len() {
-                    return Err(plan::stale());
-                }
-                let consumed = cursor.consumed + limit as usize;
-                if consumed < entries.len() {
-                    // Replay only this bounded backend page when its aliases
-                    // overflow the consumer's requested page.
-                    let remaining = entries
-                        .into_iter()
-                        .skip(cursor.consumed)
-                        .take(limit as usize)
-                        .collect();
-                    let after = serde_json::to_string(&AliasCursor { consumed, ..cursor })
-                        .map_err(|_| plan::invalid("alias cursor encoding"))?;
-                    Ok((remaining, format!("alias:{after}"), true))
-                } else {
-                    Ok((
-                        entries.into_iter().skip(cursor.consumed).collect(),
-                        page.through,
-                        page.has_more,
-                    ))
-                }
+                let entries = self
+                    .hydrate_representation_entries(plan, &selection, page.entries, name)
+                    .await?;
+                Ok((entries, page.through, page.has_more))
             }
             Operation::Occurrences { name } => {
                 let page = self
@@ -1774,7 +1977,10 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     .occurrences(selection, plan.definition.order.clone(), None, after, limit)
                     .await?;
                 Ok((
-                    occurrence_entries(page.entries, name, &plan.definition.providers)?,
+                    occurrence_entries(page.entries, name, &plan.definition.providers)?
+                        .into_iter()
+                        .map(|entry| ExecutedEntry::plain(entry, true))
+                        .collect(),
                     page.through,
                     page.has_more,
                 ))
@@ -1801,7 +2007,31 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         name,
                         position.as_ref(),
                         &plan.definition.providers,
-                    )?,
+                    )?
+                    .into_iter()
+                    .map(|entry| ExecutedEntry::plain(entry, true))
+                    .collect(),
+                    page.through,
+                    page.has_more,
+                ))
+            }
+            Operation::LocationTree { tree, name } => {
+                let components = location_components(directory, node);
+                let page = self
+                    .reader
+                    .location_children(selection.clone(), tree.clone(), components, after, limit)
+                    .await?;
+                Ok((
+                    location_entries(
+                        page.entries,
+                        directory,
+                        node,
+                        name,
+                        &plan.definition.providers,
+                    )?
+                    .into_iter()
+                    .map(|entry| ExecutedEntry::plain(entry, true))
+                    .collect(),
                     page.through,
                     page.has_more,
                 ))
@@ -1821,7 +2051,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 } else {
                     flat
                 };
-                self.execute(plan, directory, selected, selection, after, limit)
+                self.execute_entries(plan, directory, selected, selection, after, limit)
                     .await
             }
         }
@@ -1940,6 +2170,18 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         });
                     source_position_seen = true;
                 }
+                (
+                    Operation::LocationTree { tree, .. },
+                    GroupValue::LocationPath { components, .. },
+                ) => {
+                    if source_position_seen {
+                        return Err(plan::invalid("duplicate location position"));
+                    }
+                    if !components.is_empty() {
+                        validate_components(components, usize::from(tree.max_depth))?;
+                    }
+                    source_position_seen = true;
+                }
                 _ => return Err(plan::invalid("group identity does not match typed node")),
             }
         }
@@ -1949,22 +2191,19 @@ impl<'a, R: ViewRead> Views<'a, R> {
 
 /// First matching branch wins, even when caller predicates overlap.
 fn branch_predicate(branches: &[Branch], index: usize) -> ItemPredicate {
-    let predicate = branches[index].predicate.clone();
-    if index == 0 {
-        return predicate;
+    let mut predicate = branches[index].predicate.clone();
+    // Apply De Morgan (`Not(b0) AND Not(b1) ...`) instead of `Not(Or(b0, b1, ...))`
+    // so prior-branch exclusions flatten into the top-level `And` without adding
+    // an extra predicate nesting level.
+    for prior in &branches[..index] {
+        predicate = plan::predicate_and(
+            predicate,
+            ItemPredicate::Not {
+                predicate: Box::new(prior.predicate.clone()),
+            },
+        );
     }
-    let prior = plan::predicate_or(
-        branches[..index]
-            .iter()
-            .map(|branch| branch.predicate.clone())
-            .collect(),
-    );
-    plan::predicate_and(
-        predicate,
-        ItemPredicate::Not {
-            predicate: Box::new(prior),
-        },
-    )
+    predicate
 }
 
 fn narrow(
@@ -2074,21 +2313,24 @@ pub(crate) fn name_facts(
         .map(serde_json::from_value)
         .transpose()
         .map_err(|_| plan::invalid("invalid media role"))?;
+    let publication = dates
+        .get(&TimeField::Published)
+        .or_else(|| dates.get(&TimeField::ContentCreated))
+        .cloned();
     Ok(names::NameFacts {
         presentation,
-        date_leaf_names: date_layout::DateLeaf::ALL
-            .into_iter()
-            .filter_map(|layout| {
-                properties
-                    .get(layout.property())?
-                    .as_str()
-                    .map(|name| (layout, name.to_owned()))
-            })
-            .collect(),
-        publication: dates.get(&TimeField::Published).cloned(),
+        publication,
         role,
         provider: properties
             .get(SOURCE_PROVIDER)
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        source_host: properties
+            .get(SOURCE_HOST)
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        source_rel_path: properties
+            .get(SOURCE_REL_PATH)
             .and_then(|v| v.as_str())
             .map(str::to_owned),
         mime: properties
@@ -2100,89 +2342,404 @@ pub(crate) fn name_facts(
     })
 }
 
-fn representation_entries(
-    rows: Vec<RepresentationRow>,
+fn needs_work_summary(name: &names::NameTemplate) -> bool {
+    name.tokens.iter().any(|token| {
+        matches!(
+            token,
+            names::NameToken::Title
+                | names::NameToken::DateTitle
+                | names::NameToken::DateBody
+                | names::NameToken::WorkFileLeaf
+        )
+    })
+}
+
+fn needs_work_properties(name: &names::NameTemplate) -> bool {
+    name.tokens.iter().any(|token| {
+        matches!(
+            token,
+            names::NameToken::DateBody
+                | names::NameToken::DateTitle
+                | names::NameToken::DateSourceLabel
+                | names::NameToken::DatePublication
+                | names::NameToken::Publication
+                | names::NameToken::WorkFileLeaf
+                | names::NameToken::ProviderCode
+                | names::NameToken::Creator
+                | names::NameToken::DateCreator
+        )
+    })
+}
+
+fn needs_artifact_properties(name: &names::NameTemplate, is_date_type: bool) -> bool {
+    is_date_type
+        || name.tokens.iter().any(|token| {
+            matches!(
+                token,
+                names::NameToken::DateBody
+                    | names::NameToken::DateTitle
+                    | names::NameToken::DateSourceLabel
+                    | names::NameToken::WorkFileLeaf
+                    | names::NameToken::WorkLeaf
+                    | names::NameToken::ProviderCode
+            )
+        })
+}
+
+fn needs_creator_name(name: &names::NameTemplate) -> bool {
+    name.tokens.iter().any(|token| {
+        matches!(
+            token,
+            names::NameToken::Creator
+                | names::NameToken::DateCreator
+                | names::NameToken::DateSourceLabel
+                | names::NameToken::DateBody
+                | names::NameToken::DateTitle
+        )
+    })
+}
+
+impl<R: ViewRead> Views<'_, R> {
+    /// Batch-hydrate Work summaries, Work/Artifact properties, and Creator names
+    /// for a page of RepresentationRows with zero per-item N+1 queries.
+    async fn hydrate_representation_entries(
+        &self,
+        plan: &ViewPlan,
+        selection: &Selection,
+        rows: Vec<RepresentationRow>,
+        name: &names::NameTemplate,
+    ) -> Result<Vec<ExecutedEntry>, ConnectError> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let is_date_type = date_names::enabled(plan);
+        let need_work_sum = needs_work_summary(name);
+        let need_work_props = needs_work_properties(name);
+        let need_art_props = needs_artifact_properties(name, is_date_type);
+        let need_creator = needs_creator_name(name);
+
+        let mut work_ids = BTreeSet::new();
+        let mut artifact_ids = BTreeSet::new();
+        for row in &rows {
+            for id in [
+                &row.anchor,
+                &row.work,
+                &row.artifact,
+                &row.binding,
+                &row.file.id,
+            ] {
+                names::canonical_uuid(id)?;
+            }
+            if row.file.file.is_none() {
+                return Err(plan::invalid("representation has no canonical File"));
+            }
+            if need_work_sum || need_work_props || need_creator {
+                work_ids.insert(row.work.clone());
+            }
+            if need_art_props {
+                artifact_ids.insert(row.artifact.clone());
+            }
+        }
+
+        // Batch 1: Work summaries (deduped, max 1 query per 128 unique works).
+        let mut work_summaries = BTreeMap::new();
+        if need_work_sum && !work_ids.is_empty() {
+            let ids: Vec<String> = work_ids.iter().cloned().collect();
+            for chunk in ids.chunks(128) {
+                let batch = self
+                    .reader
+                    .item_summaries(chunk.to_vec(), &plan.generation)
+                    .await?;
+                work_summaries.extend(batch);
+            }
+        }
+
+        // Batch 2: Work + Artifact properties (deduped, chunked by 128).
+        let mut item_props = BTreeMap::<String, ItemProperties>::new();
+        if need_work_props || need_art_props {
+            let mut owner_ids = BTreeSet::new();
+            if need_work_props {
+                owner_ids.extend(work_ids.iter().cloned());
+            }
+            if need_art_props {
+                owner_ids.extend(artifact_ids.iter().cloned());
+            }
+            let owners: Vec<PropertyOwner> = owner_ids
+                .into_iter()
+                .map(|id| PropertyOwner::Item { id })
+                .collect();
+            for chunk in owners.chunks(128) {
+                let batch = self
+                    .reader
+                    .properties(chunk.to_vec(), &plan.generation)
+                    .await?;
+                for row in batch {
+                    if let PropertyOwner::Item { id } = row.owner {
+                        item_props.insert(id, row.properties);
+                    }
+                }
+            }
+        }
+
+        // Batch 3: Creator names per unique Work (deduped, chunked by 128).
+        let mut creators = BTreeMap::<String, Option<String>>::new();
+        if need_creator && !work_ids.is_empty() {
+            let role_owners: Vec<(String, String)> = work_ids
+                .iter()
+                .map(|work_id| {
+                    let provider = item_props
+                        .get(work_id)
+                        .and_then(|p| p.get(SOURCE_PROVIDER))
+                        .and_then(|v| v.as_str());
+                    let role = presets::creator_role_for(provider, &plan.definition.providers);
+                    (work_id.clone(), role.to_owned())
+                })
+                .collect();
+            for chunk in role_owners.chunks(128) {
+                let batch = self.reader.creator_names(selection, chunk).await?;
+                creators.extend(batch);
+            }
+        }
+
+        let providers = &plan.definition.providers;
+        let escaped = !date_layout::is_date_flat_template(name);
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let edge_facts = name_facts(&row.properties)?;
+            if row
+                .properties
+                .get(DISPLAY_UNIT_REF)
+                .and_then(|value| value.as_str())
+                .is_some_and(|id| id != row.work)
+                || edge_facts
+                    .presentation
+                    .artifact_ref
+                    .as_deref()
+                    .is_some_and(|id| id != row.artifact)
+                || edge_facts
+                    .presentation
+                    .work_ref
+                    .as_deref()
+                    .is_some_and(|id| id != row.work)
+            {
+                return Err(plan::invalid(
+                    "binding presentation conflicts with its Work/Artifact path",
+                ));
+            }
+
+            let work_props = item_props.get(&row.work);
+            let art_props = item_props.get(&row.artifact);
+            let work_facts = work_props.map(name_facts).transpose()?;
+            let art_facts = art_props.map(name_facts).transpose()?;
+
+            let mut facts = names::NameFacts {
+                title: work_summaries
+                    .get(&row.work)
+                    .map(|item| item.title.clone())
+                    .unwrap_or_default(),
+                creator: creators.get(&row.work).cloned().flatten(),
+                provider: art_facts
+                    .as_ref()
+                    .and_then(|f| f.provider.clone())
+                    .or(edge_facts.provider)
+                    .or_else(|| work_facts.as_ref().and_then(|f| f.provider.clone())),
+                source_host: work_facts
+                    .as_ref()
+                    .and_then(|f| f.source_host.clone())
+                    .or_else(|| art_facts.as_ref().and_then(|f| f.source_host.clone()))
+                    .or(edge_facts.source_host),
+                source_rel_path: art_facts
+                    .as_ref()
+                    .and_then(|f| f.source_rel_path.clone())
+                    .or(edge_facts.source_rel_path)
+                    .or_else(|| work_facts.as_ref().and_then(|f| f.source_rel_path.clone())),
+                publication: work_facts
+                    .as_ref()
+                    .and_then(|f| f.publication.clone())
+                    .or_else(|| art_facts.as_ref().and_then(|f| f.publication.clone()))
+                    .or(edge_facts.publication),
+                role: edge_facts
+                    .role
+                    .or_else(|| art_facts.as_ref().and_then(|f| f.role)),
+                page_ordinal: edge_facts
+                    .page_ordinal
+                    .or_else(|| art_facts.as_ref().and_then(|f| f.page_ordinal)),
+                mime: edge_facts
+                    .mime
+                    .or_else(|| art_facts.as_ref().and_then(|f| f.mime.clone()))
+                    .or_else(|| {
+                        row.file
+                            .file
+                            .as_ref()
+                            .map(|f| f.media_type.clone())
+                            .filter(|m| !m.is_empty())
+                    }),
+                file_hash: row.file.file.as_ref().map(|file| file.hash.clone()),
+                ..Default::default()
+            };
+
+            // Merge presentation facts: Work collection -> Artifact -> Edge override.
+            let mut presentation = work_facts
+                .map(|f| f.presentation)
+                .unwrap_or_default();
+            if let Some(art) = art_facts.map(|f| f.presentation) {
+                if art.original_name.is_some() {
+                    presentation.original_name = art.original_name;
+                }
+                if art.source_relative_path.is_some() {
+                    presentation.source_relative_path = art.source_relative_path;
+                }
+                if presentation.collection.is_none() {
+                    presentation.collection = art.collection;
+                }
+            }
+            if edge_facts.presentation.original_name.is_some() {
+                presentation.original_name = edge_facts.presentation.original_name;
+            }
+            if edge_facts.presentation.source_relative_path.is_some() {
+                presentation.source_relative_path = edge_facts.presentation.source_relative_path;
+            }
+            if edge_facts.presentation.collection.is_some() {
+                presentation.collection = edge_facts.presentation.collection;
+            }
+            if edge_facts.presentation.work_ref.is_some() {
+                presentation.work_ref = edge_facts.presentation.work_ref;
+            }
+            if edge_facts.presentation.artifact_ref.is_some() {
+                presentation.artifact_ref = edge_facts.presentation.artifact_ref;
+            }
+            facts.presentation = presentation;
+
+            let first_import_ms = art_props
+                .and_then(|p| p.get(TimeField::FirstImport.property()))
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    row.properties
+                        .get(TimeField::FirstImport.property())
+                        .and_then(|v| v.as_i64())
+                });
+            let variant_key = row
+                .properties
+                .get(VARIANT_KEY)
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .or_else(|| {
+                    art_props
+                        .and_then(|p| p.get(VARIANT_KEY))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned)
+                });
+            let artifact_id = row.artifact.clone();
+            let rendered = file_names::render_with(name, &facts, providers)?;
+            let entry = ViewEntry {
+                name: rendered,
+                identity: EntryIdentity::Representation {
+                    work: row.work,
+                    artifact: row.artifact,
+                    binding: row.binding,
+                    file: row.file.id.clone(),
+                    alias: None,
+                },
+                target: ViewTarget::File { item: row.file },
+                field_used: row.field_used,
+                date_family: row.family,
+                mtime_ns: None,
+            };
+            let collision_key = if is_date_type {
+                Some(DateCollisionKey::for_representation(
+                    &entry,
+                    first_import_ms,
+                    artifact_id,
+                    variant_key,
+                )?)
+            } else {
+                None
+            };
+            entries.push(ExecutedEntry {
+                entry,
+                collision_key,
+                escaped,
+            });
+        }
+        Ok(entries)
+    }
+}
+
+fn location_components(directory: &DirectoryKey, node: &Node) -> Vec<String> {
+    directory
+        .groups
+        .iter()
+        .rev()
+        .find_map(|group| match &group.value {
+            GroupValue::LocationPath { components, .. } if group.node == node.id => {
+                Some(components.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn location_entries(
+    rows: Vec<LocationTreeRow>,
+    directory: &DirectoryKey,
+    node: &Node,
     name: &names::NameTemplate,
     providers: &[presets::ProviderViewSpec],
 ) -> Result<Vec<ViewEntry>, ConnectError> {
-    let mut entries = Vec::with_capacity(rows.len());
-    for row in rows {
-        for id in [
-            &row.anchor,
-            &row.work,
-            &row.artifact,
-            &row.binding,
-            &row.file.id,
-        ] {
-            names::canonical_uuid(id)?;
-        }
-        if row.file.file.is_none() {
-            return Err(plan::invalid("representation has no canonical File"));
-        }
-        let mut facts = name_facts(&row.properties)?;
-        facts.file_hash = row.file.file.as_ref().map(|file| file.hash.clone());
-        if row
-            .properties
-            .get(DISPLAY_UNIT_REF)
-            .and_then(|value| value.as_str())
-            .is_some_and(|id| id != row.work)
-            || facts
-                .presentation
-                .artifact_ref
-                .as_deref()
-                .is_some_and(|id| id != row.artifact)
-            || facts
-                .presentation
-                .work_ref
-                .as_deref()
-                .is_some_and(|id| id != row.work)
-        {
-            return Err(plan::invalid(
-                "binding presentation conflicts with its Work/Artifact path",
-            ));
-        }
-        let entry = ViewEntry {
-            name: file_names::render_with(name, &facts, providers)?,
-            identity: EntryIdentity::Representation {
-                work: row.work,
-                artifact: row.artifact,
-                binding: row.binding,
-                file: row.file.id.clone(),
-                alias: None,
-            },
-            target: ViewTarget::File { item: row.file },
-            field_used: row.field_used,
-            date_family: row.family,
-        };
-        if file_names::is_flat_date(name)
-            && let Some(alias) = row.properties.get(date_layout::FLAT_ALIAS_LEAF)
-        {
-            let alias = alias
-                .as_str()
-                .ok_or_else(|| plan::invalid("invalid historical date alias"))?;
-            if !date_names::wide_key(alias) {
-                readable_names::parse(alias)?;
+    rows.into_iter()
+        .map(|row| match row {
+            LocationTreeRow::Directory {
+                components,
+                name: dir_name,
+            } => {
+                let label = readable_names::component(&dir_name)?;
+                let key = plan::child_key(
+                    directory,
+                    node,
+                    GroupValue::LocationPath {
+                        root_id: None,
+                        components,
+                    },
+                    node,
+                );
+                Ok(directory_entry(key, label))
             }
-            if alias == entry.name {
-                return Err(plan::invalid(
-                    "historical alias duplicates its primary name",
-                ));
+            LocationTreeRow::File {
+                work,
+                artifact,
+                location,
+                binding,
+                file,
+                components,
+                root_id,
+                properties,
+                relative_path: _,
+            } => {
+                for id in [&work, &artifact, &location, &binding, &file.id] {
+                    names::canonical_uuid(id)?;
+                }
+                let mut facts = name_facts(&properties)?;
+                facts.presentation.original_name = components.last().cloned();
+                facts.file_hash = file.file.as_ref().map(|f| f.hash.clone());
+                Ok(ViewEntry {
+                    name: file_names::render_with(name, &facts, providers)?,
+                    identity: EntryIdentity::LocationOccurrence {
+                        work,
+                        artifact,
+                        location,
+                        binding,
+                        file: file.id.clone(),
+                        root_id,
+                        components,
+                    },
+                    target: ViewTarget::File { item: file },
+                    field_used: None,
+                    date_family: None,
+                    mtime_ns: None,
+                })
             }
-            let mut alternate = entry.clone();
-            alternate.name = alias.into();
-            if let EntryIdentity::Representation {
-                alias: identity, ..
-            } = &mut alternate.identity
-            {
-                *identity = Some(alias.into());
-            }
-            entries.push(entry);
-            entries.push(alternate);
-        } else {
-            entries.push(entry);
-        }
-    }
-    Ok(entries)
+        })
+        .collect()
 }
 
 fn source_position(directory: &DirectoryKey, node: &Node) -> Option<SourceTreePosition> {
@@ -2236,6 +2793,7 @@ fn occurrence_entries(
                 target: ViewTarget::File { item: row.file },
                 field_used: row.field_used,
                 date_family: row.family,
+                mtime_ns: None,
             })
         })
         .collect()
@@ -2339,6 +2897,7 @@ fn source_entries(
                     target: ViewTarget::File { item: file },
                     field_used: None,
                     date_family: None,
+                    mtime_ns: None,
                 })
             }
         })
@@ -2346,13 +2905,29 @@ fn source_entries(
 }
 
 fn directory_entry(key: DirectoryKey, name: String) -> ViewEntry {
+    directory_entry_with_mtime(key, name, None)
+}
+
+fn directory_entry_with_mtime(
+    key: DirectoryKey,
+    name: String,
+    mtime_ns: Option<i64>,
+) -> ViewEntry {
     ViewEntry {
         identity: EntryIdentity::Directory { key: key.clone() },
         target: ViewTarget::Directory { key },
         name,
         field_used: None,
         date_family: None,
+        mtime_ns,
     }
+}
+
+fn inherited_calendar_mtime(directory: &DirectoryKey) -> Option<i64> {
+    directory.groups.iter().rev().find_map(|group| match group.value {
+        GroupValue::Date { key } => date_layout::calendar_mtime_ns(key),
+        _ => None,
+    })
 }
 pub(crate) fn digest(value: &impl Serialize) -> Result<String, ConnectError> {
     Ok(
@@ -2378,9 +2953,22 @@ pub(super) fn name_capacity() -> ConnectError {
 }
 
 fn name_filter(candidates: &[file_names::Candidate]) -> FileNamePredicate {
-    // One selected template token contributes either owner predicates or File
-    // predicates. WorkLeaf's alternatives all constrain the same fact owner.
+    // One selected template token contributes unit, owner, or File predicates.
+    let unit = if candidates
+        .iter()
+        .all(|candidate| candidate.unit == ItemPredicate::default())
+    {
+        ItemPredicate::default()
+    } else {
+        ItemPredicate::Or {
+            predicates: candidates
+                .iter()
+                .map(|candidate| candidate.unit.clone())
+                .collect(),
+        }
+    };
     FileNamePredicate {
+        unit,
         owner: ItemPredicate::Or {
             predicates: candidates
                 .iter()
@@ -2397,20 +2985,9 @@ fn name_filter(candidates: &[file_names::Candidate]) -> FileNamePredicate {
 }
 
 fn number_entries(entries: Vec<ViewEntry>, base: &str) -> Result<Vec<ViewEntry>, ConnectError> {
-    bucket_entries(entries, base, false)
-}
-
-fn bucket_entries(
-    entries: Vec<ViewEntry>,
-    base: &str,
-    wide_date: bool,
-) -> Result<Vec<ViewEntry>, ConnectError> {
     let mut ordered = BTreeMap::new();
     for entry in entries.into_iter().filter(|entry| entry.name == base) {
         ordered.insert(identity_key(&entry)?, entry);
-    }
-    if wide_date {
-        return Ok(ordered.into_values().collect());
     }
     let mut entries = Vec::with_capacity(ordered.len());
     assign_bucket(base, ordered, |mut entry, name| {

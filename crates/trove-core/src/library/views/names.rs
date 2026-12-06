@@ -1,14 +1,13 @@
 //! Finite presentation tokens. Names do not identify queries or directories.
 use super::{
-    date_layout::DateLeaf,
-    presets::{DateSourceLabel, ProviderViewSpec},
+    date_layout,
+    presets::{NativeViewLayout, ProviderViewSpec},
 };
 use crate::library::catalog::facts::{
     MediaRole, PresentationFacts, TimeFact, TimePrecision, TimeValue, ZoneOrigin,
 };
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use weft_core::ConnectError;
 
 /// Render a reversible directory component. Duplicate allocation belongs to
@@ -45,26 +44,28 @@ fn is_space_separator(value: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NameToken {
-    Literal {
-        value: String,
-    },
+    Literal { value: String },
     Title,
     Creator,
     DateCreator,
     ProviderCode,
     /// Optional explicitly selected namespace label; absent without that proof.
     SourceLabel,
-    /// A short code and a source name drawn from this media's own facts.
+    /// A short code and scope drawn dynamically from this media's facts (`{code}.{scope}`).
     DateSourceLabel,
     Publication,
+    /// Fixed UTC+8 bracketed publication timestamp (`[yy-mm-dd HH.MM]` / `[yy-mm-dd]` / omitted).
     DatePublication,
+    /// Dynamic flat `date-type` leaf body (`{title_or_original}.{ext}`).
+    DateBody,
+    /// Dynamic `date-type` work folder title segment.
+    DateTitle,
     OriginalName,
-    DateLeaf {
-        layout: DateLeaf,
-    },
     /// The selected canonical File's content hash.
     FileHash,
     WorkLeaf,
+    /// Flat work file leaf for native views (`{title_or_original}.{ext}`).
+    WorkFileLeaf,
 }
 
 /// Values are selected on one proven owner/source path by the executor. Empty
@@ -75,9 +76,10 @@ pub struct NameFacts {
     pub creator: Option<String>,
     pub source_label: Option<String>,
     pub provider: Option<String>,
+    pub source_host: Option<String>,
+    pub source_rel_path: Option<String>,
     pub publication: Option<TimeFact>,
     pub presentation: PresentationFacts,
-    pub date_leaf_names: BTreeMap<DateLeaf, String>,
     pub role: Option<MediaRole>,
     /// A proven positive display ordinal, not an untyped source index.
     pub page_ordinal: Option<i64>,
@@ -111,7 +113,7 @@ impl NameTemplate {
                     }
                     value.clone()
                 }
-                NameToken::Title => {
+                NameToken::Title | NameToken::DateTitle => {
                     if facts.title.is_empty() {
                         "untitled".into()
                     } else {
@@ -119,10 +121,7 @@ impl NameTemplate {
                     }
                 }
                 NameToken::Creator => facts.creator.clone().unwrap_or_default(),
-                NameToken::DateCreator => facts
-                    .creator
-                    .clone()
-                    .unwrap_or_else(|| "unknown_creator".into()),
+                NameToken::DateCreator => facts.creator.clone().unwrap_or_default(),
                 NameToken::ProviderCode => {
                     provider_code_with(facts.provider.as_deref(), providers).to_owned()
                 }
@@ -130,14 +129,11 @@ impl NameTemplate {
                 NameToken::DateSourceLabel => date_source_label(facts, providers),
                 NameToken::Publication => publication_name(facts.publication.as_ref()),
                 NameToken::DatePublication => date_publication_name(facts.publication.as_ref()),
+                NameToken::DateBody => work_file_leaf(facts),
                 NameToken::OriginalName => original_name(facts),
-                NameToken::DateLeaf { layout } => facts
-                    .date_leaf_names
-                    .get(layout)
-                    .cloned()
-                    .unwrap_or_default(),
                 NameToken::FileHash => facts.file_hash.clone().unwrap_or_default(),
                 NameToken::WorkLeaf => work_leaf(facts),
+                NameToken::WorkFileLeaf => work_file_leaf(facts),
             };
             if !value.is_empty() {
                 parts.push(value);
@@ -170,79 +166,135 @@ pub fn provider_code_with<'a>(
     }
 }
 
-fn date_source_label(facts: &NameFacts, providers: &[ProviderViewSpec]) -> String {
-    let provider = facts.provider.as_deref();
-    let local = DateSourceLabel {
-        code: None,
-        separator: Some(".".into()),
-        max_chars: 18,
-    };
-    let default = DateSourceLabel {
-        code: None,
-        separator: Some(" ".into()),
-        max_chars: 24,
-    };
-    let rule = providers
-        .iter()
-        .find(|spec| Some(spec.id.as_str()) == provider)
-        .and_then(|spec| spec.date_source_label.as_ref())
-        .unwrap_or(if provider == Some("local") {
-            &local
-        } else {
-            &default
-        });
-    let max = usize::from(rule.max_chars);
-    let code = rule
-        .code
-        .as_deref()
-        .unwrap_or_else(|| provider_code_with(provider, providers));
-    let Some(separator) = rule.separator.as_deref() else {
-        return shorten_source(code, max);
-    };
-    let source = facts.presentation.collection.as_deref().or_else(|| {
-        (provider == Some("local"))
-            .then_some(facts.presentation.source_relative_path.as_deref())
-            .flatten()
-            .and_then(|path| path.split('/').next())
-    });
-    let Some(source) = source.filter(|value| !value.trim().is_empty()) else {
-        return shorten_source(code, max);
-    };
-    let source = shorten_source(source, max);
-    shorten_source(&format!("{code}{separator}{source}"), max)
-}
-
-fn shorten_source(value: &str, max_chars: usize) -> String {
-    let trimmed = value.trim();
-    let mut cleaned = trimmed.replace(|ch: char| ch == '/' || ch == '\\' || ch.is_control(), "_");
-    if matches!(cleaned.as_str(), "" | "." | "..") {
-        cleaned = "_".into();
-    }
-    if cleaned == trimmed && cleaned.chars().count() <= max_chars {
-        return cleaned;
-    }
-    let hash = blake3::hash(value.as_bytes()).to_hex();
-    if max_chars <= 9 {
-        return hash[..max_chars].into();
-    }
-    let prefix: String = cleaned.chars().take(max_chars - 9).collect();
-    format!("{prefix}~{}", &hash[..8])
-}
-
-fn date_publication_name(fact: Option<&TimeFact>) -> String {
-    if let Some(fact) = fact
-        && let TimeValue::LocalDateTime { components } = &fact.value
-        && let Some(date) =
-            NaiveDate::from_ymd_opt(components.year, components.month, components.day)
-        && let Some(time) = date.and_hms_opt(components.hour, components.minute, components.second)
+pub(crate) fn date_code_for_provider<'a>(
+    provider: Option<&'a str>,
+    providers: &'a [ProviderViewSpec],
+) -> &'a str {
+    if let Some(id) = provider
+        && let Some(code) = providers
+            .iter()
+            .find(|spec| spec.id == id)
+            .and_then(|spec| {
+                spec.date_source_label
+                    .as_ref()
+                    .and_then(|label| label.code.as_deref())
+            })
     {
-        return time.format("%y-%m-%d %H:%M").to_string();
+        return code;
     }
-    let name = publication_name(fact);
-    if name == "unknown-date" {
-        "unknown_datetime".into()
+    provider_code_with(provider, providers)
+}
+
+/// Format `{code}.{scope}` for unified dynamic `date-type` names.
+/// Always includes `.`; soft-truncates `{scope}` to <= 48 UTF-8 bytes NFC with
+/// `…` (never `~8hex`); degrades to `{code}.` when no scope fact is available.
+pub fn date_source_label(facts: &NameFacts, providers: &[ProviderViewSpec]) -> String {
+    let provider = facts.provider.as_deref();
+    let spec = provider.and_then(|id| providers.iter().find(|spec| spec.id == id));
+    let code = date_code_for_provider(provider, providers);
+
+    let collection = facts
+        .presentation
+        .collection
+        .as_deref()
+        .map(date_layout::sanitize_segment)
+        .filter(|value| !value.is_empty());
+    let creator = facts
+        .creator
+        .as_deref()
+        .map(date_layout::sanitize_segment)
+        .filter(|value| !value.is_empty());
+    let top_dir = top_directory(
+        facts
+            .source_rel_path
+            .as_deref()
+            .or(facts.presentation.source_relative_path.as_deref()),
+    )
+    .map(|dir| date_layout::sanitize_segment(&dir))
+    .filter(|value| !value.is_empty());
+    let host = facts
+        .source_host
+        .as_deref()
+        .and_then(clean_host)
+        .map(|h| date_layout::sanitize_segment(&h))
+        .filter(|value| !value.is_empty());
+
+    let raw_scope = match spec.map(|s| s.layout) {
+        Some(NativeViewLayout::ChannelDateFlat) => collection.or(creator).or(top_dir).or(host),
+        Some(NativeViewLayout::SourceTree) => top_dir.or(collection).or(creator).or(host),
+        None if provider == Some("local") => top_dir.or(collection).or(creator).or(host),
+        _ => creator.or(collection).or(host).or(top_dir),
+    };
+
+    let Some(scope) = raw_scope else {
+        return format!("{code}.");
+    };
+    let truncated = date_layout::soft_truncate_utf8(&scope, date_layout::DATE_SCOPE_MAX_BYTES);
+    if truncated.is_empty() {
+        format!("{code}.")
     } else {
-        name
+        format!("{code}.{truncated}")
+    }
+}
+
+fn top_directory(path: Option<&str>) -> Option<String> {
+    let path = path?.trim().trim_start_matches('/');
+    let (first, rest) = path.split_once('/')?;
+    if first.is_empty() || rest.is_empty() || matches!(first, "." | "..") {
+        return None;
+    }
+    Some(first.to_owned())
+}
+
+fn clean_host(host: &str) -> Option<String> {
+    let lowered = host.trim().to_ascii_lowercase();
+    let stripped = lowered.strip_prefix("www.").unwrap_or(&lowered);
+    (!stripped.is_empty()).then(|| stripped.to_owned())
+}
+
+/// Format a publication timestamp for `date-type` in fixed UTC+8 (`+08:00`):
+/// `[yy-mm-dd HH.MM]` for minute+ precision, `[yy-mm-dd]` for day-only precision,
+/// or empty string (omitted) when missing/unknown.
+pub fn date_publication_name(fact: Option<&TimeFact>) -> String {
+    let Some(fact) = fact else {
+        return String::new();
+    };
+    match &fact.value {
+        TimeValue::CivilDate { year, month, day } => NaiveDate::from_ymd_opt(*year, *month, *day)
+            .map(|date| format!("[{}]", date.format("%y-%m-%d")))
+            .unwrap_or_default(),
+        TimeValue::LocalDateTime { components } => {
+            if fact.precision == TimePrecision::Unknown {
+                return String::new();
+            }
+            let Some(date) =
+                NaiveDate::from_ymd_opt(components.year, components.month, components.day)
+            else {
+                return String::new();
+            };
+            let Some(time) =
+                date.and_hms_opt(components.hour, components.minute, components.second)
+            else {
+                return String::new();
+            };
+            match fact.precision {
+                TimePrecision::Day => format!("[{}]", time.format("%y-%m-%d")),
+                _ => format!("[{}]", time.format("%y-%m-%d %H.%M")),
+            }
+        }
+        TimeValue::Instant { utc_ms } => {
+            if fact.precision == TimePrecision::Unknown {
+                return String::new();
+            }
+            let Some(local) = date_layout::utc_plus_8_datetime_from_ms(*utc_ms) else {
+                return String::new();
+            };
+            match fact.precision {
+                TimePrecision::Day => format!("[{}]", local.format("%y-%m-%d")),
+                _ => format!("[{}]", local.format("%y-%m-%d %H.%M")),
+            }
+        }
+        TimeValue::Unknown { .. } => String::new(),
     }
 }
 
@@ -254,6 +306,25 @@ pub fn publication_name(fact: Option<&TimeFact>) -> String {
         TimeValue::CivilDate { year, month, day } => NaiveDate::from_ymd_opt(*year, *month, *day)
             .map(|date| date.format("%y-%m-%d").to_string())
             .unwrap_or_else(|| "unknown-date".into()),
+        TimeValue::LocalDateTime { components } => {
+            if fact.precision == TimePrecision::Unknown {
+                return "unknown-date".into();
+            }
+            let Some(date) =
+                NaiveDate::from_ymd_opt(components.year, components.month, components.day)
+            else {
+                return "unknown-date".into();
+            };
+            let Some(time) =
+                date.and_hms_opt(components.hour, components.minute, components.second)
+            else {
+                return "unknown-date".into();
+            };
+            match fact.precision {
+                TimePrecision::Day => time.format("%y-%m-%d").to_string(),
+                _ => time.format("%y-%m-%d %H:%M").to_string(),
+            }
+        }
         TimeValue::Instant { utc_ms } => {
             let offset = match fact.zone_origin {
                 ZoneOrigin::ExplicitOffset { seconds }
@@ -281,7 +352,7 @@ pub fn publication_name(fact: Option<&TimeFact>) -> String {
                 _ => local.format("%y-%m-%d %H:%M").to_string(),
             }
         }
-        TimeValue::LocalDateTime { .. } | TimeValue::Unknown { .. } => "unknown-date".into(),
+        TimeValue::Unknown { .. } => "unknown-date".into(),
     }
 }
 
@@ -295,36 +366,178 @@ fn original_name(facts: &NameFacts) -> String {
         .to_owned()
 }
 
+fn original_name_with_extension(facts: &NameFacts) -> String {
+    let raw = original_name(facts);
+    let Some(resolved) = resolved_extension(facts) else {
+        return raw;
+    };
+    if let Some((stem, existing)) = date_layout::split_ascii_extension(&raw) {
+        if existing.eq_ignore_ascii_case(&resolved) {
+            raw
+        } else {
+            format!("{stem}.{resolved}")
+        }
+    } else if raw == "unknown-file" && facts.presentation.original_name.is_none() {
+        raw
+    } else {
+        format!("{raw}.{resolved}")
+    }
+}
+
 pub fn work_leaf(facts: &NameFacts) -> String {
     if facts.role == Some(MediaRole::Ugoira) {
         return "ugoira.zip".into();
     }
+    if facts.role == Some(MediaRole::Cover) {
+        return match resolved_extension(facts) {
+            Some(ext) => format!("cover.{ext}"),
+            None => "cover".into(),
+        };
+    }
     if facts.role != Some(MediaRole::Attachment)
         && let Some(ordinal) = facts.page_ordinal.filter(|n| *n > 0)
-        && let Some(extension) = extension(facts)
+        && let Some(extension) = resolved_extension(facts)
     {
         return format!("{ordinal:04}.{extension}");
     }
-    original_name(facts)
+    original_name_with_extension(facts)
 }
 
-fn extension(facts: &NameFacts) -> Option<String> {
-    if let Some(name) = &facts.presentation.original_name
-        && let Some((_, ext)) = name.rsplit_once('.')
-        && !ext.is_empty()
-        && ext.len() <= 16
-        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
-    {
-        return Some(ext.to_ascii_lowercase());
+/// Render a flat file leaf for native layouts (`CreatorFlat`, `CreatorMediaHybrid`
+/// single videos, `ChannelDateFlat`, `YearFlat`), preferring `work.title` over
+/// `original_name` and ensuring an accurate MIME-checked extension.
+pub fn work_file_leaf(facts: &NameFacts) -> String {
+    let resolved_ext = resolved_extension(facts);
+    let title = facts.title.trim();
+    if !title.is_empty() {
+        let stem = if let Some(ext) = resolved_ext.as_deref()
+            && let Some((stem, existing)) = date_layout::split_ascii_extension(title)
+            && existing.eq_ignore_ascii_case(ext)
+            && !stem.trim().is_empty()
+        {
+            stem.trim()
+        } else {
+            title
+        };
+        return match resolved_ext {
+            Some(ext) => format!("{stem}.{ext}"),
+            None => stem.to_owned(),
+        };
     }
-    match facts.mime.as_deref() {
-        Some("image/jpeg") => Some("jpg".into()),
-        Some("image/png") => Some("png".into()),
-        Some("image/gif") => Some("gif".into()),
-        Some("image/webp") => Some("webp".into()),
-        Some("image/avif") => Some("avif".into()),
-        Some("application/zip") => Some("zip".into()),
+    original_name_with_extension(facts)
+}
+
+/// Resolve the canonical lowercase extension from `original_name` and `mime`.
+/// Preserves attachment extensions as-is; for primary/cover media, trusts a
+/// specific media MIME (`image/*`, `video/*`, `audio/*`) whenever `original_name`
+/// has no extension OR has a mismatched extension within the same media family
+/// (e.g. a WebP payload misnamed `.jpg` or `.png`).
+pub fn resolved_extension(facts: &NameFacts) -> Option<String> {
+    let original_ext = facts
+        .presentation
+        .original_name
+        .as_deref()
+        .and_then(date_layout::split_ascii_extension)
+        .map(|(_, ext)| ext.to_ascii_lowercase());
+    let mime_raw = facts
+        .mime
+        .as_deref()
+        .map(|raw| raw.split(';').next().unwrap_or(raw).trim().to_ascii_lowercase());
+    let mime_ext = mime_raw.as_deref().and_then(mime_to_extension);
+
+    match (original_ext, mime_raw.as_deref(), mime_ext) {
+        (Some(orig), Some(mime), Some(expected)) => {
+            if facts.role == Some(MediaRole::Attachment)
+                || extension_matches_mime(&orig, mime)
+                || !same_media_family(&orig, mime)
+            {
+                Some(orig)
+            } else {
+                Some(expected.to_owned())
+            }
+        }
+        (Some(orig), _, _) => Some(orig),
+        (None, _, Some(expected)) => Some(expected.to_owned()),
+        (None, _, None) => None,
+    }
+}
+
+pub(crate) fn mime_to_extension(mime: &str) -> Option<&'static str> {
+    match mime {
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/png" => Some("png"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        "image/avif" => Some("avif"),
+        "image/bmp" => Some("bmp"),
+        "image/tiff" => Some("tif"),
+        "image/heic" => Some("heic"),
+        "image/heif" => Some("heif"),
+        "image/svg+xml" => Some("svg"),
+        "image/vnd.adobe.photoshop" | "application/x-photoshop" => Some("psd"),
+        "video/mp4" => Some("mp4"),
+        "video/webm" => Some("webm"),
+        "video/quicktime" => Some("mov"),
+        "video/x-matroska" => Some("mkv"),
+        "video/x-msvideo" => Some("avi"),
+        "video/x-m4v" => Some("m4v"),
+        "video/mpeg" => Some("mpg"),
+        "video/mp2t" => Some("ts"),
+        "audio/mpeg" => Some("mp3"),
+        "audio/mp4" | "audio/x-m4a" => Some("m4a"),
+        "audio/flac" => Some("flac"),
+        "audio/wav" | "audio/x-wav" => Some("wav"),
+        "audio/ogg" => Some("ogg"),
+        "audio/aac" => Some("aac"),
+        "audio/opus" => Some("opus"),
+        "application/zip" => Some("zip"),
+        "application/pdf" => Some("pdf"),
+        "application/x-7z-compressed" => Some("7z"),
+        "application/vnd.rar" | "application/x-rar-compressed" => Some("rar"),
         _ => None,
+    }
+}
+
+fn same_media_family(ext: &str, mime: &str) -> bool {
+    if mime.starts_with("image/") {
+        matches!(
+            ext,
+            "jpg"
+                | "jpeg"
+                | "jpe"
+                | "png"
+                | "gif"
+                | "webp"
+                | "avif"
+                | "bmp"
+                | "tif"
+                | "tiff"
+                | "heic"
+                | "heif"
+        )
+    } else if mime.starts_with("video/") {
+        matches!(
+            ext,
+            "mp4" | "m4v" | "mkv" | "webm" | "mov" | "avi" | "mpeg" | "mpg" | "ts" | "wmv" | "flv"
+        )
+    } else if mime.starts_with("audio/") {
+        matches!(
+            ext,
+            "mp3" | "m4a" | "wav" | "flac" | "ogg" | "opus" | "aac"
+        )
+    } else {
+        false
+    }
+}
+
+fn extension_matches_mime(ext: &str, mime: &str) -> bool {
+    match mime {
+        "image/jpeg" | "image/jpg" => matches!(ext, "jpg" | "jpeg" | "jpe"),
+        "image/tiff" => matches!(ext, "tif" | "tiff"),
+        "video/mp4" => matches!(ext, "mp4" | "m4v"),
+        "video/mpeg" => matches!(ext, "mpg" | "mpeg"),
+        "audio/mp4" | "audio/x-m4a" => matches!(ext, "m4a" | "mp4"),
+        other => mime_to_extension(other) == Some(ext),
     }
 }
 
@@ -379,4 +592,90 @@ pub(crate) fn canonical_uuid(id: &str) -> Result<uuid::Uuid, ConnectError> {
 
 fn invalid(message: &'static str) -> ConnectError {
     ConnectError::invalid_argument(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::catalog::facts::{FactOrigin, LocalComponents, TimeField};
+
+    #[test]
+    fn publication_name_formats_local_datetime() {
+        let minute = TimeFact {
+            field: TimeField::Published,
+            raw: None,
+            source_record: FactOrigin {
+                source_key: "test".into(),
+                field: "published".into(),
+            },
+            import_event_id: None,
+            value: TimeValue::LocalDateTime {
+                components: LocalComponents {
+                    year: 2026,
+                    month: 3,
+                    day: 14,
+                    hour: 9,
+                    minute: 5,
+                    second: 42,
+                    nanosecond: 0,
+                },
+            },
+            precision: TimePrecision::Minute,
+            zone_origin: ZoneOrigin::Unknown,
+        };
+        assert_eq!(publication_name(Some(&minute)), "26-03-14 09:05");
+        let day = TimeFact {
+            precision: TimePrecision::Day,
+            ..minute
+        };
+        assert_eq!(publication_name(Some(&day)), "26-03-14");
+    }
+
+    #[test]
+    fn work_leaf_handles_cover_and_mime_extension_override() {
+        let cover = NameFacts {
+            role: Some(MediaRole::Cover),
+            presentation: PresentationFacts {
+                original_name: Some("0.jpeg".into()),
+                ..Default::default()
+            },
+            mime: Some("image/webp".into()),
+            ..Default::default()
+        };
+        assert_eq!(work_leaf(&cover), "cover.webp");
+
+        let page_webp = NameFacts {
+            role: Some(MediaRole::Primary),
+            page_ordinal: Some(3),
+            presentation: PresentationFacts {
+                original_name: Some("p3.jpg".into()),
+                ..Default::default()
+            },
+            mime: Some("image/webp".into()),
+            ..Default::default()
+        };
+        assert_eq!(work_leaf(&page_webp), "0003.webp");
+
+        let missing_ext = NameFacts {
+            role: Some(MediaRole::Primary),
+            presentation: PresentationFacts {
+                original_name: Some("clip_01".into()),
+                ..Default::default()
+            },
+            mime: Some("video/mp4".into()),
+            ..Default::default()
+        };
+        assert_eq!(work_leaf(&missing_ext), "clip_01.mp4");
+
+        let archive_cbz = NameFacts {
+            role: Some(MediaRole::Attachment),
+            presentation: PresentationFacts {
+                original_name: Some("book.cbz".into()),
+                ..Default::default()
+            },
+            mime: Some("application/zip".into()),
+            ..Default::default()
+        };
+        assert_eq!(work_leaf(&archive_cbz), "book.cbz");
+    }
 }

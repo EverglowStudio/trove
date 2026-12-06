@@ -1,809 +1,634 @@
-//! Indexed presentation coordinates for a dated media member.
+//! Pure dynamic naming, calendar bucketing, and semantic directory timestamps
+//! for dated media views. No rendered filename is persisted in the CRDT graph.
 use super::{
-    executor, file_names,
-    names::{NameFacts, NameTemplate, NameToken},
-    plan, readable_names,
+    names::{self, NameFacts, NameTemplate, NameToken},
+    presets::ProviderViewSpec,
+    readable_names,
 };
 use crate::library::{
-    ItemPredicate, ItemProperties, ItemPropertyState,
-    catalog::facts::{FactOrigin, TimeValue},
+    ItemProperties,
+    catalog::facts::{TimeFact, TimeField, TimePrecision, TimeValue},
 };
-use chrono::Datelike;
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use unicode_normalization::{UnicodeNormalization, is_nfc};
 use weft_core::ConnectError;
-use weft_core::items::{ItemSchemaCardinality, ItemSchemaValueType, schema::SchemaSet};
 
-pub(crate) const GROUP_TZ: &str = "Asia/Shanghai";
-pub const HISTORICAL_IMPORT_DAY: &str = "trove:date:historical_import_day";
-pub const HISTORICAL_IMPORT_ORIGIN: &str = "trove:historical_import_origin";
-/// Set on a frozen binding without an exact member in the source date view.
-pub const HISTORICAL_DATE_EXCLUDED: &str = "trove:date:historical_excluded";
-pub(crate) const NAME_CLAIM: &str = "trove:date_name_claim";
-pub(crate) const NAME_REQUEST: &str = "trove:date_name_request";
-pub(crate) const ASSIGNED_LEAF: &str = "trove:date_assigned_leaf";
-pub(crate) const FLAT_ALIAS_CLAIM: &str = "trove:date_flat_alias_claim";
-pub(crate) const FLAT_ALIAS_LEAF: &str = "trove:date_flat_alias_leaf";
-pub(crate) const FOLDER_CLAIM: &str = "trove:date_work_folder_claim";
-pub(crate) const WORK_OWNER: &str = "trove:date_work_owner";
-pub(crate) const WORK_FOLDER: &str = "trove:date_work_folder";
+pub const GROUP_TZ: &str = "Asia/Shanghai";
+pub(crate) const UTC_PLUS_8_SECS: i64 = 8 * 3600;
+/// Maximum UTF-8 byte budget for a dynamic `date-type` leaf or work folder name
+/// before collision numbering (` (999)`), keeping every final name <= 255 bytes.
+pub const DATE_LEAF_BUDGET_BYTES: usize = readable_names::BASE_BYTES;
+/// Soft UTF-8 byte budget for `{scope}` inside `{code}.{scope}`.
+pub const DATE_SCOPE_MAX_BYTES: usize = 48;
 
-pub(super) const CREATOR: &str = "trove:date_creator";
-pub(super) const ASSET: &str = "trove:date_asset";
-pub(super) const HISTORICAL_VIDEO_CHANNEL: &str = "trove:date_video_channel";
-pub(super) const HISTORICAL_OTHER_COLLECTION: &str = "trove:date_other_collection";
-pub(super) const HISTORICAL_OTHER_WORK: &str = "trove:date_other_work";
+const RESERVED_PREFIX: &str = ".weft-publish-";
 
-/// The current daily view prefers the archived civil day, then the import
-/// instant, then the civil import day. Raw tombstones still carry these facts.
-/// An invalid scalar cannot certify where the previous generation placed it.
+/// Identify the import day partition of an Artifact from its retained properties.
+/// Prefers `LatestImport` (instant then civil day), falling back to `FirstImport`.
+/// Returns `None` if an existing scalar has an invalid type or range.
 pub(super) fn retained_import_day(
     properties: &ItemProperties,
 ) -> Option<Option<super::DateGroupKey>> {
-    use crate::library::catalog::facts::TimeField;
-    use jiff::{Timestamp, tz::TimeZoneDatabase};
-
-    let import = TimeField::LatestImport;
-    let date = if let Some(value) = properties.get(HISTORICAL_IMPORT_DAY) {
-        civil_date(value.as_i64()?)?
-    } else if let Some(value) = properties.get(import.property()) {
-        let time = Timestamp::from_millisecond(value.as_i64()?).ok()?;
-        let zone = TimeZoneDatabase::bundled().get(GROUP_TZ).ok()?;
-        time.to_zoned(zone).date()
-    } else if let Some(value) = properties.get(import.civil_property()) {
-        civil_date(value.as_i64()?)?
-    } else {
-        return Some(None);
-    };
-    Some(Some(super::DateGroupKey::Day {
-        year: date.year(),
-        month: date.month().try_into().ok()?,
-        day: date.day().try_into().ok()?,
-    }))
-}
-
-fn civil_date(days: i64) -> Option<jiff::civil::Date> {
-    jiff::civil::Date::constant(1970, 1, 1)
-        .checked_add(jiff::Span::new().try_days(days).ok()?)
-        .ok()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DateLeaf {
-    CreatorFlat,
-    CreatorPage,
-    HistoricalVideo,
-    FlatFile,
-    WorkFile,
-}
-
-impl DateLeaf {
-    const COORDINATES: [Self; 3] = [Self::CreatorFlat, Self::CreatorPage, Self::HistoricalVideo];
-    pub(super) const ALL: [Self; 5] = [
-        Self::CreatorFlat,
-        Self::CreatorPage,
-        Self::HistoricalVideo,
-        Self::FlatFile,
-        Self::WorkFile,
-    ];
-
-    pub(super) fn fallback(self) -> Option<NameTemplate> {
-        Some(NameTemplate {
-            tokens: match self {
-                Self::FlatFile => vec![NameToken::DateSourceLabel, NameToken::OriginalName],
-                Self::WorkFile => vec![NameToken::WorkLeaf],
-                _ => return None,
-            },
-            separator: " ".into(),
-        })
-    }
-
-    pub(super) const fn property(self) -> &'static str {
-        match self {
-            Self::CreatorFlat => "trove:date_creator_flat",
-            Self::CreatorPage => "trove:date_creator_page",
-            Self::HistoricalVideo => "trove:date_video_leaf",
-            Self::FlatFile | Self::WorkFile => ASSIGNED_LEAF,
+    for field in [TimeField::LatestImport, TimeField::FirstImport] {
+        if let Some(value) = properties.get(field.property()) {
+            let ms = value.as_i64()?;
+            let date = utc_plus_8_date_from_ms(ms)?;
+            return Some(Some(super::DateGroupKey::Day {
+                year: i16::try_from(date.year()).ok()?,
+                month: u8::try_from(date.month()).ok()?,
+                day: u8::try_from(date.day()).ok()?,
+            }));
+        }
+        if let Some(value) = properties.get(field.civil_property()) {
+            let days = value.as_i64()?;
+            let date = civil_date(days)?;
+            return Some(Some(super::DateGroupKey::Day {
+                year: i16::try_from(date.year()).ok()?,
+                month: u8::try_from(date.month()).ok()?,
+                day: u8::try_from(date.day()).ok()?,
+            }));
         }
     }
+    Some(None)
 }
 
-pub(super) fn schema() -> SchemaSet {
-    let mut set = SchemaSet::new("trove:date_layout:schema:v2");
-    for name in [CREATOR, ASSET, HISTORICAL_VIDEO_CHANNEL]
-        .into_iter()
-        .chain(DateLeaf::COORDINATES.map(|kind| kind.property()))
-    {
-        set.property(
-            name,
-            ItemSchemaValueType::String,
-            ItemSchemaCardinality::One,
-            true,
-        );
-    }
-    set
-}
-
-pub(super) fn historical_other_schema() -> SchemaSet {
-    let mut set = SchemaSet::new("trove:date_layout:historical_other:v1");
-    for name in [HISTORICAL_OTHER_COLLECTION, HISTORICAL_OTHER_WORK] {
-        set.property(
-            name,
-            ItemSchemaValueType::String,
-            ItemSchemaCardinality::One,
-            true,
-        );
-    }
-    set
-}
-
-pub(crate) fn flat_alias_schema() -> SchemaSet {
-    let mut set = SchemaSet::new("trove:date_layout:flat_alias:v1");
-    for name in [FLAT_ALIAS_CLAIM, FLAT_ALIAS_LEAF] {
-        set.property(
-            name,
-            ItemSchemaValueType::String,
-            ItemSchemaCardinality::One,
-            true,
-        );
-    }
-    set
-}
-
-pub(crate) fn historical_import_schema() -> SchemaSet {
-    let mut set = SchemaSet::new("trove:date_layout:historical_import:v1");
-    set.property(
-        HISTORICAL_IMPORT_DAY,
-        ItemSchemaValueType::Integer,
-        ItemSchemaCardinality::One,
-        true,
-    );
-    set.property(
-        HISTORICAL_IMPORT_ORIGIN,
-        ItemSchemaValueType::Object,
-        ItemSchemaCardinality::One,
-        false,
-    );
-    set
-}
-
-/// Preserve an observed date-view day when its original imported-at field
-/// no longer produces that day. The import observation keeps its own precision.
-pub fn historical_import_properties(
-    day: &str,
-    origin: FactOrigin,
-    raw_import: &TimeValue,
-) -> Result<ItemProperties, ConnectError> {
-    let date = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
-        .ok()
-        .filter(|date| date.to_string() == day)
-        .ok_or_else(|| plan::invalid("invalid historical import day"))?;
-    let civil = crate::library::catalog::normalize::civil_day;
-    let day = civil(date.year(), date.month(), date.day()).expect("valid date");
-    let current = match raw_import {
-        TimeValue::Instant { utc_ms } => {
-            use jiff::{Timestamp, tz::TimeZoneDatabase};
-            let zoned = Timestamp::from_millisecond(*utc_ms)
-                .map_err(|_| plan::invalid("invalid historical import instant"))?
-                .to_zoned(
-                    TimeZoneDatabase::bundled()
-                        .get(GROUP_TZ)
-                        .map_err(|_| plan::invalid("date view time zone missing"))?,
-                );
-            civil(
-                i32::from(zoned.year()),
-                u32::try_from(zoned.month()).expect("valid month"),
-                u32::try_from(zoned.day()).expect("valid day"),
-            )
+/// Deterministic semantic mtime (nanoseconds since Unix epoch) for calendar
+/// buckets in fixed UTC+8 (`+08:00`, `Asia/Shanghai`). End-of-day (`23:59:59+08:00`)
+/// guarantees monotonic ordering under Finder Date Modified descending.
+pub fn calendar_mtime_ns(key: super::DateGroupKey) -> Option<i64> {
+    let date = match key {
+        super::DateGroupKey::Day { year, month, day } => {
+            NaiveDate::from_ymd_opt(i32::from(year), u32::from(month), u32::from(day))?
         }
-        TimeValue::CivilDate { year, month, day } => civil(*year, *month, *day),
-        TimeValue::LocalDateTime { .. } | TimeValue::Unknown { .. } => None,
+        super::DateGroupKey::Month { year, month } => last_day_of_month(i32::from(year), month)?,
+        super::DateGroupKey::Year { year } => NaiveDate::from_ymd_opt(i32::from(year), 12, 31)?,
+        super::DateGroupKey::Unknown => return None,
     };
-    if current == Some(day) {
-        return Ok(ItemProperties::new());
-    }
-    let origin = serde_json::to_value(origin).map_err(|_| plan::invalid("invalid date origin"))?;
-    Ok([
-        (HISTORICAL_IMPORT_DAY.into(), day.into()),
-        (HISTORICAL_IMPORT_ORIGIN.into(), origin),
-    ]
-    .into())
+    end_of_day_utc_plus_8_ns(date)
 }
 
-pub(crate) fn name_schema() -> SchemaSet {
-    let mut set = SchemaSet::new("trove:date_names:schema:v2");
-    for name in [
-        NAME_CLAIM,
-        ASSIGNED_LEAF,
-        FOLDER_CLAIM,
-        WORK_OWNER,
-        WORK_FOLDER,
+/// Deterministic semantic mtime (nanoseconds since Unix epoch) for a Work or
+/// Artifact from its hydrated time properties (`Published` > `ContentCreated` >
+/// `LatestImport` > `FirstImport`).
+pub fn work_mtime_ns(properties: &ItemProperties) -> Option<i64> {
+    for field in [
+        TimeField::Published,
+        TimeField::ContentCreated,
+        TimeField::LatestImport,
+        TimeField::FirstImport,
     ] {
-        set.property(
-            name,
-            ItemSchemaValueType::String,
-            ItemSchemaCardinality::One,
-            true,
-        );
+        if let Some(ms) = properties.get(field.property()).and_then(|v| v.as_i64()) {
+            return ms.checked_mul(1_000_000);
+        }
+        if let Some(days) = properties
+            .get(field.civil_property())
+            .and_then(|v| v.as_i64())
+            && let Some(date) = civil_date(days)
+        {
+            return end_of_day_utc_plus_8_ns(date);
+        }
     }
-    set
+    None
 }
 
-pub(crate) fn desired_name(
-    layout: DateLeaf,
-    facts: &NameFacts,
-    provider: Option<&super::ProviderViewSpec>,
-) -> Result<String, ConnectError> {
-    let template = layout
-        .fallback()
-        .ok_or_else(|| plan::invalid("missing date name template"))?;
-    let providers = provider.map(std::slice::from_ref).unwrap_or_default();
-    let raw = template
-        .render_with(facts, providers)?
-        .nfc()
-        .collect::<String>();
-    match exact_index_name(&raw) {
-        Some(key) => Ok(key),
-        None => file_names::render_with(&template, facts, providers),
-    }
+fn last_day_of_month(year: i32, month: u8) -> Option<NaiveDate> {
+    let (next_year, next_month) = if month == 12 {
+        (year.checked_add(1)?, 1)
+    } else {
+        (year, u32::from(month) + 1)
+    };
+    NaiveDate::from_ymd_opt(next_year, next_month, 1)?.pred_opt()
 }
 
-pub(super) fn work_template() -> NameTemplate {
+fn end_of_day_utc_plus_8_ns(date: NaiveDate) -> Option<i64> {
+    let local = date.and_hms_opt(23, 59, 59)?;
+    let utc_secs = local.and_utc().timestamp().checked_sub(UTC_PLUS_8_SECS)?;
+    utc_secs.checked_mul(1_000_000_000)
+}
+
+fn civil_date(days: i64) -> Option<NaiveDate> {
+    NaiveDate::from_ymd_opt(1970, 1, 1)?.checked_add_signed(chrono::Duration::days(days))
+}
+
+pub(crate) fn utc_plus_8_datetime_from_ms(utc_ms: i64) -> Option<chrono::NaiveDateTime> {
+    let utc = DateTime::<Utc>::from_timestamp_millis(utc_ms)?;
+    utc.naive_utc()
+        .checked_add_signed(chrono::Duration::seconds(UTC_PLUS_8_SECS))
+}
+
+fn utc_plus_8_date_from_ms(utc_ms: i64) -> Option<NaiveDate> {
+    Some(utc_plus_8_datetime_from_ms(utc_ms)?.date())
+}
+
+pub(crate) fn work_template() -> NameTemplate {
     NameTemplate {
         tokens: vec![
-            NameToken::ProviderCode,
+            NameToken::DateSourceLabel,
             NameToken::DatePublication,
-            NameToken::DateCreator,
-            NameToken::Title,
+            NameToken::DateTitle,
         ],
         separator: " ".into(),
     }
 }
 
-pub(crate) fn desired_work_folder(
+pub(crate) fn flat_template() -> NameTemplate {
+    NameTemplate {
+        tokens: vec![
+            NameToken::DateSourceLabel,
+            NameToken::DatePublication,
+            NameToken::DateBody,
+        ],
+        separator: " ".into(),
+    }
+}
+
+pub(crate) fn is_date_work_template(template: &NameTemplate) -> bool {
+    matches!(template.tokens.last(), Some(NameToken::DateTitle))
+}
+
+pub(crate) fn is_date_flat_template(template: &NameTemplate) -> bool {
+    template.tokens.contains(&NameToken::DateBody)
+}
+
+/// Render a flat `date-type` leaf name:
+/// `{code}.{scope} [yy-mm-dd HH.MM] {body}.{ext}`
+/// strictly within `DATE_LEAF_BUDGET_BYTES` (245) UTF-8 NFC bytes, reserving
+/// the file extension FIRST so collision suffixes (` (999)`) never exceed 255B.
+pub fn render_date_flat(
     facts: &NameFacts,
-    spec: &super::ProviderViewSpec,
+    providers: &[ProviderViewSpec],
 ) -> Result<String, ConnectError> {
-    group_component(&work_template().render_with(facts, std::slice::from_ref(spec))?)
-}
+    let prefix = date_prefix(facts, providers);
+    let resolved_ext = names::resolved_extension(facts);
+    let ext_suffix = resolved_ext
+        .as_deref()
+        .map(|ext| format!(".{ext}"))
+        .unwrap_or_default();
 
-pub(crate) fn work_folder_candidate(
-    base: &str,
-    work_key: &str,
-    by_hash: bool,
-    attempt: u32,
-) -> Result<String, ConnectError> {
-    if attempt == 0 {
-        return Ok(base.into());
-    }
-    let hash = blake3::hash(work_key.as_bytes()).to_hex();
-    let short = &hash[..8];
-    let id = work_key
-        .rsplit([':', '/'])
-        .find(|part| !part.is_empty())
-        .unwrap_or(work_key);
-    let id = &id[..id.floor_char_boundary(72)];
-    let suffix = match (by_hash, attempt) {
-        (true, 1) => format!("__{short}"),
-        (true, _) => format!("__{short}-{}", attempt - 1),
-        (false, 1) => format!(" [{id}]"),
-        (false, _) => format!(" [{id}-{short}-{}]", attempt - 1),
-    };
-    // Shrink at a source scalar, then test the real encoded byte count.
-    let ends = std::iter::once(base.len()).chain(base.char_indices().rev().map(|(end, _)| end));
-    for end in ends {
-        let candidate = format!("{}{suffix}", &base[..end]);
-        if !readable_names::decode(&readable_names::component(&candidate)?)?.1 {
-            return Ok(candidate);
-        }
-    }
-    Err(executor::name_capacity())
-}
-
-pub(crate) fn work_owner(day: &str, provider: &str, work_key: &str) -> String {
-    blake3::hash(format!("{day}\0{provider}\0{work_key}").as_bytes())
-        .to_hex()
-        .to_string()
-}
-
-pub(crate) fn folder_assignment(
-    day: &str,
-    owner: String,
-    folder: String,
-) -> Result<ItemProperties, ConnectError> {
-    let claim = name_claim(
-        &format!("{day}/other"),
-        &readable_names::component(&folder)?,
-    );
-    Ok([
-        (WORK_FOLDER.into(), folder.into()),
-        (WORK_OWNER.into(), owner.into()),
-        (FOLDER_CLAIM.into(), claim.into()),
-    ]
-    .into())
-}
-
-pub(crate) fn work_scope(day: &str, folder: &str) -> Result<String, ConnectError> {
-    Ok(format!(
-        "{day}/other/{}",
-        readable_names::component(folder)?
-    ))
-}
-
-pub fn historical_work_name(
-    day: &str,
-    provider: &str,
-    work_key: &str,
-    folder: &str,
-    leaf: &str,
-) -> Result<(ItemProperties, ItemProperties), ConnectError> {
-    let folder = group_component(folder)?;
-    let scope = work_scope(day, &folder)?;
-    let leaf = indexed_leaf(leaf)?;
-    let mut artifact = folder_assignment(day, work_owner(day, provider, work_key), folder)?;
-    artifact.insert(NAME_CLAIM.into(), name_claim(&scope, &leaf).into());
-    Ok((artifact, assigned_leaf(leaf)))
-}
-
-pub(crate) fn ordinary_candidate(
-    base: &str,
-    salt: &str,
-    attempt: u32,
-) -> Result<String, ConnectError> {
-    if attempt == 0 {
-        return Ok(base.into());
-    }
-    let hash = blake3::hash(salt.as_bytes()).to_hex();
-    let suffix = if attempt == 1 {
-        format!("__{}", &hash[..8])
+    let raw_stem = flat_body_stem(facts, resolved_ext.as_deref());
+    let cleaned = sanitize_segment(&raw_stem);
+    let deduped = strip_leading_date(&cleaned, facts.publication.as_ref());
+    let stem = if deduped.is_empty() {
+        "untitled"
     } else {
-        format!("__{}-{}", &hash[..8], attempt - 1)
+        deduped
     };
-    suffixed_file_name(base, &suffix)
-}
 
-pub(crate) fn attachment_candidate(base: &str, asset: &str) -> Result<String, ConnectError> {
-    let asset = asset
-        .rsplit([':', '/'])
-        .find(|part| !part.is_empty())
-        .unwrap_or(asset);
-    let asset = &asset[..asset.floor_char_boundary(72)];
-    let suffix = readable_names::component(&format!("__{asset}"))?;
-    suffixed_file_name(base, &suffix)
-}
-
-fn suffixed_file_name(base: &str, suffix: &str) -> Result<String, ConnectError> {
-    if base.len() > readable_names::BASE_BYTES {
-        let base = readable_names::unescape(base)?;
-        let suffix = readable_names::unescape(suffix)?;
-        let (stem, ext) = readable_names::split_extension(&base);
-        let budget = 255usize
-            .checked_sub(suffix.len() + ext.len())
-            .ok_or_else(executor::name_capacity)?;
-        return indexed_leaf(&format!(
-            "{}{suffix}{ext}",
-            &stem[..stem.floor_char_boundary(budget)]
-        ));
-    }
-    let (stem, ext) = readable_names::split_extension(base);
-    let budget = readable_names::BASE_BYTES
-        .checked_sub(suffix.len() + ext.len())
-        .ok_or_else(executor::name_capacity)?;
-    let mut end = stem.floor_char_boundary(budget);
-    // Truncate on a whole source scalar even when the component contains an
-    // escaped run of one or more percent-encoded UTF-8 scalars.
-    while readable_names::unescape(&stem[..end]).is_err() {
-        end = stem.floor_char_boundary(end - 1);
-    }
-    Ok(format!("{}{suffix}{ext}", &stem[..end]))
-}
-
-pub(crate) fn name_claim(parent: &str, leaf: &str) -> String {
-    blake3::hash(format!("{parent}\0{leaf}").as_bytes())
-        .to_hex()
-        .to_string()
-}
-
-/// Keep both registered names for one historical flat media binding.
-pub fn historical_flat_alias(
-    day: &str,
-    kind: &str,
-    first: &str,
-    second: &str,
-) -> Result<(ItemProperties, ItemProperties), ConnectError> {
-    let (mut artifact, mut binding) = historical_flat_name(day, kind, first)?;
-    let alias = indexed_leaf(second)?;
-    if binding
-        .get(ASSIGNED_LEAF)
-        .and_then(serde_json::Value::as_str)
-        == Some(alias.as_str())
+    let available_for_name = DATE_LEAF_BUDGET_BYTES.saturating_sub(ext_suffix.len());
+    let prefix = soft_truncate_utf8(&prefix, available_for_name);
+    let rendered = if let Some(stem_budget) = available_for_name.checked_sub(prefix.len() + 1)
+        && stem_budget >= readable_names::ELLIPSIS.len_utf8()
     {
-        return Err(plan::invalid("historical aliases encode to the same name"));
-    }
-    let claim = name_claim(&format!("{day}/{kind}"), &alias);
-    artifact.insert(FLAT_ALIAS_CLAIM.into(), claim.into());
-    binding.insert(FLAT_ALIAS_LEAF.into(), alias.into());
-    Ok((artifact, binding))
-}
-
-pub fn historical_flat_name(
-    day: &str,
-    kind: &str,
-    leaf: &str,
-) -> Result<(ItemProperties, ItemProperties), ConnectError> {
-    let leaf = indexed_leaf(leaf)?;
-    let claim = name_claim(&format!("{day}/{kind}"), &leaf);
-    Ok((
-        [(NAME_CLAIM.into(), claim.into())].into(),
-        assigned_leaf(leaf),
-    ))
-}
-
-/// Preserve a source-owned attachment path under its original collection and
-/// optional work. A managed output supplies the visible components when one
-/// exists. The importer verifies the file binding for either position.
-pub fn historical_other_coordinates(
-    day: &str,
-    source: &str,
-    logical: &str,
-    registered: Option<&str>,
-) -> Result<Option<(ItemProperties, ItemProperties)>, ConnectError> {
-    let logical = path_components(logical)?;
-    if !matches!(logical.len(), 5 | 6)
-        || logical[0] != day
-        || logical[1] != "other"
-        || logical[2] != source
-    {
-        return Ok(None);
-    }
-    let registered = registered.map(path_components).transpose()?;
-    let path = match registered.as_deref() {
-        None => logical.as_slice(),
-        Some(path)
-            if path.len() == logical.len() + 1
-                && path[0] == "date-type"
-                && path[1..4] == logical[..3] =>
-        {
-            &path[1..]
-        }
-        Some(_) => {
-            return Err(plan::invalid(
-                "historical attachment output has a different source",
-            ));
-        }
-    };
-    let collection = group_component(&path[3])?;
-    let mut parent = format!(
-        "{day}/other/{}/{}",
-        readable_names::component(source)?,
-        readable_names::component(&collection)?,
-    );
-    let mut artifact =
-        ItemProperties::from([(HISTORICAL_OTHER_COLLECTION.into(), collection.into())]);
-    let leaf = match &path[4..] {
-        [leaf] => leaf,
-        [work, leaf] => {
-            let work = group_component(work)?;
-            parent.push('/');
-            parent.push_str(&readable_names::component(&work)?);
-            artifact.insert(HISTORICAL_OTHER_WORK.into(), work.into());
-            leaf
-        }
-        _ => {
-            return Err(plan::invalid("invalid historical attachment depth"));
-        }
-    };
-    let leaf = indexed_leaf(leaf)?;
-    artifact.insert(NAME_CLAIM.into(), name_claim(&parent, &leaf).into());
-    Ok(Some((artifact, assigned_leaf(leaf))))
-}
-
-pub(crate) fn assigned_leaf(leaf: String) -> ItemProperties {
-    [(ASSIGNED_LEAF.into(), leaf.into())].into()
-}
-
-/// Return the filesystem spelling of a reversible date name key.
-pub(crate) fn display_name(key: &str) -> String {
-    if !key.contains('%') && is_nfc(key) {
-        return key.into();
-    }
-    let decoded = readable_names::unescape(key)
-        .unwrap_or_else(|_| key.to_owned())
-        .nfc()
-        .collect::<String>();
-    if decoded.is_empty()
-        || matches!(decoded.as_str(), "." | "..")
-        || decoded.starts_with(".weft-publish-")
-        || decoded.contains(['/', '\0'])
-    {
-        key.into()
-    } else {
-        decoded
-    }
-}
-
-pub(crate) fn historical_video_display_name(properties: &ItemProperties) -> Option<String> {
-    let leaf = properties
-        .get(DateLeaf::HistoricalVideo.property())?
-        .as_str()?;
-    indexed_leaf(leaf).ok().map(|key| display_name(&key))
-}
-
-pub(super) fn exact_index_name(leaf: &str) -> Option<String> {
-    if leaf.is_empty()
-        || leaf.len() > 255
-        || matches!(leaf, "." | "..")
-        || leaf.starts_with(".weft-publish-")
-        || leaf.contains(['/', '\0'])
-    {
-        return None;
-    }
-    // A valid NFC component can expand past the generic display budget when
-    // encoded for graph lookup. Only the native spelling consumes FSKit bytes.
-    Some(readable_names::encode(leaf, usize::MAX, false, false))
-}
-
-pub(super) fn indexed_leaf(leaf: &str) -> Result<String, ConnectError> {
-    let leaf = leaf.nfc().collect::<String>();
-    match exact_index_name(&leaf) {
-        Some(key) => Ok(key),
-        None => file_names::component(&leaf),
-    }
-}
-
-pub(super) fn present(property: &str) -> ItemPredicate {
-    ItemPredicate::PropertyState {
-        property: property.into(),
-        state: ItemPropertyState::Present,
-    }
-}
-
-/// Flat imports have a name claim without a generated name request, a work
-/// folder, or a registered collection. The leaf itself belongs to the binding.
-pub(super) fn historical_flat() -> ItemPredicate {
-    let mut predicates = vec![present(NAME_CLAIM)];
-    predicates.extend(
-        [NAME_REQUEST, WORK_FOLDER, HISTORICAL_OTHER_COLLECTION]
-            .into_iter()
-            .map(|property| ItemPredicate::PropertyState {
-                property: property.into(),
-                state: ItemPropertyState::Missing,
-            }),
-    );
-    ItemPredicate::And { predicates }
-}
-
-/// Coordinates established by the source for a loose page. The importing
-/// transaction puts both grouping keys on the Artifact and the exact leaf
-/// names on its eligible binding. A proven provider Work uses its Work layout.
-pub fn creator_placement(
-    creator: &str,
-    asset: &str,
-    ordinal: u32,
-    extension: &str,
-) -> Result<(ItemProperties, ItemProperties), ConnectError> {
-    if ordinal == 0
-        || extension.is_empty()
-        || extension.len() > 16
-        || !extension.bytes().all(|b| b.is_ascii_alphanumeric())
-    {
-        return Err(plan::invalid("invalid date creator page"));
-    }
-    let page = format!("p{ordinal:04}.{}", extension.to_ascii_lowercase());
-    creator_coordinates(creator, asset, format!("{asset}{page}"), page)
-}
-
-fn creator_coordinates(
-    creator: &str,
-    asset: &str,
-    flat: String,
-    page: String,
-) -> Result<(ItemProperties, ItemProperties), ConnectError> {
-    let creator = group_component(creator)?;
-    let asset = group_component(asset)?;
-    let binding = [
-        (DateLeaf::CreatorFlat.property().into(), flat.into()),
-        (DateLeaf::CreatorPage.property().into(), page.into()),
-    ]
-    .into();
-    let artifact = [
-        (CREATOR.into(), creator.into()),
-        (ASSET.into(), asset.into()),
-    ]
-    .into();
-    Ok((artifact, binding))
-}
-
-/// One exact old view edge with its matching Artifact and File evidence.
-/// The caller joins the historical path and the registered output to the
-/// same Artifact and blob before supplying a recorded destination.
-pub struct HistoricalVideoPath<'a> {
-    pub view: &'a str,
-    pub rule: &'a str,
-    pub day: &'a str,
-    pub type_group: &'a str,
-    pub source: &'a str,
-    pub logical: &'a str,
-    /// Registered path under the managed root, including the view component.
-    pub registered: Option<&'a str>,
-}
-
-pub fn historical_video_placement(
-    path: HistoricalVideoPath<'_>,
-    provider: &super::ProviderViewSpec,
-) -> Result<Option<(ItemProperties, ItemProperties)>, ConnectError> {
-    if !provider.date_fold_historical_video || provider.id != path.source {
-        return Ok(None);
-    }
-    historical_video_coordinates(path)
-}
-
-/// Recover the path's coordinates independently of the consuming definition.
-/// Prefer the registered output when it carries a matching source prefix.
-pub fn historical_video_coordinates(
-    path: HistoricalVideoPath<'_>,
-) -> Result<Option<(ItemProperties, ItemProperties)>, ConnectError> {
-    if path.view != "date-type" || path.rule != "date_type" || path.type_group != "video" {
-        return Ok(None);
-    }
-    let logical = path_components(path.logical)?;
-    if !logical.starts_with(&[path.day.into(), path.type_group.into()])
-        || !chrono::NaiveDate::parse_from_str(path.day, "%Y-%m-%d")
-            .is_ok_and(|day| day.to_string() == path.day)
-    {
-        return Ok(None);
-    }
-    let registered = path.registered.map(path_components).transpose()?;
-    if let Some([view, day, kind, source, collection, asset, leaf]) = registered.as_deref()
-        && logical.len() == 6
-        && view == path.view
-        && [day, kind, source] == [&logical[0], &logical[1], &logical[2]]
-        && source == path.source
-    {
-        // The original publisher may shorten collection item names. Retain
-        // the recorded spelling and use the logical edge only for identity.
-        let (mut artifact, binding) = video_leaf(leaf.clone());
-        artifact.insert(HISTORICAL_VIDEO_CHANNEL.into(), collection.clone().into());
-        artifact.insert(ASSET.into(), asset.clone().into());
-        return Ok(Some((artifact, binding)));
-    }
-    let channel = match logical.as_slice() {
-        [_, _, _] => None,
-        [_, _, source, channel, rest @ ..] if source == path.source && !rest.is_empty() => {
-            Some(group_component(channel)?)
-        }
-        _ => return Ok(None),
-    };
-    let parent_len = if channel.is_some() { 4 } else { 2 };
-    let mut leaf = logical
-        .last()
-        .cloned()
-        .ok_or_else(|| plan::invalid("missing historical video name"))?;
-    if let Some(registered) = registered {
-        if registered.len() == parent_len + 2
-            && registered[0] == path.view
-            && registered[1..=parent_len] == logical[..parent_len]
-        {
-            leaf.clone_from(&registered[parent_len + 1]);
+        let body = soft_truncate_utf8(stem, stem_budget);
+        if body.is_empty() {
+            format!("{prefix}{ext_suffix}")
         } else {
-            return Err(plan::invalid(
-                "historical video output does not match its folded parent",
-            ));
+            format!("{prefix} {body}{ext_suffix}")
         }
-    }
-    let (mut artifact, binding) = video_leaf(leaf);
-    if let Some(channel) = channel {
-        artifact.insert(HISTORICAL_VIDEO_CHANNEL.into(), channel.into());
-    }
-    Ok(Some((artifact, binding)))
-}
-
-fn video_leaf(leaf: String) -> (ItemProperties, ItemProperties) {
-    let key = DateLeaf::HistoricalVideo.property().to_owned();
-    let binding = [(key.clone(), leaf.clone().into())].into();
-    ([(key, leaf.into())].into(), binding)
-}
-
-/// The legacy adaptive edge names both the author group and the layout that
-/// produced its leaf. Preserve the assigned name and derive the other layout
-/// from the recorded asset and page coordinates for the next threshold change.
-pub fn historical_creator_coordinates(
-    logical: &str,
-    group: &str,
-    layout: &str,
-    registered: Option<&str>,
-) -> Result<Option<(ItemProperties, ItemProperties)>, ConnectError> {
-    let logical = path_components(logical)?;
-    let group = path_components(group)?;
-    let [_, _, creator] = group.as_slice() else {
-        return Ok(None);
-    };
-    let Some(tail) = logical.strip_prefix(group.as_slice()) else {
-        return Ok(None);
-    };
-    let leaf = if let Some(registered) = registered {
-        let destination = path_components(registered)?;
-        if destination.len() != logical.len() + 1
-            || destination[0] != "date-type"
-            || destination[1..logical.len()] != logical[..logical.len() - 1]
-        {
-            return Err(plan::invalid(
-                "historical creator output has a different parent",
-            ));
-        }
-        destination.last().cloned()
     } else {
-        logical.last().cloned()
+        format!("{prefix}{ext_suffix}")
     };
-    let Some(leaf) = leaf else { return Ok(None) };
-    let (asset, page, flat) = match (layout, tail) {
-        ("small", [logical_name]) => {
-            let Some((asset, page)) = split_creator_page(logical_name) else {
-                return Ok(None);
-            };
-            (asset, page.to_owned(), leaf)
-        }
-        ("large", [asset, file]) => {
-            let Some(("", page)) = split_creator_page(file) else {
-                return Ok(None);
-            };
-            (asset.as_str(), leaf, format!("{asset}{page}"))
-        }
-        _ => return Ok(None),
-    };
-    creator_coordinates(creator, asset, flat, page).map(Some)
+    finalize_date_component(rendered)
 }
 
-fn split_creator_page(leaf: &str) -> Option<(&str, &str)> {
-    let (stem, ext) = readable_names::split_extension(leaf);
-    let (base, _) = stem
-        .rsplit_once("__")
-        .filter(|(_, suffix)| {
-            let (hash, attempt) = suffix.split_once('-').unwrap_or((suffix, "1"));
-            hash.len() == 8
-                && hash.bytes().all(|b| b.is_ascii_hexdigit())
-                && attempt.bytes().all(|b| b.is_ascii_digit())
-        })
-        .unwrap_or((stem, ""));
-    let (asset, ordinal) = base.rsplit_once('p')?;
-    if ext.is_empty()
-        || ordinal.len() < 4
-        || !ordinal.bytes().all(|b| b.is_ascii_digit())
-        || ordinal.parse::<u32>().ok()? == 0
+/// Render a `date-type` work folder name:
+/// `{code}.{scope} [yy-mm-dd HH.MM] {title}`
+/// strictly within `DATE_LEAF_BUDGET_BYTES` (245) UTF-8 NFC bytes.
+pub fn render_date_work_folder(
+    facts: &NameFacts,
+    providers: &[ProviderViewSpec],
+) -> Result<String, ConnectError> {
+    let prefix = date_prefix(facts, providers);
+    let cleaned = sanitize_segment(&facts.title);
+    let deduped = strip_leading_date(&cleaned, facts.publication.as_ref());
+    let title = if deduped.is_empty() {
+        "untitled"
+    } else {
+        deduped
+    };
+
+    let prefix = soft_truncate_utf8(&prefix, DATE_LEAF_BUDGET_BYTES);
+    let rendered = if let Some(title_budget) = DATE_LEAF_BUDGET_BYTES.checked_sub(prefix.len() + 1)
+        && title_budget >= readable_names::ELLIPSIS.len_utf8()
+    {
+        let body = soft_truncate_utf8(title, title_budget);
+        if body.is_empty() {
+            prefix
+        } else {
+            format!("{prefix} {body}")
+        }
+    } else {
+        prefix
+    };
+    finalize_date_component(rendered)
+}
+
+fn date_prefix(facts: &NameFacts, providers: &[ProviderViewSpec]) -> String {
+    let source = names::date_source_label(facts, providers);
+    let date = names::date_publication_name(facts.publication.as_ref());
+    if date.is_empty() {
+        source
+    } else {
+        format!("{source} {date}")
+    }
+}
+
+fn flat_body_stem(facts: &NameFacts, resolved_ext: Option<&str>) -> String {
+    let title = facts.title.trim();
+    if !title.is_empty() {
+        if let Some(ext) = resolved_ext
+            && let Some((stem, existing_ext)) = split_ascii_extension(title)
+            && existing_ext.eq_ignore_ascii_case(ext)
+            && !stem.trim().is_empty()
+        {
+            return stem.trim().to_owned();
+        }
+        return title.to_owned();
+    }
+    if let Some(original) = facts
+        .presentation
+        .original_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if let Some((stem, _)) = split_ascii_extension(original)
+            && !stem.trim().is_empty()
+        {
+            return stem.trim().to_owned();
+        }
+        return original.to_owned();
+    }
+    "untitled".into()
+}
+
+pub(crate) fn split_ascii_extension(value: &str) -> Option<(&str, &str)> {
+    let (stem, ext) = value.rsplit_once('.')?;
+    if stem.is_empty()
+        || ext.is_empty()
+        || ext.len() > 16
+        || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
     {
         return None;
     }
-    Some((asset, &leaf[asset.len()..]))
+    Some((stem, ext))
 }
 
-fn path_components(path: &str) -> Result<Vec<String>, ConnectError> {
-    let components = path
-        .split('/')
-        .map(|part| part.nfc().collect())
-        .collect::<Vec<String>>();
-    executor::validate_components(&components, 256)?;
-    Ok(components)
-}
-
-fn group_component(value: &str) -> Result<String, ConnectError> {
-    let value = value.nfc().collect::<String>();
-    executor::validate_components(std::slice::from_ref(&value), 1)?;
-    let encoded = readable_names::component(&value)?;
-    if !readable_names::decode(&encoded)?.1 {
-        return Ok(value);
+fn finalize_date_component(value: String) -> Result<String, ConnectError> {
+    let mut name = if is_nfc(&value) {
+        value
+    } else {
+        value.nfc().collect()
+    };
+    if name.starts_with(RESERVED_PREFIX) {
+        name.replace_range(..1, "_");
     }
-    // Preserve an exact, queryable group value even if escaping expands the
-    // UTF-8 prefix. Reserve the hash before choosing the prefix.
-    let hash = blake3::hash(value.as_bytes()).to_hex();
-    let suffix = format!("~{}", &hash[..8]);
-    let mut end = value.floor_char_boundary(readable_names::BASE_BYTES - suffix.len());
-    loop {
-        let candidate = format!("{}{suffix}", &value[..end]);
-        let encoded = readable_names::component(&candidate)?;
-        if !readable_names::decode(&encoded)?.1 {
-            return Ok(candidate);
+    if name.is_empty()
+        || name.len() > DATE_LEAF_BUDGET_BYTES
+        || matches!(name.as_str(), "." | "..")
+        || name.contains(['/', '\0'])
+    {
+        return Err(super::plan::invalid("invalid rendered date view component"));
+    }
+    Ok(name)
+}
+
+/// Normalize to NFC, replace filesystem-unsafe and control characters with spaces,
+/// collapse consecutive whitespace, and reject bare `.` or `..`.
+pub(crate) fn sanitize_segment(value: &str) -> String {
+    let nfc: String = if is_nfc(value) {
+        value.to_owned()
+    } else {
+        value.nfc().collect()
+    };
+    let mut out = String::with_capacity(nfc.len());
+    let mut prev_space = true;
+    for ch in nfc.chars() {
+        let mapped = if ch == '/' || ch == '\\' || ch == '\0' || ch.is_control() || ch == '\u{FEFF}'
+        {
+            ' '
+        } else {
+            ch
+        };
+        if mapped.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_space = false;
         }
-        end = value.floor_char_boundary(end - 1);
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    if matches!(out.as_str(), "." | "..") {
+        out.clear();
+    }
+    out
+}
+
+/// Soft-truncate an NFC UTF-8 string to at most `max_bytes` bytes on a scalar
+/// boundary, appending `…` when truncated. Never emits hash suffixes.
+pub(crate) fn soft_truncate_utf8(value: &str, max_bytes: usize) -> String {
+    let nfc: std::borrow::Cow<'_, str> = if is_nfc(value) {
+        std::borrow::Cow::Borrowed(value)
+    } else {
+        std::borrow::Cow::Owned(value.nfc().collect())
+    };
+    if nfc.len() <= max_bytes {
+        return nfc.into_owned();
+    }
+    let ellipsis_len = readable_names::ELLIPSIS.len_utf8();
+    if max_bytes < ellipsis_len {
+        return String::new();
+    }
+    let prefix_budget = max_bytes - ellipsis_len;
+    let end = nfc.floor_char_boundary(prefix_budget);
+    let trimmed = nfc[..end].trim_end();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut result = String::with_capacity(trimmed.len() + ellipsis_len);
+    result.push_str(trimmed);
+    result.push(readable_names::ELLIPSIS);
+    result
+}
+
+/// Strip a leading publication date prefix from `stem` when it duplicates the
+/// rendered `[yy-mm-dd ...]` segment, avoiding doubled dates in `date-type`.
+pub(crate) fn strip_leading_date<'a>(stem: &'a str, fact: Option<&TimeFact>) -> &'a str {
+    let Some(PublicationDateParts {
+        year,
+        month,
+        day,
+        hour_min,
+    }) = publication_date_parts(fact)
+    else {
+        return stem;
+    };
+    let yy = year.rem_euclid(100);
+    let mut patterns = Vec::with_capacity(14);
+    if let Some((hour, minute)) = hour_min {
+        patterns.push(format!("[{year:04}-{month:02}-{day:02} {hour:02}.{minute:02}]"));
+        patterns.push(format!("[{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}]"));
+        patterns.push(format!("[{yy:02}-{month:02}-{day:02} {hour:02}.{minute:02}]"));
+        patterns.push(format!("[{yy:02}-{month:02}-{day:02} {hour:02}:{minute:02}]"));
+        patterns.push(format!("{year:04}-{month:02}-{day:02} {hour:02}.{minute:02}"));
+        patterns.push(format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}"));
+        patterns.push(format!("{yy:02}-{month:02}-{day:02} {hour:02}.{minute:02}"));
+        patterns.push(format!("{yy:02}-{month:02}-{day:02} {hour:02}:{minute:02}"));
+    }
+    patterns.push(format!("[{year:04}-{month:02}-{day:02}]"));
+    patterns.push(format!("[{yy:02}-{month:02}-{day:02}]"));
+    patterns.push(format!("{year:04}-{month:02}-{day:02}"));
+    patterns.push(format!("{year:04}_{month:02}_{day:02}"));
+    patterns.push(format!("{year:04}.{month:02}.{day:02}"));
+    patterns.push(format!("{yy:02}-{month:02}-{day:02}"));
+    patterns.push(format!("{year:04}{month:02}{day:02}"));
+
+    for pattern in &patterns {
+        if let Some(rest) = stem.strip_prefix(pattern.as_str()) {
+            let bracketed = pattern.ends_with(']');
+            let separated = bracketed
+                || rest.is_empty()
+                || rest
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| matches!(ch, ' ' | '-' | '_' | '.' | '|' | ':' | '[' | '('));
+            if !separated {
+                continue;
+            }
+            let trimmed = rest.trim_start_matches(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '-' | '_' | '|')
+            });
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    stem
+}
+
+struct PublicationDateParts {
+    year: i32,
+    month: u32,
+    day: u32,
+    hour_min: Option<(u32, u32)>,
+}
+
+fn publication_date_parts(fact: Option<&TimeFact>) -> Option<PublicationDateParts> {
+    let fact = fact?;
+    match &fact.value {
+        TimeValue::Instant { utc_ms } => {
+            if fact.precision == TimePrecision::Unknown {
+                return None;
+            }
+            let local = utc_plus_8_datetime_from_ms(*utc_ms)?;
+            let hour_min =
+                (fact.precision != TimePrecision::Day).then_some((local.hour(), local.minute()));
+            Some(PublicationDateParts {
+                year: local.year(),
+                month: local.month(),
+                day: local.day(),
+                hour_min,
+            })
+        }
+        TimeValue::LocalDateTime { components } => {
+            if fact.precision == TimePrecision::Unknown {
+                return None;
+            }
+            let date = NaiveDate::from_ymd_opt(components.year, components.month, components.day)?;
+            let time = date.and_hms_opt(components.hour, components.minute, components.second)?;
+            let hour_min =
+                (fact.precision != TimePrecision::Day).then_some((time.hour(), time.minute()));
+            Some(PublicationDateParts {
+                year: date.year(),
+                month: date.month(),
+                day: date.day(),
+                hour_min,
+            })
+        }
+        TimeValue::CivilDate { year, month, day } => {
+            let date = NaiveDate::from_ymd_opt(*year, *month, *day)?;
+            Some(PublicationDateParts {
+                year: date.year(),
+                month: date.month(),
+                day: date.day(),
+                hour_min: None,
+            })
+        }
+        TimeValue::Unknown { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::catalog::facts::{
+        FactOrigin, LocalComponents, PresentationFacts, ZoneOrigin,
+    };
+
+    fn test_time_fact(
+        value: TimeValue,
+        precision: TimePrecision,
+        zone_origin: ZoneOrigin,
+    ) -> TimeFact {
+        TimeFact {
+            field: TimeField::Published,
+            raw: None,
+            source_record: FactOrigin {
+                source_key: "test".into(),
+                field: "published".into(),
+            },
+            import_event_id: None,
+            precision,
+            zone_origin,
+            value,
+        }
+    }
+
+    #[test]
+    fn calendar_mtime_is_monotonic_utc_plus_8_end_of_day() {
+        let day1 = calendar_mtime_ns(super::super::DateGroupKey::Day {
+            year: 2026,
+            month: 12,
+            day: 5,
+        })
+        .unwrap();
+        let day2 = calendar_mtime_ns(super::super::DateGroupKey::Day {
+            year: 2026,
+            month: 12,
+            day: 6,
+        })
+        .unwrap();
+        assert_eq!(day2 - day1, 86_400 * 1_000_000_000);
+        // 2026-12-06 23:59:59+08:00 == 2026-12-06 15:59:59 UTC
+        let expected_utc = NaiveDate::from_ymd_opt(2026, 12, 6)
+            .unwrap()
+            .and_hms_opt(15, 59, 59)
+            .unwrap()
+            .and_utc()
+            .timestamp()
+            * 1_000_000_000;
+        assert_eq!(day2, expected_utc);
+        assert_eq!(
+            calendar_mtime_ns(super::super::DateGroupKey::Year { year: 2026 }),
+            calendar_mtime_ns(super::super::DateGroupKey::Day {
+                year: 2026,
+                month: 12,
+                day: 31
+            })
+        );
+        assert_eq!(
+            calendar_mtime_ns(super::super::DateGroupKey::Month {
+                year: 2024,
+                month: 2
+            }),
+            calendar_mtime_ns(super::super::DateGroupKey::Day {
+                year: 2024,
+                month: 2,
+                day: 29
+            })
+        );
+        assert_eq!(calendar_mtime_ns(super::super::DateGroupKey::Unknown), None);
+    }
+
+    #[test]
+    fn render_date_flat_respects_245_byte_budget_and_reserves_extension_first() {
+        let spec = ProviderViewSpec {
+            id: "alpha".into(),
+            label: "Alpha".into(),
+            short_code: Some("al".into()),
+            layout: super::super::NativeViewLayout::CreatorWorks,
+            creator_role: None,
+            group_as_work_in_date_type: false,
+            date_keep_videos_flat: false,
+            date_source_label: None,
+            date_creator_split_at: None,
+        };
+        let facts = NameFacts {
+            title: "中文长标题内容".repeat(40),
+            creator: Some("创作者很长的显示名称用于测试截断预算控制效果超过四十八字节".into()),
+            provider: Some("alpha".into()),
+            publication: Some(test_time_fact(
+                TimeValue::Instant {
+                    // 2026-03-14 04:30:00 UTC == 2026-03-14 12:30:00+08:00
+                    utc_ms: NaiveDate::from_ymd_opt(2026, 3, 14)
+                        .unwrap()
+                        .and_hms_opt(4, 30, 0)
+                        .unwrap()
+                        .and_utc()
+                        .timestamp_millis(),
+                },
+                TimePrecision::Minute,
+                ZoneOrigin::Epoch,
+            )),
+            mime: Some("video/mp4".into()),
+            ..NameFacts::default()
+        };
+        let rendered = render_date_flat(&facts, &[spec]).unwrap();
+        assert!(rendered.len() <= DATE_LEAF_BUDGET_BYTES);
+        assert!(is_nfc(&rendered));
+        assert!(rendered.starts_with("al."));
+        assert!(rendered.contains(" [26-03-14 12.30] "));
+        assert!(rendered.ends_with("….mp4"));
+        assert!(!rendered.contains('~'));
+    }
+
+    #[test]
+    fn render_date_flat_omits_missing_date_and_strips_duplicate_leading_date() {
+        let mut facts = NameFacts {
+            title: "[2026-03-14] Sample Clip".into(),
+            provider: Some("local".into()),
+            source_rel_path: Some("organized/sub/clip.mp4".into()),
+            mime: Some("video/mp4".into()),
+            ..NameFacts::default()
+        };
+        assert_eq!(
+            render_date_flat(&facts, &[]).unwrap(),
+            "lc.organized [2026-03-14] Sample Clip.mp4"
+        );
+        facts.publication = Some(test_time_fact(
+            TimeValue::CivilDate {
+                year: 2026,
+                month: 3,
+                day: 14,
+            },
+            TimePrecision::Day,
+            ZoneOrigin::Unknown,
+        ));
+        assert_eq!(
+            render_date_flat(&facts, &[]).unwrap(),
+            "lc.organized [26-03-14] Sample Clip.mp4"
+        );
+        // Empty scope degrades to `{code}.` without `unknown_creator`
+        facts.source_rel_path = None;
+        facts.presentation = PresentationFacts::default();
+        assert_eq!(
+            render_date_flat(&facts, &[]).unwrap(),
+            "lc. [26-03-14] Sample Clip.mp4"
+        );
+        // LocalDateTime preserves literal HH.MM
+        facts.publication = Some(test_time_fact(
+            TimeValue::LocalDateTime {
+                components: LocalComponents {
+                    year: 2026,
+                    month: 3,
+                    day: 14,
+                    hour: 9,
+                    minute: 5,
+                    second: 0,
+                    nanosecond: 0,
+                },
+            },
+            TimePrecision::Minute,
+            ZoneOrigin::Unknown,
+        ));
+        assert_eq!(
+            render_date_flat(&facts, &[]).unwrap(),
+            "lc. [26-03-14 09.05] Sample Clip.mp4"
+        );
     }
 }

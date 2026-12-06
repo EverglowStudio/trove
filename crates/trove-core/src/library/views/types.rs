@@ -104,6 +104,11 @@ pub enum Operation {
         source: SourceTree,
         name: NameTemplate,
     },
+    /// Traverse `trove:source_location` coordinates indexed by `trove:source_parent_dir`.
+    LocationTree {
+        tree: LocationTreeSpec,
+        name: NameTemplate,
+    },
     Occurrences {
         name: NameTemplate,
     },
@@ -223,6 +228,27 @@ impl SourceTree {
     }
 }
 
+/// Directory tree over `trove:source_location` items anchored to selected units.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocationTreeSpec {
+    /// Steps from the selected unit to the `trove:source_location` item.
+    /// The parent of the last step (or the unit itself when len == 1) owns the file binding.
+    pub location: Vec<DateRelationStep>,
+    /// Outgoing relation from the Artifact to its File representation (`trove:representation`).
+    pub file_relation: String,
+    /// Eligible media roles on the representation edge.
+    pub roles: Vec<MediaRole>,
+    /// Optional indexed root-id property path on the location item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub root_id_path: Vec<String>,
+    /// Indexed parent-directory property path on the location item (`trove:source_parent_dir`).
+    pub parent_dir_path: Vec<String>,
+    /// Relative path property path on the location item (`trove:source_rel_path`).
+    pub rel_path: Vec<String>,
+    pub max_depth: u16,
+}
+
 /// A derived namespace key, not an Item UUID or a path persisted in the graph.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -258,6 +284,11 @@ pub enum GroupValue {
     },
     SourcePath {
         namespace: String,
+        components: Vec<String>,
+    },
+    LocationPath {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_id: Option<String>,
         components: Vec<String>,
     },
 }
@@ -307,6 +338,17 @@ pub enum EntryIdentity {
         file: String,
         components: Vec<String>,
     },
+    /// A file positioned via `trove:located_at -> trove:source_location`.
+    LocationOccurrence {
+        work: String,
+        artifact: String,
+        location: String,
+        binding: String,
+        file: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_id: Option<String>,
+        components: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -316,6 +358,8 @@ pub struct ViewEntry {
     pub target: ViewTarget,
     pub field_used: Option<String>,
     pub date_family: Option<DateFamily>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_ns: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

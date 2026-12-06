@@ -4,9 +4,10 @@ use crate::library::{
     ItemEdgePredicate, ItemFilter, ItemPredicate, ItemPropertyFilter, ItemPropertyOperator,
     ItemQueryOrder, ItemQueryScope, ItemRelationDirection, ItemScalar, ItemSortDirection,
     catalog::{
-        AUTHORED_RELATION, ROLE_PROPERTY, SubscriptionConfig, SubscriptionInitialWindow,
-        SubscriptionInitialWindowKind, SubscriptionKind, SubscriptionVideoQuality, WORK_TYPE,
-        facts::*,
+        ARTIFACT_FILE_RELATION, AUTHORED_RELATION, IN_COLLECTION_RELATION, LOCATED_AT_RELATION,
+        ROLE_PROPERTY, SubscriptionConfig, SubscriptionInitialWindow,
+        SubscriptionInitialWindowKind, SubscriptionKind, SubscriptionVideoQuality,
+        WORK_ARTIFACT_RELATION, WORK_TYPE, facts::*,
     },
 };
 use names::{NameTemplate, NameToken};
@@ -17,9 +18,9 @@ use weft_core::items::DateSourceOwner;
 pub const NATIVE_VIEW: &str = "trove:native";
 pub const DATE_TYPE_VIEW: &str = "trove:date_type";
 pub const VIEW_VERSION: u32 = 1;
-const DATE_TYPE_VIEW_VERSION: u32 = 8;
-pub const ARTIFACT_RELATION: &str = "file-store:artifact";
-pub const FILE_RELATION: &str = "file-store:blob";
+const DATE_TYPE_VIEW_VERSION: u32 = 9;
+pub const ARTIFACT_RELATION: &str = WORK_ARTIFACT_RELATION;
+pub const FILE_RELATION: &str = ARTIFACT_FILE_RELATION;
 pub const MAX_MANIFEST_PROVIDERS: usize = 64;
 pub const MAX_MANIFEST_DIAGNOSTIC_RULES: usize = 64;
 pub const MAX_MANIFEST_SUBSCRIPTION_TARGETS: usize = 32;
@@ -28,6 +29,10 @@ pub const MAX_MANIFEST_SUBSCRIPTION_TARGETS: usize = 32;
 #[serde(rename_all = "snake_case")]
 pub enum NativeViewLayout {
     CreatorWorks,
+    CreatorMediaHybrid,
+    CreatorFlat,
+    ChannelDateFlat,
+    YearFlat,
     SourceTree,
     #[default]
     FlatWorks,
@@ -64,14 +69,10 @@ pub struct ProviderViewSpec {
     pub group_as_work_in_date_type: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub date_keep_videos_flat: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub date_work_folder_hash_suffix: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date_source_label: Option<DateSourceLabel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date_creator_split_at: Option<u32>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub date_fold_historical_video: bool,
 }
 
 impl ProviderViewSpec {
@@ -528,9 +529,30 @@ pub fn default_dates() -> DatePolicy {
     }
 }
 
+pub fn native_dates() -> DatePolicy {
+    DatePolicy {
+        fields: vec![
+            field(TimeField::Published, DateSourceSelector::Unit),
+            field(TimeField::ContentCreated, DateSourceSelector::Unit),
+            field(TimeField::FirstImport, artifact_dates()),
+            field(TimeField::FilesystemBirth, artifact_dates()),
+            field(TimeField::FilesystemMtime, artifact_dates()),
+        ],
+        reduce: DateSourceReduce::Earliest,
+        group_tz: DateTimeZone::Named {
+            name: date_layout::GROUP_TZ.into(),
+        },
+    }
+}
+
 pub fn representations() -> RepresentationPolicy {
     RepresentationPolicy {
-        roles: vec![MediaRole::Primary, MediaRole::Attachment, MediaRole::Ugoira],
+        roles: vec![
+            MediaRole::Primary,
+            MediaRole::Cover,
+            MediaRole::Attachment,
+            MediaRole::Ugoira,
+        ],
         artifacts: ARTIFACT_RELATION.into(),
         files: FILE_RELATION.into(),
         order: vec![ItemQueryOrder::Time {
@@ -540,93 +562,340 @@ pub fn representations() -> RepresentationPolicy {
     }
 }
 
+pub fn primary_representations() -> RepresentationPolicy {
+    RepresentationPolicy {
+        roles: vec![MediaRole::Primary, MediaRole::Attachment, MediaRole::Ugoira],
+        ..representations()
+    }
+}
+
+pub fn primary_video_representations() -> RepresentationPolicy {
+    RepresentationPolicy {
+        roles: vec![MediaRole::Primary],
+        ..representations()
+    }
+}
+
+pub fn location_tree_spec() -> LocationTreeSpec {
+    LocationTreeSpec {
+        location: vec![
+            step(
+                ARTIFACT_RELATION,
+                ItemRelationDirection::Outgoing,
+                ItemEdgePredicate::default(),
+            ),
+            step(
+                LOCATED_AT_RELATION,
+                ItemRelationDirection::Outgoing,
+                ItemEdgePredicate::default(),
+            ),
+        ],
+        file_relation: FILE_RELATION.into(),
+        roles: vec![
+            MediaRole::Primary,
+            MediaRole::Cover,
+            MediaRole::Attachment,
+            MediaRole::Ugoira,
+        ],
+        root_id_path: vec![SOURCE_ROOT_ID.into()],
+        parent_dir_path: vec![SOURCE_PARENT_DIR.into()],
+        rel_path: vec![SOURCE_REL_PATH.into()],
+        max_depth: 256,
+    }
+}
+
+fn source_tree_node(prefix: &str) -> Node {
+    let has_location = ItemPredicate::Exists {
+        relation: ARTIFACT_RELATION.into(),
+        direction: ItemRelationDirection::Outgoing,
+        edge_predicate: ItemEdgePredicate::default(),
+        target_predicate: Box::new(ItemPredicate::Exists {
+            relation: LOCATED_AT_RELATION.into(),
+            direction: ItemRelationDirection::Outgoing,
+            edge_predicate: ItemEdgePredicate::default(),
+            target_predicate: Box::new(ItemPredicate::default()),
+        }),
+    };
+    node(
+        &format!("{prefix}:source_tree"),
+        Operation::Branch {
+            directories: false,
+            branches: vec![
+                Branch {
+                    id: "locations".into(),
+                    label: "locations".into(),
+                    predicate: has_location,
+                    date_sources: Vec::new(),
+                    next: node(
+                        &format!("{prefix}:locations"),
+                        Operation::LocationTree {
+                            tree: location_tree_spec(),
+                            name: template(vec![NameToken::OriginalName]),
+                        },
+                    ),
+                },
+                Branch {
+                    id: "works".into(),
+                    label: "works".into(),
+                    predicate: ItemPredicate::default(),
+                    date_sources: Vec::new(),
+                    next: work_members(&format!("{prefix}:works"), false),
+                },
+            ],
+        },
+    )
+}
+
+fn creator_media_hybrid_node(provider: &str, role: &str) -> Node {
+    // Arm 1 catches any work with non-video primary/attachment/ugoira media (covers excluded).
+    let has_non_video = ItemPredicate::Exists {
+        relation: ARTIFACT_RELATION.into(),
+        direction: ItemRelationDirection::Outgoing,
+        edge_predicate: ItemEdgePredicate::default(),
+        target_predicate: Box::new(plan::predicate_and(
+            ItemPredicate::Not {
+                predicate: Box::new(property(MEDIA_KIND, "video")),
+            },
+            ItemPredicate::Not {
+                predicate: Box::new(property(MEDIA_ROLE, "cover")),
+            },
+        )),
+    };
+    let has_video = ItemPredicate::Exists {
+        relation: ARTIFACT_RELATION.into(),
+        direction: ItemRelationDirection::Outgoing,
+        edge_predicate: ItemEdgePredicate::default(),
+        target_predicate: Box::new(property(MEDIA_KIND, "video")),
+    };
+    node(
+        &format!("{provider}:creator"),
+        Operation::OptionalLevel {
+            key: creator_group(role),
+            next: Box::new(node(
+                &format!("{provider}:hybrid"),
+                Operation::Branch {
+                    directories: false,
+                    branches: vec![
+                        Branch {
+                            id: "works".into(),
+                            label: "works".into(),
+                            predicate: has_non_video,
+                            date_sources: Vec::new(),
+                            next: work_members(&format!("{provider}:works"), false),
+                        },
+                        Branch {
+                            id: "flat-video".into(),
+                            label: "flat-video".into(),
+                            predicate: has_video,
+                            date_sources: Vec::new(),
+                            next: node(
+                                &format!("{provider}:videos"),
+                                Operation::ExpandWork {
+                                    policy: primary_video_representations(),
+                                    name: template(vec![
+                                        NameToken::Publication,
+                                        NameToken::WorkFileLeaf,
+                                    ]),
+                                },
+                            ),
+                        },
+                        Branch {
+                            id: "other-works".into(),
+                            label: "other-works".into(),
+                            predicate: ItemPredicate::default(),
+                            date_sources: Vec::new(),
+                            next: work_members(&format!("{provider}:other_works"), false),
+                        },
+                    ],
+                },
+            )),
+        },
+    )
+}
+
+fn channel_date_flat_node(provider: &str, role: &str) -> Node {
+    let day_files = |id_prefix: &str| {
+        node(
+            &format!("{id_prefix}:days"),
+            Operation::Group {
+                key: Grouping::Calendar {
+                    granularity: DateGranularity::Day,
+                },
+                direction: ItemSortDirection::Desc,
+                next: Box::new(node(
+                    &format!("{id_prefix}:files"),
+                    Operation::ExpandWork {
+                        policy: primary_representations(),
+                        name: template(vec![NameToken::WorkFileLeaf]),
+                    },
+                )),
+            },
+        )
+    };
+    let has_collection = ItemPredicate::Exists {
+        relation: IN_COLLECTION_RELATION.into(),
+        direction: ItemRelationDirection::Incoming,
+        edge_predicate: ItemEdgePredicate::default(),
+        target_predicate: Box::new(ItemPredicate::default()),
+    };
+    node(
+        &format!("{provider}:channel_branch"),
+        Operation::Branch {
+            directories: false,
+            branches: vec![
+                Branch {
+                    id: "collections".into(),
+                    label: "collections".into(),
+                    predicate: has_collection,
+                    date_sources: Vec::new(),
+                    next: node(
+                        &format!("{provider}:collections"),
+                        Operation::Group {
+                            key: collection_group(),
+                            direction: ItemSortDirection::Asc,
+                            next: Box::new(day_files(&format!("{provider}:collection"))),
+                        },
+                    ),
+                },
+                Branch {
+                    id: "creators".into(),
+                    label: "creators".into(),
+                    predicate: ItemPredicate::default(),
+                    date_sources: Vec::new(),
+                    next: node(
+                        &format!("{provider}:creators"),
+                        Operation::OptionalLevel {
+                            key: creator_group(role),
+                            next: Box::new(day_files(&format!("{provider}:creator"))),
+                        },
+                    ),
+                },
+            ],
+        },
+    )
+}
+
 pub fn native() -> ViewDefinition {
     native_with_providers(&[])
 }
 
 pub fn native_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
     let mut branches = Vec::new();
+    let mut registered_predicates = Vec::new();
     for spec in providers {
         let provider = spec.id.as_str();
         let label = spec.effective_label().to_owned();
+        let role = spec.effective_creator_role();
         let next = match spec.layout {
             NativeViewLayout::CreatorWorks => node(
                 &format!("{provider}:creator"),
                 Operation::OptionalLevel {
-                    key: creator_group(spec.effective_creator_role()),
+                    key: creator_group(role),
                     next: Box::new(work_members(&format!("{provider}:works"), false)),
                 },
             ),
-            NativeViewLayout::SourceTree => {
-                let source = SourceTree {
-                    source: vec![
-                        step(
-                            ARTIFACT_RELATION,
-                            ItemRelationDirection::Outgoing,
-                            ItemEdgePredicate::default(),
-                        ),
-                        step(
-                            "file-store:source_artifact",
-                            ItemRelationDirection::Incoming,
-                            ItemEdgePredicate::default(),
-                        ),
-                    ],
-                    namespace_relation: "file-store:source_view".into(),
-                    path_relation: "file-store:source_path".into(),
-                    file_relation: "file-store:path_blob".into(),
-                    path: vec![SOURCE_REL_PATH.into()],
-                    component_path: vec![SOURCE_DIR_COMPONENTS.into()],
-                    max_depth: 256,
-                };
-                node(
-                    &format!("{provider}:sources"),
-                    Operation::PreserveSourceTree {
-                        source,
-                        name: template(vec![NameToken::OriginalName]),
+            NativeViewLayout::CreatorMediaHybrid => creator_media_hybrid_node(provider, role),
+            NativeViewLayout::CreatorFlat => node(
+                &format!("{provider}:creator"),
+                Operation::OptionalLevel {
+                    key: creator_group(role),
+                    next: Box::new(node(
+                        &format!("{provider}:files"),
+                        Operation::ExpandWork {
+                            policy: primary_representations(),
+                            name: template(vec![NameToken::Publication, NameToken::WorkFileLeaf]),
+                        },
+                    )),
+                },
+            ),
+            NativeViewLayout::ChannelDateFlat => channel_date_flat_node(provider, role),
+            NativeViewLayout::YearFlat => node(
+                &format!("{provider}:years"),
+                Operation::Group {
+                    key: Grouping::Calendar {
+                        granularity: DateGranularity::Year,
                     },
-                )
-            }
+                    direction: ItemSortDirection::Desc,
+                    next: Box::new(node(
+                        &format!("{provider}:files"),
+                        Operation::ExpandWork {
+                            policy: primary_representations(),
+                            name: template(vec![NameToken::Publication, NameToken::WorkFileLeaf]),
+                        },
+                    )),
+                },
+            ),
+            NativeViewLayout::SourceTree => source_tree_node(provider),
             NativeViewLayout::FlatWorks => work_members(&format!("{provider}:works"), false),
         };
+        let predicate = property(SOURCE_PROVIDER, provider);
+        registered_predicates.push(predicate.clone());
         branches.push(Branch {
             id: provider.into(),
             label,
-            predicate: property(SOURCE_PROVIDER, provider),
+            predicate,
             date_sources: vec![provider_dates(provider)],
             next,
         });
     }
-    let other_predicate = if providers.is_empty() {
-        ItemPredicate::default()
-    } else {
-        ItemPredicate::Not {
-            predicate: Box::new(ItemPredicate::Or {
-                predicates: providers
-                    .iter()
-                    .map(|spec| property(SOURCE_PROVIDER, &spec.id))
-                    .collect(),
-            }),
-        }
-    };
-    // Registered provider branches are disjoint by construction.
+    // Built-in `local` branch uses SourceTree over `trove:source_location`.
+    let local_predicate = property(SOURCE_PROVIDER, "local");
+    registered_predicates.push(local_predicate.clone());
     branches.push(Branch {
-        id: "other".into(),
-        label: "other".into(),
-        date_sources: Vec::new(),
-        predicate: other_predicate,
-        next: work_members("native:other:works", false),
+        id: "local".into(),
+        label: "local".into(),
+        predicate: local_predicate,
+        date_sources: vec![provider_dates("local")],
+        next: source_tree_node("local"),
     });
-    definition(
+
+    // Registered providers + `local` are fixed directories; any unknown
+    // `trove:source_provider` auto-groups into its own top-level directory
+    // instead of dumping into an `other` catch-all.
+    let mut view = definition(
         NATIVE_VIEW,
         providers.to_vec(),
         node(
-            "native:providers",
+            "native:root",
             Operation::Branch {
-                branches,
-                directories: true,
+                directories: false,
+                branches: vec![
+                    Branch {
+                        id: "registered".into(),
+                        label: "registered".into(),
+                        predicate: plan::predicate_or(registered_predicates),
+                        date_sources: Vec::new(),
+                        next: node(
+                            "native:providers",
+                            Operation::Branch {
+                                branches,
+                                directories: true,
+                            },
+                        ),
+                    },
+                    Branch {
+                        id: "unregistered".into(),
+                        label: "unregistered".into(),
+                        predicate: ItemPredicate::default(),
+                        date_sources: Vec::new(),
+                        next: node(
+                            "native:unknown_providers",
+                            Operation::Group {
+                                key: Grouping::Property {
+                                    source: DateSourceSelector::Unit,
+                                    path: vec![SOURCE_PROVIDER.into()],
+                                },
+                                direction: ItemSortDirection::Asc,
+                                next: Box::new(work_members("native:unknown:works", false)),
+                            },
+                        ),
+                    },
+                ],
             },
         ),
-    )
+    );
+    view.dates = native_dates();
+    view
 }
 
 pub fn date_type() -> ViewDefinition {
@@ -636,12 +905,13 @@ pub fn date_type() -> ViewDefinition {
 fn date_type_query_ref() -> QueryRef {
     QueryRef {
         id: "trove:visible_date_members".into(),
-        version: 3,
+        version: 4,
     }
 }
 
 /// An optional caller predicate selects the Works eligible for this saved view.
-/// The result still consists of dated media members, each with its own binding.
+/// The result consists of all dated media members with an eligible binding
+/// (no historical date cutoff).
 pub fn date_type_query(
     identity: QueryRef,
     works: ItemPredicate,
@@ -664,45 +934,7 @@ pub(super) fn date_type_predicate(
         edge_predicate: step.edge_predicate,
         target_predicate: Box::new(step.target_predicate),
     };
-    Ok(plan::predicate_and(
-        plan::predicate_and(exists(work), exists(binding)),
-        date_type_minimum(),
-    ))
-}
-
-fn date_type_minimum() -> ItemPredicate {
-    let cutoff = crate::library::catalog::normalize::civil_day(2026, 6, 1).expect("date cutoff");
-    let imported = TimeField::LatestImport;
-    let at_least = |property: &str, value| {
-        ItemFilter {
-            types: Vec::new(),
-            properties: vec![ItemPropertyFilter {
-                path: vec![property.into()],
-                operator: ItemPropertyOperator::Gte,
-                value: ItemScalar::Integer(value),
-            }],
-        }
-        .into()
-    };
-    let missing = |property: &str| ItemPredicate::Not {
-        predicate: Box::new(date_layout::present(property)),
-    };
-    // Match the browse field's precedence before grouping. The Shanghai
-    // boundary is midnight UTC+08:00 on the supported cut-off date.
-    let minimum_ms = cutoff * 86_400_000 - 8 * 3_600_000;
-    plan::predicate_or(vec![
-        at_least(date_layout::HISTORICAL_IMPORT_DAY, cutoff),
-        plan::predicate_and(
-            missing(date_layout::HISTORICAL_IMPORT_DAY),
-            plan::predicate_or(vec![
-                at_least(imported.property(), minimum_ms),
-                plan::predicate_and(
-                    missing(imported.property()),
-                    at_least(imported.civil_property(), cutoff),
-                ),
-            ]),
-        ),
-    ])
+    Ok(plan::predicate_and(exists(work), exists(binding)))
 }
 
 pub(super) fn date_type_work(predicate: ItemPredicate) -> DateRelationStep {
@@ -722,26 +954,27 @@ pub(super) fn date_type_work(predicate: ItemPredicate) -> DateRelationStep {
     step
 }
 
-fn date_type_files(id: &str, tokens: Vec<NameToken>) -> Node {
+fn date_type_files(id: &str, name: NameTemplate) -> Node {
     node(
         id,
         Operation::Representations {
             policy: BindingPolicy::DateType,
-            name: template(tokens),
+            name,
         },
     )
 }
 
-fn scalar_group(id: &str, property: &str, next: Node) -> Node {
+fn date_type_flat_files(id: &str, name: NameTemplate) -> Node {
+    let policy = primary_representations();
     node(
         id,
-        Operation::Group {
-            key: Grouping::Property {
-                source: DateSourceSelector::Unit,
-                path: vec![property.into()],
+        Operation::Representations {
+            policy: BindingPolicy::Roles {
+                relation: FILE_RELATION.into(),
+                roles: policy.roles,
+                order: policy.order,
             },
-            direction: ItemSortDirection::Asc,
-            next: Box::new(next),
+            name,
         },
     )
 }
@@ -752,38 +985,71 @@ fn date_creator_branches(providers: &[ProviderViewSpec], type_group: &str) -> Ve
         .filter_map(|spec| {
             let threshold = spec.date_creator_split_at?;
             let id = format!("date_type:{type_group}:{}:creator", spec.id);
-            let files = |leaf, layout| {
-                date_type_files(
-                    &format!("{id}:{leaf}"),
-                    vec![NameToken::DateLeaf { layout }],
-                )
+            let role = spec.effective_creator_role();
+            let creator_step = step(
+                AUTHORED_RELATION,
+                ItemRelationDirection::Incoming,
+                ItemFilter {
+                    types: Vec::new(),
+                    properties: vec![eq(ROLE_PROPERTY, role)],
+                }
+                .into(),
+            );
+            let work_step = date_type_work(ItemPredicate::default());
+            // `date_type_predicate` already guarantees a live `trove:work` parent;
+            // keeping `target_predicate` flat avoids exceeding Weft's depth-8 budget
+            // when downstream branches negate this arm.
+            let has_creator = ItemPredicate::Exists {
+                relation: work_step.relation.clone(),
+                direction: work_step.direction,
+                edge_predicate: work_step.edge_predicate.clone(),
+                target_predicate: Box::new(ItemPredicate::Exists {
+                    relation: creator_step.relation.clone(),
+                    direction: creator_step.direction,
+                    edge_predicate: creator_step.edge_predicate.clone(),
+                    target_predicate: Box::new(ItemPredicate::default()),
+                }),
             };
-            let node = scalar_group(
+            let tree = node(
                 &id,
-                date_layout::CREATOR,
-                node(
-                    &format!("{id}:adapt"),
-                    Operation::Adaptive {
-                        threshold,
-                        count_unit: ResultUnit::Artifact,
-                        flat: Box::new(files("flat", date_layout::DateLeaf::CreatorFlat)),
-                        split: Box::new(scalar_group(
-                            &format!("{id}:assets"),
-                            date_layout::ASSET,
-                            files("split", date_layout::DateLeaf::CreatorPage),
-                        )),
+                Operation::Group {
+                    key: Grouping::Relation {
+                        steps: vec![work_step.clone(), creator_step],
                     },
-                ),
+                    direction: ItemSortDirection::Asc,
+                    next: Box::new(node(
+                        &format!("{id}:adapt"),
+                        Operation::Adaptive {
+                            threshold,
+                            count_unit: ResultUnit::Artifact,
+                            flat: Box::new(date_type_flat_files(
+                                &format!("{id}:flat"),
+                                date_layout::flat_template(),
+                            )),
+                            split: Box::new(node(
+                                &format!("{id}:works"),
+                                Operation::Group {
+                                    key: Grouping::NamedRelation {
+                                        steps: vec![work_step],
+                                        name: date_layout::work_template(),
+                                    },
+                                    direction: ItemSortDirection::Asc,
+                                    next: Box::new(date_type_files(
+                                        &format!("{id}:work:files"),
+                                        template(vec![NameToken::WorkLeaf]),
+                                    )),
+                                },
+                            )),
+                        },
+                    )),
+                },
             );
             Some(Branch {
                 id: format!("creator-{}", spec.id),
                 label: spec.effective_label().into(),
-                predicate: plan::predicate_and(
-                    property(SOURCE_PROVIDER, &spec.id),
-                    date_layout::present(date_layout::CREATOR),
-                ),
+                predicate: plan::predicate_and(property(SOURCE_PROVIDER, &spec.id), has_creator),
                 date_sources: Vec::new(),
-                next: node,
+                next: tree,
             })
         })
         .collect()
@@ -795,97 +1061,9 @@ fn flat_files(type_group: &str, id: &str, predicate: ItemPredicate) -> Branch {
         label: id.into(),
         predicate,
         date_sources: Vec::new(),
-        next: date_type_files(
+        next: date_type_flat_files(
             &format!("date_type:{type_group}:{id}"),
-            vec![NameToken::DateLeaf {
-                layout: date_layout::DateLeaf::FlatFile,
-            }],
-        ),
-    }
-}
-
-fn historical_video_branches(providers: &[ProviderViewSpec]) -> Vec<Branch> {
-    let sources = providers
-        .iter()
-        .filter(|spec| spec.date_fold_historical_video)
-        .map(|spec| property(SOURCE_PROVIDER, &spec.id))
-        .collect::<Vec<_>>();
-    let leaf_present = date_layout::present(date_layout::DateLeaf::HistoricalVideo.property());
-    let leaf = |id| {
-        date_type_files(
-            id,
-            vec![NameToken::DateLeaf {
-                layout: date_layout::DateLeaf::HistoricalVideo,
-            }],
-        )
-    };
-    let mut branches = vec![Branch {
-        id: "historical-folded".into(),
-        label: "historical-folded".into(),
-        predicate: plan::predicate_and(
-            leaf_present.clone(),
-            date_layout::present(date_layout::HISTORICAL_VIDEO_CHANNEL),
-        ),
-        date_sources: Vec::new(),
-        next: scalar_group(
-            "date_type:video:historical:source",
-            SOURCE_PROVIDER,
-            scalar_group(
-                "date_type:video:historical:channel",
-                date_layout::HISTORICAL_VIDEO_CHANNEL,
-                node(
-                    "date_type:video:historical:item",
-                    Operation::OptionalLevel {
-                        key: Grouping::Property {
-                            source: DateSourceSelector::Unit,
-                            path: vec![date_layout::ASSET.into()],
-                        },
-                        next: Box::new(leaf("date_type:video:historical:channel:files")),
-                    },
-                ),
-            ),
-        ),
-    }];
-    if !sources.is_empty() {
-        branches.push(Branch {
-            id: "historical-flat".into(),
-            label: "historical-flat".into(),
-            predicate: plan::predicate_and(leaf_present, plan::predicate_or(sources)),
-            date_sources: Vec::new(),
-            next: leaf("date_type:video:historical:flat:files"),
-        });
-    }
-    branches
-}
-
-fn historical_other_branch() -> Branch {
-    Branch {
-        id: "historical-other".into(),
-        label: "historical-other".into(),
-        predicate: date_layout::present(date_layout::HISTORICAL_OTHER_COLLECTION),
-        date_sources: Vec::new(),
-        next: scalar_group(
-            "date_type:other:historical:source",
-            SOURCE_PROVIDER,
-            scalar_group(
-                "date_type:other:historical:collection",
-                date_layout::HISTORICAL_OTHER_COLLECTION,
-                node(
-                    "date_type:other:historical:work",
-                    Operation::OptionalLevel {
-                        key: Grouping::Property {
-                            source: DateSourceSelector::Unit,
-                            path: vec![date_layout::HISTORICAL_OTHER_WORK.into()],
-                        },
-                        next: Box::new(date_type_files(
-                            "date_type:other:historical:files",
-                            vec![NameToken::DateLeaf {
-                                layout: date_layout::DateLeaf::FlatFile,
-                            }],
-                        )),
-                    },
-                ),
-            ),
+            date_layout::flat_template(),
         ),
     }
 }
@@ -896,131 +1074,59 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
         .filter(|spec| spec.group_as_work_in_date_type && !spec.date_keep_videos_flat)
         .map(|spec| property(SOURCE_PROVIDER, &spec.id))
         .collect::<Vec<_>>();
-    let mut video_policies = Vec::new();
-    if !grouped_videos.is_empty() {
-        video_policies.push(ItemPredicate::Not {
-            predicate: Box::new(plan::predicate_or(grouped_videos)),
-        });
-        video_policies.push(date_layout::historical_flat());
-        video_policies.push(plan::predicate_and(
-            date_layout::present(date_layout::DateLeaf::HistoricalVideo.property()),
-            date_layout::present(date_layout::HISTORICAL_VIDEO_CHANNEL),
-        ));
-    }
-    let adaptive_video = providers
-        .iter()
-        .filter(|spec| {
-            spec.group_as_work_in_date_type
-                && !spec.date_keep_videos_flat
-                && spec.date_creator_split_at.is_some()
-        })
-        .map(|spec| property(SOURCE_PROVIDER, &spec.id))
-        .collect::<Vec<_>>();
-    if !adaptive_video.is_empty() {
-        video_policies.push(plan::predicate_and(
-            plan::predicate_or(adaptive_video),
-            date_layout::present(date_layout::CREATOR),
-        ));
-    }
-    let video = if video_policies.is_empty() {
+    let video = if grouped_videos.is_empty() {
         property(MEDIA_KIND, "video")
     } else {
         plan::predicate_and(
             property(MEDIA_KIND, "video"),
-            plan::predicate_or(video_policies),
+            ItemPredicate::Not {
+                predicate: Box::new(plan::predicate_or(grouped_videos)),
+            },
         )
     };
-    let work = plan::predicate_or(
-        providers
-            .iter()
-            .filter(|spec| spec.group_as_work_in_date_type)
-            .map(|spec| {
-                let mut predicate = property(SOURCE_PROVIDER, &spec.id);
-                if spec.date_keep_videos_flat {
-                    predicate = plan::predicate_and(
-                        predicate,
-                        ItemPredicate::Not {
-                            predicate: Box::new(property(MEDIA_KIND, "video")),
-                        },
-                    );
-                }
-                if spec.date_creator_split_at.is_some() {
-                    predicate = plan::predicate_and(
-                        predicate,
-                        ItemPredicate::Not {
-                            predicate: Box::new(date_layout::present(date_layout::CREATOR)),
-                        },
-                    );
-                }
-                predicate
-            })
-            .collect(),
-    );
-    let mut other_branches = vec![historical_other_branch()];
-    let groups_works = providers.iter().any(|spec| spec.group_as_work_in_date_type);
-    if groups_works {
-        other_branches.push(flat_files(
-            "other",
-            "historical-flat",
-            date_layout::historical_flat(),
-        ));
-    }
-    other_branches.extend(date_creator_branches(providers, "other"));
-    if groups_works {
+    let work_predicates = providers
+        .iter()
+        .filter(|spec| spec.group_as_work_in_date_type)
+        .map(|spec| {
+            let mut predicate = property(SOURCE_PROVIDER, &spec.id);
+            if spec.date_keep_videos_flat {
+                predicate = plan::predicate_and(
+                    predicate,
+                    ItemPredicate::Not {
+                        predicate: Box::new(property(MEDIA_KIND, "video")),
+                    },
+                );
+            }
+            predicate
+        })
+        .collect::<Vec<_>>();
+
+    let mut other_branches = date_creator_branches(providers, "other");
+    if !work_predicates.is_empty() {
         other_branches.push(Branch {
             id: "work".into(),
             date_sources: Vec::new(),
             label: "works".into(),
-            predicate: work,
+            predicate: plan::predicate_or(work_predicates),
             next: node(
-                "date_type:work_layouts",
-                Operation::Branch {
-                    directories: false,
-                    branches: vec![
-                        Branch {
-                            id: "assigned".into(),
-                            date_sources: Vec::new(),
-                            label: "assigned".into(),
-                            predicate: date_layout::present(date_layout::WORK_FOLDER),
-                            next: scalar_group(
-                                "date_type:assigned_works",
-                                date_layout::WORK_FOLDER,
-                                date_type_files(
-                                    "date_type:assigned_work:files",
-                                    vec![NameToken::DateLeaf {
-                                        layout: date_layout::DateLeaf::WorkFile,
-                                    }],
-                                ),
-                            ),
-                        },
-                        Branch {
-                            id: "by-work".into(),
-                            date_sources: Vec::new(),
-                            label: "by-work".into(),
-                            predicate: ItemPredicate::default(),
-                            next: node(
-                                "date_type:works",
-                                Operation::Group {
-                                    key: Grouping::NamedRelation {
-                                        steps: vec![date_type_work(ItemPredicate::default())],
-                                        name: date_layout::work_template(),
-                                    },
-                                    direction: ItemSortDirection::Asc,
-                                    next: Box::new(date_type_files(
-                                        "date_type:work:files",
-                                        vec![NameToken::WorkLeaf],
-                                    )),
-                                },
-                            ),
-                        },
-                    ],
+                "date_type:works",
+                Operation::Group {
+                    key: Grouping::NamedRelation {
+                        steps: vec![date_type_work(ItemPredicate::default())],
+                        name: date_layout::work_template(),
+                    },
+                    direction: ItemSortDirection::Asc,
+                    next: Box::new(date_type_files(
+                        "date_type:work:files",
+                        template(vec![NameToken::WorkLeaf]),
+                    )),
                 },
             ),
         });
     }
     other_branches.push(flat_files("other", "files", ItemPredicate::default()));
-    let mut video_branches = historical_video_branches(providers);
-    video_branches.extend(date_creator_branches(providers, "video"));
+
+    let mut video_branches = date_creator_branches(providers, "video");
     video_branches.push(flat_files("video", "files", ItemPredicate::default()));
     let video_files = node(
         "date_type:video:policy",
@@ -1029,22 +1135,12 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
             directories: false,
         },
     );
-    // Retain the settings used to render names and reconstruct the daily tree.
-    // Only the creator branch uses a provider's label in the date layout.
-    let date_specs = providers
-        .iter()
-        .cloned()
-        .map(|mut spec| {
-            spec.layout = NativeViewLayout::FlatWorks;
-            if spec.date_creator_split_at.is_none() {
-                spec.label.clear();
-            }
-            spec
-        })
-        .collect();
+
+    // Keep full ProviderViewSpec (including `layout`) so dynamic `{code}.{scope}`
+    // scope selection knows each provider's declared layout semantics.
     let mut view = definition(
         DATE_TYPE_VIEW,
-        date_specs,
+        providers.to_vec(),
         node(
             "date_type:days",
             Operation::Group {
@@ -1086,13 +1182,8 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
     view.identity.version = DATE_TYPE_VIEW_VERSION;
     view.query = date_type_query_ref();
     view.dates.fields = vec![
-        DateField {
-            name: "historical_import_day".into(),
-            source: DateSourceSelector::Unit,
-            instant_path: None,
-            civil_path: Some(vec![date_layout::HISTORICAL_IMPORT_DAY.into()]),
-        },
         field(TimeField::LatestImport, DateSourceSelector::Unit),
+        field(TimeField::FirstImport, DateSourceSelector::Unit),
     ];
     view
 }
@@ -1144,6 +1235,16 @@ fn work_members(id: &str, code_creator: bool) -> Node {
             },
         },
     )
+}
+
+pub fn collection_group() -> Grouping {
+    Grouping::Relation {
+        steps: vec![step(
+            IN_COLLECTION_RELATION,
+            ItemRelationDirection::Incoming,
+            ItemEdgePredicate::default(),
+        )],
+    }
 }
 
 pub fn creator_group(role: &str) -> Grouping {

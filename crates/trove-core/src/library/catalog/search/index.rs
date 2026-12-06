@@ -16,7 +16,7 @@ use weft_storage::{
     },
 };
 
-pub(super) const FORMAT: i32 = 4;
+pub(super) const FORMAT: i32 = 5;
 const STATE: &str = "trove_search_watermark";
 const DOCUMENT: &str = "trove_search_document";
 const POSTING: &str = "trove_search_posting";
@@ -36,6 +36,7 @@ pub(super) struct State {
     format: i32,
     incarnation: String,
     pub version: ItemReadVersion,
+    body_cursor: Option<ItemBodyChangeCursor>,
     /// A durable scan cursor or the finished-scan marker during catch-up.
     /// None is a complete, visible generation.
     building_after: Option<String>,
@@ -121,6 +122,8 @@ async fn create_layout(db: &DatabaseTransaction) -> Result<(), ConnectError> {
             .col(ColumnDef::new("incarnation").string().not_null())
             .col(ColumnDef::new("epoch").string().not_null())
             .col(ColumnDef::new("change_head").big_integer().not_null())
+            .col(ColumnDef::new("body_epoch").text())
+            .col(ColumnDef::new("body_position").big_integer())
             .col(ColumnDef::new("building_after").text())
             .to_owned(),
         Table::create()
@@ -195,6 +198,8 @@ pub(super) async fn validate_layout(store: &Store) -> Result<(), ConnectError> {
                 "incarnation",
                 "epoch",
                 "change_head",
+                "body_epoch",
+                "body_position",
                 "building_after",
             ][..],
         ),
@@ -240,6 +245,20 @@ pub(super) async fn validate_layout(store: &Store) -> Result<(), ConnectError> {
 async fn ensure_local_layout(store: &Store) -> Result<(), ConnectError> {
     let conn = store.connection();
     if conn.get_database_backend() == DbBackend::Sqlite {
+        let shape = Query::select()
+            .columns([
+                "workspace",
+                "format",
+                "incarnation",
+                "epoch",
+                "change_head",
+                "body_epoch",
+                "body_position",
+                "building_after",
+            ])
+            .from(STATE)
+            .limit(0)
+            .to_owned();
         let stmt = Query::select()
             .expr(1)
             .from("sqlite_schema")
@@ -257,7 +276,15 @@ async fn ensure_local_layout(store: &Store) -> Result<(), ConnectError> {
                     ),
             )
             .to_owned();
-        if db!(conn.query_all(&stmt)).map_err(database_error)?.len() != 3 {
+        let tables_ok = db!(conn.query_all(&stmt)).map_err(database_error)?.len() == 3;
+        let shape_ok = tables_ok && db!(conn.query_all(&shape)).is_ok();
+        if !shape_ok {
+            if tables_ok {
+                for table in [LITERAL, POSTING, DEPENDENCY, DOCUMENT, STATE] {
+                    let drop = Table::drop().table(table).if_exists().to_owned();
+                    db!(conn.execute(&drop)).map_err(database_error)?;
+                }
+            }
             provision(store).await?;
         }
     }
@@ -276,6 +303,16 @@ fn state_from_row(row: QueryResult) -> Result<State, ConnectError> {
     let head = row
         .try_get::<i64>("", "change_head")
         .map_err(database_error)?;
+    let body_epoch: Option<String> = row.try_get("", "body_epoch").map_err(database_error)?;
+    let body_position: Option<i64> = row.try_get("", "body_position").map_err(database_error)?;
+    let body_cursor = match (body_epoch, body_position) {
+        (Some(epoch), Some(pos)) => Some(ItemBodyChangeCursor {
+            epoch,
+            position: pos.try_into().map_err(|_| schema_error())?,
+        }),
+        (None, None) => None,
+        _ => return Err(schema_error()),
+    };
     Ok(State {
         format: row.try_get("", "format").map_err(database_error)?,
         incarnation: row.try_get("", "incarnation").map_err(database_error)?,
@@ -283,6 +320,7 @@ fn state_from_row(row: QueryResult) -> Result<State, ConnectError> {
             epoch: row.try_get("", "epoch").map_err(database_error)?,
             change_head: head.try_into().map_err(|_| schema_error())?,
         },
+        body_cursor,
         building_after: row.try_get("", "building_after").map_err(database_error)?,
     })
 }
@@ -297,6 +335,8 @@ pub(super) async fn state(
             "incarnation",
             "epoch",
             "change_head",
+            "body_epoch",
+            "body_position",
             "building_after",
         ])
         .from(STATE)
@@ -309,14 +349,23 @@ pub(super) async fn state(
 }
 
 fn conditional(space: &ItemSpaceKey, state: &State) -> Cond {
-    Cond::all()
+    let mut cond = Cond::all()
         .add(Expr::col("workspace").eq(&space.workspace_id))
         .add(Expr::col("incarnation").eq(&state.incarnation))
         .add(Expr::col("change_head").eq(state.version.change_head as i64))
         .add(match &state.building_after {
             Some(after) => Expr::col("building_after").eq(after),
             None => Expr::col("building_after").is_null(),
-        })
+        });
+    cond = match &state.body_cursor {
+        Some(cursor) => cond
+            .add(Expr::col("body_epoch").eq(&cursor.epoch))
+            .add(Expr::col("body_position").eq(cursor.position as i64)),
+        None => cond
+            .add(Expr::col("body_epoch").is_null())
+            .add(Expr::col("body_position").is_null()),
+    };
+    cond
 }
 
 async fn update_state(
@@ -325,11 +374,15 @@ async fn update_state(
     current: Option<&State>,
     next: &State,
 ) -> Result<(), ConnectError> {
+    let body_epoch = next.body_cursor.as_ref().map(|c| c.epoch.clone());
+    let body_position = next.body_cursor.as_ref().map(|c| c.position as i64);
     let values = [
         ("format", Value::from(next.format)),
         ("incarnation", Value::from(next.incarnation.clone())),
         ("epoch", Value::from(next.version.epoch.clone())),
         ("change_head", Value::from(next.version.change_head as i64)),
+        ("body_epoch", Value::from(body_epoch)),
+        ("body_position", Value::from(body_position)),
         ("building_after", Value::from(next.building_after.clone())),
     ];
     let affected = if let Some(current) = current {
@@ -416,7 +469,7 @@ async fn insert(
         for (term, priority) in document.literal_priorities() {
             literals.push([workspace(), term.into(), owner(), priority.into()]);
         }
-        for id in document.dependencies().collect::<BTreeSet<_>>() {
+        for id in document.index_dependencies().collect::<BTreeSet<_>>() {
             dependencies.push([workspace(), id.clone().into(), owner()]);
         }
         let body = serde_json::to_vec(&document).map_err(|_| schema_error())?;
@@ -512,6 +565,7 @@ async fn begin_rebuild(
         format: FORMAT,
         incarnation: uuid::Uuid::now_v7().to_string(),
         version: latest,
+        body_cursor: None,
         building_after: Some(String::new()),
     };
     write(store, space, prior, &state, None, Vec::new()).await?;
@@ -580,6 +634,7 @@ pub(super) async fn synchronize(
             format: FORMAT,
             version: latest,
             incarnation: String::new(),
+            body_cursor: None,
             building_after: None,
         });
     }
@@ -599,14 +654,69 @@ pub(super) async fn synchronize(
         return continue_rebuild(store, space, &latest, prior).await;
     }
     if prior.version == latest {
-        if prior.ready() {
-            return Ok(prior);
+        let body_changes = store
+            .item_body_changes(space, prior.body_cursor.as_ref(), INPUT_BATCH as u32)
+            .await
+            .map_err(item_error)?;
+        if body_changes.reset && prior.body_cursor.is_some() {
+            return begin_rebuild(store, space, latest, Some(&prior)).await;
+        }
+        if body_changes.entries.is_empty() && !body_changes.has_more {
+            if prior.ready() && prior.body_cursor.as_ref() == Some(&body_changes.through) {
+                return Ok(prior);
+            }
+            let next = State {
+                body_cursor: Some(body_changes.through),
+                building_after: None,
+                ..prior.clone()
+            };
+            write(store, space, Some(&prior), &next, Some(&[]), Vec::new()).await?;
+            return Ok(next);
+        }
+        let touched_bodies: BTreeSet<String> = body_changes
+            .entries
+            .into_iter()
+            .map(|entry| entry.key.item_id)
+            .collect();
+        let mut affected = dependents(store, space, &touched_bodies).await?;
+        affected
+            .extend(projection::affected_by_edges(store, space, &latest, &touched_bodies).await?);
+        let affected: Vec<_> = affected.into_iter().collect();
+        let mut documents = Vec::new();
+        for ids in affected.chunks(INPUT_BATCH) {
+            let query = ItemQuery {
+                scope: ItemQueryScope::All,
+                predicate: ItemPredicate::Ids { ids: ids.to_vec() },
+                order: Vec::new(),
+            };
+            let page = store
+                .item_query_checked(space, &latest, &query, "", INPUT_BATCH as u32)
+                .await
+                .map_err(item_error)?;
+            documents.extend(
+                projection::documents(
+                    store,
+                    space,
+                    &latest,
+                    page.entries.into_iter().map(|row| row.item).collect(),
+                )
+                .await?,
+            );
         }
         let next = State {
-            building_after: None,
+            body_cursor: Some(body_changes.through),
+            building_after: body_changes.has_more.then(|| FINISHED_SCAN.to_owned()),
             ..prior.clone()
         };
-        write(store, space, Some(&prior), &next, Some(&[]), Vec::new()).await?;
+        write(
+            store,
+            space,
+            Some(&prior),
+            &next,
+            Some(&affected),
+            documents,
+        )
+        .await?;
         return Ok(next);
     }
     let Some(changes) = store
@@ -622,6 +732,20 @@ pub(super) async fn synchronize(
     }
     let mut touched = delta.touched_item_ids;
     touched.extend(delta.edge_endpoint_ids);
+    let mut next_body_cursor = prior.body_cursor.clone();
+    let mut body_has_more = false;
+    if changes.through == latest {
+        let body_changes = store
+            .item_body_changes(space, prior.body_cursor.as_ref(), INPUT_BATCH as u32)
+            .await
+            .map_err(item_error)?;
+        if body_changes.reset && prior.body_cursor.is_some() {
+            return begin_rebuild(store, space, latest, Some(&prior)).await;
+        }
+        touched.extend(body_changes.entries.into_iter().map(|e| e.key.item_id));
+        next_body_cursor = Some(body_changes.through);
+        body_has_more = body_changes.has_more;
+    }
     let mut affected = dependents(store, space, &touched).await?;
     affected.extend(projection::affected_by_edges(store, space, &latest, &touched).await?);
     let affected: Vec<_> = affected.into_iter().collect();
@@ -647,10 +771,12 @@ pub(super) async fn synchronize(
         );
     }
     // Documents come from the checked live graph. Publish the generation only
-    // after every change through that graph version has been covered.
+    // after every change through that graph version and body cursor has been covered.
     let next = State {
-        building_after: (changes.through != latest).then(|| FINISHED_SCAN.to_owned()),
+        building_after: (changes.through != latest || body_has_more)
+            .then(|| FINISHED_SCAN.to_owned()),
         version: changes.through,
+        body_cursor: next_body_cursor,
         ..prior.clone()
     };
     write(

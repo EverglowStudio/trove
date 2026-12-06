@@ -1,10 +1,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-use trove_core::library::{
-    Library,
-    catalog::*,
-    views::date_layout::{HISTORICAL_IMPORT_DAY, HISTORICAL_IMPORT_ORIGIN},
-};
+use trove_core::library::{Library, catalog::*};
 use weft_core::{
     ErrorCode,
     client::Client,
@@ -90,10 +86,10 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
     let library = Library::new(client.clone(), "catalog-test");
     let catalog = library.catalog();
     let initialized = catalog.initialize().await.unwrap();
-    // The receipt preserves the base Catalog schema IDs. Its state also
-    // includes the directory, subscription and date schema declarations.
-    assert_eq!(initialized.created_items.len(), 52);
-    assert_eq!(initialized.state.item_count, 65);
+    // The receipt preserves the base Catalog v3 schema IDs. Its state also
+    // includes the directory and subscription schema declarations.
+    assert_eq!(initialized.created_items.len(), 80);
+    assert_eq!(initialized.state.item_count, 84);
     let registered_types = library
         .query(
             query(ItemQueryScope::All, TYPE_SCHEMA_TYPE),
@@ -102,7 +98,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         )
         .await
         .unwrap();
-    assert_eq!(registered_types.entries.len(), 8);
+    assert_eq!(registered_types.entries.len(), 13);
     assert!(!registered_types.has_more);
     let mut type_names = std::collections::BTreeSet::new();
     for entry in registered_types.entries {
@@ -118,8 +114,13 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             PERSON_TYPE,
             PUBLIC_IDENTITY_TYPE,
             AUTHOR_TYPE,
+            COLLECTION_TYPE,
             SUBSCRIPTION_TYPE,
             WORK_TYPE,
+            WORK_BODY_TYPE,
+            ARTIFACT_TYPE,
+            FILE_TYPE,
+            SOURCE_LOCATION_TYPE,
             TAG_TYPE,
             DIRECTORY_TYPE
         ]
@@ -136,17 +137,6 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         .await
         .unwrap();
     assert!(!registered_properties.has_more);
-    let date_properties = [
-        ("trove:date_name_claim", ItemSchemaValueType::String),
-        ("trove:date_assigned_leaf", ItemSchemaValueType::String),
-        ("trove:date_work_folder_claim", ItemSchemaValueType::String),
-        ("trove:date_work_owner", ItemSchemaValueType::String),
-        ("trove:date_work_folder", ItemSchemaValueType::String),
-        ("trove:date_flat_alias_claim", ItemSchemaValueType::String),
-        ("trove:date_flat_alias_leaf", ItemSchemaValueType::String),
-        (HISTORICAL_IMPORT_DAY, ItemSchemaValueType::Integer),
-        (HISTORICAL_IMPORT_ORIGIN, ItemSchemaValueType::Object),
-    ];
     let mut property_names = std::collections::BTreeSet::new();
     for entry in registered_properties.entries {
         let item = library.get(entry.item.id).await.unwrap();
@@ -156,21 +146,22 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             definition.value_index,
             !matches!(
                 definition.name.as_str(),
-                facts::DATE_FACTS | SUBSCRIPTION_CONFIG_PROPERTY | HISTORICAL_IMPORT_ORIGIN
+                facts::DATE_FACTS
+                    | facts::EXT_PROPERTY
+                    | facts::SUMMARY_PROPERTY
+                    | facts::BODY_FORMAT_PROPERTY
+                    | facts::USER_NOTE_PROPERTY
+                    | SUBSCRIPTION_CONFIG_PROPERTY
             )
         );
-        if let Some((_, value_type)) = date_properties
-            .iter()
-            .find(|(name, _)| *name == definition.name)
-        {
-            assert_eq!(&definition.value_type, value_type);
-            assert_eq!(definition.cardinality, ItemSchemaCardinality::One);
-        }
         if definition.name == SUBSCRIPTION_CONFIG_PROPERTY {
             assert_eq!(definition.value_type, ItemSchemaValueType::Object);
             assert_eq!(definition.cardinality, ItemSchemaCardinality::One);
         }
-        if definition.name == facts::SOURCE_DIR_COMPONENTS {
+        if matches!(
+            definition.name.as_str(),
+            facts::SOURCE_DIR_COMPONENTS | facts::ALIASES_PROPERTY
+        ) {
             assert_eq!(definition.value_type, ItemSchemaValueType::String);
             assert_eq!(definition.cardinality, ItemSchemaCardinality::Many);
         }
@@ -189,6 +180,10 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             facts::PROVIDER_TAG_KEY,
             facts::SOURCE_PROVIDER,
             facts::SOURCE_KEY,
+            facts::SOURCE_URL,
+            facts::SOURCE_HOST,
+            facts::SOURCE_ROOT_ID,
+            facts::SOURCE_PARENT_DIR,
             facts::SOURCE_REL_PATH,
             facts::SOURCE_DIR_COMPONENTS,
             facts::MEDIA_KIND,
@@ -196,6 +191,19 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             facts::MEDIA_ROLE,
             facts::DISPLAY_UNIT_REF,
             facts::PAGE_ORDINAL,
+            facts::WIDTH,
+            facts::HEIGHT,
+            facts::DURATION_MS,
+            facts::RATING100,
+            facts::VARIANT_KEY,
+            facts::IS_PREFERRED,
+            facts::ALIASES_PROPERTY,
+            facts::IS_PAID,
+            facts::VISIBILITY,
+            facts::EXT_PROPERTY,
+            facts::SUMMARY_PROPERTY,
+            facts::BODY_FORMAT_PROPERTY,
+            facts::USER_NOTE_PROPERTY,
             facts::DATE_FACTS,
             facts::PRESENTATION_FACTS,
         ]
@@ -205,7 +213,6 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
                 .into_iter()
                 .flat_map(|field| [field.property(), field.civil_property()])
         )
-        .chain(date_properties.into_iter().map(|(name, _)| name))
         .map(str::to_owned)
         .collect()
     );
@@ -1289,7 +1296,7 @@ async fn presentation_name_index_projects_existing_items_and_binding_edges() {
     let library = Library::local(owner.clone(), "presentation-index");
     library
         .apply(
-            "trove:catalog:schema:v2".into(),
+            "trove:catalog:schema:v3".into(),
             None,
             schema().mutations().unwrap(),
         )
@@ -1364,7 +1371,7 @@ async fn presentation_name_index_projects_existing_items_and_binding_edges() {
     );
     let initialized = library.catalog().initialize().await.unwrap();
     assert!(initialized.receipt.applied && initialized.receipt.durable);
-    assert_eq!(initialized.created_items.len(), 52);
+    assert_eq!(initialized.created_items.len(), 80);
     let matches = library.query(query, String::new(), 2).await.unwrap();
     assert_eq!(matches.entries.len(), 1);
     assert_eq!(matches.entries[0].item.id, created.created_items["work"]);

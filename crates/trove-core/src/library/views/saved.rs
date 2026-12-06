@@ -54,40 +54,7 @@ impl<'a> SavedViews<'a> {
     pub async fn initialize(&self) -> Result<ItemMutationResult, ConnectError> {
         self.library
             .client
-            .item_apply(date_layout::schema().command(self.library.space())?)
-            .await?;
-        self.library
-            .client
-            .item_apply(date_layout::historical_other_schema().command(self.library.space())?)
-            .await?;
-        self.library
-            .client
-            .item_apply(date_layout::name_schema().command(self.library.space())?)
-            .await?;
-        self.initialize_historical_flat_aliases().await?;
-        self.initialize_historical_import_days().await?;
-        self.library
-            .client
             .item_apply(schema().command(self.library.space())?)
-            .await
-    }
-
-    /// Install the two indexed historical flat name properties independently.
-    pub async fn initialize_historical_flat_aliases(
-        &self,
-    ) -> Result<ItemMutationResult, ConnectError> {
-        self.library
-            .client
-            .item_apply(date_layout::flat_alias_schema().command(self.library.space())?)
-            .await
-    }
-
-    pub async fn initialize_historical_import_days(
-        &self,
-    ) -> Result<ItemMutationResult, ConnectError> {
-        self.library
-            .client
-            .item_apply(date_layout::historical_import_schema().command(self.library.space())?)
             .await
     }
 

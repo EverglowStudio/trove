@@ -1,5 +1,4 @@
-mod date_alias;
-mod historical_video;
+mod vnext_catalog;
 
 use serde::Serialize;
 use serde_json::json;
@@ -855,8 +854,8 @@ pub async fn run(database: &str, synthetic_works: u32) -> Report {
     let rebuild_ms = elapsed(started);
     assert_eq!(catalog.search(request("隐去目击")).await.unwrap(), before);
 
-    let alias = date_alias::Fixture::create(&owner).await;
-    alias.hide_and_verify(&owner).await;
+    let vnext = vnext_catalog::Fixture::create(&owner).await;
+    vnext.verify_and_hide(&owner).await;
     library
         .apply(
             "search-before-restart".into(),
@@ -870,8 +869,6 @@ pub async fn run(database: &str, synthetic_works: u32) -> Report {
         .unwrap();
     let scoped = Library::local(owner.clone(), scoped_paths::SPACE);
     let placements = scoped_paths::verify(&scoped).await;
-    let video = historical_video::Fixture::create(&owner).await;
-    let previous = video.verify_before_reopen(&owner).await;
     owner.close().await.unwrap();
     let started = Instant::now();
     #[cfg(not(target_arch = "wasm32"))]
@@ -896,8 +893,7 @@ pub async fn run(database: &str, synthetic_works: u32) -> Report {
     let scoped = Library::local(reopened.clone(), scoped_paths::SPACE);
     scoped_paths::verify_current(&scoped, &placements).await;
     let (indexed_documents, index_payload_bytes) = index_metrics(&reopened).await;
-    alias.restore_and_verify(&reopened).await;
-    video.verify_after_reopen(&reopened, &previous).await;
+    vnext.restore_and_verify(&reopened).await;
     let ranked = Library::local(reopened.clone(), "catalog-search-ranked-literals");
     verify_ranked_literals(&ranked).await;
     reopened.close().await.unwrap();
