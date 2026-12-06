@@ -18,7 +18,7 @@ use weft_core::items::DateSourceOwner;
 pub const NATIVE_VIEW: &str = "trove:native";
 pub const DATE_TYPE_VIEW: &str = "trove:date_type";
 pub const VIEW_VERSION: u32 = 1;
-const DATE_TYPE_VIEW_VERSION: u32 = 9;
+pub const DATE_TYPE_VIEW_VERSION: u32 = 9;
 pub const ARTIFACT_RELATION: &str = WORK_ARTIFACT_RELATION;
 pub const FILE_RELATION: &str = ARTIFACT_FILE_RELATION;
 pub const MAX_MANIFEST_PROVIDERS: usize = 64;

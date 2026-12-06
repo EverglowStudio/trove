@@ -619,3 +619,276 @@ async fn paging_lifecycle() {
     drop(library);
     owner.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn saved_preset_views_round_trip_25_providers_under_16kib_budget() {
+    boxed_fixture(preset_views_25_providers_fixture).await;
+}
+
+fn synthetic_provider_spec(index: usize) -> ProviderViewSpec {
+    let layouts = [
+        NativeViewLayout::CreatorWorks,
+        NativeViewLayout::CreatorMediaHybrid,
+        NativeViewLayout::CreatorFlat,
+        NativeViewLayout::ChannelDateFlat,
+        NativeViewLayout::YearFlat,
+        NativeViewLayout::SourceTree,
+        NativeViewLayout::FlatWorks,
+    ];
+    let layout = layouts[index % layouts.len()];
+    let id = format!("provider_{index:02}");
+    let label = format!("Provider {index:02}");
+    let short_code = Some(format!("p{index:02}"));
+    let creator_role = match layout {
+        NativeViewLayout::CreatorWorks
+        | NativeViewLayout::CreatorMediaHybrid
+        | NativeViewLayout::CreatorFlat
+        | NativeViewLayout::ChannelDateFlat => Some("creator".into()),
+        _ => None,
+    };
+    let group_as_work_in_date_type = matches!(
+        layout,
+        NativeViewLayout::CreatorWorks | NativeViewLayout::CreatorMediaHybrid
+    );
+    let date_keep_videos_flat = layout == NativeViewLayout::CreatorMediaHybrid;
+    let date_creator_split_at = (index < 3).then_some(25);
+    let date_source_label = index.is_multiple_of(3).then(|| DateSourceLabel {
+        code: Some(format!("p{index:02}")),
+        separator: Some(".".into()),
+        max_chars: 24,
+    });
+    ProviderViewSpec {
+        id,
+        label,
+        short_code,
+        layout,
+        creator_role,
+        group_as_work_in_date_type,
+        date_keep_videos_flat,
+        date_source_label,
+        date_creator_split_at,
+    }
+}
+
+async fn preset_views_25_providers_fixture() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("saved-presets.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let library = Library::new(Client::direct(owner.clone()), "saved-presets");
+    initialize(&library).await;
+    let saved = library.saved_views();
+
+    let providers: Vec<ProviderViewSpec> = (0..25).map(synthetic_provider_spec).collect();
+    let native_def = presets::native_with_providers(&providers);
+    let date_def = presets::date_type_with_providers(&providers);
+    let registry = presets::registry().unwrap();
+    let native_matching = registry.compile(&native_def.query).unwrap();
+    let date_matching = registry.compile(&date_def.query).unwrap();
+
+    // Confirm the expanded native tree would blow past the 16 KiB property cap
+    // without compact preset encoding.
+    let expanded_native_bytes = serde_json::to_vec(&serde_json::json!({
+        "definition": &native_def,
+        "matching": &native_matching,
+    }))
+    .unwrap()
+    .len();
+    assert!(
+        expanded_native_bytes > MAX_ITEM_PROPERTIES_BYTES,
+        "expected expanded 25-provider native definition to exceed 16 KiB, got {expanded_native_bytes}"
+    );
+
+    let native_id = saved
+        .create(
+            "create-native-25".into(),
+            None,
+            native_def.clone(),
+            native_matching.clone(),
+            true,
+        )
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+    let date_id = saved
+        .create(
+            "create-date-25".into(),
+            None,
+            date_def.clone(),
+            date_matching.clone(),
+            true,
+        )
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+
+    for (item_id, expected_preset, expected_version, expected_def, expected_matching) in [
+        (
+            &native_id,
+            "native",
+            presets::VIEW_VERSION,
+            &native_def,
+            &native_matching,
+        ),
+        (
+            &date_id,
+            "date_type",
+            presets::DATE_TYPE_VIEW_VERSION,
+            &date_def,
+            &date_matching,
+        ),
+    ] {
+        let raw = library.get(item_id.clone()).await.unwrap();
+        let stored_bytes = serde_json::to_vec(&raw.properties).unwrap().len();
+        assert!(
+            stored_bytes < MAX_ITEM_PROPERTIES_BYTES,
+            "stored {expected_preset} properties should stay well under 16 KiB, got {stored_bytes}"
+        );
+        let program = &raw.properties[PROGRAM_PROPERTY];
+        assert_eq!(program["preset"], expected_preset);
+        assert_eq!(program["version"], expected_version);
+        assert!(program.get("definition").is_none());
+
+        let loaded = saved.get(item_id.clone()).await.unwrap();
+        assert_eq!(loaded.definition, *expected_def);
+        assert_eq!(loaded.matching, *expected_matching);
+        assert!(loaded.enabled);
+
+        let opened = saved.open(item_id.clone()).await.unwrap();
+        let state = library.state().await.unwrap();
+        let live_plan = ViewPlan::new(expected_def.clone(), &registry, &state).unwrap();
+        assert_eq!(opened.definition, *expected_def);
+        assert_eq!(opened.matching, *expected_matching);
+        assert_eq!(opened.generation.plan, live_plan.generation.plan);
+    }
+
+    let listed = saved.list(String::new(), 128).await.unwrap();
+    assert_eq!(listed.entries.len(), 2);
+    assert!(
+        listed
+            .entries
+            .iter()
+            .any(|v| v.item_id == native_id && v.definition == native_def)
+    );
+    assert!(
+        listed
+            .entries
+            .iter()
+            .any(|v| v.item_id == date_id && v.definition == date_def)
+    );
+
+    // Replace with 26 providers (still compact) and verify plan digest updates cleanly.
+    let mut providers_26 = providers.clone();
+    providers_26.push(synthetic_provider_spec(25));
+    let native_26 = presets::native_with_providers(&providers_26);
+    let old_plan = saved.open(native_id.clone()).await.unwrap();
+    saved
+        .replace(
+            "replace-native-26".into(),
+            None,
+            SavedView {
+                item_id: native_id.clone(),
+                definition: native_26.clone(),
+                matching: native_matching.clone(),
+                enabled: false,
+            },
+        )
+        .await
+        .unwrap();
+    let replaced = saved.get(native_id.clone()).await.unwrap();
+    assert_eq!(replaced.definition, native_26);
+    assert!(!replaced.enabled);
+    let new_plan = saved.open(native_id.clone()).await.unwrap();
+    assert_ne!(new_plan.generation.plan, old_plan.generation.plan);
+    let live_26 = ViewPlan::new(
+        native_26.clone(),
+        &registry,
+        &library.state().await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(new_plan.generation.plan, live_26.generation.plan);
+
+    // Corrupt stored PresetProgram payloads and verify strict decode rejection + replace repair.
+    let raw_native = library.get(native_id.clone()).await.unwrap();
+    let valid_program = raw_native.properties[PROGRAM_PROPERTY].clone();
+
+    let mut wrong_version = valid_program.clone();
+    wrong_version["version"] = serde_json::json!(999);
+
+    let mut duplicate_provider = valid_program.clone();
+    let first = duplicate_provider["providers"][0].clone();
+    duplicate_provider["providers"]
+        .as_array_mut()
+        .unwrap()
+        .push(first);
+
+    let mut invalid_provider = valid_program.clone();
+    invalid_provider["providers"][0]["id"] = serde_json::json!("local");
+
+    let mut unknown_field = valid_program.clone();
+    unknown_field["extra"] = serde_json::json!(true);
+
+    let mut wrong_matching = valid_program.clone();
+    wrong_matching["matching"] = serde_json::to_value(&date_matching).unwrap();
+
+    for (idx, corrupt) in [
+        wrong_version,
+        duplicate_provider,
+        invalid_provider,
+        unknown_field,
+        wrong_matching,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        library
+            .apply(
+                format!("corrupt-preset-{idx}"),
+                None,
+                vec![ItemMutation::EditProperties {
+                    item: ItemRef::Id(native_id.clone()),
+                    mutations: vec![ItemPropertyMutation::MapSet {
+                        path: Vec::new(),
+                        key: PROGRAM_PROPERTY.into(),
+                        value: ItemPropertyValue::Atomic(corrupt),
+                    }],
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            saved.get(native_id.clone()).await.unwrap_err().code,
+            ErrorCode::InvalidArgument,
+            "corrupt preset case {idx} must be rejected"
+        );
+        assert_eq!(
+            saved.list(String::new(), 128).await.unwrap_err().code,
+            ErrorCode::InvalidArgument,
+            "corrupt preset case {idx} must fail list"
+        );
+    }
+
+    // Repair via SavedViews::replace and verify full persistence across database reopen.
+    saved
+        .replace("repair-preset".into(), None, replaced.clone())
+        .await
+        .unwrap();
+    assert_eq!(saved.get(native_id.clone()).await.unwrap(), replaced);
+
+    drop(library);
+    owner.close().await.unwrap();
+
+    let owner = Owner::open(&db).await.unwrap();
+    let library = Library::new(Client::direct(owner.clone()), "saved-presets");
+    let reopened = library.saved_views();
+    assert_eq!(reopened.get(native_id.clone()).await.unwrap(), replaced);
+    assert_eq!(
+        reopened.open(native_id).await.unwrap().generation.plan,
+        live_26.generation.plan
+    );
+    assert_eq!(reopened.get(date_id).await.unwrap().definition, date_def);
+
+    drop(library);
+    owner.close().await.unwrap();
+}
