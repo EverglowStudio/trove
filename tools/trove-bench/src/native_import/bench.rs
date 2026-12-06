@@ -835,7 +835,7 @@ async fn run_live_mutations(
             mount_id: mount_id.clone(),
             space: space.clone(),
             root_item_id,
-            max_realized_entries: 1_000_000,
+            max_realized_entries: 8_000_000,
         },
         cache: CacheLimits::default(),
         writeback: WritebackLimits {
@@ -1601,7 +1601,7 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
             mount_id: mount_id.clone(),
             space: space.clone(),
             root_item_id: scratch_root.created_items["root"].clone(),
-            max_realized_entries: 1_000_000,
+            max_realized_entries: 8_000_000,
         })
         .await
         .map_err(|e| format!("create_mount: {e}"))?;
