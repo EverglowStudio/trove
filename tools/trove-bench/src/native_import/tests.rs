@@ -835,3 +835,178 @@ async fn rejects_duplicate_artifact_variant_key_and_oversized_ext() {
         "expected 4 KiB ext cap error, got: {err}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saves_and_replaces_daily_views_with_25_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle_path = dir.path().join("providers-25.sqlite3");
+    let sqlite_path = dir.path().join("providers-25-target.sqlite");
+    let db = Database::connect(importer::sqlite_rwc_url(&bundle_path).unwrap())
+        .await
+        .unwrap();
+    create_bundle_schema(&db).await.unwrap();
+    for i in 0..25usize {
+        let id = format!("provider-{i:02}");
+        let layout = match i % 3 {
+            0 => "creator_works",
+            1 => "channel_date_flat",
+            _ => "source_tree",
+        };
+        let spec = serde_json::json!({
+            "id": id,
+            "label": format!("Provider {i:02}"),
+            "short_code": format!("p{i:02}"),
+            "creator_role": if i % 2 == 0 { Some("uploader") } else { None },
+            "layout": layout,
+            "group_as_work_in_date_type": i < 8,
+            "date_keep_videos_flat": i == 4,
+            "date_creator_split_at": (i == 3).then_some(500),
+            "date_source_label": if i < 16 {
+                serde_json::json!({"separator": ".", "max_chars": 18})
+            } else {
+                serde_json::Value::Null
+            },
+        });
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO provider_specs (provider_id, spec_json) VALUES (?, ?)",
+            vec![id.into(), spec.to_string().into()],
+        ))
+        .await
+        .unwrap();
+    }
+    db.close().await.unwrap();
+
+    let first = importer::run(ImportArgs {
+        bundle: bundle_path.clone(),
+        target: TargetArgs {
+            target_sqlite: Some(sqlite_path.clone()),
+            target_postgres: None,
+        },
+        cas_target_root: None,
+        cas_source_roots: Vec::new(),
+        register_ready: false,
+        batch_size: 16,
+        checkpoint_every: 0,
+        save_views: true,
+        views_only: true,
+        space_id: Some("providers-25-space".into()),
+        profile_name: None,
+        state_db: Some(PathBuf::from(":memory:")),
+        skip_search_rebuild: true,
+        json_report: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(first.counts.provider_specs, 25);
+    assert_eq!(first.views.len(), 6);
+    assert!(
+        first
+            .views
+            .iter()
+            .filter(|v| v.kind == "saved_view")
+            .all(|v| v.action == "created")
+    );
+
+    let second = importer::run(ImportArgs {
+        bundle: bundle_path.clone(),
+        target: TargetArgs {
+            target_sqlite: Some(sqlite_path.clone()),
+            target_postgres: None,
+        },
+        cas_target_root: None,
+        cas_source_roots: Vec::new(),
+        register_ready: false,
+        batch_size: 16,
+        checkpoint_every: 0,
+        save_views: true,
+        views_only: true,
+        space_id: Some("providers-25-space".into()),
+        profile_name: None,
+        state_db: Some(PathBuf::from(":memory:")),
+        skip_search_rebuild: true,
+        json_report: None,
+    })
+    .await
+    .unwrap();
+    assert!(
+        second
+            .views
+            .iter()
+            .filter(|v| v.kind == "saved_view")
+            .all(|v| v.action == "unchanged")
+    );
+
+    // Mutate one provider's short_code and verify `--views-only` replaces date-type & native in place.
+    let db = Database::connect(importer::sqlite_rwc_url(&bundle_path).unwrap())
+        .await
+        .unwrap();
+    let updated_spec = serde_json::json!({
+        "id": "provider-00",
+        "label": "Provider 00",
+        "short_code": "p00v2",
+        "creator_role": "uploader",
+        "layout": "creator_works",
+        "group_as_work_in_date_type": true,
+        "date_keep_videos_flat": false,
+        "date_source_label": {"separator": ".", "max_chars": 18},
+    });
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "UPDATE provider_specs SET spec_json = ? WHERE provider_id = 'provider-00'",
+        vec![updated_spec.to_string().into()],
+    ))
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+
+    let third = importer::run(ImportArgs {
+        bundle: bundle_path,
+        target: TargetArgs {
+            target_sqlite: Some(sqlite_path.clone()),
+            target_postgres: None,
+        },
+        cas_target_root: None,
+        cas_source_roots: Vec::new(),
+        register_ready: false,
+        batch_size: 16,
+        checkpoint_every: 0,
+        save_views: true,
+        views_only: true,
+        space_id: Some("providers-25-space".into()),
+        profile_name: None,
+        state_db: Some(PathBuf::from(":memory:")),
+        skip_search_rebuild: true,
+        json_report: None,
+    })
+    .await
+    .unwrap();
+    for v in &third.views {
+        match v.name.as_str() {
+            "date-type" | "native" => assert_eq!(v.action, "replaced"),
+            "imported-file" | "_objects" | "rated" => assert_eq!(v.action, "unchanged"),
+            "recently-deleted" => assert_eq!(v.action, "host_managed"),
+            other => panic!("unexpected daily view {other}"),
+        }
+    }
+
+    let owner = Owner::open_existing(&importer::sqlite_rwc_url(&sqlite_path).unwrap())
+        .await
+        .unwrap();
+    let library = Library::local(owner.clone(), "providers-25-space");
+    let saved = library.saved_views();
+    for v in &third.views {
+        if v.name == "date-type" || v.name == "native" {
+            let plan = saved
+                .open(v.item_id.clone().expect("saved view item_id"))
+                .await
+                .unwrap();
+            assert_eq!(plan.definition.providers.len(), 25);
+            assert_eq!(
+                plan.definition.providers[0].short_code.as_deref(),
+                Some("p00v2")
+            );
+        }
+    }
+    owner.close().await.unwrap();
+}

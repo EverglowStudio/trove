@@ -89,17 +89,9 @@ pub(super) async fn save(
     let native = presets::native_with_providers(providers);
     let date = presets::date_type_with_providers(providers);
     let provider_key = digest(&(key, providers))?;
-    for (name, mut definition) in [("date-type", date), ("native", native)] {
+    for (name, definition) in [("date-type", date), ("native", native)] {
         let date_type = name == "date-type";
         let version = definition.identity.version;
-        definition.query = QueryRef {
-            id: if date_type {
-                "stash:daily-query:date-type".into()
-            } else {
-                format!("stash:daily-query:{name}:{provider_key}")
-            },
-            version,
-        };
         let matching = catalog_matching(&definition, snapshot, date_type)?;
         let command_key = format!("{name}:v{version}:{provider_key}");
         let item_id = save_program(library, &command_key, definition, matching).await?;
@@ -298,7 +290,7 @@ mod tests {
                         };
                         directory = key;
                     }
-                    let entry = lookup(directory, "fixture-live.sample author sample.mp4")
+                    let entry = lookup(directory, "fixture-live. sample.mp4")
                         .await
                         .unwrap()
                         .entry
