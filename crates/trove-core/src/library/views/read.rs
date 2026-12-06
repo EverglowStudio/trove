@@ -1990,7 +1990,7 @@ async fn exact_parent_dir_exists<R: QueryRead>(
                 },
                 direction: crate::library::ItemSortDirection::Asc,
                 after: String::new(),
-                limit: 1,
+                limit: 2,
             },
         })
         .await?;
@@ -1999,7 +1999,14 @@ async fn exact_parent_dir_exists<R: QueryRead>(
         &page.version.epoch,
         page.version.change_head,
     )?;
-    Ok(!page.entries.is_empty())
+    Ok(page.entries.iter().any(|entry| {
+        matches!(
+            entry,
+            ItemGroupKey::Scalar {
+                value: crate::library::ItemScalar::String(value)
+            } if value == target_dir
+        )
+    }))
 }
 
 async fn read_location_children<R: QueryRead>(
@@ -2292,7 +2299,7 @@ async fn read_location_lookup<R: QueryRead>(
                     limit: if prefix {
                         readable_names::BUCKET_LIMIT
                     } else {
-                        1
+                        2
                     },
                 },
             })

@@ -901,3 +901,163 @@ async fn all_native_layouts_fixture() {
     drop(library);
     owner.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn location_tree_pagination_preserves_nested_subdirectories_across_pages() {
+    boxed_fixture(location_tree_pagination_fixture).await;
+}
+
+async fn location_tree_pagination_fixture() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!(
+        "sqlite:{}",
+        temp.path().join("location-tree-paging.db").display()
+    );
+    let owner = Owner::open(&db).await.unwrap();
+    let library = Library::new(Client::direct(owner.clone()), "location-tree-paging");
+    initialize(&library).await;
+
+    let file = ItemMutation::Create {
+        temp_id: "file".into(),
+        kind: ItemContentKind::File,
+        types: Vec::new(),
+        title: "sample.jpg".into(),
+        properties: ItemProperties::new(),
+        file: Some(ItemFile {
+            hash: "cc".repeat(32),
+            size: 64,
+            media_type: "image/jpeg".into(),
+        }),
+    };
+    let paths = [
+        ("a", "source-a/sub", "source-a/sub/f1.jpg", "f1.jpg"),
+        ("b", "source-b/sub", "source-b/sub/f2.jpg", "f2.jpg"),
+        ("c", "source-c/sub", "source-c/sub/f3.jpg", "f3.jpg"),
+        ("d1", "source-d", "source-d/direct.jpg", "direct.jpg"),
+        ("d2", "source-d/sub", "source-d/sub/f4.jpg", "f4.jpg"),
+        ("dx", "source-d-extra", "source-d-extra/f5.jpg", "f5.jpg"),
+        ("root", "", "root.jpg", "root.jpg"),
+    ];
+    let mut records = vec![file];
+    for (tag, parent_dir, rel_path, leaf) in paths {
+        records.push(item(
+            &format!("Work {tag}"),
+            [(SOURCE_PROVIDER.into(), serde_json::json!("local"))].into(),
+            vec![WORK_TYPE.into()],
+            &format!("w-{tag}"),
+        ));
+        records.push(item(
+            &format!("Artifact {tag}"),
+            [(SOURCE_PROVIDER.into(), serde_json::json!("local"))].into(),
+            vec![ARTIFACT_TYPE.into()],
+            &format!("a-{tag}"),
+        ));
+        records.push(item(
+            leaf,
+            [
+                (SOURCE_PROVIDER.into(), serde_json::json!("local")),
+                (SOURCE_PARENT_DIR.into(), serde_json::json!(parent_dir)),
+                (SOURCE_REL_PATH.into(), serde_json::json!(rel_path)),
+            ]
+            .into(),
+            vec![SOURCE_LOCATION_TYPE.into()],
+            &format!("l-{tag}"),
+        ));
+    }
+    let ids = library
+        .apply("records".into(), None, records)
+        .await
+        .unwrap()
+        .created_items;
+
+    let mut rep = ItemProperties::new();
+    rep.insert(MEDIA_KIND.into(), serde_json::json!("image"));
+    rep.insert(MEDIA_ROLE.into(), serde_json::json!("primary"));
+    rep.insert(VARIANT_KEY.into(), serde_json::json!("original"));
+    rep.insert(IS_PREFERRED.into(), serde_json::json!(true));
+
+    let mut links = Vec::new();
+    for (tag, _, _, _) in paths {
+        links.push(link(
+            &format!("wa-{tag}"),
+            &ids[&format!("w-{tag}")],
+            &ids[&format!("a-{tag}")],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ));
+        links.push(link(
+            &format!("af-{tag}"),
+            &ids[&format!("a-{tag}")],
+            &ids["file"],
+            presets::FILE_RELATION,
+            rep.clone(),
+        ));
+        links.push(link(
+            &format!("al-{tag}"),
+            &ids[&format!("a-{tag}")],
+            &ids[&format!("l-{tag}")],
+            LOCATED_AT_RELATION,
+            ItemProperties::new(),
+        ));
+    }
+    library.apply("links".into(), None, links).await.unwrap();
+
+    let views = library.views().unwrap();
+    let plan = views
+        .open(&ViewRef {
+            id: presets::NATIVE_VIEW.into(),
+            version: 1,
+        })
+        .await
+        .unwrap();
+    let roots = page(&views, &plan, plan.root.clone(), String::new(), 128).await;
+    let local = directory(roots.entries.iter().find(|r| r.name == "local").unwrap());
+
+    let collect_all = |dir: DirectoryKey, limit: u32| {
+        let views = &views;
+        let plan = &plan;
+        async move {
+            let mut out = Vec::new();
+            let mut after = String::new();
+            for _ in 0..32 {
+                let p = page(views, plan, dir.clone(), after, limit).await;
+                out.extend(p.entries);
+                if !p.has_more {
+                    return out;
+                }
+                after = p.through;
+            }
+            panic!("location tree pagination exceeded step bound");
+        }
+    };
+
+    let full = collect_all(local.clone(), 16).await;
+    let paged_1 = collect_all(local.clone(), 1).await;
+    let paged_2 = collect_all(local.clone(), 2).await;
+    fn names(entries: &[ViewEntry]) -> Vec<&str> {
+        entries.iter().map(|entry| entry.name.as_str()).collect()
+    }
+    assert_eq!(
+        names(&full),
+        vec![
+            "source-a",
+            "source-b",
+            "source-c",
+            "source-d",
+            "source-d-extra",
+            "root.jpg",
+        ]
+    );
+    assert_eq!(paged_1, full);
+    assert_eq!(paged_2, full);
+
+    let source_d = directory(full.iter().find(|entry| entry.name == "source-d").unwrap());
+    let source_d_full = collect_all(source_d.clone(), 16).await;
+    let source_d_paged_1 = collect_all(source_d, 1).await;
+    assert_eq!(names(&source_d_full), vec!["sub", "direct.jpg"]);
+    assert_eq!(source_d_paged_1, source_d_full);
+
+    drop(views);
+    drop(library);
+    owner.close().await.unwrap();
+}
