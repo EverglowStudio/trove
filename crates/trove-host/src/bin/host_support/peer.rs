@@ -16,6 +16,10 @@ struct Config {
 }
 
 pub fn read(path: &Path, workspace_id: &str) -> Result<PairingRecord> {
+    read_with_paths(path, workspace_id).map(|(record, _)| record)
+}
+
+pub fn read_with_paths(path: &Path, workspace_id: &str) -> Result<(PairingRecord, Vec<PathBuf>)> {
     let config: Config = private_file::json(path)?;
     if config.workspace_id != workspace_id
         || workspace_id.is_empty()
@@ -33,20 +37,24 @@ pub fn read(path: &Path, workspace_id: &str) -> Result<PairingRecord> {
         ));
     }
     let token = private_file::text(&config.token_file, 514, true)?;
-    Ok(PairingRecord {
-        id: config.pairing_id,
-        app_id: "trove".into(),
-        workspace_id: config.workspace_id,
-        base_url: config.base_url,
-        trusted_cert_pem: certificate,
-        bearer_token: token
-            .strip_suffix("\r\n")
-            .or_else(|| token.strip_suffix('\n'))
-            .unwrap_or(&token)
-            .to_owned(),
-        route: PairingRoute::Https,
-        enabled: true,
-    })
+    let protected = vec![config.trusted_cert_file, config.token_file];
+    Ok((
+        PairingRecord {
+            id: config.pairing_id,
+            app_id: "trove".into(),
+            workspace_id: config.workspace_id,
+            base_url: config.base_url,
+            trusted_cert_pem: certificate,
+            bearer_token: token
+                .strip_suffix("\r\n")
+                .or_else(|| token.strip_suffix('\n'))
+                .unwrap_or(&token)
+                .to_owned(),
+            route: PairingRoute::Https,
+            enabled: true,
+        },
+        protected,
+    ))
 }
 
 pub fn client(record: &PairingRecord) -> Result<Client> {

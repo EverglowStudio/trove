@@ -8,7 +8,7 @@ use trove_core::library::{
 use trove_host::{
     Error, Result, TroveHost,
     mount::{Mounted, derived},
-    progress::{ProgressEmitter, ProgressUpdate},
+    progress::{ProgressCursor, ProgressEmitter, ProgressUpdate},
 };
 use weft_mount_catalog::{
     CatalogStore, DerivedGeneration, DerivedPhase, DerivedPlan, OccurrenceId, normalize_name,
@@ -214,7 +214,11 @@ pub(super) async fn publish(
                 items_done: index as u64,
                 pages_done: total as u64,
                 pending: u32::try_from(total - index).unwrap_or(u32::MAX),
-                cursor: &format!("view={}/{total}", index + 1),
+                cursor: ProgressCursor::PublishingView {
+                    index: index + 1,
+                    total,
+                    done: false,
+                },
             })?;
         }
         let plan = library
@@ -339,7 +343,11 @@ pub(super) async fn publish(
                 items_done: (index + 1) as u64,
                 pages_done: total as u64,
                 pending: u32::try_from(total - index - 1).unwrap_or(u32::MAX),
-                cursor: &format!("view={}/{total}:done", index + 1),
+                cursor: ProgressCursor::PublishingView {
+                    index: index + 1,
+                    total,
+                    done: true,
+                },
             })?;
         }
     }

@@ -1,10 +1,15 @@
 use clap::{Args as ClapArgs, Parser, Subcommand};
-use std::{path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+    time::Duration,
+};
 #[cfg(target_os = "macos")]
 use trove_host::mount::RemoteVolume;
 use trove_host::{
     Config, Error, Result, TroveHost,
-    progress::{ProgressEmitter, ProgressUpdate},
+    progress::{ProgressCursor, ProgressEmitter, ProgressUpdate},
     sync_init::{FrozenTarget, SyncError, SyncInitOptions, parse_target_json, run_sync_init},
 };
 use weft_core::items::ItemSpaceKey;
@@ -190,6 +195,42 @@ impl Command {
             _ => None,
         }
     }
+
+    fn protected_progress_targets(&self) -> Vec<&Path> {
+        let mut protected = Vec::new();
+        if let Some(runtime) = self.runtime() {
+            #[cfg(target_os = "macos")]
+            if let Some(path) = runtime.subscription_pull.as_deref() {
+                protected.push(path);
+            }
+            if let Some(path) = runtime.plugins.as_deref() {
+                protected.push(path);
+            }
+            if let Some(path) = runtime.local_import.as_deref() {
+                protected.push(path);
+            }
+            if let Some(path) = runtime.mihomo_archive.as_deref() {
+                protected.push(path);
+            }
+        }
+        match self {
+            Self::Init | Self::Run(_) => {}
+            Self::SyncInit(sync) => {
+                protected.push(sync.remote_read_config.as_path());
+                if let Some(path) = sync.target_version.as_deref() {
+                    protected.push(path);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Self::MountInit(mount) | Self::Mount(mount) => {
+                protected.push(mount.mount_path.as_path());
+                if let Some(path) = mount.remote_read_config.as_deref() {
+                    protected.push(path);
+                }
+            }
+        }
+        protected
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -334,16 +375,33 @@ async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
     // Install handlers before reading the peer or opening the library. A signal
     // during bounded startup stays queued for the normal close path.
     let signals = weft_host::Signals::install().map_err(Error::from)?;
-    let progress = args
-        .progress_file
-        .clone()
-        .map(|path| ProgressEmitter::new(path, &args.data_root))
-        .transpose()?;
+    let progress = {
+        let protected = args.command.protected_progress_targets();
+        args.progress_file
+            .clone()
+            .map(|path| {
+                ProgressEmitter::new_validated(
+                    path,
+                    &args.data_root,
+                    args.cas_root.as_deref(),
+                    &protected,
+                )
+            })
+            .transpose()?
+    };
 
     if let Command::SyncInit(options) = args.command {
         let frozen_target = options.load_target().await?;
         let sync_options = options.build_options(frozen_target)?;
         let sync_peer = options.sync_peer().await?;
+        if let Some(emitter) = progress.as_ref() {
+            let extra: Vec<&Path> = sync_peer
+                .protected_files
+                .iter()
+                .map(PathBuf::as_path)
+                .collect();
+            emitter.ensure_not_protected(&extra)?;
+        }
         let config = Config {
             files: weft_file_host::Config {
                 data_root: args.data_root,
@@ -374,15 +432,27 @@ async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
         Some((options, _)) => options.remote_read().await?,
         None => None,
     };
-    let result = run(
-        args,
-        signals,
-        progress,
-        #[cfg(target_os = "macos")]
-        remote.as_mut(),
-    )
-    .await
-    .map_err(DaemonError::Host);
+    #[cfg(target_os = "macos")]
+    let extra_check = if let (Some(emitter), Some(peer)) = (progress.as_ref(), remote.as_ref()) {
+        let extra: Vec<&Path> = peer.protected_files.iter().map(PathBuf::as_path).collect();
+        emitter.ensure_not_protected(&extra)
+    } else {
+        Ok(())
+    };
+    #[cfg(not(target_os = "macos"))]
+    let extra_check: Result<()> = Ok(());
+    let result = match extra_check {
+        Ok(()) => run(
+            args,
+            signals,
+            progress,
+            #[cfg(target_os = "macos")]
+            remote.as_mut(),
+        )
+        .await
+        .map_err(DaemonError::Host),
+        Err(error) => Err(DaemonError::Host(error)),
+    };
     #[cfg(target_os = "macos")]
     if let Some(peer) = remote {
         // Host close has joined unmount and file-cache reads, even on a startup
@@ -544,7 +614,7 @@ async fn run(
                                         items_done: 0,
                                         pages_done: 0,
                                         pending: u32::try_from(views.len() + 1).unwrap_or(u32::MAX),
-                                        cursor: "mount_inputs",
+                                        cursor: ProgressCursor::MountInputs,
                                     })?;
                                 }
                                 let ids: Vec<_> = views.iter().map(|selection| selection.item_id.as_str()).collect();
@@ -557,7 +627,7 @@ async fn run(
                                     items_done: 0,
                                     pages_done: 0,
                                     pending: 0,
-                                    cursor: "fskit_mount",
+                                    cursor: ProgressCursor::FskitMount,
                                 })?;
                             }
                             if initialize { host.initialize_mount(options.config(volume)).await }
@@ -590,7 +660,7 @@ async fn run(
                         items_done: 0,
                         pages_done: 0,
                         pending: 0,
-                        cursor: "ready",
+                        cursor: ProgressCursor::Serving,
                     })?;
                 }
                 #[cfg(target_os = "macos")]
@@ -761,6 +831,67 @@ mod tests {
                 if matches!(sync.as_ref(), SyncError::InvalidInput(_))
         ));
         assert!(!temp.path().join("absent-library").exists());
+    }
+
+    #[tokio::test]
+    async fn progress_file_rejects_library_sqlite_cas_and_config_collisions_before_touching_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_root = temp.path().join("library");
+        let cas_root = temp.path().join("external-cas");
+        std::fs::create_dir_all(&data_root).unwrap();
+        std::fs::create_dir_all(&cas_root).unwrap();
+
+        let sqlite = data_root.join("library.sqlite");
+        let wal = data_root.join("library.sqlite-wal");
+        let remote_cfg = temp.path().join("remote-read.json");
+        let target_cfg = temp.path().join("target-version.json");
+        std::fs::write(&sqlite, b"sqlite-bytes").unwrap();
+        std::fs::write(&wal, b"wal-bytes").unwrap();
+        std::fs::write(&remote_cfg, b"{\"sentinel\":\"remote\"}").unwrap();
+        std::fs::write(&target_cfg, b"{\"sentinel\":\"target\"}").unwrap();
+
+        for bad_progress in [
+            sqlite.clone(),
+            wal.clone(),
+            cas_root.join("hb.json"),
+            remote_cfg.clone(),
+            target_cfg.clone(),
+        ] {
+            let args = Args::try_parse_from([
+                "trove-daemon",
+                "--data-root",
+                data_root.to_str().unwrap(),
+                "--cas-root",
+                cas_root.to_str().unwrap(),
+                "--progress-file",
+                bad_progress.to_str().unwrap(),
+                "sync-init",
+                "--remote-read-config",
+                remote_cfg.to_str().unwrap(),
+                "--target-version",
+                target_cfg.to_str().unwrap(),
+                "--workspace-id",
+                "candidate-ws",
+            ])
+            .unwrap();
+            let err = execute(args).await.unwrap_err();
+            assert!(
+                matches!(err, DaemonError::Host(Error::Invalid(_))),
+                "expected Error::Invalid for {}, got {err:?}",
+                bad_progress.display()
+            );
+        }
+
+        assert_eq!(std::fs::read(&sqlite).unwrap(), b"sqlite-bytes");
+        assert_eq!(std::fs::read(&wal).unwrap(), b"wal-bytes");
+        assert_eq!(
+            std::fs::read(&remote_cfg).unwrap(),
+            b"{\"sentinel\":\"remote\"}"
+        );
+        assert_eq!(
+            std::fs::read(&target_cfg).unwrap(),
+            b"{\"sentinel\":\"target\"}"
+        );
     }
 
     #[cfg(target_os = "macos")]

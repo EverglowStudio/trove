@@ -28,12 +28,14 @@ struct Mapping {
 pub(super) struct SyncPeer {
     pub(super) route: RouteConfig,
     pub(super) record: PairingRecord,
+    pub(super) protected_files: Vec<PathBuf>,
 }
 
 #[cfg(target_os = "macos")]
 pub(super) struct MountPeer {
     pub(super) volume: RemoteVolume,
     metadata: Option<(RouteConfig, PairingRecord)>,
+    pub(super) protected_files: Vec<PathBuf>,
 }
 
 #[cfg(target_os = "macos")]
@@ -59,7 +61,7 @@ fn read_mapping_and_record(
     path: &Path,
     local_workspace_id: &str,
     sync_metadata: bool,
-) -> Result<(Mapping, PeerScope, PairingRecord)> {
+) -> Result<(Mapping, PeerScope, PairingRecord, Vec<PathBuf>)> {
     let mapping: Mapping = private_file::json(path)?;
     // Item workspace keys and PeerScope components have different grammars.
     // Compare the actual Item key before looking up any other file.
@@ -92,11 +94,16 @@ fn read_mapping_and_record(
     if mapping.expected_node_id.is_empty() || mapping.expected_node_id.len() > 128 {
         return Err(Error::Invalid("expected NAS node identity is required"));
     }
-    let record = peer::read(&mapping.pair_file, &scope.workspace_id)?;
+    let (record, mut protected_files) =
+        peer::read_with_paths(&mapping.pair_file, &scope.workspace_id)?;
     record
         .validate()
         .map_err(|_| Error::Invalid("invalid HTTPS peer identity, origin or credentials"))?;
-    Ok((mapping, scope, record))
+    protected_files.push(mapping.pair_file.clone());
+    if let Some(token_path) = &mapping.management_token_file {
+        protected_files.push(token_path.clone());
+    }
+    Ok((mapping, scope, record, protected_files))
 }
 
 /// Read and strictly validate the candidate peer mapping for standalone initial sync.
@@ -105,7 +112,8 @@ pub(super) fn read_sync_peer(
     path: &Path,
     local_workspace_id: &str,
 ) -> Result<(SyncPeer, weft_core::client::Client)> {
-    let (mapping, scope, record) = read_mapping_and_record(path, local_workspace_id, true)?;
+    let (mapping, scope, record, protected_files) =
+        read_mapping_and_record(path, local_workspace_id, true)?;
     // Validate TLS certificate and bearer token before touching the local library or network.
     let probe = peer::client(&record)?;
     let route = RouteConfig {
@@ -118,7 +126,14 @@ pub(super) fn read_sync_peer(
     route
         .validate()
         .map_err(|_| Error::Invalid("invalid metadata peer route"))?;
-    Ok((SyncPeer { route, record }, probe))
+    Ok((
+        SyncPeer {
+            route,
+            record,
+            protected_files,
+        },
+        probe,
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -127,7 +142,7 @@ pub(super) fn read(
     local_workspace_id: &str,
     sync_metadata: bool,
 ) -> Result<MountPeer> {
-    let (mapping, scope, record) =
+    let (mapping, scope, record, protected_files) =
         read_mapping_and_record(path, local_workspace_id, sync_metadata)?;
     let client = peer::client(&record)?;
     let volume = match &mapping.management_token_file {
@@ -162,5 +177,9 @@ pub(super) fn read(
             .validate()
             .map_err(|_| Error::Invalid("invalid metadata peer route"))?;
     }
-    Ok(MountPeer { volume, metadata })
+    Ok(MountPeer {
+        volume,
+        metadata,
+        protected_files,
+    })
 }

@@ -706,8 +706,8 @@ async fn counter_example_1_real_sqlite_equal_scalar_heads_but_diverged_writer_ve
         .unwrap();
     let report = run_sync_init(
         &local,
-        route,
-        record,
+        route.clone(),
+        record.clone(),
         SyncInitOptions {
             workspace_id: WORKSPACE.into(),
             frozen_target: Some(FrozenTarget {
@@ -735,6 +735,33 @@ async fn counter_example_1_real_sqlite_equal_scalar_heads_but_diverged_writer_ve
         &report.local_applied_version,
         &source_state.applied_version
     ));
+
+    // Warm live-mode re-sync (zero work_bodies selected, source now carries local's own writer ops):
+    // verifies shared-manifest witness passes on genuine shared history AND post-verification live
+    // recheck succeeds cleanly without work_body items.
+    let warm_report = run_sync_init(
+        &local,
+        route,
+        record,
+        SyncInitOptions {
+            workspace_id: WORKSPACE.into(),
+            frozen_target: None,
+            root_item_id: None,
+            saved_view_ids: Vec::new(),
+            work_body_ids: Vec::new(),
+            select_all_work_bodies: false,
+            timeout: Duration::from_secs(30),
+            poll_interval: Duration::from_millis(25),
+        },
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(warm_report.synced);
+    assert!(!warm_report.frozen_target_used);
+    assert_eq!(warm_report.local_head, 6);
+    assert_eq!(warm_report.local_pending, 0);
 
     local.close().await.unwrap();
     server.stop().await;
@@ -977,9 +1004,26 @@ async fn counter_example_3_real_https_reconnect_with_changed_remote_epoch_fails(
     }
     let source2 = TroveHost::open(host_config(&source2_root)).await.unwrap();
     assert_eq!(source2.files().owner().identity(), shared_node_id);
+    // Give Source 2 its own distinct item so we can prove ZERO ops are pushed or pulled on reconnect.
+    Library::local(source2.files().owner(), WORKSPACE)
+        .apply(
+            uuid_id(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "dir".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![DIRECTORY_TYPE.into()],
+                title: "replacement-incarnation".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap();
     let state2 = source2.files().owner().item_state(space()).await.unwrap();
     let epoch2 = state2.epoch.clone();
     assert_ne!(epoch1, epoch2);
+    assert_eq!(state2.head, 1);
 
     // Start Server 1 on an ephemeral port.
     let tls = TlsFixture::generate();
@@ -1077,6 +1121,19 @@ async fn counter_example_3_real_https_reconnect_with_changed_remote_epoch_fails(
         },
         other => panic!("expected RemoteEpochChanged, got: {other:?}"),
     }
+
+    // Verify preflight rejected the replacement DB BEFORE enabling bidirectional replication:
+    // neither local nor source2 exchanged any operations after the swap.
+    let local_after = local.files().owner().item_state(space()).await.unwrap();
+    let source2_after = source2.files().owner().item_state(space()).await.unwrap();
+    assert_eq!(
+        local_after.head, 1,
+        "local must not pull ops from replacement epoch"
+    );
+    assert_eq!(
+        source2_after.head, 1,
+        "local must not push ops to replacement epoch"
+    );
 
     local.close().await.unwrap();
     server2.stop().await;
@@ -1208,4 +1265,646 @@ async fn sync_init_fails_verification_when_required_root_or_saved_view_is_missin
     target.close().await.unwrap();
     server.stop().await;
     source.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_epoch_mismatch_rejects_on_initial_connect_before_exchanging_any_operations() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source_root = root.join("source");
+    let local_root = root.join("local");
+
+    let source = TroveHost::initialize(host_config(&source_root))
+        .await
+        .unwrap();
+    let src_lib = Library::local(source.files().owner(), WORKSPACE);
+    for idx in 0..2 {
+        src_lib
+            .apply(
+                uuid_id(),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: "dir".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![DIRECTORY_TYPE.into()],
+                    title: format!("src-{idx}"),
+                    properties: Default::default(),
+                    file: None,
+                }],
+            )
+            .await
+            .unwrap();
+    }
+    let source_state = source.files().owner().item_state(space()).await.unwrap();
+    assert_eq!(source_state.head, 2);
+
+    let local_init = TroveHost::initialize(host_config(&local_root))
+        .await
+        .unwrap();
+    Library::local(local_init.files().owner(), WORKSPACE)
+        .apply(
+            uuid_id(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "dir".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![DIRECTORY_TYPE.into()],
+                title: "local-only".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap();
+    local_init.close().await.unwrap();
+
+    let tls = TlsFixture::generate();
+    let server = PeerServer::start(&source, &tls, "127.0.0.1:0".parse().unwrap()).await;
+    let (route, record) = route_and_record(
+        source.files().owner().identity(),
+        &server.url(),
+        &tls.cert_pem,
+    );
+    let local = TroveHost::open_for_sync(host_config(&local_root), None, route.clone())
+        .await
+        .unwrap();
+
+    let pinned_epoch = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned();
+    assert_ne!(pinned_epoch, source_state.epoch);
+    let err = run_sync_init(
+        &local,
+        route,
+        record,
+        SyncInitOptions {
+            workspace_id: WORKSPACE.into(),
+            frozen_target: Some(FrozenTarget {
+                epoch: Some(pinned_epoch.clone()),
+                applied_version: source_state.applied_version.clone(),
+            }),
+            root_item_id: None,
+            saved_view_ids: Vec::new(),
+            work_body_ids: Vec::new(),
+            select_all_work_bodies: false,
+            timeout: Duration::from_secs(15),
+            poll_interval: Duration::from_millis(25),
+        },
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::SyncInit(ref sync)
+            if matches!(
+                sync.as_ref(),
+                SyncError::RemoteEpochChanged { expected, observed, route_generation: 1 }
+                    if expected == &pinned_epoch && observed == &source_state.epoch
+            )
+    ));
+
+    // Verify ZERO operations were exchanged in either direction.
+    let local_after = local.files().owner().item_state(space()).await.unwrap();
+    let source_after = source.files().owner().item_state(space()).await.unwrap();
+    assert_eq!(local_after.head, 1);
+    assert_eq!(source_after.head, 2);
+
+    local.close().await.unwrap();
+    server.stop().await;
+    source.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_sync_init_rejects_workspace_and_app_scope_mismatch_without_network_contact() {
+    let temp = tempfile::tempdir().unwrap();
+    let local_root = temp.path().join("local");
+    TroveHost::initialize(host_config(&local_root))
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+
+    let sentinel_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    sentinel_listener.set_nonblocking(true).unwrap();
+    let sentinel_url = format!("https://{}", sentinel_listener.local_addr().unwrap());
+    let tls = TlsFixture::generate();
+    let (route, record) = route_and_record("remote-node", &sentinel_url, &tls.cert_pem);
+    let local = TroveHost::open_for_sync(host_config(&local_root), None, route.clone())
+        .await
+        .unwrap();
+
+    // Workspace mismatch between options.workspace_id and route.scope.workspace_id.
+    let err = run_sync_init(
+        &local,
+        route.clone(),
+        record.clone(),
+        SyncInitOptions {
+            workspace_id: "different-workspace".into(),
+            frozen_target: None,
+            root_item_id: None,
+            saved_view_ids: Vec::new(),
+            work_body_ids: Vec::new(),
+            select_all_work_bodies: false,
+            timeout: Duration::from_secs(10),
+            poll_interval: Duration::from_millis(25),
+        },
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::SyncInit(ref sync) if matches!(sync.as_ref(), SyncError::InvalidInput(_))
+    ));
+    assert_eq!(
+        sentinel_listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    // Non-trove app_id in route.scope must also be rejected before any network contact.
+    let mut bad_app_route = route;
+    bad_app_route.scope.app_id = "other-app".into();
+    let mut bad_app_record = record;
+    bad_app_record.app_id = "other-app".into();
+    let err = run_sync_init(
+        &local,
+        bad_app_route,
+        bad_app_record,
+        SyncInitOptions {
+            workspace_id: WORKSPACE.into(),
+            frozen_target: None,
+            root_item_id: None,
+            saved_view_ids: Vec::new(),
+            work_body_ids: Vec::new(),
+            select_all_work_bodies: false,
+            timeout: Duration::from_secs(10),
+            poll_interval: Duration::from_millis(25),
+        },
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::SyncInit(ref sync) if matches!(sync.as_ref(), SyncError::InvalidInput(_))
+    ));
+    assert_eq!(
+        sentinel_listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    local.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writer_id_collision_rejected_before_replication_on_real_sqlite() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source_root = root.join("source");
+    let third_root = root.join("third");
+    let local_direct_root = root.join("local-direct");
+    let local_third_root = root.join("local-third");
+
+    // Seed source with 1 direct op (peer_id = P_src).
+    let source = TroveHost::initialize(host_config(&source_root))
+        .await
+        .unwrap();
+    Library::local(source.files().owner(), WORKSPACE)
+        .apply(
+            uuid_id(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "dir".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![DIRECTORY_TYPE.into()],
+                title: "source-origin".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let source_state = source.files().owner().item_state(space()).await.unwrap();
+    let source_peer_id = source_state.peer_id;
+
+    // Seed third_node with 1 op (peer_id = P_third), then copy its manifest+chunks into source
+    // so source has applied_version containing P_third while source.peer_id == P_src != P_third.
+    let third = TroveHost::initialize(host_config(&third_root))
+        .await
+        .unwrap();
+    Library::local(third.files().owner(), WORKSPACE)
+        .apply(
+            uuid_id(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "dir".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![DIRECTORY_TYPE.into()],
+                title: "third-origin".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let third_owner = third.files().owner();
+    let third_state = third_owner.item_state(space()).await.unwrap();
+    let third_peer_id = third_state.peer_id;
+    assert_ne!(third_peer_id, source_peer_id);
+    let third_page = third_owner
+        .item_page(PageItems {
+            space: space(),
+            epoch: Some(third_state.epoch.clone()),
+            after: 0,
+            limit: 16,
+        })
+        .await
+        .unwrap();
+    let entry = &third_page.entries[0];
+    source
+        .files()
+        .owner()
+        .item_receive_manifest(ReceiveItemManifest {
+            space: space(),
+            manifest: entry.manifest.clone(),
+        })
+        .await
+        .unwrap();
+    for part in &entry.manifest.parts {
+        let chunk = third_owner
+            .item_fragment(GetItemFragment {
+                space: space(),
+                batch_id: entry.batch_id.clone(),
+                doc_id: part.doc_id.clone(),
+                offset: 0,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        source
+            .files()
+            .owner()
+            .item_receive_fragment(ReceiveItemFragment {
+                space: space(),
+                chunk,
+            })
+            .await
+            .unwrap();
+    }
+    third.close().await.unwrap();
+    let source_state = source.files().owner().item_state(space()).await.unwrap();
+    assert_eq!(source_state.head, 2);
+    assert_eq!(source_state.pending, 0);
+
+    let tls = TlsFixture::generate();
+    let server = PeerServer::start(&source, &tls, "127.0.0.1:0".parse().unwrap()).await;
+    let (route, record) = route_and_record(
+        source.files().owner().identity(),
+        &server.url(),
+        &tls.cert_pem,
+    );
+
+    // Helper to create an initialized local library whose weft_item_space.peer_id collides with `forced_peer_id`.
+    async fn init_with_peer_id(root: &Path, forced_peer_id: u64) {
+        let host = TroveHost::initialize(host_config(root)).await.unwrap();
+        let _ = host.files().owner().item_state(space()).await.unwrap();
+        host.close().await.unwrap();
+        let db_url = format!("sqlite://{}?mode=rw", root.join("library.sqlite").display());
+        let store = Store::open_existing(&db_url).await.unwrap();
+        let update = Query::update()
+            .table(Alias::new("weft_item_space"))
+            .value(Alias::new("peer_id"), forced_peer_id.to_string())
+            .and_where(Expr::col(Alias::new("app_id")).eq("trove"))
+            .and_where(Expr::col(Alias::new("workspace_id")).eq(WORKSPACE))
+            .to_owned();
+        store.connection().execute(&update).await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    // Case A: Direct local.peer_id == remote.peer_id collision -> rejected in preflight BEFORE replication.
+    init_with_peer_id(&local_direct_root, source_peer_id).await;
+    let local_direct =
+        TroveHost::open_for_sync(host_config(&local_direct_root), None, route.clone())
+            .await
+            .unwrap();
+    let err = run_sync_init(
+        &local_direct,
+        route.clone(),
+        record.clone(),
+        SyncInitOptions {
+            workspace_id: WORKSPACE.into(),
+            frozen_target: None,
+            root_item_id: None,
+            saved_view_ids: Vec::new(),
+            work_body_ids: Vec::new(),
+            select_all_work_bodies: false,
+            timeout: Duration::from_secs(15),
+            poll_interval: Duration::from_millis(25),
+        },
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::SyncInit(ref sync)
+            if matches!(sync.as_ref(), SyncError::WriterIdCollision { peer_id } if *peer_id == source_peer_id)
+    ));
+    assert_eq!(
+        local_direct
+            .files()
+            .owner()
+            .item_state(space())
+            .await
+            .unwrap()
+            .head,
+        0,
+        "direct writer collision must stop before pulling any operations"
+    );
+    local_direct.close().await.unwrap();
+
+    // Case B: Distinct local.peer_id != remote.peer_id, yet remote's applied_version contains
+    // local.peer_id from a third node without shared history -> rejected in preflight BEFORE replication.
+    init_with_peer_id(&local_third_root, third_peer_id).await;
+    let local_third = TroveHost::open_for_sync(host_config(&local_third_root), None, route.clone())
+        .await
+        .unwrap();
+    let err = run_sync_init(
+        &local_third,
+        route,
+        record,
+        SyncInitOptions {
+            workspace_id: WORKSPACE.into(),
+            frozen_target: None,
+            root_item_id: None,
+            saved_view_ids: Vec::new(),
+            work_body_ids: Vec::new(),
+            select_all_work_bodies: false,
+            timeout: Duration::from_secs(15),
+            poll_interval: Duration::from_millis(25),
+        },
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::SyncInit(ref sync)
+            if matches!(sync.as_ref(), SyncError::WriterIdCollision { peer_id } if *peer_id == third_peer_id)
+    ));
+    assert_eq!(
+        local_third
+            .files()
+            .owner()
+            .item_state(space())
+            .await
+            .unwrap()
+            .head,
+        0,
+        "third-writer collision must stop before pulling any operations"
+    );
+    local_third.close().await.unwrap();
+
+    server.stop().await;
+    source.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_drain_pending_real_sqlite_state_is_rejected_before_returning_synced() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source_root = root.join("source");
+    let local_root = root.join("local");
+
+    let source = TroveHost::initialize(host_config(&source_root))
+        .await
+        .unwrap();
+    let src_owner = source.files().owner();
+    let src_lib = Library::local(src_owner.clone(), WORKSPACE);
+    for idx in 0..2 {
+        src_lib
+            .apply(
+                uuid_id(),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: "dir".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![DIRECTORY_TYPE.into()],
+                    title: format!("post-drain-{idx}"),
+                    properties: Default::default(),
+                    file: None,
+                }],
+            )
+            .await
+            .unwrap();
+    }
+    let source_state = src_owner.item_state(space()).await.unwrap();
+    let page = src_owner
+        .item_page(PageItems {
+            space: space(),
+            epoch: Some(source_state.epoch.clone()),
+            after: 0,
+            limit: 16,
+        })
+        .await
+        .unwrap();
+
+    let local = TroveHost::initialize(host_config(&local_root))
+        .await
+        .unwrap();
+    let loc_owner = local.files().owner();
+
+    // Apply batch 1 completely so tracker converges on frozen target = batch 1.
+    let batch1 = &page.entries[0];
+    loc_owner
+        .item_receive_manifest(ReceiveItemManifest {
+            space: space(),
+            manifest: batch1.manifest.clone(),
+        })
+        .await
+        .unwrap();
+    for part in &batch1.manifest.parts {
+        let chunk = src_owner
+            .item_fragment(GetItemFragment {
+                space: space(),
+                batch_id: batch1.batch_id.clone(),
+                doc_id: part.doc_id.clone(),
+                offset: 0,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        loc_owner
+            .item_receive_fragment(ReceiveItemFragment {
+                space: space(),
+                chunk,
+            })
+            .await
+            .unwrap();
+    }
+    let converged_local = loc_owner.item_state(space()).await.unwrap();
+    assert_eq!(converged_local.pending, 0);
+    let frozen_version = converged_local.applied_version.clone();
+
+    let mut tracker = ConvergenceTracker::new(
+        space(),
+        Some(FrozenTarget {
+            epoch: Some(source_state.epoch.clone()),
+            applied_version: frozen_version.clone(),
+        }),
+    )
+    .unwrap();
+    let decision = tracker
+        .evaluate(&ConvergenceObservation {
+            local: converged_local,
+            remote: source_state,
+            route_generation: 1,
+        })
+        .unwrap();
+    assert!(matches!(decision, ConvergenceDecision::Converged(_)));
+
+    // Simulate a late partial manifest arriving just before session drain completes:
+    // final_local still covers frozen_version, yet pending == 1 and change_head < head!
+    let batch2 = &page.entries[1];
+    loc_owner
+        .item_receive_manifest(ReceiveItemManifest {
+            space: space(),
+            manifest: batch2.manifest.clone(),
+        })
+        .await
+        .unwrap();
+    let final_local = loc_owner.item_state(space()).await.unwrap();
+    assert_eq!(final_local.pending, 1);
+    assert!(version_covers(
+        &final_local.applied_version,
+        &frozen_version
+    ));
+    assert_eq!(
+        tracker.verify_drained_local(&final_local, &frozen_version),
+        Err(SyncError::PostDrainNotConverged {
+            local_pending: 1,
+            missing_operations: 0,
+        })
+    );
+
+    local.close().await.unwrap();
+    source.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_peer_respects_short_timeout_and_cancellation_with_clean_drain() {
+    let temp = tempfile::tempdir().unwrap();
+    let local_root = temp.path().join("local");
+    TroveHost::initialize(host_config(&local_root))
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+
+    // Blackhole listener: accepts TCP connections and holds them open without responding.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_addr = listener.local_addr().unwrap();
+    let stop_blackhole = CancellationToken::new();
+    let stop_clone = stop_blackhole.clone();
+    let blackhole_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            tokio::select! {
+                _ = stop_clone.cancelled() => break,
+                accepted = listener.accept() => {
+                    if let Ok((stream, _)) = accepted {
+                        held.push(stream);
+                    }
+                }
+            }
+        }
+    });
+
+    let tls = TlsFixture::generate();
+    let (route, record) = route_and_record(
+        "stalled-node",
+        &format!("https://{blackhole_addr}"),
+        &tls.cert_pem,
+    );
+    let local = TroveHost::open_for_sync(host_config(&local_root), None, route.clone())
+        .await
+        .unwrap();
+
+    // Part A: Short 1s timeout interrupts the stalled in-flight TLS/RPC connect promptly.
+    let started = std::time::Instant::now();
+    let err = run_sync_init(
+        &local,
+        route.clone(),
+        record.clone(),
+        SyncInitOptions {
+            workspace_id: WORKSPACE.into(),
+            frozen_target: None,
+            root_item_id: None,
+            saved_view_ids: Vec::new(),
+            work_body_ids: Vec::new(),
+            select_all_work_bodies: false,
+            timeout: Duration::from_secs(1),
+            poll_interval: Duration::from_millis(25),
+        },
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "stalled RPC ignored short timeout: elapsed={:?}",
+        started.elapsed()
+    );
+    assert!(matches!(
+        err,
+        Error::SyncInit(ref sync) if matches!(sync.as_ref(), SyncError::DeadlineExceeded { .. })
+    ));
+
+    // Part B: CancellationToken aborts an in-flight stalled RPC promptly and drains cleanly.
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        cancel_trigger.cancel();
+    });
+    let started = std::time::Instant::now();
+    let err = run_sync_init(
+        &local,
+        route,
+        record,
+        SyncInitOptions {
+            workspace_id: WORKSPACE.into(),
+            frozen_target: None,
+            root_item_id: None,
+            saved_view_ids: Vec::new(),
+            work_body_ids: Vec::new(),
+            select_all_work_bodies: false,
+            timeout: Duration::from_secs(30),
+            poll_interval: Duration::from_millis(25),
+        },
+        None,
+        cancel,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "stalled RPC ignored cancellation: elapsed={:?}",
+        started.elapsed()
+    );
+    assert!(matches!(
+        err,
+        Error::SyncInit(ref sync) if matches!(sync.as_ref(), SyncError::Cancelled)
+    ));
+
+    local.close().await.unwrap();
+    stop_blackhole.cancel();
+    let _ = blackhole_task.await;
 }
