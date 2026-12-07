@@ -6,6 +6,7 @@ use super::{
 };
 use clap::Args;
 use serde::Serialize;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,8 +21,12 @@ use std::{
 use trove_core::library::{
     Library,
     catalog::{
-        Assertion, WORK_FILE_RELATION, WORK_TYPE,
-        facts::{MediaKind, MediaRole},
+        self, ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, Assertion, ExternalId, FILE_TYPE,
+        WORK_ARTIFACT_RELATION, WORK_TYPE,
+        facts::{
+            IS_PREFERRED, MEDIA_KIND, MediaKind, MediaRole, SOURCE_KEY, SOURCE_PROVIDER,
+            VARIANT_KEY,
+        },
     },
 };
 use trove_host::TroveHost;
@@ -30,7 +35,9 @@ use trove_management::api::{
 };
 use weft_core::{
     files::FileReader,
-    items::{Item, ItemContentKind, ItemFile, LocalFileStatus},
+    items::{
+        Item, ItemContentKind, ItemFile, ItemMutation, ItemProperties, ItemRef, LocalFileStatus,
+    },
 };
 use weft_plugin_host::Registration;
 
@@ -433,40 +440,21 @@ pub async fn run(
         .await?;
         let link_started = Instant::now();
         let mut reused_links = 0;
+        let basename = Path::new(&selected.origin.path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(Failure("cas_source_basename"))?;
         for (work, primary) in &selected.works {
-            let receipt = library
-                .catalog()
-                .link(
-                    format!(
-                        "stash-cas-link-v2:{}",
-                        digest(&(source.snapshot(), id, work))?
-                    ),
-                    WORK_FILE_RELATION.into(),
-                    work.clone(),
-                    publication.item.summary.id.clone(),
-                    Assertion {
-                        source: format!("stash:{}", source.snapshot()),
-                        confirmed: true,
-                        role: Some(if *primary { "primary" } else { "alternative" }.into()),
-                        properties: super::views::binding_properties(
-                            work,
-                            MediaKind::Video,
-                            if *primary {
-                                MediaRole::Primary
-                            } else {
-                                MediaRole::Attachment
-                            },
-                            Path::new(&selected.origin.path)
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .ok_or(Failure("cas_source_basename"))?,
-                            None,
-                        )?,
-                    },
-                )
-                .await
-                .map_err(|_| Failure("cas_work_link"))?;
-            metadata::check_receipt(&receipt)?;
+            let duplicate = link_work_file(
+                library,
+                source.snapshot(),
+                work,
+                id,
+                basename,
+                *primary,
+                &publication.item.summary.id,
+            )
+            .await?;
             super::source_tree::record_file(
                 library,
                 source.snapshot(),
@@ -476,7 +464,7 @@ pub async fn run(
                 &publication.item.summary.id,
             )
             .await?;
-            reused_links += u64::from(receipt.receipt.duplicate);
+            reused_links += u64::from(duplicate);
         }
         verify_unchanged(library, &publication).await?;
         source.check()?;
@@ -501,6 +489,132 @@ pub async fn run(
     }
     report.elapsed_ns = elapsed_ns(started);
     Ok(report)
+}
+
+pub(super) async fn ensure_file_type(library: &Library, item: Item, binding: &str) -> Result<Item> {
+    if item.summary.kind != ItemContentKind::File || item.summary.file.is_none() {
+        return Err(Failure("cas_target_not_file"));
+    }
+    if item.summary.types.iter().any(|ty| ty == FILE_TYPE) {
+        return Ok(item);
+    }
+    let tagged = library
+        .apply(
+            format!(
+                "stash-cas-file-type-v1:{}",
+                digest(&(binding, &item.summary.id))?
+            ),
+            None,
+            vec![ItemMutation::AddType {
+                item: ItemRef::Id(item.summary.id.clone()),
+                type_id: FILE_TYPE.into(),
+            }],
+        )
+        .await
+        .map_err(|_| Failure("cas_file_type"))?;
+    metadata::check_receipt(&tagged)?;
+    let refreshed = library
+        .get(item.summary.id.clone())
+        .await
+        .map_err(|_| Failure("cas_file_metadata"))?;
+    if refreshed.properties != item.properties
+        || refreshed.summary.title != item.summary.title
+        || refreshed.summary.file != item.summary.file
+        || !refreshed.summary.types.iter().any(|ty| ty == FILE_TYPE)
+    {
+        return Err(Failure("cas_file_metadata_changed"));
+    }
+    Ok(refreshed)
+}
+
+async fn link_work_file(
+    library: &Library,
+    snapshot: &str,
+    work: &str,
+    file_id: i64,
+    basename: &str,
+    primary: bool,
+    file_item_id: &str,
+) -> Result<bool> {
+    let file = library
+        .get(file_item_id.into())
+        .await
+        .map_err(|_| Failure("cas_work_link"))?;
+    if file.summary.kind != ItemContentKind::File
+        || !file.summary.types.iter().any(|ty| ty == FILE_TYPE)
+    {
+        return Err(Failure("cas_work_link"));
+    }
+    let source_tag = format!("stash:{snapshot}");
+    let variant_key = if primary { "primary" } else { "alternative" };
+    let artifact = catalog::record_mutation(
+        "artifact".into(),
+        catalog::Record {
+            type_id: ARTIFACT_TYPE.into(),
+            title: basename.into(),
+            external_id: Some(ExternalId {
+                namespace: source_tag.clone(),
+                value: format!("scene-file:{work}:{file_id}"),
+            }),
+            properties: [
+                (SOURCE_PROVIDER.into(), json!("stash")),
+                (SOURCE_KEY.into(), json!(format!("files:{file_id}"))),
+                (metadata::SNAPSHOT.into(), json!(snapshot)),
+                (MEDIA_KIND.into(), json!("video")),
+            ]
+            .into(),
+        },
+    )
+    .map_err(|_| Failure("cas_work_link"))?;
+    let work_artifact = catalog::assertion_mutation(
+        "work-artifact".into(),
+        WORK_ARTIFACT_RELATION.into(),
+        ItemRef::Id(work.into()),
+        ItemRef::Temp("artifact".into()),
+        Assertion {
+            source: source_tag.clone(),
+            confirmed: true,
+            role: None,
+            properties: ItemProperties::new(),
+        },
+    )
+    .map_err(|_| Failure("cas_work_link"))?;
+    let mut rep_properties = super::views::binding_properties(
+        work,
+        MediaKind::Video,
+        if primary {
+            MediaRole::Primary
+        } else {
+            MediaRole::Attachment
+        },
+        basename,
+        None,
+    )?;
+    rep_properties.insert(VARIANT_KEY.into(), json!(variant_key));
+    rep_properties.insert(IS_PREFERRED.into(), json!(primary));
+    let representation = catalog::assertion_mutation(
+        "representation".into(),
+        ARTIFACT_FILE_RELATION.into(),
+        ItemRef::Temp("artifact".into()),
+        ItemRef::Id(file_item_id.into()),
+        Assertion {
+            source: source_tag,
+            confirmed: true,
+            role: None,
+            properties: rep_properties,
+        },
+    )
+    .map_err(|_| Failure("cas_work_link"))?;
+    let receipt = library
+        .apply(
+            format!("stash-cas-link-v3:{}", digest(&(snapshot, file_id, work))?),
+            None,
+            vec![artifact, work_artifact, representation],
+        )
+        .await
+        .map_err(|_| Failure("cas_work_link"))?;
+    metadata::check_receipt(&receipt)?;
+    Ok(receipt.receipt.duplicate)
 }
 
 /// Retain the source descriptor until assertions have been published and checked.
@@ -713,7 +827,7 @@ pub(super) async fn publish(
     let file = item
         .summary
         .file
-        .as_ref()
+        .clone()
         .ok_or(Failure("cas_target_not_file"))?;
     if file.size != origin.size || file.hash != hashes.blake3 {
         return Err(Failure("cas_source_hash_mismatch"));
@@ -723,6 +837,7 @@ pub(super) async fn publish(
     let readback = readback(&files, library, &item, &hashes.sha256).await?;
     pinned.check()?;
     let readback_ns = elapsed_ns(readback_started);
+    let item = ensure_file_type(library, item, binding).await?;
     let duplicate = management
         .submit(submit)
         .await
@@ -1173,5 +1288,166 @@ mod tests {
             mapped(&file, &[mapping]).err(),
             Some(Failure("cas_archived_source_unsupported"))
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn work_file_link_uses_schema_v4_artifact_representation_and_requires_file_type() {
+        use crate::tests::{Fixture, close_source, imported};
+        use trove_core::library::catalog::WORK_FILE_RELATION;
+        use weft_core::items::{ItemPredicate, ItemQuery, ItemQueryScope};
+
+        let fixture = Fixture::new(2).await;
+        let source = fixture.source().await;
+        let (host, library) = imported(&fixture, &source).await;
+        let scene = source
+            .page(Entity::Scene, 0, 64)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|record| record.id == 4)
+            .unwrap();
+        let work_id = library
+            .catalog()
+            .lookup(
+                Some(WORK_TYPE.into()),
+                metadata::external(&source, &scene),
+                String::new(),
+                2,
+            )
+            .await
+            .unwrap()
+            .entries[0]
+            .item
+            .id
+            .clone();
+        let created = library
+            .apply(
+                "raw-file".into(),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: "file".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "shared.bin".into(),
+                    properties: ItemProperties::new(),
+                    file: Some(ItemFile {
+                        hash: "ab".repeat(32),
+                        size: 3,
+                        media_type: "video/mp4".into(),
+                    }),
+                }],
+            )
+            .await
+            .unwrap();
+        let raw_file_id = created.created_items["file"].clone();
+        // Representation targets without trove:file must be rejected.
+        assert_eq!(
+            link_work_file(
+                &library,
+                source.snapshot(),
+                &work_id,
+                1,
+                "shared.bin",
+                true,
+                &raw_file_id,
+            )
+            .await
+            .err(),
+            Some(Failure("cas_work_link"))
+        );
+        let raw_item = library.get(raw_file_id.clone()).await.unwrap();
+        let tagged = ensure_file_type(&library, raw_item, "synthetic-binding")
+            .await
+            .unwrap();
+        assert!(tagged.summary.types.iter().any(|ty| ty == FILE_TYPE));
+        let state_after_tag = library.state().await.unwrap();
+        let tagged_repeat = ensure_file_type(&library, tagged, "synthetic-binding")
+            .await
+            .unwrap();
+        assert_eq!(state_after_tag, library.state().await.unwrap());
+        assert!(
+            !link_work_file(
+                &library,
+                source.snapshot(),
+                &work_id,
+                1,
+                "shared.bin",
+                true,
+                &tagged_repeat.summary.id,
+            )
+            .await
+            .unwrap()
+        );
+        let state_after_link = library.state().await.unwrap();
+        assert!(
+            link_work_file(
+                &library,
+                source.snapshot(),
+                &work_id,
+                1,
+                "shared.bin",
+                true,
+                &tagged_repeat.summary.id,
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(state_after_link, library.state().await.unwrap());
+        let artifacts = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: work_id.clone(),
+                        relation: WORK_ARTIFACT_RELATION.into(),
+                    },
+                    predicate: ItemPredicate::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                16,
+            )
+            .await
+            .unwrap();
+        assert_eq!(artifacts.entries.len(), 1);
+        let artifact_id = artifacts.entries[0].item.id.clone();
+        let reps = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: artifact_id,
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                    },
+                    predicate: ItemPredicate::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                16,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reps.entries.len(), 1);
+        assert_eq!(reps.entries[0].item.id, raw_file_id);
+        let legacy = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: work_id,
+                        relation: WORK_FILE_RELATION.into(),
+                    },
+                    predicate: ItemPredicate::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                16,
+            )
+            .await
+            .unwrap();
+        assert!(legacy.entries.is_empty());
+        metadata::audit(&source, &library, &host.files().owner())
+            .await
+            .unwrap();
+        drop(library);
+        host.close().await.unwrap();
+        close_source(source).await;
     }
 }

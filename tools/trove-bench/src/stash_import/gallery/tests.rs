@@ -390,12 +390,13 @@ async fn gallery_provider_imports_zip_and_selected_pages_and_reopens_without_ret
         )
         .await
         .unwrap();
-    let bindings = library
+    let work_id = works.entries[0].item.id.clone();
+    let legacy = library
         .query(
             ItemQuery {
                 scope: ItemQueryScope::Children {
-                    parent: works.entries[0].item.id.clone(),
-                    relation: WORK_FILE_RELATION.into(),
+                    parent: work_id.clone(),
+                    relation: catalog::WORK_FILE_RELATION.into(),
                 },
                 predicate: Default::default(),
                 order: Vec::new(),
@@ -405,11 +406,44 @@ async fn gallery_provider_imports_zip_and_selected_pages_and_reopens_without_ret
         )
         .await
         .unwrap();
-    assert_eq!(bindings.entries.len(), 3); // No original ZIP masquerades as a page.
+    assert!(legacy.entries.is_empty());
+    let artifacts = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Children {
+                    parent: work_id,
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            128,
+        )
+        .await
+        .unwrap();
+    assert_eq!(artifacts.entries.len(), 3); // No original ZIP masquerades as a page.
     let mut origins = BTreeMap::new();
-    for binding in bindings.entries {
-        let edge = binding.edge.unwrap();
-        let origin = edge.properties[MEMBER_ORIGIN].clone();
+    for artifact in artifacts.entries {
+        let reps = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: artifact.item.id,
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                128,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reps.entries.len(), 1);
+        assert!(reps.entries[0].item.types.iter().any(|ty| ty == FILE_TYPE));
+        let edge = reps.entries[0].edge.clone().unwrap();
+        let origin = edge.properties[EXT_PROPERTY][MEMBER_ORIGIN].clone();
         origins.insert(origin["file_id"].as_i64().unwrap(), origin);
     }
     assert_eq!(
@@ -469,4 +503,201 @@ async fn gallery_provider_imports_zip_and_selected_pages_and_reopens_without_ret
     archive.close().await.unwrap();
     close_source(source).await;
     assert_eq!(fs::read(media.join("direct.zip")).unwrap(), decode(ZIP_HEX));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gallery_member_link_uses_schema_v4_artifact_representation_and_survives_audit() {
+    let fixture = fixture().await;
+    let source = fixture.source().await;
+    let (host, library) = imported(&fixture, &source).await;
+    let before = metadata::audit(&source, &library, &host.files().owner())
+        .await
+        .unwrap();
+    let record = source.page(Entity::Gallery, 0, 64).await.unwrap().remove(0);
+    let work_id = library
+        .catalog()
+        .lookup(
+            Some(WORK_TYPE.into()),
+            metadata::external(&source, &record),
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    let members = source.gallery_members_page(2, 0, 0, 16).await.unwrap();
+    assert_eq!(members.len(), 3);
+    let created = library
+        .apply(
+            "synthetic-gallery-files".into(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "untyped-file".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "untyped.png".into(),
+                    properties: ItemProperties::new(),
+                    file: Some(ItemFile {
+                        hash: "11".repeat(32),
+                        size: 1,
+                        media_type: "image/png".into(),
+                    }),
+                },
+                ItemMutation::Create {
+                    temp_id: "typed-file".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: "page.png".into(),
+                    properties: ItemProperties::new(),
+                    file: Some(ItemFile {
+                        hash: "22".repeat(32),
+                        size: 1,
+                        media_type: "image/png".into(),
+                    }),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let untyped_id = created.created_items["untyped-file"].clone();
+    let typed_id = created.created_items["typed-file"].clone();
+    // Missing FILE_TYPE on target must be rejected.
+    assert_eq!(
+        link_member_file(
+            &library,
+            MemberLink {
+                snapshot: source.snapshot(),
+                member: &members[0],
+                work: &work_id,
+                file_item_id: &untyped_id,
+                archive_item_id: &typed_id,
+                archive_cas_blake3: &"33".repeat(32),
+                actual_member_path: "book/page2.png",
+                archive_entry: 1,
+                archive_ordinal: 1,
+                gallery_ordinal: 1,
+                reconciled: true,
+                name: "0001_page2.png",
+            },
+        )
+        .await
+        .err(),
+        Some(Failure("gallery_work_link"))
+    );
+    assert!(
+        !link_member_file(
+            &library,
+            MemberLink {
+                snapshot: source.snapshot(),
+                member: &members[0],
+                work: &work_id,
+                file_item_id: &typed_id,
+                archive_item_id: &typed_id,
+                archive_cas_blake3: &"33".repeat(32),
+                actual_member_path: "book/page2.png",
+                archive_entry: 1,
+                archive_ordinal: 1,
+                gallery_ordinal: 1,
+                reconciled: true,
+                name: "0001_page2.png",
+            },
+        )
+        .await
+        .unwrap()
+    );
+    let state = library.state().await.unwrap();
+    assert!(
+        link_member_file(
+            &library,
+            MemberLink {
+                snapshot: source.snapshot(),
+                member: &members[0],
+                work: &work_id,
+                file_item_id: &typed_id,
+                archive_item_id: &typed_id,
+                archive_cas_blake3: &"33".repeat(32),
+                actual_member_path: "book/page2.png",
+                archive_entry: 1,
+                archive_ordinal: 1,
+                gallery_ordinal: 1,
+                reconciled: true,
+                name: "0001_page2.png",
+            },
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(state, library.state().await.unwrap());
+    let artifacts = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Children {
+                    parent: work_id.clone(),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            16,
+        )
+        .await
+        .unwrap();
+    assert_eq!(artifacts.entries.len(), 1);
+    let reps = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Children {
+                    parent: artifacts.entries[0].item.id.clone(),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            16,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reps.entries.len(), 1);
+    assert_eq!(reps.entries[0].item.id, typed_id);
+    let edge = reps.entries[0].edge.as_ref().unwrap();
+    assert_eq!(
+        edge.properties[EXT_PROPERTY][MEMBER_ORIGIN]["actual_member_path"],
+        json!("book/page2.png")
+    );
+    assert_eq!(
+        edge.properties[EXT_PROPERTY][MEMBER_ORIGIN]["gallery_page_ordinal"],
+        json!(1)
+    );
+    let legacy = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Children {
+                    parent: work_id,
+                    relation: catalog::WORK_FILE_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            16,
+        )
+        .await
+        .unwrap();
+    assert!(legacy.entries.is_empty());
+    assert!(
+        before.report
+            == metadata::audit(&source, &library, &host.files().owner())
+                .await
+                .unwrap()
+                .report
+    );
+    drop(library);
+    host.close().await.unwrap();
+    close_source(source).await;
 }

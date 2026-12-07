@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::{io::Read, path::PathBuf};
 use trove_core::library::{
     catalog::{
-        WORK_FILE_RELATION, WORK_TYPE,
+        ARTIFACT_FILE_RELATION, WORK_ARTIFACT_RELATION, WORK_TYPE,
         facts::{self, Facts, MediaFacts, MediaKind, MediaRole, PresentationFacts, TimeField},
     },
     views::{names::*, presets, saved::CREATED_VIEW, *},
@@ -56,10 +56,10 @@ pub struct Report {
     pub daily_views: Vec<daily::Selection>,
 }
 
-/// Add these facts to each actual `trove:file` assertion at import time, including
-/// Gallery members. `trove:role` alone is not a representation role. Ordinals
-/// are one-based source order; secondary files may use `MediaRole::Attachment`.
-/// No File Item, content availability, or additional graph relation is invented.
+/// Add these facts to each actual `trove:representation` assertion (`Artifact -> File`)
+/// at import time, including Gallery members. `trove:role` alone is not a representation
+/// role. Ordinals are one-based source order; secondary files may use
+/// `MediaRole::Attachment`. No File Item or content availability is invented.
 pub fn binding_properties(
     work_id: &str,
     kind: MediaKind,
@@ -95,7 +95,7 @@ pub fn binding_properties(
 fn program(key: &str, snapshot: &str) -> Result<(ViewDefinition, CompiledQuery)> {
     let query = QueryRef {
         id: format!("stash:rated-query:{key}"),
-        version: 1,
+        version: 2,
     };
     let registry = QueryRegistry::new(vec![QuerySpec {
         identity: query.clone(),
@@ -116,11 +116,7 @@ fn program(key: &str, snapshot: &str) -> Result<(ViewDefinition, CompiledQuery)>
             ],
         })
         .into(),
-        // Artifact selects the engine's single-hop binding-anchor mode; it does
-        // not add an Artifact business type. The predicate selects actual Works,
-        // which are themselves the anchors for the trove:file traversal below.
-        // No file-store Artifact/Blob identity or relation is inferred.
-        result_unit: ResultUnit::Artifact,
+        result_unit: ResultUnit::Work,
     }])
     .map_err(|_| Failure("saved_view_query"))?;
     let matching = registry
@@ -129,7 +125,7 @@ fn program(key: &str, snapshot: &str) -> Result<(ViewDefinition, CompiledQuery)>
     let definition = ViewDefinition {
         identity: ViewRef {
             id: format!("stash:rated:{key}"),
-            version: 2,
+            version: 3,
         },
         query,
         unit: DateUnitSelector::Identity,
@@ -202,9 +198,10 @@ fn video_predicate() -> ItemPredicate {
 fn files_node(id: &str, token: NameToken) -> Node {
     Node {
         id: id.into(),
-        operation: Operation::Representations {
-            policy: BindingPolicy::Roles {
-                relation: WORK_FILE_RELATION.into(),
+        operation: Operation::ExpandWork {
+            policy: RepresentationPolicy {
+                artifacts: WORK_ARTIFACT_RELATION.into(),
+                files: ARTIFACT_FILE_RELATION.into(),
                 roles: vec![
                     MediaRole::Primary,
                     MediaRole::Attachment,
@@ -222,6 +219,7 @@ fn files_node(id: &str, token: NameToken) -> Node {
                     path: vec![facts::PAGE_ORDINAL.into()],
                     direction: ItemSortDirection::Asc,
                 }],
+                artifact_predicate: None,
             },
             name: NameTemplate {
                 tokens: vec![token],
@@ -255,7 +253,7 @@ pub async fn run(
     if supplied.key != owned.key || supplied.epoch != owned.epoch {
         return Err(Failure("saved_view_host_mismatch"));
     }
-    let key = digest(&("stash:rated:v2", &space, source.snapshot()))?;
+    let key = digest(&("stash:rated:v3", &space, source.snapshot()))?;
     let (definition, matching) = program(&key, source.snapshot())?;
     // Admit both indexed properties even when the source has no rated Works.
     local
@@ -271,7 +269,7 @@ pub async fn run(
     )?;
     let created = saved
         .create(
-            format!("stash:rated-view:v2:{key}"),
+            format!("stash:rated-view:v3:{key}"),
             None,
             definition.clone(),
             matching.clone(),
@@ -294,7 +292,7 @@ pub async fn run(
     }
     let root = local
         .apply(
-            format!("stash:rated-root:v2:{key}"),
+            format!("stash:rated-root:v3:{key}"),
             None,
             vec![ItemMutation::Create {
                 temp_id: "root".into(),
@@ -506,7 +504,7 @@ mod tests {
         records.push(ItemMutation::Create {
             temp_id: "file".into(),
             kind: ItemContentKind::File,
-            types: Vec::new(),
+            types: vec![trove_core::library::catalog::FILE_TYPE.into()],
             title: "synthetic.jpg".into(),
             properties: Default::default(),
             file: Some(ItemFile {
@@ -515,6 +513,13 @@ mod tests {
                 media_type: "image/jpeg".into(),
             }),
         });
+        for artifact in ["video-artifact", "gallery-artifact-1", "gallery-artifact-2"] {
+            records.push(create(
+                artifact,
+                vec![trove_core::library::catalog::ARTIFACT_TYPE.into()],
+                ItemProperties::new(),
+            ));
+        }
         let ids = library
             .apply("records".into(), None, records)
             .await
@@ -543,12 +548,24 @@ mod tests {
                 .properties
                 .contains_key(metadata::RATING)
         );
-        let mut edges: Vec<_> = (1..=2)
-            .map(|ordinal| ItemMutation::Link {
-                temp_id: format!("binding-{ordinal}"),
+        let mut edges = Vec::new();
+        for ordinal in 1..=2 {
+            let artifact_key = format!("gallery-artifact-{ordinal}");
+            edges.push(ItemMutation::Link {
+                temp_id: format!("gallery-has-artifact-{ordinal}"),
                 parent: ItemRef::Id(ids["gallery"].clone()),
+                child: ItemRef::Id(ids[&artifact_key].clone()),
+                relation: WORK_ARTIFACT_RELATION.into(),
+                types: Vec::new(),
+                name: String::new(),
+                order: ItemOrderTarget::End,
+                properties: ItemProperties::new(),
+            });
+            edges.push(ItemMutation::Link {
+                temp_id: format!("binding-{ordinal}"),
+                parent: ItemRef::Id(ids[&artifact_key].clone()),
                 child: ItemRef::Id(ids["file"].clone()),
-                relation: WORK_FILE_RELATION.into(),
+                relation: ARTIFACT_FILE_RELATION.into(),
                 types: Vec::new(),
                 name: String::new(),
                 order: ItemOrderTarget::End,
@@ -560,13 +577,23 @@ mod tests {
                     Some(ordinal),
                 )
                 .unwrap(),
-            })
-            .collect();
+            });
+        }
+        edges.push(ItemMutation::Link {
+            temp_id: "video-has-artifact".into(),
+            parent: ItemRef::Id(ids["zero"].clone()),
+            child: ItemRef::Id(ids["video-artifact"].clone()),
+            relation: WORK_ARTIFACT_RELATION.into(),
+            types: Vec::new(),
+            name: String::new(),
+            order: ItemOrderTarget::End,
+            properties: ItemProperties::new(),
+        });
         edges.push(ItemMutation::Link {
             temp_id: "video-binding".into(),
-            parent: ItemRef::Id(ids["zero"].clone()),
+            parent: ItemRef::Id(ids["video-artifact"].clone()),
             child: ItemRef::Id(ids["file"].clone()),
-            relation: WORK_FILE_RELATION.into(),
+            relation: ARTIFACT_FILE_RELATION.into(),
             types: Vec::new(),
             name: String::new(),
             order: ItemOrderTarget::End,
@@ -582,7 +609,7 @@ mod tests {
         library.apply("bindings".into(), None, edges).await.unwrap();
         let saved = library.saved_views();
         saved.initialize().await.unwrap();
-        let key = digest(&("stash:rated:v2", library.space(), "snapshot-a")).unwrap();
+        let key = digest(&("stash:rated:v3", library.space(), "snapshot-a")).unwrap();
         let (definition, matching) = program(&key, "snapshot-a").unwrap();
         let first = saved
             .create(
@@ -616,7 +643,7 @@ mod tests {
             "videos must be direct files"
         );
         assert!(
-            matches!(&zero.entries[0].identity, EntryIdentity::Representation { work, .. } if work == &ids["zero"])
+            matches!(&zero.entries[0].identity, EntryIdentity::Representation { work, artifact, .. } if work == &ids["zero"] && artifact == &ids["video-artifact"])
         );
         let gallery = {
             saved.page(
@@ -643,10 +670,13 @@ mod tests {
             .unwrap();
         assert!(one.has_more && !two.has_more);
         assert_ne!(one.entries[0].identity, two.entries[0].identity);
-        for entry in [&one.entries[0], &two.entries[0]] {
+        for (entry, expected_artifact) in [
+            (&one.entries[0], &ids["gallery-artifact-1"]),
+            (&two.entries[0], &ids["gallery-artifact-2"]),
+        ] {
             assert!(
                 matches!(&entry.identity, EntryIdentity::Representation { work, artifact, file, .. }
-                if work == &ids["gallery"] && artifact == work && file == &ids["file"])
+                if work == &ids["gallery"] && artifact == expected_artifact && file == &ids["file"])
             );
             let found = {
                 saved.lookup(

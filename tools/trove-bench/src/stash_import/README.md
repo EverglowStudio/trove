@@ -136,8 +136,8 @@ This saves two ordinary SavedView Metadata Items and one ordinary directory
 root, using stable commands scoped to this snapshot and workspace. The rated view selects
 Works with the exact snapshot and a rating `>= 0`, preserving legitimate zero
 ratings while excluding absent values. Its Work directories expand actual
-`trove:file` assertions; Scene bytes and Gallery image pages write the required
-representation facts on those edges. The receipt keeps `saved_view_item_id`
+`trove:has_artifact` → `trove:representation` assertions; Scene bytes and Gallery
+image pages write the required representation facts on those edges. The receipt keeps `saved_view_item_id`
 and `root_item_id`, adding `source_tree_view_id`. The host can publish them under
 the same root as `评分筛选` and `原始文件树` respectively. This command does not
 start or verify a mount; missing sources have no readable file binding.
@@ -284,8 +284,9 @@ every chunk, the exact length, legal EOF, SHA-256 and BLAKE3. Each requested
 range is at most 256 KiB; no raw CAS path or whole-file buffer is used. The
 Item and matching local Ready fact are checked before and after the scan, with
 the same fixed hash/size and full Item metadata fence. Both hashes must match before
-`Catalog::link(trove:file)` binds it to every existing Work. The link API checks
-File content. Ingest-published File properties are preserved. Retrying the same snapshot, workspace, selection, provider artifact and byte
+tagging the CAS File with `trove:file` and linking each existing Work through a
+Schema v4 Artifact (`trove:has_artifact` → `trove:representation`). Ingest-published
+File properties are preserved. Retrying the same snapshot, workspace, selection, provider artifact and byte
 limit reuses the existing job and links. The first import reserves UUIDv7s for the source and its commands under
 snapshot, workspace and file keys. Replays and readback look up those identities. Completed jobs use their persisted
 provider identity, so relocated backups still undergo complete source hashing
@@ -372,13 +373,14 @@ failures; the command retains its bounded partial receipt and exits nonzero.
 Both original ZIPs and selected encoded image bytes pass through the actual
 Management/local-import provider, complete hashing and complete CAS readback.
 Original ZIPs remain unchanged at their source. Only successful image pages bind
-to the Gallery via `trove:file`; storing a ZIP never completes its Gallery.
+to the Gallery via `trove:has_artifact` → `trove:representation`; storing a ZIP
+never completes its Gallery.
 Successful pages also record the complete Stash declaration in the source tree,
 including the `.zip` directory segment. New and repeated imports both perform
 these source assertions.
 
-Each image assertion has an ordinary generic Object property
-`stash:gallery_member`: snapshot, Gallery/Image/File IDs, primary flag, archive
+Each image representation assertion stores `stash:gallery_member` inside `trove:ext`:
+snapshot, Gallery/Image/File IDs, primary flag, archive
 File ID/source path/CAS reference, declared and actual member paths, original
 declared source path, original ZIP entry locator, natural archive page ordinal,
 Gallery page ordinal, source MD5 and exact-path/digest match method. This retains

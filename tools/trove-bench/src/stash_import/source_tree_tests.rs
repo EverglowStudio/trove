@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
     catalog::{
         ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION, Assertion,
-        LOCATED_AT_RELATION, SOURCE_LOCATION_TYPE, WORK_ARTIFACT_RELATION, WORK_FILE_RELATION,
+        FILE_TYPE, LOCATED_AT_RELATION, SOURCE_LOCATION_TYPE, WORK_ARTIFACT_RELATION,
         facts::{
             Facts, MediaFacts, MediaKind, MediaRole, PresentationFacts, SOURCE_PARENT_DIR,
             SOURCE_ROOT_ID, fact_properties,
@@ -71,7 +71,7 @@ async fn seed(library: &Library) -> BTreeMap<String, String> {
         records.push(ItemMutation::Create {
             temp_id: name.into(),
             kind: ItemContentKind::File,
-            types: Vec::new(),
+            types: vec![FILE_TYPE.into()],
             title: format!("canonical-{name}"),
             properties: ItemProperties::new(),
             file: Some(ItemFile {
@@ -369,12 +369,21 @@ async fn stash_occurrences_preserve_coordinates_share_sources_and_survive_reopen
         .apply(
             "archive-binding".into(),
             None,
-            vec![link(
-                "archive",
-                ItemRef::Id(ids["work-a"].clone()),
-                ItemRef::Id(ids["archive"].clone()),
-                WORK_FILE_RELATION,
-            )],
+            vec![
+                typed_item("archive-artifact", &[ARTIFACT_TYPE], ItemProperties::new()),
+                link(
+                    "work-archive-artifact",
+                    ItemRef::Id(ids["work-a"].clone()),
+                    ItemRef::Temp("archive-artifact".into()),
+                    WORK_ARTIFACT_RELATION,
+                ),
+                link(
+                    "archive-representation",
+                    ItemRef::Temp("archive-artifact".into()),
+                    ItemRef::Id(ids["archive"].clone()),
+                    ARTIFACT_FILE_RELATION,
+                ),
+            ],
         )
         .await
         .unwrap();

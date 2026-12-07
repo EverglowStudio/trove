@@ -22,8 +22,12 @@ use std::{
 use trove_core::library::{
     Library,
     catalog::{
-        Assertion, WORK_FILE_RELATION, WORK_TYPE,
-        facts::{MediaKind, MediaRole},
+        self, ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, Assertion, ExternalId, FILE_TYPE,
+        WORK_ARTIFACT_RELATION, WORK_TYPE,
+        facts::{
+            EXT_PROPERTY, IS_PREFERRED, MEDIA_KIND, MediaKind, MediaRole, PAGE_ORDINAL, SOURCE_KEY,
+            SOURCE_PROVIDER, VARIANT_KEY,
+        },
     },
 };
 use trove_host::TroveHost;
@@ -421,6 +425,151 @@ struct ImportContext<'a> {
     artifact: &'a str,
 }
 
+struct MemberLink<'a> {
+    snapshot: &'a str,
+    member: &'a GalleryMember,
+    work: &'a str,
+    file_item_id: &'a str,
+    archive_item_id: &'a str,
+    archive_cas_blake3: &'a str,
+    actual_member_path: &'a str,
+    archive_entry: u32,
+    archive_ordinal: u64,
+    gallery_ordinal: u64,
+    reconciled: bool,
+    name: &'a str,
+}
+
+async fn link_member_file(library: &Library, link: MemberLink<'_>) -> Result<bool> {
+    let file = library
+        .get(link.file_item_id.into())
+        .await
+        .map_err(|_| Failure("gallery_work_link"))?;
+    if file.summary.kind != ItemContentKind::File
+        || !file.summary.types.iter().any(|ty| ty == FILE_TYPE)
+    {
+        return Err(Failure("gallery_work_link"));
+    }
+    let member = link.member;
+    let source_tag = format!("stash:{}", link.snapshot);
+    let variant_key = if member.file.primary {
+        "primary"
+    } else {
+        "alternative"
+    };
+    let member_digest = digest(&(
+        link.snapshot,
+        member.gallery_id,
+        member.image_id,
+        member.file.file_id,
+        member.archive.file_id,
+        &member.declared_member_path,
+    ))?;
+    let artifact = catalog::record_mutation(
+        "artifact".into(),
+        catalog::Record {
+            type_id: ARTIFACT_TYPE.into(),
+            title: link.name.into(),
+            external_id: Some(ExternalId {
+                namespace: source_tag.clone(),
+                value: format!(
+                    "gallery-member:{}:{}:{}:{}",
+                    member.gallery_id, member.image_id, member.file.file_id, member.archive.file_id
+                ),
+            }),
+            properties: [
+                (SOURCE_PROVIDER.into(), json!("stash")),
+                (
+                    SOURCE_KEY.into(),
+                    json!(format!(
+                        "images:{}:files:{}",
+                        member.image_id, member.file.file_id
+                    )),
+                ),
+                (metadata::SNAPSHOT.into(), json!(link.snapshot)),
+                (MEDIA_KIND.into(), json!("image")),
+                (PAGE_ORDINAL.into(), json!(link.gallery_ordinal as i64)),
+            ]
+            .into(),
+        },
+    )
+    .map_err(|_| Failure("gallery_work_link"))?;
+    let work_artifact = catalog::assertion_mutation(
+        "work-artifact".into(),
+        WORK_ARTIFACT_RELATION.into(),
+        ItemRef::Id(link.work.into()),
+        ItemRef::Temp("artifact".into()),
+        Assertion {
+            source: source_tag.clone(),
+            confirmed: true,
+            role: None,
+            properties: [(PAGE_ORDINAL.into(), json!(link.gallery_ordinal as i64))].into(),
+        },
+    )
+    .map_err(|_| Failure("gallery_work_link"))?;
+    let mut properties = views::binding_properties(
+        link.work,
+        MediaKind::Image,
+        if member.file.primary {
+            MediaRole::Primary
+        } else {
+            MediaRole::Attachment
+        },
+        link.name,
+        Some(link.gallery_ordinal as i64),
+    )?;
+    properties.insert(VARIANT_KEY.into(), json!(variant_key));
+    properties.insert(IS_PREFERRED.into(), json!(member.file.primary));
+    properties.insert(
+        EXT_PROPERTY.into(),
+        json!({
+            MEMBER_ORIGIN: {
+                "version": 1,
+                "snapshot": link.snapshot,
+                "gallery_id": member.gallery_id,
+                "image_id": member.image_id,
+                "file_id": member.file.file_id,
+                "primary": member.file.primary,
+                "archive_file_id": member.archive.file_id,
+                "archive_source_path": member.archive.path,
+                "archive_item_id": link.archive_item_id,
+                "archive_cas_blake3": link.archive_cas_blake3,
+                "declared_member_path": member.declared_member_path,
+                "actual_member_path": link.actual_member_path,
+                "declared_source_path": member.file.path,
+                "archive_entry": link.archive_entry,
+                "archive_page_ordinal": link.archive_ordinal,
+                "gallery_page_ordinal": link.gallery_ordinal,
+                "match": if link.reconciled { "size_md5" } else { "exact_path" },
+                "source_md5": member.file.md5,
+            }
+        }),
+    );
+    let representation = catalog::assertion_mutation(
+        "representation".into(),
+        ARTIFACT_FILE_RELATION.into(),
+        ItemRef::Temp("artifact".into()),
+        ItemRef::Id(link.file_item_id.into()),
+        Assertion {
+            source: source_tag,
+            confirmed: true,
+            role: None,
+            properties,
+        },
+    )
+    .map_err(|_| Failure("gallery_work_link"))?;
+    let linked = library
+        .apply(
+            format!("stash-gallery-link-v2:{member_digest}"),
+            None,
+            vec![artifact, work_artifact, representation],
+        )
+        .await
+        .map_err(|_| Failure("gallery_work_link"))?;
+    metadata::check_receipt(&linked)?;
+    Ok(linked.receipt.duplicate)
+}
+
 async fn import_member(
     context: &ImportContext<'_>,
     archive: &archive::Archive,
@@ -476,51 +625,24 @@ async fn import_member(
     if publication.report.cas_blake3 != expected_hash {
         return Err(Failure("gallery_extracted_hash_mismatch"));
     }
-    let mut properties = views::binding_properties(
-        work,
-        MediaKind::Image,
-        if member.file.primary {
-            MediaRole::Primary
-        } else {
-            MediaRole::Attachment
+    let reused_link = link_member_file(
+        library,
+        MemberLink {
+            snapshot: source.snapshot(),
+            member,
+            work,
+            file_item_id: &publication.item.summary.id,
+            archive_item_id: &archive_file.item.summary.id,
+            archive_cas_blake3: &archive_file.report.cas_blake3,
+            actual_member_path: &entry.page.name,
+            archive_entry: entry.page.id.entry,
+            archive_ordinal: entry.archive_ordinal,
+            gallery_ordinal: ordinal,
+            reconciled: entry.reconciled,
+            name: &name,
         },
-        &name,
-        Some(ordinal as i64),
-    )?;
-    properties.insert(MEMBER_ORIGIN.into(), json!({
-        "version":1, "snapshot":source.snapshot(), "gallery_id":member.gallery_id, "image_id":member.image_id,
-        "file_id":member.file.file_id, "primary":member.file.primary,
-        "archive_file_id":member.archive.file_id, "archive_source_path":member.archive.path,
-        "archive_item_id":archive_file.item.summary.id, "archive_cas_blake3":archive_file.report.cas_blake3,
-        "declared_member_path":member.declared_member_path, "actual_member_path":entry.page.name,
-        "declared_source_path":member.file.path, "archive_entry":entry.page.id.entry,
-        "archive_page_ordinal":entry.archive_ordinal, "gallery_page_ordinal":ordinal,
-        "match":if entry.reconciled {"size_md5"} else {"exact_path"}, "source_md5":member.file.md5,
-    }));
-    let linked = library
-        .catalog()
-        .link(
-            format!("stash-gallery-link-v1:{}", member_key(source, member)?),
-            WORK_FILE_RELATION.into(),
-            work.into(),
-            publication.item.summary.id.clone(),
-            Assertion {
-                source: format!("stash:{}", source.snapshot()),
-                confirmed: true,
-                role: Some(
-                    if member.file.primary {
-                        "primary"
-                    } else {
-                        "alternative"
-                    }
-                    .into(),
-                ),
-                properties,
-            },
-        )
-        .await
-        .map_err(|_| Failure("gallery_work_link"))?;
-    metadata::check_receipt(&linked)?;
+    )
+    .await?;
     source_tree::record_file(
         library,
         source.snapshot(),
@@ -542,7 +664,7 @@ async fn import_member(
         gallery_page_ordinal: Some(ordinal),
         md5_reconciled: entry.reconciled,
         reused_job: publication.report.reused_job,
-        reused_link: linked.receipt.duplicate,
+        reused_link,
     };
     drop(publication);
     fs::remove_file(&path).map_err(|_| Failure("gallery_staging_cleanup"))?;

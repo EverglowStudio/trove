@@ -7,8 +7,13 @@ use crate::{
 };
 use clap::Parser;
 use serde_json::json;
-use trove_core::library::catalog::{self, WORK_FILE_RELATION, facts::PAGE_ORDINAL};
-use weft_core::items::{ItemPeerVersion, ItemQuery, ItemQueryScope};
+use trove_core::library::catalog::{
+    self, ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, FILE_TYPE, WORK_ARTIFACT_RELATION,
+    facts::PAGE_ORDINAL,
+};
+use weft_core::items::{
+    ItemContentKind, ItemFile, ItemPeerVersion, ItemProperties, ItemQuery, ItemQueryScope,
+};
 use weft_storage::sea_orm::{
     ConnectionTrait,
     sea_query::{Alias, Expr, ExprTrait, Query},
@@ -363,30 +368,76 @@ async fn explicit_title_repair_precedes_audit_preserves_metadata_and_reopens_ide
     seed_raw(&source, &library).await;
     let before = gallery_items(&source, &library).await;
     let gallery_id = before["galleries:2"].summary.id.clone();
-    let link = catalog::assertion_mutation(
-        "page-link".into(),
-        WORK_FILE_RELATION.into(),
+    let artifact = catalog::record_mutation(
+        "page-artifact".into(),
+        catalog::Record {
+            type_id: ARTIFACT_TYPE.into(),
+            title: "page-0001.jpg".into(),
+            external_id: None,
+            properties: ItemProperties::new(),
+        },
+    )
+    .unwrap();
+    let file = ItemMutation::Create {
+        temp_id: "page-file".into(),
+        kind: ItemContentKind::File,
+        types: vec![FILE_TYPE.into()],
+        title: "page-0001.jpg".into(),
+        properties: ItemProperties::new(),
+        file: Some(ItemFile {
+            hash: "ab".repeat(32),
+            size: 1,
+            media_type: "image/jpeg".into(),
+        }),
+    };
+    let work_link = catalog::assertion_mutation(
+        "page-artifact-link".into(),
+        WORK_ARTIFACT_RELATION.into(),
         ItemRef::Id(gallery_id.clone()),
-        ItemRef::Id(before["galleries:3"].summary.id.clone()),
+        ItemRef::Temp("page-artifact".into()),
         catalog::Assertion {
             source: "synthetic".into(),
             confirmed: true,
-            role: Some("content".into()),
+            role: None,
             properties: [(PAGE_ORDINAL.into(), json!(1))].into(),
         },
     )
     .unwrap();
-    check_receipt(
-        &library
-            .apply("synthetic-page".into(), None, vec![link])
-            .await
-            .unwrap(),
+    let rep_link = catalog::assertion_mutation(
+        "page-rep-link".into(),
+        ARTIFACT_FILE_RELATION.into(),
+        ItemRef::Temp("page-artifact".into()),
+        ItemRef::Temp("page-file".into()),
+        catalog::Assertion {
+            source: "synthetic".into(),
+            confirmed: true,
+            role: None,
+            properties: [(PAGE_ORDINAL.into(), json!(1))].into(),
+        },
     )
     .unwrap();
+    let page_receipt = library
+        .apply(
+            "synthetic-page".into(),
+            None,
+            vec![artifact, file, work_link, rep_link],
+        )
+        .await
+        .unwrap();
+    check_receipt(&page_receipt).unwrap();
+    let artifact_id = page_receipt.created_items["page-artifact"].clone();
     let query = ItemQuery {
         scope: ItemQueryScope::Children {
             parent: gallery_id,
-            relation: WORK_FILE_RELATION.into(),
+            relation: WORK_ARTIFACT_RELATION.into(),
+        },
+        predicate: Default::default(),
+        order: Vec::new(),
+    };
+    let rep_query = ItemQuery {
+        scope: ItemQueryScope::Children {
+            parent: artifact_id,
+            relation: ARTIFACT_FILE_RELATION.into(),
         },
         predicate: Default::default(),
         order: Vec::new(),
@@ -398,7 +449,15 @@ async fn explicit_title_repair_precedes_audit_preserves_metadata_and_reopens_ide
         .entries[0]
         .edge
         .clone();
+    let rep_edge_before = library
+        .query(rep_query.clone(), String::new(), 128)
+        .await
+        .unwrap()
+        .entries[0]
+        .edge
+        .clone();
     assert!(edge_before.is_some());
+    assert!(rep_edge_before.is_some());
     assert_eq!(
         metadata::audit(&source, &library, &host.files().owner())
             .await
@@ -478,6 +537,15 @@ async fn explicit_title_repair_precedes_audit_preserves_metadata_and_reopens_ide
         edge_before,
         library
             .query(query, String::new(), 128)
+            .await
+            .unwrap()
+            .entries[0]
+            .edge
+    );
+    assert_eq!(
+        rep_edge_before,
+        library
+            .query(rep_query, String::new(), 128)
             .await
             .unwrap()
             .entries[0]
