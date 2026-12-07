@@ -8,7 +8,10 @@ pub use super::identity::{
     MEMBER_NAMESPACE as PUBLICATION_MEMBER_NAMESPACE, MemberIdentity, NormalizedSourcePath,
     ProviderScopeMode, SOURCE_LOCATION_NAMESPACE as PUBLICATION_LOCATION_NAMESPACE,
 };
-pub use promote::{LocalPromotionSource, PromotionOutcome, PromotionRequest};
+pub use promote::{
+    LocalPromotionRepresentation, LocalPromotionSource, PromotedVariantBinding, PromotionOutcome,
+    PromotionRequest, resolve_promotion_variants,
+};
 
 use super::{
     facts::{self, FactOrigin, Facts, MediaKind, MediaRole, SourceFacts, TimeField, TimeInput},
@@ -94,14 +97,15 @@ pub enum SourceLocationMode {
     #[default]
     Observe,
     /// Explicit move event carrying the prior location binding: retires the
-    /// prior `located_at` binding on this member and binds the new path.
-    /// Replaying the exact same move event is idempotent.
+    /// exact prior `located_at` binding (`prior_binding_edge_id`) on this member
+    /// and binds the new path while recording `prior_binding_edge_id` on the
+    /// destination binding so replaying an already-applied move never disturbs
+    /// a newly observed copy at the old path.
     ExplicitMove {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prior_root_id: Option<String>,
         prior_rel_path: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        prior_binding_edge_id: Option<String>,
+        prior_binding_edge_id: String,
     },
     /// Complete authoritative scan of `(account_scope, root_id)` for this
     /// member: retires any locations under the same `(account_scope, root_id)`
@@ -334,17 +338,114 @@ struct PublicMedia {
     ext: Option<Map<String, Value>>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LocalCompanion {
-    companion: CompanionRole,
-}
-
-#[derive(Deserialize)]
+/// Companion file role for local imports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum CompanionRole {
+pub enum LocalCompanionRole {
     Subtitle,
     Metadata,
+}
+
+/// Authoritative public metadata envelope for `weft.local-import` targets.
+///
+/// Carries the persisted `LocalMemberIdentity` (`member_uuid` + optional
+/// non-secret `promotion_evidence`) plus optional local Work grouping and
+/// companion role so live projection, deletion-exclusion hooks, reclamation
+/// authority, and historical `native_import` all derive the exact same
+/// `local-member:<uuid>` identity across renames and moves.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalTargetMetadata {
+    pub local_member: LocalMemberIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_external_id: Option<ExternalId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion: Option<LocalCompanionRole>,
+}
+
+impl LocalTargetMetadata {
+    pub fn new(local_member: LocalMemberIdentity) -> Result<Self, ConnectError> {
+        local_member.external_id()?;
+        Ok(Self {
+            local_member,
+            work_external_id: None,
+            companion: None,
+        })
+    }
+
+    pub fn from_uuid(
+        member_uuid: impl Into<String>,
+        promotion_evidence: LocalPromotionEvidence,
+    ) -> Result<Self, ConnectError> {
+        Self::new(LocalMemberIdentity::from_uuid(
+            member_uuid,
+            promotion_evidence,
+        )?)
+    }
+
+    pub fn with_work_external_id(
+        mut self,
+        work_external_id: ExternalId,
+    ) -> Result<Self, ConnectError> {
+        work_external_id.key()?;
+        identity::validate_authorized_namespace(
+            identity::LOCAL_PUBLICATION_PROVIDER,
+            &AccountScope::Shared,
+            &work_external_id.namespace,
+        )?;
+        self.work_external_id = Some(work_external_id);
+        Ok(self)
+    }
+
+    pub fn with_companion(mut self, companion: LocalCompanionRole) -> Self {
+        self.companion = Some(companion);
+        self
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self, ConnectError> {
+        if bytes.is_empty() {
+            return Err(ConnectError::invalid_argument(
+                "local import target requires persisted local_member identity",
+            ));
+        }
+        if bytes.len() > MAX_PUBLIC_METADATA_BYTES {
+            return Err(ConnectError::invalid_argument(
+                "local target metadata exceeds the target size limit",
+            ));
+        }
+        let mut json = serde_json::Deserializer::from_slice(bytes);
+        let parsed: Self = object(&mut json)
+            .and_then(|value| json.end().map(|()| value))
+            .map_err(|_| {
+                ConnectError::invalid_argument(
+                    "invalid local import metadata; expected persisted local_member identity",
+                )
+            })?;
+        parsed.local_member.external_id()?;
+        if let Some(work_ext) = &parsed.work_external_id {
+            work_ext.key()?;
+            identity::validate_authorized_namespace(
+                identity::LOCAL_PUBLICATION_PROVIDER,
+                &AccountScope::Shared,
+                &work_ext.namespace,
+            )?;
+        }
+        Ok(parsed)
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ConnectError> {
+        self.local_member.external_id()?;
+        if let Some(work_ext) = &self.work_external_id {
+            work_ext.key()?;
+            identity::validate_authorized_namespace(
+                identity::LOCAL_PUBLICATION_PROVIDER,
+                &AccountScope::Shared,
+                &work_ext.namespace,
+            )?;
+        }
+        serde_json::to_vec(self)
+            .map_err(|_| ConnectError::internal("failed to serialize local target metadata"))
+    }
 }
 
 /// An envelope whose immutable provider bytes passed strict structural and
@@ -391,13 +492,25 @@ impl PublicationMetadata {
         &self.0.work.external_id
     }
 
+    /// Canonical Work `ExternalId` scoped under `(provider, account_scope)`.
+    /// Account-private publications always incorporate the account scope so
+    /// distinct accounts never collide on Work records.
+    pub fn work_external_id_scoped(
+        &self,
+        provider: &str,
+        account_scope: &AccountScope,
+    ) -> Result<ExternalId, ConnectError> {
+        let effective = self.effective_account_scope(provider, account_scope)?;
+        identity::scoped_work_external_id(provider, &effective, &self.0.work.external_id)
+    }
+
     /// Returns `true` when this envelope includes a media member (as opposed to
     /// a zero-media text/metadata-only work).
     pub fn has_media(&self) -> bool {
         self.0.media.is_some()
     }
 
-    /// All declared author `ExternalId`s in canonical order.
+    /// All declared author `ExternalId`s in canonical order (unscoped raw IDs).
     pub fn author_external_ids(&self) -> Vec<&ExternalId> {
         self.0
             .authors
@@ -406,12 +519,34 @@ impl PublicationMetadata {
             .collect()
     }
 
-    /// Effective representation `variant_key` for media publications.
-    pub fn variant_key(&self) -> &str {
+    /// All declared author `ExternalId`s canonicalized and scoped under
+    /// `(provider, account_scope)`.
+    pub fn author_external_ids_scoped(
+        &self,
+        provider: &str,
+        account_scope: &AccountScope,
+    ) -> Result<Vec<ExternalId>, ConnectError> {
+        let effective = self.effective_account_scope(provider, account_scope)?;
+        self.0
+            .authors
+            .iter()
+            .map(|author| {
+                identity::scoped_author_external_id(provider, &effective, &author.external_id)
+            })
+            .collect()
+    }
+
+    /// Explicit `variant_key` declared in `media.variant_key`, if any.
+    pub fn explicit_variant_key(&self) -> Option<&str> {
         self.0
             .media
             .as_ref()
             .and_then(|media| media.variant_key.as_deref())
+    }
+
+    /// Effective representation `variant_key` for media publications.
+    pub fn variant_key(&self) -> &str {
+        self.explicit_variant_key()
             .unwrap_or(facts::DEFAULT_VARIANT_KEY)
     }
 
@@ -504,6 +639,12 @@ impl PublicationMetadata {
         MemberIdentity::single_file_target(provider, account_scope.clone(), target).external_id()
     }
 
+    /// Canonical Class 3 local unattributed member identity directly from a
+    /// persisted hyphenated lowercase local member UUID.
+    pub fn local_member_external_id(member_uuid: &str) -> Result<ExternalId, ConnectError> {
+        identity::local_member_external_id(member_uuid)
+    }
+
     /// The publisher and deletion fence use the same authoritative identity
     /// for a target regardless of companion role evidence or zero-media shape.
     pub fn target_member_external_id(
@@ -520,13 +661,26 @@ impl PublicationMetadata {
     }
 
     /// Account-scoped target member identity resolution.
+    ///
+    /// - For local import providers (`weft.local-import`, `trove.local`, `local`),
+    ///   strictly resolves the persisted `LocalMemberIdentity` from
+    ///   `LocalTargetMetadata` (`local-member:<uuid>`) and NEVER falls back to
+    ///   a path-derived `SingleFileTarget`.
+    /// - For non-local providers with empty `public_metadata`, constructs the
+    ///   canonical Class 2 `SingleFileTarget` identity.
+    /// - For structured platform envelopes, constructs the Class 1 platform
+    ///   member identity.
     pub fn target_member_external_id_scoped(
         provider: &str,
         account_scope: &AccountScope,
         target: &str,
         public_metadata: &[u8],
     ) -> Result<Option<ExternalId>, ConnectError> {
-        if uses_file_identity(provider, public_metadata) {
+        if identity::is_local_provider(provider) {
+            let local = LocalTargetMetadata::parse(public_metadata)?;
+            return local.local_member.external_id().map(Some);
+        }
+        if public_metadata.is_empty() {
             return Self::file_member_external_id_scoped(provider, account_scope, target).map(Some);
         }
         match Self::parse(public_metadata) {
@@ -539,8 +693,15 @@ impl PublicationMetadata {
         }
     }
 
-    /// Interpret durable evidence from source discovery. Local role evidence
-    /// augments a file-only target without setting author, work, or file identity.
+    /// Interpret durable evidence from source discovery.
+    ///
+    /// - Local import providers (`weft.local-import`, `trove.local`, `local`)
+    ///   require a `LocalTargetMetadata` envelope carrying a persisted
+    ///   `LocalMemberIdentity` so renaming or moving a file never changes its
+    ///   Catalog identity.
+    /// - Non-local single-file targets with empty `public_metadata` construct a
+    ///   Class 2 `SingleFileTarget` publication.
+    /// - Non-local structured envelopes parse as Class 1 platform publications.
     pub fn from_target(
         provider: &str,
         target: &str,
@@ -549,23 +710,51 @@ impl PublicationMetadata {
         collection: Option<&str>,
         public_metadata: &[u8],
     ) -> Result<Self, ConnectError> {
-        if !uses_file_identity(provider, public_metadata) {
-            return Self::parse(public_metadata);
+        if identity::is_local_provider(provider) {
+            let local = LocalTargetMetadata::parse(public_metadata)?;
+            return Self::from_local_target(&local, name, file, collection);
         }
-        let mut publication = Self::from_file(provider, target, name, file, collection);
-        if !public_metadata.is_empty() {
-            let mut json = serde_json::Deserializer::from_slice(public_metadata);
-            let evidence: LocalCompanion = object(&mut json)
-                .and_then(|value| json.end().map(|()| value))
-                .map_err(|_| ConnectError::invalid_argument("invalid local companion metadata"))?;
-            if let Some(media) = publication.0.media.as_mut() {
-                media.role = Some(match evidence.companion {
-                    CompanionRole::Subtitle => MediaRole::Subtitle,
-                    CompanionRole::Metadata => MediaRole::Metadata,
-                });
-            }
+        if public_metadata.is_empty() {
+            return Ok(Self::from_file(provider, target, name, file, collection));
+        }
+        Self::parse(public_metadata)
+    }
+
+    /// Construct a Class 3 local publication directly from a parsed
+    /// `LocalTargetMetadata` envelope (persisted UUID + optional work grouping
+    /// and companion role).
+    pub fn from_local_target(
+        local_target: &LocalTargetMetadata,
+        name: &str,
+        file: &ItemFile,
+        collection: Option<&str>,
+    ) -> Result<Self, ConnectError> {
+        let mut publication =
+            Self::from_local_member(local_target.local_member.clone(), name, file, collection)?;
+        if let Some(work_ext) = &local_target.work_external_id {
+            publication = publication.with_local_work_external_id(work_ext.clone())?;
+        }
+        if let Some(companion) = local_target.companion {
+            publication = publication.with_companion_role(companion)?;
         }
         Ok(publication)
+    }
+
+    /// Set the media companion role (`subtitle` or `metadata`) on a local member publication.
+    pub fn with_companion_role(
+        mut self,
+        companion: LocalCompanionRole,
+    ) -> Result<Self, ConnectError> {
+        let Some(media) = self.0.media.as_mut() else {
+            return Err(ConnectError::invalid_argument(
+                "zero-media publication cannot carry a companion role",
+            ));
+        };
+        media.role = Some(match companion {
+            LocalCompanionRole::Subtitle => MediaRole::Subtitle,
+            LocalCompanionRole::Metadata => MediaRole::Metadata,
+        });
+        Ok(self)
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, ConnectError> {
@@ -611,7 +800,7 @@ impl PublicationMetadata {
             facts::validate_public_text(body, "work body")?;
         }
         if let Some(format) = &metadata.work.body_format {
-            nonempty(format, 32, "work body format")?;
+            facts::validate_body_format(format)?;
         }
         if let Some(url) = &metadata.work.source_url {
             facts::validate_public_url(url, "work source url")?;
@@ -869,15 +1058,16 @@ impl PublicationMetadata {
     }
 
     /// Attach an explicit move event (`SourceLocationMode::ExplicitMove`) carrying
-    /// the prior location binding so the old location is retired cleanly while
-    /// replaying the exact same move remains strictly idempotent.
+    /// the required prior location binding edge ID so the exact prior location is
+    /// retired cleanly while replaying an already-applied move never disturbs a
+    /// newly observed copy at the old path.
     pub fn with_source_location_move(
         mut self,
         root_id: Option<&str>,
         rel_path: &str,
         prior_root_id: Option<&str>,
         prior_rel_path: &str,
-        prior_binding_edge_id: Option<&str>,
+        prior_binding_edge_id: &str,
     ) -> Result<Self, ConnectError> {
         let Some(media) = self.0.media.as_mut() else {
             return Err(ConnectError::invalid_argument(
@@ -888,15 +1078,14 @@ impl PublicationMetadata {
         let normalized_prior = normalize_local_source_rel_path(prior_rel_path)?;
         let validated_root = root_id.map(validate_source_root_id).transpose()?;
         let validated_prior_root = prior_root_id.map(validate_source_root_id).transpose()?;
-        if let Some(edge_id) = prior_binding_edge_id {
-            nonempty(edge_id, 128, "prior binding edge id")?;
-        }
+        nonempty(prior_binding_edge_id, 128, "prior binding edge id")?;
+        facts::validate_public_text(prior_binding_edge_id, "prior binding edge id")?;
         media.source_rel_path = Some(normalized.rel_path);
         media.explicit_source_root_id = validated_root.map(str::to_owned);
         media.location_mode = SourceLocationMode::ExplicitMove {
             prior_root_id: validated_prior_root.map(str::to_owned),
             prior_rel_path: normalized_prior.rel_path,
-            prior_binding_edge_id: prior_binding_edge_id.map(str::to_owned),
+            prior_binding_edge_id: prior_binding_edge_id.to_owned(),
         };
         Ok(self)
     }
@@ -1033,6 +1222,9 @@ fn validate_media(media: &mut PublicMedia) -> Result<(), ConnectError> {
         nonempty(host, 255, "media source host")?;
         facts::validate_public_text(host, "media source host")?;
     }
+    if let Some(raw_path) = media.source_rel_path.as_deref() {
+        facts::validate_public_relative_path(raw_path, false, "media source_rel_path")?;
+    }
     if let Some(ext) = &media.ext {
         facts::validate_ext(ext)?;
     }
@@ -1054,9 +1246,8 @@ fn validate_media(media: &mut PublicMedia) -> Result<(), ConnectError> {
                 validate_source_root_id(root)?;
             }
             *prior_rel_path = normalize_source_rel_path(prior_rel_path)?.rel_path;
-            if let Some(edge_id) = prior_binding_edge_id.as_deref() {
-                nonempty(edge_id, 128, "prior binding edge id")?;
-            }
+            nonempty(prior_binding_edge_id, 128, "prior binding edge id")?;
+            facts::validate_public_text(prior_binding_edge_id, "prior binding edge id")?;
         }
         SourceLocationMode::CompleteScan {
             additional_rel_paths,
@@ -1164,10 +1355,6 @@ impl PublicMedia {
     }
 }
 
-fn uses_file_identity(provider: &str, public_metadata: &[u8]) -> bool {
-    provider == LOCAL_IMPORT_PROVIDER || public_metadata.is_empty()
-}
-
 impl PublicMetadata {
     fn effective_account_scope(
         &self,
@@ -1184,8 +1371,17 @@ impl PublicMetadata {
             }
             None => AccountScope::Shared,
         };
+        let mut author_scopes = Vec::with_capacity(self.authors.len());
+        for author in &self.authors {
+            let (_, scope) =
+                identity::resolve_namespace_account_scope(provider, &author.external_id.namespace)?;
+            author_scopes.push(scope);
+        }
         let mut chosen: Option<&str> = None;
-        for scope in [explicit_scope, &envelope_scope, &work_scope, &media_scope] {
+        for scope in [explicit_scope, &envelope_scope, &work_scope, &media_scope]
+            .into_iter()
+            .chain(author_scopes.iter())
+        {
             if let AccountScope::Account(val) = scope {
                 if let Some(prev) = chosen
                     && prev != val
@@ -1375,6 +1571,7 @@ fn update_properties(
     mut properties: ItemProperties,
     mutations: &mut Vec<ItemMutation>,
 ) -> Result<(), ConnectError> {
+    facts::validate_public_properties(&properties)?;
     if let Some(Value::Object(patch)) = properties.remove(facts::EXT_PROPERTY) {
         let existing_ext = item
             .properties
@@ -1591,6 +1788,7 @@ impl Catalog<'_> {
         let mutations = self
             .publication_mutations(provider, file, public, None)
             .await?;
+        let mut created_work_id = None;
         let mut created_work_body = None;
         let post_apply_version = if mutations.is_empty() {
             // Each query has its own snapshot. A no-op requires one consistent version.
@@ -1614,12 +1812,15 @@ impl Catalog<'_> {
                     "publication was not applied",
                 ));
             }
+            created_work_id = result.created_items.get("work").cloned();
             created_work_body = result.created_items.get(WORK_BODY_TEMP_ID).cloned();
             result.state.applied_version
         };
-        self.finalize_publication_body(
+        self.finalize_publication_body_scoped(
+            provider,
+            file.account_scope,
             public,
-            None,
+            created_work_id.as_deref(),
             created_work_body.as_deref(),
             &post_apply_version,
         )
@@ -1634,6 +1835,49 @@ impl Catalog<'_> {
     /// cannot overwrite a newer publication's body text.
     pub async fn finalize_publication_body(
         &self,
+        metadata: &PublicationMetadata,
+        work_id: Option<&str>,
+        created_work_body_id: Option<&str>,
+        expected_graph_version: &ItemVersion,
+    ) -> Result<(), ConnectError> {
+        self.finalize_publication_body_inner(
+            None,
+            None,
+            metadata,
+            work_id,
+            created_work_body_id,
+            expected_graph_version,
+        )
+        .await
+    }
+
+    /// Account-scoped variant of `finalize_publication_body` that resolves the
+    /// Work using `work_external_id_scoped(provider, effective_scope)` when
+    /// `work_id` is not supplied by the caller.
+    pub async fn finalize_publication_body_scoped(
+        &self,
+        provider: &str,
+        account_scope: Option<&str>,
+        metadata: &PublicationMetadata,
+        work_id: Option<&str>,
+        created_work_body_id: Option<&str>,
+        expected_graph_version: &ItemVersion,
+    ) -> Result<(), ConnectError> {
+        self.finalize_publication_body_inner(
+            Some(provider),
+            account_scope,
+            metadata,
+            work_id,
+            created_work_body_id,
+            expected_graph_version,
+        )
+        .await
+    }
+
+    async fn finalize_publication_body_inner(
+        &self,
+        provider: Option<&str>,
+        account_scope: Option<&str>,
         metadata: &PublicationMetadata,
         work_id: Option<&str>,
         created_work_body_id: Option<&str>,
@@ -1654,13 +1898,15 @@ impl Catalog<'_> {
             let resolved_work_id = if let Some(id) = work_id {
                 id.to_owned()
             } else {
+                let lookup_work_ext = match provider {
+                    Some(provider) => {
+                        let scope = AccountScope::from_optional(account_scope)?;
+                        metadata.work_external_id_scoped(provider, &scope)?
+                    }
+                    None => metadata.0.work.external_id.clone(),
+                };
                 let works = self
-                    .lookup(
-                        Some(WORK_TYPE.into()),
-                        metadata.0.work.external_id.clone(),
-                        String::new(),
-                        2,
-                    )
+                    .lookup(Some(WORK_TYPE.into()), lookup_work_ext, String::new(), 2)
                     .await?;
                 let [work] = works.entries.as_slice() else {
                     return Err(ConnectError::failed_precondition(
@@ -1721,7 +1967,7 @@ impl Catalog<'_> {
         }
         facts::validate_public_text(text, "work body")?;
         if let Some(format) = format {
-            nonempty(format, 32, "work body format")?;
+            facts::validate_body_format(format)?;
         }
         let observed_version = self.library.state().await?.applied_version;
         let work = self.get(work_id.to_owned()).await?;
@@ -1960,6 +2206,7 @@ impl Catalog<'_> {
             metadata,
             retained_work,
             &BTreeSet::new(),
+            None,
         )
         .await
     }
@@ -1971,6 +2218,7 @@ impl Catalog<'_> {
         metadata: &PublicationMetadata,
         retained_work: Option<&Item>,
         allowed_transfer_file_keys: &BTreeSet<String>,
+        variant_key_override: Option<&str>,
     ) -> Result<Vec<ItemMutation>, ConnectError> {
         let public = &metadata.0;
         let Some(media) = &public.media else {
@@ -1978,6 +2226,16 @@ impl Catalog<'_> {
                 "zero-media publication cannot bind a File item; use project_work_metadata",
             ));
         };
+        if identity::is_local_provider(provider)
+            && matches!(
+                public.member_class,
+                MetadataMemberClass::SingleFileTarget { .. }
+            )
+        {
+            return Err(ConnectError::invalid_argument(
+                "local import requires a persisted LocalMemberIdentity (local-member:<uuid>), not a path-derived single-file target",
+            ));
+        }
         let explicit_scope = AccountScope::from_optional(publication.account_scope)?;
         let effective_scope = metadata.effective_account_scope(provider, &explicit_scope)?;
         metadata.validate_namespaces(provider, &effective_scope)?;
@@ -2019,6 +2277,7 @@ impl Catalog<'_> {
             &work,
             &file,
             allowed_transfer_file_keys,
+            variant_key_override,
             &mut mutations,
         )
         .await?;
@@ -2041,7 +2300,12 @@ impl Catalog<'_> {
         let mut author_refs: BTreeMap<String, ItemRef> = BTreeMap::new();
         let mut author_edges: Vec<(ItemRef, String)> = Vec::new();
         for (idx, author) in public.authors.iter().enumerate() {
-            let ext_key = author.external_id.key()?;
+            let scoped_author_ext = identity::scoped_author_external_id(
+                provider,
+                effective_scope,
+                &author.external_id,
+            )?;
+            let ext_key = scoped_author_ext.key()?;
             let author_ref = if let Some(existing) = author_refs.get(&ext_key) {
                 existing.clone()
             } else {
@@ -2068,7 +2332,7 @@ impl Catalog<'_> {
                     .publication_record(
                         format!("author-{idx}"),
                         PUBLIC_IDENTITY_TYPE,
-                        &author.external_id,
+                        &scoped_author_ext,
                         author.title.as_deref(),
                         author_props,
                         mutations,
@@ -2086,12 +2350,14 @@ impl Catalog<'_> {
             author_edges.push((author_ref, role));
         }
 
+        let scoped_work_ext =
+            identity::scoped_work_external_id(provider, effective_scope, &public.work.external_id)?;
         let mut work_properties = public.work.properties(source_provider)?;
         if record_pub_provider {
             work_properties.insert(PUBLICATION_PROVIDER.into(), provider.into());
         }
         let work = if let Some(item) = retained_work {
-            let key = public.work.external_id.key()?;
+            let key = scoped_work_ext.key()?;
             if !item.summary.types.iter().any(|ty| ty == WORK_TYPE)
                 || item
                     .properties
@@ -2114,7 +2380,7 @@ impl Catalog<'_> {
             self.publication_record(
                 "work".into(),
                 WORK_TYPE,
-                &public.work.external_id,
+                &scoped_work_ext,
                 Some(&public.work.title),
                 work_properties,
                 mutations,
@@ -2129,18 +2395,20 @@ impl Catalog<'_> {
             };
             match existing_body {
                 Some(body) => {
-                    if let Some(format) = public.work.body_format.as_deref()
-                        && body
+                    if let Some(format) = public.work.body_format.as_deref() {
+                        facts::validate_body_format(format)?;
+                        if body
                             .properties
                             .get(facts::BODY_FORMAT_PROPERTY)
                             .and_then(Value::as_str)
                             != Some(format)
-                    {
-                        mutations.push(ItemMutation::SetProperty {
-                            item: ItemRef::Id(body.summary.id),
-                            key: facts::BODY_FORMAT_PROPERTY.into(),
-                            value: Some(format.into()),
-                        });
+                        {
+                            mutations.push(ItemMutation::SetProperty {
+                                item: ItemRef::Id(body.summary.id),
+                                key: facts::BODY_FORMAT_PROPERTY.into(),
+                                value: Some(format.into()),
+                            });
+                        }
                     }
                 }
                 None => {
@@ -2182,10 +2450,15 @@ impl Catalog<'_> {
             .await?;
         }
 
-        let tag_namespace = match effective_scope {
-            AccountScope::Shared => provider.to_owned(),
-            AccountScope::Account(acct) => format!("{provider}:{acct}"),
-        };
+        let tag_namespace =
+            if provider.starts_with("trove.") || identity::is_local_provider(provider) {
+                identity::canonical_entity_namespace(provider, effective_scope)?
+            } else {
+                match effective_scope {
+                    AccountScope::Shared => provider.to_owned(),
+                    AccountScope::Account(acct) => format!("{provider}:{acct}"),
+                }
+            };
         for (index, tag) in public.tags.iter().enumerate() {
             let external_id = ExternalId {
                 namespace: tag_namespace.clone(),
@@ -2415,6 +2688,7 @@ fn update_publication_record(
         && type_id == WORK_TYPE
         && item.summary.title != title
     {
+        facts::validate_public_text(title, "catalog record title")?;
         mutations.push(ItemMutation::SetTitle {
             item: id.clone(),
             title: title.into(),

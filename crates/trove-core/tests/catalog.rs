@@ -88,8 +88,8 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
     let initialized = catalog.initialize().await.unwrap();
     // The receipt preserves the base Catalog v4 schema IDs. Its state also
     // includes the directory and subscription schema declarations.
-    assert_eq!(initialized.created_items.len(), 81);
-    assert_eq!(initialized.state.item_count, 85);
+    assert_eq!(initialized.created_items.len(), 82);
+    assert_eq!(initialized.state.item_count, 86);
     let registered_types = library
         .query(
             query(ItemQueryScope::All, TYPE_SCHEMA_TYPE),
@@ -151,6 +151,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
                     | facts::SUMMARY_PROPERTY
                     | facts::BODY_FORMAT_PROPERTY
                     | facts::USER_NOTE_PROPERTY
+                    | facts::MOVED_FROM_BINDINGS_PROPERTY
                     | SUBSCRIPTION_CONFIG_PROPERTY
             )
         );
@@ -160,7 +161,9 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         }
         if matches!(
             definition.name.as_str(),
-            facts::SOURCE_DIR_COMPONENTS | facts::ALIASES_PROPERTY
+            facts::SOURCE_DIR_COMPONENTS
+                | facts::ALIASES_PROPERTY
+                | facts::MOVED_FROM_BINDINGS_PROPERTY
         ) {
             assert_eq!(definition.value_type, ItemSchemaValueType::String);
             assert_eq!(definition.cardinality, ItemSchemaCardinality::Many);
@@ -205,6 +208,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             facts::SUMMARY_PROPERTY,
             facts::BODY_FORMAT_PROPERTY,
             facts::USER_NOTE_PROPERTY,
+            facts::MOVED_FROM_BINDINGS_PROPERTY,
             facts::DATE_FACTS,
             facts::PRESENTATION_FACTS,
         ]
@@ -1403,7 +1407,7 @@ async fn presentation_name_index_projects_existing_items_and_binding_edges() {
     );
     let initialized = library.catalog().initialize().await.unwrap();
     assert!(initialized.receipt.applied && initialized.receipt.durable);
-    assert_eq!(initialized.created_items.len(), 81);
+    assert_eq!(initialized.created_items.len(), 82);
     let matches = library.query(query, String::new(), 2).await.unwrap();
     assert_eq!(matches.entries.len(), 1);
     assert_eq!(matches.entries[0].item.id, created.created_items["work"]);

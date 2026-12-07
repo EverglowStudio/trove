@@ -1,6 +1,9 @@
 use super::*;
 use std::sync::Arc;
-use trove_core::library::catalog::projection::{LocalPromotionSource, WORK_BODY_TEMP_ID};
+use trove_core::library::catalog::projection::{
+    LocalMemberIdentity, LocalPromotionEvidence, LocalPromotionRepresentation,
+    LocalPromotionSource, WORK_BODY_TEMP_ID,
+};
 use weft_core::{client::Client, items::ItemBodyKey};
 
 const LOCAL_IMPORT_PROVIDER: &str = "weft.local-import";
@@ -419,6 +422,7 @@ async fn local_source_location_via_metadata_creates_location_and_rejects_absolut
     let file_item = library.get(file_id.clone()).await.unwrap();
     let item_file = file_item.summary.file.as_ref().unwrap();
 
+    let local_id = LocalMemberIdentity::new_v7(LocalPromotionEvidence::default()).unwrap();
     // Reject absolute host paths and invalid root IDs.
     for (root, path) in [
         (Some("root-alpha"), "/Users/alice/clip.mp4"),
@@ -429,16 +433,12 @@ async fn local_source_location_via_metadata_creates_location_and_rejects_absolut
         (Some("C:\\Root"), "albums/clip.mp4"),
         (Some("../bad-root"), "albums/clip.mp4"),
     ] {
-        let err = PublicationMetadata::from_file(
-            LOCAL_IMPORT_PROVIDER,
-            "target-bad",
-            "clip.mp4",
-            item_file,
-            None,
-        )
-        .with_source_location(root, path)
-        .err()
-        .expect("expected invalid local source location error");
+        let err =
+            PublicationMetadata::from_local_member(local_id.clone(), "clip.mp4", item_file, None)
+                .unwrap()
+                .with_source_location(root, path)
+                .err()
+                .expect("expected invalid local source location error");
         assert_eq!(
             err.code,
             ErrorCode::InvalidArgument,
@@ -447,15 +447,10 @@ async fn local_source_location_via_metadata_creates_location_and_rejects_absolut
     }
 
     // Valid logical root_id + relative path creates trove:source_location on projection.
-    let meta = PublicationMetadata::from_file(
-        LOCAL_IMPORT_PROVIDER,
-        "target-ok",
-        "clip.mp4",
-        item_file,
-        None,
-    )
-    .with_source_location(Some("root-alpha"), "albums/2026/clip.mp4")
-    .unwrap();
+    let meta = PublicationMetadata::from_local_member(local_id, "clip.mp4", item_file, None)
+        .unwrap()
+        .with_source_location(Some("root-alpha"), "albums/2026/clip.mp4")
+        .unwrap();
     catalog
         .project_metadata(
             LOCAL_IMPORT_PROVIDER,
@@ -557,6 +552,7 @@ async fn local_promotion_guards_provenance_collisions_curation_retained_work_and
             provider: PROVIDER,
             metadata: &provider_meta,
             view: None,
+            account_scope: None,
             target_deleted: false,
             retained_work_id: None,
             block_work_retirement: false,
@@ -658,6 +654,7 @@ async fn local_promotion_guards_provenance_collisions_curation_retained_work_and
             provider: PROVIDER,
             metadata: &target_meta,
             view: None,
+            account_scope: None,
             target_deleted: false,
             retained_work_id: None,
             block_work_retirement: false,
@@ -764,6 +761,12 @@ async fn local_promotion_guards_provenance_collisions_curation_retained_work_and
             work_id: Some(work_local.clone()),
             binding_edge_ids: vec![local_edge_id.clone()],
             file_ids: vec![file_a.clone()],
+            representations: vec![LocalPromotionRepresentation {
+                binding_edge_id: local_edge_id.clone(),
+                file_id: file_a.clone(),
+                variant_key: "1080p".into(),
+                is_preferred: true,
+            }],
         }
     );
 
@@ -775,6 +778,7 @@ async fn local_promotion_guards_provenance_collisions_curation_retained_work_and
             provider: PROVIDER,
             metadata: &target_meta,
             view: None,
+            account_scope: None,
             target_deleted: false,
             retained_work_id: Some(&retained_work),
             block_work_retirement: true,
@@ -793,6 +797,7 @@ async fn local_promotion_guards_provenance_collisions_curation_retained_work_and
             provider: PROVIDER,
             metadata: &target_meta,
             view: None,
+            account_scope: None,
             target_deleted: false,
             retained_work_id: Some(&retained_work),
             block_work_retirement: true,
@@ -936,14 +941,23 @@ async fn local_promotion_guards_provenance_collisions_curation_retained_work_and
         .await
         .unwrap();
 
+    let mut merge_meta_payload = target_payload.clone();
+    merge_meta_payload["media"]
+        .as_object_mut()
+        .unwrap()
+        .remove("variant_key");
+    let merge_meta =
+        PublicationMetadata::parse(&serde_json::to_vec(&merge_meta_payload).unwrap()).unwrap();
+
     for conflict_key in ["a-rating", "a-note", "a-var"] {
         let version = library.state().await.unwrap().applied_version;
         let outcome = catalog
             .promote_local_member(PromotionRequest {
                 source_artifact_id: &merge_seed.created_items[conflict_key],
                 provider: PROVIDER,
-                metadata: &target_meta,
+                metadata: &merge_meta,
                 view: None,
+                account_scope: None,
                 target_deleted: false,
                 retained_work_id: None,
                 block_work_retirement: false,
@@ -965,8 +979,9 @@ async fn local_promotion_guards_provenance_collisions_curation_retained_work_and
         .promote_local_member(PromotionRequest {
             source_artifact_id: &merge_seed.created_items["a-ok"],
             provider: PROVIDER,
-            metadata: &target_meta,
+            metadata: &merge_meta,
             view: None,
+            account_scope: None,
             target_deleted: false,
             retained_work_id: None,
             block_work_retirement: false,

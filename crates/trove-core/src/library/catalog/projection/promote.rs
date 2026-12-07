@@ -10,15 +10,127 @@ use super::{
 use std::collections::{BTreeMap, BTreeSet};
 use weft_core::items::{ItemPropertyMutation, ItemPropertyValue};
 
+/// Single representation binding inspected on a local source artifact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalPromotionRepresentation {
+    pub binding_edge_id: String,
+    pub file_id: String,
+    pub variant_key: String,
+    pub is_preferred: bool,
+}
+
+/// Deterministic mapping from a source representation on a local artifact to its
+/// resulting target variant on the promoted canonical artifact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromotedVariantBinding {
+    pub source_binding_edge_id: String,
+    pub file_id: String,
+    pub source_variant_key: String,
+    pub target_variant_key: String,
+    pub is_primary: bool,
+}
+
 /// Summary of a local source artifact's parent work and live representation
 /// bindings so callers (such as deletion-fence authorities) can check retained
-/// siblings or bindings before requesting retirement.
+/// siblings, bindings, and resulting target variants before requesting retirement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalPromotionSource {
     pub artifact_id: String,
     pub work_id: Option<String>,
     pub binding_edge_ids: Vec<String>,
     pub file_ids: Vec<String>,
+    pub representations: Vec<LocalPromotionRepresentation>,
+}
+
+impl LocalPromotionSource {
+    /// Deterministically resolve every resulting target `(file_id, target_variant_key)`
+    /// binding before admission so callers can verify deletion suppression across
+    /// all target variants.
+    pub fn resolve_variants(
+        &self,
+        metadata: &PublicationMetadata,
+    ) -> Result<Vec<PromotedVariantBinding>, ConnectError> {
+        resolve_promotion_variants(&self.representations, metadata)
+    }
+}
+
+/// Deterministically resolve source-to-target variant mappings for local promotion.
+///
+/// The single primary representation (preferred if present, otherwise lowest
+/// `binding_edge_id`) maps to `metadata.variant_key()`. Every remaining source
+/// representation keeps its own `variant_key`. Each physical `file_id` and each
+/// `target_variant_key` may appear at most once; conflicts fail closed.
+pub fn resolve_promotion_variants(
+    source_reps: &[LocalPromotionRepresentation],
+    metadata: &PublicationMetadata,
+) -> Result<Vec<PromotedVariantBinding>, ConnectError> {
+    if source_reps.is_empty() {
+        return Err(ConnectError::failed_precondition(
+            "promotion source artifact has no file representation",
+        ));
+    }
+    let mut sorted: Vec<&LocalPromotionRepresentation> = source_reps.iter().collect();
+    sorted.sort_by(|lhs, rhs| {
+        lhs.binding_edge_id
+            .cmp(&rhs.binding_edge_id)
+            .then_with(|| lhs.file_id.cmp(&rhs.file_id))
+            .then_with(|| lhs.variant_key.cmp(&rhs.variant_key))
+    });
+    let primary_pos = sorted.iter().position(|rep| rep.is_preferred).unwrap_or(0);
+    let primary = sorted[primary_pos];
+    let primary_target_variant = metadata
+        .explicit_variant_key()
+        .unwrap_or(primary.variant_key.as_str())
+        .to_owned();
+
+    let mut resolved = Vec::with_capacity(sorted.len());
+    let mut file_to_variant: BTreeMap<&str, String> = BTreeMap::new();
+    let mut variant_to_file: BTreeMap<String, &str> = BTreeMap::new();
+
+    file_to_variant.insert(primary.file_id.as_str(), primary_target_variant.clone());
+    variant_to_file.insert(primary_target_variant.clone(), primary.file_id.as_str());
+    resolved.push(PromotedVariantBinding {
+        source_binding_edge_id: primary.binding_edge_id.clone(),
+        file_id: primary.file_id.clone(),
+        source_variant_key: primary.variant_key.clone(),
+        target_variant_key: primary_target_variant,
+        is_primary: true,
+    });
+
+    for (idx, rep) in sorted.into_iter().enumerate() {
+        if idx == primary_pos {
+            continue;
+        }
+        let target_variant = rep.variant_key.clone();
+        if let Some(existing_variant) = file_to_variant.get(rep.file_id.as_str()) {
+            if *existing_variant == target_variant {
+                continue;
+            }
+            return Err(ConnectError::failed_precondition(format!(
+                "conflicting variant bindings ('{existing_variant}' and '{target_variant}') for file '{}' during promotion",
+                rep.file_id
+            )));
+        }
+        if let Some(existing_file) = variant_to_file.get(&target_variant) {
+            if *existing_file == rep.file_id.as_str() {
+                continue;
+            }
+            return Err(ConnectError::failed_precondition(format!(
+                "conflicting file binding for variant '{target_variant}' during promotion"
+            )));
+        }
+        file_to_variant.insert(rep.file_id.as_str(), target_variant.clone());
+        variant_to_file.insert(target_variant.clone(), rep.file_id.as_str());
+        resolved.push(PromotedVariantBinding {
+            source_binding_edge_id: rep.binding_edge_id.clone(),
+            file_id: rep.file_id.clone(),
+            source_variant_key: rep.variant_key.clone(),
+            target_variant_key: target_variant,
+            is_primary: false,
+        });
+    }
+
+    Ok(resolved)
 }
 
 /// Input for promoting a `local` logical member (`trove:artifact`) into a
@@ -28,9 +140,12 @@ pub struct PromotionRequest<'a> {
     pub provider: &'a str,
     pub metadata: &'a PublicationMetadata,
     pub view: Option<&'a ProviderViewSpec>,
+    /// Optional explicit account scope for account-scoped providers.
+    pub account_scope: Option<&'a str>,
     /// Result of checking the host's deletion-suppression fence for
-    /// `metadata.member_external_id(provider)`. When `true`, promotion aborts
-    /// cleanly without reviving the deleted canonical member.
+    /// `metadata.member_external_id_scoped(provider, effective_scope)` and every
+    /// resolved target variant. When `true`, promotion aborts cleanly without
+    /// reviving the deleted canonical member or variant.
     pub target_deleted: bool,
     pub expected_version: ItemVersion,
     /// Optional Work UUID retained by a prior member deletion for the same
@@ -107,12 +222,27 @@ impl Catalog<'_> {
             .collect();
         file_ids.sort();
         file_ids.dedup();
+        let representations = representations_from_entries(&source_reps);
         Ok(LocalPromotionSource {
             artifact_id: source_artifact.summary.id,
             work_id,
             binding_edge_ids,
             file_ids,
+            representations,
         })
+    }
+
+    /// Inspect a live local `trove:artifact` and deterministically resolve every
+    /// resulting target variant binding prior to promotion admission.
+    pub async fn resolve_local_promotion_variants(
+        &self,
+        source_artifact_id: &str,
+        metadata: &PublicationMetadata,
+    ) -> Result<Vec<PromotedVariantBinding>, ConnectError> {
+        let source = self
+            .inspect_local_promotion_source(source_artifact_id)
+            .await?;
+        source.resolve_variants(metadata)
     }
 
     /// Promote a local `trove:artifact` to a canonical provider identity using
@@ -122,7 +252,19 @@ impl Catalog<'_> {
         request: PromotionRequest<'_>,
     ) -> Result<PromotionOutcome, ConnectError> {
         nonempty(request.provider, 1024, "promotion provider")?;
-        let member_ext = request.metadata.member_external_id(request.provider)?;
+        let explicit_scope = AccountScope::from_optional(request.account_scope)?;
+        let effective_scope = request
+            .metadata
+            .effective_account_scope(request.provider, &explicit_scope)?;
+        request
+            .metadata
+            .validate_namespaces(request.provider, &effective_scope)?;
+        let member_ext = request
+            .metadata
+            .member_external_id_scoped(request.provider, &effective_scope)?;
+        let work_ext = request
+            .metadata
+            .work_external_id_scoped(request.provider, &effective_scope)?;
 
         // Branch 1: deletion suppression fence wins before any graph mutation.
         if request.target_deleted {
@@ -189,10 +331,10 @@ impl Catalog<'_> {
             false
         };
 
-        // Load optional caller-supplied retained Work for the target SourceWorkKey.
+        // Load optional caller-supplied retained Work for the target scoped SourceWorkKey.
         let retained_work = if let Some(retained_id) = request.retained_work_id {
             let item = self.library.get(retained_id.to_owned()).await?;
-            let expected_key = request.metadata.0.work.external_id.key()?;
+            let expected_key = work_ext.key()?;
             if !item.summary.types.iter().any(|ty| ty == WORK_TYPE)
                 || item
                     .properties
@@ -224,18 +366,31 @@ impl Catalog<'_> {
             });
         }
         let target_works = self
-            .lookup(
-                Some(WORK_TYPE.into()),
-                request.metadata.0.work.external_id.clone(),
-                String::new(),
-                2,
-            )
+            .lookup(Some(WORK_TYPE.into()), work_ext.clone(), String::new(), 2)
             .await?;
         if target_works.entries.len() > 1 {
             return Ok(PromotionOutcome::Conflict {
                 reason: "ambiguous canonical target work identity".into(),
             });
         }
+
+        let source_rep_descriptors = representations_from_entries(&source_reps);
+        let resolved_bindings =
+            match resolve_promotion_variants(&source_rep_descriptors, request.metadata) {
+                Ok(bindings) => bindings,
+                Err(err) if err.code == ErrorCode::FailedPrecondition => {
+                    return Ok(PromotionOutcome::Conflict {
+                        reason: err.message.unwrap_or_else(|| {
+                            "conflicting variant bindings during promotion".into()
+                        }),
+                    });
+                }
+                Err(err) => return Err(err),
+            };
+        let rep_by_edge_id: BTreeMap<&str, &crate::library::ItemEntry> = source_reps
+            .iter()
+            .filter_map(|entry| entry.edge.as_ref().map(|edge| (edge.id.as_str(), entry)))
+            .collect();
 
         let mut retired_binding_edge_ids: Vec<String> = source_reps
             .iter()
@@ -271,10 +426,11 @@ impl Catalog<'_> {
             }
         }
 
-        let primary_rep = source_reps
-            .iter()
-            .find(|entry| entry.edge.as_ref().is_some_and(edge_is_preferred))
-            .unwrap_or(&source_reps[0]);
+        let primary_binding = &resolved_bindings[0];
+        let primary_rep = rep_by_edge_id
+            .get(primary_binding.source_binding_edge_id.as_str())
+            .copied()
+            .ok_or_else(|| ConnectError::internal("missing primary promotion representation"))?;
         let primary_file_id = primary_rep.item.id.clone();
         let primary_file = primary_rep.item.file.clone();
         let source_first_import = source_artifact
@@ -360,11 +516,18 @@ impl Catalog<'_> {
             let mut mutations = Vec::new();
             let mut added_variants = Vec::new();
             let mut created_binding_temps = Vec::new();
-            for entry in &source_reps {
+            let mut transferred_file_ids = BTreeSet::new();
+            for binding in &resolved_bindings {
+                let entry = rep_by_edge_id
+                    .get(binding.source_binding_edge_id.as_str())
+                    .copied()
+                    .ok_or_else(|| {
+                        ConnectError::internal("missing resolved promotion representation")
+                    })?;
                 let Some(edge) = &entry.edge else {
                     continue;
                 };
-                let variant = edge_variant_key(edge);
+                let variant = binding.target_variant_key.as_str();
                 let src_sig = entry.item.file.as_ref().map(|f| (f.hash.clone(), f.size));
                 if let Some((existing_file_id, existing_sig)) = merged_variants.get(variant) {
                     if *existing_sig != src_sig {
@@ -379,6 +542,14 @@ impl Catalog<'_> {
                     // it was rejected above.
                     let _ = existing_file_id;
                     continue;
+                }
+                if !transferred_file_ids.insert(entry.item.id.clone()) {
+                    return Ok(PromotionOutcome::Conflict {
+                        reason: format!(
+                            "file '{}' cannot be bound under multiple variants during promotion",
+                            entry.item.id
+                        ),
+                    });
                 }
                 merged_variants.insert(variant.to_owned(), (entry.item.id.clone(), src_sig));
                 let target_file = self.library.get(entry.item.id.clone()).await?;
@@ -530,37 +701,10 @@ impl Catalog<'_> {
             });
         }
 
-        // Branch 2: canonical target Artifact does not exist yet -> validate final
-        // `(variant_key -> file_id)` map and curation conflicts before creating
-        // canonical entities and retiring the old local shell.
-        let primary_variant = request.metadata.variant_key();
-        let primary_sig = primary_file.as_ref().map(|f| (f.hash.clone(), f.size));
-        let mut final_variants: BTreeMap<String, (String, Option<(String, u64)>)> =
-            BTreeMap::from([(
-                primary_variant.to_owned(),
-                (primary_file_id.clone(), primary_sig),
-            )]);
-        let mut secondary_reps = Vec::new();
-        for entry in &source_reps {
-            let Some(edge) = &entry.edge else {
-                continue;
-            };
-            let variant = edge_variant_key(edge);
-            let sig = entry.item.file.as_ref().map(|f| (f.hash.clone(), f.size));
-            if let Some((existing_file_id, existing_sig)) = final_variants.get(variant) {
-                if *existing_file_id != entry.item.id || *existing_sig != sig {
-                    return Ok(PromotionOutcome::Conflict {
-                        reason: format!(
-                            "conflicting file binding for variant '{variant}' during promotion"
-                        ),
-                    });
-                }
-                continue;
-            }
-            final_variants.insert(variant.to_owned(), (entry.item.id.clone(), sig));
-            secondary_reps.push((entry, edge));
-        }
-
+        // Branch 2: canonical target Artifact does not exist yet -> each resolved
+        // binding maps a distinct physical File to a distinct target variant ONCE
+        // (primary via `publication_mutations_with_file_transfers`, remaining
+        // non-primary bindings transferred directly onto the new canonical Artifact).
         let existing_target_work = if let Some(retained) = &retained_work {
             if let Some(found) = target_works.entries.first()
                 && found.item.id != retained.summary.id
@@ -585,11 +729,12 @@ impl Catalog<'_> {
                     first_published_at_ms: source_first_import,
                     reimported_at_ms: None,
                     view: request.view,
-                    account_scope: None,
+                    account_scope: effective_scope.as_str(),
                 },
                 request.metadata,
                 retained_work.as_ref(),
                 &allowed_transfer_file_keys,
+                Some(primary_binding.target_variant_key.as_str()),
             )
             .await?;
 
@@ -609,9 +754,19 @@ impl Catalog<'_> {
         };
         let canonical_artifact_ref = ItemRef::Temp("artifact".into());
 
-        // Carry validated secondary representations onto the new canonical Artifact.
-        for (entry, edge) in secondary_reps {
-            let variant = edge_variant_key(edge);
+        // Carry validated non-primary representations onto the new canonical Artifact,
+        // transferring each File claim ONCE under its resolved target variant.
+        for binding in &resolved_bindings[1..] {
+            let entry = rep_by_edge_id
+                .get(binding.source_binding_edge_id.as_str())
+                .copied()
+                .ok_or_else(|| {
+                    ConnectError::internal("missing secondary promotion representation")
+                })?;
+            let Some(edge) = &entry.edge else {
+                continue;
+            };
+            let variant = binding.target_variant_key.as_str();
             let target_file = self.library.get(entry.item.id.clone()).await?;
             let target_file_ext = identity::file_external_id(&member_ext, variant)?;
             let target_file_key = target_file_ext.key()?;
@@ -839,6 +994,30 @@ impl Catalog<'_> {
             after = page.through;
         }
     }
+}
+
+fn representations_from_entries(
+    entries: &[crate::library::ItemEntry],
+) -> Vec<LocalPromotionRepresentation> {
+    let mut reps: Vec<LocalPromotionRepresentation> = entries
+        .iter()
+        .filter_map(|entry| {
+            let edge = entry.edge.as_ref()?;
+            Some(LocalPromotionRepresentation {
+                binding_edge_id: edge.id.clone(),
+                file_id: entry.item.id.clone(),
+                variant_key: edge_variant_key(edge).to_owned(),
+                is_preferred: edge_is_preferred(edge),
+            })
+        })
+        .collect();
+    reps.sort_by(|lhs, rhs| {
+        lhs.binding_edge_id
+            .cmp(&rhs.binding_edge_id)
+            .then_with(|| lhs.file_id.cmp(&rhs.file_id))
+            .then_with(|| lhs.variant_key.cmp(&rhs.variant_key))
+    });
+    reps
 }
 
 fn transfer_promoted_file_claim(

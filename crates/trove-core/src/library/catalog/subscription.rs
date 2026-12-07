@@ -388,20 +388,10 @@ impl Catalog<'_> {
                         "catalog identity changed during lookup",
                     ));
                 }
-                let stored_pub_provider = item
-                    .properties
-                    .get(PUBLICATION_PROVIDER)
-                    .and_then(Value::as_str);
-                let stored_src_provider =
-                    item.properties.get(SOURCE_PROVIDER).and_then(Value::as_str);
-                let provider_matches = match stored_pub_provider {
-                    Some(stored) => stored == draft.source_provider,
-                    None => stored_src_provider.is_none_or(|stored| {
-                        stored == draft.source_provider
-                            || identity::providers_equivalent(stored, &draft.source_provider)
-                    }),
-                };
-                if kind(&item)? != draft.kind || !provider_matches {
+                if kind(&item)? != draft.kind
+                    || stored_provider_value(&item)
+                        .is_some_and(|v| v.as_str() != Some(&draft.source_provider))
+                {
                     return Err(ConnectError::failed_precondition(
                         "subscription identity conflicts with catalog binding",
                     ));
@@ -417,17 +407,9 @@ impl Catalog<'_> {
                 let config = properties[SUBSCRIPTION_CONFIG_PROPERTY].clone();
                 let revision = Value::from(default_revision_counter());
                 let set_source_provider = !item.properties.contains_key(SOURCE_PROVIDER);
-                let set_publication_provider = stored_pub_provider.is_none()
-                    && stored_src_provider.is_some_and(|stored| stored != draft.source_provider);
                 if set_source_provider {
                     item.properties
                         .insert(SOURCE_PROVIDER.into(), properties[SOURCE_PROVIDER].clone());
-                }
-                if set_publication_provider {
-                    item.properties.insert(
-                        PUBLICATION_PROVIDER.into(),
-                        draft.source_provider.clone().into(),
-                    );
                 }
                 item.properties
                     .insert(SUBSCRIPTION_CONFIG_PROPERTY.into(), config.clone());
@@ -444,13 +426,6 @@ impl Catalog<'_> {
                         item: item_ref.clone(),
                         key: SOURCE_PROVIDER.into(),
                         value: Some(properties[SOURCE_PROVIDER].clone()),
-                    });
-                }
-                if set_publication_provider {
-                    mutations.push(ItemMutation::SetProperty {
-                        item: item_ref.clone(),
-                        key: PUBLICATION_PROVIDER.into(),
-                        value: Some(draft.source_provider.clone().into()),
                     });
                 }
                 mutations.push(ItemMutation::SetProperty {

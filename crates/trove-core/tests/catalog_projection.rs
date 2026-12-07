@@ -1271,6 +1271,7 @@ async fn atomic_three_branch_local_to_provider_promotion() {
             provider: PROVIDER,
             metadata: &metadata,
             view: None,
+            account_scope: None,
             target_deleted: true,
             retained_work_id: None,
             block_work_retirement: false,
@@ -1292,6 +1293,7 @@ async fn atomic_three_branch_local_to_provider_promotion() {
             provider: PROVIDER,
             metadata: &metadata,
             view: None,
+            account_scope: None,
             target_deleted: false,
             retained_work_id: None,
             block_work_retirement: false,
@@ -1339,6 +1341,7 @@ async fn atomic_three_branch_local_to_provider_promotion() {
                 provider: PROVIDER,
                 metadata: &metadata,
                 view: None,
+                account_scope: None,
                 target_deleted: false,
                 retained_work_id: None,
                 block_work_retirement: false,
@@ -1359,6 +1362,7 @@ async fn atomic_three_branch_local_to_provider_promotion() {
             provider: PROVIDER,
             metadata: &metadata,
             view: None,
+            account_scope: None,
             target_deleted: false,
             retained_work_id: None,
             block_work_retirement: false,
@@ -1693,6 +1697,8 @@ async fn source_tree_live_publication_fixture() {
         "dir_a/./clip.mp4",
         "/",
         "///",
+        "/Users/secret/file.jpg",
+        "https://cdn.example.org/a?token=secret",
         "dir_a\\escape.mp4",
     ] {
         let ext_payload = make_payload("w/bad", "m/bad", "bad.mp4", None, Some(bad), None);
@@ -1721,14 +1727,13 @@ async fn source_tree_live_publication_fixture() {
     );
     assert_eq!(library.state().await.unwrap(), before);
 
-    // 1. Live publication with media.ext["source_rel_path"] + explicit root_folder_id
-    //    and redundant slashes normalizes cleanly to "dir_a/dir_b/clip.mp4".
+    // 1. Live publication with media.ext["source_rel_path"] + explicit root_folder_id.
     let initial_meta = PublicationMetadata::parse(&make_payload(
         "w/1",
         "m/1",
         "clip.mp4",
         None,
-        Some("/dir_a//dir_b/clip.mp4/"),
+        Some("dir_a/dir_b/clip.mp4"),
         Some("root-42"),
     ))
     .unwrap();
@@ -1986,6 +1991,27 @@ async fn source_tree_live_publication_fixture() {
 
     // 4. Explicit move of the same member to "dir_c/renamed.mp4" (same root_folder_id)
     //    retires "dir_a/dir_b/clip.mp4" cleanly with zero ghost entries at dir_a/dir_b/clip.mp4.
+    let initial_loc_edge_id = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Parents {
+                    child: loc_id.clone(),
+                    relation: LOCATED_AT_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .edge
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
     let moved_meta = PublicationMetadata::parse(&make_payload(
         "w/1",
         "m/1",
@@ -2000,7 +2026,7 @@ async fn source_tree_live_publication_fixture() {
         "dir_c/renamed.mp4",
         Some("root-42"),
         "dir_a/dir_b/clip.mp4",
-        None,
+        &initial_loc_edge_id,
     )
     .unwrap();
     catalog
@@ -2124,6 +2150,27 @@ async fn source_tree_live_publication_fixture() {
 
     // 5. Explicitly move the same member all the way to root level ("moved_root.mp4"):
     //    dir_c vanishes cleanly and moved_root.mp4 appears directly under <provider>/.
+    let moved_loc_edge_id = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Parents {
+                    child: moved_loc_id.clone(),
+                    relation: LOCATED_AT_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .edge
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
     let root_move_meta = PublicationMetadata::parse(&make_payload(
         "w/1",
         "m/1",
@@ -2138,7 +2185,7 @@ async fn source_tree_live_publication_fixture() {
         "moved_root.mp4",
         Some("root-42"),
         "dir_c/renamed.mp4",
-        None,
+        &moved_loc_edge_id,
     )
     .unwrap();
     catalog

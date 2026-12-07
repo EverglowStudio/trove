@@ -40,8 +40,13 @@ pub const EXT_PROPERTY: &str = "trove:ext";
 pub const SUMMARY_PROPERTY: &str = "trove:summary";
 pub const BODY_FORMAT_PROPERTY: &str = "trove:body_format";
 pub const USER_NOTE_PROPERTY: &str = "trove:user_note";
+pub const MOVED_FROM_BINDINGS_PROPERTY: &str = "trove:moved_from_bindings";
 pub const DATE_FACTS: &str = "trove:date_facts";
 pub const PRESENTATION_FACTS: &str = "trove:presentation_facts";
+
+/// Allowed `trove:body_format` values (lowercase ASCII format identifiers).
+pub const ALLOWED_BODY_FORMATS: &[&str] =
+    &["plain", "markdown", "html", "bbcode", "richtext", "json"];
 
 /// Default variant key when a provider publishes a single representation.
 pub const DEFAULT_VARIANT_KEY: &str = "original";
@@ -717,9 +722,21 @@ pub fn validate_public_text(text: &str, field: &str) -> Result<(), ConnectError>
     Ok(())
 }
 
+/// Validate `trove:body_format` against the strict allowlist of public body format identifiers.
+pub fn validate_body_format(format: &str) -> Result<(), ConnectError> {
+    if ALLOWED_BODY_FORMATS.contains(&format) {
+        return Ok(());
+    }
+    Err(ConnectError::invalid_argument(format!(
+        "unsupported body_format '{format}'"
+    )))
+}
+
 /// Validate a private-library relative path coordinate (`trove:source_rel_path` or
-/// `trove:source_parent_dir`), preserving legitimate nested relative paths while
-/// rejecting absolute host paths, traversal segments, `file://` URIs, NUL, and backslashes.
+/// `trove:source_parent_dir`), running URL/scheme/credential/secret checks FIRST
+/// and rejecting absolute Unix paths, Windows drive/UNC paths, `..` traversal
+/// segments, backslashes, NUL, and control characters while preserving legitimate
+/// nested relative paths.
 pub fn validate_public_relative_path(
     raw: &str,
     allow_empty: bool,
@@ -731,12 +748,19 @@ pub fn validate_public_relative_path(
         }
         return Err(ConnectError::invalid_argument(format!("invalid {field}")));
     }
+    let trimmed = raw.trim();
+    if has_any_url_scheme_prefix(trimmed) || raw.contains("://") || contains_disallowed_scheme(raw)
+    {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} must be a relative library path, not a URL"
+        )));
+    }
+    validate_public_text(raw, field)?;
     if raw.contains('\0')
         || raw.contains('\\')
         || raw.chars().any(char::is_control)
         || raw.starts_with('/')
         || (raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':')
-        || contains_disallowed_scheme(raw)
     {
         return Err(ConnectError::invalid_argument(format!(
             "{field} must be a relative library path"
@@ -796,11 +820,23 @@ pub fn validate_public_properties(properties: &ItemProperties) -> Result<(), Con
                 })?;
                 validate_public_text(raw, SUMMARY_PROPERTY)?;
             }
+            BODY_FORMAT_PROPERTY => {
+                let raw = value.as_str().ok_or_else(|| {
+                    ConnectError::invalid_argument("trove:body_format must be a string")
+                })?;
+                validate_body_format(raw)?;
+            }
             USER_NOTE_PROPERTY => {
                 let raw = value.as_str().ok_or_else(|| {
                     ConnectError::invalid_argument("trove:user_note must be a string")
                 })?;
                 validate_public_text(raw, USER_NOTE_PROPERTY)?;
+            }
+            SOURCE_ROOT_ID => {
+                let raw = value.as_str().ok_or_else(|| {
+                    ConnectError::invalid_argument("trove:source_root_id must be a string")
+                })?;
+                validate_public_root_id_value(raw, SOURCE_ROOT_ID)?;
             }
             SOURCE_REL_PATH => {
                 let raw = value.as_str().ok_or_else(|| {
@@ -992,6 +1028,7 @@ fn allowed_edge_properties_for_trove_relation(relation: &str) -> Option<&'static
             SOURCE_ROOT_ID,
             SOURCE_REL_PATH,
             SOURCE_PARENT_DIR,
+            MOVED_FROM_BINDINGS_PROPERTY,
             DATE_FACTS,
         ],
         super::RELATED_WORK_RELATION | super::RELATED_ARTIFACT_RELATION => &[
@@ -1043,26 +1080,41 @@ fn validate_public_map_recursive(
                 "{field} must not contain secret or private key '{key}'"
             )));
         }
-        if matches!(
-            key.as_str(),
-            "source_rel_path" | "source_parent_dir" | "root_folder_id" | "source_relative_path"
-        ) && let Some(raw) = value.as_str()
+        if matches!(key.as_str(), "source_rel_path" | "source_relative_path")
+            && let Some(raw) = value.as_str()
         {
-            if raw.contains('\0')
-                || raw.contains('\\')
-                || raw.chars().any(char::is_control)
-                || contains_disallowed_scheme(raw)
-                || contains_jwt(raw)
-                || contains_credential_header(raw)
-            {
-                return Err(ConnectError::invalid_argument(format!(
-                    "invalid path field '{key}' in {field}"
-                )));
+            validate_public_relative_path(raw, false, key)?;
+            continue;
+        }
+        if key == "source_parent_dir"
+            && let Some(raw) = value.as_str()
+        {
+            validate_public_relative_path(raw, true, key)?;
+            continue;
+        }
+        if key == "root_folder_id"
+            && let Some(raw) = value.as_str()
+        {
+            if !raw.is_empty() {
+                validate_public_root_id_value(raw, key)?;
             }
             continue;
         }
         validate_public_value_recursive(value, depth + 1, key)?;
     }
+    Ok(())
+}
+
+fn validate_public_root_id_value(raw: &str, field: &str) -> Result<(), ConnectError> {
+    let trimmed = raw.trim();
+    if has_any_url_scheme_prefix(trimmed) || raw.contains("://") || contains_disallowed_scheme(raw)
+    {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} must be a logical root identifier, not a URL"
+        )));
+    }
+    validate_public_text(raw, field)?;
+    super::identity::validate_source_root_id(raw)?;
     Ok(())
 }
 
@@ -1518,5 +1570,58 @@ mod privacy_tests {
         // Retired relations are rejected.
         assert!(validate_edge_properties(super::super::WORK_FILE_RELATION, &missing_kind).is_err());
         assert!(validate_edge_properties("trove:related_to", &missing_kind).is_err());
+    }
+
+    #[test]
+    fn nested_path_fields_and_body_format_enforce_strict_privacy_guard() {
+        let safe = json!({
+            "source_rel_path": "subdir/page_001.jpg",
+            "source_parent_dir": "subdir",
+            "root_folder_id": "drive-root",
+            "nested": {
+                "source_rel_path": "albums/2026/page_002.jpg",
+                "source_parent_dir": ""
+            }
+        });
+        validate_ext(safe.as_object().unwrap()).unwrap();
+
+        for bad in [
+            json!({"source_rel_path": "/Users/secret/file.jpg"}),
+            json!({"source_rel_path": "https://cdn.example.org/a?token=secret"}),
+            json!({"source_rel_path": "http://example.org/public"}),
+            json!({"source_rel_path": "../escape/file.jpg"}),
+            json!({"source_rel_path": "a/../secret/file.jpg"}),
+            json!({"source_rel_path": "C:/Users/secret/file.jpg"}),
+            json!({"source_rel_path": "\\\\server\\share\\file.jpg"}),
+            json!({"nested": {"source_rel_path": "/Users/secret/file.jpg"}}),
+            json!({"nested": {"source_rel_path": "https://cdn.example.org/a?token=secret"}}),
+            json!({"nested": {"source_parent_dir": "/etc/passwd"}}),
+            json!({"nested": {"root_folder_id": "/Volumes/Private"}}),
+            json!({"nested": {"root_folder_id": "https://cdn.example.org/a?token=secret"}}),
+            json!({"nested": {"source_rel_path": {"token": "nested-secret"}}}),
+        ] {
+            assert!(
+                validate_ext(bad.as_object().unwrap()).is_err(),
+                "expected validate_ext to reject {bad}"
+            );
+        }
+
+        for ok_fmt in ALLOWED_BODY_FORMATS {
+            validate_body_format(ok_fmt).unwrap();
+        }
+        for bad_fmt in [
+            "",
+            "http://u:p@example.org",
+            "https://cdn.example.org?token=s",
+            "Bearer secret",
+            "text/markdown",
+            "MARKDOWN",
+            "unknown",
+        ] {
+            assert!(
+                validate_body_format(bad_fmt).is_err(),
+                "expected validate_body_format to reject {bad_fmt:?}"
+            );
+        }
     }
 }

@@ -35,7 +35,7 @@ fn compile(definition: &ViewDefinition) -> CompiledQuery {
 async fn initialize(library: &Library) {
     let catalog = library.catalog().initialize().await.unwrap();
     // Catalog v4 definitions are independent of saved-view schemas.
-    assert_eq!(catalog.created_items.len(), 81);
+    assert_eq!(catalog.created_items.len(), 82);
     let saved = library.saved_views().initialize().await.unwrap();
     assert_eq!(saved.created_items.len(), 3);
     let retried = library.saved_views().initialize().await.unwrap();

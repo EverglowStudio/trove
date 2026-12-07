@@ -1,9 +1,164 @@
 use super::facts::*;
 use super::*;
+use std::collections::BTreeMap;
 use weft_core::items::{
-    ItemPropertyDefinition, ItemPropertyMutation, ItemPropertyValue, ItemSchemaCardinality,
-    ItemSchemaValueType, SCHEMA_DEFINITION_PROPERTY, schema::SchemaSet,
+    ItemPropertyDefinition, ItemPropertyMutation, ItemPropertyValue, ItemRelationDefinition,
+    ItemSchemaCardinality, ItemSchemaValueType, ItemTypeDefinition, PROPERTY_SCHEMA_TYPE,
+    RELATION_SCHEMA_TYPE, SCHEMA_DEFINITION_PROPERTY, TYPE_SCHEMA_TYPE, schema::SchemaSet,
 };
+
+const RETIRED_CATALOG_RELATIONS: &[&str] = &[WORK_FILE_RELATION, "trove:related_to"];
+
+/// Fail closed before issuing any schema or index mutations when the workspace
+/// already contains an older or incompatible base Catalog schema (e.g. schema v3).
+pub(super) async fn assert_v4_compatible(library: &Library) -> Result<(), ConnectError> {
+    let mut expected_types: BTreeMap<String, ItemTypeDefinition> = BTreeMap::new();
+    let mut expected_relations: BTreeMap<String, ItemRelationDefinition> = BTreeMap::new();
+    let mut expected_properties: BTreeMap<String, ItemPropertyDefinition> = BTreeMap::new();
+
+    for mutation in schema().mutations()? {
+        let ItemMutation::Create {
+            types, properties, ..
+        } = mutation
+        else {
+            continue;
+        };
+        let Some(def) = properties.get(SCHEMA_DEFINITION_PROPERTY) else {
+            continue;
+        };
+        if types.iter().any(|ty| ty == TYPE_SCHEMA_TYPE) {
+            let parsed: ItemTypeDefinition = serde_json::from_value(def.clone())
+                .map_err(|_| ConnectError::internal("invalid catalog type schema"))?;
+            expected_types.insert(parsed.name.clone(), parsed);
+        } else if types.iter().any(|ty| ty == RELATION_SCHEMA_TYPE) {
+            let parsed: ItemRelationDefinition = serde_json::from_value(def.clone())
+                .map_err(|_| ConnectError::internal("invalid catalog relation schema"))?;
+            expected_relations.insert(parsed.name.clone(), parsed);
+        } else if types.iter().any(|ty| ty == PROPERTY_SCHEMA_TYPE) {
+            let mut parsed: ItemPropertyDefinition = serde_json::from_value(def.clone())
+                .map_err(|_| ConnectError::internal("invalid catalog property schema"))?;
+            if parsed.name == PRESENTATION_FACTS {
+                parsed.value_index = false;
+            }
+            expected_properties.insert(parsed.name.clone(), parsed);
+        }
+    }
+
+    let existing_type_items = query_all_schema_items(library, TYPE_SCHEMA_TYPE).await?;
+    let existing_relation_items = query_all_schema_items(library, RELATION_SCHEMA_TYPE).await?;
+    let existing_property_items = query_all_schema_items(library, PROPERTY_SCHEMA_TYPE).await?;
+
+    let mut found_types: BTreeMap<String, ItemTypeDefinition> = BTreeMap::new();
+    let mut found_relations: BTreeMap<String, ItemRelationDefinition> = BTreeMap::new();
+    let mut found_properties: BTreeMap<String, ItemPropertyDefinition> = BTreeMap::new();
+    let mut has_incompatible = false;
+
+    for item in existing_type_items {
+        let Some(raw) = item.properties.get(SCHEMA_DEFINITION_PROPERTY) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_value::<ItemTypeDefinition>(raw.clone()) else {
+            continue;
+        };
+        if expected_types.contains_key(&parsed.name)
+            && found_types.insert(parsed.name.clone(), parsed).is_some()
+        {
+            has_incompatible = true;
+        }
+    }
+
+    for item in existing_relation_items {
+        let Some(raw) = item.properties.get(SCHEMA_DEFINITION_PROPERTY) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_value::<ItemRelationDefinition>(raw.clone()) else {
+            continue;
+        };
+        if RETIRED_CATALOG_RELATIONS.contains(&parsed.name.as_str()) {
+            has_incompatible = true;
+            continue;
+        }
+        if expected_relations.contains_key(&parsed.name)
+            && found_relations
+                .insert(parsed.name.clone(), parsed)
+                .is_some()
+        {
+            has_incompatible = true;
+        }
+    }
+
+    for item in existing_property_items {
+        let Some(raw) = item.properties.get(SCHEMA_DEFINITION_PROPERTY) else {
+            continue;
+        };
+        let Ok(mut parsed) = serde_json::from_value::<ItemPropertyDefinition>(raw.clone()) else {
+            continue;
+        };
+        if expected_properties.contains_key(&parsed.name) {
+            if parsed.name == PRESENTATION_FACTS {
+                parsed.value_index = false;
+            }
+            if found_properties
+                .insert(parsed.name.clone(), parsed)
+                .is_some()
+            {
+                has_incompatible = true;
+            }
+        }
+    }
+
+    if !has_incompatible
+        && found_types.is_empty()
+        && found_relations.is_empty()
+        && found_properties.is_empty()
+    {
+        return Ok(());
+    }
+
+    if has_incompatible
+        || found_types != expected_types
+        || found_relations != expected_relations
+        || found_properties != expected_properties
+    {
+        return Err(ConnectError::failed_precondition(
+            "incompatible existing catalog schema detected; rebuild library for current schema v4",
+        ));
+    }
+    Ok(())
+}
+
+async fn query_all_schema_items(
+    library: &Library,
+    schema_type: &str,
+) -> Result<Vec<weft_core::items::Item>, ConnectError> {
+    let mut items = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::All,
+                    predicate: ItemFilter {
+                        types: vec![schema_type.into()],
+                        properties: Vec::new(),
+                    }
+                    .into(),
+                    order: Vec::new(),
+                },
+                after,
+                128,
+            )
+            .await?;
+        for entry in &page.entries {
+            items.push(library.get(entry.item.id.clone()).await?);
+        }
+        if !page.has_more || page.through.is_empty() {
+            break;
+        }
+        after = page.through;
+    }
+    Ok(items)
+}
 
 /// The base Catalog seed is a durable command. Install the subscription declarations
 /// once alongside it, keeping existing public identities and schema UUIDs addressable.
@@ -55,7 +210,7 @@ pub(super) async fn index_presentation(
     .map_err(|_| ConnectError::invalid_argument("invalid catalog schema"))?;
     let mut result = library
         .apply(
-            "trove:catalog:presentation-index:v1".into(),
+            "trove:catalog:presentation-index:v4".into(),
             None,
             vec![ItemMutation::EditProperties {
                 item: ItemRef::Id(item),
@@ -210,6 +365,12 @@ pub fn schema() -> SchemaSet {
             true,
         );
     }
+    set.property(
+        MOVED_FROM_BINDINGS_PROPERTY,
+        ItemSchemaValueType::String,
+        ItemSchemaCardinality::Many,
+        false,
+    );
     for field in TimeField::ALL {
         for property in [field.property(), field.civil_property()] {
             set.property(

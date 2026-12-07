@@ -324,6 +324,111 @@ pub fn validate_authorized_namespace(
     Ok(())
 }
 
+/// Canonicalize an entity `ExternalId` (Work, Author, Collection, Tag) under
+/// `(provider, account_scope)`.
+///
+/// - Normalizes provider-owned bare slugs (`"alpha"`) and dotted IDs
+///   (`"trove.alpha"`) to the same canonical namespace (`"trove.alpha"`), and
+///   local providers (`"local"`, `"weft.local-import"`, `"trove.local"`) to
+///   `"trove.local"`.
+/// - When `account_scope` is `AccountScope::Account(acct)` (or when `raw.namespace`
+///   already carries `:acct`), incorporates the canonical account scope into the
+///   returned namespace so account-private Works and Authors never collide across
+///   accounts or with shared entities.
+/// - Strictly idempotent: calling this on an already-scoped `ExternalId` under
+///   the same `(provider, account_scope)` yields the exact same `ExternalId`.
+pub fn scoped_entity_external_id(
+    provider: &str,
+    account_scope: &AccountScope,
+    raw: &ExternalId,
+) -> Result<ExternalId, ConnectError> {
+    raw.key()?;
+    validate_authorized_namespace(provider, account_scope, &raw.namespace)?;
+    let slug = canonical_provider_slug(provider)?;
+    let canonical_base = canonical_entity_namespace(provider, &AccountScope::Shared)?;
+
+    let matched: Option<Option<&str>> = [canonical_base.as_str(), slug.as_str(), provider]
+        .into_iter()
+        .find_map(|candidate| {
+            if raw.namespace == candidate {
+                Some(None)
+            } else {
+                raw.namespace
+                    .strip_prefix(candidate)
+                    .and_then(|rest| rest.strip_prefix(':'))
+                    .map(Some)
+            }
+        });
+
+    if let Some(ns_acct_opt) = matched {
+        let effective_scope = match (account_scope, ns_acct_opt) {
+            (AccountScope::Account(acct), Some(ns_acct)) => {
+                if acct != ns_acct {
+                    return Err(ConnectError::invalid_argument(
+                        "entity namespace account_scope conflicts with publication account_scope",
+                    ));
+                }
+                AccountScope::Account(acct.clone())
+            }
+            (AccountScope::Account(acct), None) => AccountScope::Account(acct.clone()),
+            (AccountScope::Shared, Some(ns_acct)) => AccountScope::account(ns_acct)?,
+            (AccountScope::Shared, None) => AccountScope::Shared,
+        };
+        let use_canonical_trove_prefix = provider.starts_with("trove.")
+            || is_local_provider(provider)
+            || raw.namespace.starts_with("trove.");
+        let namespace = if use_canonical_trove_prefix {
+            canonical_entity_namespace(provider, &effective_scope)?
+        } else {
+            match &effective_scope {
+                AccountScope::Shared => provider.to_owned(),
+                AccountScope::Account(acct) => format!("{provider}:{acct}"),
+            }
+        };
+        return Ok(ExternalId {
+            namespace,
+            value: raw.value.clone(),
+        });
+    }
+
+    // Non-provider custom namespace (only reachable for non-scoped providers).
+    match account_scope {
+        AccountScope::Shared => Ok(raw.clone()),
+        AccountScope::Account(acct) => {
+            if let Some((_, existing_acct)) = raw.namespace.rsplit_once(":acct:") {
+                if existing_acct != acct {
+                    return Err(ConnectError::invalid_argument(
+                        "entity namespace account_scope conflicts with publication account_scope",
+                    ));
+                }
+                return Ok(raw.clone());
+            }
+            Ok(ExternalId {
+                namespace: format!("{}:acct:{acct}", raw.namespace),
+                value: raw.value.clone(),
+            })
+        }
+    }
+}
+
+/// Canonicalize a Work `ExternalId` under `(provider, account_scope)`.
+pub fn scoped_work_external_id(
+    provider: &str,
+    account_scope: &AccountScope,
+    work_external_id: &ExternalId,
+) -> Result<ExternalId, ConnectError> {
+    scoped_entity_external_id(provider, account_scope, work_external_id)
+}
+
+/// Canonicalize an Author `ExternalId` under `(provider, account_scope)`.
+pub fn scoped_author_external_id(
+    provider: &str,
+    account_scope: &AccountScope,
+    author_external_id: &ExternalId,
+) -> Result<ExternalId, ConnectError> {
+    scoped_entity_external_id(provider, account_scope, author_external_id)
+}
+
 /// Class 1: Canonical platform member identity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -444,13 +549,19 @@ impl LocalMemberIdentity {
 
     /// Canonical `ExternalId` (`["trove:publication-member", "local-member:<uuid>"]`).
     pub fn external_id(&self) -> Result<ExternalId, ConnectError> {
-        validate_canonical_uuid(&self.member_uuid, "local member uuid")?;
         self.promotion_evidence.validate()?;
-        Ok(ExternalId {
-            namespace: MEMBER_NAMESPACE.into(),
-            value: format!("{LOCAL_MEMBER_PREFIX}{}", self.member_uuid),
-        })
+        local_member_external_id(&self.member_uuid)
     }
+}
+
+/// Construct the canonical `ExternalId` (`["trove:publication-member", "local-member:<uuid>"]`)
+/// directly from a persisted hyphenated lowercase local member UUID.
+pub fn local_member_external_id(member_uuid: &str) -> Result<ExternalId, ConnectError> {
+    validate_canonical_uuid(member_uuid, "local member uuid")?;
+    Ok(ExternalId {
+        namespace: MEMBER_NAMESPACE.into(),
+        value: format!("{LOCAL_MEMBER_PREFIX}{member_uuid}"),
+    })
 }
 
 /// Exhaustive union of all three logical Catalog member identity classes.
@@ -1158,5 +1269,88 @@ mod tests {
             parse_source_location_scope_and_root(&loc_acct_named_shared.key().unwrap()),
             Some((AccountScope::account("shared").unwrap(), "root-1".into()))
         );
+    }
+
+    #[test]
+    fn scoped_entity_ids_isolate_accounts_and_are_idempotent() {
+        let raw_work = ExternalId {
+            namespace: "trove.cloud".into(),
+            value: "work:1".into(),
+        };
+        let raw_slug_work = ExternalId {
+            namespace: "cloud".into(),
+            value: "work:1".into(),
+        };
+        let alice = AccountScope::account("alice").unwrap();
+        let bob = AccountScope::account("bob").unwrap();
+
+        let shared =
+            scoped_work_external_id("trove.cloud", &AccountScope::Shared, &raw_work).unwrap();
+        let shared_slug =
+            scoped_work_external_id("trove.cloud", &AccountScope::Shared, &raw_slug_work).unwrap();
+        assert_eq!(shared, shared_slug);
+        assert_eq!(shared.namespace, "trove.cloud");
+
+        let alice_work = scoped_work_external_id("trove.cloud", &alice, &raw_work).unwrap();
+        let alice_slug_work =
+            scoped_work_external_id("trove.cloud", &alice, &raw_slug_work).unwrap();
+        let bob_work = scoped_work_external_id("trove.cloud", &bob, &raw_work).unwrap();
+        assert_eq!(alice_work, alice_slug_work);
+        assert_eq!(alice_work.namespace, "trove.cloud:alice");
+        assert_eq!(bob_work.namespace, "trove.cloud:bob");
+        assert_ne!(shared, alice_work);
+        assert_ne!(alice_work, bob_work);
+
+        // Non-trove plugin IDs preserve their namespace under Shared while isolating accounts.
+        let custom_raw = ExternalId {
+            namespace: "management-fixture".into(),
+            value: "creator/a".into(),
+        };
+        assert_eq!(
+            scoped_author_external_id("management-fixture", &AccountScope::Shared, &custom_raw)
+                .unwrap()
+                .namespace,
+            "management-fixture"
+        );
+        assert_eq!(
+            scoped_author_external_id("management-fixture", &alice, &custom_raw)
+                .unwrap()
+                .namespace,
+            "management-fixture:alice"
+        );
+
+        // Idempotent re-application and conflict detection.
+        assert_eq!(
+            scoped_work_external_id("trove.cloud", &alice, &alice_work).unwrap(),
+            alice_work
+        );
+        assert_eq!(
+            scoped_work_external_id("trove.cloud", &AccountScope::Shared, &alice_work).unwrap(),
+            alice_work
+        );
+        assert!(scoped_work_external_id("trove.cloud", &bob, &alice_work).is_err());
+
+        // Non-provider custom namespaces remain isolated across accounts too.
+        let ext_author = ExternalId {
+            namespace: "external.org".into(),
+            value: "author:1".into(),
+        };
+        let alice_ext = scoped_author_external_id("fixture.provider", &alice, &ext_author).unwrap();
+        let bob_ext = scoped_author_external_id("fixture.provider", &bob, &ext_author).unwrap();
+        assert_ne!(alice_ext, ext_author);
+        assert_ne!(alice_ext, bob_ext);
+        assert_eq!(
+            scoped_author_external_id("fixture.provider", &alice, &alice_ext).unwrap(),
+            alice_ext
+        );
+        assert!(scoped_author_external_id("fixture.provider", &bob, &alice_ext).is_err());
+
+        // Direct local UUID helper matches LocalMemberIdentity::external_id.
+        let local = LocalMemberIdentity::new_v7(LocalPromotionEvidence::default()).unwrap();
+        assert_eq!(
+            local_member_external_id(&local.member_uuid).unwrap(),
+            local.external_id().unwrap()
+        );
+        assert!(local_member_external_id("not-a-uuid").is_err());
     }
 }

@@ -37,6 +37,7 @@ impl Catalog<'_> {
         work: &ItemRef,
         file: &Item,
         allowed_transfer_file_keys: &BTreeSet<String>,
+        variant_key_override: Option<&str>,
         mutations: &mut Vec<ItemMutation>,
     ) -> Result<(), ConnectError> {
         let Some(member_identity) = public.member_identity(provider, effective_scope)? else {
@@ -218,9 +219,8 @@ impl Catalog<'_> {
             )
             .await?;
         }
-        let variant_key = media_input
-            .variant_key
-            .as_deref()
+        let variant_key = variant_key_override
+            .or(media_input.variant_key.as_deref())
             .unwrap_or(facts::DEFAULT_VARIANT_KEY);
         let binding = Facts {
             times: import_times(
@@ -274,6 +274,7 @@ impl Catalog<'_> {
                     ctx.account_scope,
                     ctx.root_id,
                     ctx.primary_path,
+                    None,
                     mutations,
                 )
                 .await
@@ -283,6 +284,7 @@ impl Catalog<'_> {
                 prior_rel_path,
                 prior_binding_edge_id,
             } => {
+                nonempty(prior_binding_edge_id, 128, "prior binding edge id")?;
                 let ItemRef::Id(artifact_id) = artifact else {
                     return Err(ConnectError::failed_precondition(
                         "explicit move requires an existing member with a prior location binding",
@@ -303,8 +305,9 @@ impl Catalog<'_> {
                 let new_key = new_ext.key()?;
 
                 let current_locations = self.children_all(artifact_id, LOCATED_AT_RELATION).await?;
-                let mut prior_match: Option<(String, String)> = None;
-                let mut new_match: Option<(String, String)> = None;
+                let mut exact_prior_match: Option<(String, String)> = None;
+                let mut prior_path_exists = false;
+                let mut move_already_applied = false;
                 for entry in &current_locations {
                     let Some(edge) = &entry.edge else {
                         continue;
@@ -318,25 +321,40 @@ impl Catalog<'_> {
                         continue;
                     };
                     if ext_key == prior_key {
-                        prior_match = Some((edge.id.clone(), item.summary.id.clone()));
+                        prior_path_exists = true;
+                        if edge.id == *prior_binding_edge_id {
+                            exact_prior_match = Some((edge.id.clone(), item.summary.id.clone()));
+                        }
                     }
-                    if ext_key == new_key {
-                        new_match = Some((edge.id.clone(), item.summary.id.clone()));
+                    if ext_key == new_key && edge_records_moved_from(edge, prior_binding_edge_id) {
+                        move_already_applied = true;
                     }
                 }
 
+                if move_already_applied {
+                    // Idempotent replay of an already-applied move: never unlink a newly
+                    // observed copy at `prior_rel_path` (which has a distinct binding edge ID).
+                    return self
+                        .bind_single_location(
+                            artifact,
+                            ctx.provider,
+                            ctx.effective_provider,
+                            ctx.account_scope,
+                            ctx.root_id,
+                            ctx.primary_path,
+                            None,
+                            mutations,
+                        )
+                        .await;
+                }
+
                 if prior_key == new_key {
-                    let Some((edge_id, _)) = prior_match else {
-                        return Err(ConnectError::failed_precondition(
-                            "explicit move prior location binding not found on member",
-                        ));
-                    };
-                    if let Some(expected_edge) = prior_binding_edge_id
-                        && expected_edge != &edge_id
-                    {
-                        return Err(ConnectError::failed_precondition(
-                            "explicit move prior binding edge id mismatch",
-                        ));
+                    if exact_prior_match.is_none() {
+                        return Err(ConnectError::failed_precondition(if prior_path_exists {
+                            "explicit move prior binding edge id mismatch"
+                        } else {
+                            "explicit move prior location binding not found on member"
+                        }));
                     }
                     return self
                         .bind_single_location(
@@ -346,19 +364,13 @@ impl Catalog<'_> {
                             ctx.account_scope,
                             ctx.root_id,
                             ctx.primary_path,
+                            None,
                             mutations,
                         )
                         .await;
                 }
 
-                if let Some((prior_edge_id, prior_loc_id)) = prior_match {
-                    if let Some(expected_edge) = prior_binding_edge_id
-                        && expected_edge != &prior_edge_id
-                    {
-                        return Err(ConnectError::failed_precondition(
-                            "explicit move prior binding edge id mismatch",
-                        ));
-                    }
+                if let Some((prior_edge_id, prior_loc_id)) = exact_prior_match {
                     mutations.push(ItemMutation::Unlink {
                         edge_id: prior_edge_id.clone(),
                     });
@@ -372,30 +384,17 @@ impl Catalog<'_> {
                             ctx.account_scope,
                             ctx.root_id,
                             ctx.primary_path,
+                            Some(prior_binding_edge_id),
                             mutations,
                         )
                         .await;
                 }
 
-                if new_match.is_some() {
-                    // Idempotent replay of an already-applied move: never disturb
-                    // any new occupant that may now exist at `prior_rel_path`.
-                    return self
-                        .bind_single_location(
-                            artifact,
-                            ctx.provider,
-                            ctx.effective_provider,
-                            ctx.account_scope,
-                            ctx.root_id,
-                            ctx.primary_path,
-                            mutations,
-                        )
-                        .await;
-                }
-
-                Err(ConnectError::failed_precondition(
-                    "explicit move prior location binding not found on member",
-                ))
+                Err(ConnectError::failed_precondition(if prior_path_exists {
+                    "explicit move prior binding edge id mismatch"
+                } else {
+                    "explicit move prior location binding not found on member"
+                }))
             }
             SourceLocationMode::CompleteScan {
                 additional_rel_paths,
@@ -455,6 +454,7 @@ impl Catalog<'_> {
                         ctx.account_scope,
                         ctx.root_id,
                         path,
+                        None,
                         mutations,
                     )
                     .await?;
@@ -473,6 +473,7 @@ impl Catalog<'_> {
         account_scope: &AccountScope,
         root_id: &str,
         source_path: &NormalizedSourcePath,
+        moved_from_binding: Option<&str>,
         mutations: &mut Vec<ItemMutation>,
     ) -> Result<(), ConnectError> {
         let location_external_id =
@@ -549,15 +550,92 @@ impl Catalog<'_> {
                 ));
             }
         };
-        self.publication_edge(
-            LOCATED_AT_RELATION,
-            artifact,
-            &location_ref,
-            provider,
-            EdgePresentation::Plain,
-            mutations,
-        )
-        .await
+        if let (ItemRef::Id(parent_id), ItemRef::Id(child_id)) = (artifact, &location_ref) {
+            let page = self
+                .library
+                .query(
+                    ItemQuery {
+                        scope: ItemQueryScope::Children {
+                            parent: parent_id.clone(),
+                            relation: LOCATED_AT_RELATION.into(),
+                        },
+                        predicate: ItemPredicate::And {
+                            predicates: vec![
+                                ItemPredicate::Ids {
+                                    ids: vec![child_id.clone()],
+                                },
+                                ItemPredicate::ScopeEdge {
+                                    predicate: ItemFilter {
+                                        types: Vec::new(),
+                                        properties: vec![equal(
+                                            SOURCE_PROPERTY,
+                                            ItemScalar::String(provider.into()),
+                                        )],
+                                    }
+                                    .into(),
+                                },
+                            ],
+                        },
+                        order: Vec::new(),
+                    },
+                    String::new(),
+                    2,
+                )
+                .await?;
+            match page.entries.as_slice() {
+                [] => {}
+                [entry] => {
+                    if let Some(prior_binding) = moved_from_binding {
+                        let edge = entry
+                            .edge
+                            .as_ref()
+                            .ok_or_else(|| ConnectError::internal("missing location edge"))?;
+                        if !edge_records_moved_from(edge, prior_binding) {
+                            let mut recorded = edge_moved_from_bindings(edge);
+                            recorded.push(prior_binding.to_owned());
+                            recorded.sort();
+                            recorded.dedup();
+                            mutations.push(ItemMutation::EditEdgeProperties {
+                                edge_id: edge.id.clone(),
+                                mutations: vec![ItemPropertyMutation::MapSet {
+                                    path: Vec::new(),
+                                    key: facts::MOVED_FROM_BINDINGS_PROPERTY.into(),
+                                    value: ItemPropertyValue::Atomic(serde_json::json!(recorded)),
+                                }],
+                            });
+                        }
+                    }
+                    return Ok(());
+                }
+                _ => {
+                    return Err(ConnectError::failed_precondition(
+                        "ambiguous publication assertion",
+                    ));
+                }
+            }
+        }
+        let mut edge_properties = ItemProperties::new();
+        if let Some(prior_binding) = moved_from_binding {
+            edge_properties.insert(
+                facts::MOVED_FROM_BINDINGS_PROPERTY.into(),
+                serde_json::json!([prior_binding]),
+            );
+        }
+        let temp = format!("edge-{}", mutations.len());
+        let mutation = assertion_mutation(
+            temp,
+            LOCATED_AT_RELATION.into(),
+            artifact.clone(),
+            location_ref,
+            Assertion {
+                source: provider.into(),
+                confirmed: false,
+                role: None,
+                properties: edge_properties,
+            },
+        )?;
+        mutations.push(mutation);
+        Ok(())
     }
 
     async fn delete_location_if_orphaned(
@@ -905,6 +983,31 @@ pub(super) fn edge_variant_key(edge: &crate::library::ItemEdge) -> &str {
         .get(facts::VARIANT_KEY)
         .and_then(Value::as_str)
         .unwrap_or(facts::DEFAULT_VARIANT_KEY)
+}
+
+fn edge_moved_from_bindings(edge: &crate::library::ItemEdge) -> Vec<String> {
+    edge.properties
+        .get(facts::MOVED_FROM_BINDINGS_PROPERTY)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn edge_records_moved_from(edge: &crate::library::ItemEdge, prior_binding_edge_id: &str) -> bool {
+    edge.properties
+        .get(facts::MOVED_FROM_BINDINGS_PROPERTY)
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.as_str() == Some(prior_binding_edge_id))
+        })
 }
 
 pub(super) fn edge_is_preferred(edge: &crate::library::ItemEdge) -> bool {

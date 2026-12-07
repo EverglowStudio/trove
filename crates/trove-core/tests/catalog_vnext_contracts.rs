@@ -12,8 +12,8 @@ use trove_core::library::{
             MemberIdentityClass,
         },
         projection::{
-            PUBLICATION_PROVIDER, PromotionOutcome, PromotionRequest, PublicationMetadata,
-            PublishedFile,
+            LocalCompanionRole, LocalTargetMetadata, PUBLICATION_PROVIDER, PromotionOutcome,
+            PromotionRequest, PublicationMetadata, PublishedFile,
         },
         search::SearchRequest,
         *,
@@ -164,7 +164,11 @@ async fn unified_identity_reconciles_historical_slug_live_plugin_and_subscriptio
                         type_id: PUBLIC_IDENTITY_TYPE.into(),
                         title: "Creator One".into(),
                         external_id: Some(author_ext.clone()),
-                        properties: [(SOURCE_PROVIDER.into(), "alpha".into())].into(),
+                        properties: [
+                            (SOURCE_PROVIDER.into(), "alpha".into()),
+                            (PUBLICATION_PROVIDER.into(), "trove.alpha".into()),
+                        ]
+                        .into(),
                     },
                 )
                 .unwrap(),
@@ -174,7 +178,11 @@ async fn unified_identity_reconciles_historical_slug_live_plugin_and_subscriptio
                         type_id: WORK_TYPE.into(),
                         title: "Post 555".into(),
                         external_id: Some(work_ext.clone()),
-                        properties: [(SOURCE_PROVIDER.into(), "alpha".into())].into(),
+                        properties: [
+                            (SOURCE_PROVIDER.into(), "alpha".into()),
+                            (PUBLICATION_PROVIDER.into(), "trove.alpha".into()),
+                        ]
+                        .into(),
                     },
                 )
                 .unwrap(),
@@ -184,7 +192,11 @@ async fn unified_identity_reconciles_historical_slug_live_plugin_and_subscriptio
                         type_id: ARTIFACT_TYPE.into(),
                         title: "main.mp4".into(),
                         external_id: Some(historical_member_ext.clone()),
-                        properties: [(SOURCE_PROVIDER.into(), "alpha".into())].into(),
+                        properties: [
+                            (SOURCE_PROVIDER.into(), "alpha".into()),
+                            (PUBLICATION_PROVIDER.into(), "trove.alpha".into()),
+                        ]
+                        .into(),
                     },
                 )
                 .unwrap(),
@@ -592,7 +604,7 @@ async fn account_scoped_locations_coexistence_replace_move_and_complete_scan() {
             "moved/clip.mp4",
             Some("drive-root"),
             "mirror/clip.mp4",
-            Some("wrong-edge-id"),
+            "wrong-edge-id",
         )
         .unwrap();
     assert_eq!(
@@ -619,7 +631,7 @@ async fn account_scoped_locations_coexistence_replace_move_and_complete_scan() {
             "moved/clip.mp4",
             Some("drive-root"),
             "mirror/clip.mp4",
-            Some(&prior_edge_id),
+            &prior_edge_id,
         )
         .unwrap();
     catalog
@@ -776,6 +788,9 @@ async fn local_rename_promotion_and_identical_bytes_isolation() {
         library.get(local_file_id.clone()).await.unwrap().properties[EXTERNAL_ID_PROPERTY].clone();
 
     // Rename local file on disk -> same durable local-member:<uuid>, same Artifact UUID, same File claim!
+    let orig_local_edge_id = child_edges(&library, &local_art_id, LOCATED_AT_RELATION).await[0]
+        .id
+        .clone();
     let local_meta_renamed = PublicationMetadata::from_local_member(
         local_id.clone(),
         "renamed.mp4",
@@ -788,7 +803,7 @@ async fn local_rename_promotion_and_identical_bytes_isolation() {
         "sorted/renamed.mp4",
         Some("local-root"),
         "inbox/orig.mp4",
-        None,
+        &orig_local_edge_id,
     )
     .unwrap();
     catalog
@@ -839,6 +854,7 @@ async fn local_rename_promotion_and_identical_bytes_isolation() {
             provider: "trove.gamma",
             metadata: &promoted_meta,
             view: None,
+            account_scope: None,
             target_deleted: false,
             expected_version: expected_ver,
             retained_work_id: None,
@@ -1608,6 +1624,1076 @@ async fn privacy_guard_blocks_all_leaks_from_graph_body_and_search_index() {
             "rejected marker {marker} leaked into search index"
         );
     }
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn account_private_publications_isolate_work_author_and_body_across_accounts() {
+    let (dir, owner, library) = open_fixture("account-work-author-isolation").await;
+    let catalog = library.catalog();
+    let bytes = import_bytes(&owner, dir.path(), "private.mp4", b"private clip bytes").await;
+    let (file_alice, item_alice) =
+        publish_raw_file(&library, &bytes, "f-alice", "clip.mp4", "video/mp4").await;
+    let (file_bob, item_bob) =
+        publish_raw_file(&library, &bytes, "f-bob", "clip.mp4", "video/mp4").await;
+
+    let alice_body = format!("Alice private notes. {}", "alice-content ".repeat(260));
+    let bob_body = format!("Bob private notes. {}", "bob-content ".repeat(260));
+    assert!(alice_body.len() > MAX_SUMMARY_BYTES);
+    assert!(bob_body.len() > MAX_SUMMARY_BYTES);
+
+    // Both Alice and Bob publish UNSCOPED Work + Author external IDs under different account scopes.
+    let make_meta = |author_title: &str, work_title: &str, body: &str| {
+        let payload = json!({
+            "author": {
+                "external_id": {"namespace": "trove.cloud", "value": "user:shared-id"},
+                "title": author_title
+            },
+            "work": {
+                "external_id": {"namespace": "trove.cloud", "value": "work:shared-id"},
+                "title": work_title,
+                "body": body,
+                "body_format": "markdown"
+            },
+            "media": {
+                "external_id": {"namespace": "trove.cloud", "value": "file:shared-id"},
+                "name": "clip.mp4",
+                "kind": "video",
+                "mime": "video/mp4"
+            },
+            "scope_mode": "account_scoped"
+        });
+        PublicationMetadata::parse(&serde_json::to_vec(&payload).unwrap()).unwrap()
+    };
+
+    let meta_alice = make_meta("Alice Creator", "Alice Title", &alice_body);
+    let meta_bob = make_meta("Bob Creator", "Bob Title", &bob_body);
+
+    catalog
+        .project_metadata(
+            "trove.cloud",
+            PublishedFile {
+                item_id: &file_alice,
+                file: Some(&item_alice),
+                account_scope: Some("alice"),
+                ..PublishedFile::default()
+            },
+            &meta_alice,
+        )
+        .await
+        .unwrap();
+    catalog
+        .project_metadata(
+            "trove.cloud",
+            PublishedFile {
+                item_id: &file_bob,
+                file: Some(&item_bob),
+                account_scope: Some("bob"),
+                ..PublishedFile::default()
+            },
+            &meta_bob,
+        )
+        .await
+        .unwrap();
+
+    let scope_alice = AccountScope::account("alice").unwrap();
+    let scope_bob = AccountScope::account("bob").unwrap();
+
+    let alice_work_ext = meta_alice
+        .work_external_id_scoped("trove.cloud", &scope_alice)
+        .unwrap();
+    let bob_work_ext = meta_bob
+        .work_external_id_scoped("trove.cloud", &scope_bob)
+        .unwrap();
+    assert_eq!(alice_work_ext.namespace, "trove.cloud:alice");
+    assert_eq!(bob_work_ext.namespace, "trove.cloud:bob");
+    assert_ne!(alice_work_ext, bob_work_ext);
+
+    let alice_author_ext = &meta_alice
+        .author_external_ids_scoped("trove.cloud", &scope_alice)
+        .unwrap()[0];
+    let bob_author_ext = &meta_bob
+        .author_external_ids_scoped("trove.cloud", &scope_bob)
+        .unwrap()[0];
+    assert_eq!(alice_author_ext.namespace, "trove.cloud:alice");
+    assert_eq!(bob_author_ext.namespace, "trove.cloud:bob");
+    assert_ne!(alice_author_ext, bob_author_ext);
+
+    let alice_work_id = catalog
+        .lookup(Some(WORK_TYPE.into()), alice_work_ext, String::new(), 2)
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    let bob_work_id = catalog
+        .lookup(Some(WORK_TYPE.into()), bob_work_ext, String::new(), 2)
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    assert_ne!(alice_work_id, bob_work_id);
+
+    // Bob's projection MUST NOT overwrite Alice's Work title, summary, body, or Author.
+    let alice_work = library.get(alice_work_id.clone()).await.unwrap();
+    let bob_work = library.get(bob_work_id.clone()).await.unwrap();
+    assert_eq!(alice_work.summary.title, "Alice Title");
+    assert_eq!(bob_work.summary.title, "Bob Title");
+    assert!(
+        alice_work.properties[SUMMARY_PROPERTY]
+            .as_str()
+            .unwrap()
+            .starts_with("Alice private notes.")
+    );
+    assert!(
+        bob_work.properties[SUMMARY_PROPERTY]
+            .as_str()
+            .unwrap()
+            .starts_with("Bob private notes.")
+    );
+
+    let alice_body_edges = child_edges(&library, &alice_work_id, HAS_BODY_RELATION).await;
+    let bob_body_edges = child_edges(&library, &bob_work_id, HAS_BODY_RELATION).await;
+    assert_eq!(alice_body_edges.len(), 1);
+    assert_eq!(bob_body_edges.len(), 1);
+    assert_ne!(alice_body_edges[0].child, bob_body_edges[0].child);
+    let client = Client::direct(owner.clone());
+    let alice_stored_body = client
+        .item_body_get(ItemBodyKey {
+            space: library.space(),
+            item_id: alice_body_edges[0].child.clone(),
+        })
+        .await
+        .unwrap()
+        .text
+        .unwrap();
+    let bob_stored_body = client
+        .item_body_get(ItemBodyKey {
+            space: library.space(),
+            item_id: bob_body_edges[0].child.clone(),
+        })
+        .await
+        .unwrap()
+        .text
+        .unwrap();
+    assert_eq!(alice_stored_body, alice_body);
+    assert_eq!(bob_stored_body, bob_body);
+
+    let alice_author_id = catalog
+        .lookup(
+            Some(PUBLIC_IDENTITY_TYPE.into()),
+            alice_author_ext.clone(),
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    let bob_author_id = catalog
+        .lookup(
+            Some(PUBLIC_IDENTITY_TYPE.into()),
+            bob_author_ext.clone(),
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    assert_ne!(alice_author_id, bob_author_id);
+    assert_eq!(
+        library.get(alice_author_id).await.unwrap().summary.title,
+        "Alice Creator"
+    );
+    assert_eq!(
+        library.get(bob_author_id).await.unwrap().summary.title,
+        "Bob Creator"
+    );
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_local_import_persisted_uuid_survives_rename_and_rejects_path_fallback() {
+    let (dir, owner, library) = open_fixture("local-uuid-rename").await;
+    let catalog = library.catalog();
+    let bytes = import_bytes(&owner, dir.path(), "local.mp4", b"local video bytes").await;
+    let (file_id, item_file) =
+        publish_raw_file(&library, &bytes, "f-local-uuid", "old.mp4", "video/mp4").await;
+
+    // 1. Live `weft.local-import` MUST NOT fall back to path-derived SingleFileTarget.
+    assert_eq!(
+        PublicationMetadata::from_target(
+            "weft.local-import",
+            "inbox/old.mp4",
+            "old.mp4",
+            &item_file,
+            Some("inbox"),
+            &[],
+        )
+        .err()
+        .unwrap()
+        .code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        PublicationMetadata::from_target(
+            "weft.local-import",
+            "inbox/old.srt",
+            "old.srt",
+            &item_file,
+            Some("inbox"),
+            br#"{"companion":"subtitle"}"#,
+        )
+        .err()
+        .unwrap()
+        .code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        PublicationMetadata::target_member_external_id("weft.local-import", "inbox/old.mp4", &[])
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+    let legacy_single_file = PublicationMetadata::from_file(
+        "weft.local-import",
+        "inbox/old.mp4",
+        "old.mp4",
+        &item_file,
+        Some("inbox"),
+    );
+    assert_eq!(
+        catalog
+            .project_metadata(
+                "weft.local-import",
+                PublishedFile {
+                    item_id: &file_id,
+                    file: Some(&item_file),
+                    ..PublishedFile::default()
+                },
+                &legacy_single_file,
+            )
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+
+    // 2. Persisted LocalTargetMetadata UUID resolves identical identity across renames
+    //    for exclusion hooks, reclamation authority, and live projection.
+    let local_id = LocalMemberIdentity::new_v7(LocalPromotionEvidence {
+        original_name: Some("old.mp4".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let target_meta = LocalTargetMetadata::new(local_id.clone())
+        .unwrap()
+        .with_companion(LocalCompanionRole::Subtitle);
+    let target_bytes = target_meta.to_bytes().unwrap();
+
+    let ext_before_rename = PublicationMetadata::target_member_external_id(
+        "weft.local-import",
+        "inbox/old.mp4",
+        &target_bytes,
+    )
+    .unwrap()
+    .unwrap();
+    let ext_after_rename = PublicationMetadata::target_member_external_id(
+        "weft.local-import",
+        "archive/2026/renamed.mp4",
+        &target_bytes,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(ext_before_rename, ext_after_rename);
+    assert_eq!(
+        ext_before_rename,
+        PublicationMetadata::local_member_external_id(&local_id.member_uuid).unwrap()
+    );
+
+    let pub_v1 = PublicationMetadata::from_target(
+        "weft.local-import",
+        "inbox/old.mp4",
+        "old.mp4",
+        &item_file,
+        Some("inbox"),
+        &target_bytes,
+    )
+    .unwrap()
+    .with_source_location(Some("local-root"), "inbox/old.mp4")
+    .unwrap();
+    catalog
+        .project_metadata(
+            "weft.local-import",
+            PublishedFile {
+                item_id: &file_id,
+                file: Some(&item_file),
+                first_published_at_ms: Some(1_760_000_000_000),
+                ..PublishedFile::default()
+            },
+            &pub_v1,
+        )
+        .await
+        .unwrap();
+
+    let art_id = catalog
+        .lookup(
+            Some(ARTIFACT_TYPE.into()),
+            ext_before_rename.clone(),
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    let work_id = catalog
+        .works_for_file(&file_id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .summary
+        .id;
+    let orig_file_claim =
+        library.get(file_id.clone()).await.unwrap().properties[EXTERNAL_ID_PROPERTY].clone();
+    let orig_loc_edge_id = child_edges(&library, &art_id, LOCATED_AT_RELATION).await[0]
+        .id
+        .clone();
+
+    // Rename & re-import with the same persisted local UUID -> identical Artifact, Work & File!
+    let pub_v2 = PublicationMetadata::from_target(
+        "weft.local-import",
+        "archive/2026/renamed.mp4",
+        "renamed.mp4",
+        &item_file,
+        Some("archive"),
+        &target_bytes,
+    )
+    .unwrap()
+    .with_source_location_move(
+        Some("local-root"),
+        "archive/2026/renamed.mp4",
+        Some("local-root"),
+        "inbox/old.mp4",
+        &orig_loc_edge_id,
+    )
+    .unwrap();
+    catalog
+        .project_metadata(
+            "weft.local-import",
+            PublishedFile {
+                item_id: &file_id,
+                file: Some(&item_file),
+                first_published_at_ms: Some(1_760_000_000_000),
+                ..PublishedFile::default()
+            },
+            &pub_v2,
+        )
+        .await
+        .unwrap();
+
+    let arts_after = catalog
+        .lookup(
+            Some(ARTIFACT_TYPE.into()),
+            ext_after_rename,
+            String::new(),
+            5,
+        )
+        .await
+        .unwrap();
+    assert_eq!(arts_after.entries.len(), 1);
+    assert_eq!(arts_after.entries[0].item.id, art_id);
+    assert_eq!(
+        library.get(art_id.clone()).await.unwrap().summary.title,
+        "renamed.mp4"
+    );
+    let works_after = catalog.works_for_file(&file_id).await.unwrap();
+    assert_eq!(works_after.len(), 1);
+    assert_eq!(works_after[0].summary.id, work_id);
+    assert_eq!(works_after[0].summary.title, "renamed.mp4");
+    assert_eq!(
+        library.get(file_id).await.unwrap().properties[EXTERNAL_ID_PROPERTY],
+        orig_file_claim
+    );
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn promotion_variant_mapping_resolves_deterministically_and_claims_each_file_once() {
+    let (dir, owner, library) = open_fixture("promotion-variant-mapping").await;
+    let catalog = library.catalog();
+    let bytes_4k = import_bytes(&owner, dir.path(), "4k.mp4", b"4k-stream-bytes").await;
+    let bytes_hdr = import_bytes(&owner, dir.path(), "hdr.mp4", b"hdr-stream-bytes").await;
+
+    let (file_4k, item_file_4k) =
+        publish_raw_file(&library, &bytes_4k, "f-4k", "clip.mp4", "video/mp4").await;
+    let (file_hdr, item_file_hdr) =
+        publish_raw_file(&library, &bytes_hdr, "f-hdr", "clip-hdr.mp4", "video/mp4").await;
+
+    let local_1 = LocalMemberIdentity::new_v7(LocalPromotionEvidence::default()).unwrap();
+    let local_meta_1 =
+        PublicationMetadata::from_local_member(local_1.clone(), "clip.mp4", &item_file_4k, None)
+            .unwrap();
+    catalog
+        .project_metadata(
+            "weft.local-import",
+            PublishedFile {
+                item_id: &file_4k,
+                file: Some(&item_file_4k),
+                ..PublishedFile::default()
+            },
+            &local_meta_1,
+        )
+        .await
+        .unwrap();
+    let local_art_1 = catalog
+        .lookup(
+            Some(ARTIFACT_TYPE.into()),
+            local_1.external_id().unwrap(),
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+
+    // Target metadata promotes local "original" -> canonical "4k".
+    let promo_4k_payload = json!({
+        "work": {"external_id": {"namespace": "trove.gamma", "value": "post:900"}, "title": "Clip 900"},
+        "media": {
+            "external_id": {"namespace": "trove.gamma", "value": "post:900:video"},
+            "name": "clip.mp4",
+            "kind": "video",
+            "mime": "video/mp4",
+            "variant_key": "4k"
+        }
+    });
+    let promo_4k_meta =
+        PublicationMetadata::parse(&serde_json::to_vec(&promo_4k_payload).unwrap()).unwrap();
+
+    // Pre-admission variant resolution predicts ONLY ["4k"], never ["original", "4k"].
+    let resolved_pre = catalog
+        .resolve_local_promotion_variants(&local_art_1, &promo_4k_meta)
+        .await
+        .unwrap();
+    assert_eq!(resolved_pre.len(), 1);
+    assert_eq!(resolved_pre[0].file_id, file_4k);
+    assert_eq!(resolved_pre[0].source_variant_key, DEFAULT_VARIANT_KEY);
+    assert_eq!(resolved_pre[0].target_variant_key, "4k");
+    assert!(resolved_pre[0].is_primary);
+
+    // Branch 2 promotion transfers the File claim ONCE to `4k` with zero `original` binding left.
+    let ver = library.state().await.unwrap().applied_version;
+    let outcome = catalog
+        .promote_local_member(PromotionRequest {
+            source_artifact_id: &local_art_1,
+            provider: "trove.gamma",
+            metadata: &promo_4k_meta,
+            view: None,
+            account_scope: None,
+            target_deleted: false,
+            expected_version: ver,
+            retained_work_id: None,
+            block_work_retirement: false,
+            retained_source_bindings: BTreeSet::new(),
+        })
+        .await
+        .unwrap();
+    let PromotionOutcome::CreatedCanonical {
+        artifact_id: canonical_art_id,
+        created_binding_edge_ids,
+        ..
+    } = outcome
+    else {
+        panic!("expected CreatedCanonical, got {outcome:?}");
+    };
+    assert_eq!(created_binding_edge_ids.len(), 1);
+
+    let reps_after_branch2 = child_edges(&library, &canonical_art_id, ARTIFACT_FILE_RELATION).await;
+    assert_eq!(
+        reps_after_branch2.len(),
+        1,
+        "must not leave dual original + 4k representation edges"
+    );
+    assert_eq!(reps_after_branch2[0].child, file_4k);
+    assert_eq!(reps_after_branch2[0].properties[VARIANT_KEY], "4k");
+    let canonical_member_ext = promo_4k_meta.member_external_id("trove.gamma").unwrap();
+    assert_eq!(
+        library.get(file_4k.clone()).await.unwrap().properties[EXTERNAL_ID_PROPERTY],
+        identity::file_external_id(&canonical_member_ext, "4k")
+            .unwrap()
+            .key()
+            .unwrap()
+    );
+
+    // Branch 3 promotion of a second local shell (`original` -> `hdr`) merges ONCE under `hdr`.
+    let local_2 = LocalMemberIdentity::new_v7(LocalPromotionEvidence::default()).unwrap();
+    let local_meta_2 = PublicationMetadata::from_local_member(
+        local_2.clone(),
+        "clip-hdr.mp4",
+        &item_file_hdr,
+        None,
+    )
+    .unwrap();
+    catalog
+        .project_metadata(
+            "weft.local-import",
+            PublishedFile {
+                item_id: &file_hdr,
+                file: Some(&item_file_hdr),
+                ..PublishedFile::default()
+            },
+            &local_meta_2,
+        )
+        .await
+        .unwrap();
+    let local_art_2 = catalog
+        .lookup(
+            Some(ARTIFACT_TYPE.into()),
+            local_2.external_id().unwrap(),
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+
+    let mut promo_hdr_payload = promo_4k_payload.clone();
+    promo_hdr_payload["media"]["variant_key"] = json!("hdr");
+    let promo_hdr_meta =
+        PublicationMetadata::parse(&serde_json::to_vec(&promo_hdr_payload).unwrap()).unwrap();
+    let resolved_hdr = catalog
+        .resolve_local_promotion_variants(&local_art_2, &promo_hdr_meta)
+        .await
+        .unwrap();
+    assert_eq!(resolved_hdr.len(), 1);
+    assert_eq!(resolved_hdr[0].target_variant_key, "hdr");
+
+    let ver = library.state().await.unwrap().applied_version;
+    let merge_outcome = catalog
+        .promote_local_member(PromotionRequest {
+            source_artifact_id: &local_art_2,
+            provider: "trove.gamma",
+            metadata: &promo_hdr_meta,
+            view: None,
+            account_scope: None,
+            target_deleted: false,
+            expected_version: ver,
+            retained_work_id: None,
+            block_work_retirement: false,
+            retained_source_bindings: BTreeSet::new(),
+        })
+        .await
+        .unwrap();
+    let PromotionOutcome::MergedIntoExisting {
+        artifact_id: merged_art_id,
+        added_variants,
+        ..
+    } = merge_outcome
+    else {
+        panic!("expected MergedIntoExisting, got {merge_outcome:?}");
+    };
+    assert_eq!(merged_art_id, canonical_art_id);
+    assert_eq!(added_variants, vec!["hdr".to_owned()]);
+    assert_eq!(
+        library.get(file_hdr.clone()).await.unwrap().properties[EXTERNAL_ID_PROPERTY],
+        identity::file_external_id(&canonical_member_ext, "hdr")
+            .unwrap()
+            .key()
+            .unwrap()
+    );
+    let final_variants: BTreeSet<_> =
+        child_edges(&library, &canonical_art_id, ARTIFACT_FILE_RELATION)
+            .await
+            .into_iter()
+            .map(|edge| edge.properties[VARIANT_KEY].as_str().unwrap().to_owned())
+            .collect();
+    assert_eq!(final_variants, ["4k".to_owned(), "hdr".to_owned()].into());
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_move_replay_after_reobserving_old_path_preserves_both_bindings() {
+    let (dir, owner, library) = open_fixture("explicit-move-replay").await;
+    let catalog = library.catalog();
+    let bytes = import_bytes(&owner, dir.path(), "move.mp4", b"move replay bytes").await;
+    let (file_id, item_file) =
+        publish_raw_file(&library, &bytes, "f-move", "clip.mp4", "video/mp4").await;
+
+    let make_meta = |path: &str| {
+        let payload = json!({
+            "work": {"external_id": {"namespace": "trove.cloud", "value": "w:move"}, "title": "Move"},
+            "media": {
+                "external_id": {"namespace": "trove.cloud", "value": "m:move"},
+                "name": "clip.mp4",
+                "kind": "video",
+                "mime": "video/mp4",
+                "source_rel_path": path,
+                "ext": {"root_folder_id": "drive-root"}
+            }
+        });
+        PublicationMetadata::parse(&serde_json::to_vec(&payload).unwrap()).unwrap()
+    };
+
+    // Empty prior_binding_edge_id is rejected upfront.
+    assert_eq!(
+        make_meta("b/clip.mp4")
+            .with_source_location_move(
+                Some("drive-root"),
+                "b/clip.mp4",
+                Some("drive-root"),
+                "a/clip.mp4",
+                "",
+            )
+            .err()
+            .unwrap()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+
+    // 1. Observe initial path A -> capture prior binding edge ID `edge_a1`.
+    let meta_a = make_meta("a/clip.mp4");
+    catalog
+        .project_metadata(
+            "trove.cloud",
+            PublishedFile {
+                item_id: &file_id,
+                file: Some(&item_file),
+                ..PublishedFile::default()
+            },
+            &meta_a,
+        )
+        .await
+        .unwrap();
+    let art_id = catalog
+        .lookup(
+            Some(ARTIFACT_TYPE.into()),
+            meta_a.member_external_id("trove.cloud").unwrap(),
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    let edge_a1 = child_edges(&library, &art_id, LOCATED_AT_RELATION).await[0]
+        .id
+        .clone();
+
+    // 2. Apply explicit move A -> B referencing `edge_a1`.
+    let move_a_to_b = make_meta("b/clip.mp4")
+        .with_source_location_move(
+            Some("drive-root"),
+            "b/clip.mp4",
+            Some("drive-root"),
+            "a/clip.mp4",
+            &edge_a1,
+        )
+        .unwrap();
+    catalog
+        .project_metadata(
+            "trove.cloud",
+            PublishedFile {
+                item_id: &file_id,
+                file: Some(&item_file),
+                ..PublishedFile::default()
+            },
+            &move_a_to_b,
+        )
+        .await
+        .unwrap();
+    let after_move = child_edges(&library, &art_id, LOCATED_AT_RELATION).await;
+    assert_eq!(after_move.len(), 1);
+    assert_eq!(
+        after_move[0].properties[MOVED_FROM_BINDINGS_PROPERTY],
+        json!([edge_a1])
+    );
+
+    // 3. Observe a NEW copy of the same member at path A (coexistence with B).
+    catalog
+        .project_metadata(
+            "trove.cloud",
+            PublishedFile {
+                item_id: &file_id,
+                file: Some(&item_file),
+                ..PublishedFile::default()
+            },
+            &meta_a,
+        )
+        .await
+        .unwrap();
+    let after_reobserve = child_edges(&library, &art_id, LOCATED_AT_RELATION).await;
+    assert_eq!(after_reobserve.len(), 2);
+    let edge_ids_before_replay: BTreeSet<String> =
+        after_reobserve.iter().map(|e| e.id.clone()).collect();
+    assert!(
+        !edge_ids_before_replay.contains(&edge_a1),
+        "newly observed A binding must have a distinct edge ID from retired edge_a1"
+    );
+
+    // 4. Replay the original move A -> B (`edge_a1`): MUST preserve BOTH exact existing
+    //    bindings (new A and B), never unlinking new A!
+    catalog
+        .project_metadata(
+            "trove.cloud",
+            PublishedFile {
+                item_id: &file_id,
+                file: Some(&item_file),
+                ..PublishedFile::default()
+            },
+            &move_a_to_b,
+        )
+        .await
+        .unwrap();
+    let final_edges = child_edges(&library, &art_id, LOCATED_AT_RELATION).await;
+    let final_edge_ids: BTreeSet<String> = final_edges.iter().map(|e| e.id.clone()).collect();
+    assert_eq!(
+        final_edge_ids, edge_ids_before_replay,
+        "replaying already-applied move must not unlink or replace the newly observed A binding"
+    );
+    let version_after_replay = library.state().await.unwrap().applied_version;
+    catalog
+        .project_metadata(
+            "trove.cloud",
+            PublishedFile {
+                item_id: &file_id,
+                file: Some(&item_file),
+                ..PublishedFile::default()
+            },
+            &move_a_to_b,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        library.state().await.unwrap().applied_version,
+        version_after_replay
+    );
+    let mut final_paths = BTreeSet::new();
+    for edge in final_edges {
+        let loc = library.get(edge.child).await.unwrap();
+        final_paths.insert(loc.properties[SOURCE_REL_PATH].as_str().unwrap().to_owned());
+    }
+    assert_eq!(
+        final_paths,
+        ["a/clip.mp4".to_owned(), "b/clip.mp4".to_owned()].into()
+    );
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn nested_path_fields_and_live_body_format_updates_enforce_privacy_guard() {
+    let (dir, owner, library) = open_fixture("path-and-body-format-guard").await;
+    let catalog = library.catalog();
+    let bytes = import_bytes(&owner, dir.path(), "clean.mp4", b"clean bytes").await;
+    let (file_id, item_file) =
+        publish_raw_file(&library, &bytes, "f-clean", "clean.mp4", "video/mp4").await;
+
+    // 1. Nested path fields inside `ext` MUST reject absolute paths and URLs/tokens while
+    //    allowing valid relative paths like "subdir/page_001.jpg".
+    for bad_path in [
+        "/Users/secret/file.jpg",
+        "https://cdn.example.org/a?token=secret",
+        "../secret/file.jpg",
+    ] {
+        let bad_payload = json!({
+            "work": {
+                "external_id": {"namespace": "trove.alpha", "value": "post:path-bad"},
+                "title": "Bad Path",
+                "ext": {"nested": {"source_rel_path": bad_path}}
+            },
+            "media": {
+                "external_id": {"namespace": "trove.alpha", "value": "post:path-bad:m"},
+                "name": "clean.mp4",
+                "kind": "video",
+                "mime": "video/mp4"
+            }
+        });
+        assert_eq!(
+            PublicationMetadata::parse(&serde_json::to_vec(&bad_payload).unwrap())
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::InvalidArgument,
+            "expected nested source_rel_path={bad_path:?} to be rejected"
+        );
+    }
+
+    let long_body = format!("Clean markdown body. {}", "paragraph ".repeat(260));
+    let clean_payload = json!({
+        "work": {
+            "external_id": {"namespace": "trove.alpha", "value": "post:path-ok"},
+            "title": "Clean Work",
+            "body": long_body,
+            "body_format": "markdown",
+            "ext": {"nested": {"source_rel_path": "subdir/page_001.jpg"}}
+        },
+        "media": {
+            "external_id": {"namespace": "trove.alpha", "value": "post:path-ok:m"},
+            "name": "clean.mp4",
+            "kind": "video",
+            "mime": "video/mp4"
+        }
+    });
+    let clean_meta =
+        PublicationMetadata::parse(&serde_json::to_vec(&clean_payload).unwrap()).unwrap();
+    catalog
+        .project_metadata(
+            "trove.alpha",
+            PublishedFile {
+                item_id: &file_id,
+                file: Some(&item_file),
+                ..PublishedFile::default()
+            },
+            &clean_meta,
+        )
+        .await
+        .unwrap();
+
+    let work_id = catalog
+        .lookup(
+            Some(WORK_TYPE.into()),
+            ExternalId {
+                namespace: "trove.alpha".into(),
+                value: "post:path-ok".into(),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    let state_before = library.state().await.unwrap();
+
+    // 2. Attempting to update an existing Work with a credential-bearing URL in `body_format`
+    //    MUST fail closed across both metadata parsing and `upsert_work_body`.
+    let mut bad_update = clean_payload.clone();
+    bad_update["work"]["body_format"] = json!("http://u:p@example.org");
+    assert_eq!(
+        PublicationMetadata::parse(&serde_json::to_vec(&bad_update).unwrap())
+            .err()
+            .unwrap()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        catalog
+            .upsert_work_body(&work_id, &long_body, Some("http://u:p@example.org"))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(library.state().await.unwrap(), state_before);
+    assert_eq!(
+        library.get(work_id).await.unwrap().properties[BODY_FORMAT_PROPERTY],
+        "markdown"
+    );
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn schema_v4_initialize_fails_closed_on_v3_workspace_without_partial_writes() {
+    let dir = tempdir().unwrap();
+    let db = format!("sqlite:{}", dir.path().join("v3-reject.sqlite").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let library = Library::local(owner.clone(), "v3-workspace");
+
+    // Seed an older v3 schema (carrying retired `trove:file` and `trove:related_to`
+    // relations and untyped `trove:representation` target).
+    let mut v3 = weft_core::items::schema::SchemaSet::new("trove:catalog:schema:v3");
+    for name in [
+        CATALOG_TYPE,
+        PERSON_TYPE,
+        PUBLIC_IDENTITY_TYPE,
+        AUTHOR_TYPE,
+        COLLECTION_TYPE,
+        WORK_TYPE,
+        WORK_BODY_TYPE,
+        ARTIFACT_TYPE,
+        FILE_TYPE,
+        SOURCE_LOCATION_TYPE,
+        TAG_TYPE,
+    ] {
+        v3.item_type(name);
+    }
+    v3.relation(
+        WORK_FILE_RELATION,
+        &[WORK_TYPE],
+        &[],
+        weft_core::items::ItemSchemaCardinality::Many,
+    );
+    v3.relation(
+        "trove:related_to",
+        &[WORK_TYPE],
+        &[WORK_TYPE],
+        weft_core::items::ItemSchemaCardinality::Many,
+    );
+    v3.relation(
+        ARTIFACT_FILE_RELATION,
+        &[ARTIFACT_TYPE],
+        &[],
+        weft_core::items::ItemSchemaCardinality::Many,
+    );
+    library
+        .apply(
+            "trove:catalog:schema:v3".into(),
+            None,
+            v3.mutations().unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let state_before = library.state().await.unwrap();
+    let err = library.catalog().initialize().await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::FailedPrecondition);
+    assert_eq!(
+        library.state().await.unwrap(),
+        state_before,
+        "failing v4 initialize on a v3 catalog must leave zero partial writes"
+    );
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn subscription_binding_rejects_legacy_missing_publication_provider_and_binds_canonical() {
+    let (_dir, owner, library) = open_fixture("subscription-strict-provider").await;
+    let catalog = library.catalog();
+
+    let legacy_ext = ExternalId {
+        namespace: "trove.alpha".into(),
+        value: "creator:legacy".into(),
+    };
+    let canonical_ext = ExternalId {
+        namespace: "trove.alpha".into(),
+        value: "creator:canonical".into(),
+    };
+
+    let legacy_id = catalog
+        .create(
+            "seed-legacy-author".into(),
+            Record {
+                type_id: PUBLIC_IDENTITY_TYPE.into(),
+                title: "Legacy Author".into(),
+                external_id: Some(legacy_ext.clone()),
+                properties: [(SOURCE_PROVIDER.into(), "alpha".into())].into(),
+            },
+        )
+        .await
+        .unwrap()
+        .created_items["record"]
+        .clone();
+    let canonical_id = catalog
+        .create(
+            "seed-canonical-author".into(),
+            Record {
+                type_id: PUBLIC_IDENTITY_TYPE.into(),
+                title: "Canonical Author".into(),
+                external_id: Some(canonical_ext.clone()),
+                properties: [
+                    (SOURCE_PROVIDER.into(), "alpha".into()),
+                    (PUBLICATION_PROVIDER.into(), "trove.alpha".into()),
+                ]
+                .into(),
+            },
+        )
+        .await
+        .unwrap()
+        .created_items["record"]
+        .clone();
+
+    let make_draft = |ext: ExternalId| SubscriptionDraft {
+        kind: SubscriptionKind::PublicIdentity,
+        title: "Creator".into(),
+        external_id: ext,
+        source_provider: "trove.alpha".into(),
+        config: SubscriptionConfig {
+            enabled: true,
+            interval_secs: 3600,
+            filters: SubscriptionFilters::default(),
+            route_policy: SubscriptionRoute::Direct,
+            execution_node_id: "node-a".into(),
+            parent_item_id: None,
+            account_ref: None,
+            initial_window: None,
+        },
+    };
+
+    // Legacy record missing `trove:publication_provider` fails closed without backfilling!
+    let state_before_legacy = library.state().await.unwrap();
+    assert_eq!(
+        catalog
+            .ensure_subscription("bind-legacy".into(), make_draft(legacy_ext))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::FailedPrecondition
+    );
+    assert_eq!(library.state().await.unwrap(), state_before_legacy);
+    let legacy_item = library.get(legacy_id).await.unwrap();
+    assert!(!legacy_item.properties.contains_key(PUBLICATION_PROVIDER));
+    assert!(
+        !legacy_item
+            .summary
+            .types
+            .iter()
+            .any(|t| t == SUBSCRIPTION_TYPE)
+    );
+
+    // Current-format record with canonical `trove:publication_provider = "trove.alpha"` binds cleanly.
+    let bound = catalog
+        .ensure_subscription("bind-canonical".into(), make_draft(canonical_ext))
+        .await
+        .unwrap();
+    assert_eq!(bound.item_id, canonical_id);
+    let canonical_item = library.get(canonical_id).await.unwrap();
+    assert_eq!(canonical_item.properties[SOURCE_PROVIDER], "alpha");
+    assert_eq!(
+        canonical_item.properties[PUBLICATION_PROVIDER],
+        "trove.alpha"
+    );
+    assert!(
+        canonical_item
+            .summary
+            .types
+            .iter()
+            .any(|t| t == SUBSCRIPTION_TYPE)
+    );
 
     drop(library);
     owner.close().await.unwrap();

@@ -615,7 +615,7 @@ async fn existing_general_view_definition_can_be_saved_without_changing_builtins
             .iter()
             .filter(|mutation| matches!(mutation, ItemMutation::Create { .. }))
             .count(),
-        81
+        82
     );
     drop(library);
     owner.close().await.unwrap();

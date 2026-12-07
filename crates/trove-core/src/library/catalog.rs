@@ -189,7 +189,7 @@ pub fn work_body_mutation(
     facts::validate_public_text(&title, "work body title")?;
     let mut properties = ItemProperties::new();
     if let Some(format) = format {
-        nonempty(format, 32, "work body format")?;
+        facts::validate_body_format(format)?;
         properties.insert(facts::BODY_FORMAT_PROPERTY.into(), format.into());
     }
     Ok(ItemMutation::Create {
@@ -352,9 +352,11 @@ impl<'a> Catalog<'a> {
         Self { library }
     }
 
-    /// Install shared schema Items and their query indexes. The final durable
-    /// receipt carries the stable identities installed by the schema command.
+    /// Install shared schema Items and their query indexes. Fails closed before
+    /// emitting any write when an incompatible older Catalog schema already exists.
+    /// The final durable receipt carries the stable identities installed by the schema command.
     pub async fn initialize(&self) -> Result<ItemMutationResult, ConnectError> {
+        schema::assert_v4_compatible(self.library).await?;
         let space = self.library.space();
         self.library
             .client
