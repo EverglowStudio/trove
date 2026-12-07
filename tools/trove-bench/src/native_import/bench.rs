@@ -1735,7 +1735,7 @@ async fn phase_ext_enrichment(
                 work_body_mutation(
                     "ext-body".into(),
                     "Live Bench Clip body".into(),
-                    Some("text"),
+                    Some("plain"),
                 )?,
                 ItemMutation::Link {
                     temp_id: "ext-has-body".into(),

@@ -1,14 +1,15 @@
 //! Read-only reader for the normalized SQLite bundle in clustered shard-locality order.
 use sea_orm::{
-    ConnectionTrait, Database, DatabaseConnection, QueryResult,
+    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, QueryResult,
     sea_query::{Alias, Expr, ExprTrait, Func, Order, Query},
 };
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
+    fs::{self, File, Metadata},
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
+    time::SystemTime,
 };
 use trove_core::library::views::ProviderViewSpec;
 
@@ -21,6 +22,7 @@ pub struct AuthorRow {
     pub account_scope: Option<String>,
     pub external_ns: String,
     pub external_val: String,
+    pub canonical_external_val: Option<String>,
     pub title: String,
     pub aliases_json: Option<String>,
     pub source_url: Option<String>,
@@ -86,6 +88,7 @@ pub struct ArtifactRow {
     pub member_class: Option<String>,
     pub single_file_target: Option<String>,
     pub local_member_uuid: Option<String>,
+    pub local_target_metadata_json: Option<String>,
     pub promotion_evidence_json: Option<String>,
     pub import_day: Option<String>,
     pub external_ns: String,
@@ -140,6 +143,7 @@ pub struct SourceLocationRow {
     pub external_ns: String,
     #[allow(dead_code)]
     pub external_val: String,
+    pub is_current_occupant: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -168,40 +172,124 @@ pub struct IngestLedgerRow {
     pub external_val: Option<String>,
 }
 
-pub struct Bundle {
-    db: DatabaseConnection,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
 }
 
-/// Stream-hash a bundle file on disk as lowercase hex SHA-256 without loading it into RAM.
-pub fn sha256_file(path: &Path) -> Result<String, BoxError> {
-    let mut file = File::open(path)?;
+impl FileStamp {
+    fn of(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
+pub struct Bundle {
+    db: DatabaseConnection,
+    path: PathBuf,
+    anchor: File,
+    stamp: FileStamp,
+    sha256: String,
+}
+
+fn ensure_bundle_sealed(path: &Path) -> Result<(), BoxError> {
+    let base = path.as_os_str();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = base.to_os_string();
+        sidecar.push(suffix);
+        match fs::symlink_metadata(Path::new(&sidecar)) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(format!(
+                    "unsealed bundle: SQLite sidecar '{suffix}' is present; checkpoint and close the bundle before importing"
+                )
+                .into());
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect SQLite sidecar '{suffix}' for bundle: {err}"
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn regular_metadata(path: &Path) -> Result<Metadata, BoxError> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(format!("bundle path is not a regular file: {}", path.display()).into());
+    }
+    Ok(meta)
+}
+
+fn hash_sealed_bundle(path: &Path) -> Result<(File, FileStamp, String), BoxError> {
+    ensure_bundle_sealed(path)?;
+    let stamp = FileStamp::of(&regular_metadata(path)?);
+    let mut anchor = File::open(path)?;
+    if FileStamp::of(&anchor.metadata()?) != stamp {
+        return Err("bundle file changed while opening".into());
+    }
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buf)?;
+        let n = anchor.read(&mut buf)?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
     }
+    if FileStamp::of(&regular_metadata(path)?) != stamp {
+        return Err("bundle file changed while hashing".into());
+    }
+    ensure_bundle_sealed(path)?;
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
         use std::fmt::Write;
         let _ = write!(&mut hex, "{byte:02x}");
     }
-    Ok(hex)
+    Ok((anchor, stamp, hex))
 }
 
-fn sqlite_ro_url(path: &Path) -> Result<String, BoxError> {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let url = url::Url::from_file_path(&abs)
+fn sqlite_immutable_options(abs: &Path) -> Result<ConnectOptions, BoxError> {
+    let mut url = url::Url::from_file_path(abs)
         .map_err(|()| format!("invalid bundle path: {}", abs.display()))?;
-    Ok(format!("sqlite://{}?mode=ro", url.path()))
+    url.set_query(Some("mode=ro&immutable=1"));
+    let mut options = ConnectOptions::new(format!("sqlite:{}", &url.as_str()[5..]));
+    options
+        .max_connections(1)
+        .min_connections(1)
+        .sqlx_logging(false)
+        .record_stmt_in_spans(false)
+        .map_sqlx_sqlite_opts(|opts| {
+            opts.read_only(true)
+                .create_if_missing(false)
+                .immutable(true)
+                .pragma("query_only", "ON")
+        });
+    Ok(options)
 }
 
 fn req_i64(row: &QueryResult, col: &str) -> Result<i64, BoxError> {
@@ -232,14 +320,62 @@ fn opt_col_str(
     }
 }
 
+fn opt_col_bool(
+    row: &QueryResult,
+    present_cols: &BTreeSet<String>,
+    col: &str,
+) -> Result<Option<bool>, BoxError> {
+    if present_cols.contains(col) {
+        Ok(opt_i64(row, col)?.map(|v| v != 0))
+    } else {
+        Ok(None)
+    }
+}
+
 impl Bundle {
+    /// Validate that the SQLite bundle is sealed (no `-wal`/`-shm`/`-journal` sidecars),
+    /// stream-hash the exact file descriptor, and open it strictly `mode=ro&immutable=1`
+    /// so SQLite reads the exact hashed bytes with zero WAL divergence.
     pub async fn open(path: &Path) -> Result<Self, BoxError> {
-        let url = sqlite_ro_url(path)?;
-        let db = Database::connect(url).await?;
-        Ok(Self { db })
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        let hash_path = abs.clone();
+        let (anchor, stamp, sha256) =
+            tokio::task::spawn_blocking(move || hash_sealed_bundle(&hash_path))
+                .await
+                .map_err(|err| format!("bundle sha256 join error: {err}"))??;
+        let options = sqlite_immutable_options(&abs)?;
+        let db = Database::connect(options).await?;
+        let bundle = Self {
+            db,
+            path: abs,
+            anchor,
+            stamp,
+            sha256,
+        };
+        bundle.verify_unchanged()?;
+        Ok(bundle)
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub fn verify_unchanged(&self) -> Result<(), BoxError> {
+        ensure_bundle_sealed(&self.path)?;
+        if FileStamp::of(&regular_metadata(&self.path)?) != self.stamp
+            || FileStamp::of(&self.anchor.metadata()?) != self.stamp
+        {
+            return Err("bundle file changed while import was in progress".into());
+        }
+        Ok(())
     }
 
     pub async fn close(self) -> Result<(), BoxError> {
+        self.verify_unchanged()?;
         self.db.close().await?;
         Ok(())
     }
@@ -314,8 +450,10 @@ impl Bundle {
             .order_by(Alias::new("source_provider"), Order::Asc)
             .order_by(Alias::new("external_val"), Order::Asc)
             .order_by(Alias::new("id"), Order::Asc);
-        if cols.contains("account_scope") {
-            query.column(Alias::new("account_scope"));
+        for optional_col in ["account_scope", "canonical_external_val"] {
+            if cols.contains(optional_col) {
+                query.column(Alias::new(optional_col));
+            }
         }
         let rows = self.db.query_all(&query).await?;
         let mut out = Vec::with_capacity(rows.len());
@@ -326,6 +464,7 @@ impl Bundle {
                 account_scope: opt_col_str(&row, &cols, "account_scope")?,
                 external_ns: req_str(&row, "external_ns")?,
                 external_val: req_str(&row, "external_val")?,
+                canonical_external_val: opt_col_str(&row, &cols, "canonical_external_val")?,
                 title: req_str(&row, "title")?,
                 aliases_json: opt_str(&row, "aliases_json")?,
                 source_url: opt_str(&row, "source_url")?,
@@ -505,15 +644,22 @@ impl Bundle {
     }
 
     pub async fn primary_location_by_artifact(&self) -> Result<BTreeMap<i64, String>, BoxError> {
-        let query = Query::select()
+        let cols = self.table_columns("source_locations").await?;
+        let mut query = Query::select();
+        query
             .columns([Alias::new("artifact_id"), Alias::new("rel_path")])
             .from(Alias::new("source_locations"))
             .order_by(Alias::new("artifact_id"), Order::Asc)
-            .order_by(Alias::new("id"), Order::Asc)
-            .to_owned();
+            .order_by(Alias::new("id"), Order::Asc);
+        if cols.contains("is_current_occupant") {
+            query.column(Alias::new("is_current_occupant"));
+        }
         let rows = self.db.query_all(&query).await?;
         let mut out = BTreeMap::new();
         for row in rows {
+            if opt_col_bool(&row, &cols, "is_current_occupant")? == Some(false) {
+                continue;
+            }
             let artifact_id = req_i64(&row, "artifact_id")?;
             let rel_path = req_str(&row, "rel_path")?;
             out.entry(artifact_id).or_insert(rel_path);
@@ -562,6 +708,7 @@ impl Bundle {
             "member_class",
             "single_file_target",
             "local_member_uuid",
+            "local_target_metadata_json",
             "promotion_evidence_json",
         ] {
             if cols.contains(optional_col) {
@@ -579,6 +726,7 @@ impl Bundle {
                 member_class: opt_col_str(&row, &cols, "member_class")?,
                 single_file_target: opt_col_str(&row, &cols, "single_file_target")?,
                 local_member_uuid: opt_col_str(&row, &cols, "local_member_uuid")?,
+                local_target_metadata_json: opt_col_str(&row, &cols, "local_target_metadata_json")?,
                 promotion_evidence_json: opt_col_str(&row, &cols, "promotion_evidence_json")?,
                 import_day: opt_str(&row, "import_day")?,
                 external_ns: req_str(&row, "external_ns")?,
@@ -672,8 +820,10 @@ impl Bundle {
             .order_by(Alias::new("parent_dir"), Order::Asc)
             .order_by(Alias::new("rel_path"), Order::Asc)
             .order_by(Alias::new("id"), Order::Asc);
-        if cols.contains("account_scope") {
-            query.column(Alias::new("account_scope"));
+        for optional_col in ["account_scope", "is_current_occupant"] {
+            if cols.contains(optional_col) {
+                query.column(Alias::new(optional_col));
+            }
         }
         let rows = self.db.query_all(&query).await?;
         let mut out = Vec::with_capacity(rows.len());
@@ -688,6 +838,7 @@ impl Bundle {
                 rel_path: req_str(&row, "rel_path")?,
                 external_ns: req_str(&row, "external_ns")?,
                 external_val: req_str(&row, "external_val")?,
+                is_current_occupant: opt_col_bool(&row, &cols, "is_current_occupant")?,
             });
         }
         Ok(out)

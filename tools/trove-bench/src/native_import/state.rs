@@ -10,7 +10,7 @@ use sea_orm::{
 use std::{collections::BTreeMap, path::Path};
 
 /// Monotonic transform contract version bound into the sidecar resume fingerprint.
-pub const TRANSFORM_VERSION: &str = "native-import-v2";
+pub const TRANSFORM_VERSION: &str = "native-import-v3";
 
 const META_SPACE_ID: &str = "space_id";
 const META_BUNDLE_SHA256: &str = "bundle_sha256";

@@ -843,7 +843,7 @@ async fn build_skewed_synthetic_library(
             mutations.push(work_body_mutation(
                 body_temp.clone(),
                 format!("Skewed Work {w_idx:04} body"),
-                Some("text"),
+                Some("plain"),
             )?);
             mutations.push(ItemMutation::Link {
                 temp_id: format!("sg-has-body-{w_idx}"),
@@ -1867,7 +1867,7 @@ pub async fn run_fast(args: ScaleGateFastArgs) -> Result<ScaleGateFastReport, Bo
                     key: SUMMARY_PROPERTY.into(),
                     value: Some("Pure metadata enrichment summary".into()),
                 },
-                work_body_mutation("sg-ext-body".into(), "Live Clip Body".into(), Some("text"))?,
+                work_body_mutation("sg-ext-body".into(), "Live Clip Body".into(), Some("plain"))?,
                 ItemMutation::Link {
                     temp_id: "sg-ext-has-body".into(),
                     parent: ItemRef::Id(new_work_id.clone()),
@@ -3253,7 +3253,11 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
             format!("sg-ext-body:{}", uuid::Uuid::now_v7()),
             None,
             vec![
-                work_body_mutation("sg-ext-body".into(), "Scale Gate Body".into(), Some("text"))?,
+                work_body_mutation(
+                    "sg-ext-body".into(),
+                    "Scale Gate Body".into(),
+                    Some("plain"),
+                )?,
                 ItemMutation::Link {
                     temp_id: "sg-ext-has-body".into(),
                     parent: ItemRef::Id(live_work_id),

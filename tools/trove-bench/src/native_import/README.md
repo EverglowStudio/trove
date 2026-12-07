@@ -4,7 +4,7 @@ Site-agnostic, resumable, clustered-shard-order importer and view/performance be
 
 ## Normalized SQLite Bundle Schema
 
-`native_import import --bundle <PATH>` opens the bundle read-only (`sqlite://<path>?mode=ro`) and expects the following normalized tables:
+`native_import import --bundle <PATH>` requires a **sealed** SQLite bundle with no adjacent `-wal`, `-shm`, or `-journal` sidecars, computes its SHA-256 over the exact regular file descriptor, opens it strictly read-only (`sqlite://<path>?mode=ro&immutable=1`), and verifies the file stamp remains unchanged through close. It expects the following normalized tables:
 
 ```sql
 CREATE TABLE provider_specs (
@@ -62,7 +62,7 @@ CREATE TABLE works (
 CREATE TABLE work_bodies (
     work_id      INTEGER PRIMARY KEY,
     body_text    TEXT NOT NULL,
-    content_kind TEXT NOT NULL DEFAULT 'text'
+    content_kind TEXT NOT NULL DEFAULT 'plain'
 );
 
 CREATE TABLE artifacts (
@@ -152,10 +152,15 @@ CREATE TABLE ingest_ledger (
   - `published_granularity = "day"` (or `"date"` / `"civil_date"`) encodes `TimeValue::CivilDate` into `trove:date_facts` and indexed `trove:date:published_day`.
   - Otherwise `published_ms` encodes `TimeValue::Instant` into `trove:date_facts` and indexed `trove:time:published_ms`, or `published_local` is parsed via `trove_core::library::catalog::normalize::normalize_time`.
 - `ext_json`: Optional JSON object strictly validated via the shared recursive privacy guard (`trove_core::library::catalog::facts::validate_ext`) and the 4 KiB `MAX_EXT_BYTES` budget (`trove:ext`).
-- Optional identity columns: `account_scope` (on entity and `source_locations` tables) and `member_class` / `single_file_target` / `local_member_uuid` / `promotion_evidence_json` (on `artifacts`). All members use authoritative `trove_core::library::catalog::identity` constructors (Platform, SingleFileTarget, and Local UUID with promotion evidence).
+- Optional identity columns:
+  - `account_scope` (on entity and `source_locations` tables): canonical account isolation for private Works, Authors, Collections, Tags, Artifacts, and SourceLocations (`scoped_work_external_id` / `scoped_author_external_id` / `scoped_entity_external_id`); cross-scope endpoints fail closed.
+  - `authors.canonical_external_val`: optional canonical creator ID rewriting legacy username-style keys (e.g. `creator:username:<handle>`) while preserving the handle in `trove:aliases`. Also supported via CLI `--creator-aliases <json_path>` (`{ "<provider_slug>": { "<legacy_external_val>": "<canonical_external_val>" } }`) and strict `--require-canonical-creators` mode.
+  - `artifacts`: `member_class`, `single_file_target`, `local_member_uuid`, `local_target_metadata_json`, `promotion_evidence_json`. All members use authoritative `trove_core::library::catalog::identity` constructors (`Platform`, `SingleFileTarget`, and `Local` persisted UUID via `local_member_external_id` / `LocalTargetMetadata`).
+  - `source_locations.is_current_occupant`: optional `0`/`1` occupant flag; at most one active occupant per canonical `(account_scope, root_id, blake3(canonical_rel_path))` coordinate is permitted (conflicting active occupants fail closed).
+- `work_bodies.content_kind`: Validated against `trove_core::library::catalog::facts::ALLOWED_BODY_FORMATS` (`plain`, `markdown`, `html`, `bbcode`, `richtext`, `json`; empty defaults to `plain`).
 - `files`: Strictly one `trove:file` item (`ItemContentKind::File`) per `(member_external_id, variant_key)` claimed by `FileIdentity`, linked strictly via `Work -> has_artifact -> Artifact -> representation -> File` (zero `Work -> File` relation edges).
 - `edges.relation`: Normalizes `trove:authored_by` -> `trove:authored`, `trove:in_collection`, `trove:tagged`, and typed directed `trove:related_work` / `trove:related_artifact` requiring `trove:relation_kind`. Legacy `trove:related_to` edges are classified deterministically by source evidence, with unclassifiable items recorded in `ImportReport.unclassified_relations`; unknown or retired (`trove:file`) relations fail closed.
-- Sidecar state (`--state-db`): Bound strictly to `(bundle_sha256, transform_version, target_epoch, space_id)` and persisted only after target claims commit so resuming with a different `--batch-size` preserves byte-identical Item and Edge UUIDs.
+- Sidecar state (`--state-db`): Bound strictly to `(bundle_sha256, transform_version, target_epoch, space_id)` (with any `--creator-aliases` digest folded into `transform_version`) and persisted only after target claims commit so resuming with a different `--batch-size` preserves byte-identical Item and Edge UUIDs.
 
 ## Clustered Shard-Locality Write Order
 
