@@ -2,13 +2,63 @@
 use super::bundle::BoxError;
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend,
-    SqliteTransactionMode, Statement, TransactionOptions, TransactionTrait, Value,
+    SqliteTransactionMode, Statement, TransactionOptions, TransactionTrait,
+    sea_query::{
+        Alias, ColumnDef, Expr, ExprTrait, Index, OnConflict, Query, Table, TableCreateStatement,
+    },
 };
 use std::{collections::BTreeMap, path::Path};
+
+/// Monotonic transform contract version bound into the sidecar resume fingerprint.
+pub const TRANSFORM_VERSION: &str = "native-import-v2";
+
+const META_SPACE_ID: &str = "space_id";
+const META_BUNDLE_SHA256: &str = "bundle_sha256";
+const META_TRANSFORM_VERSION: &str = "transform_version";
+const META_TARGET_EPOCH: &str = "target_epoch";
+
+/// Strict resume fingerprint isolating sidecar state to one exact
+/// `(bundle_sha256, transform_version, target_epoch, space_id)` tuple.
+///
+/// Batch size and memory budgets are intentionally excluded so interrupted
+/// imports can resume under any `--batch-size` and recover byte-identical
+/// Item and Edge UUIDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumeFingerprint {
+    pub bundle_sha256: String,
+    pub transform_version: String,
+    pub target_epoch: String,
+    pub space_id: String,
+}
+
+impl ResumeFingerprint {
+    pub fn digest_hex(&self) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"trove:native-import:resume-fingerprint:v1\0");
+        hasher.update(self.bundle_sha256.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(self.transform_version.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(self.target_epoch.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(self.space_id.as_bytes());
+        hasher.finalize().to_hex().to_string()
+    }
+
+    fn meta_pairs(&self) -> [(&'static str, &str); 4] {
+        [
+            (META_SPACE_ID, self.space_id.as_str()),
+            (META_BUNDLE_SHA256, self.bundle_sha256.as_str()),
+            (META_TRANSFORM_VERSION, self.transform_version.as_str()),
+            (META_TARGET_EPOCH, self.target_epoch.as_str()),
+        ]
+    }
+}
 
 pub struct ImportState {
     db: DatabaseConnection,
     items: BTreeMap<(String, i64), String>,
+    internal_edges: BTreeMap<(String, i64), String>,
     edges: BTreeMap<i64, String>,
     bodies_written: BTreeMap<i64, String>,
 }
@@ -27,8 +77,85 @@ fn sqlite_rwc_url(path: &Path) -> Result<String, BoxError> {
     Ok(format!("sqlite://{}?mode=rwc", url.path()))
 }
 
+fn schema_tables() -> [TableCreateStatement; 5] {
+    let import_meta = Table::create()
+        .table(Alias::new("import_meta"))
+        .if_not_exists()
+        .col(
+            ColumnDef::new(Alias::new("k"))
+                .text()
+                .not_null()
+                .primary_key(),
+        )
+        .col(ColumnDef::new(Alias::new("v")).text().not_null())
+        .to_owned();
+
+    let item_map = Table::create()
+        .table(Alias::new("item_map"))
+        .if_not_exists()
+        .col(ColumnDef::new(Alias::new("tbl")).text().not_null())
+        .col(
+            ColumnDef::new(Alias::new("row_id"))
+                .big_integer()
+                .not_null(),
+        )
+        .col(ColumnDef::new(Alias::new("item_id")).text().not_null())
+        .primary_key(
+            Index::create()
+                .col(Alias::new("tbl"))
+                .col(Alias::new("row_id")),
+        )
+        .to_owned();
+
+    let internal_edge_map = Table::create()
+        .table(Alias::new("internal_edge_map"))
+        .if_not_exists()
+        .col(ColumnDef::new(Alias::new("kind")).text().not_null())
+        .col(
+            ColumnDef::new(Alias::new("row_id"))
+                .big_integer()
+                .not_null(),
+        )
+        .col(ColumnDef::new(Alias::new("edge_id")).text().not_null())
+        .primary_key(
+            Index::create()
+                .col(Alias::new("kind"))
+                .col(Alias::new("row_id")),
+        )
+        .to_owned();
+
+    let edge_map = Table::create()
+        .table(Alias::new("edge_map"))
+        .if_not_exists()
+        .col(
+            ColumnDef::new(Alias::new("edge_row_id"))
+                .big_integer()
+                .not_null()
+                .primary_key(),
+        )
+        .col(ColumnDef::new(Alias::new("edge_id")).text().not_null())
+        .to_owned();
+
+    let body_map = Table::create()
+        .table(Alias::new("body_map"))
+        .if_not_exists()
+        .col(
+            ColumnDef::new(Alias::new("work_id"))
+                .big_integer()
+                .not_null()
+                .primary_key(),
+        )
+        .col(ColumnDef::new(Alias::new("content_hash")).text().not_null())
+        .to_owned();
+
+    [import_meta, item_map, internal_edge_map, edge_map, body_map]
+}
+
 impl ImportState {
-    pub async fn open(path: Option<&Path>, space_id: &str) -> Result<Self, BoxError> {
+    pub async fn open(
+        path: Option<&Path>,
+        fingerprint: &ResumeFingerprint,
+    ) -> Result<Self, BoxError> {
         let url = match path {
             Some(p) if p.to_str() == Some(":memory:") => "sqlite::memory:".to_owned(),
             Some(p) => sqlite_rwc_url(p)?,
@@ -37,92 +164,116 @@ impl ImportState {
         let mut opts = ConnectOptions::new(url);
         opts.max_connections(1).min_connections(1);
         let db = Database::connect(opts).await?;
-        for ddl in [
-            "PRAGMA journal_mode=WAL;",
-            "PRAGMA synchronous=NORMAL;",
-            "CREATE TABLE IF NOT EXISTS import_meta (\
-                k TEXT PRIMARY KEY, \
-                v TEXT NOT NULL\
-            );",
-            "CREATE TABLE IF NOT EXISTS item_map (\
-                tbl TEXT NOT NULL, \
-                row_id INTEGER NOT NULL, \
-                item_id TEXT NOT NULL, \
-                PRIMARY KEY (tbl, row_id)\
-            );",
-            "CREATE TABLE IF NOT EXISTS edge_map (\
-                edge_row_id INTEGER PRIMARY KEY, \
-                edge_id TEXT NOT NULL\
-            );",
-            "CREATE TABLE IF NOT EXISTS body_map (\
-                work_id INTEGER PRIMARY KEY, \
-                content_hash TEXT NOT NULL\
-            );",
-        ] {
-            db.execute_raw(Statement::from_string(DbBackend::Sqlite, ddl))
+
+        for pragma in ["PRAGMA journal_mode=WAL;", "PRAGMA synchronous=NORMAL;"] {
+            db.execute_raw(Statement::from_string(DbBackend::Sqlite, pragma))
                 .await?;
         }
+        for ddl in schema_tables() {
+            db.execute(&ddl).await?;
+        }
 
-        // Verify space binding on resume so a stale sidecar cannot mix libraries.
-        let existing_space = db
-            .query_one_raw(Statement::from_sql_and_values(
-                DbBackend::Sqlite,
-                "SELECT v FROM import_meta WHERE k = 'space_id'",
-                Vec::new(),
-            ))
-            .await?;
-        if let Some(row) = existing_space {
-            let stored: String = row.try_get("", "v")?;
-            if stored != space_id {
+        // Verify strict resume fingerprint binding so stale sidecars cannot mix
+        // bundles, transform versions, target epochs, or workspaces.
+        let meta_query = Query::select()
+            .columns([Alias::new("k"), Alias::new("v")])
+            .from(Alias::new("import_meta"))
+            .to_owned();
+        let meta_rows = db.query_all(&meta_query).await?;
+        if meta_rows.is_empty() {
+            let tx = db
+                .begin_with_options(TransactionOptions {
+                    sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                    ..Default::default()
+                })
+                .await?;
+            for (k, v) in fingerprint.meta_pairs() {
+                let insert = Query::insert()
+                    .into_table(Alias::new("import_meta"))
+                    .columns([Alias::new("k"), Alias::new("v")])
+                    .values_panic([k.into(), v.into()])
+                    .to_owned();
+                tx.execute(&insert).await?;
+            }
+            tx.commit().await?;
+        } else {
+            let mut stored: BTreeMap<String, String> = BTreeMap::new();
+            for row in meta_rows {
+                let k: String = row.try_get("", "k")?;
+                let v: String = row.try_get("", "v")?;
+                stored.insert(k, v);
+            }
+            let mut mismatches = Vec::new();
+            for (k, expected) in fingerprint.meta_pairs() {
+                match stored.get(k).map(String::as_str) {
+                    Some(actual) if actual == expected => {}
+                    Some(actual) => {
+                        mismatches.push(format!("{k} (stored={actual}, expected={expected})"));
+                    }
+                    None => {
+                        mismatches.push(format!("{k} (missing in state db, expected={expected})"));
+                    }
+                }
+            }
+            if !mismatches.is_empty() {
+                let _ = db.close().await;
                 return Err(format!(
-                    "state db belongs to space_id={stored}, refusing to resume into space_id={space_id}"
+                    "state db resume fingerprint mismatch: {}; refusing to resume with stale sidecar",
+                    mismatches.join("; ")
                 )
                 .into());
             }
-        } else {
-            db.execute_raw(Statement::from_sql_and_values(
-                DbBackend::Sqlite,
-                "INSERT INTO import_meta (k, v) VALUES ('space_id', ?)",
-                vec![Value::from(space_id)],
-            ))
-            .await?;
         }
 
         let mut items = BTreeMap::new();
-        for row in db
-            .query_all_raw(Statement::from_string(
-                DbBackend::Sqlite,
-                "SELECT tbl, row_id, item_id FROM item_map",
-            ))
-            .await?
-        {
+        let items_query = Query::select()
+            .columns([
+                Alias::new("tbl"),
+                Alias::new("row_id"),
+                Alias::new("item_id"),
+            ])
+            .from(Alias::new("item_map"))
+            .to_owned();
+        for row in db.query_all(&items_query).await? {
             let tbl: String = row.try_get("", "tbl")?;
             let row_id: i64 = row.try_get("", "row_id")?;
             let item_id: String = row.try_get("", "item_id")?;
             items.insert((tbl, row_id), item_id);
         }
 
+        let mut internal_edges = BTreeMap::new();
+        let internal_edges_query = Query::select()
+            .columns([
+                Alias::new("kind"),
+                Alias::new("row_id"),
+                Alias::new("edge_id"),
+            ])
+            .from(Alias::new("internal_edge_map"))
+            .to_owned();
+        for row in db.query_all(&internal_edges_query).await? {
+            let kind: String = row.try_get("", "kind")?;
+            let row_id: i64 = row.try_get("", "row_id")?;
+            let edge_id: String = row.try_get("", "edge_id")?;
+            internal_edges.insert((kind, row_id), edge_id);
+        }
+
         let mut edges = BTreeMap::new();
-        for row in db
-            .query_all_raw(Statement::from_string(
-                DbBackend::Sqlite,
-                "SELECT edge_row_id, edge_id FROM edge_map",
-            ))
-            .await?
-        {
+        let edges_query = Query::select()
+            .columns([Alias::new("edge_row_id"), Alias::new("edge_id")])
+            .from(Alias::new("edge_map"))
+            .to_owned();
+        for row in db.query_all(&edges_query).await? {
             let edge_row_id: i64 = row.try_get("", "edge_row_id")?;
             let edge_id: String = row.try_get("", "edge_id")?;
             edges.insert(edge_row_id, edge_id);
         }
 
         let mut bodies_written = BTreeMap::new();
-        for row in db
-            .query_all_raw(Statement::from_string(
-                DbBackend::Sqlite,
-                "SELECT work_id, content_hash FROM body_map",
-            ))
-            .await?
-        {
+        let bodies_query = Query::select()
+            .columns([Alias::new("work_id"), Alias::new("content_hash")])
+            .from(Alias::new("body_map"))
+            .to_owned();
+        for row in db.query_all(&bodies_query).await? {
             let work_id: i64 = row.try_get("", "work_id")?;
             let content_hash: String = row.try_get("", "content_hash")?;
             bodies_written.insert(work_id, content_hash);
@@ -131,6 +282,7 @@ impl ImportState {
         Ok(Self {
             db,
             items,
+            internal_edges,
             edges,
             bodies_written,
         })
@@ -139,6 +291,12 @@ impl ImportState {
     pub fn get_item(&self, table: &str, row_id: i64) -> Option<&str> {
         self.items
             .get(&(table.to_owned(), row_id))
+            .map(String::as_str)
+    }
+
+    pub fn get_internal_edge(&self, kind: &str, row_id: i64) -> Option<&str> {
+        self.internal_edges
+            .get(&(kind.to_owned(), row_id))
             .map(String::as_str)
     }
 
@@ -154,7 +312,17 @@ impl ImportState {
         &mut self,
         entries: &[(String, i64, String)],
     ) -> Result<(), BoxError> {
-        if entries.is_empty() {
+        self.record_items_and_internal_edges(entries, &[]).await
+    }
+
+    /// Persist claimed Item and internal-Edge UUIDs atomically ONLY AFTER the
+    /// target transaction has durably committed or verified those entities.
+    pub async fn record_items_and_internal_edges(
+        &mut self,
+        item_entries: &[(String, i64, String)],
+        edge_entries: &[(String, i64, String)],
+    ) -> Result<(), BoxError> {
+        if item_entries.is_empty() && edge_entries.is_empty() {
             return Ok(());
         }
         let tx = self
@@ -164,21 +332,55 @@ impl ImportState {
                 ..Default::default()
             })
             .await?;
-        for (table, row_id, item_id) in entries {
-            tx.execute_raw(Statement::from_sql_and_values(
-                DbBackend::Sqlite,
-                "INSERT OR REPLACE INTO item_map (tbl, row_id, item_id) VALUES (?, ?, ?)",
-                vec![
-                    Value::from(table.as_str()),
-                    Value::from(*row_id),
-                    Value::from(item_id.as_str()),
-                ],
-            ))
-            .await?;
+        for (table, row_id, item_id) in item_entries {
+            let upsert = Query::insert()
+                .into_table(Alias::new("item_map"))
+                .columns([
+                    Alias::new("tbl"),
+                    Alias::new("row_id"),
+                    Alias::new("item_id"),
+                ])
+                .values_panic([
+                    table.as_str().into(),
+                    (*row_id).into(),
+                    item_id.as_str().into(),
+                ])
+                .on_conflict(
+                    OnConflict::columns([Alias::new("tbl"), Alias::new("row_id")])
+                        .update_column(Alias::new("item_id"))
+                        .to_owned(),
+                )
+                .to_owned();
+            tx.execute(&upsert).await?;
+        }
+        for (kind, row_id, edge_id) in edge_entries {
+            let upsert = Query::insert()
+                .into_table(Alias::new("internal_edge_map"))
+                .columns([
+                    Alias::new("kind"),
+                    Alias::new("row_id"),
+                    Alias::new("edge_id"),
+                ])
+                .values_panic([
+                    kind.as_str().into(),
+                    (*row_id).into(),
+                    edge_id.as_str().into(),
+                ])
+                .on_conflict(
+                    OnConflict::columns([Alias::new("kind"), Alias::new("row_id")])
+                        .update_column(Alias::new("edge_id"))
+                        .to_owned(),
+                )
+                .to_owned();
+            tx.execute(&upsert).await?;
         }
         tx.commit().await?;
-        for (table, row_id, item_id) in entries {
+        for (table, row_id, item_id) in item_entries {
             self.items.insert((table.clone(), *row_id), item_id.clone());
+        }
+        for (kind, row_id, edge_id) in edge_entries {
+            self.internal_edges
+                .insert((kind.clone(), *row_id), edge_id.clone());
         }
         Ok(())
     }
@@ -195,12 +397,17 @@ impl ImportState {
             })
             .await?;
         for (edge_row_id, edge_id) in entries {
-            tx.execute_raw(Statement::from_sql_and_values(
-                DbBackend::Sqlite,
-                "INSERT OR REPLACE INTO edge_map (edge_row_id, edge_id) VALUES (?, ?)",
-                vec![Value::from(*edge_row_id), Value::from(edge_id.as_str())],
-            ))
-            .await?;
+            let upsert = Query::insert()
+                .into_table(Alias::new("edge_map"))
+                .columns([Alias::new("edge_row_id"), Alias::new("edge_id")])
+                .values_panic([(*edge_row_id).into(), edge_id.as_str().into()])
+                .on_conflict(
+                    OnConflict::column(Alias::new("edge_row_id"))
+                        .update_column(Alias::new("edge_id"))
+                        .to_owned(),
+                )
+                .to_owned();
+            tx.execute(&upsert).await?;
         }
         tx.commit().await?;
         for (edge_row_id, edge_id) in entries {
@@ -210,15 +417,33 @@ impl ImportState {
     }
 
     pub async fn record_body(&mut self, work_id: i64, content_hash: &str) -> Result<(), BoxError> {
-        self.db
-            .execute_raw(Statement::from_sql_and_values(
-                DbBackend::Sqlite,
-                "INSERT OR REPLACE INTO body_map (work_id, content_hash) VALUES (?, ?)",
-                vec![Value::from(work_id), Value::from(content_hash)],
-            ))
-            .await?;
+        let upsert = Query::insert()
+            .into_table(Alias::new("body_map"))
+            .columns([Alias::new("work_id"), Alias::new("content_hash")])
+            .values_panic([work_id.into(), content_hash.into()])
+            .on_conflict(
+                OnConflict::column(Alias::new("work_id"))
+                    .update_column(Alias::new("content_hash"))
+                    .to_owned(),
+            )
+            .to_owned();
+        self.db.execute(&upsert).await?;
         self.bodies_written.insert(work_id, content_hash.to_owned());
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub async fn meta_value(&self, key: &str) -> Result<Option<String>, BoxError> {
+        let query = Query::select()
+            .column(Alias::new("v"))
+            .from(Alias::new("import_meta"))
+            .and_where(Expr::col(Alias::new("k")).eq(key))
+            .to_owned();
+        let row = self.db.query_one(&query).await?;
+        match row {
+            Some(row) => Ok(Some(row.try_get("", "v")?)),
+            None => Ok(None),
+        }
     }
 
     pub async fn close(self) -> Result<(), BoxError> {

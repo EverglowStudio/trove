@@ -152,7 +152,7 @@ impl SyntheticFixture {
 
         // Authors, collections, tags.
         exec(
-            "INSERT INTO authors (id, source_provider, external_ns, external_val, title, aliases_json, source_url, ext_json) VALUES (1, 'provider-a', 'provider-a:author', 'creator-alpha', 'creator-alpha', ?, 'https://example.invalid/u/creator-alpha', ?)",
+            "INSERT INTO authors (id, source_provider, external_ns, external_val, title, aliases_json, source_url, ext_json) VALUES (1, 'provider-a', 'trove.provider-a', 'creator:creator-alpha', 'creator-alpha', ?, 'https://example.invalid/u/creator-alpha', ?)",
             vec![
                 serde_json::json!(["Alpha Studio"]).to_string().into(),
                 serde_json::json!({"tier": "verified"}).to_string().into(),
@@ -161,13 +161,13 @@ impl SyntheticFixture {
         .await
         .unwrap();
         exec(
-            "INSERT INTO collections (id, source_provider, external_ns, external_val, title, source_url, ext_json) VALUES (1, 'provider-a', 'provider-a:col', 'series-one', 'Series One', 'https://example.invalid/c/series-one', NULL)",
+            "INSERT INTO collections (id, source_provider, external_ns, external_val, title, source_url, ext_json) VALUES (1, 'provider-a', 'trove.provider-a', 'col:series-one', 'Series One', 'https://example.invalid/c/series-one', NULL)",
             Vec::new(),
         )
         .await
         .unwrap();
         exec(
-            "INSERT INTO tags (id, source_provider, external_ns, external_val, title, translated_name, ext_json) VALUES (1, 'provider-a', 'provider-a:tag', 'landscape', 'landscape', 'Scenic View', NULL)",
+            "INSERT INTO tags (id, source_provider, external_ns, external_val, title, translated_name, ext_json) VALUES (1, 'provider-a', 'trove.provider-a', 'landscape', 'landscape', 'Scenic View', NULL)",
             Vec::new(),
         )
         .await
@@ -180,10 +180,10 @@ impl SyntheticFixture {
         assert!(long_title.len() > 130);
         exec(
             "INSERT INTO works (id, source_provider, primary_author_key, external_ns, external_val, title, summary, published_ms, published_local, published_granularity, source_url, source_host, ext_json) VALUES \
-             (1, 'provider-a', 'creator-alpha', 'provider-a:work', 'w-001', ?, 'Compact intro with horizon_summary_token for catalog search', 1786773900000, NULL, 'minute', 'https://example.invalid/w/001', 'example.invalid', ?), \
-             (2, 'provider-a', 'creator-alpha', 'provider-a:work', 'w-002', 'Local Clock Sketch', NULL, NULL, '2026-09-20 07:45', 'local', NULL, NULL, NULL), \
-             (3, 'provider-b', NULL, 'provider-b:work', 'w-003', 'Summer Coast Photo', NULL, 1790812800000, NULL, 'second', NULL, NULL, NULL), \
-             (4, 'local', NULL, 'local:work', 'w-004', 'Local Archive Reel', NULL, 1793592000000, NULL, 'second', NULL, NULL, NULL)",
+             (1, 'provider-a', 'creator-alpha', 'trove.provider-a', 'post:w-001', ?, 'Compact intro with horizon_summary_token for catalog search', 1786773900000, NULL, 'minute', 'https://example.invalid/w/001', 'example.invalid', ?), \
+             (2, 'provider-a', 'creator-alpha', 'trove.provider-a', 'post:w-002', 'Local Clock Sketch', NULL, NULL, '2026-09-20 07:45', 'local', NULL, NULL, NULL), \
+             (3, 'provider-b', NULL, 'trove.provider-b', 'post:w-003', 'Summer Coast Photo', NULL, 1790812800000, NULL, 'second', NULL, NULL, NULL), \
+             (4, 'local', NULL, 'trove.local', 'local-work:w-004', 'Local Archive Reel', NULL, 1793592000000, NULL, 'second', NULL, NULL, NULL)",
             vec![
                 long_title.into(),
                 serde_json::json!({"likes": 123, "language": "en"}).to_string().into(),
@@ -210,10 +210,10 @@ impl SyntheticFixture {
         // 2026-12-01T04:00:00Z = 1_796_097_600_000 ms => UTC+8 2026-12-01 12:00
         exec(
             "INSERT INTO artifacts (id, work_id, source_provider, import_day, external_ns, external_val, title, original_name, media_kind, media_mime, media_role, page_ordinal, width, height, duration_ms, first_import_ms, latest_import_ms, source_url, source_host, rating100, collection_name, ext_json) VALUES \
-             (1, 1, 'provider-a', '2026-12-03', 'provider-a:art', 'a-001', 'symphony.mp4', 'symphony.mp4', 'video', 'video/mp4', 'primary', 1, 1920, 1080, 62000, 1796270400000, 1796270400000, NULL, NULL, 90, NULL, NULL), \
-             (2, 2, 'provider-a', '2026-12-01', 'provider-a:art', 'a-002', 'sketch.jpg', 'sketch.jpg', 'image', 'image/jpeg', 'primary', 1, 1200, 900, NULL, 1796097600000, 1796097600000, NULL, NULL, NULL, NULL, NULL), \
-             (3, 3, 'provider-b', '2026-12-03', 'provider-b:art', 'a-003', 'beach.jpg', 'beach.jpg', 'image', 'image/jpeg', 'primary', 1, 1600, 1200, NULL, 1796270400000, 1796270400000, NULL, NULL, NULL, NULL, NULL), \
-             (4, 4, 'local', '2026-12-01', 'local:art', 'a-004', 'local-clip.mp4', 'local-clip.mp4', 'video', 'video/mp4', 'primary', 1, 1280, 720, 15000, 1796097600000, 1796097600000, NULL, NULL, 75, NULL, NULL)",
+             (1, 1, 'provider-a', '2026-12-03', 'trove.provider-a', 'media:a-001', 'symphony.mp4', 'symphony.mp4', 'video', 'video/mp4', 'primary', 1, 1920, 1080, 62000, 1796270400000, 1796270400000, NULL, NULL, 90, NULL, NULL), \
+             (2, 2, 'provider-a', '2026-12-01', 'trove.provider-a', 'media:a-002', 'sketch.jpg', 'sketch.jpg', 'image', 'image/jpeg', 'primary', 1, 1200, 900, NULL, 1796097600000, 1796097600000, NULL, NULL, NULL, NULL, NULL), \
+             (3, 3, 'provider-b', '2026-12-03', 'trove.provider-b', 'media:a-003', 'beach.jpg', 'beach.jpg', 'image', 'image/jpeg', 'primary', 1, 1600, 1200, NULL, 1796270400000, 1796270400000, NULL, NULL, NULL, NULL, NULL), \
+             (4, 4, 'local', '2026-12-01', 'trove.local', 'local-art:a-004', 'local-clip.mp4', 'local-clip.mp4', 'video', 'video/mp4', 'primary', 1, 1280, 720, 15000, 1796097600000, 1796097600000, NULL, NULL, 75, NULL, NULL)",
             Vec::new(),
         )
         .await
@@ -258,14 +258,14 @@ impl SyntheticFixture {
         // Source locations for SourceTree provider-b and built-in local.
         exec(
             "INSERT INTO source_locations (id, artifact_id, source_provider, root_id, parent_dir, rel_path, external_ns, external_val) VALUES \
-             (1, 3, 'provider-b', 'root-b', 'albums/summer', 'albums/summer/beach.jpg', 'provider-b:loc', 'loc-003'), \
-             (2, 4, 'local', 'root-local', 'archive/2026', 'archive/2026/local-clip.mp4', 'local:loc', 'loc-004')",
+             (1, 3, 'provider-b', 'root-b', 'albums/summer', 'albums/summer/beach.jpg', 'trove.provider-b', 'loc-003'), \
+             (2, 4, 'local', 'root-local', 'archive/2026', 'archive/2026/local-clip.mp4', 'trove.local', 'loc-004')",
             Vec::new(),
         )
         .await
         .unwrap();
 
-        // Edges exercising all documented relation types and direction normalization.
+        // Edges exercising all documented relation types, typed classification, and unclassifiable reporting.
         exec(
             "INSERT INTO edges (id, relation, from_table, from_id, to_table, to_id, role, props_json) VALUES \
              (1, 'trove:authored_by', 'works', 1, 'authors', 1, NULL, NULL), \
@@ -283,7 +283,7 @@ impl SyntheticFixture {
 
         exec(
             "INSERT INTO ingest_ledger (id, provider_id, account_scope, target_key, version_pin, blake3_hex, size_bytes, external_ns, external_val) VALUES \
-             (1, 'provider-a', 'acct-default', 'w-001/a-001', 'v1', ?, ?, 'provider-a:art', 'a-001')",
+             (1, 'provider-a', 'acct-default', 'w-001/a-001', 'v1', ?, ?, 'trove.provider-a', 'media:a-001')",
             vec![h1o.clone().into(), (*s1o as i64).into()],
         )
         .await
@@ -417,7 +417,11 @@ async fn full_bundle_import_views_cas_ready_resume_and_search_inner() {
     assert_eq!(report.counts.artifacts, 4);
     assert_eq!(report.counts.files, 6);
     assert_eq!(report.counts.source_locations, 2);
-    assert_eq!(report.counts.edges, 8);
+    assert_eq!(report.counts.edges, 7);
+    assert_eq!(report.counts.related_edges_classified, 3);
+    assert_eq!(report.counts.related_edges_unclassified, 1);
+    assert_eq!(report.unclassified_relations.len(), 1);
+    assert_eq!(report.unclassified_relations[0].edge_row_id, 5);
     assert_eq!(report.counts.ingest_ledger_rows, 1);
     assert!(report.wal_checkpoints >= 1);
     assert_eq!(report.cas.unique_blobs, 6);
@@ -764,13 +768,13 @@ async fn rejects_duplicate_artifact_variant_key_and_oversized_ext() {
     create_bundle_schema(&db).await.unwrap();
     db.execute_raw(Statement::from_string(
         DbBackend::Sqlite,
-        "INSERT INTO works (id, source_provider, external_ns, external_val, title) VALUES (1, 'provider-a', 'pa:w', 'w1', 'Dup Test')",
+        "INSERT INTO works (id, source_provider, external_ns, external_val, title) VALUES (1, 'provider-a', 'trove.provider-a', 'w1', 'Dup Test')",
     ))
     .await
     .unwrap();
     db.execute_raw(Statement::from_string(
         DbBackend::Sqlite,
-        "INSERT INTO artifacts (id, work_id, source_provider, external_ns, external_val, title, media_kind) VALUES (1, 1, 'provider-a', 'pa:a', 'a1', 'a1.jpg', 'image')",
+        "INSERT INTO artifacts (id, work_id, source_provider, external_ns, external_val, title, media_kind) VALUES (1, 1, 'provider-a', 'trove.provider-a', 'a1', 'a1.jpg', 'image')",
     ))
     .await
     .unwrap();
@@ -823,7 +827,7 @@ async fn rejects_duplicate_artifact_variant_key_and_oversized_ext() {
     let huge_ext = serde_json::json!({ "blob": "x".repeat(4200) }).to_string();
     db.execute_raw(Statement::from_sql_and_values(
         DbBackend::Sqlite,
-        "INSERT INTO works (id, source_provider, external_ns, external_val, title, ext_json) VALUES (1, 'provider-a', 'pa:w', 'w1', 'Big Ext', ?)",
+        "INSERT INTO works (id, source_provider, external_ns, external_val, title, ext_json) VALUES (1, 'provider-a', 'trove.provider-a', 'w1', 'Big Ext', ?)",
         vec![huge_ext.into()],
     ))
     .await
@@ -2444,4 +2448,1771 @@ async fn preflight_fails_closed_on_non_bundle_corrupt_manifest_and_orphan_target
     assert_eq!(report.cas.source_objects_missing, 1);
     assert_eq!(report.ready_denominator.missing_file_items, 1);
     assert_eq!(report.ready_denominator.resolvable_file_items, 5);
+}
+
+async fn create_vnext_bundle_schema(db: &sea_orm::DatabaseConnection) -> Result<(), BoxError> {
+    let ddls = [
+        "CREATE TABLE provider_specs (provider_id TEXT PRIMARY KEY, spec_json TEXT NOT NULL)",
+        "CREATE TABLE authors (id INTEGER PRIMARY KEY, source_provider TEXT NOT NULL, account_scope TEXT, external_ns TEXT NOT NULL, external_val TEXT NOT NULL, title TEXT NOT NULL, aliases_json TEXT, source_url TEXT, ext_json TEXT)",
+        "CREATE TABLE collections (id INTEGER PRIMARY KEY, source_provider TEXT NOT NULL, account_scope TEXT, external_ns TEXT NOT NULL, external_val TEXT NOT NULL, title TEXT NOT NULL, source_url TEXT, ext_json TEXT)",
+        "CREATE TABLE tags (id INTEGER PRIMARY KEY, source_provider TEXT NOT NULL, account_scope TEXT, external_ns TEXT NOT NULL, external_val TEXT NOT NULL, title TEXT NOT NULL, translated_name TEXT, ext_json TEXT)",
+        "CREATE TABLE works (id INTEGER PRIMARY KEY, source_provider TEXT NOT NULL, account_scope TEXT, primary_author_key TEXT, external_ns TEXT NOT NULL, external_val TEXT NOT NULL, title TEXT NOT NULL, summary TEXT, published_ms INTEGER, published_local TEXT, published_granularity TEXT, source_url TEXT, source_host TEXT, ext_json TEXT)",
+        "CREATE TABLE work_bodies (work_id INTEGER PRIMARY KEY, body_text TEXT NOT NULL, content_kind TEXT NOT NULL DEFAULT 'text')",
+        "CREATE TABLE artifacts (id INTEGER PRIMARY KEY, work_id INTEGER, source_provider TEXT NOT NULL, account_scope TEXT, member_class TEXT, single_file_target TEXT, local_member_uuid TEXT, promotion_evidence_json TEXT, import_day TEXT, external_ns TEXT NOT NULL, external_val TEXT NOT NULL, title TEXT NOT NULL, original_name TEXT, media_kind TEXT NOT NULL, media_mime TEXT, media_role TEXT NOT NULL DEFAULT 'primary', page_ordinal INTEGER, width INTEGER, height INTEGER, duration_ms INTEGER, first_import_ms INTEGER, latest_import_ms INTEGER, source_url TEXT, source_host TEXT, rating100 INTEGER, collection_name TEXT, ext_json TEXT)",
+        "CREATE TABLE files (id INTEGER PRIMARY KEY, artifact_id INTEGER NOT NULL, variant_key TEXT NOT NULL DEFAULT 'original', is_preferred INTEGER NOT NULL DEFAULT 1, media_role TEXT NOT NULL DEFAULT 'primary', media_mime TEXT, original_name TEXT, size_bytes INTEGER NOT NULL, blake3_hex TEXT NOT NULL, sha256_hex TEXT, source_hashes_json TEXT, width INTEGER, height INTEGER, duration_ms INTEGER, ext_json TEXT)",
+        "CREATE TABLE source_locations (id INTEGER PRIMARY KEY, artifact_id INTEGER NOT NULL, source_provider TEXT NOT NULL, account_scope TEXT, root_id TEXT NOT NULL, parent_dir TEXT NOT NULL, rel_path TEXT NOT NULL, external_ns TEXT NOT NULL, external_val TEXT NOT NULL)",
+        "CREATE TABLE edges (id INTEGER PRIMARY KEY, relation TEXT NOT NULL, from_table TEXT NOT NULL, from_id INTEGER NOT NULL, to_table TEXT NOT NULL, to_id INTEGER NOT NULL, role TEXT, props_json TEXT)",
+        "CREATE TABLE ingest_ledger (id INTEGER PRIMARY KEY, provider_id TEXT NOT NULL, account_scope TEXT NOT NULL, target_key TEXT NOT NULL, version_pin TEXT, blake3_hex TEXT NOT NULL, size_bytes INTEGER NOT NULL, external_ns TEXT, external_val TEXT)",
+    ];
+    for ddl in ddls {
+        db.execute_raw(Statement::from_string(DbBackend::Sqlite, ddl))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn child_edges_of(
+    library: &Library,
+    parent: &str,
+    relation: &str,
+) -> Vec<trove_core::library::ItemEdge> {
+    let mut out = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = library
+            .query(
+                trove_core::library::ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: parent.to_owned(),
+                        relation: relation.to_owned(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                after.clone(),
+                128,
+            )
+            .await
+            .unwrap();
+        for entry in page.entries {
+            if let Some(edge) = entry.edge {
+                out.push(edge);
+            }
+        }
+        if !page.has_more {
+            break;
+        }
+        after = page.through;
+    }
+    out
+}
+
+async fn all_catalog_items(library: &Library) -> Vec<trove_core::library::Item> {
+    let mut out = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = library
+            .query(
+                trove_core::library::ItemQuery {
+                    scope: ItemQueryScope::All,
+                    predicate: trove_core::library::ItemFilter {
+                        types: vec![trove_core::library::catalog::CATALOG_TYPE.into()],
+                        properties: Vec::new(),
+                    }
+                    .into(),
+                    order: Vec::new(),
+                },
+                after.clone(),
+                128,
+            )
+            .await
+            .unwrap();
+        for entry in page.entries {
+            out.push(library.get(entry.item.id).await.unwrap());
+        }
+        if !page.has_more {
+            break;
+        }
+        after = page.through;
+    }
+    out
+}
+
+async fn publish_raw_file_item(
+    library: &Library,
+    cmd: &str,
+    name: &str,
+    hash: &str,
+    size: u64,
+    media_type: &str,
+) -> (String, trove_core::library::ItemFile) {
+    let item_file = trove_core::library::ItemFile {
+        hash: hash.to_owned(),
+        size,
+        media_type: media_type.to_owned(),
+    };
+    let receipt = library
+        .apply(
+            cmd.to_owned(),
+            None,
+            vec![trove_core::library::ItemMutation::Create {
+                temp_id: "file".into(),
+                kind: trove_core::library::ItemContentKind::File,
+                types: Vec::new(),
+                title: name.to_owned(),
+                properties: Default::default(),
+                file: Some(item_file.clone()),
+            }],
+        )
+        .await
+        .unwrap();
+    (receipt.created_items["file"].clone(), item_file)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unified_platform_identity_live_publish_reconciles_and_subscription_binds_cleanly() {
+    use trove_core::library::catalog::{
+        self, ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION, ExternalId,
+        FILE_TYPE, RELATED_WORK_RELATION, SubscriptionConfig, SubscriptionDraft,
+        SubscriptionFilters, SubscriptionKind, SubscriptionRoute, TAG_TYPE, WORK_ARTIFACT_RELATION,
+        WORK_FILE_RELATION, WORK_TAG_RELATION, WORK_TYPE,
+        facts::{DEFAULT_VARIANT_KEY, SOURCE_PROVIDER},
+        identity::{self, AccountScope, FileIdentity, MemberIdentity},
+        projection::{PUBLICATION_PROVIDER, PublicationMetadata, PublishedFile},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let bundle_path = dir.path().join("unified-platform.sqlite3");
+    let sqlite_path = dir.path().join("target.sqlite");
+    let cas_source = dir.path().join("cas-src");
+    let cas_target = dir.path().join("cas-dst");
+    let state_db = dir.path().join("state.sqlite");
+    let (h_a, s_a) = write_cas_blob(&cas_source, b"platform-alpha-video-payload");
+    let (h_c, s_c) = write_cas_blob(&cas_source, b"platform-gamma-image-payload");
+
+    let db = Database::connect(importer::sqlite_rwc_url(&bundle_path).unwrap())
+        .await
+        .unwrap();
+    create_vnext_bundle_schema(&db).await.unwrap();
+
+    // Provider A uses bare slug `"provider-a"`; Provider C uses legacy `"trove.provider-c"`
+    // prefix drift — both MUST normalize cleanly to canonical slug + `trove.<slug>` publication_provider.
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO authors (id, source_provider, external_ns, external_val, title) VALUES \
+         (1, 'provider-a', 'provider-a', 'creator:1001', 'Creator Alpha'), \
+         (2, 'trove.provider-c', 'trove.provider-c', 'creator:2002', 'Creator Gamma')",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO tags (id, source_provider, external_ns, external_val, title) VALUES \
+         (1, 'provider-a', 'provider-a', 'ambient', 'ambient'), \
+         (2, 'trove.provider-c', 'trove.provider-c', 'monochrome', 'monochrome')",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO works (id, source_provider, external_ns, external_val, title, published_ms) VALUES \
+         (1, 'provider-a', 'provider-a', 'post:555', 'Alpha Live Match', 1786773900000), \
+         (2, 'trove.provider-c', 'trove.provider-c', 'post:777', 'Gamma Prefix Drift', 1786773900000)",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO artifacts (id, work_id, source_provider, external_ns, external_val, title, original_name, media_kind, media_mime, media_role, first_import_ms) VALUES \
+         (1, 1, 'provider-a', 'provider-a', 'post:555:video:main', 'main.mp4', 'main.mp4', 'video', 'video/mp4', 'primary', 1796270400000), \
+         (2, 2, 'trove.provider-c', 'trove.provider-c', 'post:777:image:1', 'still.jpg', 'still.jpg', 'image', 'image/jpeg', 'primary', 1796270400000)",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT INTO files (id, artifact_id, variant_key, is_preferred, media_role, media_mime, original_name, size_bytes, blake3_hex) VALUES \
+         (1, 1, 'original', 1, 'primary', 'video/mp4', 'main.mp4', ?, ?), \
+         (2, 2, 'original', 1, 'primary', 'image/jpeg', 'still.jpg', ?, ?)",
+        vec![
+            (s_a as i64).into(),
+            h_a.clone().into(),
+            (s_c as i64).into(),
+            h_c.clone().into(),
+        ],
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO edges (id, relation, from_table, from_id, to_table, to_id, role) VALUES \
+         (1, 'trove:authored_by', 'works', 1, 'authors', 1, 'creator'), \
+         (2, 'trove:tagged', 'works', 1, 'tags', 1, NULL), \
+         (3, 'trove:authored_by', 'works', 2, 'authors', 2, 'creator'), \
+         (4, 'trove:tagged', 'works', 2, 'tags', 2, NULL)",
+    ))
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+
+    let report = importer::run(ImportArgs {
+        bundle: bundle_path,
+        target: TargetArgs {
+            target_sqlite: Some(sqlite_path.clone()),
+            target_postgres: None,
+        },
+        cas_target_root: Some(cas_target),
+        cas_source_roots: vec![cas_source],
+        register_ready: true,
+        batch_size: 8,
+        checkpoint_every: 0,
+        save_views: false,
+        views_only: false,
+        space_id: Some("unified-space".into()),
+        profile_name: None,
+        state_db: Some(state_db),
+        skip_search_rebuild: true,
+        json_report: None,
+        progress_file: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.counts.authors, 2);
+    assert_eq!(report.counts.works, 2);
+    assert_eq!(report.counts.artifacts, 2);
+    assert_eq!(report.counts.files, 2);
+
+    let owner = Owner::open_existing(&importer::sqlite_rwc_url(&sqlite_path).unwrap())
+        .await
+        .unwrap();
+    let library = Library::local(owner.clone(), "unified-space");
+    let catalog = library.catalog();
+
+    // 1. Verify BOTH `trove:source_provider` and `trove:publication_provider` on Author, Work, Tag, Artifact.
+    let author_a_ext = ExternalId {
+        namespace: "trove.provider-a".into(),
+        value: "creator:1001".into(),
+    };
+    let author_c_ext = ExternalId {
+        namespace: "trove.provider-c".into(),
+        value: "creator:2002".into(),
+    };
+    let work_a_ext = ExternalId {
+        namespace: "trove.provider-a".into(),
+        value: "post:555".into(),
+    };
+    let media_a_ext = ExternalId {
+        namespace: "trove.provider-a".into(),
+        value: "post:555:video:main".into(),
+    };
+    let tag_a_ext = ExternalId {
+        namespace: "trove.provider-a".into(),
+        value: "ambient".into(),
+    };
+    let tag_c_ext = ExternalId {
+        namespace: "trove.provider-c".into(),
+        value: "monochrome".into(),
+    };
+    let expected_member_a = MemberIdentity::platform(
+        "trove.provider-a",
+        AccountScope::Shared,
+        work_a_ext.clone(),
+        media_a_ext.clone(),
+    )
+    .external_id()
+    .unwrap();
+    let expected_file_a = FileIdentity::new(expected_member_a.clone(), DEFAULT_VARIANT_KEY)
+        .unwrap()
+        .external_id()
+        .unwrap();
+
+    let hist_author_a = catalog
+        .lookup(
+            Some(AUTHOR_TYPE.into()),
+            author_a_ext.clone(),
+            String::new(),
+            4,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hist_author_a.entries.len(), 1);
+    let hist_author_a_id = hist_author_a.entries[0].item.id.clone();
+    let author_a_item = library.get(hist_author_a_id.clone()).await.unwrap();
+    assert_eq!(author_a_item.properties[SOURCE_PROVIDER], "provider-a");
+    assert_eq!(
+        author_a_item.properties[PUBLICATION_PROVIDER],
+        "trove.provider-a"
+    );
+
+    let hist_author_c = catalog
+        .lookup(
+            Some(AUTHOR_TYPE.into()),
+            author_c_ext.clone(),
+            String::new(),
+            4,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hist_author_c.entries.len(), 1);
+    let hist_author_c_id = hist_author_c.entries[0].item.id.clone();
+    let author_c_item = library.get(hist_author_c_id.clone()).await.unwrap();
+    assert_eq!(author_c_item.properties[SOURCE_PROVIDER], "provider-c");
+    assert_eq!(
+        author_c_item.properties[PUBLICATION_PROVIDER],
+        "trove.provider-c"
+    );
+
+    let hist_work_a_id = catalog
+        .lookup(Some(WORK_TYPE.into()), work_a_ext.clone(), String::new(), 4)
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    let work_a_item = library.get(hist_work_a_id.clone()).await.unwrap();
+    assert_eq!(work_a_item.properties[SOURCE_PROVIDER], "provider-a");
+    assert_eq!(
+        work_a_item.properties[PUBLICATION_PROVIDER],
+        "trove.provider-a"
+    );
+
+    for (tag_ext, expected_slug, expected_pub) in [
+        (&tag_a_ext, "provider-a", "trove.provider-a"),
+        (&tag_c_ext, "provider-c", "trove.provider-c"),
+    ] {
+        let tag_entry = catalog
+            .lookup(Some(TAG_TYPE.into()), tag_ext.clone(), String::new(), 4)
+            .await
+            .unwrap();
+        assert_eq!(tag_entry.entries.len(), 1);
+        let tag_item = library
+            .get(tag_entry.entries[0].item.id.clone())
+            .await
+            .unwrap();
+        assert_eq!(tag_item.properties[SOURCE_PROVIDER], expected_slug);
+        assert_eq!(tag_item.properties[PUBLICATION_PROVIDER], expected_pub);
+    }
+
+    let hist_artifact_a_id = catalog
+        .lookup(
+            Some(ARTIFACT_TYPE.into()),
+            expected_member_a.clone(),
+            String::new(),
+            4,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    let hist_file_a_id = catalog
+        .lookup(
+            Some(FILE_TYPE.into()),
+            expected_file_a.clone(),
+            String::new(),
+            4,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+
+    // 2. Ensure subscription binds cleanly onto BOTH migrated Authors (no catalog binding conflict!).
+    for (cmd, author_ext, pub_provider, expected_id, expected_slug) in [
+        (
+            "ensure-sub-a",
+            author_a_ext.clone(),
+            "trove.provider-a",
+            hist_author_a_id.clone(),
+            "provider-a",
+        ),
+        (
+            "ensure-sub-c",
+            author_c_ext.clone(),
+            "trove.provider-c",
+            hist_author_c_id.clone(),
+            "provider-c",
+        ),
+    ] {
+        let sub = catalog
+            .ensure_subscription(
+                cmd.into(),
+                SubscriptionDraft {
+                    kind: SubscriptionKind::PublicIdentity,
+                    title: "Creator".into(),
+                    external_id: author_ext,
+                    source_provider: pub_provider.into(),
+                    config: SubscriptionConfig {
+                        enabled: true,
+                        interval_secs: 3600,
+                        filters: SubscriptionFilters::default(),
+                        route_policy: SubscriptionRoute::Direct,
+                        execution_node_id: "node-1".into(),
+                        parent_item_id: None,
+                        account_ref: None,
+                        initial_window: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sub.item_id, expected_id);
+        let bound = library.get(expected_id).await.unwrap();
+        assert_eq!(bound.properties[SOURCE_PROVIDER], expected_slug);
+        assert_eq!(bound.properties[PUBLICATION_PROVIDER], pub_provider);
+    }
+
+    // 3. Live `Catalog::project_metadata` for the same platform member hits 100% existing
+    //    Author, Work, Tag, Artifact, and canonical File with ZERO duplicates!
+    let (live_file_id, live_item_file) =
+        publish_raw_file_item(&library, "live-file-a", "main.mp4", &h_a, s_a, "video/mp4").await;
+    let live_envelope = serde_json::json!({
+        "author": {"external_id": author_a_ext, "title": "Creator Alpha", "role": "creator"},
+        "work": {"external_id": work_a_ext, "title": "Alpha Live Match"},
+        "media": {"external_id": media_a_ext, "name": "main.mp4", "kind": "video", "mime": "video/mp4"},
+        "tags": ["ambient"]
+    });
+    let live_meta =
+        PublicationMetadata::parse(&serde_json::to_vec(&live_envelope).unwrap()).unwrap();
+    assert_eq!(
+        live_meta.member_external_id("trove.provider-a").unwrap(),
+        expected_member_a
+    );
+    catalog
+        .project_metadata(
+            "trove.provider-a",
+            PublishedFile {
+                item_id: &live_file_id,
+                file: Some(&live_item_file),
+                first_published_at_ms: Some(1_796_270_400_000),
+                ..PublishedFile::default()
+            },
+            &live_meta,
+        )
+        .await
+        .unwrap();
+
+    // Assert zero duplicates across Author, Work, Tag, Artifact, and all edges!
+    assert_eq!(
+        catalog
+            .lookup(Some(WORK_TYPE.into()), work_a_ext, String::new(), 10)
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    assert_eq!(
+        catalog
+            .lookup(
+                Some(ARTIFACT_TYPE.into()),
+                expected_member_a,
+                String::new(),
+                10,
+            )
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    assert_eq!(
+        catalog
+            .lookup(Some(TAG_TYPE.into()), tag_a_ext, String::new(), 10)
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    assert_eq!(
+        child_edges_of(&library, &hist_author_a_id, AUTHORED_RELATION)
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(
+        child_edges_of(&library, &hist_work_a_id, WORK_ARTIFACT_RELATION)
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(
+        child_edges_of(&library, &hist_work_a_id, WORK_TAG_RELATION)
+            .await
+            .len(),
+        1
+    );
+    let reps = child_edges_of(&library, &hist_artifact_a_id, ARTIFACT_FILE_RELATION).await;
+    assert_eq!(reps.len(), 1);
+    assert_eq!(
+        reps[0].child, hist_file_a_id,
+        "live publish must keep existing canonical File item without duplicating"
+    );
+
+    // 4. Assert ZERO `Work -> File` (`trove:file`) relation edges anywhere in the workspace,
+    //    while File items retain their `trove:file` item type tag.
+    let items = all_catalog_items(&library).await;
+    for item in &items {
+        assert!(
+            child_edges_of(&library, &item.summary.id, WORK_FILE_RELATION)
+                .await
+                .is_empty(),
+            "found forbidden Work->File relation edge on item {}",
+            item.summary.id
+        );
+    }
+    let canonical_file = library.get(hist_file_a_id).await.unwrap();
+    assert!(
+        canonical_file.summary.types.iter().any(|t| t == FILE_TYPE),
+        "File item must retain trove:file item type tag"
+    );
+    assert_eq!(
+        identity::parse_member_key_class(
+            library.get(hist_artifact_a_id).await.unwrap().properties
+                [catalog::EXTERNAL_ID_PROPERTY]
+                .as_str()
+                .unwrap()
+        ),
+        Some(identity::MemberIdentityClass::Platform)
+    );
+    let _ = RELATED_WORK_RELATION;
+    owner.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_account_isolation_multi_path_coexistence_and_three_member_classes_identical_bytes() {
+    use trove_core::library::catalog::{
+        self, ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, EXTERNAL_ID_PROPERTY, ExternalId, FILE_TYPE,
+        LOCATED_AT_RELATION, SOURCE_LOCATION_TYPE, WORK_ARTIFACT_RELATION, WORK_TYPE,
+        facts::{DEFAULT_VARIANT_KEY, EXT_PROPERTY, SOURCE_REL_PATH},
+        identity::{
+            self, AccountScope, FileIdentity, LocalMemberIdentity, LocalPromotionEvidence,
+            MemberIdentity, MemberIdentityClass, SourceLocationIdentity,
+        },
+        projection::{PublicationMetadata, PublishedFile},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let bundle_path = dir.path().join("matrix.sqlite3");
+    let sqlite_path = dir.path().join("target.sqlite");
+    let cas_source = dir.path().join("cas-src");
+    let cas_target = dir.path().join("cas-dst");
+    let state_db = dir.path().join("state.sqlite");
+
+    // ALL FIVE members share the exact same physical payload bytes!
+    let (shared_hash, shared_size) =
+        write_cas_blob(&cas_source, b"identical-bytes-across-all-sources");
+    let local_uuid = uuid::Uuid::now_v7().to_string();
+
+    let db = Database::connect(importer::sqlite_rwc_url(&bundle_path).unwrap())
+        .await
+        .unwrap();
+    create_vnext_bundle_schema(&db).await.unwrap();
+
+    // Works:
+    // - 1: cloud-drive acct-a work:100
+    // - 2: cloud-drive acct-b work:100 (SAME ID, DIFFERENT account_scope!)
+    // - 3: provider-a platform work:shared
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO works (id, source_provider, account_scope, external_ns, external_val, title) VALUES \
+         (1, 'cloud-drive', 'acct-a', 'trove.cloud-drive:acct-a', 'work:100', 'Cloud Clip A'), \
+         (2, 'cloud-drive', 'acct-b', 'trove.cloud-drive:acct-b', 'work:100', 'Cloud Clip B'), \
+         (3, 'provider-a', NULL, 'trove.provider-a', 'work:shared', 'Platform Shared Bytes')",
+    ))
+    .await
+    .unwrap();
+
+    // Artifacts:
+    // - 1: Platform cloud-drive acct-a media:100 (will have TWO paths under same root!)
+    // - 2: Platform cloud-drive acct-b media:100 (same media ID & same path, isolated by account!)
+    // - 3: Platform provider-a media:shared
+    // - 4: SingleFileTarget provider-b work_id=NULL (NO synthetic wrapper Work!)
+    // - 5: Local unattributed work_id=NULL with durable local_member_uuid & promotion evidence!
+    let evidence_json = serde_json::to_string(&LocalPromotionEvidence {
+        source_url: Some("https://example.invalid/downloads/clip-42".into()),
+        origin_host: Some("example.invalid".into()),
+        download_client: Some("browser-ext".into()),
+        original_name: Some("orig-local.mp4".into()),
+        content_hash: Some(shared_hash.clone()),
+    })
+    .unwrap();
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT INTO artifacts (id, work_id, source_provider, account_scope, member_class, single_file_target, local_member_uuid, promotion_evidence_json, external_ns, external_val, title, original_name, media_kind, media_mime, media_role, first_import_ms) VALUES \
+         (1, 1, 'cloud-drive', 'acct-a', 'platform', NULL, NULL, NULL, 'trove.cloud-drive:acct-a', 'media:100', 'clip.mp4', 'clip.mp4', 'video', 'video/mp4', 'primary', 1796270400000), \
+         (2, 2, 'cloud-drive', 'acct-b', 'platform', NULL, NULL, NULL, 'trove.cloud-drive:acct-b', 'media:100', 'clip.mp4', 'clip.mp4', 'video', 'video/mp4', 'primary', 1796270400000), \
+         (3, 3, 'provider-a', NULL, 'platform', NULL, NULL, NULL, 'trove.provider-a', 'media:shared', 'plat.mp4', 'plat.mp4', 'video', 'video/mp4', 'primary', 1796270400000), \
+         (4, NULL, 'provider-b', NULL, 'single_file_target', 'sft://bucket/item-42', NULL, NULL, 'trove.provider-b', 'sft://bucket/item-42', 'single.mp4', 'single.mp4', 'video', 'video/mp4', 'primary', 1796270400000), \
+         (5, NULL, 'local', NULL, 'local', NULL, ?, ?, 'trove.local', 'local-row-5', 'orig-local.mp4', 'orig-local.mp4', 'video', 'video/mp4', 'primary', 1796270400000)",
+        vec![local_uuid.clone().into(), evidence_json.into()],
+    ))
+    .await
+    .unwrap();
+
+    // 5 independent File rows all pointing to the exact same blake3 bytes.
+    for fid in 1..=5_i64 {
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO files (id, artifact_id, variant_key, is_preferred, media_role, media_mime, original_name, size_bytes, blake3_hex) VALUES \
+             (?, ?, 'original', 1, 'primary', 'video/mp4', 'clip.mp4', ?, ?)",
+            vec![
+                fid.into(),
+                fid.into(),
+                (shared_size as i64).into(),
+                shared_hash.clone().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+    }
+
+    // Source locations:
+    // - Artifact 1 (acct-a): TWO paths under the SAME `drive-root` (coexistence!)
+    // - Artifact 2 (acct-b): SAME path `videos/clip.mp4` under `drive-root` (isolated by account!)
+    // - Artifact 5 (local): path under `local-root`
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO source_locations (id, artifact_id, source_provider, account_scope, root_id, parent_dir, rel_path, external_ns, external_val) VALUES \
+         (1, 1, 'cloud-drive', 'acct-a', 'drive-root', 'videos', 'videos/clip.mp4', 'trove.cloud-drive:acct-a', 'loc-1'), \
+         (2, 1, 'cloud-drive', 'acct-a', 'drive-root', 'favorites', 'favorites/clip-copy.mp4', 'trove.cloud-drive:acct-a', 'loc-2'), \
+         (3, 2, 'cloud-drive', 'acct-b', 'drive-root', 'videos', 'videos/clip.mp4', 'trove.cloud-drive:acct-b', 'loc-3'), \
+         (4, 5, 'local', NULL, 'local-root', 'inbox', 'inbox/orig-local.mp4', 'trove.local', 'loc-4')",
+    ))
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+
+    let report = importer::run(ImportArgs {
+        bundle: bundle_path,
+        target: TargetArgs {
+            target_sqlite: Some(sqlite_path.clone()),
+            target_postgres: None,
+        },
+        cas_target_root: Some(cas_target),
+        cas_source_roots: vec![cas_source],
+        register_ready: true,
+        batch_size: 4,
+        checkpoint_every: 0,
+        save_views: false,
+        views_only: false,
+        space_id: Some("matrix-space".into()),
+        profile_name: None,
+        state_db: Some(state_db),
+        skip_search_rebuild: true,
+        json_report: None,
+        progress_file: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.counts.works, 3);
+    assert_eq!(report.counts.standalone_works, 2);
+    assert_eq!(report.counts.artifacts, 5);
+    assert_eq!(report.counts.files, 5);
+    assert_eq!(report.counts.source_locations, 4);
+    assert_eq!(report.cas.unique_blobs, 1);
+
+    let owner = Owner::open_existing(&importer::sqlite_rwc_url(&sqlite_path).unwrap())
+        .await
+        .unwrap();
+    let library = Library::local(owner.clone(), "matrix-space");
+    let catalog = library.catalog();
+
+    // 1. Verify cross-account isolation (acct-a vs acct-b).
+    let scope_a = AccountScope::account("acct-a").unwrap();
+    let scope_b = AccountScope::account("acct-b").unwrap();
+    let mem_a = MemberIdentity::platform(
+        "trove.cloud-drive",
+        scope_a.clone(),
+        ExternalId {
+            namespace: "trove.cloud-drive:acct-a".into(),
+            value: "work:100".into(),
+        },
+        ExternalId {
+            namespace: "trove.cloud-drive:acct-a".into(),
+            value: "media:100".into(),
+        },
+    )
+    .external_id()
+    .unwrap();
+    let mem_b = MemberIdentity::platform(
+        "trove.cloud-drive",
+        scope_b.clone(),
+        ExternalId {
+            namespace: "trove.cloud-drive:acct-b".into(),
+            value: "work:100".into(),
+        },
+        ExternalId {
+            namespace: "trove.cloud-drive:acct-b".into(),
+            value: "media:100".into(),
+        },
+    )
+    .external_id()
+    .unwrap();
+    assert_ne!(mem_a, mem_b);
+
+    let art_a_id = catalog
+        .lookup(Some(ARTIFACT_TYPE.into()), mem_a.clone(), String::new(), 4)
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    let art_b_id = catalog
+        .lookup(Some(ARTIFACT_TYPE.into()), mem_b.clone(), String::new(), 4)
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    assert_ne!(art_a_id, art_b_id);
+
+    let file_a_id = catalog
+        .lookup(
+            Some(FILE_TYPE.into()),
+            FileIdentity::new(mem_a.clone(), DEFAULT_VARIANT_KEY)
+                .unwrap()
+                .external_id()
+                .unwrap(),
+            String::new(),
+            4,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    let file_b_id = catalog
+        .lookup(
+            Some(FILE_TYPE.into()),
+            FileIdentity::new(mem_b.clone(), DEFAULT_VARIANT_KEY)
+                .unwrap()
+                .external_id()
+                .unwrap(),
+            String::new(),
+            4,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    assert_ne!(file_a_id, file_b_id);
+
+    let loc_a_1 = SourceLocationIdentity::new(scope_a.clone(), "drive-root", "videos/clip.mp4")
+        .unwrap()
+        .external_id()
+        .unwrap();
+    let loc_b_1 = SourceLocationIdentity::new(scope_b, "drive-root", "videos/clip.mp4")
+        .unwrap()
+        .external_id()
+        .unwrap();
+    assert_ne!(loc_a_1, loc_b_1);
+    let loc_a_id = catalog
+        .lookup(Some(SOURCE_LOCATION_TYPE.into()), loc_a_1, String::new(), 4)
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    let loc_b_id = catalog
+        .lookup(Some(SOURCE_LOCATION_TYPE.into()), loc_b_1, String::new(), 4)
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    assert_ne!(loc_a_id, loc_b_id);
+
+    // 2. Verify two paths under the same root coexist on `acct-a`, and live Observe adds a 3rd!
+    let a_locs = child_edges_of(&library, &art_a_id, LOCATED_AT_RELATION).await;
+    assert_eq!(a_locs.len(), 2);
+    let mut a_paths = BTreeSet::new();
+    for edge in &a_locs {
+        let loc_item = library.get(edge.child.clone()).await.unwrap();
+        a_paths.insert(
+            loc_item.properties[SOURCE_REL_PATH]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    assert_eq!(
+        a_paths,
+        BTreeSet::from([
+            "favorites/clip-copy.mp4".to_owned(),
+            "videos/clip.mp4".to_owned()
+        ])
+    );
+
+    let (live_file_id, live_file) = publish_raw_file_item(
+        &library,
+        "live-cloud-a-third-path",
+        "clip.mp4",
+        &shared_hash,
+        shared_size,
+        "video/mp4",
+    )
+    .await;
+    let live_cloud_a = PublicationMetadata::parse(
+        &serde_json::to_vec(&serde_json::json!({
+            "work": {"external_id": {"namespace": "trove.cloud-drive:acct-a", "value": "work:100"}, "title": "Cloud Clip A"},
+            "media": {
+                "external_id": {"namespace": "trove.cloud-drive:acct-a", "value": "media:100"},
+                "name": "clip.mp4",
+                "kind": "video",
+                "mime": "video/mp4",
+                "source_rel_path": "archive/clip.mp4",
+                "ext": {"root_folder_id": "drive-root"}
+            },
+            "account_scope": "acct-a",
+            "scope_mode": "account_scoped"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    catalog
+        .project_metadata(
+            "trove.cloud-drive",
+            PublishedFile {
+                item_id: &live_file_id,
+                file: Some(&live_file),
+                account_scope: Some("acct-a"),
+                ..PublishedFile::default()
+            },
+            &live_cloud_a,
+        )
+        .await
+        .unwrap();
+    // All 3 paths now coexist on acct-a; acct-b remains untouched with 1 location!
+    assert_eq!(
+        child_edges_of(&library, &art_a_id, LOCATED_AT_RELATION)
+            .await
+            .len(),
+        3
+    );
+    assert_eq!(
+        child_edges_of(&library, &art_b_id, LOCATED_AT_RELATION)
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(
+        child_edges_of(&library, &art_a_id, ARTIFACT_FILE_RELATION)
+            .await
+            .len(),
+        1
+    );
+
+    // 3. Verify all 3 member classes sharing identical bytes remain completely independent.
+    let mem_platform = MemberIdentity::platform(
+        "trove.provider-a",
+        AccountScope::Shared,
+        ExternalId {
+            namespace: "trove.provider-a".into(),
+            value: "work:shared".into(),
+        },
+        ExternalId {
+            namespace: "trove.provider-a".into(),
+            value: "media:shared".into(),
+        },
+    )
+    .external_id()
+    .unwrap();
+    let mem_sft = MemberIdentity::single_file_target(
+        "trove.provider-b",
+        AccountScope::Shared,
+        "sft://bucket/item-42",
+    )
+    .external_id()
+    .unwrap();
+    let local_ident =
+        LocalMemberIdentity::from_uuid(local_uuid.clone(), Default::default()).unwrap();
+    let mem_local = MemberIdentity::local(local_ident.clone())
+        .external_id()
+        .unwrap();
+
+    let mut distinct_artifact_ids = BTreeSet::new();
+    let mut distinct_file_ids = BTreeSet::new();
+    for (mem_ext, expected_class) in [
+        (&mem_platform, MemberIdentityClass::Platform),
+        (&mem_sft, MemberIdentityClass::SingleFileTarget),
+        (
+            &mem_local,
+            MemberIdentityClass::Local {
+                member_uuid: local_uuid.clone(),
+            },
+        ),
+    ] {
+        let art_entry = catalog
+            .lookup(
+                Some(ARTIFACT_TYPE.into()),
+                mem_ext.clone(),
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(art_entry.entries.len(), 1);
+        let art_id = art_entry.entries[0].item.id.clone();
+        let art_item = library.get(art_id.clone()).await.unwrap();
+        assert_eq!(
+            identity::parse_member_key_class(
+                art_item.properties[EXTERNAL_ID_PROPERTY].as_str().unwrap()
+            ),
+            Some(expected_class)
+        );
+        let reps = child_edges_of(&library, &art_id, ARTIFACT_FILE_RELATION).await;
+        assert_eq!(reps.len(), 1);
+        distinct_artifact_ids.insert(art_id);
+        distinct_file_ids.insert(reps[0].child.clone());
+    }
+    assert_eq!(distinct_artifact_ids.len(), 3);
+    assert_eq!(distinct_file_ids.len(), 3);
+
+    // Verify Local member uses canonical `local-work:<uuid>` (NOT synthetic `work:<val>`!)
+    // and retains promotion evidence outside the identity key.
+    let local_work = catalog
+        .lookup(
+            Some(WORK_TYPE.into()),
+            local_ident.work_external_id().unwrap(),
+            String::new(),
+            4,
+        )
+        .await
+        .unwrap();
+    assert_eq!(local_work.entries.len(), 1);
+    let local_work_id = local_work.entries[0].item.id.clone();
+    let local_art_edges = child_edges_of(&library, &local_work_id, WORK_ARTIFACT_RELATION).await;
+    assert_eq!(local_art_edges.len(), 1);
+    let local_art_item = library.get(local_art_edges[0].child.clone()).await.unwrap();
+    let local_ext = local_art_item.properties[EXT_PROPERTY].as_object().unwrap();
+    assert_eq!(local_ext["download_client"], "browser-ext");
+    assert_eq!(local_ext["origin_host"], "example.invalid");
+    assert_eq!(local_ext["promotion_content_hash"], shared_hash);
+
+    // Live local re-import under a RENAMED filename keeps the exact same Local Artifact & Work!
+    let (renamed_file_id, renamed_file) = publish_raw_file_item(
+        &library,
+        "live-local-renamed",
+        "completely-renamed.mp4",
+        &shared_hash,
+        shared_size,
+        "video/mp4",
+    )
+    .await;
+    let renamed_meta = PublicationMetadata::from_local_member(
+        LocalMemberIdentity::from_uuid(
+            local_uuid.clone(),
+            LocalPromotionEvidence {
+                original_name: Some("completely-renamed.mp4".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+        "completely-renamed.mp4",
+        &renamed_file,
+        None,
+    )
+    .unwrap();
+    catalog
+        .project_metadata(
+            identity::LOCAL_IMPORT_PLUGIN_ID,
+            PublishedFile {
+                item_id: &renamed_file_id,
+                file: Some(&renamed_file),
+                ..PublishedFile::default()
+            },
+            &renamed_meta,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .lookup(Some(ARTIFACT_TYPE.into()), mem_local, String::new(), 10)
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    let _ = catalog::WORK_FILE_RELATION;
+    owner.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn related_to_classification_unclassifiable_reporting_and_retired_relation_rejection() {
+    use trove_core::library::catalog::{
+        RELATED_ARTIFACT_RELATION, RELATED_WORK_RELATION, RELATION_KIND_PROPERTY,
+        WORK_FILE_RELATION,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let bundle_path = dir.path().join("relations.sqlite3");
+    let sqlite_path = dir.path().join("target.sqlite");
+    let (h_same, s_same) = write_cas_blob(&dir.path().join("cas"), b"same-asset-proxy-bytes");
+    let (h_thumb, s_thumb) = write_cas_blob(&dir.path().join("cas"), b"thumbnail-bytes");
+    let (h_arch, s_arch) = write_cas_blob(&dir.path().join("cas"), b"archive-zip-bytes");
+    let (h_page, s_page) = write_cas_blob(&dir.path().join("cas"), b"unpacked-page-bytes");
+
+    let db = Database::connect(importer::sqlite_rwc_url(&bundle_path).unwrap())
+        .await
+        .unwrap();
+    create_vnext_bundle_schema(&db).await.unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO works (id, source_provider, external_ns, external_val, title) VALUES \
+         (1, 'provider-a', 'trove.provider-a', 'w:1', 'Parent Work'), \
+         (2, 'provider-a', 'trove.provider-a', 'w:2', 'Reply Work'), \
+         (3, 'local', 'trove.local', 'local-work:3', 'Local Proxy Shell')",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO artifacts (id, work_id, source_provider, external_ns, external_val, title, media_kind, media_role) VALUES \
+         (1, 1, 'provider-a', 'trove.provider-a', 'm:1', 'main.mp4', 'video', 'primary'), \
+         (2, 3, 'local', 'trove.local', 'local-proxy-2', 'proxy.mp4', 'video', 'primary'), \
+         (3, 1, 'provider-a', 'trove.provider-a', 'm:3', 'thumb.jpg', 'image', 'thumbnail'), \
+         (4, 1, 'provider-a', 'trove.provider-a', 'm:4', 'pack.zip', 'archive', 'primary'), \
+         (5, 1, 'provider-a', 'trove.provider-a', 'm:5', 'page01.png', 'image', 'primary')",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT INTO files (id, artifact_id, variant_key, is_preferred, media_role, size_bytes, blake3_hex) VALUES \
+         (1, 1, 'original', 1, 'primary', ?, ?), \
+         (2, 2, 'original', 1, 'primary', ?, ?), \
+         (3, 3, 'original', 1, 'thumbnail', ?, ?), \
+         (4, 4, 'original', 1, 'primary', ?, ?), \
+         (5, 5, 'original', 1, 'primary', ?, ?)",
+        vec![
+            (s_same as i64).into(),
+            h_same.clone().into(),
+            (s_same as i64).into(),
+            h_same.into(),
+            (s_thumb as i64).into(),
+            h_thumb.into(),
+            (s_arch as i64).into(),
+            h_arch.into(),
+            (s_page as i64).into(),
+            h_page.into(),
+        ],
+    ))
+    .await
+    .unwrap();
+    // Legacy `trove:related_to` edges covering proxy bridge (by shared hash), thumbnail (by role),
+    // archive source (by target archive kind), explicit work reply_to, plus ONE unclassifiable edge!
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO edges (id, relation, from_table, from_id, to_table, to_id, role, props_json) VALUES \
+         (1, 'trove:related_to', 'artifacts', 2, 'artifacts', 1, NULL, NULL), \
+         (2, 'trove:related_to', 'artifacts', 3, 'artifacts', 1, NULL, NULL), \
+         (3, 'trove:related_to', 'artifacts', 5, 'artifacts', 4, NULL, NULL), \
+         (4, 'trove:related_to', 'works', 2, 'works', 1, NULL, '{\"kind\":\"reply_to\"}'), \
+         (5, 'trove:related_to', 'works', 1, 'works', 2, NULL, NULL)",
+    ))
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+
+    let report = importer::run(ImportArgs {
+        bundle: bundle_path,
+        target: TargetArgs {
+            target_sqlite: Some(sqlite_path.clone()),
+            target_postgres: None,
+        },
+        cas_target_root: None,
+        cas_source_roots: Vec::new(),
+        register_ready: false,
+        batch_size: 8,
+        checkpoint_every: 0,
+        save_views: false,
+        views_only: false,
+        space_id: Some("rel-space".into()),
+        profile_name: None,
+        state_db: Some(PathBuf::from(":memory:")),
+        skip_search_rebuild: true,
+        json_report: None,
+        progress_file: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.counts.edges, 4);
+    assert_eq!(report.counts.related_edges_classified, 4);
+    assert_eq!(report.counts.related_edges_unclassified, 1);
+    assert_eq!(report.unclassified_relations.len(), 1);
+    assert_eq!(report.unclassified_relations[0].edge_row_id, 5);
+
+    // Inspect target graph: verify exact classified kinds and ZERO `trove:related_to` or `trove:file` edges!
+    let owner = Owner::open_existing(&importer::sqlite_rwc_url(&sqlite_path).unwrap())
+        .await
+        .unwrap();
+    let library = Library::local(owner.clone(), "rel-space");
+    let items = all_catalog_items(&library).await;
+    let mut found_artifact_kinds = BTreeSet::new();
+    let mut found_work_kinds = BTreeSet::new();
+    for item in &items {
+        assert!(
+            child_edges_of(&library, &item.summary.id, "trove:related_to")
+                .await
+                .is_empty()
+        );
+        assert!(
+            child_edges_of(&library, &item.summary.id, WORK_FILE_RELATION)
+                .await
+                .is_empty()
+        );
+        for e in child_edges_of(&library, &item.summary.id, RELATED_ARTIFACT_RELATION).await {
+            found_artifact_kinds.insert(
+                e.properties[RELATION_KIND_PROPERTY]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+        for e in child_edges_of(&library, &item.summary.id, RELATED_WORK_RELATION).await {
+            found_work_kinds.insert(
+                e.properties[RELATION_KIND_PROPERTY]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+    }
+    assert_eq!(
+        found_artifact_kinds,
+        BTreeSet::from([
+            "extracted_from".to_owned(),
+            "proxy_of".to_owned(),
+            "thumbnail_of".to_owned()
+        ])
+    );
+    assert_eq!(found_work_kinds, BTreeSet::from(["reply_to".to_owned()]));
+    owner.close().await.unwrap();
+
+    // Negative cases: retired `trove:file` relation AND unknown relation MUST fail closed.
+    for (label, bad_rel) in [
+        ("retired_work_file", "trove:file"),
+        ("unknown_rel", "trove:mystery_link"),
+    ] {
+        let bad_bundle = dir.path().join(format!("{label}.sqlite3"));
+        let db = Database::connect(importer::sqlite_rwc_url(&bad_bundle).unwrap())
+            .await
+            .unwrap();
+        create_vnext_bundle_schema(&db).await.unwrap();
+        db.execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "INSERT INTO works (id, source_provider, external_ns, external_val, title) VALUES \
+             (1, 'provider-a', 'trove.provider-a', 'w:1', 'W1'), \
+             (2, 'provider-a', 'trove.provider-a', 'w:2', 'W2')",
+        ))
+        .await
+        .unwrap();
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO edges (id, relation, from_table, from_id, to_table, to_id) VALUES (1, ?, 'works', 1, 'works', 2)",
+            vec![bad_rel.into()],
+        ))
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+
+        let err = importer::run(ImportArgs {
+            bundle: bad_bundle,
+            target: TargetArgs {
+                target_sqlite: Some(dir.path().join(format!("{label}-target.sqlite"))),
+                target_postgres: None,
+            },
+            cas_target_root: None,
+            cas_source_roots: Vec::new(),
+            register_ready: false,
+            batch_size: 8,
+            checkpoint_every: 0,
+            save_views: false,
+            views_only: false,
+            space_id: Some(format!("{label}-space")),
+            profile_name: None,
+            state_db: Some(PathBuf::from(":memory:")),
+            skip_search_rebuild: true,
+            json_report: None,
+            progress_file: None,
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("retired") || err.to_string().contains("unknown"),
+            "expected strict rejection for {bad_rel}, got: {err}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn privacy_guard_rejects_secrets_signed_urls_bad_bodies_and_disallowed_edge_props() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, s) = write_cas_blob(&dir.path().join("cas"), b"privacy-test-bytes");
+
+    let run_expect_err = |name: &'static str, bundle: PathBuf, target: PathBuf| async move {
+        let err = importer::run(ImportArgs {
+            bundle,
+            target: TargetArgs {
+                target_sqlite: Some(target.clone()),
+                target_postgres: None,
+            },
+            cas_target_root: None,
+            cas_source_roots: Vec::new(),
+            register_ready: false,
+            batch_size: 8,
+            checkpoint_every: 0,
+            save_views: false,
+            views_only: false,
+            space_id: Some(format!("priv-{name}")),
+            profile_name: None,
+            state_db: Some(PathBuf::from(":memory:")),
+            skip_search_rebuild: false,
+            json_report: None,
+            progress_file: None,
+        })
+        .await
+        .expect_err(&format!("expected privacy guard rejection for {name}"));
+        (err.to_string(), target)
+    };
+
+    // 1. Nested secret key inside works.ext_json.
+    let b1 = dir.path().join("secret-ext.sqlite3");
+    let db = Database::connect(importer::sqlite_rwc_url(&b1).unwrap())
+        .await
+        .unwrap();
+    create_vnext_bundle_schema(&db).await.unwrap();
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT INTO works (id, source_provider, external_ns, external_val, title, ext_json) VALUES (1, 'provider-a', 'trove.provider-a', 'w:1', 'Secret Ext', ?)",
+        vec![serde_json::json!({"raw": {"params": {"global_file_token": "tok_secret_value"}}}).to_string().into()],
+    ))
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+    let (_, t1) = run_expect_err("secret-ext", b1, dir.path().join("t1.sqlite")).await;
+    let owner = Owner::open_existing(&importer::sqlite_rwc_url(&t1).unwrap())
+        .await
+        .unwrap();
+    let lib = Library::local(owner.clone(), "priv-secret-ext");
+    assert!(all_catalog_items(&lib).await.is_empty());
+    owner.close().await.unwrap();
+
+    // 2. Expiring signed URL in author source_url.
+    let b2 = dir.path().join("signed-url.sqlite3");
+    let db = Database::connect(importer::sqlite_rwc_url(&b2).unwrap())
+        .await
+        .unwrap();
+    create_vnext_bundle_schema(&db).await.unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO authors (id, source_provider, external_ns, external_val, title, source_url) VALUES \
+         (1, 'provider-a', 'trove.provider-a', 'c:1', 'Creator', 'https://cdn.example.invalid/u?Expires=1700000000&Signature=deadbeef')",
+    ))
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+    let (_, t2) = run_expect_err("signed-url", b2, dir.path().join("t2.sqlite")).await;
+    let owner = Owner::open_existing(&importer::sqlite_rwc_url(&t2).unwrap())
+        .await
+        .unwrap();
+    let lib = Library::local(owner.clone(), "priv-signed-url");
+    assert!(all_catalog_items(&lib).await.is_empty());
+    owner.close().await.unwrap();
+
+    // 3. Inline signed URL past byte 2048 in work summary (MUST reject BEFORE truncating!).
+    let b3 = dir.path().join("summary-tail.sqlite3");
+    let db = Database::connect(importer::sqlite_rwc_url(&b3).unwrap())
+        .await
+        .unwrap();
+    create_vnext_bundle_schema(&db).await.unwrap();
+    let poisoned_summary = format!(
+        "{} https://cdn.example.invalid/v.mp4?X-Amz-Signature=deadbeef&X-Amz-Credential=abc",
+        "safe text ".repeat(260)
+    );
+    assert!(poisoned_summary.len() > 2500);
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT INTO works (id, source_provider, external_ns, external_val, title, summary) VALUES (1, 'provider-a', 'trove.provider-a', 'w:1', 'Long Summary', ?)",
+        vec![poisoned_summary.into()],
+    ))
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+    let (_, t3) = run_expect_err("summary-tail", b3, dir.path().join("t3.sqlite")).await;
+    let owner = Owner::open_existing(&importer::sqlite_rwc_url(&t3).unwrap())
+        .await
+        .unwrap();
+    let lib = Library::local(owner.clone(), "priv-summary-tail");
+    assert!(all_catalog_items(&lib).await.is_empty());
+    owner.close().await.unwrap();
+
+    // 4. Inline `file://` URL in work_bodies MUST reject BEFORE creating `trove:work_body` item!
+    let b4 = dir.path().join("bad-body.sqlite3");
+    let db = Database::connect(importer::sqlite_rwc_url(&b4).unwrap())
+        .await
+        .unwrap();
+    create_vnext_bundle_schema(&db).await.unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO works (id, source_provider, external_ns, external_val, title) VALUES (1, 'provider-a', 'trove.provider-a', 'w:1', 'Body Test')",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO work_bodies (work_id, body_text, content_kind) VALUES (1, 'Leaked local path file:///Users/alice/private.mp4 secret_body_token', 'text')",
+    ))
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+    let (_, t4) = run_expect_err("bad-body", b4, dir.path().join("t4.sqlite")).await;
+    let owner = Owner::open_existing(&importer::sqlite_rwc_url(&t4).unwrap())
+        .await
+        .unwrap();
+    let lib = Library::local(owner.clone(), "priv-bad-body");
+    let body_items: Vec<_> = all_catalog_items(&lib)
+        .await
+        .into_iter()
+        .filter(|i| {
+            i.summary
+                .types
+                .iter()
+                .any(|ty| ty == trove_core::library::catalog::WORK_BODY_TYPE)
+        })
+        .collect();
+    assert!(
+        body_items.is_empty(),
+        "rejected work_body must never create a trove:work_body item"
+    );
+    owner.close().await.unwrap();
+
+    // 5. Secret inside files.ext_json MUST fail closed (never silently dropped!).
+    let b5 = dir.path().join("bad-file-ext.sqlite3");
+    let db = Database::connect(importer::sqlite_rwc_url(&b5).unwrap())
+        .await
+        .unwrap();
+    create_vnext_bundle_schema(&db).await.unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO works (id, source_provider, external_ns, external_val, title) VALUES (1, 'provider-a', 'trove.provider-a', 'w:1', 'W1')",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO artifacts (id, work_id, source_provider, external_ns, external_val, title, media_kind) VALUES (1, 1, 'provider-a', 'trove.provider-a', 'm:1', 'm1.mp4', 'video')",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT INTO files (id, artifact_id, variant_key, is_preferred, media_role, size_bytes, blake3_hex, ext_json) VALUES (1, 1, 'original', 1, 'primary', ?, ?, ?)",
+        vec![
+            (s as i64).into(),
+            h.into(),
+            serde_json::json!({"nested": {"cookie": "sid=secret"}}).to_string().into(),
+        ],
+    ))
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+    let _ = run_expect_err("bad-file-ext", b5, dir.path().join("t5.sqlite")).await;
+
+    // 6. Disallowed edge property (`trove:variant_key` on `trove:authored`) MUST fail closed!
+    let b6 = dir.path().join("bad-edge-prop.sqlite3");
+    let db = Database::connect(importer::sqlite_rwc_url(&b6).unwrap())
+        .await
+        .unwrap();
+    create_vnext_bundle_schema(&db).await.unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO authors (id, source_provider, external_ns, external_val, title) VALUES (1, 'provider-a', 'trove.provider-a', 'c:1', 'Creator')",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO works (id, source_provider, external_ns, external_val, title) VALUES (1, 'provider-a', 'trove.provider-a', 'w:1', 'W1')",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO edges (id, relation, from_table, from_id, to_table, to_id, role, props_json) VALUES \
+         (1, 'trove:authored', 'authors', 1, 'works', 1, 'creator', '{\"trove:variant_key\":\"original\"}')",
+    ))
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+    let _ = run_expect_err("bad-edge-prop", b6, dir.path().join("t6.sqlite")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_relation_edge_identity_post_claim_resume_batch_invariance_and_seaquery_workspace() {
+    use trove_core::library::catalog::{
+        AUTHORED_RELATION, LOCATED_AT_RELATION, RELATED_WORK_RELATION, RELATION_KIND_PROPERTY,
+        ROLE_PROPERTY, SOURCE_PROPERTY, WORK_TAG_RELATION,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let bundle_path = dir.path().join("resume-edges.sqlite3");
+    let sqlite_path = dir.path().join("target.sqlite");
+    let state_db = dir.path().join("state.sqlite");
+    let (h1, s1) = write_cas_blob(&dir.path().join("cas"), b"resume-test-blob-1");
+
+    let db = Database::connect(importer::sqlite_rwc_url(&bundle_path).unwrap())
+        .await
+        .unwrap();
+    create_vnext_bundle_schema(&db).await.unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO authors (id, source_provider, external_ns, external_val, title) VALUES (1, 'provider-a', 'trove.provider-a', 'c:1', 'Multi Role Author')",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO tags (id, source_provider, external_ns, external_val, title) VALUES (1, 'provider-a', 'trove.provider-a', 'ambient', 'ambient')",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO works (id, source_provider, external_ns, external_val, title) VALUES \
+         (1, 'provider-a', 'trove.provider-a', 'w:1', 'Work One'), \
+         (2, 'provider-a', 'trove.provider-a', 'w:2', 'Work Two')",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO artifacts (id, work_id, source_provider, external_ns, external_val, title, media_kind) VALUES \
+         (1, 1, 'provider-a', 'trove.provider-a', 'm:1', 'clip.mp4', 'video')",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT INTO files (id, artifact_id, variant_key, is_preferred, media_role, size_bytes, blake3_hex) VALUES \
+         (1, 1, 'original', 1, 'primary', ?, ?)",
+        vec![(s1 as i64).into(), h1.into()],
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO source_locations (id, artifact_id, source_provider, root_id, parent_dir, rel_path, external_ns, external_val) VALUES \
+         (1, 1, 'provider-a', 'root-a', 'clips', 'clips/clip.mp4', 'trove.provider-a', 'loc-1')",
+    ))
+    .await
+    .unwrap();
+    // Same `(from, to)` endpoints carrying MULTIPLE roles, MULTIPLE tag sources, and MULTIPLE relation kinds!
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO edges (id, relation, from_table, from_id, to_table, to_id, role, props_json) VALUES \
+         (1, 'trove:authored', 'authors', 1, 'works', 1, 'creator', NULL), \
+         (2, 'trove:authored', 'authors', 1, 'works', 1, 'composer', NULL), \
+         (3, 'trove:tagged', 'works', 1, 'tags', 1, NULL, '{\"trove:source\":\"provider-a\"}'), \
+         (4, 'trove:tagged', 'works', 1, 'tags', 1, NULL, '{\"trove:source\":\"manual\"}'), \
+         (5, 'trove:related_work', 'works', 1, 'works', 2, NULL, '{\"trove:relation_kind\":\"reply_to\"}'), \
+         (6, 'trove:related_work', 'works', 1, 'works', 2, NULL, '{\"trove:relation_kind\":\"quotes\"}')",
+    ))
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+
+    let make_args =
+        |batch_size: usize, space: &str, state: &Path, bundle: &Path, target: &Path| ImportArgs {
+            bundle: bundle.to_path_buf(),
+            target: TargetArgs {
+                target_sqlite: Some(target.to_path_buf()),
+                target_postgres: None,
+            },
+            cas_target_root: None,
+            cas_source_roots: Vec::new(),
+            register_ready: false,
+            batch_size,
+            checkpoint_every: 0,
+            save_views: false,
+            views_only: false,
+            space_id: Some(space.to_owned()),
+            profile_name: None,
+            state_db: Some(state.to_path_buf()),
+            skip_search_rebuild: true,
+            json_report: None,
+            progress_file: None,
+        };
+
+    // Run 1 with `--batch-size 4`.
+    let r1 = importer::run(make_args(
+        4,
+        "resume-space",
+        &state_db,
+        &bundle_path,
+        &sqlite_path,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(r1.counts.edges, 6);
+
+    // Snapshot EVERY live edge UUID and properties in the target graph & sidecar!
+    let snapshot_edges = |target: PathBuf| async move {
+        let owner = Owner::open_existing(&importer::sqlite_rwc_url(&target).unwrap())
+            .await
+            .unwrap();
+        let lib = Library::local(owner.clone(), "resume-space");
+        let items = all_catalog_items(&lib).await;
+        let mut all_edges = BTreeMap::new();
+        for item in &items {
+            for rel in [
+                AUTHORED_RELATION,
+                WORK_TAG_RELATION,
+                RELATED_WORK_RELATION,
+                trove_core::library::catalog::WORK_ARTIFACT_RELATION,
+                trove_core::library::catalog::ARTIFACT_FILE_RELATION,
+                LOCATED_AT_RELATION,
+            ] {
+                for edge in child_edges_of(&lib, &item.summary.id, rel).await {
+                    all_edges.insert(
+                        edge.id.clone(),
+                        (edge.relation, edge.parent, edge.child, edge.properties),
+                    );
+                }
+            }
+        }
+        owner.close().await.unwrap();
+        all_edges
+    };
+
+    let edges_before = snapshot_edges(sqlite_path.clone()).await;
+    // Verify multi-role authors, multi-source tags, and multi-kind related_work are ALL preserved!
+    let author_roles: BTreeSet<String> = edges_before
+        .values()
+        .filter(|(rel, _, _, _)| rel == AUTHORED_RELATION)
+        .map(|(_, _, _, p)| p[ROLE_PROPERTY].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        author_roles,
+        BTreeSet::from(["composer".to_owned(), "creator".to_owned()])
+    );
+    let tag_sources: BTreeSet<String> = edges_before
+        .values()
+        .filter(|(rel, _, _, _)| rel == WORK_TAG_RELATION)
+        .map(|(_, _, _, p)| p[SOURCE_PROPERTY].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        tag_sources,
+        BTreeSet::from(["manual".to_owned(), "trove.provider-a".to_owned()])
+    );
+    let work_rel_kinds: BTreeSet<String> = edges_before
+        .values()
+        .filter(|(rel, _, _, _)| rel == RELATED_WORK_RELATION)
+        .map(|(_, _, _, p)| p[RELATION_KIND_PROPERTY].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        work_rel_kinds,
+        BTreeSet::from(["quotes".to_owned(), "reply_to".to_owned()])
+    );
+
+    let read_sidecar_edge_map = |state_path: &Path| -> BTreeMap<i64, String> {
+        let conn = rusqlite::Connection::open(state_path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT edge_row_id, edge_id FROM edge_map ORDER BY edge_row_id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    let sidecar_edges_before = read_sidecar_edge_map(&state_db);
+    assert_eq!(sidecar_edges_before.len(), 6);
+
+    // Simulate crash AFTER target commit BEFORE sidecar flush: wipe half of sidecar maps!
+    {
+        let conn = rusqlite::Connection::open(&state_db).unwrap();
+        conn.execute("DELETE FROM edge_map WHERE edge_row_id IN (2, 4, 5, 6)", [])
+            .unwrap();
+        conn.execute("DELETE FROM internal_edge_map", []).unwrap();
+        conn.execute(
+            "DELETE FROM item_map WHERE tbl IN ('files', 'source_locations')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Resume with DIFFERENT `--batch-size 1` AND again with `--batch-size 17`!
+    for resume_batch in [1usize, 17usize] {
+        let resumed = importer::run(make_args(
+            resume_batch,
+            "resume-space",
+            &state_db,
+            &bundle_path,
+            &sqlite_path,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(resumed.counts.edges, 0);
+        assert_eq!(resumed.counts.files, 0);
+        assert_eq!(resumed.counts.source_locations, 0);
+        let edges_after = snapshot_edges(sqlite_path.clone()).await;
+        assert_eq!(
+            edges_before, edges_after,
+            "resuming with batch_size={resume_batch} must preserve byte-identical edge UUIDs and properties"
+        );
+        let sidecar_edges_after = read_sidecar_edge_map(&state_db);
+        assert_eq!(
+            sidecar_edges_before, sidecar_edges_after,
+            "sidecar edge_map must recover byte-identical edge UUIDs after crash-before-sidecar"
+        );
+    }
+
+    // Verify resume NEVER skips linking an unclaimed edge when the target item already exists:
+    // unlink the single `located_at` edge in target DB & remove its sidecar entry, then resume!
+    {
+        let located_edge_id = edges_before
+            .iter()
+            .find(|(_, (rel, _, _, _))| rel == LOCATED_AT_RELATION)
+            .map(|(id, _)| id.clone())
+            .unwrap();
+        let owner = Owner::open_existing(&importer::sqlite_rwc_url(&sqlite_path).unwrap())
+            .await
+            .unwrap();
+        let lib = Library::local(owner.clone(), "resume-space");
+        lib.apply(
+            "test-unlink-located-at".into(),
+            None,
+            vec![trove_core::library::ItemMutation::Unlink {
+                edge_id: located_edge_id,
+            }],
+        )
+        .await
+        .unwrap();
+        owner.close().await.unwrap();
+        let conn = rusqlite::Connection::open(&state_db).unwrap();
+        conn.execute(
+            "DELETE FROM internal_edge_map WHERE kind = 'located_at'",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM item_map WHERE tbl = 'source_locations'", [])
+            .unwrap();
+    }
+    let repaired = importer::run(make_args(
+        2,
+        "resume-space",
+        &state_db,
+        &bundle_path,
+        &sqlite_path,
+    ))
+    .await
+    .unwrap();
+    // SourceLocation item was reused (0 newly created), while the missing `located_at` edge was re-linked!
+    assert_eq!(repaired.counts.source_locations, 0);
+    let edges_repaired = snapshot_edges(sqlite_path.clone()).await;
+    assert_eq!(
+        edges_repaired
+            .values()
+            .filter(|(rel, _, _, _)| rel == LOCATED_AT_RELATION)
+            .count(),
+        1,
+        "resume must link missing edge even when target item already exists"
+    );
+
+    // Strict resume fingerprint rejections:
+    // (1) Mismatched `space_id`
+    let err_space = importer::run(make_args(
+        4,
+        "other-space",
+        &state_db,
+        &bundle_path,
+        &sqlite_path,
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        err_space.to_string().contains("space_id"),
+        "expected space_id fingerprint error, got: {err_space}"
+    );
+
+    // (2) Mismatched `target_epoch` (fresh target DB with same space_id!)
+    let fresh_target = dir.path().join("fresh-epoch-target.sqlite");
+    let err_epoch = importer::run(make_args(
+        4,
+        "resume-space",
+        &state_db,
+        &bundle_path,
+        &fresh_target,
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        err_epoch.to_string().contains("target_epoch"),
+        "expected target_epoch fingerprint error, got: {err_epoch}"
+    );
+
+    // (3) Mismatched `bundle_sha256` (mutated bundle file!)
+    let mutated_bundle = dir.path().join("mutated-bundle.sqlite3");
+    std::fs::copy(&bundle_path, &mutated_bundle).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&mutated_bundle).unwrap();
+        conn.execute("UPDATE works SET title = 'Mutated' WHERE id = 1", [])
+            .unwrap();
+    }
+    let err_bundle = importer::run(make_args(
+        4,
+        "resume-space",
+        &state_db,
+        &mutated_bundle,
+        &sqlite_path,
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        err_bundle.to_string().contains("bundle_sha256"),
+        "expected bundle_sha256 fingerprint error, got: {err_bundle}"
+    );
+
+    // SeaQuery `resolve_existing_space` verification:
+    // (a) Multiple workspaces in `sqlite_path` (we created `resume-space` + `other-space`) MUST fail closed!
+    let target_url = importer::sqlite_rwc_url(&sqlite_path).unwrap();
+    let multi_err = importer::resolve_existing_space(&target_url)
+        .await
+        .unwrap_err();
+    assert!(
+        multi_err.to_string().contains("multiple trove workspaces"),
+        "expected multi-workspace error, got: {multi_err}"
+    );
+    // (b) Single workspace in `fresh_target` resolves uniquely.
+    let single_url = importer::sqlite_rwc_url(&fresh_target).unwrap();
+    assert_eq!(
+        importer::resolve_existing_space(&single_url)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("resume-space")
+    );
+    // (c) Missing schema / DB error propagates loudly instead of returning Ok(None)!
+    let empty_non_trove = dir.path().join("non-trove.sqlite");
+    let _ = rusqlite::Connection::open(&empty_non_trove).unwrap();
+    assert!(
+        importer::resolve_existing_space(&importer::sqlite_rwc_url(&empty_non_trove).unwrap())
+            .await
+            .is_err(),
+        "resolve_existing_space must propagate DB errors instead of swallowing them"
+    );
 }

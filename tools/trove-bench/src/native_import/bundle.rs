@@ -1,8 +1,15 @@
 //! Read-only reader for the normalized SQLite bundle in clustered shard-locality order.
 use sea_orm::{
-    ConnectionTrait, Database, DatabaseConnection, DbBackend, QueryResult, Statement, Value,
+    ConnectionTrait, Database, DatabaseConnection, QueryResult,
+    sea_query::{Alias, Expr, ExprTrait, Func, Order, Query},
 };
-use std::{collections::BTreeMap, path::Path};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::Read,
+    path::Path,
+};
 use trove_core::library::views::ProviderViewSpec;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -11,6 +18,7 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub struct AuthorRow {
     pub id: i64,
     pub source_provider: String,
+    pub account_scope: Option<String>,
     pub external_ns: String,
     pub external_val: String,
     pub title: String,
@@ -23,6 +31,7 @@ pub struct AuthorRow {
 pub struct CollectionRow {
     pub id: i64,
     pub source_provider: String,
+    pub account_scope: Option<String>,
     pub external_ns: String,
     pub external_val: String,
     pub title: String,
@@ -34,6 +43,7 @@ pub struct CollectionRow {
 pub struct TagRow {
     pub id: i64,
     pub source_provider: String,
+    pub account_scope: Option<String>,
     pub external_ns: String,
     pub external_val: String,
     pub title: String,
@@ -45,6 +55,7 @@ pub struct TagRow {
 pub struct WorkRow {
     pub id: i64,
     pub source_provider: String,
+    pub account_scope: Option<String>,
     #[allow(dead_code)]
     pub primary_author_key: Option<String>,
     pub external_ns: String,
@@ -71,6 +82,11 @@ pub struct ArtifactRow {
     pub id: i64,
     pub work_id: Option<i64>,
     pub source_provider: String,
+    pub account_scope: Option<String>,
+    pub member_class: Option<String>,
+    pub single_file_target: Option<String>,
+    pub local_member_uuid: Option<String>,
+    pub promotion_evidence_json: Option<String>,
     pub import_day: Option<String>,
     pub external_ns: String,
     pub external_val: String,
@@ -116,11 +132,13 @@ pub struct SourceLocationRow {
     pub id: i64,
     pub artifact_id: i64,
     pub source_provider: String,
+    pub account_scope: Option<String>,
     pub root_id: String,
     #[allow(dead_code)]
     pub parent_dir: String,
     pub rel_path: String,
     pub external_ns: String,
+    #[allow(dead_code)]
     pub external_val: String,
 }
 
@@ -154,6 +172,27 @@ pub struct Bundle {
     db: DatabaseConnection,
 }
 
+/// Stream-hash a bundle file on disk as lowercase hex SHA-256 without loading it into RAM.
+pub fn sha256_file(path: &Path) -> Result<String, BoxError> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
 fn sqlite_ro_url(path: &Path) -> Result<String, BoxError> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -181,6 +220,18 @@ fn opt_str(row: &QueryResult, col: &str) -> Result<Option<String>, BoxError> {
     Ok(row.try_get("", col)?)
 }
 
+fn opt_col_str(
+    row: &QueryResult,
+    present_cols: &BTreeSet<String>,
+    col: &str,
+) -> Result<Option<String>, BoxError> {
+    if present_cols.contains(col) {
+        opt_str(row, col)
+    } else {
+        Ok(None)
+    }
+}
+
 impl Bundle {
     pub async fn open(path: &Path) -> Result<Self, BoxError> {
         let url = sqlite_ro_url(path)?;
@@ -193,35 +244,43 @@ impl Bundle {
         Ok(())
     }
 
-    async fn query_rows(
-        &self,
-        sql: &str,
-        values: Vec<Value>,
-    ) -> Result<Vec<QueryResult>, BoxError> {
-        let stmt = Statement::from_sql_and_values(DbBackend::Sqlite, sql, values);
-        Ok(self.db.query_all_raw(stmt).await?)
+    async fn has_table(&self, name: &str) -> Result<bool, BoxError> {
+        let query = Query::select()
+            .expr_as(Expr::val(1_i64), Alias::new("present"))
+            .from(Alias::new("sqlite_master"))
+            .and_where(Expr::col(Alias::new("type")).eq("table"))
+            .and_where(Expr::col(Alias::new("name")).eq(name))
+            .to_owned();
+        let rows = self.db.query_all(&query).await?;
+        Ok(!rows.is_empty())
     }
 
-    async fn has_table(&self, name: &str) -> Result<bool, BoxError> {
-        let rows = self
-            .query_rows(
-                "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?",
-                vec![Value::from(name)],
+    async fn table_columns(&self, table: &str) -> Result<BTreeSet<String>, BoxError> {
+        let query = Query::select()
+            .column(Alias::new("name"))
+            .from_function(
+                Func::cust(Alias::new("pragma_table_info")).arg(table),
+                Alias::new("ti"),
             )
-            .await?;
-        Ok(!rows.is_empty())
+            .to_owned();
+        let rows = self.db.query_all(&query).await?;
+        let mut cols = BTreeSet::new();
+        for row in rows {
+            cols.insert(req_str(&row, "name")?);
+        }
+        Ok(cols)
     }
 
     pub async fn provider_specs(&self) -> Result<Vec<ProviderViewSpec>, BoxError> {
         if !self.has_table("provider_specs").await? {
             return Ok(Vec::new());
         }
-        let rows = self
-            .query_rows(
-                "SELECT provider_id, spec_json FROM provider_specs ORDER BY provider_id ASC",
-                Vec::new(),
-            )
-            .await?;
+        let query = Query::select()
+            .columns([Alias::new("provider_id"), Alias::new("spec_json")])
+            .from(Alias::new("provider_specs"))
+            .order_by(Alias::new("provider_id"), Order::Asc)
+            .to_owned();
+        let rows = self.db.query_all(&query).await?;
         let mut specs = Vec::with_capacity(rows.len());
         for row in rows {
             let provider_id = req_str(&row, "provider_id")?;
@@ -238,19 +297,33 @@ impl Bundle {
     }
 
     pub async fn authors(&self) -> Result<Vec<AuthorRow>, BoxError> {
-        let rows = self
-            .query_rows(
-                "SELECT id, source_provider, external_ns, external_val, title, aliases_json, source_url, ext_json \
-                 FROM authors \
-                 ORDER BY source_provider ASC, external_val ASC, id ASC",
-                Vec::new(),
-            )
-            .await?;
+        let cols = self.table_columns("authors").await?;
+        let mut query = Query::select();
+        query
+            .columns([
+                Alias::new("id"),
+                Alias::new("source_provider"),
+                Alias::new("external_ns"),
+                Alias::new("external_val"),
+                Alias::new("title"),
+                Alias::new("aliases_json"),
+                Alias::new("source_url"),
+                Alias::new("ext_json"),
+            ])
+            .from(Alias::new("authors"))
+            .order_by(Alias::new("source_provider"), Order::Asc)
+            .order_by(Alias::new("external_val"), Order::Asc)
+            .order_by(Alias::new("id"), Order::Asc);
+        if cols.contains("account_scope") {
+            query.column(Alias::new("account_scope"));
+        }
+        let rows = self.db.query_all(&query).await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             out.push(AuthorRow {
                 id: req_i64(&row, "id")?,
                 source_provider: req_str(&row, "source_provider")?,
+                account_scope: opt_col_str(&row, &cols, "account_scope")?,
                 external_ns: req_str(&row, "external_ns")?,
                 external_val: req_str(&row, "external_val")?,
                 title: req_str(&row, "title")?,
@@ -263,19 +336,32 @@ impl Bundle {
     }
 
     pub async fn collections(&self) -> Result<Vec<CollectionRow>, BoxError> {
-        let rows = self
-            .query_rows(
-                "SELECT id, source_provider, external_ns, external_val, title, source_url, ext_json \
-                 FROM collections \
-                 ORDER BY source_provider ASC, external_val ASC, id ASC",
-                Vec::new(),
-            )
-            .await?;
+        let cols = self.table_columns("collections").await?;
+        let mut query = Query::select();
+        query
+            .columns([
+                Alias::new("id"),
+                Alias::new("source_provider"),
+                Alias::new("external_ns"),
+                Alias::new("external_val"),
+                Alias::new("title"),
+                Alias::new("source_url"),
+                Alias::new("ext_json"),
+            ])
+            .from(Alias::new("collections"))
+            .order_by(Alias::new("source_provider"), Order::Asc)
+            .order_by(Alias::new("external_val"), Order::Asc)
+            .order_by(Alias::new("id"), Order::Asc);
+        if cols.contains("account_scope") {
+            query.column(Alias::new("account_scope"));
+        }
+        let rows = self.db.query_all(&query).await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             out.push(CollectionRow {
                 id: req_i64(&row, "id")?,
                 source_provider: req_str(&row, "source_provider")?,
+                account_scope: opt_col_str(&row, &cols, "account_scope")?,
                 external_ns: req_str(&row, "external_ns")?,
                 external_val: req_str(&row, "external_val")?,
                 title: req_str(&row, "title")?,
@@ -287,19 +373,32 @@ impl Bundle {
     }
 
     pub async fn tags(&self) -> Result<Vec<TagRow>, BoxError> {
-        let rows = self
-            .query_rows(
-                "SELECT id, source_provider, external_ns, external_val, title, translated_name, ext_json \
-                 FROM tags \
-                 ORDER BY source_provider ASC, external_val ASC, id ASC",
-                Vec::new(),
-            )
-            .await?;
+        let cols = self.table_columns("tags").await?;
+        let mut query = Query::select();
+        query
+            .columns([
+                Alias::new("id"),
+                Alias::new("source_provider"),
+                Alias::new("external_ns"),
+                Alias::new("external_val"),
+                Alias::new("title"),
+                Alias::new("translated_name"),
+                Alias::new("ext_json"),
+            ])
+            .from(Alias::new("tags"))
+            .order_by(Alias::new("source_provider"), Order::Asc)
+            .order_by(Alias::new("external_val"), Order::Asc)
+            .order_by(Alias::new("id"), Order::Asc);
+        if cols.contains("account_scope") {
+            query.column(Alias::new("account_scope"));
+        }
+        let rows = self.db.query_all(&query).await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             out.push(TagRow {
                 id: req_i64(&row, "id")?,
                 source_provider: req_str(&row, "source_provider")?,
+                account_scope: opt_col_str(&row, &cols, "account_scope")?,
                 external_ns: req_str(&row, "external_ns")?,
                 external_val: req_str(&row, "external_val")?,
                 title: req_str(&row, "title")?,
@@ -311,21 +410,42 @@ impl Bundle {
     }
 
     pub async fn works(&self) -> Result<Vec<WorkRow>, BoxError> {
-        let rows = self
-            .query_rows(
-                "SELECT id, source_provider, primary_author_key, external_ns, external_val, title, \
-                        summary, published_ms, published_local, published_granularity, source_url, \
-                        source_host, ext_json \
-                 FROM works \
-                 ORDER BY source_provider ASC, COALESCE(primary_author_key, '') ASC, external_val ASC, id ASC",
-                Vec::new(),
+        let cols = self.table_columns("works").await?;
+        let mut query = Query::select();
+        query
+            .columns([
+                Alias::new("id"),
+                Alias::new("source_provider"),
+                Alias::new("primary_author_key"),
+                Alias::new("external_ns"),
+                Alias::new("external_val"),
+                Alias::new("title"),
+                Alias::new("summary"),
+                Alias::new("published_ms"),
+                Alias::new("published_local"),
+                Alias::new("published_granularity"),
+                Alias::new("source_url"),
+                Alias::new("source_host"),
+                Alias::new("ext_json"),
+            ])
+            .from(Alias::new("works"))
+            .order_by(Alias::new("source_provider"), Order::Asc)
+            .order_by_expr(
+                Func::coalesce([Expr::col(Alias::new("primary_author_key")), Expr::val("")]).into(),
+                Order::Asc,
             )
-            .await?;
+            .order_by(Alias::new("external_val"), Order::Asc)
+            .order_by(Alias::new("id"), Order::Asc);
+        if cols.contains("account_scope") {
+            query.column(Alias::new("account_scope"));
+        }
+        let rows = self.db.query_all(&query).await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             out.push(WorkRow {
                 id: req_i64(&row, "id")?,
                 source_provider: req_str(&row, "source_provider")?,
+                account_scope: opt_col_str(&row, &cols, "account_scope")?,
                 primary_author_key: opt_str(&row, "primary_author_key")?,
                 external_ns: req_str(&row, "external_ns")?,
                 external_val: req_str(&row, "external_val")?,
@@ -343,14 +463,16 @@ impl Bundle {
     }
 
     pub async fn work_bodies(&self) -> Result<Vec<WorkBodyRow>, BoxError> {
-        let rows = self
-            .query_rows(
-                "SELECT work_id, body_text, content_kind \
-                 FROM work_bodies \
-                 ORDER BY work_id ASC",
-                Vec::new(),
-            )
-            .await?;
+        let query = Query::select()
+            .columns([
+                Alias::new("work_id"),
+                Alias::new("body_text"),
+                Alias::new("content_kind"),
+            ])
+            .from(Alias::new("work_bodies"))
+            .order_by(Alias::new("work_id"), Order::Asc)
+            .to_owned();
+        let rows = self.db.query_all(&query).await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             out.push(WorkBodyRow {
@@ -363,15 +485,18 @@ impl Bundle {
     }
 
     pub async fn work_max_ratings(&self) -> Result<BTreeMap<i64, i64>, BoxError> {
-        let rows = self
-            .query_rows(
-                "SELECT work_id, MAX(rating100) AS max_rating \
-                 FROM artifacts \
-                 WHERE work_id IS NOT NULL AND rating100 IS NOT NULL \
-                 GROUP BY work_id",
-                Vec::new(),
+        let query = Query::select()
+            .column(Alias::new("work_id"))
+            .expr_as(
+                Expr::col(Alias::new("rating100")).max(),
+                Alias::new("max_rating"),
             )
-            .await?;
+            .from(Alias::new("artifacts"))
+            .and_where(Expr::col(Alias::new("work_id")).is_not_null())
+            .and_where(Expr::col(Alias::new("rating100")).is_not_null())
+            .group_by_col(Alias::new("work_id"))
+            .to_owned();
+        let rows = self.db.query_all(&query).await?;
         let mut out = BTreeMap::new();
         for row in rows {
             out.insert(req_i64(&row, "work_id")?, req_i64(&row, "max_rating")?);
@@ -380,14 +505,13 @@ impl Bundle {
     }
 
     pub async fn primary_location_by_artifact(&self) -> Result<BTreeMap<i64, String>, BoxError> {
-        let rows = self
-            .query_rows(
-                "SELECT artifact_id, rel_path \
-                 FROM source_locations \
-                 ORDER BY artifact_id ASC, id ASC",
-                Vec::new(),
-            )
-            .await?;
+        let query = Query::select()
+            .columns([Alias::new("artifact_id"), Alias::new("rel_path")])
+            .from(Alias::new("source_locations"))
+            .order_by(Alias::new("artifact_id"), Order::Asc)
+            .order_by(Alias::new("id"), Order::Asc)
+            .to_owned();
+        let rows = self.db.query_all(&query).await?;
         let mut out = BTreeMap::new();
         for row in rows {
             let artifact_id = req_i64(&row, "artifact_id")?;
@@ -398,23 +522,64 @@ impl Bundle {
     }
 
     pub async fn artifacts(&self) -> Result<Vec<ArtifactRow>, BoxError> {
-        let rows = self
-            .query_rows(
-                "SELECT id, work_id, source_provider, import_day, external_ns, external_val, title, \
-                        original_name, media_kind, media_mime, media_role, page_ordinal, width, height, \
-                        duration_ms, first_import_ms, latest_import_ms, source_url, source_host, \
-                        rating100, collection_name, ext_json \
-                 FROM artifacts \
-                 ORDER BY source_provider ASC, COALESCE(import_day, '') ASC, external_val ASC, id ASC",
-                Vec::new(),
+        let cols = self.table_columns("artifacts").await?;
+        let mut query = Query::select();
+        query
+            .columns([
+                Alias::new("id"),
+                Alias::new("work_id"),
+                Alias::new("source_provider"),
+                Alias::new("import_day"),
+                Alias::new("external_ns"),
+                Alias::new("external_val"),
+                Alias::new("title"),
+                Alias::new("original_name"),
+                Alias::new("media_kind"),
+                Alias::new("media_mime"),
+                Alias::new("media_role"),
+                Alias::new("page_ordinal"),
+                Alias::new("width"),
+                Alias::new("height"),
+                Alias::new("duration_ms"),
+                Alias::new("first_import_ms"),
+                Alias::new("latest_import_ms"),
+                Alias::new("source_url"),
+                Alias::new("source_host"),
+                Alias::new("rating100"),
+                Alias::new("collection_name"),
+                Alias::new("ext_json"),
+            ])
+            .from(Alias::new("artifacts"))
+            .order_by(Alias::new("source_provider"), Order::Asc)
+            .order_by_expr(
+                Func::coalesce([Expr::col(Alias::new("import_day")), Expr::val("")]).into(),
+                Order::Asc,
             )
-            .await?;
+            .order_by(Alias::new("external_val"), Order::Asc)
+            .order_by(Alias::new("id"), Order::Asc);
+        for optional_col in [
+            "account_scope",
+            "member_class",
+            "single_file_target",
+            "local_member_uuid",
+            "promotion_evidence_json",
+        ] {
+            if cols.contains(optional_col) {
+                query.column(Alias::new(optional_col));
+            }
+        }
+        let rows = self.db.query_all(&query).await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             out.push(ArtifactRow {
                 id: req_i64(&row, "id")?,
                 work_id: opt_i64(&row, "work_id")?,
                 source_provider: req_str(&row, "source_provider")?,
+                account_scope: opt_col_str(&row, &cols, "account_scope")?,
+                member_class: opt_col_str(&row, &cols, "member_class")?,
+                single_file_target: opt_col_str(&row, &cols, "single_file_target")?,
+                local_member_uuid: opt_col_str(&row, &cols, "local_member_uuid")?,
+                promotion_evidence_json: opt_col_str(&row, &cols, "promotion_evidence_json")?,
                 import_day: opt_str(&row, "import_day")?,
                 external_ns: req_str(&row, "external_ns")?,
                 external_val: req_str(&row, "external_val")?,
@@ -440,16 +605,30 @@ impl Bundle {
     }
 
     pub async fn files(&self) -> Result<Vec<FileRow>, BoxError> {
-        let rows = self
-            .query_rows(
-                "SELECT id, artifact_id, variant_key, is_preferred, media_role, media_mime, \
-                        original_name, size_bytes, blake3_hex, sha256_hex, source_hashes_json, \
-                        width, height, duration_ms, ext_json \
-                 FROM files \
-                 ORDER BY artifact_id ASC, variant_key ASC, id ASC",
-                Vec::new(),
-            )
-            .await?;
+        let query = Query::select()
+            .columns([
+                Alias::new("id"),
+                Alias::new("artifact_id"),
+                Alias::new("variant_key"),
+                Alias::new("is_preferred"),
+                Alias::new("media_role"),
+                Alias::new("media_mime"),
+                Alias::new("original_name"),
+                Alias::new("size_bytes"),
+                Alias::new("blake3_hex"),
+                Alias::new("sha256_hex"),
+                Alias::new("source_hashes_json"),
+                Alias::new("width"),
+                Alias::new("height"),
+                Alias::new("duration_ms"),
+                Alias::new("ext_json"),
+            ])
+            .from(Alias::new("files"))
+            .order_by(Alias::new("artifact_id"), Order::Asc)
+            .order_by(Alias::new("variant_key"), Order::Asc)
+            .order_by(Alias::new("id"), Order::Asc)
+            .to_owned();
+        let rows = self.db.query_all(&query).await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             out.push(FileRow {
@@ -474,21 +653,36 @@ impl Bundle {
     }
 
     pub async fn source_locations(&self) -> Result<Vec<SourceLocationRow>, BoxError> {
-        let rows = self
-            .query_rows(
-                "SELECT id, artifact_id, source_provider, root_id, parent_dir, rel_path, \
-                        external_ns, external_val \
-                 FROM source_locations \
-                 ORDER BY source_provider ASC, root_id ASC, parent_dir ASC, rel_path ASC, id ASC",
-                Vec::new(),
-            )
-            .await?;
+        let cols = self.table_columns("source_locations").await?;
+        let mut query = Query::select();
+        query
+            .columns([
+                Alias::new("id"),
+                Alias::new("artifact_id"),
+                Alias::new("source_provider"),
+                Alias::new("root_id"),
+                Alias::new("parent_dir"),
+                Alias::new("rel_path"),
+                Alias::new("external_ns"),
+                Alias::new("external_val"),
+            ])
+            .from(Alias::new("source_locations"))
+            .order_by(Alias::new("source_provider"), Order::Asc)
+            .order_by(Alias::new("root_id"), Order::Asc)
+            .order_by(Alias::new("parent_dir"), Order::Asc)
+            .order_by(Alias::new("rel_path"), Order::Asc)
+            .order_by(Alias::new("id"), Order::Asc);
+        if cols.contains("account_scope") {
+            query.column(Alias::new("account_scope"));
+        }
+        let rows = self.db.query_all(&query).await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             out.push(SourceLocationRow {
                 id: req_i64(&row, "id")?,
                 artifact_id: req_i64(&row, "artifact_id")?,
                 source_provider: req_str(&row, "source_provider")?,
+                account_scope: opt_col_str(&row, &cols, "account_scope")?,
                 root_id: req_str(&row, "root_id")?,
                 parent_dir: req_str(&row, "parent_dir")?,
                 rel_path: req_str(&row, "rel_path")?,
@@ -500,14 +694,26 @@ impl Bundle {
     }
 
     pub async fn edges(&self) -> Result<Vec<EdgeRow>, BoxError> {
-        let rows = self
-            .query_rows(
-                "SELECT id, relation, from_table, from_id, to_table, to_id, role, props_json \
-                 FROM edges \
-                 ORDER BY from_table ASC, from_id ASC, relation ASC, to_table ASC, to_id ASC, id ASC",
-                Vec::new(),
-            )
-            .await?;
+        let query = Query::select()
+            .columns([
+                Alias::new("id"),
+                Alias::new("relation"),
+                Alias::new("from_table"),
+                Alias::new("from_id"),
+                Alias::new("to_table"),
+                Alias::new("to_id"),
+                Alias::new("role"),
+                Alias::new("props_json"),
+            ])
+            .from(Alias::new("edges"))
+            .order_by(Alias::new("from_table"), Order::Asc)
+            .order_by(Alias::new("from_id"), Order::Asc)
+            .order_by(Alias::new("relation"), Order::Asc)
+            .order_by(Alias::new("to_table"), Order::Asc)
+            .order_by(Alias::new("to_id"), Order::Asc)
+            .order_by(Alias::new("id"), Order::Asc)
+            .to_owned();
+        let rows = self.db.query_all(&query).await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             out.push(EdgeRow {
@@ -528,15 +734,22 @@ impl Bundle {
         if !self.has_table("ingest_ledger").await? {
             return Ok(Vec::new());
         }
-        let rows = self
-            .query_rows(
-                "SELECT id, provider_id, account_scope, target_key, version_pin, \
-                        blake3_hex, size_bytes, external_ns, external_val \
-                 FROM ingest_ledger \
-                 ORDER BY id ASC",
-                Vec::new(),
-            )
-            .await?;
+        let query = Query::select()
+            .columns([
+                Alias::new("id"),
+                Alias::new("provider_id"),
+                Alias::new("account_scope"),
+                Alias::new("target_key"),
+                Alias::new("version_pin"),
+                Alias::new("blake3_hex"),
+                Alias::new("size_bytes"),
+                Alias::new("external_ns"),
+                Alias::new("external_val"),
+            ])
+            .from(Alias::new("ingest_ledger"))
+            .order_by(Alias::new("id"), Order::Asc)
+            .to_owned();
+        let rows = self.db.query_all(&query).await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             out.push(IngestLedgerRow {

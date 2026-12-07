@@ -1,6 +1,6 @@
 # `native_import`
 
-Site-agnostic, resumable, clustered-shard-order importer and view/performance benchmark for Trove Schema v3 libraries (SQLite or PostgreSQL).
+Site-agnostic, resumable, clustered-shard-order importer and view/performance benchmark for Trove Catalog Schema v4 libraries (SQLite or PostgreSQL).
 
 ## Normalized SQLite Bundle Schema
 
@@ -151,9 +151,11 @@ CREATE TABLE ingest_ledger (
   - `published_granularity = "local"` (or `"local_datetime"`) with `published_local` encodes `TimeValue::LocalDateTime` into `trove:date_facts` without timezone shift, preserving literal `HH.MM` in dynamic view names.
   - `published_granularity = "day"` (or `"date"` / `"civil_date"`) encodes `TimeValue::CivilDate` into `trove:date_facts` and indexed `trove:date:published_day`.
   - Otherwise `published_ms` encodes `TimeValue::Instant` into `trove:date_facts` and indexed `trove:time:published_ms`, or `published_local` is parsed via `trove_core::library::catalog::normalize::normalize_time`.
-- `ext_json`: Optional JSON object strictly validated against the 4 KiB `MAX_EXT_BYTES` budget (`trove:ext`).
-- `files`: Strictly one `trove:file` item (`ItemContentKind::File`) per `(artifact_id, variant_key)` for write-ownership isolation, linked via `trove:representation`.
-- `edges.relation`: Supports `trove:authored_by` / `trove:authored` (normalized to `trove:authored` with direction `author -> work`), `trove:in_collection` (normalized to `collection -> work`), `trove:tagged` (normalized to `catalog -> tag`), `trove:related_to`, `trove:reply_to`, `trove:thumbnail_of`, and `trove:subtitle_of`.
+- `ext_json`: Optional JSON object strictly validated via the shared recursive privacy guard (`trove_core::library::catalog::facts::validate_ext`) and the 4 KiB `MAX_EXT_BYTES` budget (`trove:ext`).
+- Optional identity columns: `account_scope` (on entity and `source_locations` tables) and `member_class` / `single_file_target` / `local_member_uuid` / `promotion_evidence_json` (on `artifacts`). All members use authoritative `trove_core::library::catalog::identity` constructors (Platform, SingleFileTarget, and Local UUID with promotion evidence).
+- `files`: Strictly one `trove:file` item (`ItemContentKind::File`) per `(member_external_id, variant_key)` claimed by `FileIdentity`, linked strictly via `Work -> has_artifact -> Artifact -> representation -> File` (zero `Work -> File` relation edges).
+- `edges.relation`: Normalizes `trove:authored_by` -> `trove:authored`, `trove:in_collection`, `trove:tagged`, and typed directed `trove:related_work` / `trove:related_artifact` requiring `trove:relation_kind`. Legacy `trove:related_to` edges are classified deterministically by source evidence, with unclassifiable items recorded in `ImportReport.unclassified_relations`; unknown or retired (`trove:file`) relations fail closed.
+- Sidecar state (`--state-db`): Bound strictly to `(bundle_sha256, transform_version, target_epoch, space_id)` and persisted only after target claims commit so resuming with a different `--batch-size` preserves byte-identical Item and Edge UUIDs.
 
 ## Clustered Shard-Locality Write Order
 

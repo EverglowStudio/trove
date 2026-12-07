@@ -1,19 +1,22 @@
-//! Clustered-shard-order, resumable importer from a normalized SQLite bundle into Trove Schema v3.
+//! Clustered-shard-order, resumable importer from a normalized SQLite bundle into Trove Catalog Schema v4.
 use super::{
     bundle::{
         ArtifactRow, AuthorRow, BoxError, Bundle, CollectionRow, EdgeRow, FileRow,
-        SourceLocationRow, TagRow, WorkRow,
+        SourceLocationRow, TagRow, WorkBodyRow, WorkRow, sha256_file,
     },
     progress::{
         ProgressEmitter, collect_optional_outputs, collect_optional_paths,
         validate_output_paths_disjoint, write_json_atomic,
     },
     snapshot::is_valid_cas_hash,
-    state::ImportState,
+    state::{ImportState, ResumeFingerprint, TRANSFORM_VERSION},
     views::{SavedDailyView, save_daily_views},
 };
 use clap::{ArgAction, Args};
-use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement};
+use sea_orm::{
+    ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement,
+    sea_query::{Alias, Expr, Order, Query},
+};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::{
@@ -24,20 +27,30 @@ use trove_core::library::{
     ItemContentKind, ItemFile, ItemFilter, ItemMutation, ItemOrderTarget, ItemProperties,
     ItemQuery, ItemQueryScope, ItemRef, Library,
     catalog::{
-        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION, CATALOG_TYPE,
-        COLLECTION_TYPE, CONFIRMED_PROPERTY, EXTERNAL_ID_PROPERTY, ExternalId, FILE_TYPE,
-        HAS_BODY_RELATION, IN_COLLECTION_RELATION, LOCATED_AT_RELATION, PUBLIC_IDENTITY_TYPE,
-        ROLE_PROPERTY, Record, SOURCE_LOCATION_TYPE, SOURCE_PROPERTY, TAG_TYPE,
-        WORK_ARTIFACT_RELATION, WORK_BODY_TYPE, WORK_TYPE,
+        ALLOWED_RELATED_ARTIFACT_KINDS, ALLOWED_RELATED_WORK_KINDS, ARTIFACT_FILE_RELATION,
+        ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION, CATALOG_TYPE, COLLECTION_TYPE,
+        CONFIRMED_PROPERTY, EXTERNAL_ID_PROPERTY, ExternalId, FILE_TYPE, HAS_BODY_RELATION,
+        IN_COLLECTION_RELATION, LOCATED_AT_RELATION, PERSON_IDENTITY_RELATION,
+        PUBLIC_IDENTITY_TYPE, RELATED_ARTIFACT_RELATION, RELATED_WORK_RELATION,
+        RELATION_KIND_PROPERTY, ROLE_PROPERTY, Record, SOURCE_LOCATION_TYPE, SOURCE_PROPERTY,
+        TAG_ALIAS_RELATION, TAG_PARENT_RELATION, TAG_TYPE, WORK_ARTIFACT_RELATION, WORK_BODY_TYPE,
+        WORK_FILE_RELATION, WORK_TAG_RELATION, WORK_TYPE,
         facts::{
-            self, ALIASES_PROPERTY, DURATION_MS, EXT_PROPERTY, FactOrigin, Facts, HEIGHT,
-            IS_PREFERRED, MediaFacts, MediaKind, MediaRole, PresentationFacts, RATING100,
+            self, ALIASES_PROPERTY, BODY_FORMAT_PROPERTY, DURATION_MS, EXT_PROPERTY, FactOrigin,
+            Facts, HEIGHT, IS_PREFERRED, MediaFacts, MediaKind, MediaRole, PAGE_ORDINAL,
+            PROVIDER_TAG_KEY, PROVIDER_TAG_REF, PresentationFacts, RATING100,
             SOURCE_DIR_COMPONENTS, SOURCE_HOST, SOURCE_KEY, SOURCE_PARENT_DIR, SOURCE_PROVIDER,
-            SOURCE_REL_PATH, SOURCE_ROOT_ID, SOURCE_URL, SUMMARY_PROPERTY, SourceFacts, TimeFact,
-            TimeField, TimeInput, TimePrecision, TimeValue, VARIANT_KEY, WIDTH, ZoneOrigin,
-            fact_properties, truncate_summary, validate_ext,
+            SOURCE_REL_PATH, SOURCE_ROOT_ID, SOURCE_URL, SUMMARY_PROPERTY, SourceFacts,
+            TAG_SCOPE_REF, TimeFact, TimeField, TimeInput, TimePrecision, TimeValue, VARIANT_KEY,
+            WIDTH, ZoneOrigin, fact_properties, truncate_summary, validate_edge_properties,
+            validate_ext, validate_public_properties, validate_public_text, validate_public_url,
         },
-        normalize::{normalize_time, source_directory_components, source_parent_dir},
+        identity::{
+            self, AccountScope, FileIdentity, LocalMemberIdentity, LocalPromotionEvidence,
+            MemberIdentity, SourceLocationIdentity,
+        },
+        normalize::normalize_time,
+        projection::PUBLICATION_PROVIDER,
         record_mutation,
         search::provision_search_index,
         work_body_mutation,
@@ -99,7 +112,7 @@ pub struct ImportArgs {
     /// Only (re-)save the daily views from `provider_specs` without importing rows.
     #[arg(long)]
     pub views_only: bool,
-    /// Target library workspace ID (reuses existing primary space or creates a new UUIDv7).
+    /// Target library workspace ID (reuses unique existing space or creates a new UUIDv7).
     #[arg(long, value_name = "ID")]
     pub space_id: Option<String>,
     /// Optional metadata profile label included in the JSON report.
@@ -132,8 +145,21 @@ pub struct TableCounts {
     pub files: usize,
     pub source_locations: usize,
     pub edges: usize,
+    pub related_edges_classified: usize,
+    pub related_edges_unclassified: usize,
     pub ingest_ledger_rows: usize,
     pub skipped_existing: usize,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct UnclassifiedRelation {
+    pub edge_row_id: i64,
+    pub raw_relation: String,
+    pub from_table: String,
+    pub from_id: i64,
+    pub to_table: String,
+    pub to_id: i64,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -174,10 +200,225 @@ pub struct ImportReport {
     pub batches_applied: usize,
     pub wal_checkpoints: usize,
     pub counts: TableCounts,
+    pub unclassified_relations: Vec<UnclassifiedRelation>,
     pub cas: CasStats,
     pub views: Vec<SavedDailyView>,
     pub timings: PhaseTimingsMs,
     pub peak_rss_kib: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct ProviderBinding {
+    slug: String,
+    publication_provider: String,
+    emit_publication_provider: bool,
+}
+
+impl ProviderBinding {
+    fn from_raw(raw_provider: &str) -> Result<Self, BoxError> {
+        let slug = identity::canonical_provider_slug(raw_provider)?;
+        let publication_provider = identity::canonical_publication_provider(raw_provider)?;
+        let emit_publication_provider = !identity::is_local_provider(&slug);
+        Ok(Self {
+            slug,
+            publication_provider,
+            emit_publication_provider,
+        })
+    }
+
+    fn apply_item_properties(&self, properties: &mut ItemProperties) {
+        properties.insert(SOURCE_PROVIDER.into(), self.slug.clone().into());
+        if self.emit_publication_provider {
+            properties.insert(
+                PUBLICATION_PROVIDER.into(),
+                self.publication_provider.clone().into(),
+            );
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct WorkMeta {
+    binding: ProviderBinding,
+    scope: AccountScope,
+    external_id: ExternalId,
+    title: String,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedArtifact {
+    binding: ProviderBinding,
+    scope: AccountScope,
+    member_ext: ExternalId,
+    standalone_work_ext: Option<ExternalId>,
+    local_evidence: Option<LocalPromotionEvidence>,
+    provider_work_id: Option<String>,
+    provider_file_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct EdgeIdentity {
+    relation: String,
+    parent_id: String,
+    child_id: String,
+    discriminator: BTreeMap<String, String>,
+}
+
+impl EdgeIdentity {
+    fn from_properties(
+        relation: &str,
+        parent_id: &str,
+        child_id: &str,
+        properties: &ItemProperties,
+    ) -> Self {
+        let mut discriminator = BTreeMap::new();
+        let mut push_key = |key: &str| {
+            if let Some(val) = scalar_prop_key(properties, key) {
+                discriminator.insert(key.to_owned(), val);
+            }
+        };
+        match relation {
+            AUTHORED_RELATION => {
+                push_key(SOURCE_PROPERTY);
+                push_key(ROLE_PROPERTY);
+            }
+            WORK_TAG_RELATION => {
+                push_key(SOURCE_PROPERTY);
+                push_key(ROLE_PROPERTY);
+                push_key(TAG_SCOPE_REF);
+                push_key(PROVIDER_TAG_REF);
+                push_key(PROVIDER_TAG_KEY);
+                push_key(SOURCE_KEY);
+            }
+            RELATED_WORK_RELATION | RELATED_ARTIFACT_RELATION => {
+                push_key(SOURCE_PROPERTY);
+                push_key(RELATION_KIND_PROPERTY);
+            }
+            IN_COLLECTION_RELATION => {
+                push_key(SOURCE_PROPERTY);
+                push_key("trove:position");
+                push_key(PAGE_ORDINAL);
+                push_key(SOURCE_KEY);
+            }
+            ARTIFACT_FILE_RELATION => {
+                let variant = properties
+                    .get(VARIANT_KEY)
+                    .and_then(Value::as_str)
+                    .unwrap_or(facts::DEFAULT_VARIANT_KEY);
+                discriminator.insert(VARIANT_KEY.to_owned(), variant.to_owned());
+            }
+            WORK_ARTIFACT_RELATION | LOCATED_AT_RELATION => {
+                push_key(SOURCE_PROPERTY);
+            }
+            HAS_BODY_RELATION => {}
+            PERSON_IDENTITY_RELATION | TAG_PARENT_RELATION | TAG_ALIAS_RELATION => {
+                push_key(SOURCE_PROPERTY);
+                push_key(SOURCE_KEY);
+            }
+            _ => {
+                push_key(SOURCE_PROPERTY);
+                push_key(ROLE_PROPERTY);
+                push_key(RELATION_KIND_PROPERTY);
+                push_key(SOURCE_KEY);
+            }
+        }
+        Self {
+            relation: relation.to_owned(),
+            parent_id: parent_id.to_owned(),
+            child_id: child_id.to_owned(),
+            discriminator,
+        }
+    }
+}
+
+fn scalar_prop_key(properties: &ItemProperties, key: &str) -> Option<String> {
+    match properties.get(key)? {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+struct ExistingEdgeCache {
+    by_parent_rel: BTreeMap<(String, String), Vec<(EdgeIdentity, String)>>,
+}
+
+impl ExistingEdgeCache {
+    fn new() -> Self {
+        Self {
+            by_parent_rel: BTreeMap::new(),
+        }
+    }
+
+    async fn load_parent_relation(
+        &mut self,
+        library: &Library,
+        parent_id: &str,
+        relation: &str,
+    ) -> Result<&[(EdgeIdentity, String)], BoxError> {
+        let key = (parent_id.to_owned(), relation.to_owned());
+        if !self.by_parent_rel.contains_key(&key) {
+            let mut edges = Vec::new();
+            let mut after = String::new();
+            loop {
+                let page = library
+                    .query(
+                        ItemQuery {
+                            scope: ItemQueryScope::Children {
+                                parent: parent_id.to_owned(),
+                                relation: relation.to_owned(),
+                            },
+                            predicate: Default::default(),
+                            order: Vec::new(),
+                        },
+                        after.clone(),
+                        128,
+                    )
+                    .await?;
+                for entry in page.entries {
+                    if let Some(edge) = entry.edge {
+                        let ident = EdgeIdentity::from_properties(
+                            relation,
+                            parent_id,
+                            &entry.item.id,
+                            &edge.properties,
+                        );
+                        edges.push((ident, edge.id));
+                    }
+                }
+                if !page.has_more {
+                    break;
+                }
+                after = page.through;
+            }
+            edges.sort_by(|a, b| a.1.cmp(&b.1));
+            self.by_parent_rel.insert(key.clone(), edges);
+        }
+        Ok(self.by_parent_rel.get(&key).map_or(&[], Vec::as_slice))
+    }
+
+    async fn find_matching(
+        &mut self,
+        library: &Library,
+        identity: &EdgeIdentity,
+    ) -> Result<Option<String>, BoxError> {
+        let list = self
+            .load_parent_relation(library, &identity.parent_id, &identity.relation)
+            .await?;
+        Ok(list
+            .iter()
+            .find(|(cand, _)| cand == identity)
+            .map(|(_, edge_id)| edge_id.clone()))
+    }
+
+    fn record_committed(&mut self, identity: EdgeIdentity, edge_id: String) {
+        let key = (identity.parent_id.clone(), identity.relation.clone());
+        if let Some(entries) = self.by_parent_rel.get_mut(&key) {
+            entries.push((identity, edge_id));
+            entries.sort_by(|a, b| a.1.cmp(&b.1));
+        }
+    }
 }
 
 fn parse_batch_size(raw: &str) -> Result<usize, String> {
@@ -232,19 +473,90 @@ fn target_database_url(target: &TargetArgs) -> Result<(String, bool), BoxError> 
     Err("either --target-sqlite or --target-postgres is required".into())
 }
 
-pub async fn resolve_existing_space(sqlite_url: &str) -> Result<Option<String>, BoxError> {
-    let db = Database::connect(sqlite_url).await?;
-    let rows = db
-        .query_all_raw(Statement::from_string(
-            DbBackend::Sqlite,
-            "SELECT workspace_id FROM weft_item_space WHERE app_id = 'trove' ORDER BY workspace_id ASC LIMIT 2",
-        ))
-        .await;
+/// Resolve the unique existing Trove workspace from `weft_item_space` via SeaQuery.
+///
+/// Works on both SQLite and PostgreSQL, propagates all database errors, and fails
+/// closed if multiple workspaces exist without an explicit `--space-id`.
+pub async fn resolve_existing_space(target_url: &str) -> Result<Option<String>, BoxError> {
+    use sea_orm::sea_query::ExprTrait;
+    let db = Database::connect(target_url).await?;
+    let query = Query::select()
+        .column(Alias::new("workspace_id"))
+        .from(Alias::new("weft_item_space"))
+        .and_where(Expr::col(Alias::new("app_id")).eq("trove"))
+        .order_by(Alias::new("workspace_id"), Order::Asc)
+        .to_owned();
+    let result = db.query_all(&query).await;
     let _ = db.close().await;
-    match rows {
-        Ok(list) if !list.is_empty() => Ok(Some(list[0].try_get("", "workspace_id")?)),
-        _ => Ok(None),
+    let rows = result?;
+    let mut ids = Vec::with_capacity(rows.len());
+    for row in rows {
+        ids.push(row.try_get::<String>("", "workspace_id")?);
     }
+    match ids.len() {
+        0 => Ok(None),
+        1 => Ok(Some(ids.into_iter().next().unwrap())),
+        _ => Err(format!(
+            "multiple trove workspaces found in target database ({}); specify --space-id explicitly",
+            ids.join(", ")
+        )
+        .into()),
+    }
+}
+
+async fn resolve_target_space(
+    target_url: &str,
+    explicit_space_id: Option<&str>,
+) -> Result<String, BoxError> {
+    if let Some(explicit) = explicit_space_id {
+        let trimmed = explicit.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err("invalid --space-id value".into());
+        }
+        return Ok(trimmed.to_owned());
+    }
+    Ok(resolve_existing_space(target_url)
+        .await?
+        .unwrap_or_else(|| uuid::Uuid::now_v7().to_string()))
+}
+
+/// Read the authoritative `epoch` of `(app_id='trove', workspace_id=space_id)` via SeaQuery.
+async fn read_target_epoch(target_url: &str, space_id: &str) -> Result<String, BoxError> {
+    use sea_orm::sea_query::ExprTrait;
+    let db = Database::connect(target_url).await?;
+    let query = Query::select()
+        .column(Alias::new("epoch"))
+        .from(Alias::new("weft_item_space"))
+        .and_where(Expr::col(Alias::new("app_id")).eq("trove"))
+        .and_where(Expr::col(Alias::new("workspace_id")).eq(space_id))
+        .to_owned();
+    let result = db.query_one(&query).await;
+    let _ = db.close().await;
+    let row = result?.ok_or_else(|| {
+        format!(
+            "workspace_id={space_id:?} not found in target weft_item_space after initialization"
+        )
+    })?;
+    Ok(row.try_get("", "epoch")?)
+}
+
+async fn has_existing_catalog_items(library: &Library) -> Result<bool, BoxError> {
+    let page = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::All,
+                predicate: ItemFilter {
+                    types: vec![CATALOG_TYPE.into()],
+                    properties: Vec::new(),
+                }
+                .into(),
+                order: Vec::new(),
+            },
+            String::new(),
+            1,
+        )
+        .await?;
+    Ok(!page.entries.is_empty())
 }
 
 fn clamp_title(raw: &str) -> String {
@@ -257,6 +569,357 @@ fn clamp_title(raw: &str) -> String {
         trimmed.to_owned()
     } else {
         trimmed[..trimmed.floor_char_boundary(MAX_ITEM_TITLE_BYTES)].to_owned()
+    }
+}
+
+fn merge_scopes(lhs: &AccountScope, rhs: &AccountScope) -> Result<AccountScope, BoxError> {
+    match (lhs, rhs) {
+        (AccountScope::Shared, other) | (other, AccountScope::Shared) => Ok(other.clone()),
+        (AccountScope::Account(a), AccountScope::Account(b)) if a == b => {
+            Ok(AccountScope::Account(a.clone()))
+        }
+        (AccountScope::Account(a), AccountScope::Account(b)) => {
+            Err(format!("conflicting account scopes: {a:?} vs {b:?}").into())
+        }
+    }
+}
+
+fn canonicalize_entity_external_id(
+    source_provider: &str,
+    external_ns: &str,
+    external_val: &str,
+    explicit_account_scope: Option<&str>,
+) -> Result<(ProviderBinding, AccountScope, ExternalId), BoxError> {
+    let binding = ProviderBinding::from_raw(source_provider)?;
+    let explicit_scope = AccountScope::from_optional(
+        explicit_account_scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    )?;
+    let (resolved_ns, ns_scope) =
+        identity::resolve_namespace_account_scope(&binding.publication_provider, external_ns)?;
+    let effective_scope = merge_scopes(&explicit_scope, &ns_scope)?;
+    if identity::is_local_provider(&binding.slug) && effective_scope != AccountScope::Shared {
+        return Err("local provider entities must not specify an account_scope".into());
+    }
+    let canonical_base =
+        identity::canonical_entity_namespace(&binding.publication_provider, &AccountScope::Shared)?;
+    let canonical_ns = if resolved_ns == canonical_base {
+        identity::canonical_entity_namespace(&binding.publication_provider, &effective_scope)?
+    } else {
+        resolved_ns
+    };
+    identity::validate_authorized_namespace(
+        &binding.publication_provider,
+        &effective_scope,
+        &canonical_ns,
+    )?;
+    let ext = ExternalId {
+        namespace: canonical_ns,
+        value: external_val.to_owned(),
+    };
+    ext.key()?;
+    Ok((binding, effective_scope, ext))
+}
+
+fn is_canonical_uuid(value: &str) -> bool {
+    uuid::Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value)
+}
+
+fn deterministic_local_member_uuid(external_ns: &str, external_val: &str) -> String {
+    let payload = serde_json::to_vec(&(
+        "trove:native-import:local-member:v1",
+        external_ns,
+        external_val,
+    ))
+    .expect("tuple serialization cannot fail");
+    let digest = blake3::hash(&payload);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest.as_bytes()[..16]);
+    // Set RFC 4122 version 5 and variant 1 bits.
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).to_string()
+}
+
+fn resolve_artifact_identity(
+    row: &ArtifactRow,
+    work_meta: &BTreeMap<i64, WorkMeta>,
+    primary_file_hashes: &BTreeMap<i64, String>,
+) -> Result<ResolvedArtifact, BoxError> {
+    let binding = ProviderBinding::from_raw(&row.source_provider)?;
+    let ext_map = parse_ext_map(row.ext_json.as_deref())?;
+
+    enum Class {
+        Platform,
+        SingleFileTarget,
+        Local,
+    }
+    let class = match row
+        .member_class
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some("platform") => {
+            if identity::is_local_provider(&binding.slug) {
+                return Err(format!(
+                    "artifact id={}: local provider must not use member_class='platform'",
+                    row.id
+                )
+                .into());
+            }
+            if row.work_id.is_none() {
+                return Err(format!(
+                    "artifact id={}: member_class='platform' requires a work_id",
+                    row.id
+                )
+                .into());
+            }
+            Class::Platform
+        }
+        Some("single_file_target") => Class::SingleFileTarget,
+        Some("local") => {
+            if !identity::is_local_provider(&binding.slug) {
+                return Err(format!(
+                    "artifact id={}: member_class='local' requires local provider, got '{}'",
+                    row.id, binding.slug
+                )
+                .into());
+            }
+            Class::Local
+        }
+        Some(other) => {
+            return Err(
+                format!("artifact id={}: unsupported member_class '{other}'", row.id).into(),
+            );
+        }
+        None => {
+            if identity::is_local_provider(&binding.slug) {
+                Class::Local
+            } else if row.work_id.is_none() {
+                Class::SingleFileTarget
+            } else {
+                Class::Platform
+            }
+        }
+    };
+
+    match class {
+        Class::Platform => {
+            let wid = row.work_id.ok_or_else(|| {
+                format!("artifact id={} missing work_id for platform member", row.id)
+            })?;
+            let work = work_meta.get(&wid).ok_or_else(|| {
+                format!("artifact id={} references missing work_id={wid}", row.id)
+            })?;
+            if !identity::providers_equivalent(&binding.slug, &work.binding.slug) {
+                return Err(format!(
+                    "artifact id={} provider '{}' conflicts with work id={wid} provider '{}'",
+                    row.id, binding.slug, work.binding.slug
+                )
+                .into());
+            }
+            let (_, media_scope, media_ext) = canonicalize_entity_external_id(
+                &row.source_provider,
+                &row.external_ns,
+                &row.external_val,
+                row.account_scope.as_deref(),
+            )?;
+            let effective_scope = merge_scopes(&work.scope, &media_scope)?;
+            let member = MemberIdentity::platform(
+                &binding.publication_provider,
+                effective_scope.clone(),
+                work.external_id.clone(),
+                media_ext.clone(),
+            );
+            let member_ext = member.external_id()?;
+            Ok(ResolvedArtifact {
+                binding,
+                scope: effective_scope,
+                member_ext,
+                standalone_work_ext: None,
+                local_evidence: None,
+                provider_work_id: Some(work.external_id.value.clone()),
+                provider_file_id: media_ext.value,
+            })
+        }
+        Class::SingleFileTarget => {
+            let explicit_scope = AccountScope::from_optional(
+                row.account_scope
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            )?;
+            let (resolved_ns, ns_scope) = identity::resolve_namespace_account_scope(
+                &binding.publication_provider,
+                &row.external_ns,
+            )?;
+            let mut effective_scope = merge_scopes(&explicit_scope, &ns_scope)?;
+            identity::validate_authorized_namespace(
+                &binding.publication_provider,
+                &effective_scope,
+                &resolved_ns,
+            )?;
+            let work_ext_val = if let Some(wid) = row.work_id {
+                let work = work_meta.get(&wid).ok_or_else(|| {
+                    format!("artifact id={} references missing work_id={wid}", row.id)
+                })?;
+                effective_scope = merge_scopes(&effective_scope, &work.scope)?;
+                Some(work.external_id.value.clone())
+            } else {
+                None
+            };
+            let target = row
+                .single_file_target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(row.external_val.trim())
+                .to_owned();
+            if target.is_empty() {
+                return Err(format!("artifact id={} has empty single_file_target", row.id).into());
+            }
+            let member = MemberIdentity::single_file_target(
+                &binding.publication_provider,
+                effective_scope.clone(),
+                target.clone(),
+            );
+            let member_ext = member.external_id()?;
+            let target_digest = blake3::hash(target.as_bytes()).to_hex().to_string();
+            let standalone_work_ext = if row.work_id.is_none() {
+                Some(ExternalId {
+                    namespace: identity::canonical_entity_namespace(
+                        &binding.publication_provider,
+                        &effective_scope,
+                    )?,
+                    value: target_digest.clone(),
+                })
+            } else {
+                None
+            };
+            Ok(ResolvedArtifact {
+                binding,
+                scope: effective_scope,
+                member_ext,
+                standalone_work_ext,
+                local_evidence: None,
+                provider_work_id: work_ext_val.or(Some(target_digest.clone())),
+                provider_file_id: target_digest,
+            })
+        }
+        Class::Local => {
+            if row
+                .account_scope
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+            {
+                return Err(format!(
+                    "artifact id={}: local unattributed member must not specify an account_scope",
+                    row.id
+                )
+                .into());
+            }
+            let mut evidence: LocalPromotionEvidence = if let Some(raw_ev) = row
+                .promotion_evidence_json
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                serde_json::from_str(raw_ev).map_err(|err| {
+                    format!(
+                        "artifact id={}: invalid promotion_evidence_json: {err}",
+                        row.id
+                    )
+                })?
+            } else {
+                LocalPromotionEvidence::default()
+            };
+            if evidence.source_url.is_none() {
+                evidence.source_url = row
+                    .source_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+            if evidence.origin_host.is_none() {
+                evidence.origin_host =
+                    derive_source_host(row.source_host.as_deref(), row.source_url.as_deref())
+                        .or_else(|| {
+                            ext_map
+                                .as_ref()
+                                .and_then(|m| m.get("origin_host"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        });
+            }
+            if evidence.download_client.is_none() {
+                evidence.download_client = ext_map
+                    .as_ref()
+                    .and_then(|m| m.get("download_client"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+            if evidence.original_name.is_none() {
+                evidence.original_name = row
+                    .original_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+            if evidence.content_hash.is_none() {
+                evidence.content_hash = primary_file_hashes.get(&row.id).cloned();
+            }
+            evidence.validate()?;
+
+            let member_uuid = if let Some(explicit) = row
+                .local_member_uuid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                explicit.to_owned()
+            } else if let Some(stripped) =
+                row.external_val.strip_prefix(identity::LOCAL_MEMBER_PREFIX)
+                && is_canonical_uuid(stripped)
+            {
+                stripped.to_owned()
+            } else if is_canonical_uuid(row.external_val.trim()) {
+                row.external_val.trim().to_owned()
+            } else {
+                deterministic_local_member_uuid(&row.external_ns, &row.external_val)
+            };
+
+            let local = LocalMemberIdentity::from_uuid(member_uuid, evidence.clone())?;
+            let member = MemberIdentity::local(local.clone());
+            let member_ext = member.external_id()?;
+            let standalone_work_ext = if row.work_id.is_none() {
+                Some(local.work_external_id()?)
+            } else {
+                None
+            };
+            let work_ext_val = row
+                .work_id
+                .and_then(|wid| work_meta.get(&wid))
+                .map(|w| w.external_id.value.clone())
+                .or_else(|| standalone_work_ext.as_ref().map(|e| e.value.clone()));
+            Ok(ResolvedArtifact {
+                binding,
+                scope: AccountScope::Shared,
+                member_ext: member_ext.clone(),
+                standalone_work_ext,
+                local_evidence: Some(evidence),
+                provider_work_id: work_ext_val,
+                provider_file_id: member_ext.value,
+            })
+        }
     }
 }
 
@@ -285,6 +948,7 @@ fn parse_aliases(raw: Option<&str>) -> Result<Vec<String>, BoxError> {
     for item in parsed {
         let clean = item.trim();
         if !clean.is_empty() && !clean.contains('\0') && seen.insert(clean.to_owned()) {
+            validate_public_text(clean, "alias")?;
             out.push(clean.to_owned());
         }
     }
@@ -327,20 +991,6 @@ fn derive_source_host(explicit: Option<&str>, url_str: Option<&str>) -> Option<S
     url_str
         .and_then(|u| url::Url::parse(u).ok())
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-}
-
-fn normalize_rel_path(raw: &str) -> Result<String, BoxError> {
-    let trimmed = raw.trim().trim_start_matches('/');
-    let parts: Vec<String> = trimmed
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .map(str::to_owned)
-        .collect();
-    if parts.is_empty() {
-        return Err(format!("empty source relative path: {raw:?}").into());
-    }
-    trove_core::library::views::validate_components(&parts, 256)?;
-    Ok(parts.join("/"))
 }
 
 fn build_published_time_fact(work: &WorkRow, source_key: &str) -> Option<TimeFact> {
@@ -455,6 +1105,7 @@ fn instant_or_day_fact(
 struct ApplyController<'a> {
     library: &'a Library,
     checkpoint_db: Option<DatabaseConnection>,
+    fingerprint_digest: String,
     batch_size: usize,
     checkpoint_every: usize,
     batches_applied: usize,
@@ -468,6 +1119,7 @@ impl<'a> ApplyController<'a> {
     fn new(
         library: &'a Library,
         checkpoint_db: Option<DatabaseConnection>,
+        fingerprint_digest: String,
         batch_size: usize,
         checkpoint_every: usize,
         progress: ProgressEmitter,
@@ -475,6 +1127,7 @@ impl<'a> ApplyController<'a> {
         Self {
             library,
             checkpoint_db,
+            fingerprint_digest,
             batch_size: batch_size.clamp(1, MAX_ITEM_MUTATIONS),
             checkpoint_every,
             batches_applied: 0,
@@ -500,12 +1153,17 @@ impl<'a> ApplyController<'a> {
         batch_keys: &[String],
         mutations: Vec<ItemMutation>,
     ) -> Result<trove_core::library::ItemMutationResult, BoxError> {
+        let mutations_bytes = serde_json::to_vec(&mutations)?;
         let mut hasher = blake3::Hasher::new();
+        hasher.update(self.fingerprint_digest.as_bytes());
+        hasher.update(b"\0");
         hasher.update(phase.as_bytes());
         for key in batch_keys {
             hasher.update(b"\0");
             hasher.update(key.as_bytes());
         }
+        hasher.update(b"\0");
+        hasher.update(&mutations_bytes);
         let batch_items = batch_keys.len() as u64;
         let cmd_id = format!("native-import:{phase}:{}", hasher.finalize().to_hex());
         let receipt = self.library.apply(cmd_id, None, mutations).await?;
@@ -569,7 +1227,7 @@ async fn lookup_existing_by_ext(
 async fn find_existing_work_body(
     library: &Library,
     work_uuid: &str,
-) -> Result<Option<String>, BoxError> {
+) -> Result<Option<(String, String)>, BoxError> {
     let page = library
         .query(
             ItemQuery {
@@ -588,17 +1246,25 @@ async fn find_existing_work_body(
             2,
         )
         .await?;
-    Ok(page.entries.into_iter().next().map(|entry| entry.item.id))
+    Ok(page.entries.into_iter().next().and_then(|entry| {
+        let edge_id = entry.edge?.id;
+        Some((entry.item.id, edge_id))
+    }))
 }
 
-fn build_author_mutation(temp_id: String, row: &AuthorRow) -> Result<ItemMutation, BoxError> {
-    let external_id = ExternalId {
-        namespace: row.external_ns.clone(),
-        value: row.external_val.clone(),
-    };
+fn build_author_mutation(
+    temp_id: String,
+    row: &AuthorRow,
+) -> Result<(ItemMutation, ProviderBinding, ExternalId), BoxError> {
+    let (binding, _, external_id) = canonicalize_entity_external_id(
+        &row.source_provider,
+        &row.external_ns,
+        &row.external_val,
+        row.account_scope.as_deref(),
+    )?;
     let source_key = external_id.key()?;
     let mut properties = ItemProperties::new();
-    properties.insert(SOURCE_PROVIDER.into(), row.source_provider.clone().into());
+    binding.apply_item_properties(&mut properties);
     properties.insert(SOURCE_KEY.into(), source_key.into());
     let aliases = parse_aliases(row.aliases_json.as_deref())?;
     if !aliases.is_empty() {
@@ -610,33 +1276,40 @@ fn build_author_mutation(temp_id: String, row: &AuthorRow) -> Result<ItemMutatio
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        validate_public_url(url, "author source_url")?;
         properties.insert(SOURCE_URL.into(), url.into());
     }
     if let Some(ext) = parse_ext_map(row.ext_json.as_deref())? {
         properties.insert(EXT_PROPERTY.into(), Value::Object(ext));
     }
-    Ok(record_mutation(
+    let title = clamp_title(&row.title);
+    validate_public_text(&title, "author title")?;
+    validate_public_properties(&properties)?;
+    let mutation = record_mutation(
         temp_id,
         Record {
             type_id: PUBLIC_IDENTITY_TYPE.into(),
-            title: clamp_title(&row.title),
-            external_id: Some(external_id),
+            title,
+            external_id: Some(external_id.clone()),
             properties,
         },
-    )?)
+    )?;
+    Ok((mutation, binding, external_id))
 }
 
 fn build_collection_mutation(
     temp_id: String,
     row: &CollectionRow,
-) -> Result<ItemMutation, BoxError> {
-    let external_id = ExternalId {
-        namespace: row.external_ns.clone(),
-        value: row.external_val.clone(),
-    };
+) -> Result<(ItemMutation, ProviderBinding, ExternalId), BoxError> {
+    let (binding, _, external_id) = canonicalize_entity_external_id(
+        &row.source_provider,
+        &row.external_ns,
+        &row.external_val,
+        row.account_scope.as_deref(),
+    )?;
     let source_key = external_id.key()?;
     let mut properties = ItemProperties::new();
-    properties.insert(SOURCE_PROVIDER.into(), row.source_provider.clone().into());
+    binding.apply_item_properties(&mut properties);
     properties.insert(SOURCE_KEY.into(), source_key.into());
     if let Some(url) = row
         .source_url
@@ -644,30 +1317,40 @@ fn build_collection_mutation(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        validate_public_url(url, "collection source_url")?;
         properties.insert(SOURCE_URL.into(), url.into());
     }
     if let Some(ext) = parse_ext_map(row.ext_json.as_deref())? {
         properties.insert(EXT_PROPERTY.into(), Value::Object(ext));
     }
-    Ok(record_mutation(
+    let title = clamp_title(&row.title);
+    validate_public_text(&title, "collection title")?;
+    validate_public_properties(&properties)?;
+    let mutation = record_mutation(
         temp_id,
         Record {
             type_id: COLLECTION_TYPE.into(),
-            title: clamp_title(&row.title),
-            external_id: Some(external_id),
+            title,
+            external_id: Some(external_id.clone()),
             properties,
         },
-    )?)
+    )?;
+    Ok((mutation, binding, external_id))
 }
 
-fn build_tag_mutation(temp_id: String, row: &TagRow) -> Result<ItemMutation, BoxError> {
-    let external_id = ExternalId {
-        namespace: row.external_ns.clone(),
-        value: row.external_val.clone(),
-    };
+fn build_tag_mutation(
+    temp_id: String,
+    row: &TagRow,
+) -> Result<(ItemMutation, ProviderBinding, ExternalId), BoxError> {
+    let (binding, _, external_id) = canonicalize_entity_external_id(
+        &row.source_provider,
+        &row.external_ns,
+        &row.external_val,
+        row.account_scope.as_deref(),
+    )?;
     let source_key = external_id.key()?;
     let mut properties = ItemProperties::new();
-    properties.insert(SOURCE_PROVIDER.into(), row.source_provider.clone().into());
+    binding.apply_item_properties(&mut properties);
     properties.insert(SOURCE_KEY.into(), source_key.into());
     if let Some(translated) = row
         .translated_name
@@ -675,31 +1358,38 @@ fn build_tag_mutation(temp_id: String, row: &TagRow) -> Result<ItemMutation, Box
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.contains('\0') && *s != row.title.trim())
     {
+        validate_public_text(translated, "tag translated_name")?;
         properties.insert(ALIASES_PROPERTY.into(), serde_json::json!([translated]));
     }
     if let Some(ext) = parse_ext_map(row.ext_json.as_deref())? {
         properties.insert(EXT_PROPERTY.into(), Value::Object(ext));
     }
-    Ok(record_mutation(
+    let title = clamp_title(&row.title);
+    validate_public_text(&title, "tag title")?;
+    validate_public_properties(&properties)?;
+    let mutation = record_mutation(
         temp_id,
         Record {
             type_id: TAG_TYPE.into(),
-            title: clamp_title(&row.title),
-            external_id: Some(external_id),
+            title,
+            external_id: Some(external_id.clone()),
             properties,
         },
-    )?)
+    )?;
+    Ok((mutation, binding, external_id))
 }
 
 fn build_work_mutation(
     temp_id: String,
     row: &WorkRow,
     rating100: Option<i64>,
-) -> Result<ItemMutation, BoxError> {
-    let external_id = ExternalId {
-        namespace: row.external_ns.clone(),
-        value: row.external_val.clone(),
-    };
+) -> Result<(ItemMutation, WorkMeta), BoxError> {
+    let (binding, scope, external_id) = canonicalize_entity_external_id(
+        &row.source_provider,
+        &row.external_ns,
+        &row.external_val,
+        row.account_scope.as_deref(),
+    )?;
     let source_key = external_id.key()?;
     let mut times = Vec::new();
     if let Some(published) = build_published_time_fact(row, &source_key) {
@@ -707,18 +1397,22 @@ fn build_work_mutation(
     }
     let mut properties = fact_properties(&Facts {
         source: Some(SourceFacts {
-            provider: Some(row.source_provider.clone()),
+            provider: Some(binding.slug.clone()),
             key: source_key,
         }),
         times,
         ..Facts::default()
     })?;
+    binding.apply_item_properties(&mut properties);
     if let Some(summary) = row
         .summary
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        // Validate FULL summary text before truncating so credentials or signed URLs
+        // past byte 2048 can never slip past truncation.
+        validate_public_text(summary, "work summary")?;
         properties.insert(SUMMARY_PROPERTY.into(), truncate_summary(summary).into());
     }
     if let Some(url) = row
@@ -727,9 +1421,11 @@ fn build_work_mutation(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        validate_public_url(url, "work source_url")?;
         properties.insert(SOURCE_URL.into(), url.into());
     }
     if let Some(host) = derive_source_host(row.source_host.as_deref(), row.source_url.as_deref()) {
+        validate_public_text(&host, "work source_host")?;
         properties.insert(SOURCE_HOST.into(), host.into());
     }
     if let Some(rating) = rating100 {
@@ -738,12 +1434,80 @@ fn build_work_mutation(
     if let Some(ext) = parse_ext_map(row.ext_json.as_deref())? {
         properties.insert(EXT_PROPERTY.into(), Value::Object(ext));
     }
+    let title = clamp_title(&row.title);
+    validate_public_text(&title, "work title")?;
+    validate_public_properties(&properties)?;
+    let mutation = record_mutation(
+        temp_id,
+        Record {
+            type_id: WORK_TYPE.into(),
+            title: title.clone(),
+            external_id: Some(external_id.clone()),
+            properties,
+        },
+    )?;
+    Ok((
+        mutation,
+        WorkMeta {
+            binding,
+            scope,
+            external_id,
+            title,
+        },
+    ))
+}
+
+fn build_standalone_work_mutation(
+    temp_id: String,
+    row: &ArtifactRow,
+    resolved: &ResolvedArtifact,
+    work_ext: &ExternalId,
+) -> Result<ItemMutation, BoxError> {
+    let work_key = work_ext.key()?;
+    let mut properties = fact_properties(&Facts {
+        source: Some(SourceFacts {
+            provider: Some(resolved.binding.slug.clone()),
+            key: work_key,
+        }),
+        ..Facts::default()
+    })?;
+    resolved.binding.apply_item_properties(&mut properties);
+    if let Some(url) = resolved
+        .local_evidence
+        .as_ref()
+        .and_then(|e| e.source_url.as_deref())
+        .or_else(|| {
+            row.source_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+    {
+        validate_public_url(url, "standalone work source_url")?;
+        properties.insert(SOURCE_URL.into(), url.into());
+    }
+    if let Some(host) = resolved
+        .local_evidence
+        .as_ref()
+        .and_then(|e| e.origin_host.as_deref())
+        .map(str::to_owned)
+        .or_else(|| derive_source_host(row.source_host.as_deref(), row.source_url.as_deref()))
+    {
+        validate_public_text(&host, "standalone work source_host")?;
+        properties.insert(SOURCE_HOST.into(), host.into());
+    }
+    if let Some(rating) = row.rating100 {
+        properties.insert(RATING100.into(), rating.into());
+    }
+    let title = clamp_title(&row.title);
+    validate_public_text(&title, "standalone work title")?;
+    validate_public_properties(&properties)?;
     Ok(record_mutation(
         temp_id,
         Record {
             type_id: WORK_TYPE.into(),
-            title: clamp_title(&row.title),
-            external_id: Some(external_id),
+            title,
+            external_id: Some(work_ext.clone()),
             properties,
         },
     )?)
@@ -752,14 +1516,10 @@ fn build_work_mutation(
 fn build_artifact_mutation(
     temp_id: String,
     row: &ArtifactRow,
-    work_external_val: Option<&str>,
+    resolved: &ResolvedArtifact,
     primary_rel_path: Option<&str>,
 ) -> Result<ItemMutation, BoxError> {
-    let external_id = ExternalId {
-        namespace: row.external_ns.clone(),
-        value: row.external_val.clone(),
-    };
-    let source_key = external_id.key()?;
+    let source_key = resolved.member_ext.key()?;
     let first_ms = row.first_import_ms.or(row.latest_import_ms);
     let latest_ms = row.latest_import_ms.or(row.first_import_ms);
     let mut times = Vec::new();
@@ -788,9 +1548,10 @@ fn build_artifact_mutation(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| clamp_title(&row.title));
+    validate_public_text(&original_name, "artifact original_name")?;
     let mut properties = fact_properties(&Facts {
         source: Some(SourceFacts {
-            provider: Some(row.source_provider.clone()),
+            provider: Some(resolved.binding.slug.clone()),
             key: source_key,
         }),
         times,
@@ -808,8 +1569,8 @@ fn build_artifact_mutation(
         }),
         presentation: Some(PresentationFacts {
             original_name: Some(original_name),
-            provider_work_id: work_external_val.map(str::to_owned),
-            provider_file_id: Some(row.external_val.clone()),
+            provider_work_id: resolved.provider_work_id.clone(),
+            provider_file_id: Some(resolved.provider_file_id.clone()),
             source_relative_path: primary_rel_path.map(str::to_owned),
             collection: row
                 .collection_name
@@ -817,11 +1578,12 @@ fn build_artifact_mutation(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
-            binding_key: Some(row.external_val.clone()),
+            binding_key: Some(resolved.member_ext.value.clone()),
             ..PresentationFacts::default()
         }),
         ..Facts::default()
     })?;
+    resolved.binding.apply_item_properties(&mut properties);
     if let Some(w) = row.width {
         properties.insert(WIDTH.into(), w.into());
     }
@@ -837,47 +1599,89 @@ fn build_artifact_mutation(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        validate_public_url(url, "artifact source_url")?;
         properties.insert(SOURCE_URL.into(), url.into());
     }
     if let Some(host) = derive_source_host(row.source_host.as_deref(), row.source_url.as_deref()) {
+        validate_public_text(&host, "artifact source_host")?;
         properties.insert(SOURCE_HOST.into(), host.into());
     }
     if let Some(rating) = row.rating100 {
         properties.insert(RATING100.into(), rating.into());
     }
-    if let Some(ext) = parse_ext_map(row.ext_json.as_deref())? {
-        properties.insert(EXT_PROPERTY.into(), Value::Object(ext));
+    let mut ext_map = parse_ext_map(row.ext_json.as_deref())?.unwrap_or_default();
+    if let Some(evidence) = &resolved.local_evidence {
+        if let Some(client) = &evidence.download_client {
+            ext_map
+                .entry("download_client".to_owned())
+                .or_insert_with(|| Value::String(client.clone()));
+        }
+        if let Some(host) = &evidence.origin_host {
+            ext_map
+                .entry("origin_host".to_owned())
+                .or_insert_with(|| Value::String(host.clone()));
+        }
+        if let Some(hash) = &evidence.content_hash {
+            ext_map
+                .entry("promotion_content_hash".to_owned())
+                .or_insert_with(|| Value::String(hash.clone()));
+        }
     }
+    if !ext_map.is_empty() {
+        validate_ext(&ext_map)?;
+        properties.insert(EXT_PROPERTY.into(), Value::Object(ext_map));
+    }
+    let title = clamp_title(&row.title);
+    validate_public_text(&title, "artifact title")?;
+    validate_public_properties(&properties)?;
     Ok(record_mutation(
         temp_id,
         Record {
             type_id: ARTIFACT_TYPE.into(),
-            title: clamp_title(&row.title),
-            external_id: Some(external_id),
+            title,
+            external_id: Some(resolved.member_ext.clone()),
             properties,
         },
     )?)
 }
 
+fn build_has_artifact_properties(binding: &ProviderBinding) -> Result<ItemProperties, BoxError> {
+    let mut props = ItemProperties::new();
+    props.insert(
+        SOURCE_PROPERTY.into(),
+        binding.publication_provider.clone().into(),
+    );
+    props.insert(CONFIRMED_PROPERTY.into(), true.into());
+    props.insert(SOURCE_PROVIDER.into(), binding.slug.clone().into());
+    validate_edge_properties(WORK_ARTIFACT_RELATION, &props)?;
+    Ok(props)
+}
+
 struct FileLinkContext<'a> {
     artifact: &'a ArtifactRow,
+    resolved: &'a ResolvedArtifact,
     artifact_uuid: &'a str,
     work_uuid: &'a str,
-    work_external_val: Option<&'a str>,
     primary_rel_path: Option<&'a str>,
 }
 
-fn build_file_and_representation(
+struct PreparedFileAndRep {
+    create_file: ItemMutation,
+    rep_name: String,
+    rep_props: ItemProperties,
+    file_external_id: ExternalId,
+    blake3_hex: String,
+    size: u64,
+    variant_key: String,
+}
+
+fn prepare_file_and_representation(
     file_temp: String,
-    edge_temp: String,
     file: &FileRow,
     ctx: &FileLinkContext<'_>,
-) -> Result<(ItemMutation, ItemMutation, ExternalId), BoxError> {
+) -> Result<PreparedFileAndRep, BoxError> {
     let artifact = ctx.artifact;
-    let artifact_uuid = ctx.artifact_uuid;
-    let work_uuid = ctx.work_uuid;
-    let work_external_val = ctx.work_external_val;
-    let primary_rel_path = ctx.primary_rel_path;
+    let resolved = ctx.resolved;
     let size = u64::try_from(file.size_bytes)
         .map_err(|_| format!("negative size_bytes on file id={}", file.id))?;
     let blake3_hex = file.blake3_hex.trim().to_ascii_lowercase();
@@ -905,19 +1709,16 @@ fn build_file_and_representation(
         .filter(|s| !s.is_empty())
         .map(clamp_title)
         .unwrap_or_else(|| clamp_title(&artifact.title));
+    validate_public_text(&original_name, "file title")?;
 
-    let file_external_id = ExternalId {
-        namespace: format!("file:{}", artifact.source_provider),
-        value: format!("{}:{variant_key}", artifact.external_val),
-    };
+    // Claim File strictly by authoritative `(member_external_id, variant_key)`.
+    let file_identity = FileIdentity::new(resolved.member_ext.clone(), variant_key.clone())?;
+    let file_external_id = file_identity.external_id()?;
     let file_ext_key = file_external_id.key()?;
 
     let mut file_props = ItemProperties::new();
     file_props.insert(EXTERNAL_ID_PROPERTY.into(), file_ext_key.clone().into());
-    file_props.insert(
-        SOURCE_PROVIDER.into(),
-        artifact.source_provider.clone().into(),
-    );
+    resolved.binding.apply_item_properties(&mut file_props);
     file_props.insert(SOURCE_KEY.into(), file_ext_key.clone().into());
     file_props.insert(VARIANT_KEY.into(), variant_key.clone().into());
     if let Some(w) = file.width.or(artifact.width) {
@@ -945,22 +1746,26 @@ fn build_file_and_representation(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        && let Ok(parsed) = serde_json::from_str::<Value>(raw_hashes)
     {
+        let parsed: Value = serde_json::from_str(raw_hashes)
+            .map_err(|err| format!("invalid source_hashes_json on file id={}: {err}", file.id))?;
         ext_map.entry("source_hashes".to_owned()).or_insert(parsed);
     }
-    if !ext_map.is_empty() && validate_ext(&ext_map).is_ok() {
+    if !ext_map.is_empty() {
+        validate_ext(&ext_map)?;
         file_props.insert(EXT_PROPERTY.into(), Value::Object(ext_map));
     }
+    validate_public_properties(&file_props)?;
 
+    // Keep `trove:file` item type tag on File items; NEVER emit Work -> File relation edges.
     let create_file = ItemMutation::Create {
-        temp_id: file_temp.clone(),
+        temp_id: file_temp,
         kind: ItemContentKind::File,
         types: vec![CATALOG_TYPE.into(), FILE_TYPE.into()],
         title: original_name.clone(),
         properties: file_props,
         file: Some(ItemFile {
-            hash: blake3_hex,
+            hash: blake3_hex.clone(),
             size,
             media_type: media_mime.clone(),
         }),
@@ -979,7 +1784,7 @@ fn build_file_and_representation(
     }
     let mut rep_props = fact_properties(&Facts {
         source: Some(SourceFacts {
-            provider: Some(artifact.source_provider.clone()),
+            provider: Some(resolved.binding.slug.clone()),
             key: file_ext_key,
         }),
         times: rep_times,
@@ -987,32 +1792,32 @@ fn build_file_and_representation(
             kind: parse_media_kind(&artifact.media_kind),
             mime: Some(media_mime),
             role: parse_media_role(&file.media_role),
-            display_unit_ref: Some(work_uuid.to_owned()),
+            display_unit_ref: Some(ctx.work_uuid.to_owned()),
             page_ordinal: artifact.page_ordinal,
         }),
         presentation: Some(PresentationFacts {
             original_name: Some(original_name.clone()),
-            provider_work_id: work_external_val.map(str::to_owned),
-            provider_file_id: Some(artifact.external_val.clone()),
-            source_relative_path: primary_rel_path.map(str::to_owned),
+            provider_work_id: resolved.provider_work_id.clone(),
+            provider_file_id: Some(resolved.provider_file_id.clone()),
+            source_relative_path: ctx.primary_rel_path.map(str::to_owned),
             collection: artifact
                 .collection_name
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
-            work_ref: Some(work_uuid.to_owned()),
-            artifact_ref: Some(artifact_uuid.to_owned()),
-            binding_key: Some(format!("{}:{variant_key}", artifact.external_val)),
+            work_ref: Some(ctx.work_uuid.to_owned()),
+            artifact_ref: Some(ctx.artifact_uuid.to_owned()),
+            binding_key: Some(resolved.member_ext.value.clone()),
             ..PresentationFacts::default()
         }),
         ..Facts::default()
     })?;
-    rep_props.insert(VARIANT_KEY.into(), variant_key.into());
+    rep_props.insert(VARIANT_KEY.into(), variant_key.clone().into());
     rep_props.insert(IS_PREFERRED.into(), file.is_preferred.into());
     rep_props.insert(
         SOURCE_PROPERTY.into(),
-        artifact.source_provider.clone().into(),
+        resolved.binding.publication_provider.clone().into(),
     );
     rep_props.insert(CONFIRMED_PROPERTY.into(), true.into());
     if let Some(w) = file.width {
@@ -1024,69 +1829,81 @@ fn build_file_and_representation(
     if let Some(d) = file.duration_ms {
         rep_props.insert(DURATION_MS.into(), d.into());
     }
+    validate_edge_properties(ARTIFACT_FILE_RELATION, &rep_props)?;
 
-    let link_rep = ItemMutation::Link {
-        temp_id: edge_temp,
-        parent: ItemRef::Id(artifact_uuid.to_owned()),
-        child: ItemRef::Temp(file_temp),
-        relation: ARTIFACT_FILE_RELATION.into(),
-        types: Vec::new(),
-        name: original_name,
-        properties: rep_props,
-        order: ItemOrderTarget::End,
-    };
-
-    Ok((create_file, link_rep, file_external_id))
+    Ok(PreparedFileAndRep {
+        create_file,
+        rep_name: original_name,
+        rep_props,
+        file_external_id,
+        blake3_hex,
+        size,
+        variant_key,
+    })
 }
 
-fn build_source_location_mutations(
+fn prepare_source_location(
     loc_temp: String,
-    edge_temp: String,
     row: &SourceLocationRow,
-    artifact_uuid: &str,
-) -> Result<(ItemMutation, ItemMutation, ExternalId), BoxError> {
-    let rel_path = normalize_rel_path(&row.rel_path)?;
-    let parent_dir = source_parent_dir(&rel_path);
-    let dir_components = source_directory_components(&rel_path);
-    let basename = rel_path.rsplit('/').next().unwrap_or(&rel_path).to_owned();
-    let external_id = ExternalId {
-        namespace: row.external_ns.clone(),
-        value: row.external_val.clone(),
+    artifact_resolved: &ResolvedArtifact,
+) -> Result<(ItemMutation, ItemProperties, ExternalId), BoxError> {
+    let loc_binding = ProviderBinding::from_raw(&row.source_provider)?;
+    let explicit_scope = AccountScope::from_optional(
+        row.account_scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    )?;
+    let (_, ns_scope) = identity::resolve_namespace_account_scope(
+        &loc_binding.publication_provider,
+        &row.external_ns,
+    )?;
+    let row_scope = merge_scopes(&explicit_scope, &ns_scope)?;
+    let effective_scope = merge_scopes(&artifact_resolved.scope, &row_scope)?;
+    let root_id = if row.root_id.trim().is_empty() {
+        loc_binding.slug.as_str()
+    } else {
+        identity::validate_source_root_id(row.root_id.trim())?
     };
+    let normalized = identity::normalize_source_rel_path(&row.rel_path)?;
+    let loc_identity = SourceLocationIdentity::new(effective_scope, root_id, &normalized.rel_path)?;
+    let external_id = loc_identity.external_id()?;
     let source_key = external_id.key()?;
+
     let mut properties = ItemProperties::new();
-    properties.insert(SOURCE_PROVIDER.into(), row.source_provider.clone().into());
+    properties.insert(SOURCE_PROVIDER.into(), loc_binding.slug.clone().into());
     properties.insert(SOURCE_KEY.into(), source_key.into());
-    if !row.root_id.trim().is_empty() {
-        properties.insert(SOURCE_ROOT_ID.into(), row.root_id.trim().into());
-    }
-    properties.insert(SOURCE_PARENT_DIR.into(), parent_dir.into());
-    properties.insert(SOURCE_REL_PATH.into(), rel_path.into());
+    properties.insert(SOURCE_ROOT_ID.into(), root_id.into());
+    properties.insert(SOURCE_PARENT_DIR.into(), normalized.parent_dir.into());
+    properties.insert(SOURCE_REL_PATH.into(), normalized.rel_path.into());
     properties.insert(
         SOURCE_DIR_COMPONENTS.into(),
-        serde_json::to_value(dir_components)?,
+        serde_json::to_value(normalized.dir_components)?,
     );
+    let title = clamp_title(&normalized.leaf);
+    validate_public_text(&title, "source_location title")?;
+    validate_public_properties(&properties)?;
 
     let create_loc = record_mutation(
-        loc_temp.clone(),
+        loc_temp,
         Record {
             type_id: SOURCE_LOCATION_TYPE.into(),
-            title: clamp_title(&basename),
+            title,
             external_id: Some(external_id.clone()),
             properties,
         },
     )?;
-    let link_loc = ItemMutation::Link {
-        temp_id: edge_temp,
-        parent: ItemRef::Id(artifact_uuid.to_owned()),
-        child: ItemRef::Temp(loc_temp),
-        relation: LOCATED_AT_RELATION.into(),
-        types: Vec::new(),
-        name: String::new(),
-        properties: ItemProperties::new(),
-        order: ItemOrderTarget::End,
-    };
-    Ok((create_loc, link_loc, external_id))
+
+    let mut edge_props = ItemProperties::new();
+    edge_props.insert(
+        SOURCE_PROPERTY.into(),
+        loc_binding.publication_provider.into(),
+    );
+    edge_props.insert(CONFIRMED_PROPERTY.into(), true.into());
+    edge_props.insert(SOURCE_PROVIDER.into(), loc_binding.slug.into());
+    validate_edge_properties(LOCATED_AT_RELATION, &edge_props)?;
+
+    Ok((create_loc, edge_props, external_id))
 }
 
 fn find_cas_source_file(roots: &[PathBuf], blake3_hex: &str) -> Option<PathBuf> {
@@ -1183,7 +2000,6 @@ async fn adopt_and_register_cas(
                                 break;
                             };
                             let size = *size;
-                            // Fast O(1) check: manifest + object presence & exact byte length (no full re-hash/fsync).
                             if store_for_adopt
                                 .open_reader(hash)
                                 .is_ok_and(|reader| reader.manifest().size == size)
@@ -1376,6 +2192,7 @@ async fn write_work_body_text(
     body_item_id: &str,
     text: &str,
 ) -> Result<(), BoxError> {
+    validate_public_text(text, "work body")?;
     let key = ItemBodyKey {
         space: space.clone(),
         item_id: body_item_id.to_owned(),
@@ -1463,30 +2280,30 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
         init_result?;
     }
 
-    let space_id = if let Some(explicit) = args.space_id.clone() {
-        explicit
-    } else if is_sqlite {
-        resolve_existing_space(&target_url)
-            .await?
-            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string())
-    } else {
-        uuid::Uuid::now_v7().to_string()
-    };
+    let space_id = resolve_target_space(&target_url, args.space_id.as_deref()).await?;
 
     let owner = Owner::open_existing(&target_url).await?;
     let client = Client::direct(owner.clone());
     let library = Library::local(owner.clone(), &space_id);
     library.catalog().initialize().await?;
 
-    let initial_state = library.state().await?;
-    let probe_existing = initial_state.item_count > 100;
+    let target_epoch = read_target_epoch(&target_url, &space_id).await?;
+    let probe_existing = has_existing_catalog_items(&library).await?;
+
+    let bundle_path_for_hash = args.bundle.clone();
+    let bundle_sha256 = tokio::task::spawn_blocking(move || sha256_file(&bundle_path_for_hash))
+        .await
+        .map_err(|err| format!("bundle sha256 join error: {err}"))??;
 
     let bundle = Bundle::open(&args.bundle).await?;
     let provider_specs = bundle.provider_specs().await?;
-    let provider_map: BTreeMap<String, ProviderViewSpec> = provider_specs
-        .iter()
-        .map(|spec| (spec.id.clone(), spec.clone()))
-        .collect();
+    let mut provider_map: BTreeMap<String, ProviderViewSpec> = BTreeMap::new();
+    for spec in &provider_specs {
+        if let Ok(slug) = identity::canonical_provider_slug(&spec.id) {
+            provider_map.insert(slug, spec.clone());
+        }
+        provider_map.insert(spec.id.clone(), spec.clone());
+    }
 
     let mut counts = TableCounts {
         provider_specs: provider_specs.len(),
@@ -1513,6 +2330,7 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
             batches_applied: 0,
             wal_checkpoints: 0,
             counts,
+            unclassified_relations: Vec::new(),
             cas: CasStats::default(),
             views,
             timings,
@@ -1522,11 +2340,17 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
         return Ok(report);
     }
 
+    let fingerprint = ResumeFingerprint {
+        bundle_sha256,
+        transform_version: TRANSFORM_VERSION.to_owned(),
+        target_epoch,
+        space_id: space_id.clone(),
+    };
     let state_path = args
         .state_db
         .clone()
         .unwrap_or_else(|| default_state_db_path(&args.bundle));
-    let mut state = ImportState::open(Some(&state_path), &space_id).await?;
+    let mut state = ImportState::open(Some(&state_path), &fingerprint).await?;
 
     let checkpoint_db = if is_sqlite && args.checkpoint_every > 0 {
         let db = Database::connect(&target_url).await?;
@@ -1544,11 +2368,13 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     let mut apply = ApplyController::new(
         &library,
         checkpoint_db,
+        fingerprint.digest_hex(),
         args.batch_size,
         args.checkpoint_every,
         progress.clone(),
     );
     let max_cmd_bytes = MAX_ITEM_COMMAND_BYTES * 3 / 4;
+    let mut edge_cache = ExistingEdgeCache::new();
 
     // 1. authors (ORDER BY source_provider, external_val, id)
     progress.emit_transition(
@@ -1560,8 +2386,10 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     );
     let phase_start = Instant::now();
     let authors = bundle.authors().await?;
+    let mut author_bindings: BTreeMap<i64, ProviderBinding> = BTreeMap::new();
     Box::pin(import_authors(
         &authors,
+        &mut author_bindings,
         &mut state,
         &mut apply,
         &mut counts,
@@ -1581,8 +2409,10 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     );
     let phase_start = Instant::now();
     let collections = bundle.collections().await?;
+    let mut collection_bindings: BTreeMap<i64, ProviderBinding> = BTreeMap::new();
     Box::pin(import_collections(
         &collections,
+        &mut collection_bindings,
         &mut state,
         &mut apply,
         &mut counts,
@@ -1602,8 +2432,10 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     );
     let phase_start = Instant::now();
     let tags = bundle.tags().await?;
+    let mut tag_bindings: BTreeMap<i64, ProviderBinding> = BTreeMap::new();
     Box::pin(import_tags(
         &tags,
+        &mut tag_bindings,
         &mut state,
         &mut apply,
         &mut counts,
@@ -1624,20 +2456,11 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     let phase_start = Instant::now();
     let works = bundle.works().await?;
     let work_ratings = bundle.work_max_ratings().await?;
-    let mut work_meta: BTreeMap<i64, (String, String, String)> = BTreeMap::new();
-    for w in &works {
-        work_meta.insert(
-            w.id,
-            (
-                w.source_provider.clone(),
-                w.external_val.clone(),
-                clamp_title(&w.title),
-            ),
-        );
-    }
+    let mut work_meta: BTreeMap<i64, WorkMeta> = BTreeMap::new();
     Box::pin(import_works(
         &works,
         &work_ratings,
+        &mut work_meta,
         &mut state,
         &mut apply,
         &mut counts,
@@ -1670,6 +2493,21 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     .await?;
     timings.work_bodies_ms = elapsed_ms(phase_start);
 
+    // Pre-read files so primary blob hashes are available as non-secret LocalPromotionEvidence
+    // and as proxy-bridge evidence during `related_to` classification.
+    let files = bundle.files().await?;
+    let mut primary_file_hashes: BTreeMap<i64, String> = BTreeMap::new();
+    for file in &files {
+        let hash = file.blake3_hex.trim().to_ascii_lowercase();
+        if is_valid_cas_hash(&hash) {
+            if file.is_preferred {
+                primary_file_hashes.insert(file.artifact_id, hash);
+            } else {
+                primary_file_hashes.entry(file.artifact_id).or_insert(hash);
+            }
+        }
+    }
+
     // 6. artifacts (ORDER BY source_provider, COALESCE(import_day, ''), external_val, id) + trove:has_artifact
     progress.emit_transition(
         "artifacts",
@@ -1683,14 +2521,18 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     let primary_locations = bundle.primary_location_by_artifact().await?;
     let mut normalized_primary_locations = BTreeMap::new();
     for (aid, raw_rel) in &primary_locations {
-        if let Ok(rel) = normalize_rel_path(raw_rel) {
-            normalized_primary_locations.insert(*aid, rel);
+        if let Ok(normalized) = identity::normalize_source_rel_path(raw_rel) {
+            normalized_primary_locations.insert(*aid, normalized.rel_path);
         }
     }
+    let mut resolved_artifacts: BTreeMap<i64, ResolvedArtifact> = BTreeMap::new();
     Box::pin(import_artifacts(
         &artifacts,
         &work_meta,
+        &primary_file_hashes,
         &normalized_primary_locations,
+        &mut resolved_artifacts,
+        &mut edge_cache,
         &mut state,
         &mut apply,
         &mut counts,
@@ -1709,14 +2551,14 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
         None,
     );
     let phase_start = Instant::now();
-    let files = bundle.files().await?;
     let artifact_by_id: BTreeMap<i64, &ArtifactRow> =
         artifacts.iter().map(|row| (row.id, row)).collect();
     let imported_file_blobs = Box::pin(import_files(
         &files,
         &artifact_by_id,
-        &work_meta,
+        &resolved_artifacts,
         &normalized_primary_locations,
+        &mut edge_cache,
         &mut state,
         &mut apply,
         &mut counts,
@@ -1738,6 +2580,8 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     let locations = bundle.source_locations().await?;
     Box::pin(import_source_locations(
         &locations,
+        &resolved_artifacts,
+        &mut edge_cache,
         &mut state,
         &mut apply,
         &mut counts,
@@ -1757,13 +2601,24 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     );
     let phase_start = Instant::now();
     let edges = bundle.edges().await?;
-    Box::pin(import_edges(
+    let edge_ctx = EdgeImportContext {
+        work_meta: &work_meta,
+        artifact_by_id: &artifact_by_id,
+        resolved_artifacts: &resolved_artifacts,
+        primary_file_hashes: &primary_file_hashes,
+        author_bindings: &author_bindings,
+        collection_bindings: &collection_bindings,
+        tag_bindings: &tag_bindings,
+        provider_map: &provider_map,
+    };
+    let unclassified_relations = Box::pin(import_edges(
         &edges,
-        &work_meta,
-        &provider_map,
+        &edge_ctx,
+        &mut edge_cache,
         &mut state,
         &mut apply,
         &mut counts,
+        probe_existing,
         max_cmd_bytes,
     ))
     .await?;
@@ -1851,6 +2706,7 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
         batches_applied,
         wal_checkpoints,
         counts,
+        unclassified_relations,
         cas,
         views,
         timings,
@@ -1862,6 +2718,7 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
 
 async fn import_authors(
     authors: &[AuthorRow],
+    author_bindings: &mut BTreeMap<i64, ProviderBinding>,
     state: &mut ImportState,
     apply: &mut ApplyController<'_>,
     counts: &mut TableCounts,
@@ -1873,27 +2730,23 @@ async fn import_authors(
     let mut keys = Vec::new();
     let mut est_bytes = 0usize;
     for row in authors {
+        let temp_id = format!("author-{}", row.id);
+        let (m, binding, ext) = build_author_mutation(temp_id.clone(), row)?;
+        author_bindings.insert(row.id, binding);
         if state.get_item("authors", row.id).is_some() {
             counts.skipped_existing += 1;
             continue;
         }
-        if probe_existing {
-            let ext = ExternalId {
-                namespace: row.external_ns.clone(),
-                value: row.external_val.clone(),
-            };
-            if let Some(existing_id) =
+        if probe_existing
+            && let Some(existing_id) =
                 lookup_existing_by_ext(apply.library, Some(AUTHOR_TYPE), &ext).await?
-            {
-                state
-                    .record_items(&[("authors".into(), row.id, existing_id)])
-                    .await?;
-                counts.skipped_existing += 1;
-                continue;
-            }
+        {
+            state
+                .record_items(&[("authors".into(), row.id, existing_id)])
+                .await?;
+            counts.skipped_existing += 1;
+            continue;
         }
-        let temp_id = format!("author-{}", row.id);
-        let m = build_author_mutation(temp_id.clone(), row)?;
         let m_bytes = estimated_mutation_bytes(&m);
         if !mutations.is_empty()
             && (mutations.len() >= apply.batch_size || est_bytes + m_bytes > max_cmd_bytes)
@@ -1910,10 +2763,7 @@ async fn import_authors(
             est_bytes = 0;
         }
         est_bytes += m_bytes;
-        keys.push(format!(
-            "{}:{}:{}",
-            row.id, row.external_ns, row.external_val
-        ));
+        keys.push(format!("{}:{}:{}", row.id, ext.namespace, ext.value));
         pending.push((row.id, temp_id));
         mutations.push(m);
     }
@@ -1931,6 +2781,7 @@ async fn import_authors(
 
 async fn import_collections(
     collections: &[CollectionRow],
+    collection_bindings: &mut BTreeMap<i64, ProviderBinding>,
     state: &mut ImportState,
     apply: &mut ApplyController<'_>,
     counts: &mut TableCounts,
@@ -1942,27 +2793,23 @@ async fn import_collections(
     let mut keys = Vec::new();
     let mut est_bytes = 0usize;
     for row in collections {
+        let temp_id = format!("collection-{}", row.id);
+        let (m, binding, ext) = build_collection_mutation(temp_id.clone(), row)?;
+        collection_bindings.insert(row.id, binding);
         if state.get_item("collections", row.id).is_some() {
             counts.skipped_existing += 1;
             continue;
         }
-        if probe_existing {
-            let ext = ExternalId {
-                namespace: row.external_ns.clone(),
-                value: row.external_val.clone(),
-            };
-            if let Some(existing_id) =
+        if probe_existing
+            && let Some(existing_id) =
                 lookup_existing_by_ext(apply.library, Some(COLLECTION_TYPE), &ext).await?
-            {
-                state
-                    .record_items(&[("collections".into(), row.id, existing_id)])
-                    .await?;
-                counts.skipped_existing += 1;
-                continue;
-            }
+        {
+            state
+                .record_items(&[("collections".into(), row.id, existing_id)])
+                .await?;
+            counts.skipped_existing += 1;
+            continue;
         }
-        let temp_id = format!("collection-{}", row.id);
-        let m = build_collection_mutation(temp_id.clone(), row)?;
         let m_bytes = estimated_mutation_bytes(&m);
         if !mutations.is_empty()
             && (mutations.len() >= apply.batch_size || est_bytes + m_bytes > max_cmd_bytes)
@@ -1985,10 +2832,7 @@ async fn import_collections(
             est_bytes = 0;
         }
         est_bytes += m_bytes;
-        keys.push(format!(
-            "{}:{}:{}",
-            row.id, row.external_ns, row.external_val
-        ));
+        keys.push(format!("{}:{}:{}", row.id, ext.namespace, ext.value));
         pending.push((row.id, temp_id));
         mutations.push(m);
     }
@@ -2012,6 +2856,7 @@ async fn import_collections(
 
 async fn import_tags(
     tags: &[TagRow],
+    tag_bindings: &mut BTreeMap<i64, ProviderBinding>,
     state: &mut ImportState,
     apply: &mut ApplyController<'_>,
     counts: &mut TableCounts,
@@ -2023,27 +2868,23 @@ async fn import_tags(
     let mut keys = Vec::new();
     let mut est_bytes = 0usize;
     for row in tags {
+        let temp_id = format!("tag-{}", row.id);
+        let (m, binding, ext) = build_tag_mutation(temp_id.clone(), row)?;
+        tag_bindings.insert(row.id, binding);
         if state.get_item("tags", row.id).is_some() {
             counts.skipped_existing += 1;
             continue;
         }
-        if probe_existing {
-            let ext = ExternalId {
-                namespace: row.external_ns.clone(),
-                value: row.external_val.clone(),
-            };
-            if let Some(existing_id) =
+        if probe_existing
+            && let Some(existing_id) =
                 lookup_existing_by_ext(apply.library, Some(TAG_TYPE), &ext).await?
-            {
-                state
-                    .record_items(&[("tags".into(), row.id, existing_id)])
-                    .await?;
-                counts.skipped_existing += 1;
-                continue;
-            }
+        {
+            state
+                .record_items(&[("tags".into(), row.id, existing_id)])
+                .await?;
+            counts.skipped_existing += 1;
+            continue;
         }
-        let temp_id = format!("tag-{}", row.id);
-        let m = build_tag_mutation(temp_id.clone(), row)?;
         let m_bytes = estimated_mutation_bytes(&m);
         if !mutations.is_empty()
             && (mutations.len() >= apply.batch_size || est_bytes + m_bytes > max_cmd_bytes)
@@ -2060,10 +2901,7 @@ async fn import_tags(
             est_bytes = 0;
         }
         est_bytes += m_bytes;
-        keys.push(format!(
-            "{}:{}:{}",
-            row.id, row.external_ns, row.external_val
-        ));
+        keys.push(format!("{}:{}:{}", row.id, ext.namespace, ext.value));
         pending.push((row.id, temp_id));
         mutations.push(m);
     }
@@ -2079,9 +2917,11 @@ async fn import_tags(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn import_works(
     works: &[WorkRow],
     work_ratings: &BTreeMap<i64, i64>,
+    work_meta: &mut BTreeMap<i64, WorkMeta>,
     state: &mut ImportState,
     apply: &mut ApplyController<'_>,
     counts: &mut TableCounts,
@@ -2093,27 +2933,25 @@ async fn import_works(
     let mut keys = Vec::new();
     let mut est_bytes = 0usize;
     for row in works {
+        let temp_id = format!("work-{}", row.id);
+        let (m, meta) =
+            build_work_mutation(temp_id.clone(), row, work_ratings.get(&row.id).copied())?;
+        let ext = meta.external_id.clone();
+        work_meta.insert(row.id, meta);
         if state.get_item("works", row.id).is_some() {
             counts.skipped_existing += 1;
             continue;
         }
-        if probe_existing {
-            let ext = ExternalId {
-                namespace: row.external_ns.clone(),
-                value: row.external_val.clone(),
-            };
-            if let Some(existing_id) =
+        if probe_existing
+            && let Some(existing_id) =
                 lookup_existing_by_ext(apply.library, Some(WORK_TYPE), &ext).await?
-            {
-                state
-                    .record_items(&[("works".into(), row.id, existing_id)])
-                    .await?;
-                counts.skipped_existing += 1;
-                continue;
-            }
+        {
+            state
+                .record_items(&[("works".into(), row.id, existing_id)])
+                .await?;
+            counts.skipped_existing += 1;
+            continue;
         }
-        let temp_id = format!("work-{}", row.id);
-        let m = build_work_mutation(temp_id.clone(), row, work_ratings.get(&row.id).copied())?;
         let m_bytes = estimated_mutation_bytes(&m);
         if !mutations.is_empty()
             && (mutations.len() >= apply.batch_size || est_bytes + m_bytes > max_cmd_bytes)
@@ -2130,10 +2968,7 @@ async fn import_works(
             est_bytes = 0;
         }
         est_bytes += m_bytes;
-        keys.push(format!(
-            "{}:{}:{}",
-            row.id, row.external_ns, row.external_val
-        ));
+        keys.push(format!("{}:{}:{}", row.id, ext.namespace, ext.value));
         pending.push((row.id, temp_id));
         mutations.push(m);
     }
@@ -2151,8 +2986,8 @@ async fn import_works(
 
 #[allow(clippy::too_many_arguments)]
 async fn import_work_bodies(
-    work_bodies: &[super::bundle::WorkBodyRow],
-    work_meta: &BTreeMap<i64, (String, String, String)>,
+    work_bodies: &[WorkBodyRow],
+    work_meta: &BTreeMap<i64, WorkMeta>,
     client: &Client,
     state: &mut ImportState,
     apply: &mut ApplyController<'_>,
@@ -2160,29 +2995,39 @@ async fn import_work_bodies(
     probe_existing: bool,
     max_cmd_bytes: usize,
 ) -> Result<(), BoxError> {
+    // Enforce recursive public-text privacy guard BEFORE creating any work_body item or edge.
+    for row in work_bodies {
+        validate_public_text(&row.body_text, "work body")?;
+    }
+
     let mut mutations = Vec::new();
-    let mut pending: Vec<(i64, String)> = Vec::new();
+    let mut pending: Vec<(i64, String, String)> = Vec::new();
     let mut keys = Vec::new();
     let mut est_bytes = 0usize;
     for row in work_bodies {
-        if state.get_item("work_bodies", row.work_id).is_some() {
+        if state.get_item("work_bodies", row.work_id).is_some()
+            && state.get_internal_edge("has_body", row.work_id).is_some()
+        {
             continue;
         }
         let Some(work_uuid) = state.get_item("works", row.work_id).map(str::to_owned) else {
             return Err(format!("work_bodies references missing work_id={}", row.work_id).into());
         };
         if probe_existing
-            && let Some(existing_body_id) =
+            && let Some((existing_body_id, existing_edge_id)) =
                 find_existing_work_body(apply.library, &work_uuid).await?
         {
             state
-                .record_items(&[("work_bodies".into(), row.work_id, existing_body_id)])
+                .record_items_and_internal_edges(
+                    &[("work_bodies".into(), row.work_id, existing_body_id)],
+                    &[("has_body".into(), row.work_id, existing_edge_id)],
+                )
                 .await?;
             continue;
         }
-        let title = work_meta
-            .get(&row.work_id)
-            .map(|(_, _, t)| format!("{t} body"))
+        let meta = work_meta.get(&row.work_id);
+        let title = meta
+            .map(|m| format!("{} body", m.title))
             .unwrap_or_else(|| format!("work {} body", row.work_id));
         let body_temp = format!("work-body-{}", row.work_id);
         let edge_temp = format!("has-body-{}", row.work_id);
@@ -2192,14 +3037,22 @@ async fn import_work_bodies(
             row.content_kind.trim()
         };
         let create_m = work_body_mutation(body_temp.clone(), clamp_title(&title), Some(format))?;
+        let mut edge_props = ItemProperties::new();
+        let edge_source = meta
+            .map(|m| m.binding.publication_provider.as_str())
+            .unwrap_or("native-import");
+        edge_props.insert(SOURCE_PROPERTY.into(), edge_source.into());
+        edge_props.insert(CONFIRMED_PROPERTY.into(), true.into());
+        edge_props.insert(BODY_FORMAT_PROPERTY.into(), format.into());
+        validate_edge_properties(HAS_BODY_RELATION, &edge_props)?;
         let link_m = ItemMutation::Link {
-            temp_id: edge_temp,
+            temp_id: edge_temp.clone(),
             parent: ItemRef::Id(work_uuid),
             child: ItemRef::Temp(body_temp.clone()),
             relation: HAS_BODY_RELATION.into(),
             types: Vec::new(),
             name: String::new(),
-            properties: ItemProperties::new(),
+            properties: edge_props,
             order: ItemOrderTarget::End,
         };
         let pair_bytes = estimated_mutation_bytes(&create_m) + estimated_mutation_bytes(&link_m);
@@ -2207,40 +3060,52 @@ async fn import_work_bodies(
             && (mutations.len() + 2 > apply.batch_size || est_bytes + pair_bytes > max_cmd_bytes)
         {
             let receipt = apply.apply_batch("work_bodies", &keys, mutations).await?;
-            let mapped: Vec<_> = pending
-                .drain(..)
-                .map(|(wid, t)| {
-                    (
-                        "work_bodies".to_owned(),
-                        wid,
-                        receipt.created_items[&t].clone(),
-                    )
-                })
-                .collect();
-            state.record_items(&mapped).await?;
+            let mut item_mapped = Vec::with_capacity(pending.len());
+            let mut edge_mapped = Vec::with_capacity(pending.len());
+            for (wid, bt, et) in pending.drain(..) {
+                item_mapped.push((
+                    "work_bodies".to_owned(),
+                    wid,
+                    receipt.created_items[&bt].clone(),
+                ));
+                edge_mapped.push((
+                    "has_body".to_owned(),
+                    wid,
+                    receipt.created_edges[&et].clone(),
+                ));
+            }
+            state
+                .record_items_and_internal_edges(&item_mapped, &edge_mapped)
+                .await?;
             mutations = Vec::new();
             keys.clear();
             est_bytes = 0;
         }
         est_bytes += pair_bytes;
         keys.push(row.work_id.to_string());
-        pending.push((row.work_id, body_temp));
+        pending.push((row.work_id, body_temp, edge_temp));
         mutations.push(create_m);
         mutations.push(link_m);
     }
     if !mutations.is_empty() {
         let receipt = apply.apply_batch("work_bodies", &keys, mutations).await?;
-        let mapped: Vec<_> = pending
-            .into_iter()
-            .map(|(wid, t)| {
-                (
-                    "work_bodies".to_owned(),
-                    wid,
-                    receipt.created_items[&t].clone(),
-                )
-            })
-            .collect();
-        state.record_items(&mapped).await?;
+        let mut item_mapped = Vec::with_capacity(pending.len());
+        let mut edge_mapped = Vec::with_capacity(pending.len());
+        for (wid, bt, et) in pending {
+            item_mapped.push((
+                "work_bodies".to_owned(),
+                wid,
+                receipt.created_items[&bt].clone(),
+            ));
+            edge_mapped.push((
+                "has_body".to_owned(),
+                wid,
+                receipt.created_edges[&et].clone(),
+            ));
+        }
+        state
+            .record_items_and_internal_edges(&item_mapped, &edge_mapped)
+            .await?;
     }
 
     let space = apply.library.space();
@@ -2261,11 +3126,40 @@ async fn import_work_bodies(
     Ok(())
 }
 
+struct PendingArtifactCommit {
+    artifact_id: i64,
+    standalone_work: Option<PendingItemRef>,
+    artifact: PendingItemRef,
+    has_artifact_edge_temp: String,
+    edge_props: ItemProperties,
+}
+
+enum PendingItemRef {
+    Existing(String),
+    CreatedTemp(String),
+}
+
+impl PendingItemRef {
+    fn resolve(&self, receipt: &trove_core::library::ItemMutationResult) -> String {
+        match self {
+            Self::Existing(id) => id.clone(),
+            Self::CreatedTemp(temp) => receipt.created_items[temp].clone(),
+        }
+    }
+
+    fn is_created(&self) -> bool {
+        matches!(self, Self::CreatedTemp(_))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn import_artifacts(
     artifacts: &[ArtifactRow],
-    work_meta: &BTreeMap<i64, (String, String, String)>,
+    work_meta: &BTreeMap<i64, WorkMeta>,
+    primary_file_hashes: &BTreeMap<i64, String>,
     normalized_primary_locations: &BTreeMap<i64, String>,
+    resolved_artifacts: &mut BTreeMap<i64, ResolvedArtifact>,
+    edge_cache: &mut ExistingEdgeCache,
     state: &mut ImportState,
     apply: &mut ApplyController<'_>,
     counts: &mut TableCounts,
@@ -2273,145 +3167,300 @@ async fn import_artifacts(
     max_cmd_bytes: usize,
 ) -> Result<(), BoxError> {
     let mut mutations = Vec::new();
-    let mut pending: Vec<(String, i64, String)> = Vec::new();
+    let mut pending: Vec<PendingArtifactCommit> = Vec::new();
     let mut keys = Vec::new();
     let mut est_bytes = 0usize;
+
     for row in artifacts {
-        if state.get_item("artifacts", row.id).is_some() {
+        let resolved = resolve_artifact_identity(row, work_meta, primary_file_hashes)?;
+        resolved_artifacts.insert(row.id, resolved.clone());
+
+        let has_standalone_state =
+            row.work_id.is_some() || state.get_item("standalone_works", row.id).is_some();
+        if state.get_item("artifacts", row.id).is_some()
+            && state.get_internal_edge("has_artifact", row.id).is_some()
+            && has_standalone_state
+        {
             counts.skipped_existing += 1;
             continue;
         }
-        if probe_existing {
-            let ext = ExternalId {
-                namespace: row.external_ns.clone(),
-                value: row.external_val.clone(),
-            };
-            if let Some(existing_id) =
-                lookup_existing_by_ext(apply.library, Some(ARTIFACT_TYPE), &ext).await?
-            {
-                state
-                    .record_items(&[("artifacts".into(), row.id, existing_id)])
-                    .await?;
-                counts.skipped_existing += 1;
-                continue;
-            }
-        }
 
         let mut row_mutations = Vec::new();
-        let mut row_pending = Vec::new();
-        let work_ref = if let Some(wid) = row.work_id {
+        let (work_ref, standalone_commit) = if let Some(wid) = row.work_id {
             let work_uuid = state
                 .get_item("works", wid)
                 .ok_or_else(|| format!("artifact id={} references missing work_id={wid}", row.id))?
                 .to_owned();
-            ItemRef::Id(work_uuid)
+            (ItemRef::Id(work_uuid), None)
         } else if let Some(existing_wrapper) = state.get_item("standalone_works", row.id) {
-            ItemRef::Id(existing_wrapper.to_owned())
+            let id = existing_wrapper.to_owned();
+            (ItemRef::Id(id.clone()), Some(PendingItemRef::Existing(id)))
         } else {
-            let wrapper_temp = format!("standalone-work-{}", row.id);
-            let wrapper_ext = ExternalId {
-                namespace: row.external_ns.clone(),
-                value: format!("work:{}", row.external_val),
-            };
-            let wrapper_key = wrapper_ext.key()?;
-            let mut wrapper_props = fact_properties(&Facts {
-                source: Some(SourceFacts {
-                    provider: Some(row.source_provider.clone()),
-                    key: wrapper_key,
-                }),
-                ..Facts::default()
+            let work_ext = resolved.standalone_work_ext.as_ref().ok_or_else(|| {
+                format!(
+                    "artifact id={} missing standalone work identity for work_id=None",
+                    row.id
+                )
             })?;
-            if let Some(rating) = row.rating100 {
-                wrapper_props.insert(RATING100.into(), rating.into());
+            if probe_existing
+                && let Some(existing_work_id) =
+                    lookup_existing_by_ext(apply.library, Some(WORK_TYPE), work_ext).await?
+            {
+                (
+                    ItemRef::Id(existing_work_id.clone()),
+                    Some(PendingItemRef::Existing(existing_work_id)),
+                )
+            } else {
+                let work_temp = format!("standalone-work-{}", row.id);
+                row_mutations.push(build_standalone_work_mutation(
+                    work_temp.clone(),
+                    row,
+                    &resolved,
+                    work_ext,
+                )?);
+                (
+                    ItemRef::Temp(work_temp.clone()),
+                    Some(PendingItemRef::CreatedTemp(work_temp)),
+                )
             }
-            row_mutations.push(record_mutation(
-                wrapper_temp.clone(),
-                Record {
-                    type_id: WORK_TYPE.into(),
-                    title: clamp_title(&row.title),
-                    external_id: Some(wrapper_ext),
-                    properties: wrapper_props,
-                },
-            )?);
-            row_pending.push(("standalone_works".to_owned(), row.id, wrapper_temp.clone()));
-            counts.standalone_works += 1;
-            ItemRef::Temp(wrapper_temp)
         };
 
-        let work_ext_val = row
-            .work_id
-            .and_then(|wid| work_meta.get(&wid))
-            .map(|(_, ext_val, _)| ext_val.as_str());
+        let existing_artifact_uuid = if let Some(id) = state.get_item("artifacts", row.id) {
+            Some(id.to_owned())
+        } else if probe_existing {
+            lookup_existing_by_ext(apply.library, Some(ARTIFACT_TYPE), &resolved.member_ext).await?
+        } else {
+            None
+        };
+
+        let edge_props = build_has_artifact_properties(&resolved.binding)?;
+
+        if let Some(artifact_uuid) = existing_artifact_uuid {
+            if let ItemRef::Id(work_uuid) = &work_ref {
+                let edge_ident = EdgeIdentity::from_properties(
+                    WORK_ARTIFACT_RELATION,
+                    work_uuid,
+                    &artifact_uuid,
+                    &edge_props,
+                );
+                if let Some(existing_edge_id) =
+                    edge_cache.find_matching(apply.library, &edge_ident).await?
+                {
+                    let mut items_to_record = vec![("artifacts".to_owned(), row.id, artifact_uuid)];
+                    if let Some(PendingItemRef::Existing(sw_id)) = standalone_commit {
+                        items_to_record.push(("standalone_works".to_owned(), row.id, sw_id));
+                    }
+                    state
+                        .record_items_and_internal_edges(
+                            &items_to_record,
+                            &[("has_artifact".to_owned(), row.id, existing_edge_id)],
+                        )
+                        .await?;
+                    counts.skipped_existing += 1;
+                    continue;
+                }
+            }
+            // Artifact exists in target DB, but `has_artifact` edge is NOT yet claimed:
+            // NEVER skip linking the edge!
+            let edge_temp = format!("has-artifact-{}", row.id);
+            row_mutations.push(ItemMutation::Link {
+                temp_id: edge_temp.clone(),
+                parent: work_ref,
+                child: ItemRef::Id(artifact_uuid.clone()),
+                relation: WORK_ARTIFACT_RELATION.into(),
+                types: Vec::new(),
+                name: String::new(),
+                properties: edge_props.clone(),
+                order: ItemOrderTarget::End,
+            });
+            let row_bytes: usize = row_mutations.iter().map(estimated_mutation_bytes).sum();
+            if !mutations.is_empty()
+                && (mutations.len() + row_mutations.len() > apply.batch_size
+                    || est_bytes + row_bytes > max_cmd_bytes)
+            {
+                flush_artifact_batch(
+                    &mut mutations,
+                    &mut pending,
+                    &mut keys,
+                    &mut est_bytes,
+                    work_meta,
+                    artifacts,
+                    edge_cache,
+                    state,
+                    apply,
+                    counts,
+                )
+                .await?;
+            }
+            est_bytes += row_bytes;
+            keys.push(format!(
+                "{}:{}:{}",
+                row.id, resolved.member_ext.namespace, resolved.member_ext.value
+            ));
+            pending.push(PendingArtifactCommit {
+                artifact_id: row.id,
+                standalone_work: standalone_commit,
+                artifact: PendingItemRef::Existing(artifact_uuid),
+                has_artifact_edge_temp: edge_temp,
+                edge_props,
+            });
+            mutations.extend(row_mutations);
+            continue;
+        }
+
         let art_temp = format!("artifact-{}", row.id);
         let edge_temp = format!("has-artifact-{}", row.id);
         row_mutations.push(build_artifact_mutation(
             art_temp.clone(),
             row,
-            work_ext_val,
+            &resolved,
             normalized_primary_locations
                 .get(&row.id)
                 .map(String::as_str),
         )?);
         row_mutations.push(ItemMutation::Link {
-            temp_id: edge_temp,
+            temp_id: edge_temp.clone(),
             parent: work_ref,
             child: ItemRef::Temp(art_temp.clone()),
             relation: WORK_ARTIFACT_RELATION.into(),
             types: Vec::new(),
             name: String::new(),
-            properties: ItemProperties::new(),
+            properties: edge_props.clone(),
             order: ItemOrderTarget::End,
         });
-        row_pending.push(("artifacts".to_owned(), row.id, art_temp));
 
         let row_bytes: usize = row_mutations.iter().map(estimated_mutation_bytes).sum();
         if !mutations.is_empty()
             && (mutations.len() + row_mutations.len() > apply.batch_size
                 || est_bytes + row_bytes > max_cmd_bytes)
         {
-            let receipt = apply.apply_batch("artifacts", &keys, mutations).await?;
-            let mapped: Vec<_> = pending
-                .drain(..)
-                .map(|(tbl, id, t)| (tbl, id, receipt.created_items[&t].clone()))
-                .collect();
-            counts.artifacts += mapped
-                .iter()
-                .filter(|(tbl, _, _)| tbl == "artifacts")
-                .count();
-            state.record_items(&mapped).await?;
-            mutations = Vec::new();
-            keys.clear();
-            est_bytes = 0;
+            flush_artifact_batch(
+                &mut mutations,
+                &mut pending,
+                &mut keys,
+                &mut est_bytes,
+                work_meta,
+                artifacts,
+                edge_cache,
+                state,
+                apply,
+                counts,
+            )
+            .await?;
         }
         est_bytes += row_bytes;
         keys.push(format!(
             "{}:{}:{}",
-            row.id, row.external_ns, row.external_val
+            row.id, resolved.member_ext.namespace, resolved.member_ext.value
         ));
-        pending.extend(row_pending);
+        pending.push(PendingArtifactCommit {
+            artifact_id: row.id,
+            standalone_work: standalone_commit,
+            artifact: PendingItemRef::CreatedTemp(art_temp),
+            has_artifact_edge_temp: edge_temp,
+            edge_props,
+        });
         mutations.extend(row_mutations);
     }
+
     if !mutations.is_empty() {
-        let receipt = apply.apply_batch("artifacts", &keys, mutations).await?;
-        let mapped: Vec<_> = pending
-            .into_iter()
-            .map(|(tbl, id, t)| (tbl, id, receipt.created_items[&t].clone()))
-            .collect();
-        counts.artifacts += mapped
-            .iter()
-            .filter(|(tbl, _, _)| tbl == "artifacts")
-            .count();
-        state.record_items(&mapped).await?;
+        flush_artifact_batch(
+            &mut mutations,
+            &mut pending,
+            &mut keys,
+            &mut est_bytes,
+            work_meta,
+            artifacts,
+            edge_cache,
+            state,
+            apply,
+            counts,
+        )
+        .await?;
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_artifact_batch(
+    mutations: &mut Vec<ItemMutation>,
+    pending: &mut Vec<PendingArtifactCommit>,
+    keys: &mut Vec<String>,
+    est_bytes: &mut usize,
+    _work_meta: &BTreeMap<i64, WorkMeta>,
+    artifacts: &[ArtifactRow],
+    edge_cache: &mut ExistingEdgeCache,
+    state: &mut ImportState,
+    apply: &mut ApplyController<'_>,
+    counts: &mut TableCounts,
+) -> Result<(), BoxError> {
+    let batch = std::mem::take(mutations);
+    let receipt = apply.apply_batch("artifacts", keys, batch).await?;
+    let mut item_records = Vec::new();
+    let mut edge_records = Vec::new();
+    let artifact_work_id: BTreeMap<i64, Option<i64>> =
+        artifacts.iter().map(|a| (a.id, a.work_id)).collect();
+    for entry in pending.drain(..) {
+        let art_uuid = entry.artifact.resolve(&receipt);
+        let edge_uuid = receipt.created_edges[&entry.has_artifact_edge_temp].clone();
+        if entry.artifact.is_created() {
+            counts.artifacts += 1;
+        }
+        item_records.push(("artifacts".to_owned(), entry.artifact_id, art_uuid.clone()));
+        let work_uuid = if let Some(sw) = entry.standalone_work {
+            let sw_uuid = sw.resolve(&receipt);
+            if sw.is_created() {
+                counts.standalone_works += 1;
+            }
+            item_records.push((
+                "standalone_works".to_owned(),
+                entry.artifact_id,
+                sw_uuid.clone(),
+            ));
+            Some(sw_uuid)
+        } else {
+            artifact_work_id
+                .get(&entry.artifact_id)
+                .copied()
+                .flatten()
+                .and_then(|wid| state.get_item("works", wid).map(str::to_owned))
+        };
+        if let Some(work_uuid) = work_uuid {
+            let ident = EdgeIdentity::from_properties(
+                WORK_ARTIFACT_RELATION,
+                &work_uuid,
+                &art_uuid,
+                &entry.edge_props,
+            );
+            edge_cache.record_committed(ident, edge_uuid.clone());
+        }
+        edge_records.push(("has_artifact".to_owned(), entry.artifact_id, edge_uuid));
+    }
+    state
+        .record_items_and_internal_edges(&item_records, &edge_records)
+        .await?;
+    keys.clear();
+    *est_bytes = 0;
+    Ok(())
+}
+
+struct PendingFileCommit {
+    file_row_id: i64,
+    artifact_uuid: String,
+    file: PendingItemRef,
+    edge_temp: String,
+    rep_props: ItemProperties,
+    blake3_hex: String,
+    size: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn import_files(
     files: &[FileRow],
     artifact_by_id: &BTreeMap<i64, &ArtifactRow>,
-    work_meta: &BTreeMap<i64, (String, String, String)>,
+    resolved_artifacts: &BTreeMap<i64, ResolvedArtifact>,
     normalized_primary_locations: &BTreeMap<i64, String>,
+    edge_cache: &mut ExistingEdgeCache,
     state: &mut ImportState,
     apply: &mut ApplyController<'_>,
     counts: &mut TableCounts,
@@ -2419,11 +3468,13 @@ async fn import_files(
     max_cmd_bytes: usize,
 ) -> Result<Vec<(String, String, u64)>, BoxError> {
     let mut seen_variant_ownership: BTreeSet<(i64, String)> = BTreeSet::new();
+    let mut seen_file_claims: BTreeSet<String> = BTreeSet::new();
     let mut imported_file_blobs: Vec<(String, String, u64)> = Vec::with_capacity(files.len());
     let mut mutations = Vec::new();
-    let mut pending: Vec<(i64, String, String, u64)> = Vec::new();
+    let mut pending: Vec<PendingFileCommit> = Vec::new();
     let mut keys = Vec::new();
     let mut est_bytes = 0usize;
+
     for row in files {
         let variant_key = if row.variant_key.trim().is_empty() {
             facts::DEFAULT_VARIANT_KEY.to_owned()
@@ -2437,17 +3488,15 @@ async fn import_files(
             )
             .into());
         }
-        let size = u64::try_from(row.size_bytes)
-            .map_err(|_| format!("negative size_bytes on file id={}", row.id))?;
-        let blake3_hex = row.blake3_hex.trim().to_ascii_lowercase();
-        if let Some(existing_file_id) = state.get_item("files", row.id) {
-            imported_file_blobs.push((existing_file_id.to_owned(), blake3_hex, size));
-            counts.skipped_existing += 1;
-            continue;
-        }
         let artifact = *artifact_by_id.get(&row.artifact_id).ok_or_else(|| {
             format!(
                 "file id={} references missing artifact_id={}",
+                row.id, row.artifact_id
+            )
+        })?;
+        let resolved = resolved_artifacts.get(&row.artifact_id).ok_or_else(|| {
+            format!(
+                "file id={} missing resolved artifact identity for artifact_id={}",
                 row.id, row.artifact_id
             )
         })?;
@@ -2471,79 +3520,251 @@ async fn import_files(
                 })?
                 .to_owned()
         };
-        let work_ext_val = artifact
-            .work_id
-            .and_then(|wid| work_meta.get(&wid))
-            .map(|(_, ext_val, _)| ext_val.as_str());
 
         let file_temp = format!("file-{}", row.id);
-        let edge_temp = format!("rep-{}", row.id);
-        let (create_file, link_rep, file_ext_id) = build_file_and_representation(
+        let prepared = prepare_file_and_representation(
             file_temp.clone(),
-            edge_temp,
             row,
             &FileLinkContext {
                 artifact,
+                resolved,
                 artifact_uuid: &artifact_uuid,
                 work_uuid: &work_uuid,
-                work_external_val: work_ext_val,
                 primary_rel_path: normalized_primary_locations
                     .get(&artifact.id)
                     .map(String::as_str),
             },
         )?;
-        if probe_existing
-            && let Some(existing_id) =
-                lookup_existing_by_ext(apply.library, Some(FILE_TYPE), &file_ext_id).await?
+        let claim_key = prepared.file_external_id.key()?;
+        if !seen_file_claims.insert(claim_key) {
+            return Err(format!(
+                "duplicate file claim identity on file id={} (artifact_id={}, variant_key={}) violates 1-to-1 trove:file ownership",
+                row.id, row.artifact_id, prepared.variant_key
+            )
+            .into());
+        }
+
+        if let Some(existing_file_id) = state.get_item("files", row.id)
+            && state.get_internal_edge("rep", row.id).is_some()
         {
-            state
-                .record_items(&[("files".into(), row.id, existing_id.clone())])
-                .await?;
-            imported_file_blobs.push((existing_id, blake3_hex, size));
+            imported_file_blobs.push((
+                existing_file_id.to_owned(),
+                prepared.blake3_hex,
+                prepared.size,
+            ));
             counts.skipped_existing += 1;
             continue;
         }
 
+        let existing_file_id = if let Some(id) = state.get_item("files", row.id) {
+            Some(id.to_owned())
+        } else if probe_existing {
+            lookup_existing_by_ext(apply.library, Some(FILE_TYPE), &prepared.file_external_id)
+                .await?
+        } else {
+            None
+        };
+
+        if let Some(existing_id) = existing_file_id {
+            let existing_item = apply.library.get(existing_id.clone()).await?;
+            let bytes_match = existing_item
+                .summary
+                .file
+                .as_ref()
+                .is_some_and(|f| f.hash == prepared.blake3_hex && f.size == prepared.size);
+            if !bytes_match {
+                return Err(format!(
+                    "existing file item {existing_id} for file id={} has conflicting bytes",
+                    row.id
+                )
+                .into());
+            }
+            let edge_ident = EdgeIdentity::from_properties(
+                ARTIFACT_FILE_RELATION,
+                &artifact_uuid,
+                &existing_id,
+                &prepared.rep_props,
+            );
+            if let Some(existing_edge_id) =
+                edge_cache.find_matching(apply.library, &edge_ident).await?
+            {
+                state
+                    .record_items_and_internal_edges(
+                        &[("files".into(), row.id, existing_id.clone())],
+                        &[("rep".into(), row.id, existing_edge_id)],
+                    )
+                    .await?;
+                imported_file_blobs.push((existing_id, prepared.blake3_hex, prepared.size));
+                counts.skipped_existing += 1;
+                continue;
+            }
+            // Existing File claimed by identity, but `representation` edge is missing:
+            // NEVER skip linking the edge on resume!
+            let edge_temp = format!("rep-{}", row.id);
+            let link_rep = ItemMutation::Link {
+                temp_id: edge_temp.clone(),
+                parent: ItemRef::Id(artifact_uuid.clone()),
+                child: ItemRef::Id(existing_id.clone()),
+                relation: ARTIFACT_FILE_RELATION.into(),
+                types: Vec::new(),
+                name: prepared.rep_name,
+                properties: prepared.rep_props.clone(),
+                order: ItemOrderTarget::End,
+            };
+            let m_bytes = estimated_mutation_bytes(&link_rep);
+            if !mutations.is_empty()
+                && (mutations.len() + 1 > apply.batch_size || est_bytes + m_bytes > max_cmd_bytes)
+            {
+                flush_file_batch(
+                    &mut mutations,
+                    &mut pending,
+                    &mut keys,
+                    &mut est_bytes,
+                    &mut imported_file_blobs,
+                    edge_cache,
+                    state,
+                    apply,
+                    counts,
+                )
+                .await?;
+            }
+            est_bytes += m_bytes;
+            keys.push(format!(
+                "{}:{}:{}",
+                row.id, row.artifact_id, prepared.variant_key
+            ));
+            pending.push(PendingFileCommit {
+                file_row_id: row.id,
+                artifact_uuid,
+                file: PendingItemRef::Existing(existing_id),
+                edge_temp,
+                rep_props: prepared.rep_props,
+                blake3_hex: prepared.blake3_hex,
+                size: prepared.size,
+            });
+            mutations.push(link_rep);
+            continue;
+        }
+
+        let edge_temp = format!("rep-{}", row.id);
+        let link_rep = ItemMutation::Link {
+            temp_id: edge_temp.clone(),
+            parent: ItemRef::Id(artifact_uuid.clone()),
+            child: ItemRef::Temp(file_temp.clone()),
+            relation: ARTIFACT_FILE_RELATION.into(),
+            types: Vec::new(),
+            name: prepared.rep_name,
+            properties: prepared.rep_props.clone(),
+            order: ItemOrderTarget::End,
+        };
         let pair_bytes =
-            estimated_mutation_bytes(&create_file) + estimated_mutation_bytes(&link_rep);
+            estimated_mutation_bytes(&prepared.create_file) + estimated_mutation_bytes(&link_rep);
         if !mutations.is_empty()
             && (mutations.len() + 2 > apply.batch_size || est_bytes + pair_bytes > max_cmd_bytes)
         {
-            let receipt = apply.apply_batch("files", &keys, mutations).await?;
-            let mut mapped = Vec::with_capacity(pending.len());
-            for (fid, t, hash, sz) in pending.drain(..) {
-                let uuid = receipt.created_items[&t].clone();
-                imported_file_blobs.push((uuid.clone(), hash, sz));
-                mapped.push(("files".to_owned(), fid, uuid));
-            }
-            counts.files += mapped.len();
-            state.record_items(&mapped).await?;
-            mutations = Vec::new();
-            keys.clear();
-            est_bytes = 0;
+            flush_file_batch(
+                &mut mutations,
+                &mut pending,
+                &mut keys,
+                &mut est_bytes,
+                &mut imported_file_blobs,
+                edge_cache,
+                state,
+                apply,
+                counts,
+            )
+            .await?;
         }
         est_bytes += pair_bytes;
-        keys.push(format!("{}:{}:{variant_key}", row.id, row.artifact_id));
-        pending.push((row.id, file_temp, blake3_hex, size));
-        mutations.push(create_file);
+        keys.push(format!(
+            "{}:{}:{}",
+            row.id, row.artifact_id, prepared.variant_key
+        ));
+        pending.push(PendingFileCommit {
+            file_row_id: row.id,
+            artifact_uuid,
+            file: PendingItemRef::CreatedTemp(file_temp),
+            edge_temp,
+            rep_props: prepared.rep_props,
+            blake3_hex: prepared.blake3_hex,
+            size: prepared.size,
+        });
+        mutations.push(prepared.create_file);
         mutations.push(link_rep);
     }
+
     if !mutations.is_empty() {
-        let receipt = apply.apply_batch("files", &keys, mutations).await?;
-        let mut mapped = Vec::with_capacity(pending.len());
-        for (fid, t, hash, sz) in pending {
-            let uuid = receipt.created_items[&t].clone();
-            imported_file_blobs.push((uuid.clone(), hash, sz));
-            mapped.push(("files".to_owned(), fid, uuid));
-        }
-        counts.files += mapped.len();
-        state.record_items(&mapped).await?;
+        flush_file_batch(
+            &mut mutations,
+            &mut pending,
+            &mut keys,
+            &mut est_bytes,
+            &mut imported_file_blobs,
+            edge_cache,
+            state,
+            apply,
+            counts,
+        )
+        .await?;
     }
     Ok(imported_file_blobs)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn flush_file_batch(
+    mutations: &mut Vec<ItemMutation>,
+    pending: &mut Vec<PendingFileCommit>,
+    keys: &mut Vec<String>,
+    est_bytes: &mut usize,
+    imported_file_blobs: &mut Vec<(String, String, u64)>,
+    edge_cache: &mut ExistingEdgeCache,
+    state: &mut ImportState,
+    apply: &mut ApplyController<'_>,
+    counts: &mut TableCounts,
+) -> Result<(), BoxError> {
+    let batch = std::mem::take(mutations);
+    let receipt = apply.apply_batch("files", keys, batch).await?;
+    let mut item_records = Vec::with_capacity(pending.len());
+    let mut edge_records = Vec::with_capacity(pending.len());
+    for entry in pending.drain(..) {
+        let file_uuid = entry.file.resolve(&receipt);
+        let edge_uuid = receipt.created_edges[&entry.edge_temp].clone();
+        if entry.file.is_created() {
+            counts.files += 1;
+        }
+        imported_file_blobs.push((file_uuid.clone(), entry.blake3_hex, entry.size));
+        item_records.push(("files".to_owned(), entry.file_row_id, file_uuid.clone()));
+        edge_records.push(("rep".to_owned(), entry.file_row_id, edge_uuid.clone()));
+        let ident = EdgeIdentity::from_properties(
+            ARTIFACT_FILE_RELATION,
+            &entry.artifact_uuid,
+            &file_uuid,
+            &entry.rep_props,
+        );
+        edge_cache.record_committed(ident, edge_uuid);
+    }
+    state
+        .record_items_and_internal_edges(&item_records, &edge_records)
+        .await?;
+    keys.clear();
+    *est_bytes = 0;
+    Ok(())
+}
+
+struct PendingLocationCommit {
+    loc_row_id: i64,
+    loc_ext_key: String,
+    artifact_uuid: String,
+    location: PendingItemRef,
+    edge_temp: String,
+    edge_props: ItemProperties,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn import_source_locations(
     locations: &[SourceLocationRow],
+    resolved_artifacts: &BTreeMap<i64, ResolvedArtifact>,
+    edge_cache: &mut ExistingEdgeCache,
     state: &mut ImportState,
     apply: &mut ApplyController<'_>,
     counts: &mut TableCounts,
@@ -2551,14 +3772,26 @@ async fn import_source_locations(
     max_cmd_bytes: usize,
 ) -> Result<(), BoxError> {
     let mut mutations = Vec::new();
-    let mut pending: Vec<(i64, String)> = Vec::new();
+    let mut pending: Vec<PendingLocationCommit> = Vec::new();
     let mut keys = Vec::new();
     let mut est_bytes = 0usize;
+    let mut committed_loc_by_ext: BTreeMap<String, String> = BTreeMap::new();
+    let mut in_batch_loc_by_ext: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_located_at: BTreeSet<(i64, String)> = BTreeSet::new();
+
     for row in locations {
-        if state.get_item("source_locations", row.id).is_some() {
+        if state.get_item("source_locations", row.id).is_some()
+            && state.get_internal_edge("located_at", row.id).is_some()
+        {
             counts.skipped_existing += 1;
             continue;
         }
+        let artifact_resolved = resolved_artifacts.get(&row.artifact_id).ok_or_else(|| {
+            format!(
+                "source_location id={} references missing artifact_id={}",
+                row.id, row.artifact_id
+            )
+        })?;
         let artifact_uuid = state
             .get_item("artifacts", row.artifact_id)
             .ok_or_else(|| {
@@ -2569,134 +3802,614 @@ async fn import_source_locations(
             })?
             .to_owned();
         let loc_temp = format!("loc-{}", row.id);
-        let edge_temp = format!("located-at-{}", row.id);
-        let (create_loc, link_loc, ext_id) =
-            build_source_location_mutations(loc_temp.clone(), edge_temp, row, &artifact_uuid)?;
-        if probe_existing
-            && let Some(existing_id) =
-                lookup_existing_by_ext(apply.library, Some(SOURCE_LOCATION_TYPE), &ext_id).await?
-        {
-            state
-                .record_items(&[("source_locations".into(), row.id, existing_id)])
-                .await?;
+        let (create_loc, edge_props, ext_id) =
+            prepare_source_location(loc_temp.clone(), row, artifact_resolved)?;
+        let ext_key = ext_id.key()?;
+        if !seen_located_at.insert((row.artifact_id, ext_key.clone())) {
             counts.skipped_existing += 1;
             continue;
         }
-        let pair_bytes =
-            estimated_mutation_bytes(&create_loc) + estimated_mutation_bytes(&link_loc);
-        if !mutations.is_empty()
-            && (mutations.len() + 2 > apply.batch_size || est_bytes + pair_bytes > max_cmd_bytes)
-        {
-            let receipt = apply
-                .apply_batch("source_locations", &keys, mutations)
-                .await?;
-            let mapped: Vec<_> = pending
-                .drain(..)
-                .map(|(id, t)| {
-                    (
-                        "source_locations".to_owned(),
-                        id,
-                        receipt.created_items[&t].clone(),
+
+        let existing_loc_id = if let Some(id) = state.get_item("source_locations", row.id) {
+            Some(id.to_owned())
+        } else if let Some(id) = committed_loc_by_ext.get(&ext_key) {
+            Some(id.clone())
+        } else if probe_existing && !in_batch_loc_by_ext.contains_key(&ext_key) {
+            lookup_existing_by_ext(apply.library, Some(SOURCE_LOCATION_TYPE), &ext_id).await?
+        } else {
+            None
+        };
+
+        if let Some(existing_id) = existing_loc_id {
+            committed_loc_by_ext.insert(ext_key.clone(), existing_id.clone());
+            let edge_ident = EdgeIdentity::from_properties(
+                LOCATED_AT_RELATION,
+                &artifact_uuid,
+                &existing_id,
+                &edge_props,
+            );
+            if let Some(existing_edge_id) =
+                edge_cache.find_matching(apply.library, &edge_ident).await?
+            {
+                state
+                    .record_items_and_internal_edges(
+                        &[("source_locations".into(), row.id, existing_id)],
+                        &[("located_at".into(), row.id, existing_edge_id)],
                     )
-                })
-                .collect();
-            counts.source_locations += mapped.len();
-            state.record_items(&mapped).await?;
-            mutations = Vec::new();
-            keys.clear();
-            est_bytes = 0;
+                    .await?;
+                counts.skipped_existing += 1;
+                continue;
+            }
+            // Existing SourceLocation found, but `located_at` edge is NOT yet claimed:
+            // NEVER skip linking the edge!
+            let edge_temp = format!("located-at-{}", row.id);
+            let link_loc = ItemMutation::Link {
+                temp_id: edge_temp.clone(),
+                parent: ItemRef::Id(artifact_uuid.clone()),
+                child: ItemRef::Id(existing_id.clone()),
+                relation: LOCATED_AT_RELATION.into(),
+                types: Vec::new(),
+                name: String::new(),
+                properties: edge_props.clone(),
+                order: ItemOrderTarget::End,
+            };
+            let m_bytes = estimated_mutation_bytes(&link_loc);
+            if !mutations.is_empty()
+                && (mutations.len() + 1 > apply.batch_size || est_bytes + m_bytes > max_cmd_bytes)
+            {
+                flush_location_batch(
+                    &mut mutations,
+                    &mut pending,
+                    &mut keys,
+                    &mut est_bytes,
+                    &mut committed_loc_by_ext,
+                    &mut in_batch_loc_by_ext,
+                    edge_cache,
+                    state,
+                    apply,
+                    counts,
+                )
+                .await?;
+            }
+            est_bytes += m_bytes;
+            keys.push(format!("{}:{}:{}", row.id, ext_id.namespace, ext_id.value));
+            pending.push(PendingLocationCommit {
+                loc_row_id: row.id,
+                loc_ext_key: ext_key,
+                artifact_uuid,
+                location: PendingItemRef::Existing(existing_id),
+                edge_temp,
+                edge_props,
+            });
+            mutations.push(link_loc);
+            continue;
         }
-        est_bytes += pair_bytes;
-        keys.push(format!(
-            "{}:{}:{}",
-            row.id, row.external_ns, row.external_val
-        ));
-        pending.push((row.id, loc_temp));
-        mutations.push(create_loc);
+
+        let (maybe_create, child_temp, need_create) =
+            if let Some(batch_temp) = in_batch_loc_by_ext.get(&ext_key) {
+                (None, batch_temp.clone(), false)
+            } else {
+                (Some(create_loc), loc_temp, true)
+            };
+        let edge_temp = format!("located-at-{}", row.id);
+        let link_loc = ItemMutation::Link {
+            temp_id: edge_temp.clone(),
+            parent: ItemRef::Id(artifact_uuid.clone()),
+            child: ItemRef::Temp(child_temp.clone()),
+            relation: LOCATED_AT_RELATION.into(),
+            types: Vec::new(),
+            name: String::new(),
+            properties: edge_props.clone(),
+            order: ItemOrderTarget::End,
+        };
+        let mut add_count = 1usize;
+        let mut add_bytes = estimated_mutation_bytes(&link_loc);
+        if let Some(c) = &maybe_create {
+            add_count += 1;
+            add_bytes += estimated_mutation_bytes(c);
+        }
+        if !mutations.is_empty()
+            && (mutations.len() + add_count > apply.batch_size
+                || est_bytes + add_bytes > max_cmd_bytes)
+        {
+            // Flush current batch; if we were reusing an in-batch temp from that batch,
+            // it will now exist in `committed_loc_by_ext`!
+            flush_location_batch(
+                &mut mutations,
+                &mut pending,
+                &mut keys,
+                &mut est_bytes,
+                &mut committed_loc_by_ext,
+                &mut in_batch_loc_by_ext,
+                edge_cache,
+                state,
+                apply,
+                counts,
+            )
+            .await?;
+            if let Some(committed_id) = committed_loc_by_ext.get(&ext_key).cloned() {
+                let link_existing = ItemMutation::Link {
+                    temp_id: edge_temp.clone(),
+                    parent: ItemRef::Id(artifact_uuid.clone()),
+                    child: ItemRef::Id(committed_id.clone()),
+                    relation: LOCATED_AT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: edge_props.clone(),
+                    order: ItemOrderTarget::End,
+                };
+                est_bytes += estimated_mutation_bytes(&link_existing);
+                keys.push(format!("{}:{}:{}", row.id, ext_id.namespace, ext_id.value));
+                pending.push(PendingLocationCommit {
+                    loc_row_id: row.id,
+                    loc_ext_key: ext_key,
+                    artifact_uuid,
+                    location: PendingItemRef::Existing(committed_id),
+                    edge_temp,
+                    edge_props,
+                });
+                mutations.push(link_existing);
+                continue;
+            }
+        }
+        est_bytes += add_bytes;
+        keys.push(format!("{}:{}:{}", row.id, ext_id.namespace, ext_id.value));
+        if let Some(c) = maybe_create {
+            in_batch_loc_by_ext.insert(ext_key.clone(), child_temp.clone());
+            mutations.push(c);
+        }
+        pending.push(PendingLocationCommit {
+            loc_row_id: row.id,
+            loc_ext_key: ext_key,
+            artifact_uuid,
+            location: if need_create {
+                PendingItemRef::CreatedTemp(child_temp)
+            } else {
+                // Resolved from same-batch temp without double-counting `counts.source_locations`.
+                PendingItemRef::CreatedTemp(child_temp)
+            },
+            edge_temp,
+            edge_props,
+        });
         mutations.push(link_loc);
     }
+
     if !mutations.is_empty() {
-        let receipt = apply
-            .apply_batch("source_locations", &keys, mutations)
-            .await?;
-        let mapped: Vec<_> = pending
-            .into_iter()
-            .map(|(id, t)| {
-                (
-                    "source_locations".to_owned(),
-                    id,
-                    receipt.created_items[&t].clone(),
-                )
-            })
-            .collect();
-        counts.source_locations += mapped.len();
-        state.record_items(&mapped).await?;
+        flush_location_batch(
+            &mut mutations,
+            &mut pending,
+            &mut keys,
+            &mut est_bytes,
+            &mut committed_loc_by_ext,
+            &mut in_batch_loc_by_ext,
+            edge_cache,
+            state,
+            apply,
+            counts,
+        )
+        .await?;
     }
     Ok(())
 }
 
-async fn import_edges(
-    edges: &[EdgeRow],
-    work_meta: &BTreeMap<i64, (String, String, String)>,
-    provider_map: &BTreeMap<String, ProviderViewSpec>,
+#[allow(clippy::too_many_arguments)]
+async fn flush_location_batch(
+    mutations: &mut Vec<ItemMutation>,
+    pending: &mut Vec<PendingLocationCommit>,
+    keys: &mut Vec<String>,
+    est_bytes: &mut usize,
+    committed_loc_by_ext: &mut BTreeMap<String, String>,
+    in_batch_loc_by_ext: &mut BTreeMap<String, String>,
+    edge_cache: &mut ExistingEdgeCache,
     state: &mut ImportState,
     apply: &mut ApplyController<'_>,
     counts: &mut TableCounts,
-    max_cmd_bytes: usize,
 ) -> Result<(), BoxError> {
+    let batch = std::mem::take(mutations);
+    let receipt = apply.apply_batch("source_locations", keys, batch).await?;
+    let mut item_records = Vec::with_capacity(pending.len());
+    let mut edge_records = Vec::with_capacity(pending.len());
+    let mut counted_temps = BTreeSet::new();
+    for entry in pending.drain(..) {
+        let loc_uuid = entry.location.resolve(&receipt);
+        let edge_uuid = receipt.created_edges[&entry.edge_temp].clone();
+        if let PendingItemRef::CreatedTemp(temp) = &entry.location
+            && counted_temps.insert(temp.clone())
+        {
+            counts.source_locations += 1;
+        }
+        committed_loc_by_ext.insert(entry.loc_ext_key, loc_uuid.clone());
+        item_records.push((
+            "source_locations".to_owned(),
+            entry.loc_row_id,
+            loc_uuid.clone(),
+        ));
+        edge_records.push(("located_at".to_owned(), entry.loc_row_id, edge_uuid.clone()));
+        let ident = EdgeIdentity::from_properties(
+            LOCATED_AT_RELATION,
+            &entry.artifact_uuid,
+            &loc_uuid,
+            &entry.edge_props,
+        );
+        edge_cache.record_committed(ident, edge_uuid);
+    }
+    in_batch_loc_by_ext.clear();
+    state
+        .record_items_and_internal_edges(&item_records, &edge_records)
+        .await?;
+    keys.clear();
+    *est_bytes = 0;
+    Ok(())
+}
+
+struct EdgeImportContext<'a> {
+    work_meta: &'a BTreeMap<i64, WorkMeta>,
+    artifact_by_id: &'a BTreeMap<i64, &'a ArtifactRow>,
+    resolved_artifacts: &'a BTreeMap<i64, ResolvedArtifact>,
+    primary_file_hashes: &'a BTreeMap<i64, String>,
+    author_bindings: &'a BTreeMap<i64, ProviderBinding>,
+    collection_bindings: &'a BTreeMap<i64, ProviderBinding>,
+    tag_bindings: &'a BTreeMap<i64, ProviderBinding>,
+    provider_map: &'a BTreeMap<String, ProviderViewSpec>,
+}
+
+enum EdgeResolution {
+    Emit {
+        relation: String,
+        parent_uuid: String,
+        child_uuid: String,
+        properties: ItemProperties,
+        identity: EdgeIdentity,
+        classified_related: bool,
+    },
+    Unclassified(UnclassifiedRelation),
+}
+
+struct PendingEdgeCommit {
+    edge_row_id: i64,
+    edge_temp: String,
+    identity: EdgeIdentity,
+    is_new_link: bool,
+    classified_related: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_edges(
+    edges: &[EdgeRow],
+    ctx: &EdgeImportContext<'_>,
+    edge_cache: &mut ExistingEdgeCache,
+    state: &mut ImportState,
+    apply: &mut ApplyController<'_>,
+    counts: &mut TableCounts,
+    probe_existing: bool,
+    max_cmd_bytes: usize,
+) -> Result<Vec<UnclassifiedRelation>, BoxError> {
     let mut mutations = Vec::new();
-    let mut pending: Vec<(i64, String)> = Vec::new();
+    let mut pending: Vec<PendingEdgeCommit> = Vec::new();
     let mut keys = Vec::new();
     let mut est_bytes = 0usize;
+    let mut unclassified = Vec::new();
+    let mut claimed_by_identity: BTreeMap<EdgeIdentity, String> = BTreeMap::new();
+    let mut in_batch_by_identity: BTreeMap<EdgeIdentity, String> = BTreeMap::new();
+
     for row in edges {
-        if state.get_edge(row.id).is_some() {
+        let resolved = resolve_edge(row, state, ctx)?;
+        let (relation, parent_uuid, child_uuid, properties, identity, classified_related) =
+            match resolved {
+                EdgeResolution::Unclassified(record) => {
+                    counts.related_edges_unclassified += 1;
+                    unclassified.push(record);
+                    continue;
+                }
+                EdgeResolution::Emit {
+                    relation,
+                    parent_uuid,
+                    child_uuid,
+                    properties,
+                    identity,
+                    classified_related,
+                } => (
+                    relation,
+                    parent_uuid,
+                    child_uuid,
+                    properties,
+                    identity,
+                    classified_related,
+                ),
+            };
+
+        if let Some(existing_edge_id) = state.get_edge(row.id) {
+            claimed_by_identity.insert(identity, existing_edge_id.to_owned());
             counts.skipped_existing += 1;
             continue;
         }
+        if let Some(already_claimed) = claimed_by_identity.get(&identity).cloned() {
+            state.record_edges(&[(row.id, already_claimed)]).await?;
+            counts.skipped_existing += 1;
+            continue;
+        }
+        if probe_existing
+            && !in_batch_by_identity.contains_key(&identity)
+            && let Some(existing_edge_id) =
+                edge_cache.find_matching(apply.library, &identity).await?
+        {
+            claimed_by_identity.insert(identity, existing_edge_id.clone());
+            // Persist sidecar ONLY AFTER verifying target DB holds this claimed edge.
+            state.record_edges(&[(row.id, existing_edge_id)]).await?;
+            counts.skipped_existing += 1;
+            continue;
+        }
+
+        if let Some(existing_temp) = in_batch_by_identity.get(&identity).cloned() {
+            pending.push(PendingEdgeCommit {
+                edge_row_id: row.id,
+                edge_temp: existing_temp,
+                identity,
+                is_new_link: false,
+                classified_related: false,
+            });
+            continue;
+        }
+
         let edge_temp = format!("edge-{}", row.id);
-        let m = build_edge_mutation(edge_temp.clone(), row, state, work_meta, provider_map)?;
+        let m = ItemMutation::Link {
+            temp_id: edge_temp.clone(),
+            parent: ItemRef::Id(parent_uuid),
+            child: ItemRef::Id(child_uuid),
+            relation: relation.clone(),
+            types: Vec::new(),
+            name: String::new(),
+            properties,
+            order: ItemOrderTarget::End,
+        };
         let m_bytes = estimated_mutation_bytes(&m);
         if !mutations.is_empty()
             && (mutations.len() >= apply.batch_size || est_bytes + m_bytes > max_cmd_bytes)
         {
-            let receipt = apply.apply_batch("edges", &keys, mutations).await?;
-            let mapped: Vec<_> = pending
-                .drain(..)
-                .map(|(id, t)| (id, receipt.created_edges[&t].clone()))
-                .collect();
-            counts.edges += mapped.len();
-            state.record_edges(&mapped).await?;
-            mutations = Vec::new();
-            keys.clear();
-            est_bytes = 0;
+            flush_edge_batch(
+                &mut mutations,
+                &mut pending,
+                &mut keys,
+                &mut est_bytes,
+                &mut claimed_by_identity,
+                &mut in_batch_by_identity,
+                edge_cache,
+                state,
+                apply,
+                counts,
+            )
+            .await?;
         }
         est_bytes += m_bytes;
         keys.push(format!(
             "{}:{}:{}:{}:{}:{}",
-            row.id, row.from_table, row.from_id, row.relation, row.to_table, row.to_id
+            row.id, row.from_table, row.from_id, relation, row.to_table, row.to_id
         ));
-        pending.push((row.id, edge_temp));
+        in_batch_by_identity.insert(identity.clone(), edge_temp.clone());
+        pending.push(PendingEdgeCommit {
+            edge_row_id: row.id,
+            edge_temp,
+            identity,
+            is_new_link: true,
+            classified_related,
+        });
         mutations.push(m);
     }
+
     if !mutations.is_empty() {
-        let receipt = apply.apply_batch("edges", &keys, mutations).await?;
-        let mapped: Vec<_> = pending
-            .into_iter()
-            .map(|(id, t)| (id, receipt.created_edges[&t].clone()))
-            .collect();
-        counts.edges += mapped.len();
-        state.record_edges(&mapped).await?;
+        flush_edge_batch(
+            &mut mutations,
+            &mut pending,
+            &mut keys,
+            &mut est_bytes,
+            &mut claimed_by_identity,
+            &mut in_batch_by_identity,
+            edge_cache,
+            state,
+            apply,
+            counts,
+        )
+        .await?;
     }
+    Ok(unclassified)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_edge_batch(
+    mutations: &mut Vec<ItemMutation>,
+    pending: &mut Vec<PendingEdgeCommit>,
+    keys: &mut Vec<String>,
+    est_bytes: &mut usize,
+    claimed_by_identity: &mut BTreeMap<EdgeIdentity, String>,
+    in_batch_by_identity: &mut BTreeMap<EdgeIdentity, String>,
+    edge_cache: &mut ExistingEdgeCache,
+    state: &mut ImportState,
+    apply: &mut ApplyController<'_>,
+    counts: &mut TableCounts,
+) -> Result<(), BoxError> {
+    let batch = std::mem::take(mutations);
+    // Commit to target DB FIRST; sidecar is written ONLY AFTER durable target claim.
+    let receipt = apply.apply_batch("edges", keys, batch).await?;
+    let mut mapped = Vec::with_capacity(pending.len());
+    for entry in pending.drain(..) {
+        let edge_uuid = receipt.created_edges[&entry.edge_temp].clone();
+        if entry.is_new_link {
+            counts.edges += 1;
+            if entry.classified_related {
+                counts.related_edges_classified += 1;
+            }
+            edge_cache.record_committed(entry.identity.clone(), edge_uuid.clone());
+            claimed_by_identity.insert(entry.identity, edge_uuid.clone());
+        }
+        mapped.push((entry.edge_row_id, edge_uuid));
+    }
+    in_batch_by_identity.clear();
+    state.record_edges(&mapped).await?;
+    keys.clear();
+    *est_bytes = 0;
     Ok(())
 }
 
-fn build_edge_mutation(
-    edge_temp: String,
+fn map_work_relation_kind(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "reply_to" | "reply" | "in_reply_to" => Some("reply_to"),
+        "quotes" | "quote" | "quote_of" => Some("quotes"),
+        "revision_of" | "revision" | "supersedes" => Some("revision_of"),
+        "child_of" | "part_of" | "episode_of" | "chapter_of" => Some("child_of"),
+        _ => None,
+    }
+}
+
+fn map_artifact_relation_kind(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "same_asset" | "proxy_bridge" | "proxy_of" | "proxy" | "bridge" => Some("proxy_of"),
+        "thumbnail_of" | "thumbnail" | "thumb" | "preview_of" => Some("thumbnail_of"),
+        "cover_of" | "cover" => Some("cover_of"),
+        "subtitle_of" | "subtitle" | "captions_of" => Some("subtitle_of"),
+        "extracted_from" | "archive_source" | "unpacked_from" | "archive_page" => {
+            Some("extracted_from")
+        }
+        "download_version_of" | "download_version" | "transcode_of" => Some("download_version_of"),
+        _ => None,
+    }
+}
+
+fn classify_legacy_related_to(
+    row: &EdgeRow,
+    raw_props: &mut Map<String, Value>,
+    ctx: &EdgeImportContext<'_>,
+) -> Result<Option<(&'static str, &'static str)>, String> {
+    // Check explicit classification hints on edge props or role.
+    let hint_keys = [
+        RELATION_KIND_PROPERTY,
+        "relation_kind",
+        "link_kind",
+        "source_relation",
+        "kind",
+        "evidence",
+    ];
+    let mut explicit_hint: Option<(Option<&'static str>, String)> = None;
+    for key in hint_keys {
+        if let Some(val) = raw_props.get(key).and_then(Value::as_str)
+            && !val.trim().is_empty()
+        {
+            explicit_hint = Some((Some(key), val.trim().to_owned()));
+            break;
+        }
+    }
+    if explicit_hint.is_none()
+        && let Some(role) = row.role.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        explicit_hint = Some((None, role.to_owned()));
+    }
+
+    if row.from_table == "works" && row.to_table == "works" {
+        if let Some((hint_key, hint_val)) = explicit_hint {
+            if let Some(kind) = map_work_relation_kind(&hint_val) {
+                if let Some(k) = hint_key
+                    && k != RELATION_KIND_PROPERTY
+                {
+                    raw_props.remove(k);
+                }
+                return Ok(Some((RELATED_WORK_RELATION, kind)));
+            }
+            return Err(format!(
+                "unrecognized work related_to evidence '{hint_val}'"
+            ));
+        }
+        return Err("missing source evidence to classify works -> works related_to edge".into());
+    }
+
+    if row.from_table == "artifacts" && row.to_table == "artifacts" {
+        if let Some((hint_key, hint_val)) = explicit_hint {
+            if let Some(kind) = map_artifact_relation_kind(&hint_val) {
+                if let Some(k) = hint_key
+                    && k != RELATION_KIND_PROPERTY
+                {
+                    raw_props.remove(k);
+                }
+                return Ok(Some((RELATED_ARTIFACT_RELATION, kind)));
+            }
+            return Err(format!(
+                "unrecognized artifact related_to evidence '{hint_val}'"
+            ));
+        }
+        // Fallback to deterministic endpoint artifact evidence (proxy bridge, thumbnail/cover/subtitle, archive source).
+        if let (Some(from_art), Some(to_art)) = (
+            ctx.artifact_by_id.get(&row.from_id),
+            ctx.artifact_by_id.get(&row.to_id),
+        ) {
+            let from_local = identity::is_local_provider(&from_art.source_provider);
+            let to_local = identity::is_local_provider(&to_art.source_provider);
+            if from_local
+                && !to_local
+                && let (Some(h_from), Some(h_to)) = (
+                    ctx.primary_file_hashes.get(&from_art.id),
+                    ctx.primary_file_hashes.get(&to_art.id),
+                )
+                && h_from == h_to
+            {
+                return Ok(Some((RELATED_ARTIFACT_RELATION, "proxy_of")));
+            }
+            let from_role = from_art.media_role.trim().to_ascii_lowercase();
+            let to_role = to_art.media_role.trim().to_ascii_lowercase();
+            if from_role == "thumbnail" && to_role != "thumbnail" {
+                return Ok(Some((RELATED_ARTIFACT_RELATION, "thumbnail_of")));
+            }
+            if from_role == "cover" && to_role != "cover" {
+                return Ok(Some((RELATED_ARTIFACT_RELATION, "cover_of")));
+            }
+            if from_role == "subtitle" && to_role != "subtitle" {
+                return Ok(Some((RELATED_ARTIFACT_RELATION, "subtitle_of")));
+            }
+            let from_kind = from_art.media_kind.trim().to_ascii_lowercase();
+            let to_kind = to_art.media_kind.trim().to_ascii_lowercase();
+            if to_kind == "archive" && from_kind != "archive" {
+                return Ok(Some((RELATED_ARTIFACT_RELATION, "extracted_from")));
+            }
+        }
+        return Err(
+            "missing source evidence to classify artifacts -> artifacts related_to edge".into(),
+        );
+    }
+
+    Err(format!(
+        "unsupported endpoint pair {} -> {} for legacy related_to",
+        row.from_table, row.to_table
+    ))
+}
+
+fn infer_edge_provider<'a>(
+    row: &EdgeRow,
+    ctx: &'a EdgeImportContext<'a>,
+) -> Option<&'a ProviderBinding> {
+    let lookup_table = |table: &str, id: i64| -> Option<&'a ProviderBinding> {
+        match table {
+            "works" => ctx.work_meta.get(&id).map(|m| &m.binding),
+            "artifacts" => ctx.resolved_artifacts.get(&id).map(|r| &r.binding),
+            "authors" => ctx.author_bindings.get(&id),
+            "collections" => ctx.collection_bindings.get(&id),
+            "tags" => ctx.tag_bindings.get(&id),
+            _ => None,
+        }
+    };
+    lookup_table(&row.from_table, row.from_id).or_else(|| lookup_table(&row.to_table, row.to_id))
+}
+
+fn resolve_edge(
     row: &EdgeRow,
     state: &ImportState,
-    work_meta: &BTreeMap<i64, (String, String, String)>,
-    provider_map: &BTreeMap<String, ProviderViewSpec>,
-) -> Result<ItemMutation, BoxError> {
+    ctx: &EdgeImportContext<'_>,
+) -> Result<EdgeResolution, BoxError> {
+    // Reject retired Work -> File shortcut relation explicitly.
+    if row.relation == WORK_FILE_RELATION {
+        return Err(format!(
+            "edge id={}: Work -> File relation '{}' is retired; traverse trove:has_artifact -> trove:representation",
+            row.id, WORK_FILE_RELATION
+        )
+        .into());
+    }
+
     let from_uuid = state
         .get_item(&row.from_table, row.from_id)
         .ok_or_else(|| {
@@ -2716,85 +4429,263 @@ fn build_edge_mutation(
         })?
         .to_owned();
 
-    // Normalize relation names and schema-mandated edge directions.
-    let (relation, parent, child, work_id_hint) = match row.relation.as_str() {
-        "trove:authored_by" | AUTHORED_RELATION => {
-            if row.from_table == "works" && row.to_table == "authors" {
-                (
-                    AUTHORED_RELATION.to_owned(),
-                    to_uuid,
-                    from_uuid,
-                    Some(row.from_id),
-                )
-            } else {
-                let wid = (row.to_table == "works").then_some(row.to_id);
-                (AUTHORED_RELATION.to_owned(), from_uuid, to_uuid, wid)
-            }
-        }
-        IN_COLLECTION_RELATION => {
-            if row.from_table == "works" && row.to_table == "collections" {
-                (
-                    IN_COLLECTION_RELATION.to_owned(),
-                    to_uuid,
-                    from_uuid,
-                    Some(row.from_id),
-                )
-            } else {
-                let wid = (row.to_table == "works").then_some(row.to_id);
-                (IN_COLLECTION_RELATION.to_owned(), from_uuid, to_uuid, wid)
-            }
-        }
-        trove_core::library::catalog::WORK_TAG_RELATION => {
-            if row.from_table == "tags" && row.to_table != "tags" {
-                let wid = (row.to_table == "works").then_some(row.to_id);
-                (
-                    trove_core::library::catalog::WORK_TAG_RELATION.to_owned(),
-                    to_uuid,
-                    from_uuid,
-                    wid,
-                )
-            } else {
-                let wid = (row.from_table == "works").then_some(row.from_id);
-                (
-                    trove_core::library::catalog::WORK_TAG_RELATION.to_owned(),
-                    from_uuid,
-                    to_uuid,
-                    wid,
-                )
-            }
-        }
-        other => {
-            let wid = (row.from_table == "works")
-                .then_some(row.from_id)
-                .or_else(|| (row.to_table == "works").then_some(row.to_id));
-            (other.to_owned(), from_uuid, to_uuid, wid)
-        }
-    };
-
-    let mut properties = ItemProperties::new();
-    if let Some(raw_props) = row
+    let mut raw_props: Map<String, Value> = if let Some(raw) = row
         .props_json
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let parsed: Value = serde_json::from_str(raw_props)?;
+        let parsed: Value = serde_json::from_str(raw)?;
         let Value::Object(map) = parsed else {
             return Err(format!("edge id={} props_json must be a JSON object", row.id).into());
         };
-        for (k, v) in map {
-            if ![SOURCE_PROPERTY, CONFIRMED_PROPERTY, ROLE_PROPERTY].contains(&k.as_str()) {
-                properties.insert(k, v);
+        map
+    } else {
+        Map::new()
+    };
+
+    let mut classified_related = false;
+    let mut forced_relation_kind: Option<&'static str> = None;
+    let (relation, parent_uuid, child_uuid) = match row.relation.as_str() {
+        "trove:authored_by" | AUTHORED_RELATION => {
+            if row.from_table == "works" && row.to_table == "authors" {
+                (AUTHORED_RELATION.to_owned(), to_uuid, from_uuid)
+            } else if row.from_table == "authors" && row.to_table == "works" {
+                (AUTHORED_RELATION.to_owned(), from_uuid, to_uuid)
+            } else {
+                return Err(format!(
+                    "edge id={}: invalid endpoints {} -> {} for {}",
+                    row.id, row.from_table, row.to_table, AUTHORED_RELATION
+                )
+                .into());
             }
         }
+        IN_COLLECTION_RELATION => {
+            if row.from_table == "works" && row.to_table == "collections" {
+                (IN_COLLECTION_RELATION.to_owned(), to_uuid, from_uuid)
+            } else if row.from_table == "collections" && row.to_table == "works" {
+                (IN_COLLECTION_RELATION.to_owned(), from_uuid, to_uuid)
+            } else {
+                return Err(format!(
+                    "edge id={}: invalid endpoints {} -> {} for {}",
+                    row.id, row.from_table, row.to_table, IN_COLLECTION_RELATION
+                )
+                .into());
+            }
+        }
+        WORK_TAG_RELATION => {
+            if row.from_table == "tags" && row.to_table != "tags" {
+                (WORK_TAG_RELATION.to_owned(), to_uuid, from_uuid)
+            } else if row.to_table == "tags" {
+                (WORK_TAG_RELATION.to_owned(), from_uuid, to_uuid)
+            } else {
+                return Err(format!(
+                    "edge id={}: invalid endpoints {} -> {} for {}",
+                    row.id, row.from_table, row.to_table, WORK_TAG_RELATION
+                )
+                .into());
+            }
+        }
+        "trove:reply_to" | "trove:quotes" | "trove:revision_of" | "trove:child_of" => {
+            if row.from_table != "works" || row.to_table != "works" {
+                return Err(format!(
+                    "edge id={}: relation '{}' requires works -> works endpoints",
+                    row.id, row.relation
+                )
+                .into());
+            }
+            let kind = map_work_relation_kind(
+                row.relation.strip_prefix("trove:").unwrap_or(&row.relation),
+            )
+            .unwrap();
+            classified_related = true;
+            forced_relation_kind = Some(kind);
+            (RELATED_WORK_RELATION.to_owned(), from_uuid, to_uuid)
+        }
+        "trove:cover_of"
+        | "trove:thumbnail_of"
+        | "trove:subtitle_of"
+        | "trove:extracted_from"
+        | "trove:proxy_of"
+        | "trove:download_version_of" => {
+            if row.from_table != "artifacts" || row.to_table != "artifacts" {
+                return Err(format!(
+                    "edge id={}: relation '{}' requires artifacts -> artifacts endpoints",
+                    row.id, row.relation
+                )
+                .into());
+            }
+            let kind = map_artifact_relation_kind(
+                row.relation.strip_prefix("trove:").unwrap_or(&row.relation),
+            )
+            .unwrap();
+            classified_related = true;
+            forced_relation_kind = Some(kind);
+            (RELATED_ARTIFACT_RELATION.to_owned(), from_uuid, to_uuid)
+        }
+        "trove:related_to" | "related_to" => {
+            match classify_legacy_related_to(row, &mut raw_props, ctx) {
+                Ok(Some((rel, kind))) => {
+                    classified_related = true;
+                    forced_relation_kind = Some(kind);
+                    (rel.to_owned(), from_uuid, to_uuid)
+                }
+                Ok(None) => {
+                    return Ok(EdgeResolution::Unclassified(UnclassifiedRelation {
+                        edge_row_id: row.id,
+                        raw_relation: row.relation.clone(),
+                        from_table: row.from_table.clone(),
+                        from_id: row.from_id,
+                        to_table: row.to_table.clone(),
+                        to_id: row.to_id,
+                        reason: "unclassifiable related_to edge".into(),
+                    }));
+                }
+                Err(reason) => {
+                    return Ok(EdgeResolution::Unclassified(UnclassifiedRelation {
+                        edge_row_id: row.id,
+                        raw_relation: row.relation.clone(),
+                        from_table: row.from_table.clone(),
+                        from_id: row.from_id,
+                        to_table: row.to_table.clone(),
+                        to_id: row.to_id,
+                        reason,
+                    }));
+                }
+            }
+        }
+        RELATED_WORK_RELATION => {
+            if row.from_table != "works" || row.to_table != "works" {
+                return Err(format!(
+                    "edge id={}: {} requires works -> works endpoints",
+                    row.id, RELATED_WORK_RELATION
+                )
+                .into());
+            }
+            let kind = raw_props
+                .get(RELATION_KIND_PROPERTY)
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    format!(
+                        "edge id={}: {} requires {}",
+                        row.id, RELATED_WORK_RELATION, RELATION_KIND_PROPERTY
+                    )
+                })?;
+            if !ALLOWED_RELATED_WORK_KINDS.contains(&kind) {
+                return Err(format!(
+                    "edge id={}: unsupported {} kind '{kind}'",
+                    row.id, RELATED_WORK_RELATION
+                )
+                .into());
+            }
+            (RELATED_WORK_RELATION.to_owned(), from_uuid, to_uuid)
+        }
+        RELATED_ARTIFACT_RELATION => {
+            if row.from_table != "artifacts" || row.to_table != "artifacts" {
+                return Err(format!(
+                    "edge id={}: {} requires artifacts -> artifacts endpoints",
+                    row.id, RELATED_ARTIFACT_RELATION
+                )
+                .into());
+            }
+            let kind = raw_props
+                .get(RELATION_KIND_PROPERTY)
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    format!(
+                        "edge id={}: {} requires {}",
+                        row.id, RELATED_ARTIFACT_RELATION, RELATION_KIND_PROPERTY
+                    )
+                })?;
+            if !ALLOWED_RELATED_ARTIFACT_KINDS.contains(&kind) {
+                return Err(format!(
+                    "edge id={}: unsupported {} kind '{kind}'",
+                    row.id, RELATED_ARTIFACT_RELATION
+                )
+                .into());
+            }
+            (RELATED_ARTIFACT_RELATION.to_owned(), from_uuid, to_uuid)
+        }
+        PERSON_IDENTITY_RELATION
+        | HAS_BODY_RELATION
+        | WORK_ARTIFACT_RELATION
+        | ARTIFACT_FILE_RELATION
+        | LOCATED_AT_RELATION
+        | TAG_PARENT_RELATION
+        | TAG_ALIAS_RELATION => (row.relation.clone(), from_uuid, to_uuid),
+        other => {
+            return Err(format!(
+                "edge id={}: unknown or unregistered catalog relation '{other}' is not allowed",
+                row.id
+            )
+            .into());
+        }
+    };
+
+    let endpoint_binding = infer_edge_provider(row, ctx);
+    let explicit_source = match raw_props.remove(SOURCE_PROPERTY) {
+        None => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Some(_) => {
+            return Err(format!(
+                "edge id={}: {SOURCE_PROPERTY} in props_json must be a non-empty string",
+                row.id
+            )
+            .into());
+        }
+    };
+    let explicit_confirmed = match raw_props.remove(CONFIRMED_PROPERTY) {
+        None => None,
+        Some(Value::Bool(b)) => Some(b),
+        Some(_) => {
+            return Err(format!(
+                "edge id={}: {CONFIRMED_PROPERTY} in props_json must be a boolean",
+                row.id
+            )
+            .into());
+        }
+    };
+    let explicit_role = match raw_props.remove(ROLE_PROPERTY) {
+        None => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Some(_) => {
+            return Err(format!(
+                "edge id={}: {ROLE_PROPERTY} in props_json must be a non-empty string",
+                row.id
+            )
+            .into());
+        }
+    };
+
+    let mut properties = ItemProperties::new();
+    for (k, v) in raw_props {
+        properties.insert(k, v);
     }
 
-    let source_provider = work_id_hint
-        .and_then(|wid| work_meta.get(&wid))
-        .map(|(provider, _, _)| provider.as_str())
-        .unwrap_or("native-import");
-    properties.insert(SOURCE_PROPERTY.into(), source_provider.into());
-    properties.insert(CONFIRMED_PROPERTY.into(), true.into());
+    let edge_source = match explicit_source {
+        Some(raw_src) => {
+            validate_public_text(&raw_src, "edge source")?;
+            if let Some(binding) = endpoint_binding
+                && identity::providers_equivalent(&raw_src, &binding.slug)
+            {
+                binding.publication_provider.clone()
+            } else {
+                raw_src
+            }
+        }
+        None => endpoint_binding
+            .map(|b| b.publication_provider.clone())
+            .unwrap_or_else(|| "native-import".to_owned()),
+    };
+    properties.insert(SOURCE_PROPERTY.into(), edge_source.into());
+    properties.insert(
+        CONFIRMED_PROPERTY.into(),
+        explicit_confirmed.unwrap_or(true).into(),
+    );
+
+    if let Some(kind) = forced_relation_kind {
+        properties.insert(RELATION_KIND_PROPERTY.into(), kind.into());
+    }
 
     if relation == AUTHORED_RELATION {
         let role = row
@@ -2802,26 +4693,40 @@ fn build_edge_mutation(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or(explicit_role)
             .or_else(|| {
-                provider_map
-                    .get(source_provider)
-                    .map(ProviderViewSpec::effective_creator_role)
+                endpoint_binding
+                    .and_then(|b| ctx.provider_map.get(&b.slug))
+                    .map(|spec| spec.effective_creator_role().to_owned())
             })
-            .unwrap_or("creator");
+            .unwrap_or_else(|| "creator".to_owned());
+        validate_public_text(&role, "edge role")?;
         properties.insert(ROLE_PROPERTY.into(), role.into());
-    } else if let Some(role) = row.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    } else if !classified_related
+        && let Some(role) = row
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or(explicit_role)
+    {
+        validate_public_text(&role, "edge role")?;
         properties.insert(ROLE_PROPERTY.into(), role.into());
     }
 
-    Ok(ItemMutation::Link {
-        temp_id: edge_temp,
-        parent: ItemRef::Id(parent),
-        child: ItemRef::Id(child),
+    // Shared recursive privacy + relation allowlist guard before touching the graph.
+    validate_edge_properties(&relation, &properties)?;
+
+    let identity = EdgeIdentity::from_properties(&relation, &parent_uuid, &child_uuid, &properties);
+    Ok(EdgeResolution::Emit {
         relation,
-        types: Vec::new(),
-        name: String::new(),
+        parent_uuid,
+        child_uuid,
         properties,
-        order: ItemOrderTarget::End,
+        identity,
+        classified_related,
     })
 }
 
