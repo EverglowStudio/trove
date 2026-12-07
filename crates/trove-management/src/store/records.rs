@@ -22,6 +22,8 @@ pub(crate) const KIND_ACCOUNT_IDENTITY_STATE: &str = "account-identity-state";
 const MAX_EXT_RECORD_BYTES: usize = 64 * 1024;
 const EXT_VERSION: u32 = 1;
 const MAX_RETAINED_RUN_PROOFS: usize = 16;
+const MAX_COMPLETED_TARGETS: usize = 512;
+const MAX_COMPLETED_TARGETS_EXT_BYTES: usize = 48 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,6 +88,13 @@ pub struct SubscriptionRuntimeExt {
     pub last_run_proof: Option<LastRunExecutionProof>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub retained_run_proofs: std::collections::BTreeMap<String, LastRunExecutionProof>,
+    /// Targets already published and projected in an incomplete ordinary run
+    /// (`source_id -> source_version`). Prevents hourly re-processing of already-published
+    /// items when a sibling target hits a terminal item-level failure while preserving
+    /// strict checkpoint and `skip_keys` invariants. Cleared on clean ordinary completion
+    /// or committed filter rebind.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub completed_targets: std::collections::BTreeMap<String, String>,
 }
 
 impl SubscriptionRuntimeExt {
@@ -104,6 +113,7 @@ impl SubscriptionRuntimeExt {
             active_run_proof: None,
             last_run_proof: None,
             retained_run_proofs: std::collections::BTreeMap::new(),
+            completed_targets: std::collections::BTreeMap::new(),
         }
     }
 
@@ -157,7 +167,53 @@ impl SubscriptionRuntimeExt {
             }
             validate_run_proof(proof)?;
         }
+        if self.completed_targets.len() > MAX_COMPLETED_TARGETS {
+            return Err(Error::Schema);
+        }
+        for (target_id, version) in &self.completed_targets {
+            if target_id.is_empty()
+                || target_id.len() > 4096
+                || target_id.contains('\0')
+                || version.len() > 4096
+                || version.contains('\0')
+            {
+                return Err(Error::Schema);
+            }
+        }
         Ok(())
+    }
+
+    /// Merge newly published and projected targets into the bounded `completed_targets` map,
+    /// guaranteeing serialized record size stays safely below `MAX_EXT_RECORD_BYTES`.
+    pub(crate) fn record_completed_targets(
+        &mut self,
+        published: &std::collections::BTreeMap<String, String>,
+    ) {
+        for (target_id, version) in published {
+            if target_id.is_empty()
+                || target_id.len() > 4096
+                || target_id.contains('\0')
+                || version.len() > 4096
+                || version.contains('\0')
+            {
+                continue;
+            }
+            if !self.completed_targets.contains_key(target_id)
+                && self.completed_targets.len() >= MAX_COMPLETED_TARGETS
+            {
+                break;
+            }
+            self.completed_targets
+                .insert(target_id.clone(), version.clone());
+        }
+        while !self.completed_targets.is_empty() {
+            match serde_json::to_vec(self) {
+                Ok(bytes) if bytes.len() <= MAX_COMPLETED_TARGETS_EXT_BYTES => break,
+                _ => {
+                    self.completed_targets.pop_last();
+                }
+            }
+        }
     }
 
     pub(crate) fn proof_for_command(&self, command_id: &str) -> Option<&LastRunExecutionProof> {

@@ -6,10 +6,17 @@ mod promotion;
 mod publication;
 pub mod reclamation;
 pub(crate) mod schema;
+pub mod suppression_export;
 #[cfg(test)]
 mod tests;
 
 pub use promotion::{LocalPromotion, TransferredBinding};
+pub use suppression_export::{
+    ActiveDeletionSuppression, DeletionSuppressionExport, DeletionSuppressionState,
+    ExportedMemberClass, ExportedTrashMember, ExportedTrashOrigin,
+    SUPPRESSION_EXPORT_FORMAT_VERSION, SuppressionMismatch, SuppressionReplayReport,
+    SuppressionScope, SuppressionVerificationReport, UnmappedDeletionEntry,
+};
 
 use crate::{
     Error, Management, ManagementStore, Result,
@@ -345,6 +352,10 @@ fn subscription_member_key(
         } else {
             match PublicationMetadata::parse(&source.public_metadata) {
                 Ok(meta) => {
+                    if !meta.has_media() {
+                        // Zero-media work targets have no File/Artifact member identity.
+                        return Ok(None);
+                    }
                     let work_key = meta
                         .work_external_id()
                         .key()
@@ -416,7 +427,7 @@ fn subscription_member_excluded<'a>(
                 let reference = weft_ingest::jobs::PublicationRef {
                     namespace: request.key.namespace.clone(),
                     publication_scope: request.publication_scope.clone(),
-                    target_key,
+                    target_key: target_key.clone(),
                 };
                 let owner = ownership::LogicalFileOwner {
                     source_provider: request.plugin_id.clone(),
@@ -432,6 +443,12 @@ fn subscription_member_excluded<'a>(
                 )
                 .await
                 .map_err(map_exclusion_error)?;
+                if request.incremental.is_some()
+                    && subscription_completed_target_in_transaction(tx, request, &target_key)
+                        .await?
+                {
+                    return Ok(true);
+                }
                 Ok(false)
             }
             ownership::ParsedTargetIdentity::LegacyMember {
@@ -447,6 +464,48 @@ fn subscription_member_excluded<'a>(
             .map_err(map_exclusion_error),
         }
     })
+}
+
+async fn subscription_completed_target_in_transaction(
+    tx: &DatabaseTransaction,
+    request: &weft_ingest::jobs::SubmitJob,
+    target_key: &str,
+) -> weft_ingest::jobs::JobResult<bool> {
+    use crate::store::{entities::subscription_run as runs, records};
+    let Some(run) = runs::Entity::find_by_id(&request.key.command_id)
+        .one(tx)
+        .await
+        .map_err(|error| map_exclusion_error(error.into()))?
+    else {
+        return Ok(false);
+    };
+    if run.window_id.is_some() {
+        return Ok(false);
+    }
+    let Some(ext) = records::read_subscription_ext_in(
+        tx,
+        &request.space.workspace_id,
+        &request.plugin_id,
+        &run.subscription_item_id,
+    )
+    .await
+    .map_err(map_exclusion_error)?
+    else {
+        return Ok(false);
+    };
+    if ext.completed_targets.is_empty() {
+        return Ok(false);
+    }
+    let target =
+        match weft_ingest::jobs::JobStore::target_connection(tx, &request.key, target_key).await {
+            Ok(target) => target,
+            Err(weft_ingest::jobs::JobError::NotFound) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+    Ok(ext
+        .completed_targets
+        .get(&target.source.id)
+        .is_some_and(|recorded| recorded == &target.source.version))
 }
 
 impl ManagementStore {

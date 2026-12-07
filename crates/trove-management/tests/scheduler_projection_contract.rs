@@ -14,7 +14,6 @@ use trove_core::library::{
     Library,
     catalog::{
         ExternalId, SubscriptionConfig, SubscriptionDraft, SubscriptionKind, SubscriptionRoute,
-        WORK_FILE_RELATION,
     },
 };
 use trove_management::api::{
@@ -22,7 +21,7 @@ use trove_management::api::{
     SubscriptionKey, UpdateSubscriptionRequest,
 };
 use trove_management::subscription_pull::PullUpdate;
-use weft_core::items::{ItemFile, ItemMutation, ItemQuery, ItemQueryScope, ItemRef};
+use weft_core::items::{ItemFile, ItemMutation, ItemRef};
 use weft_ingest::jobs::{
     DiscoveryPage, FailureKind, JobKey, JobRecord, SourceTarget, publish_job_target,
 };
@@ -519,23 +518,15 @@ async fn frozen_bytes_stop_until_restart_and_live_file_errors_retry() {
         b"next"
     );
     let library = Library::local(h.route_owner.clone(), SPACE);
-    let parents = library
-        .query(
-            ItemQuery {
-                scope: ItemQueryScope::Parents {
-                    child: live_file,
-                    relation: WORK_FILE_RELATION.into(),
-                },
-                predicate: Default::default(),
-                order: vec![],
-            },
-            String::new(),
-            2,
-        )
+    let works = library.catalog().works_for_file(&live_file).await.unwrap();
+    assert_eq!(works.len(), 1);
+    assert_eq!(works[0].summary.title, "Work");
+    let files = library
+        .catalog()
+        .files_for_work(&works[0].summary.id)
         .await
         .unwrap();
-    assert_eq!(parents.entries.len(), 1);
-    assert_eq!(parents.entries[0].item.title, "Work");
+    assert!(files.iter().any(|item| item.summary.id == live_file));
     drop(library);
     assert!(h.finish().await.is_none());
 }
@@ -600,23 +591,434 @@ async fn terminal_partial_runs_project_only_published_files_and_keep_the_checkpo
                 );
             }
         }
-        let parents = Library::local(h.route_owner.clone(), SPACE)
-            .query(
-                ItemQuery {
-                    scope: ItemQueryScope::Parents {
-                        child: file_id,
-                        relation: WORK_FILE_RELATION.into(),
-                    },
-                    predicate: Default::default(),
-                    order: vec![],
-                },
-                String::new(),
-                2,
-            )
+        let library = Library::local(h.route_owner.clone(), SPACE);
+        let works = library.catalog().works_for_file(&file_id).await.unwrap();
+        assert_eq!(works.len(), 1);
+        assert_eq!(works[0].summary.title, "Work");
+        let files = library
+            .catalog()
+            .files_for_work(&works[0].summary.id)
             .await
             .unwrap();
-        assert_eq!(parents.entries.len(), 1);
-        assert_eq!(parents.entries[0].item.title, "Work");
+        assert!(files.iter().any(|item| item.summary.id == file_id));
+        drop(library);
         assert!(h.finish().await.is_none());
     }
+}
+
+async fn force_due(h: &Harness, sub: &SubscriptionKey) {
+    let mut entry = h.management.get_subscription(sub.clone()).await.unwrap();
+    let mut config: SubscriptionConfig =
+        serde_json::from_slice::<SubscriptionDraft>(&entry.draft_json)
+            .unwrap()
+            .config;
+    for enabled in [false, true] {
+        config.enabled = enabled;
+        entry = h
+            .management
+            .update_subscription(UpdateSubscriptionRequest {
+                key: Some(sub.clone()).into(),
+                command_id: id(),
+                config_json: serde_json::to_vec(&config).unwrap(),
+                expected_revision: entry.revision,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn partial_success_with_terminal_item_failure_skips_completed_targets_without_hourly_reloop()
+{
+    use trove_management::subscription_pull::PullWork;
+
+    let h = Harness::open().await;
+    let sub = subscribe_with_skip(&h, "r2-single-item-isolation", vec!["user-skip".into()]).await;
+    start(&h);
+
+    let make_target = |target_id: &str, version: &str| SourceTarget {
+        id: target_id.into(),
+        name: format!("{target_id}.bin"),
+        version: version.into(),
+        directory: false,
+        size: Some(3),
+        public_metadata: serde_json::to_vec(&serde_json::json!({
+            "work": {
+                "external_id": { "namespace": "fixture", "value": format!("work:{target_id}") },
+                "title": format!("Work {target_id}")
+            },
+            "media": {
+                "external_id": { "namespace": "fixture", "value": format!("media:{target_id}") },
+                "name": format!("{target_id}.bin"),
+                "kind": "file"
+            }
+        }))
+        .unwrap(),
+    };
+
+    // Run 1: Discover GOOD_1 (v1), BAD (v1), GOOD_2 (v1).
+    // GOOD_1 and GOOD_2 publish and project cleanly; BAD hits terminal DataLoss.
+    let (claim1, root1) = claim_root(&h, &sub).await;
+    let proof1 = claim1.lease_proof();
+    let run1_cmd = proof1.key.command_id.clone();
+    let good1_v1 = make_target("good-1", "v1");
+    let bad_v1 = make_target("bad-item", "v1");
+    let good2_v1 = make_target("good-2", "v1");
+    h.management
+        .record_subscription_pull(
+            &proof1,
+            PullUpdate::Page {
+                directory: root1.key.clone(),
+                cursor: vec![],
+                next_cursor: vec![],
+                candidate_checkpoint: b"head-r2".to_vec(),
+                targets: vec![good1_v1.clone(), bad_v1.clone(), good2_v1.clone()],
+                checkpoints: vec![],
+                confirmed_skips: 0,
+            },
+        )
+        .await
+        .unwrap();
+
+    let jobs = h.ingest.jobs();
+    for target in [&good1_v1, &good2_v1] {
+        let snap = jobs.target(&proof1.key, &target.key()).await.unwrap();
+        publish_file(&h, &claim1, &snap).await;
+    }
+    h.management
+        .record_subscription_pull(
+            &proof1,
+            PullUpdate::TargetFailed {
+                target_key: bad_v1.key(),
+                code: connectrpc::ErrorCode::DataLoss.grpc_code() as i32,
+            },
+        )
+        .await
+        .unwrap();
+    h.management
+        .complete_subscription_pull(&proof1)
+        .await
+        .unwrap();
+    h.management.wake_subscription_scheduler();
+
+    let run1 = until(async || {
+        h.management
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(sub.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|r| r.command_id == run1_cmd && r.finished_at_ms.is_some())
+    })
+    .await;
+    assert_eq!(run1.state, "failed");
+    assert_eq!((run1.published, run1.failed), (2, 1));
+    assert_eq!(run1.committed_checkpoint, PREVIOUS);
+
+    // Verify `completed_targets` persisted GOOD_1 & GOOD_2 while `skip_keys` stays untouched.
+    let state1 = h
+        .management
+        .get_subscription(sub.clone())
+        .await
+        .unwrap()
+        .runtime
+        .into_option()
+        .unwrap();
+    assert_eq!(state1.skip_keys, ["user-skip"]);
+    assert_eq!(state1.retry_keys, ["bad-item"]);
+    let ext1 = h
+        .management
+        .store
+        .read_subscription_ext(SPACE, "management-fixture", &sub.item_id)
+        .await
+        .unwrap()
+        .expect("subscription runtime ext must persist completed_targets");
+    assert_eq!(
+        ext1.completed_targets.get("good-1").map(String::as_str),
+        Some("v1")
+    );
+    assert_eq!(
+        ext1.completed_targets.get("good-2").map(String::as_str),
+        Some("v1")
+    );
+    assert!(!ext1.completed_targets.contains_key("bad-item"));
+
+    // Run 2: Force next run due (same checkpoint PREVIOUS).
+    // Discovery re-emits GOOD_1 (v1), BAD (v1), GOOD_2 (v1).
+    // Verify GOOD_1 & GOOD_2 are NEVER returned as `PullWork::File` (excluded immediately!).
+    force_due(&h, &sub).await;
+    let (claim2, root2) = claim_root(&h, &sub).await;
+    let proof2 = claim2.lease_proof();
+    let run2_cmd = proof2.key.command_id.clone();
+    let assignment2 = h
+        .management
+        .store
+        .pull_subscription_assignment("fixture-peer", &run2_cmd)
+        .await
+        .unwrap();
+    let selectors2: Value = serde_json::from_slice(&assignment2.start.context_json).unwrap();
+    assert_eq!(selectors2["skip_keys"], serde_json::json!(["user-skip"]));
+    assert_eq!(selectors2["retry_keys"], serde_json::json!(["bad-item"]));
+    assert_eq!(
+        selectors2["completed_target_keys"],
+        serde_json::json!(["good-1", "good-2"])
+    );
+
+    h.management
+        .record_subscription_pull(
+            &proof2,
+            PullUpdate::Page {
+                directory: root2.key.clone(),
+                cursor: vec![],
+                next_cursor: vec![],
+                candidate_checkpoint: b"head-r2".to_vec(),
+                targets: vec![good1_v1.clone(), bad_v1.clone(), good2_v1.clone()],
+                checkpoints: vec![],
+                confirmed_skips: 0,
+            },
+        )
+        .await
+        .unwrap();
+    let mut run2_dispatched = Vec::new();
+    loop {
+        match h
+            .management
+            .next_subscription_pull_work(&proof2)
+            .await
+            .unwrap()
+        {
+            PullWork::File { target, .. } => {
+                run2_dispatched.push(target.id.clone());
+                assert_eq!(
+                    target.id, "bad-item",
+                    "already-published targets must NEVER be re-dispatched in Run 2"
+                );
+                h.management
+                    .record_subscription_pull(
+                        &proof2,
+                        PullUpdate::TargetFailed {
+                            target_key: target.key(),
+                            code: connectrpc::ErrorCode::NotFound.grpc_code() as i32,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            PullWork::Complete => break,
+            _ => panic!("unexpected pull work in Run 2"),
+        }
+    }
+    assert_eq!(run2_dispatched, vec!["bad-item".to_owned()]);
+    for skipped_id in ["good-1", "good-2"] {
+        let target = jobs
+            .target(&proof2.key, &make_target(skipped_id, "v1").key())
+            .await
+            .unwrap();
+        assert!(target.excluded, "{skipped_id} must be excluded in Run 2");
+        assert!(target.publication.is_none());
+        assert_eq!(target.high_water_bytes, 0);
+    }
+    h.management
+        .complete_subscription_pull(&proof2)
+        .await
+        .unwrap();
+    h.management.wake_subscription_scheduler();
+    let run2 = until(async || {
+        h.management
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(sub.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|r| r.command_id == run2_cmd && r.finished_at_ms.is_some())
+    })
+    .await;
+    assert_eq!(run2.state, "failed");
+    assert_eq!(run2.published, 0);
+
+    // Run 2b: Verify a genuine version bump (`good-1` v1 -> v2) is NOT suppressed by
+    // `completed_targets`, while unchanged `good-2` (v1) remains excluded immediately!
+    force_due(&h, &sub).await;
+    let (claim2b, root2b) = claim_root(&h, &sub).await;
+    let proof2b = claim2b.lease_proof();
+    let run2b_cmd = proof2b.key.command_id.clone();
+    let good1_v2 = make_target("good-1", "v2");
+    h.management
+        .record_subscription_pull(
+            &proof2b,
+            PullUpdate::Page {
+                directory: root2b.key.clone(),
+                cursor: vec![],
+                next_cursor: vec![],
+                candidate_checkpoint: b"head-r2".to_vec(),
+                targets: vec![good1_v2.clone(), good2_v1.clone()],
+                checkpoints: vec![],
+                confirmed_skips: 0,
+            },
+        )
+        .await
+        .unwrap();
+    let mut run2b_dispatched = Vec::new();
+    loop {
+        match h
+            .management
+            .next_subscription_pull_work(&proof2b)
+            .await
+            .unwrap()
+        {
+            PullWork::File { target, .. } => {
+                run2b_dispatched.push((target.id.clone(), target.version.clone()));
+                // Mark failed so Run 2b tests admission without mutating already-published File types.
+                h.management
+                    .record_subscription_pull(
+                        &proof2b,
+                        PullUpdate::TargetFailed {
+                            target_key: target.key(),
+                            code: connectrpc::ErrorCode::Unavailable.grpc_code() as i32,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            PullWork::Complete => break,
+            _ => panic!("unexpected pull work in Run 2b"),
+        }
+    }
+    assert_eq!(
+        run2b_dispatched,
+        vec![("good-1".to_owned(), "v2".to_owned())],
+        "genuine version bump (good-1 v2) must NOT be suppressed while good-2 v1 stays skipped"
+    );
+    let good2_snap = jobs.target(&proof2b.key, &good2_v1.key()).await.unwrap();
+    assert!(good2_snap.excluded);
+    h.management
+        .complete_subscription_pull(&proof2b)
+        .await
+        .unwrap();
+    h.management.wake_subscription_scheduler();
+    let run2b = until(async || {
+        h.management
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(sub.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|r| r.command_id == run2b_cmd && r.finished_at_ms.is_some())
+    })
+    .await;
+    assert_eq!(run2b.state, "failed");
+    // Because `good-1` failed on v2, `good-1` was evicted from `completed_targets` while `good-2` stayed.
+    let ext2b = h
+        .management
+        .store
+        .read_subscription_ext(SPACE, "management-fixture", &sub.item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!ext2b.completed_targets.contains_key("good-1"));
+    assert_eq!(
+        ext2b.completed_targets.get("good-2").map(String::as_str),
+        Some("v1")
+    );
+
+    // Run 3: `good-2` (v1) stays skipped, `bad-item` recovers alongside a fresh `good-3`,
+    // Run 3 completes cleanly, checkpoint advances to HEAD, and `completed_targets` clears!
+    force_due(&h, &sub).await;
+    let (claim3, root3) = claim_root(&h, &sub).await;
+    let proof3 = claim3.lease_proof();
+    let run3_cmd = proof3.key.command_id.clone();
+    let good3_v1 = make_target("good-3", "v1");
+    h.management
+        .record_subscription_pull(
+            &proof3,
+            PullUpdate::Page {
+                directory: root3.key.clone(),
+                cursor: vec![],
+                next_cursor: vec![],
+                candidate_checkpoint: b"head-r2".to_vec(),
+                targets: vec![bad_v1.clone(), good2_v1.clone(), good3_v1.clone()],
+                checkpoints: vec![],
+                confirmed_skips: 0,
+            },
+        )
+        .await
+        .unwrap();
+    let mut run3_dispatched = Vec::new();
+    loop {
+        match h
+            .management
+            .next_subscription_pull_work(&proof3)
+            .await
+            .unwrap()
+        {
+            PullWork::File { target, .. } => {
+                run3_dispatched.push((target.id.clone(), target.version.clone()));
+                let snap = jobs.target(&proof3.key, &target.key()).await.unwrap();
+                publish_file(&h, &claim3, &snap).await;
+            }
+            PullWork::Complete => break,
+            _ => panic!("unexpected pull work in Run 3"),
+        }
+    }
+    run3_dispatched.sort();
+    assert_eq!(
+        run3_dispatched,
+        vec![
+            ("bad-item".to_owned(), "v1".to_owned()),
+            ("good-3".to_owned(), "v1".to_owned()),
+        ],
+        "failed item (bad-item) and fresh target (good-3) must run while good-2 v1 stays skipped"
+    );
+    h.management
+        .complete_subscription_pull(&proof3)
+        .await
+        .unwrap();
+    h.management.wake_subscription_scheduler();
+    let run3 = until(async || {
+        h.management
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(sub.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|r| r.command_id == run3_cmd && r.finished_at_ms.is_some())
+    })
+    .await;
+    assert_eq!(run3.state, "completed");
+    assert_eq!(run3.committed_checkpoint, b"head-r2");
+    let ext3 = h
+        .management
+        .store
+        .read_subscription_ext(SPACE, "management-fixture", &sub.item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        ext3.completed_targets.is_empty(),
+        "clean ordinary run completion must clear completed_targets"
+    );
+    let state3 = h
+        .management
+        .get_subscription(sub)
+        .await
+        .unwrap()
+        .runtime
+        .into_option()
+        .unwrap();
+    assert_eq!(state3.skip_keys, ["user-skip"]);
+    assert_eq!(state3.retry_keys, ["good-1"]);
+    assert!(h.finish().await.is_none());
 }

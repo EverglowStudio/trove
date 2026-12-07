@@ -58,7 +58,12 @@ pub use error::{Error, Failure, Result};
 #[cfg(unix)]
 pub use query::{PageMetadataQuery, PageMetadataReceipt};
 #[cfg(unix)]
-pub use recently_deleted::LocalPromotion;
+pub use recently_deleted::{
+    ActiveDeletionSuppression, DeletionSuppressionExport, DeletionSuppressionState,
+    ExportedMemberClass, ExportedTrashMember, ExportedTrashOrigin, LocalPromotion,
+    SUPPRESSION_EXPORT_FORMAT_VERSION, SuppressionMismatch, SuppressionReplayReport,
+    SuppressionScope, SuppressionVerificationReport, UnmappedDeletionEntry,
+};
 #[cfg(unix)]
 pub use runtime::subscription_pull;
 #[cfg(unix)]

@@ -35,7 +35,14 @@ async fn deadline_is_inclusive_and_stale_restore_cannot_reactivate_a_member_afte
         media_type: "image/jpeg".into(),
         ..Default::default()
     };
-    let source_key = "[\"trove:publication-member\",\"fixture\"]";
+    let source_key = trove_core::library::catalog::identity::MemberIdentity::single_file_target(
+        "fixture",
+        trove_core::library::catalog::identity::AccountScope::Shared,
+        "fixture",
+    )
+    .key()
+    .unwrap();
+    let source_key = source_key.as_str();
     let created = platform
         .item_mutate(
             &space,
@@ -274,4 +281,420 @@ fn link(temp_id: &str, parent: &str, child: &str, relation: &str) -> ItemMutatio
         properties: Default::default(),
         order: ItemOrderTarget::End,
     }
+}
+
+#[tokio::test]
+async fn unified_three_class_member_identity_suppression_restore_and_cross_account_isolation() {
+    use trove_core::library::{
+        ItemQuery, ItemQueryScope, Library,
+        catalog::{
+            FILE_TYPE,
+            identity::{AccountScope, LocalMemberIdentity, LocalPromotionEvidence, MemberIdentity},
+            projection::{PublicationMetadata, PublishedFile},
+        },
+    };
+    use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
+    use weft_ingest::jobs::{JobKey, SourceTarget, SubmitJob};
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite:{}",
+        dir.path().join("unified-identity.sqlite").display()
+    );
+    let owner = Owner::open(&url).await.unwrap();
+    let platform = std::sync::Arc::new(Store::open(&url).await.unwrap());
+    let mut store = ManagementStore::open(&platform).await.unwrap();
+    store.attach_owner(&owner);
+    let files = ManagedFiles::new(FileStore::open(dir.path().join("cas")).unwrap());
+    let workspace = "unified-identity-ws";
+    let scope = TrashScope::library_owner(workspace).unwrap();
+    let library = Library::local(owner.clone(), workspace);
+    library.catalog().initialize().await.unwrap();
+
+    let project_file =
+        |name: String, bytes: Vec<u8>, provider: String, meta_obj: PublicationMetadata| {
+            let dir_path = dir.path().to_path_buf();
+            let files = &files;
+            let library = &library;
+            async move {
+                let path = dir_path.join(format!("{}-{name}", id()));
+                std::fs::write(&path, &bytes).unwrap();
+                let manifest = files.import_file(&path).await.unwrap();
+                let item_file = ItemFile {
+                    hash: manifest.hash,
+                    size: manifest.size,
+                    media_type: "image/jpeg".into(),
+                };
+                let created = library
+                    .apply(
+                        id(),
+                        None,
+                        vec![ItemMutation::Create {
+                            temp_id: "file".into(),
+                            kind: ItemContentKind::File,
+                            types: vec![],
+                            title: name.clone(),
+                            properties: Default::default(),
+                            file: Some(item_file.clone()),
+                        }],
+                    )
+                    .await
+                    .unwrap();
+                let file_id = created.created_items["file"].clone();
+                library
+                    .catalog()
+                    .project_metadata(
+                        &provider,
+                        PublishedFile {
+                            item_id: &file_id,
+                            file: Some(&item_file),
+                            first_published_at_ms: Some(1_780_600_000_000),
+                            ..Default::default()
+                        },
+                        &meta_obj,
+                    )
+                    .await
+                    .unwrap();
+                let rep = library
+                    .query(
+                        ItemQuery {
+                            scope: ItemQueryScope::Parents {
+                                child: file_id.clone(),
+                                relation: ARTIFACT_FILE_RELATION.into(),
+                            },
+                            predicate: Default::default(),
+                            order: Vec::new(),
+                        },
+                        String::new(),
+                        4,
+                    )
+                    .await
+                    .unwrap();
+                let artifact_id = rep.entries[0].item.id.clone();
+                let binding_id = rep.entries[0].edge.as_ref().unwrap().id.clone();
+                let works = library.catalog().works_for_file(&file_id).await.unwrap();
+                assert_eq!(works.len(), 1);
+                let work_id = works[0].summary.id.clone();
+                // Verify retired `Work -> File` (`trove:file`) relation is NEVER written.
+                let legacy_edges = library
+                    .query(
+                        ItemQuery {
+                            scope: ItemQueryScope::Children {
+                                parent: work_id.clone(),
+                                relation: FILE_TYPE.into(),
+                            },
+                            predicate: Default::default(),
+                            order: Vec::new(),
+                        },
+                        String::new(),
+                        4,
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    legacy_edges.entries.is_empty(),
+                    "retired Work->File relation edge must never be created"
+                );
+                let work_files = library.catalog().files_for_work(&work_id).await.unwrap();
+                assert!(work_files.iter().any(|item| item.summary.id == file_id));
+                (work_id, artifact_id, binding_id, file_id, item_file)
+            }
+        };
+
+    let make_trash = |work_id: String,
+                      artifact_id: String,
+                      binding_id: String,
+                      file_id: String,
+                      file: ItemFile,
+                      name: &str| {
+        TrashMemberRequest {
+            workspace_id: workspace.into(),
+            command_id: id(),
+            member: Some(TrashMember {
+                work_id,
+                artifact_id,
+                binding_id,
+                file_id,
+                file: Some(PublicationFile {
+                    hash: file.hash,
+                    size: file.size,
+                    media_type: file.media_type,
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .into(),
+            origin: Some(TrashOrigin {
+                view_version: 1,
+                name: name.into(),
+                parent_json: serde_json::to_vec(&DirectoryKey {
+                    library: scope.space(),
+                    view: DATE_TYPE_VIEW.into(),
+                    node: "media".into(),
+                    groups: vec![],
+                })
+                .unwrap(),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        }
+    };
+
+    // 1. Class 1 (Platform, account-scoped) cross-account isolation:
+    //    Account A and Account B share the exact same work/media IDs on an account-scoped provider.
+    let acct_a_bytes = serde_json::to_vec(&serde_json::json!({
+        "account_scope": "acct-a",
+        "scope_mode": "account_scoped",
+        "work": { "external_id": { "namespace": "trove.cloud:acct-a", "value": "item:42" }, "title": "Private A" },
+        "media": { "external_id": { "namespace": "trove.cloud:acct-a", "value": "media:42" }, "name": "a.jpg", "kind": "image" }
+    }))
+    .unwrap();
+    let acct_b_bytes = serde_json::to_vec(&serde_json::json!({
+        "account_scope": "acct-b",
+        "scope_mode": "account_scoped",
+        "work": { "external_id": { "namespace": "trove.cloud:acct-b", "value": "item:42" }, "title": "Private B" },
+        "media": { "external_id": { "namespace": "trove.cloud:acct-b", "value": "media:42" }, "name": "b.jpg", "kind": "image" }
+    }))
+    .unwrap();
+    let meta_a = PublicationMetadata::parse(&acct_a_bytes).unwrap();
+    let meta_b = PublicationMetadata::parse(&acct_b_bytes).unwrap();
+    let key_a = meta_a
+        .member_external_id("trove.cloud")
+        .unwrap()
+        .key()
+        .unwrap();
+    let key_b = meta_b
+        .member_external_id("trove.cloud")
+        .unwrap()
+        .key()
+        .unwrap();
+    assert_ne!(key_a, key_b);
+
+    let (wa, aa, ba, fa, file_a) = project_file(
+        "a.jpg".into(),
+        b"acct-a-bytes".to_vec(),
+        "trove.cloud".into(),
+        meta_a,
+    )
+    .await;
+    let (_wb, _ab, _bb, _fb, _file_b) = project_file(
+        "b.jpg".into(),
+        b"acct-b-bytes".to_vec(),
+        "trove.cloud".into(),
+        meta_b,
+    )
+    .await;
+
+    // Delete Account A's member -> Account A is suppressed, Account B is NOT suppressed!
+    let receipt_a = store
+        .delete_member(
+            &platform,
+            &scope,
+            make_trash(wa, aa, ba, fa, file_a, "a.jpg"),
+            || Ok(1_780_600_100_000),
+        )
+        .await
+        .unwrap();
+    let target_node = platform.identity().await.unwrap();
+    let tx = store.begin().await.unwrap();
+    let sub_req = SubmitJob {
+        key: JobKey {
+            namespace: "trove".into(),
+            command_id: id(),
+        },
+        publication_scope: "scope-cloud".into(),
+        target_node,
+        plugin_id: "trove.cloud".into(),
+        artifact: "v1".into(),
+        space: scope.space(),
+        parent_item_id: None,
+        source: "cloud-root".into(),
+        expected_root: None,
+        incremental: Some(weft_ingest::jobs::IncrementalDiscovery::Initial),
+        name: "cloud".into(),
+        max_file_bytes: 1024 * 1024,
+    };
+    let target_a = SourceTarget {
+        id: "t-a".into(),
+        name: "a.jpg".into(),
+        version: "v1".into(),
+        size: Some(12),
+        directory: false,
+        public_metadata: acct_a_bytes,
+    };
+    let target_b = SourceTarget {
+        id: "t-b".into(),
+        name: "b.jpg".into(),
+        version: "v1".into(),
+        size: Some(12),
+        directory: false,
+        public_metadata: acct_b_bytes,
+    };
+    async fn check_excluded(
+        tx: &DatabaseTransaction,
+        req: &SubmitJob,
+        target: &SourceTarget,
+    ) -> bool {
+        let key = (SUBSCRIBED_MEMBER_EXCLUSION.identity)(req, target)
+            .unwrap()
+            .expect("media target must resolve exclusion identity");
+        (SUBSCRIBED_MEMBER_EXCLUSION.excluded)(tx, req, &key)
+            .await
+            .unwrap()
+    }
+    assert!(
+        check_excluded(&tx, &sub_req, &target_a).await,
+        "deleted Account A member must be blocked cleanly on re-ingest"
+    );
+    assert!(
+        !check_excluded(&tx, &sub_req, &target_b).await,
+        "Account A deletion must NEVER suppress Account B with identical work/media IDs"
+    );
+    tx.commit().await.unwrap();
+
+    // Restore Account A -> re-ingest is unblocked cleanly!
+    store
+        .restore_member(
+            &platform,
+            &scope,
+            RestoreMemberRequest {
+                command_id: id(),
+                key: receipt_a.key,
+                ..Default::default()
+            },
+            || Ok(1_780_600_200_000),
+        )
+        .await
+        .unwrap();
+    let tx = store.begin().await.unwrap();
+    assert!(
+        !check_excluded(&tx, &sub_req, &target_a).await,
+        "restoring Account A member must end suppression"
+    );
+    tx.commit().await.unwrap();
+
+    // 2. Class 2 (SingleFileTarget) & Class 3 (Local durable UUID):
+    //    Import -> delete -> suppressed via unified `recently_deleted_excludes_publication` -> restore -> unblocked.
+    let dummy = ItemFile {
+        hash: String::new(),
+        size: 0,
+        media_type: "image/jpeg".into(),
+    };
+    let single_meta =
+        PublicationMetadata::from_file("trove.alpha", "file:sf-9", "sf.jpg", &dummy, None);
+    let single_key =
+        MemberIdentity::single_file_target("trove.alpha", AccountScope::Shared, "file:sf-9")
+            .key()
+            .unwrap();
+    let (ws, as_, bs, fs, file_s) = project_file(
+        "sf.jpg".into(),
+        b"single-file-bytes".to_vec(),
+        "trove.alpha".into(),
+        single_meta,
+    )
+    .await;
+    let receipt_s = store
+        .delete_member(
+            &platform,
+            &scope,
+            make_trash(ws, as_, bs, fs, file_s, "sf.jpg"),
+            || Ok(1_780_600_300_000),
+        )
+        .await
+        .unwrap();
+    assert!(
+        ManagementStore::recently_deleted_excludes_publication_in_transaction(
+            &store.connection,
+            workspace,
+            &single_key,
+        )
+        .await
+        .unwrap()
+    );
+    store
+        .restore_member(
+            &platform,
+            &scope,
+            RestoreMemberRequest {
+                command_id: id(),
+                key: receipt_s.key,
+                ..Default::default()
+            },
+            || Ok(1_780_600_400_000),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !ManagementStore::recently_deleted_excludes_publication_in_transaction(
+            &store.connection,
+            workspace,
+            &single_key,
+        )
+        .await
+        .unwrap()
+    );
+
+    let local_id = LocalMemberIdentity::new_v7(LocalPromotionEvidence::default()).unwrap();
+    let local_key = MemberIdentity::local(local_id.clone()).key().unwrap();
+    let local_meta =
+        PublicationMetadata::from_local_member(local_id, "local-doc.jpg", &dummy, None).unwrap();
+    let (wl, al, bl, fl, file_l) = project_file(
+        "local-doc.jpg".into(),
+        b"local-uuid-bytes".to_vec(),
+        "weft.local-import".into(),
+        local_meta,
+    )
+    .await;
+    let receipt_l = store
+        .delete_member(
+            &platform,
+            &scope,
+            make_trash(wl, al, bl, fl, file_l, "local-doc.jpg"),
+            || Ok(1_780_600_500_000),
+        )
+        .await
+        .unwrap();
+    assert!(
+        ManagementStore::recently_deleted_excludes_publication_in_transaction(
+            &store.connection,
+            workspace,
+            &local_key,
+        )
+        .await
+        .unwrap()
+    );
+    store
+        .restore_member(
+            &platform,
+            &scope,
+            RestoreMemberRequest {
+                command_id: id(),
+                key: receipt_l.key,
+                ..Default::default()
+            },
+            || Ok(1_780_600_600_000),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !ManagementStore::recently_deleted_excludes_publication_in_transaction(
+            &store.connection,
+            workspace,
+            &local_key,
+        )
+        .await
+        .unwrap()
+    );
+
+    drop((library, store));
+    files.close().await.unwrap();
+    owner.close().await.unwrap();
+    std::sync::Arc::try_unwrap(platform)
+        .ok()
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
 }

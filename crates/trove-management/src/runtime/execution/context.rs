@@ -255,7 +255,8 @@ pub(super) async fn account_context(
                 "subscription_run is reserved for scheduled subscriptions",
             ));
         }
-        has_retry_selector = selectors.contains_key("retry_keys");
+        has_retry_selector =
+            selectors.contains_key("retry_keys") || selectors.contains_key("completed_target_keys");
         for (key, value) in selectors {
             if context.insert(key, value).is_some() {
                 return Err(Error::Invalid("call context overrides account context"));

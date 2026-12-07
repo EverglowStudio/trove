@@ -18,6 +18,7 @@ use trove_core::library::{
     catalog::{
         ARTIFACT_FILE_RELATION, EXTERNAL_ID_PROPERTY,
         facts::{DEFAULT_VARIANT_KEY, VARIANT_KEY},
+        identity,
     },
 };
 use weft_ingest::jobs::{JobStore, PublicationRef, SourceTarget, SubmitJob};
@@ -169,7 +170,7 @@ impl ManagementStore {
             return Ok(());
         };
         if current.workspace != workspace
-            || current.source_provider != owner.source_provider
+            || !identity::providers_equivalent(&current.source_provider, &owner.source_provider)
             || current.work_key != owner.work_key
             || current.member_key != owner.member_key
             || current.variant_key != owner.variant_key
@@ -222,7 +223,7 @@ impl ManagementStore {
         .ok_or(Error::Schema)?;
 
         if current.workspace != workspace
-            || current.source_provider != owner.source_provider
+            || !identity::providers_equivalent(&current.source_provider, &owner.source_provider)
             || current.work_key != owner.work_key
             || current.member_key != owner.member_key
             || current.variant_key != owner.variant_key
@@ -253,7 +254,7 @@ impl ManagementStore {
                 .one(tx)
                 .await?
         {
-            if existing.source_provider != owner.source_provider
+            if !identity::providers_equivalent(&existing.source_provider, &owner.source_provider)
                 || existing.work_key != owner.work_key
                 || existing.member_key != owner.member_key
                 || existing.variant_key != owner.variant_key
@@ -339,7 +340,7 @@ impl ManagementStore {
                 .one(tx)
                 .await?
                 .ok_or(Error::Schema)?;
-        if current.source_provider != owner.source_provider
+        if !identity::providers_equivalent(&current.source_provider, &owner.source_provider)
             || current.work_key != owner.work_key
             || current.member_key != owner.member_key
             || current.variant_key != owner.variant_key
@@ -361,11 +362,14 @@ impl ManagementStore {
         if target.directory {
             return Ok(());
         }
-        let owner = crate::runtime::scheduler::publications::resolve_target_owner(
+        let Some(owner) = crate::runtime::scheduler::publications::resolve_target_owner(
             &request.plugin_id,
             delegated_owner,
             target,
-        )?;
+        )?
+        else {
+            return Ok(());
+        };
         let reference = PublicationRef {
             namespace: request.key.namespace.clone(),
             publication_scope: request.publication_scope.clone(),

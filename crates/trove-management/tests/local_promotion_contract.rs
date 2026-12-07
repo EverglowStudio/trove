@@ -6,9 +6,9 @@ use trove_core::library::{
     ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemQuery, ItemQueryScope, ItemRef,
     Library,
     catalog::{
-        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, CONFIRMED_PROPERTY, ExternalId, LOCATED_AT_RELATION,
-        Record, SOURCE_LOCATION_TYPE, SOURCE_PROPERTY, TAG_TYPE, WORK_ARTIFACT_RELATION,
-        WORK_TAG_RELATION, WORK_TYPE,
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, CONFIRMED_PROPERTY, ExternalId, FILE_TYPE,
+        LOCATED_AT_RELATION, Record, SOURCE_LOCATION_TYPE, SOURCE_PROPERTY, TAG_TYPE,
+        WORK_ARTIFACT_RELATION, WORK_TAG_RELATION, WORK_TYPE,
         facts::{
             IS_PREFERRED, MEDIA_KIND, MEDIA_ROLE, RATING100, SOURCE_PARENT_DIR, SOURCE_PROVIDER,
             SOURCE_REL_PATH, USER_NOTE_PROPERTY, VARIANT_KEY,
@@ -226,7 +226,7 @@ async fn seed_local_shell(
         ItemMutation::Create {
             temp_id: "file".into(),
             kind: ItemContentKind::File,
-            types: Vec::new(),
+            types: vec![FILE_TYPE.into()],
             title: leaf.into(),
             properties: Default::default(),
             file: Some(file.clone()),
@@ -286,7 +286,7 @@ async fn seed_local_shell(
         mutations.push(ItemMutation::Create {
             temp_id: "alt-file".into(),
             kind: ItemContentKind::File,
-            types: Vec::new(),
+            types: vec![FILE_TYPE.into()],
             title: format!("{alt_variant}-{leaf}"),
             properties: Default::default(),
             file: Some(alt_file.clone()),
@@ -1214,7 +1214,7 @@ async fn promote_local_member_blocks_retirement_when_source_has_retained_deleted
                 ItemMutation::Create {
                     temp_id: "sib-file".into(),
                     kind: ItemContentKind::File,
-                    types: Vec::new(),
+                    types: vec![FILE_TYPE.into()],
                     title: "sib-dead.mp4".into(),
                     properties: Default::default(),
                     file: Some(f_dead.clone()),

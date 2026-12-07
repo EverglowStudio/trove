@@ -5,7 +5,7 @@ use super::{
     *,
 };
 use sea_orm::{ActiveModelTrait, IntoActiveModel};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
     catalog::{
         ResolvedInitialWindow, SUBSCRIPTION_RUN_CONTEXT_KEY, SubscriptionFilters,
@@ -468,6 +468,7 @@ impl ManagementStore {
             {
                 pending.catalog_committed = true;
                 pending.target_revision = committed_revision;
+                ext.completed_targets.clear();
                 records::upsert_subscription_ext_in(&tx, &ext).await?;
             }
             Ok(())
@@ -797,25 +798,35 @@ fn run_wire(row: runs::Model) -> Result<SubscriptionRun> {
     })
 }
 
-/// Fit generated retry selectors around mandatory fields, including any credentials and lease
-/// that only the execution owner can see. A key too large for the remainder yields to later keys.
+/// Fit generated retry selectors (and optional completed-target hints) around mandatory
+/// fields, including any credentials and lease that only the execution owner can see.
+/// A key too large for the remainder yields to later keys; `retry_keys` always takes
+/// priority over `completed_target_keys`.
 pub(crate) fn encode_retry_context(
     mut context: serde_json::Map<String, serde_json::Value>,
     limit: usize,
 ) -> Result<Vec<u8>> {
-    let keys = take_retry_keys(&mut context)?;
-    context_with_retries(context, &keys, limit)
+    let keys = take_string_list(&mut context, "retry_keys")?;
+    let completed = take_string_list(&mut context, "completed_target_keys")?;
+    context_with_optional_lists(context, &keys, &completed, limit)
+}
+
+fn take_string_list(
+    context: &mut serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<Vec<String>> {
+    Ok(context
+        .remove(field)
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| Error::Schema)?
+        .unwrap_or_default())
 }
 
 fn take_retry_keys(
     context: &mut serde_json::Map<String, serde_json::Value>,
 ) -> Result<Vec<String>> {
-    Ok(context
-        .remove("retry_keys")
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|_| Error::Schema)?
-        .unwrap_or_default())
+    take_string_list(context, "retry_keys")
 }
 
 fn offered_retries(run: &runs::Model) -> Result<BTreeSet<String>> {
@@ -870,35 +881,53 @@ fn filters_for_plugin(
     Ok(filters.clone())
 }
 
-fn context_with_retries(
-    mut context: serde_json::Map<String, serde_json::Value>,
+fn pack_optional_string_list(
+    context: &mut serde_json::Map<String, serde_json::Value>,
+    field: &str,
     keys: &[String],
     limit: usize,
-) -> Result<Vec<u8>> {
-    if !keys.is_empty() {
-        context.insert("retry_keys".into(), serde_json::Value::Array(Vec::new()));
-        let framing = serde_json::to_vec(&context)
-            .map_err(|_| Error::Schema)?
-            .len();
-        let mut available = limit.saturating_sub(framing);
-        let mut selected = Vec::new();
-        for key in keys {
-            if available < 2 {
-                break;
-            }
-            let size = serde_json::to_vec(key).map_err(|_| Error::Schema)?.len()
-                + usize::from(!selected.is_empty());
-            if size <= available {
-                available -= size;
-                selected.push(serde_json::Value::String(key.clone()));
-            }
+) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    context.insert(field.into(), serde_json::Value::Array(Vec::new()));
+    let framing = serde_json::to_vec(context)
+        .map_err(|_| Error::Schema)?
+        .len();
+    let mut available = limit.saturating_sub(framing);
+    let mut selected = Vec::new();
+    for key in keys {
+        if available < 2 {
+            break;
         }
-        if selected.is_empty() {
-            context.remove("retry_keys");
-        } else {
-            context.insert("retry_keys".into(), serde_json::Value::Array(selected));
+        let size = serde_json::to_vec(key).map_err(|_| Error::Schema)?.len()
+            + usize::from(!selected.is_empty());
+        if size <= available {
+            available -= size;
+            selected.push(serde_json::Value::String(key.clone()));
         }
     }
+    if selected.is_empty() {
+        context.remove(field);
+    } else {
+        context.insert(field.into(), serde_json::Value::Array(selected));
+    }
+    Ok(())
+}
+
+fn context_with_optional_lists(
+    mut context: serde_json::Map<String, serde_json::Value>,
+    retry_keys: &[String],
+    completed_target_keys: &[String],
+    limit: usize,
+) -> Result<Vec<u8>> {
+    pack_optional_string_list(&mut context, "retry_keys", retry_keys, limit)?;
+    pack_optional_string_list(
+        &mut context,
+        "completed_target_keys",
+        completed_target_keys,
+        limit,
+    )?;
     let bytes = serde_json::to_vec(&context).map_err(|_| Error::Schema)?;
     if bytes.len() > limit {
         return Err(Error::Capacity);
@@ -910,6 +939,7 @@ fn run_context(
     filters: &SubscriptionFilters,
     state: &states::Model,
     retry: &[String],
+    completed_targets: &[String],
     subscription_run: Option<&SubscriptionRunContext>,
 ) -> Result<Vec<u8>> {
     let mut context = serde_json::Map::new();
@@ -928,10 +958,10 @@ fn run_context(
         );
     }
 
-    if context.is_empty() && retry.is_empty() {
+    if context.is_empty() && retry.is_empty() && completed_targets.is_empty() {
         return Ok(Vec::new());
     }
-    context_with_retries(context, retry, MAX_CONTEXT_BYTES)
+    context_with_optional_lists(context, retry, completed_targets, MAX_CONTEXT_BYTES)
 }
 
 async fn settle_run_details(tx: &DatabaseTransaction, command: &str) -> Result<()> {
@@ -1252,10 +1282,18 @@ impl ManagementStore {
         };
         request.validate()?;
         let mut retry = retry_queue(&state)?;
+        let completed_targets: Vec<String> = if window.is_none() {
+            ext.as_ref()
+                .map(|ext| ext.completed_targets.keys().cloned().collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let context = run_context(
             &effective_filters,
             &state,
             &retry,
+            &completed_targets,
             (!run_ctx.is_empty()).then_some(&run_ctx),
         )?;
         let start = Start {
@@ -1460,7 +1498,9 @@ impl ManagementStore {
                 .failed
                 .len()
                 .max(usize::from(outcome.error.is_some()));
-            let mut new_failures = outcome.files.failed;
+            let raw_failed = outcome.files.failed;
+            let published_targets = outcome.files.published;
+            let mut new_failures = raw_failed.clone();
             new_failures.retain(|key| !skip.contains(key));
             let offered = offered_retries(&current)?;
             let mut retry = Vec::new();
@@ -1567,6 +1607,16 @@ impl ManagementStore {
                         .insert(current.command_id.clone(), proof.clone());
                 }
                 ext.last_run_proof = Some(proof);
+                if ordinary {
+                    if run_succeeded {
+                        ext.completed_targets.clear();
+                    } else {
+                        for failed_key in &raw_failed {
+                            ext.completed_targets.remove(failed_key);
+                        }
+                        ext.record_completed_targets(&published_targets);
+                    }
+                }
             }
             if let Some(run_filters) = run_filters {
                 ext.committed_filters = Some(run_filters.clone());
@@ -1574,6 +1624,7 @@ impl ManagementStore {
                     pending.next_filters.normalized() == run_filters.normalized()
                 }) {
                     ext.pending_filter_rebind = None;
+                    ext.completed_targets.clear();
                 }
             }
             records::upsert_subscription_ext_in(&tx, &ext).await?;
@@ -1626,6 +1677,7 @@ pub(crate) struct FileSettlement {
     pub checkpoint: Option<Vec<u8>>,
     pub failed: BTreeSet<String>,
     pub fulfilled: BTreeSet<String>,
+    pub published: BTreeMap<String, String>,
     pub all_expected_published_and_projected: bool,
 }
 

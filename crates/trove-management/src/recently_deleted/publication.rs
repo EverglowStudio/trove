@@ -1,11 +1,13 @@
-//! Publish a new page of a retained Work without restoring its deleted siblings.
+//! Publish a new page or zero-media work of a retained Work without restoring its deleted siblings.
 use super::*;
 use trove_core::library::{
     ItemEdge, ItemMutation, ItemRef, Library,
     catalog::{
-        ROLE_PROPERTY, SOURCE_PROPERTY, WORK_FILE_RELATION,
+        ROLE_PROPERTY, SOURCE_PROPERTY,
+        identity::AccountScope,
         projection::{PublicationMetadata, PublishedFile, WORK_BODY_TEMP_ID},
     },
+    views::ProviderViewSpec,
 };
 use weft_storage::items::publication::{publication_edges_between, publication_state};
 
@@ -29,8 +31,9 @@ impl ManagementStore {
         // A delete or restore that commits after these reads changes this graph version.
         let version = library.state().await.map_err(catalog)?.applied_version;
         let work_key = public.work_external_id().key().map_err(catalog)?;
+        let scope = AccountScope::from_optional(file.account_scope).map_err(catalog)?;
         let member = public
-            .member_external_id(provider)
+            .member_external_id_scoped(provider, &scope)
             .and_then(|id| id.key())
             .map_err(catalog)?;
         if ManagementStore::recently_deleted_excludes_variant_in_transaction(
@@ -105,15 +108,10 @@ impl ManagementStore {
                 });
             }
             for mutation in planned {
-                if let Some(edge) = retained_assertion(&tx, &space, &work_id, &mutation).await? {
-                    if edge.relation == WORK_FILE_RELATION && !edge.alive {
-                        changes.push(ItemMutation::SetManagedEdgeHidden {
-                            edge_id: edge.id.clone(),
-                            tag: edge.id,
-                            hidden: false,
-                        });
-                    }
-                } else {
+                if retained_assertion(&tx, &space, &work_id, &mutation)
+                    .await?
+                    .is_none()
+                {
                     changes.push(mutation);
                 }
             }
@@ -158,6 +156,106 @@ impl ManagementStore {
             .map_err(catalog)?;
         Ok(())
     }
+
+    /// Project a zero-media subscribed Work envelope (no File/Artifact bytes),
+    /// reusing any retained Work UUID without restoring deleted sibling Artifacts.
+    pub(crate) async fn project_subscribed_work(
+        &self,
+        platform: &weft_storage::Store,
+        library: &Library,
+        provider: &str,
+        view: Option<&ProviderViewSpec>,
+        account_scope: Option<&str>,
+        public: &PublicationMetadata,
+    ) -> Result<String> {
+        let space = library.space();
+        let version = library.state().await.map_err(catalog)?.applied_version;
+        let work_key = public.work_external_id().key().map_err(catalog)?;
+        let retained = entry::Entity::find()
+            .filter(entry::Column::Workspace.eq(&space.workspace_id))
+            .filter(entry::Column::SourceWorkKey.eq(work_key))
+            .filter(entry::Column::State.is_in([RECOVERABLE, EXPIRED]))
+            .one(&self.connection)
+            .await?;
+        let Some(row) = retained else {
+            return library
+                .catalog()
+                .project_work_metadata_at(provider, view, account_scope, public, version)
+                .await
+                .map_err(catalog);
+        };
+        let work_id = decode_entry(&row)?
+            .member
+            .into_option()
+            .ok_or(Error::Schema)?
+            .work_id;
+        let work = library.get(work_id.clone()).await.map_err(catalog)?;
+        if work.summary.alive {
+            return library
+                .catalog()
+                .project_work_metadata_at(provider, view, account_scope, public, version)
+                .await
+                .map_err(catalog);
+        }
+        let (_, planned) = library
+            .catalog()
+            .work_publication_mutations(provider, view, account_scope, public, Some(&work))
+            .await
+            .map_err(catalog)?;
+        let tx = self.begin().await?;
+        let result = async {
+            if publication_state(&tx, &space)
+                .await
+                .map_err(item_error)?
+                .applied_version
+                != version
+            {
+                return Err(Error::Conflict);
+            }
+            let mut changes = Vec::with_capacity(planned.len() + 1);
+            changes.push(ItemMutation::SetManagedItemHidden {
+                item: ItemRef::Id(work_id.clone()),
+                tag: work_id.clone(),
+                hidden: false,
+            });
+            for mutation in planned {
+                if retained_assertion(&tx, &space, &work_id, &mutation)
+                    .await?
+                    .is_none()
+                {
+                    changes.push(mutation);
+                }
+            }
+            let payload = serde_json::to_vec(&(&version, &changes)).map_err(|_| Error::Schema)?;
+            let command = format!("trove:catalog:work-publication:{}", blake3::hash(&payload));
+            let (applied, committed) = platform
+                .item_mutate_for_publish(&tx, &space, &command, &version, &changes)
+                .await
+                .map_err(item_error)?;
+            if !applied.receipt.applied || !applied.receipt.durable {
+                return Err(Error::Schema);
+            }
+            Ok((applied, committed))
+        }
+        .await;
+        let (applied, committed) = store::finish(tx, result).await?;
+        platform.publish_committed_items(&space, committed);
+        self.notify_storage_changed().await?;
+        library
+            .catalog()
+            .finalize_publication_body(
+                public,
+                Some(&work_id),
+                applied
+                    .created_items
+                    .get(WORK_BODY_TEMP_ID)
+                    .map(String::as_str),
+                &applied.state.applied_version,
+            )
+            .await
+            .map_err(catalog)?;
+        Ok(work_id)
+    }
 }
 
 async fn retained_assertion(
@@ -196,7 +294,7 @@ async fn retained_assertion(
         let full = page.len() == store::MAX_PAGE as usize;
         after = page.last().map(|edge| edge.id.clone());
         for edge in page {
-            if (edge.alive || relation == WORK_FILE_RELATION)
+            if edge.alive
                 && edge.properties.get(SOURCE_PROPERTY) == properties.get(SOURCE_PROPERTY)
                 && properties
                     .get(ROLE_PROPERTY)

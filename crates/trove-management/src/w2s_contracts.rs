@@ -440,7 +440,7 @@ async fn schema_v17_zero_ddl_check_offline_and_legacy_v17_db_compatibility() {
         .unwrap()
         .unwrap();
     let schema_version: i64 = version_row.try_get("", "schema_version").unwrap();
-    assert_eq!(schema_version, 18);
+    assert_eq!(schema_version, 19);
     let schema_before = sqlite_tables_and_columns(host.platform.connection()).await;
     assert!(schema_before.contains_key("trove_management_record"));
 
@@ -3237,6 +3237,7 @@ async fn initial_window_edit_recovery_on_replay_and_direct_admission() {
         active_run_proof: None,
         last_run_proof: None,
         retained_run_proofs: BTreeMap::new(),
+        completed_targets: BTreeMap::new(),
     };
 
     // 3a. Replaying the exact update_subscription command clears the stale head_only ext!

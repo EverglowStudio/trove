@@ -15,8 +15,7 @@ use std::{
 use trove_core::library::{
     ItemContentKind, ItemMutation, ItemOrderTarget, ItemRef,
     catalog::{
-        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, WORK_ARTIFACT_RELATION, WORK_FILE_RELATION,
-        WORK_TYPE, facts::MEDIA_ROLE,
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, WORK_ARTIFACT_RELATION, WORK_TYPE, facts::MEDIA_ROLE,
     },
     views::presets::DATE_TYPE_VIEW,
 };
@@ -612,13 +611,7 @@ async fn new_member(
             ItemRef::Temp("artifact".into()),
             WORK_ARTIFACT_RELATION,
         ),
-        link(
-            "binding",
-            "artifact",
-            file_ref.clone(),
-            ARTIFACT_FILE_RELATION,
-        ),
-        link("alias", "work", file_ref, WORK_FILE_RELATION),
+        link("binding", "artifact", file_ref, ARTIFACT_FILE_RELATION),
     ]);
     let created = platform
         .item_mutate(&space, &id(), None, &mutations)

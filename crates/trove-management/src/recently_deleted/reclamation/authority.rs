@@ -2,7 +2,7 @@ use super::*;
 use crate::placement::PlacementFileRole;
 use std::collections::BTreeSet;
 use trove_core::library::catalog::{
-    ARTIFACT_FILE_RELATION, WORK_FILE_RELATION, projection::PublicationMetadata,
+    ARTIFACT_FILE_RELATION, identity, projection::PublicationMetadata,
 };
 use weft_ingest::jobs::{JobError, JobStore, JobTargetFileRole, PublicationObject};
 use weft_storage::{
@@ -230,24 +230,20 @@ impl ManagementStore {
                     && (source_edges.contains(&edge.id)
                         || recognized.iter().any(|member| {
                             edge.child == member.member.file_id
-                                && ((edge.relation == ARTIFACT_FILE_RELATION
-                                    && edge.parent == member.member.artifact_id
-                                    && edge.id == member.member.binding_id)
-                                    || (edge.relation == WORK_FILE_RELATION
-                                        && edge.parent == member.member.work_id))
+                                && edge.relation == ARTIFACT_FILE_RELATION
+                                && edge.parent == member.member.artifact_id
+                                && edge.id == member.member.binding_id
                         }));
                 if !known_hidden && !edge.visible {
-                    // Promoted Files carry retired local shell edges whose parent Artifact/Work
-                    // was deleted during promotion. Authorize only exact bindings recorded on
-                    // a durable promotion receipt when the retired parent is non-alive.
+                    // Promoted Files carry retired local shell edges whose parent Artifact
+                    // was deleted during promotion. Authorize only exact `trove:representation`
+                    // bindings recorded on a durable promotion receipt when the retired parent
+                    // is non-alive.
                     let matches_transferred = transferred.iter().any(|binding| {
                         edge.child == binding.file_id
-                            && ((edge.relation == ARTIFACT_FILE_RELATION
-                                && edge.parent == binding.old_artifact_id
-                                && edge.id == binding.old_binding_id)
-                                || (edge.relation == WORK_FILE_RELATION
-                                    && binding.old_work_id.as_deref()
-                                        == Some(edge.parent.as_str())))
+                            && edge.relation == ARTIFACT_FILE_RELATION
+                            && edge.parent == binding.old_artifact_id
+                            && edge.id == binding.old_binding_id
                     });
                     if matches_transferred {
                         let parent_dead = if let Some(&dead) = dead_parents.get(&edge.parent) {
@@ -362,7 +358,8 @@ impl ManagementStore {
                 .and_then(|id| id.map(|id| id.key()).transpose())
                 .ok()
                 .flatten(),
-            };
+            }
+            .filter(|member_key| identity::is_member_external_id_key(member_key));
             if target.target_node != self.node_id
                 || !target.target.sealed
                 || !target.target.projected

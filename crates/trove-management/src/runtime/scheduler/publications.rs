@@ -9,6 +9,7 @@ use trove_core::library::{
     ItemFile, Library,
     catalog::{
         ExternalId,
+        identity::{self, AccountScope},
         normalize::normalize_mime,
         projection::{PublicationMetadata, PublishedFile},
     },
@@ -16,6 +17,7 @@ use trove_core::library::{
 };
 use weft_ingest::jobs::{
     JobRecord, JobSnapshot, JobState, JobStore, SourceTarget, SubmitJob, TargetCheckpoint,
+    TargetSnapshot,
 };
 
 pub(in crate::runtime) struct Publications {
@@ -130,137 +132,18 @@ impl Publications {
             }
             let full = page.len() == store::MAX_PAGE as usize;
             for target in page {
-                after = target.key;
+                after = target.key.clone();
                 if self.invalid.contains_key(&after) {
                     continue;
                 }
                 tracing::trace!(target:"trove_management::runtime::scheduler",job_id=%key.command_id,target_key=%after,"checking pending publication");
-                let receipt = target.publication.ok_or(Error::Schema)?;
-                let file = receipt.object.file.as_ref().ok_or(Error::Schema)?;
-                let (effective_provider, public) = match resolve_target_publication(
-                    &request.plugin_id,
-                    self.delegated_owner.as_ref(),
-                    &target.source,
-                    file,
-                    self.local_collection.as_deref(),
-                ) {
-                    Ok(resolved) => resolved,
-                    Err(error) => {
-                        self.invalid.insert(after.clone(), error);
-                        continue;
-                    }
-                };
-                let public = if effective_provider == "weft.local-import" {
-                    match resolve_local_import_location(
-                        &target.source,
-                        self.local_root_scope.as_deref(),
-                        self.local_collection.as_deref(),
-                    ) {
-                        Ok(Some((root_id, rel_path))) => {
-                            match public.with_source_location(root_id.as_deref(), &rel_path) {
-                                Ok(enriched) => enriched,
-                                Err(error) => {
-                                    self.invalid.insert(
-                                        after.clone(),
-                                        super::super::subscriptions::catalog_error(error),
-                                    );
-                                    continue;
-                                }
-                            }
-                        }
-                        Ok(None) => public,
-                        Err(error) => {
-                            self.invalid.insert(after.clone(), error);
-                            continue;
-                        }
-                    }
-                } else {
-                    public
-                };
-                let (work_key, member_key) = match (
-                    public.work_external_id().key(),
-                    public
-                        .member_external_id(effective_provider)
-                        .and_then(|id| id.key()),
-                ) {
-                    (Ok(work_key), Ok(member_key)) => (work_key, member_key),
-                    (Err(error), _) | (_, Err(error)) => {
-                        self.invalid.insert(
-                            after.clone(),
-                            super::super::subscriptions::catalog_error(error),
-                        );
-                        continue;
-                    }
-                };
-                let variant_key = target_variant_key(&target.source.public_metadata);
-                let logical_owner = LogicalFileOwner {
-                    source_provider: effective_provider.to_owned(),
-                    work_key,
-                    member_key,
-                    variant_key: variant_key.clone(),
-                };
-                if let Err(error) = self
-                    .management
-                    .reserve_file_ownership(
-                        &library.space(),
-                        Some(&receipt.object.reference),
-                        &receipt.object.item_id,
-                        &logical_owner,
+                if self
+                    .project_target_to_catalog(
+                        library, &catalog, jobs, request, &target, &mut retry,
                     )
-                    .await
+                    .await?
+                    && let Err(error) = jobs.mark_projected(key, &after).await
                 {
-                    if matches!(error, Error::Conflict) {
-                        self.invalid.insert(after.clone(), error);
-                    } else {
-                        retry.get_or_insert(error);
-                    }
-                    continue;
-                }
-                let published = PublishedFile {
-                    item_id: &receipt.object.item_id,
-                    file: Some(file),
-                    first_published_at_ms: receipt.first_published_at_ms,
-                    reimported_at_ms: if request.incremental.is_none() {
-                        receipt.replaced_at_ms
-                    } else {
-                        None
-                    },
-                    view: self.view.as_ref(),
-                    ..PublishedFile::default()
-                };
-                let result = if request.incremental.is_some() {
-                    self.management
-                        .project_subscribed_member(
-                            &self.platform,
-                            library,
-                            effective_provider,
-                            published,
-                            &public,
-                            &variant_key,
-                            None,
-                        )
-                        .await
-                } else {
-                    catalog
-                        .project_metadata(effective_provider, published, &public)
-                        .await
-                        .map_err(super::super::subscriptions::catalog_error)
-                };
-                if let Err(error) = result {
-                    let superseded = error.code() == connectrpc::ErrorCode::Aborted
-                        && jobs
-                            .publication_object(&receipt.object.reference)
-                            .await?
-                            .is_some_and(|current| {
-                                current.item_id == receipt.object.item_id
-                                    && current.revision > receipt.object.revision
-                            });
-                    if !superseded {
-                        retry.get_or_insert(error);
-                        continue;
-                    }
-                }
-                if let Err(error) = jobs.mark_projected(key, &after).await {
                     retry.get_or_insert_with(|| error.into());
                 }
             }
@@ -275,6 +158,199 @@ impl Publications {
             return Err(ProjectionFailure::InvalidEnvelope(error.clone()));
         }
         Ok(())
+    }
+
+    async fn project_target_to_catalog(
+        &mut self,
+        library: &Library,
+        catalog: &trove_core::library::catalog::Catalog<'_>,
+        jobs: &JobStore,
+        request: &SubmitJob,
+        target: &TargetSnapshot,
+        retry: &mut Option<Error>,
+    ) -> std::result::Result<bool, ProjectionFailure> {
+        let target_key = &target.key;
+        let receipt = target.publication.as_ref();
+        let file = receipt.and_then(|receipt| receipt.object.file.as_ref());
+
+        // Zero-media work publication: either a metadata-only receipt (`file: None`) or a
+        // queued zero-media work target without a File item.
+        let (Some(receipt), Some(file)) = (receipt, file) else {
+            let (effective_provider, public) = match resolve_zero_media_publication(
+                &request.plugin_id,
+                self.delegated_owner.as_ref(),
+                &target.source,
+            ) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    self.invalid.insert(target_key.clone(), error);
+                    return Ok(false);
+                }
+            };
+            let result = if request.incremental.is_some() {
+                self.management
+                    .project_subscribed_work(
+                        &self.platform,
+                        library,
+                        effective_provider,
+                        self.view.as_ref(),
+                        None,
+                        &public,
+                    )
+                    .await
+                    .map(|_| ())
+            } else {
+                catalog
+                    .project_work_metadata(effective_provider, self.view.as_ref(), None, &public)
+                    .await
+                    .map(|_| ())
+                    .map_err(super::super::subscriptions::catalog_error)
+            };
+            if let Err(error) = result {
+                let superseded = if let Some(receipt) = receipt {
+                    error.code() == connectrpc::ErrorCode::Aborted
+                        && jobs
+                            .publication_object(&receipt.object.reference)
+                            .await?
+                            .is_some_and(|current| {
+                                current.item_id == receipt.object.item_id
+                                    && current.revision > receipt.object.revision
+                            })
+                } else {
+                    false
+                };
+                if !superseded {
+                    retry.get_or_insert(error);
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        };
+
+        let (effective_provider, public) = match resolve_target_publication(
+            &request.plugin_id,
+            self.delegated_owner.as_ref(),
+            &target.source,
+            file,
+            self.local_collection.as_deref(),
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.invalid.insert(target_key.clone(), error);
+                return Ok(false);
+            }
+        };
+        let public = if effective_provider == "weft.local-import" {
+            match resolve_local_import_location(
+                &target.source,
+                self.local_root_scope.as_deref(),
+                self.local_collection.as_deref(),
+            ) {
+                Ok(Some((root_id, rel_path))) => {
+                    match public.with_source_location(root_id.as_deref(), &rel_path) {
+                        Ok(enriched) => enriched,
+                        Err(error) => {
+                            self.invalid.insert(
+                                target_key.clone(),
+                                super::super::subscriptions::catalog_error(error),
+                            );
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(None) => public,
+                Err(error) => {
+                    self.invalid.insert(target_key.clone(), error);
+                    return Ok(false);
+                }
+            }
+        } else {
+            public
+        };
+        let (work_key, member_key) = match (
+            public.work_external_id().key(),
+            public
+                .member_external_id(effective_provider)
+                .and_then(|id| id.key()),
+        ) {
+            (Ok(work_key), Ok(member_key)) => (work_key, member_key),
+            (Err(error), _) | (_, Err(error)) => {
+                self.invalid.insert(
+                    target_key.clone(),
+                    super::super::subscriptions::catalog_error(error),
+                );
+                return Ok(false);
+            }
+        };
+        let variant_key = target_variant_key(&target.source.public_metadata);
+        let logical_owner = LogicalFileOwner {
+            source_provider: effective_provider.to_owned(),
+            work_key,
+            member_key,
+            variant_key: variant_key.clone(),
+        };
+        if let Err(error) = self
+            .management
+            .reserve_file_ownership(
+                &library.space(),
+                Some(&receipt.object.reference),
+                &receipt.object.item_id,
+                &logical_owner,
+            )
+            .await
+        {
+            if matches!(error, Error::Conflict) {
+                self.invalid.insert(target_key.clone(), error);
+            } else {
+                retry.get_or_insert(error);
+            }
+            return Ok(false);
+        }
+        let published = PublishedFile {
+            item_id: &receipt.object.item_id,
+            file: Some(file),
+            first_published_at_ms: receipt.first_published_at_ms,
+            reimported_at_ms: if request.incremental.is_none() {
+                receipt.replaced_at_ms
+            } else {
+                None
+            },
+            view: self.view.as_ref(),
+            ..PublishedFile::default()
+        };
+        let result = if request.incremental.is_some() {
+            self.management
+                .project_subscribed_member(
+                    &self.platform,
+                    library,
+                    effective_provider,
+                    published,
+                    &public,
+                    &variant_key,
+                    None,
+                )
+                .await
+        } else {
+            catalog
+                .project_metadata(effective_provider, published, &public)
+                .await
+                .map_err(super::super::subscriptions::catalog_error)
+        };
+        if let Err(error) = result {
+            let superseded = error.code() == connectrpc::ErrorCode::Aborted
+                && jobs
+                    .publication_object(&receipt.object.reference)
+                    .await?
+                    .is_some_and(|current| {
+                        current.item_id == receipt.object.item_id
+                            && current.revision > receipt.object.revision
+                    });
+            if !superseded {
+                retry.get_or_insert(error);
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -321,9 +397,15 @@ pub(super) async fn settle(
                 continue;
             }
             covered &= target.parent_item_id == root_file_parent;
-            if target.excluded || (target.projected && target.publication.is_some()) {
+            let projected_target = target.projected
+                && (target.publication.is_some() || is_zero_media_source(&target.source));
+            if target.excluded || projected_target {
                 if target.failure.is_some() {
                     all_expected_published_and_projected = false;
+                } else if projected_target {
+                    result
+                        .published
+                        .insert(target.source.id.clone(), target.source.version.clone());
                 }
                 if retry.contains(&target.source.id) {
                     result.fulfilled.insert(target.source.id);
@@ -373,11 +455,15 @@ struct ExternalIdProbe {
 }
 
 #[derive(serde::Deserialize)]
-struct PublicMetadataNamespaces {
+struct DelegatedMediaProbe {
     #[serde(default)]
-    author: Option<ExternalIdProbe>,
-    work: ExternalIdProbe,
-    media: ExternalIdProbe,
+    media: Option<ExternalIdProbe>,
+}
+
+fn is_zero_media_source(source: &SourceTarget) -> bool {
+    !source.directory
+        && !source.public_metadata.is_empty()
+        && PublicationMetadata::parse(&source.public_metadata).is_ok_and(|meta| !meta.has_media())
 }
 
 fn namespace_matches_provider(namespace: &str, provider: &str) -> bool {
@@ -387,64 +473,123 @@ fn namespace_matches_provider(namespace: &str, provider: &str) -> bool {
             .is_some_and(|rest| rest.starts_with(':'))
 }
 
-fn is_scoped_platform_namespace(namespace: &str) -> bool {
-    namespace.starts_with("trove.")
-        || namespace.starts_with("trove:")
-        || namespace.starts_with("weft.")
+fn delegated_namespace_matches_owner(namespace: &str, owner_provider: &str) -> bool {
+    if namespace.starts_with("trove:") {
+        return false;
+    }
+    if namespace_matches_provider(namespace, owner_provider) {
+        return true;
+    }
+    if let Ok(slug) = identity::canonical_provider_slug(owner_provider)
+        && namespace_matches_provider(namespace, &slug)
+    {
+        return true;
+    }
+    if let Ok(base) = identity::canonical_entity_namespace(owner_provider, &AccountScope::Shared)
+        && namespace_matches_provider(namespace, &base)
+    {
+        return true;
+    }
+    false
 }
 
 fn validate_public_metadata_namespaces(
     public_metadata: &[u8],
+    public: &PublicationMetadata,
     effective_provider: &str,
     delegated_owner: Option<&DelegatedPublicationOwner>,
 ) -> Result<()> {
-    let parsed: PublicMetadataNamespaces = serde_json::from_slice(public_metadata)
-        .map_err(|_| Error::Invalid("invalid public publication metadata"))?;
-    let namespaces = [
-        parsed
-            .author
-            .as_ref()
-            .map(|author| author.external_id.namespace.as_str()),
-        Some(parsed.work.external_id.namespace.as_str()),
-        Some(parsed.media.external_id.namespace.as_str()),
-    ];
+    // Validate ALL authors (`author` or multi-author `authors`), `work`, optional `media`,
+    // and account scope consistency via the authoritative Catalog validator.
+    let scope = public
+        .effective_account_scope(effective_provider, &AccountScope::Shared)
+        .map_err(super::super::subscriptions::catalog_error)?;
+    public
+        .validate_namespaces(effective_provider, &scope)
+        .map_err(super::super::subscriptions::catalog_error)?;
+
     if let Some(owner) = delegated_owner {
-        for ns in namespaces.into_iter().flatten() {
-            if ns.starts_with("trove:") || !namespace_matches_provider(ns, &owner.provider) {
+        let probe: DelegatedMediaProbe = serde_json::from_slice(public_metadata)
+            .map_err(|_| Error::Invalid("invalid public publication metadata"))?;
+        for author in public.author_external_ids() {
+            if !delegated_namespace_matches_owner(&author.namespace, &owner.provider) {
                 return Err(Error::Invalid(
                     "delegated publication namespace is not authorized for verified owner",
                 ));
             }
         }
+        if !delegated_namespace_matches_owner(&public.work_external_id().namespace, &owner.provider)
+        {
+            return Err(Error::Invalid(
+                "delegated publication namespace is not authorized for verified owner",
+            ));
+        }
+        if let Some(media) = &probe.media
+            && !delegated_namespace_matches_owner(&media.external_id.namespace, &owner.provider)
+        {
+            return Err(Error::Invalid(
+                "delegated publication namespace is not authorized for verified owner",
+            ));
+        }
         if let Some(expected_work_key) = owner.source_key.as_deref()
-            && parsed.work.external_id.value != expected_work_key
+            && public.work_external_id().value != expected_work_key
         {
             return Err(Error::Invalid(
                 "delegated publication work identity does not match verified selection owner",
             ));
         }
-        if let Some(expected_media_key) = owner.media_key.as_deref()
-            && parsed.media.external_id.value != expected_media_key
-        {
-            return Err(Error::Invalid(
-                "delegated publication media identity does not match verified selection owner",
-            ));
-        }
-    } else {
-        for ns in namespaces.into_iter().flatten() {
-            if ns.starts_with("trove:") {
-                return Err(Error::Invalid("reserved catalog namespace is not allowed"));
-            }
-            if is_scoped_platform_namespace(ns)
-                && !namespace_matches_provider(ns, effective_provider)
-            {
+        if let Some(expected_media_key) = owner.media_key.as_deref() {
+            let Some(media) = &probe.media else {
                 return Err(Error::Invalid(
-                    "publication namespace does not belong to executing provider",
+                    "delegated publication missing media identity for verified selection owner",
+                ));
+            };
+            if media.external_id.value != expected_media_key {
+                return Err(Error::Invalid(
+                    "delegated publication media identity does not match verified selection owner",
                 ));
             }
         }
     }
     Ok(())
+}
+
+pub(crate) fn resolve_zero_media_publication<'a>(
+    request_plugin_id: &'a str,
+    delegated_owner: Option<&'a DelegatedPublicationOwner>,
+    source: &SourceTarget,
+) -> Result<(&'a str, PublicationMetadata)> {
+    let effective_provider = match delegated_owner {
+        Some(owner) => {
+            crate::external::codec::valid_delegated_provider_id(&owner.provider)?;
+            owner.provider.as_str()
+        }
+        None => request_plugin_id,
+    };
+    if effective_provider == "weft.local-import" {
+        return Err(Error::Invalid(
+            "local-import target requires published file bytes",
+        ));
+    }
+    if source.public_metadata.is_empty() {
+        return Err(Error::Invalid(
+            "zero-media work publication requires structured public metadata",
+        ));
+    }
+    let metadata = PublicationMetadata::parse(&source.public_metadata)
+        .map_err(super::super::subscriptions::catalog_error)?;
+    if metadata.has_media() {
+        return Err(Error::Invalid(
+            "media publication target is missing published file bytes",
+        ));
+    }
+    validate_public_metadata_namespaces(
+        &source.public_metadata,
+        &metadata,
+        effective_provider,
+        delegated_owner,
+    )?;
+    Ok((effective_provider, metadata))
 }
 
 fn media_kind_str(name: &str, media_type: &str) -> &'static str {
@@ -566,8 +711,14 @@ pub(crate) fn resolve_target_publication<'a>(
     )
     .map_err(super::super::subscriptions::catalog_error)?;
     if effective_provider != "weft.local-import" {
+        if !metadata.has_media() {
+            return Err(Error::Invalid(
+                "media publication requires media metadata envelope",
+            ));
+        }
         validate_public_metadata_namespaces(
             &source.public_metadata,
+            &metadata,
             effective_provider,
             delegated_owner,
         )?;
@@ -577,11 +728,47 @@ pub(crate) fn resolve_target_publication<'a>(
 
 /// Resolve and validate the canonical logical owner `(source_provider, work_key, member_key, variant_key)`
 /// BEFORE bytes are staged or committed to Weft's publication ledger.
+/// Returns `Ok(None)` for valid zero-media work targets (which have no File ownership slot).
 pub(crate) fn resolve_target_owner(
     request_plugin_id: &str,
     delegated_owner: Option<&DelegatedPublicationOwner>,
     source: &SourceTarget,
-) -> Result<LogicalFileOwner> {
+) -> Result<Option<LogicalFileOwner>> {
+    let effective_provider = match delegated_owner {
+        Some(owner) => {
+            crate::external::codec::valid_delegated_provider_id(&owner.provider)?;
+            owner.provider.as_str()
+        }
+        None => request_plugin_id,
+    };
+    if effective_provider != "weft.local-import" && !source.public_metadata.is_empty() {
+        let public = PublicationMetadata::parse(&source.public_metadata)
+            .map_err(super::super::subscriptions::catalog_error)?;
+        validate_public_metadata_namespaces(
+            &source.public_metadata,
+            &public,
+            effective_provider,
+            delegated_owner,
+        )?;
+        if !public.has_media() {
+            return Ok(None);
+        }
+        let work_key = public
+            .work_external_id()
+            .key()
+            .map_err(super::super::subscriptions::catalog_error)?;
+        let member_key = public
+            .member_external_id(effective_provider)
+            .and_then(|id| id.key())
+            .map_err(super::super::subscriptions::catalog_error)?;
+        let variant_key = target_variant_key(&source.public_metadata);
+        return Ok(Some(LogicalFileOwner {
+            source_provider: effective_provider.to_owned(),
+            work_key,
+            member_key,
+            variant_key,
+        }));
+    }
     let placeholder = ItemFile {
         hash: String::new(),
         size: source.size.unwrap_or(0),
@@ -603,12 +790,12 @@ pub(crate) fn resolve_target_owner(
         .and_then(|id| id.key())
         .map_err(super::super::subscriptions::catalog_error)?;
     let variant_key = target_variant_key(&source.public_metadata);
-    Ok(LogicalFileOwner {
+    Ok(Some(LogicalFileOwner {
         source_provider: effective_provider.to_owned(),
         work_key,
         member_key,
         variant_key,
-    })
+    }))
 }
 
 const LOCAL_IMPORT_PREFIX: &str = "local:v1:";
@@ -2427,6 +2614,426 @@ mod tests {
         assert_eq!(body_snapshot.text.as_deref(), Some(long_body.as_str()));
 
         drop((library, jobs, store));
+        files.close().await.unwrap();
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn zero_media_work_publication_multi_author_structured_tags_and_subsequent_media_attachment()
+     {
+        use trove_core::library::catalog::{
+            AUTHORED_RELATION, ROLE_PROPERTY, WORK_TAG_RELATION,
+            facts::{ALIASES_PROPERTY, EXT_PROPERTY, PROVIDER_TAG_KEY, ProviderTagIdentity},
+        };
+        use weft_ingest::jobs::{
+            PublicationEffect, PublicationObject, PublicationReceipt, PublicationRef,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("zero-media.db").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = crate::ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let files = ManagedFiles::new(FileStore::open(dir.path().join("cas")).unwrap());
+        let jobs = JobStore::new(&platform);
+        let workspace = "zero-media-ws";
+        let library = Library::local(owner.clone(), workspace);
+        let space = library.space();
+        library.catalog().initialize().await.unwrap();
+
+        let long_body = format!(
+            "Opening prose paragraph.\n{}\nSentinel: zero-media-full-body.",
+            "Structured multi-author text work prose block. ".repeat(64)
+        );
+        assert!(long_body.len() > 2048);
+
+        let zero_media_envelope = serde_json::to_vec(&serde_json::json!({
+            "authors": [
+                {
+                    "external_id": { "namespace": "trove.alpha", "value": "creator:alice" },
+                    "title": "Alice",
+                    "role": "illustrator",
+                    "aliases": ["alice_art"]
+                },
+                {
+                    "external_id": { "namespace": "trove.alpha", "value": "creator:bob" },
+                    "title": "Bob",
+                    "role": "writer"
+                }
+            ],
+            "work": {
+                "external_id": { "namespace": "trove.alpha", "value": "post:zero-media-1" },
+                "title": "Text-Only Announcement",
+                "summary": "Short teaser",
+                "body": long_body,
+                "body_format": "markdown"
+            },
+            "tags": [
+                {
+                    "name": "cyberpunk",
+                    "namespace": "genre",
+                    "translated_name": "Cyberpunk Genre",
+                    "aliases": ["sci-fi-noir"],
+                    "ext": { "confidence": 100 }
+                },
+                "featured"
+            ]
+        }))
+        .unwrap();
+
+        let zero_source = SourceTarget {
+            id: "work:zero-media-1".into(),
+            name: "Text-Only Announcement".into(),
+            version: "v1".into(),
+            size: None,
+            directory: false,
+            public_metadata: zero_media_envelope.clone(),
+        };
+
+        // 1. Pre-ingest owner gate returns `Ok(None)` (valid zero-media work has no File slot)
+        //    and `SUBSCRIBED_MEMBER_EXCLUSION.identity` returns `Ok(None)`.
+        assert!(
+            resolve_target_owner("trove.alpha", None, &zero_source)
+                .unwrap()
+                .is_none()
+        );
+        let base_req = SubmitJob {
+            key: JobKey {
+                namespace: "trove".into(),
+                command_id: id(),
+            },
+            publication_scope: "scope-zero-media".into(),
+            target_node: platform.identity().await.unwrap(),
+            plugin_id: "trove.alpha".into(),
+            artifact: "v1".into(),
+            space: space.clone(),
+            parent_item_id: None,
+            source: "alpha-feed".into(),
+            expected_root: None,
+            incremental: Some(IncrementalDiscovery::Initial),
+            name: "Alpha".into(),
+            max_file_bytes: 1024 * 1024,
+        };
+        assert!(
+            (SUBSCRIBED_MEMBER_EXCLUSION.identity)(&base_req, &zero_source)
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. First publish via `Publications::project_target_to_catalog` with `publication: None`
+        //    (queued zero-media target without File bytes).
+        let target_no_receipt = TargetSnapshot {
+            key: zero_source.key(),
+            source: zero_source.clone(),
+            parent_item_id: None,
+            name: zero_source.name.clone(),
+            cursor: Vec::new(),
+            enumerated: false,
+            item_id: None,
+            edge_id: None,
+            stage_name: None,
+            staged_bytes: 0,
+            high_water_bytes: 0,
+            intent: None,
+            sealed: false,
+            publication: None,
+            projected: false,
+            excluded: false,
+            failure: None,
+            checkpoint_before: None,
+        };
+        let mut pub_consumer = Publications::new(&store, &platform, None);
+        let mut retry = None;
+        assert!(
+            pub_consumer
+                .project_target_to_catalog(
+                    &library,
+                    &library.catalog(),
+                    &jobs,
+                    &base_req,
+                    &target_no_receipt,
+                    &mut retry,
+                )
+                .await
+                .unwrap()
+        );
+        assert!(retry.is_none() && pub_consumer.invalid.is_empty());
+
+        let works = library
+            .catalog()
+            .lookup(
+                Some(WORK_TYPE.into()),
+                ExternalId {
+                    namespace: "trove.alpha".into(),
+                    value: "post:zero-media-1".into(),
+                },
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(works.entries.len(), 1);
+        let work_id = works.entries[0].item.id.clone();
+
+        // Verify multi-author roles, structured tags, work_body, and zero files/artifacts.
+        let authors = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Parents {
+                        child: work_id.clone(),
+                        relation: AUTHORED_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                8,
+            )
+            .await
+            .unwrap();
+        assert_eq!(authors.entries.len(), 2);
+        let mut roles: Vec<(String, String)> = authors
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.item.title.clone(),
+                    entry.edge.as_ref().unwrap().properties[ROLE_PROPERTY]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                )
+            })
+            .collect();
+        roles.sort();
+        assert_eq!(
+            roles,
+            vec![
+                ("Alice".to_owned(), "illustrator".to_owned()),
+                ("Bob".to_owned(), "writer".to_owned()),
+            ]
+        );
+
+        let tags = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: work_id.clone(),
+                        relation: WORK_TAG_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                8,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tags.entries.len(), 2);
+        let structured_tag = tags
+            .entries
+            .iter()
+            .find(|e| e.item.title == "cyberpunk")
+            .expect("structured tag must exist");
+        let structured_tag_item = library.get(structured_tag.item.id.clone()).await.unwrap();
+        let expected_tag_key = ProviderTagIdentity {
+            provider: "alpha".into(),
+            namespace: "genre".into(),
+            normalized_name: "cyberpunk".into(),
+        }
+        .key()
+        .unwrap();
+        assert_eq!(
+            structured_tag_item.properties[PROVIDER_TAG_KEY],
+            expected_tag_key
+        );
+        assert_eq!(
+            structured_tag_item.properties[EXT_PROPERTY]["confidence"],
+            100
+        );
+        let aliases = structured_tag_item.properties[ALIASES_PROPERTY]
+            .as_array()
+            .unwrap();
+        assert!(aliases.iter().any(|v| v == "Cyberpunk Genre"));
+        assert!(aliases.iter().any(|v| v == "sci-fi-noir"));
+
+        let bodies = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: work_id.clone(),
+                        relation: HAS_BODY_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(bodies.entries.len(), 1);
+        let body_text = platform
+            .item_body_get(&ItemBodyKey {
+                space: space.clone(),
+                item_id: bodies.entries[0].item.id.clone(),
+            })
+            .await
+            .unwrap()
+            .text
+            .unwrap();
+        assert_eq!(body_text, long_body);
+        assert!(
+            library
+                .catalog()
+                .files_for_work(&work_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // 3. Idempotent re-publish via metadata-only `PublicationReceipt { file: None }` produces
+        //    ZERO duplicate works/authors/tags.
+        let target_meta_receipt = TargetSnapshot {
+            publication: Some(PublicationReceipt {
+                object: PublicationObject {
+                    reference: PublicationRef {
+                        namespace: "trove".into(),
+                        publication_scope: base_req.publication_scope.clone(),
+                        target_key: zero_source.key(),
+                    },
+                    revision: 1,
+                    item_id: work_id.clone(),
+                    source_version: "v1".into(),
+                    kind: ItemContentKind::Metadata,
+                    file: None,
+                },
+                effect: PublicationEffect::Unchanged,
+                item_receipt: None,
+                first_published_at_ms: Some(1_780_600_000_000),
+                replaced_at_ms: None,
+            }),
+            ..target_no_receipt.clone()
+        };
+        assert!(
+            pub_consumer
+                .project_target_to_catalog(
+                    &library,
+                    &library.catalog(),
+                    &jobs,
+                    &base_req,
+                    &target_meta_receipt,
+                    &mut retry,
+                )
+                .await
+                .unwrap()
+        );
+        assert!(retry.is_none() && pub_consumer.invalid.is_empty());
+
+        // 4. Subsequent media attachment lands inside the EXACT SAME Work UUID!
+        let harness = PublishHarness {
+            root: dir.path(),
+            platform: &platform,
+            files: &files,
+            jobs: &jobs,
+            space: &space,
+        };
+        let late_media_meta = serde_json::to_vec(&serde_json::json!({
+            "authors": [
+                {
+                    "external_id": { "namespace": "trove.alpha", "value": "creator:alice" },
+                    "title": "Alice",
+                    "role": "illustrator"
+                },
+                {
+                    "external_id": { "namespace": "trove.alpha", "value": "creator:bob" },
+                    "title": "Bob",
+                    "role": "writer"
+                }
+            ],
+            "work": {
+                "external_id": { "namespace": "trove.alpha", "value": "post:zero-media-1" },
+                "title": "Text-Only Announcement"
+            },
+            "media": {
+                "external_id": { "namespace": "trove.alpha", "value": "media:late-1" },
+                "name": "attachment.mp4",
+                "kind": "video",
+                "mime": "video/mp4"
+            }
+        }))
+        .unwrap();
+        let (media_job, media_file_id) = harness
+            .publish(
+                "trove.alpha",
+                "t:late-media",
+                "attachment.mp4",
+                b"late-attachment-bytes",
+                late_media_meta,
+            )
+            .await;
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &media_job)
+            .await
+            .unwrap();
+        let attached_works = library
+            .catalog()
+            .works_for_file(&media_file_id)
+            .await
+            .unwrap();
+        assert_eq!(attached_works.len(), 1);
+        assert_eq!(
+            attached_works[0].summary.id, work_id,
+            "later media attachment must converge onto the exact same zero-media Work UUID"
+        );
+        let work_files = library.catalog().files_for_work(&work_id).await.unwrap();
+        assert_eq!(work_files.len(), 1);
+        assert_eq!(work_files[0].summary.id, media_file_id);
+
+        // 5. Anti-spoofing on secondary author inside `authors` AND delegated owner `media_key`
+        //    must be rejected cleanly!
+        let spoofed_second_author = serde_json::to_vec(&serde_json::json!({
+            "authors": [
+                { "external_id": { "namespace": "trove.alpha", "value": "creator:alice" }, "title": "Alice" },
+                { "external_id": { "namespace": "trove.victim", "value": "creator:spoof" }, "title": "Spoof" }
+            ],
+            "work": { "external_id": { "namespace": "trove.alpha", "value": "post:spoof-author" }, "title": "Spoof" }
+        }))
+        .unwrap();
+        let spoof_source = SourceTarget {
+            id: "work:spoof".into(),
+            name: "Spoof".into(),
+            version: "v1".into(),
+            size: None,
+            directory: false,
+            public_metadata: spoofed_second_author,
+        };
+        assert!(resolve_zero_media_publication("trove.alpha", None, &spoof_source).is_err());
+        assert!(resolve_target_owner("trove.alpha", None, &spoof_source).is_err());
+
+        let delegated_with_media = DelegatedPublicationOwner {
+            provider: "trove.alpha".into(),
+            source_key: Some("post:zero-media-1".into()),
+            media_key: Some("media:required".into()),
+        };
+        assert!(
+            resolve_zero_media_publication(
+                "trove.relay",
+                Some(&delegated_with_media),
+                &zero_source,
+            )
+            .is_err(),
+            "delegated selection expecting a media_key must reject a zero-media envelope"
+        );
+
+        drop((pub_consumer, library, jobs, store));
         files.close().await.unwrap();
         owner.close().await.unwrap();
         Arc::try_unwrap(platform)

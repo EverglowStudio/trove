@@ -473,7 +473,15 @@ impl Management {
                     return Ok(None);
                 }
                 // A recovered publication does not depend on the provider being available again.
-                if job.published_files > 0 {
+                // Drain even when `published_files == 0` so zero-media work projections proceed.
+                if job.published_files > 0
+                    || !self
+                        .ingest
+                        .jobs()
+                        .pending_projections(&key, "", 1)
+                        .await?
+                        .is_empty()
+                {
                     let _ = publications
                         .drain(&library, self.ingest.jobs(), &job.request)
                         .await;
@@ -523,7 +531,14 @@ impl Management {
                 && run.execution_node_id != self.store.node_id;
             let settling = !retry_pending
                 && (job.state.is_terminal() || job.paused_by_user || failure.is_some());
-            if published > 0
+            let has_pending_projections = published > 0
+                || !self
+                    .ingest
+                    .jobs()
+                    .pending_projections(&key, "", 1)
+                    .await?
+                    .is_empty();
+            if has_pending_projections
                 && let Err(projection) = publications
                     .drain(&library, self.ingest.jobs(), &job.request)
                     .await

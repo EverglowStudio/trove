@@ -3,7 +3,7 @@ use trove_core::library::{
     Item, ItemContentKind, ItemEdge, ItemMutation, ItemRef,
     catalog::{
         ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, EXTERNAL_ID_PROPERTY, WORK_ARTIFACT_RELATION,
-        WORK_FILE_RELATION, WORK_TYPE, facts::MEDIA_ROLE, projection::PUBLICATION_MEMBER_NAMESPACE,
+        WORK_TYPE, facts::MEDIA_ROLE, identity,
     },
 };
 use weft_ingest::jobs::JobStore;
@@ -304,7 +304,6 @@ impl<'a> Graph<'a> {
                 if !binding.visible || binding.id == member.binding_id {
                     continue;
                 }
-                siblings.file |= binding.child == member.file_id;
                 if counts_as_member(&artifact, &binding) {
                     siblings.work = true;
                     siblings.artifact |= edge.child == member.artifact_id;
@@ -317,36 +316,15 @@ impl<'a> Graph<'a> {
         if !siblings.work {
             mutations.push(hide_empty_item(&member.work_id, true));
         }
-        if !siblings.file {
-            mutations.extend(self.alias_mutations(member, true).await?);
-        }
         Ok((mutations, siblings.artifact))
     }
 
     async fn show_member(&self, member: &TrashMember, trash_id: &str) -> Result<Vec<ItemMutation>> {
-        let mut mutations = vec![
+        Ok(vec![
             hide_empty_item(&member.work_id, false),
             hide_empty_item(&member.artifact_id, false),
             hide_edge(&member.binding_id, trash_id, false),
-        ];
-        mutations.extend(self.alias_mutations(member, false).await?);
-        Ok(mutations)
-    }
-
-    // A direct Work/File assertion can represent multiple managed bindings.
-    // Its tag follows their aggregate visibility.
-    async fn alias_mutations(
-        &self,
-        member: &TrashMember,
-        hidden: bool,
-    ) -> Result<Vec<ItemMutation>> {
-        Ok(self
-            .edges(&member.work_id, WORK_FILE_RELATION)
-            .await?
-            .into_iter()
-            .filter(|edge| edge.child == member.file_id)
-            .map(|edge| hide_edge(&edge.id, &edge.id, hidden))
-            .collect())
+        ])
     }
 
     async fn source_mutations(
@@ -484,7 +462,6 @@ impl<'a> Graph<'a> {
 struct Siblings {
     artifact: bool,
     work: bool,
-    file: bool,
 }
 
 fn counts_as_member(artifact: &Item, binding: &ItemEdge) -> bool {
@@ -498,15 +475,14 @@ fn counts_as_member(artifact: &Item, binding: &ItemEdge) -> bool {
     )
 }
 
+/// Extract the canonical three-class logical member key (`Platform`,
+/// `SingleFileTarget`, or `Local`) recognized by `trove_core::library::catalog::identity`.
 fn publication_member_key(artifact: &Item) -> Option<&str> {
     artifact
         .properties
         .get(EXTERNAL_ID_PROPERTY)
         .and_then(|value| value.as_str())
-        .filter(|key| {
-            serde_json::from_str::<(&str, &str)>(key)
-                .is_ok_and(|(namespace, _)| namespace == PUBLICATION_MEMBER_NAMESPACE)
-        })
+        .filter(|key| identity::is_member_external_id_key(key))
 }
 
 fn hide_empty_item(id: &str, hidden: bool) -> ItemMutation {

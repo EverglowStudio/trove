@@ -3,7 +3,7 @@ use crate::support::partial::{FIRST, HEAD, LAST, MIDDLE, MIDDLE_CONTENT, PREFIX,
 use trove_core::library::{
     ItemEdge, Library,
     catalog::{
-        ARTIFACT_FILE_RELATION, AUTHORED_RELATION, WORK_ARTIFACT_RELATION, WORK_FILE_RELATION,
+        ARTIFACT_FILE_RELATION, AUTHORED_RELATION, WORK_ARTIFACT_RELATION,
         facts::{SOURCE_PROVIDER, TimeField},
     },
 };
@@ -31,18 +31,19 @@ async fn graph(h: &Harness, file: &str) -> (String, String, String, ItemEdge, i6
         assert_eq!(parents.entries.len(), 1);
         parents.entries.into_iter().next().unwrap()
     };
-    let work = parent(file.into(), WORK_FILE_RELATION).await.item.id;
-    let author = parent(work.clone(), AUTHORED_RELATION).await.item.id;
     let binding = parent(file.into(), ARTIFACT_FILE_RELATION).await;
     let artifact = binding.item.id;
     let edge = binding.edge.unwrap();
-    assert_eq!(
-        parent(artifact.clone(), WORK_ARTIFACT_RELATION)
-            .await
-            .item
-            .id,
-        work
-    );
+    let work = parent(artifact.clone(), WORK_ARTIFACT_RELATION)
+        .await
+        .item
+        .id;
+    let author = parent(work.clone(), AUTHORED_RELATION).await.item.id;
+    let works_via_catalog = library.catalog().works_for_file(file).await.unwrap();
+    assert_eq!(works_via_catalog.len(), 1);
+    assert_eq!(works_via_catalog[0].summary.id, work);
+    let files_via_catalog = library.catalog().files_for_work(&work).await.unwrap();
+    assert!(files_via_catalog.iter().any(|item| item.summary.id == file));
     let member = library.catalog().get(artifact.clone()).await.unwrap();
     assert_eq!(member.properties[SOURCE_PROVIDER], "synthetic");
     let imported = member.properties[TimeField::FirstImport.property()]

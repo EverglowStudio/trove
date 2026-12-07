@@ -150,8 +150,14 @@ async fn dispatch(
     // A File may commit ahead of its Catalog acknowledgement. Recovery reads
     // these exact receipts even when a capture has no restartable selectors.
     if manager.store.has_catalog()
-        && snapshot.published_files > 0
         && (snapshot.state.is_terminal() || snapshot.state == JobState::Paused)
+        && (snapshot.published_files > 0
+            || !manager
+                .ingest
+                .jobs()
+                .pending_projections(&binding.request.key, "", 1)
+                .await?
+                .is_empty())
     {
         let library = manager.store.library(&binding.request.space.workspace_id)?;
         manager

@@ -84,6 +84,8 @@ pub(super) mod promotion_receipt {
         pub target_artifact_id: String,
         pub retired_work_id: Option<String>,
         pub transferred_bindings_json: String,
+        pub intent_json: String,
+        pub command_digest: String,
         pub status: String,
         pub created_at_ms: i64,
     }

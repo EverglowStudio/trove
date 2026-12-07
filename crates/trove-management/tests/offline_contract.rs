@@ -8,7 +8,7 @@ use sea_orm::{
 use std::{collections::BTreeMap, fs, path::Path};
 use trove_management::ManagementStore;
 
-const CURRENT_MANAGEMENT_VERSION: i32 = 18;
+const CURRENT_MANAGEMENT_VERSION: i32 = 19;
 const PREVIOUS_RELEASE_MANAGEMENT_VERSION: i32 = 11;
 
 fn snapshot(root: &Path) -> BTreeMap<String, (String, std::time::SystemTime)> {

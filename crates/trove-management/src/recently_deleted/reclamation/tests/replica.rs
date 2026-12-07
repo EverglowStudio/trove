@@ -431,7 +431,6 @@ async fn multi_variant_representation_deletion_suppression_and_replica_reclamati
     use trove_core::library::catalog::{
         EXTERNAL_ID_PROPERTY,
         facts::{IS_PREFERRED, VARIANT_KEY},
-        projection::PUBLICATION_MEMBER_NAMESPACE,
     };
 
     let root = tempfile::tempdir_in("/tmp").unwrap();
@@ -507,10 +506,20 @@ async fn multi_variant_representation_deletion_suppression_and_replica_reclamati
         size: manifest_v2.size,
         media_type: "video/mp4".into(),
     };
-    let member_key_a =
-        serde_json::to_string(&(PUBLICATION_MEMBER_NAMESPACE, "mv-member-a")).unwrap();
-    let member_key_b =
-        serde_json::to_string(&(PUBLICATION_MEMBER_NAMESPACE, "mv-member-b")).unwrap();
+    let member_key_a = trove_core::library::catalog::identity::MemberIdentity::single_file_target(
+        "trove.alpha",
+        trove_core::library::catalog::identity::AccountScope::Shared,
+        "mv-member-a",
+    )
+    .key()
+    .unwrap();
+    let member_key_b = trove_core::library::catalog::identity::MemberIdentity::single_file_target(
+        "trove.alpha",
+        trove_core::library::catalog::identity::AccountScope::Shared,
+        "mv-member-b",
+    )
+    .key()
+    .unwrap();
 
     // Pure vNext graph with ZERO direct `WORK_FILE_RELATION` edges:
     // - Work A -> Artifact A -> { File1 (variant_key="original", is_preferred=true),
@@ -947,8 +956,8 @@ async fn promoted_file_is_reclaimed_on_authority_and_replica_via_durable_promoti
     use trove_core::library::{
         ItemOrderTarget, ItemQuery, ItemQueryScope, Library,
         catalog::{
-            ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, ExternalId, Record, WORK_ARTIFACT_RELATION,
-            WORK_TYPE,
+            ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, ExternalId, FILE_TYPE, Record,
+            WORK_ARTIFACT_RELATION, WORK_TYPE,
             facts::{IS_PREFERRED, MEDIA_KIND, MEDIA_ROLE, SOURCE_PROVIDER, VARIANT_KEY},
             projection::{PromotionOutcome, PublicationMetadata},
             record_mutation,
@@ -1049,7 +1058,7 @@ async fn promoted_file_is_reclaimed_on_authority_and_replica_via_durable_promoti
                 ItemMutation::Create {
                     temp_id: "file".into(),
                     kind: ItemContentKind::File,
-                    types: Vec::new(),
+                    types: vec![FILE_TYPE.into()],
                     title: "promoted.mp4".into(),
                     properties: Default::default(),
                     file: Some(item_file.clone()),
