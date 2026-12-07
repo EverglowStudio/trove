@@ -4,6 +4,7 @@ use super::{
         ArtifactRow, AuthorRow, BoxError, Bundle, CollectionRow, EdgeRow, FileRow,
         SourceLocationRow, TagRow, WorkRow,
     },
+    progress::{ProgressEmitter, write_json_atomic},
     state::ImportState,
     views::{SavedDailyView, save_daily_views},
 };
@@ -109,6 +110,9 @@ pub struct ImportArgs {
     /// Optional output path for the structured JSON import report.
     #[arg(long, value_name = "PATH")]
     pub json_report: Option<PathBuf>,
+    /// Optional atomic low-cardinality JSON progress heartbeat file path.
+    #[arg(long, value_name = "PATH")]
+    pub progress_file: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -450,8 +454,10 @@ struct ApplyController<'a> {
     batch_size: usize,
     checkpoint_every: usize,
     batches_applied: usize,
+    items_applied: u64,
     wal_checkpoints: usize,
     peak_rss_kib: Option<u64>,
+    progress: ProgressEmitter,
 }
 
 impl<'a> ApplyController<'a> {
@@ -460,6 +466,7 @@ impl<'a> ApplyController<'a> {
         checkpoint_db: Option<DatabaseConnection>,
         batch_size: usize,
         checkpoint_every: usize,
+        progress: ProgressEmitter,
     ) -> Self {
         Self {
             library,
@@ -467,13 +474,18 @@ impl<'a> ApplyController<'a> {
             batch_size: batch_size.clamp(1, MAX_ITEM_MUTATIONS),
             checkpoint_every,
             batches_applied: 0,
+            items_applied: 0,
             wal_checkpoints: 0,
             peak_rss_kib: sample_rss_kib(),
+            progress,
         }
     }
 
     fn record_rss(&mut self) {
         if let Some(rss) = sample_rss_kib() {
+            self.peak_rss_kib = Some(self.peak_rss_kib.map_or(rss, |cur| cur.max(rss)));
+        }
+        if let Some(rss) = self.progress.peak_rss_kib() {
             self.peak_rss_kib = Some(self.peak_rss_kib.map_or(rss, |cur| cur.max(rss)));
         }
     }
@@ -490,12 +502,22 @@ impl<'a> ApplyController<'a> {
             hasher.update(b"\0");
             hasher.update(key.as_bytes());
         }
+        let batch_items = batch_keys.len() as u64;
         let cmd_id = format!("native-import:{phase}:{}", hasher.finalize().to_hex());
         let receipt = self.library.apply(cmd_id, None, mutations).await?;
         if !receipt.receipt.durable || !receipt.receipt.applied {
             return Err(format!("batch apply for phase={phase} was not durably applied").into());
         }
         self.batches_applied += 1;
+        self.items_applied = self.items_applied.saturating_add(batch_items);
+        let cursor = format!("batch:{}", self.batches_applied);
+        self.progress.emit_tick(
+            phase,
+            None,
+            self.items_applied,
+            self.batches_applied as u64,
+            Some(&cursor),
+        );
         if self.checkpoint_every > 0
             && self.batches_applied.is_multiple_of(self.checkpoint_every)
             && let Some(db) = &self.checkpoint_db
@@ -1095,6 +1117,7 @@ async fn adopt_and_register_cas(
     cas_source_roots: &[PathBuf],
     register_ready: bool,
     imported_files: &[(String, String, u64)],
+    progress: &ProgressEmitter,
 ) -> Result<CasStats, BoxError> {
     let mut stats = CasStats::default();
     let target_root = cas_target_root.to_path_buf();
@@ -1115,9 +1138,11 @@ async fn adopt_and_register_cas(
         unique_blobs.insert(hash.clone(), *size);
     }
     stats.unique_blobs = unique_blobs.len();
+    progress.emit_transition("cas_adopt", None, 0, 0, Some("start"));
 
     let source_roots = cas_source_roots.to_vec();
     let store_for_adopt = store.clone();
+    let progress_for_adopt = progress.clone();
     let blobs_vec: Vec<(String, u64)> = unique_blobs.into_iter().collect();
     let total_blobs = blobs_vec.len();
     let (linked, reused, copied, already_present, missing_source, ready_hashes) =
@@ -1219,6 +1244,16 @@ async fn adopt_and_register_cas(
                                 missing_source.fetch_add(1, Ordering::Relaxed);
                             }
                             let done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                            if done.is_multiple_of(512) || done == total_blobs {
+                                let cursor = format!("{done}/{total_blobs}");
+                                progress_for_adopt.emit_tick(
+                                    "cas_adopt",
+                                    None,
+                                    done as u64,
+                                    0,
+                                    Some(&cursor),
+                                );
+                            }
                             if done.is_multiple_of(10_000) || done == total_blobs {
                                 eprintln!(
                                     "[cas_adopt] {done}/{total_blobs} present={} linked={} reused={} copied={} missing={}",
@@ -1263,7 +1298,8 @@ async fn adopt_and_register_cas(
             .filter(|(_, hash, _)| ready_hashes.contains(hash))
             .cloned()
             .collect();
-        for chunk in ready_items.chunks(256) {
+        progress.emit_transition("ready_register", None, 0, 0, Some("start"));
+        for (chunk_idx, chunk) in ready_items.chunks(256).enumerate() {
             let store_clone = store.clone();
             let lease = tokio::task::spawn_blocking(move || store_clone.acquire_use())
                 .await
@@ -1315,6 +1351,15 @@ async fn adopt_and_register_cas(
                 .await?;
             stats.ready_registered += changed_count;
             stats.ready_already_set += unchanged_count;
+            let done_ready = (stats.ready_registered + stats.ready_already_set) as u64;
+            let cursor = format!("chunk:{}", chunk_idx + 1);
+            progress.emit_tick(
+                "ready_register",
+                None,
+                done_ready,
+                (chunk_idx + 1) as u64,
+                Some(&cursor),
+            );
         }
     }
 
@@ -1363,6 +1408,11 @@ pub async fn run(args: ImportArgs) -> Result<ImportReport, BoxError> {
 async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     let total_start = Instant::now();
     let open_start = Instant::now();
+    let progress = ProgressEmitter::new(
+        args.progress_file.clone(),
+        args.target.target_sqlite.clone(),
+    );
+    progress.emit_transition("open_and_schema", None, 0, 0, Some("migrating"));
 
     let (target_url, is_sqlite) = target_database_url(&args.target)?;
     Store::migrate(&target_url).await?;
@@ -1417,12 +1467,14 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     };
 
     if args.views_only {
+        progress.emit_transition("views", None, 0, 0, Some("views_only"));
         let views_start = Instant::now();
         let views = save_daily_views(&library, &provider_specs).await?;
         timings.views_ms = elapsed_ms(views_start);
         timings.total_ms = elapsed_ms(total_start);
         bundle.close().await?;
         owner.close().await?;
+        progress.emit_transition("done", None, views.len() as u64, 0, Some("views_only"));
         let report = ImportReport {
             space_id,
             profile_name: args.profile_name,
@@ -1433,7 +1485,7 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
             cas: CasStats::default(),
             views,
             timings,
-            peak_rss_kib: sample_rss_kib(),
+            peak_rss_kib: progress.peak_rss_kib().or_else(sample_rss_kib),
         };
         write_report_if_requested(args.json_report.as_deref(), &report)?;
         return Ok(report);
@@ -1463,10 +1515,12 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
         checkpoint_db,
         args.batch_size,
         args.checkpoint_every,
+        progress.clone(),
     );
     let max_cmd_bytes = MAX_ITEM_COMMAND_BYTES * 3 / 4;
 
     // 1. authors (ORDER BY source_provider, external_val, id)
+    progress.emit_transition("authors", None, apply.items_applied, apply.batches_applied as u64, None);
     let phase_start = Instant::now();
     let authors = bundle.authors().await?;
     Box::pin(import_authors(
@@ -1481,6 +1535,7 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     timings.authors_ms = elapsed_ms(phase_start);
 
     // 2. collections (ORDER BY source_provider, external_val, id)
+    progress.emit_transition("collections", None, apply.items_applied, apply.batches_applied as u64, None);
     let phase_start = Instant::now();
     let collections = bundle.collections().await?;
     Box::pin(import_collections(
@@ -1495,6 +1550,7 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     timings.collections_ms = elapsed_ms(phase_start);
 
     // 3. tags (ORDER BY source_provider, external_val, id)
+    progress.emit_transition("tags", None, apply.items_applied, apply.batches_applied as u64, None);
     let phase_start = Instant::now();
     let tags = bundle.tags().await?;
     Box::pin(import_tags(
@@ -1509,6 +1565,7 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     timings.tags_ms = elapsed_ms(phase_start);
 
     // 4. works (ORDER BY source_provider, COALESCE(primary_author_key, ''), external_val, id)
+    progress.emit_transition("works", None, apply.items_applied, apply.batches_applied as u64, None);
     let phase_start = Instant::now();
     let works = bundle.works().await?;
     let work_ratings = bundle.work_max_ratings().await?;
@@ -1536,6 +1593,7 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     timings.works_ms = elapsed_ms(phase_start);
 
     // 5. work_bodies (ORDER BY work_id) + trove:has_body + EditItemBody
+    progress.emit_transition("work_bodies", None, apply.items_applied, apply.batches_applied as u64, None);
     let phase_start = Instant::now();
     let work_bodies = bundle.work_bodies().await?;
     Box::pin(import_work_bodies(
@@ -1552,6 +1610,7 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     timings.work_bodies_ms = elapsed_ms(phase_start);
 
     // 6. artifacts (ORDER BY source_provider, COALESCE(import_day, ''), external_val, id) + trove:has_artifact
+    progress.emit_transition("artifacts", None, apply.items_applied, apply.batches_applied as u64, None);
     let phase_start = Instant::now();
     let artifacts = bundle.artifacts().await?;
     let primary_locations = bundle.primary_location_by_artifact().await?;
@@ -1575,6 +1634,7 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     timings.artifacts_ms = elapsed_ms(phase_start);
 
     // 7. files (ORDER BY artifact_id, variant_key, id) — 1-to-1 trove:file + trove:representation
+    progress.emit_transition("files", None, apply.items_applied, apply.batches_applied as u64, None);
     let phase_start = Instant::now();
     let files = bundle.files().await?;
     let artifact_by_id: BTreeMap<i64, &ArtifactRow> =
@@ -1594,6 +1654,7 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     timings.files_ms = elapsed_ms(phase_start);
 
     // 8. source_locations (ORDER BY source_provider, root_id, parent_dir, rel_path, id) + trove:located_at
+    progress.emit_transition("source_locations", None, apply.items_applied, apply.batches_applied as u64, None);
     let phase_start = Instant::now();
     let locations = bundle.source_locations().await?;
     Box::pin(import_source_locations(
@@ -1608,6 +1669,7 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     timings.source_locations_ms = elapsed_ms(phase_start);
 
     // 9. edges (ORDER BY from_table, from_id, relation, to_table, to_id, id)
+    progress.emit_transition("edges", None, apply.items_applied, apply.batches_applied as u64, None);
     let phase_start = Instant::now();
     let edges = bundle.edges().await?;
     Box::pin(import_edges(
@@ -1635,6 +1697,7 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
             &args.cas_source_roots,
             args.register_ready,
             &imported_file_blobs,
+            &progress,
         ))
         .await?
     } else {
@@ -1645,6 +1708,7 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     // Daily views.
     let views_start = Instant::now();
     let views = if args.save_views {
+        progress.emit_transition("views", None, apply.items_applied, apply.batches_applied as u64, Some("saving_daily_views"));
         Box::pin(save_daily_views(&library, &provider_specs)).await?
     } else {
         Vec::new()
@@ -1654,12 +1718,14 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     // Search index rebuild so `trove_search` reflects all imported works/bodies/locations immediately.
     let search_start = Instant::now();
     if !args.skip_search_rebuild {
+        progress.emit_transition("search_rebuild", None, apply.items_applied, apply.batches_applied as u64, Some("rebuilding"));
         Box::pin(library.catalog().rebuild_search()).await?;
     }
     timings.search_rebuild_ms = elapsed_ms(search_start);
 
     apply.record_rss();
     let batches_applied = apply.batches_applied;
+    let items_applied = apply.items_applied;
     let wal_checkpoints = apply.wal_checkpoints;
     let peak_rss_kib = apply.peak_rss_kib;
     apply.close().await;
@@ -1667,6 +1733,8 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     state.close().await?;
     bundle.close().await?;
     owner.close().await?;
+
+    progress.emit_transition("done", None, items_applied, batches_applied as u64, Some("complete"));
 
     timings.total_ms = elapsed_ms(total_start);
     let report = ImportReport {
@@ -2652,12 +2720,7 @@ fn build_edge_mutation(
 
 fn write_report_if_requested(path: Option<&Path>, report: &ImportReport) -> Result<(), BoxError> {
     if let Some(path) = path {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, serde_json::to_vec_pretty(report)?)?;
+        write_json_atomic(path, report)?;
     }
     Ok(())
 }

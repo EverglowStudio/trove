@@ -1,8 +1,18 @@
 #[cfg(target_os = "macos")]
-use super::bench::{self, BenchArgs};
+use super::{
+    bench::{self, BenchArgs},
+    scale_gate::{
+        self, GateMetricVerdict, REQUIRED_FIVE_VIEWS, REQUIRED_SECTION_6_6_METRICS,
+        ScaleGateFastArgs, ScaleGateFullArgs,
+    },
+};
 use super::{
     bundle::BoxError,
+    db_stats::{self, DbStatsArgs},
     importer::{self, ImportArgs, TargetArgs},
+    preflight::{self, PreflightArgs},
+    progress::{ProgressEmitter, ProgressSnapshot, sanitize_cursor},
+    snapshot::{self, BaselineSnapshot, BaselineWorkspace},
     views::{IMPORTED_FILE_VIEW_ID, OBJECTS_VIEW_ID, RATED_VIEW_ID},
 };
 use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
@@ -306,6 +316,7 @@ impl SyntheticFixture {
             state_db: Some(self.state_db_path.clone()),
             skip_search_rebuild: false,
             json_report: None,
+            progress_file: None,
         }
     }
 }
@@ -674,6 +685,7 @@ async fn bench_read_only_and_mutate_live_verify_refresh_hotswap_and_unchanged_in
         live_batch_size: 8,
         lookup_samples: 32,
         json_report: None,
+        progress_file: None,
     })
     .await
     .unwrap();
@@ -714,6 +726,7 @@ async fn bench_read_only_and_mutate_live_verify_refresh_hotswap_and_unchanged_in
         live_batch_size: 8,
         lookup_samples: 32,
         json_report: Some(report_path.clone()),
+        progress_file: None,
     })
     .await
     .unwrap();
@@ -788,6 +801,7 @@ async fn rejects_duplicate_artifact_variant_key_and_oversized_ext() {
         state_db: Some(PathBuf::from(":memory:")),
         skip_search_rebuild: true,
         json_report: None,
+        progress_file: None,
     })
     .await
     .unwrap_err();
@@ -830,6 +844,7 @@ async fn rejects_duplicate_artifact_variant_key_and_oversized_ext() {
         state_db: Some(PathBuf::from(":memory:")),
         skip_search_rebuild: true,
         json_report: None,
+        progress_file: None,
     })
     .await
     .unwrap_err();
@@ -898,6 +913,7 @@ async fn saves_and_replaces_daily_views_with_25_providers() {
         state_db: Some(PathBuf::from(":memory:")),
         skip_search_rebuild: true,
         json_report: None,
+        progress_file: None,
     })
     .await
     .unwrap();
@@ -929,6 +945,7 @@ async fn saves_and_replaces_daily_views_with_25_providers() {
         state_db: Some(PathBuf::from(":memory:")),
         skip_search_rebuild: true,
         json_report: None,
+        progress_file: None,
     })
     .await
     .unwrap();
@@ -981,6 +998,7 @@ async fn saves_and_replaces_daily_views_with_25_providers() {
         state_db: Some(PathBuf::from(":memory:")),
         skip_search_rebuild: true,
         json_report: None,
+        progress_file: None,
     })
     .await
     .unwrap();
@@ -1012,4 +1030,697 @@ async fn saves_and_replaces_daily_views_with_25_providers() {
         }
     }
     owner.close().await.unwrap();
+}
+
+fn file_fingerprint(path: &Path) -> Option<(u64, std::time::SystemTime, String)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    let hash = blake3::hash(&bytes).to_hex().to_string();
+    Some((meta.len(), meta.modified().ok()?, hash))
+}
+
+fn dir_file_fingerprints(root: &Path) -> BTreeMap<PathBuf, (u64, String)> {
+    let mut out = BTreeMap::new();
+    if !root.is_dir() {
+        return out;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let bytes = std::fs::read(&path).unwrap();
+                let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                out.insert(rel, (meta.len(), blake3::hash(&bytes).to_hex().to_string()));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn snapshot_readonly_sees_wal_only_commit_without_modifying_source_and_errors_when_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_path = dir.path().join("live-source.sqlite");
+    let wal_path = dir.path().join("live-source.sqlite-wal");
+    let snap_path = dir.path().join("snapshot.sqlite");
+
+    // 1. Create a WAL-mode source DB with autocheckpoint disabled and commit baseline row.
+    let writer = rusqlite::Connection::open(&src_path).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             INSERT INTO kv VALUES ('base', 'in-main-file');
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+
+    // 2. Hold an active read transaction on a second connection so checkpoint cannot advance,
+    //    then commit a WAL-only sentinel row via writer.
+    let reader = rusqlite::Connection::open_with_flags(
+        &src_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    reader.execute_batch("BEGIN;").unwrap();
+    let base_val: String = reader
+        .query_row("SELECT v FROM kv WHERE k = 'base'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(base_val, "in-main-file");
+
+    let wal_sentinel = "wal_only_committed_sentinel_20261207";
+    writer
+        .execute(
+            "INSERT INTO kv (k, v) VALUES ('wal_only', ?1)",
+            [wal_sentinel],
+        )
+        .unwrap();
+
+    // Verify sentinel is ONLY in `-wal`, NOT yet checkpointed into the main DB file!
+    assert!(wal_path.is_file() && std::fs::metadata(&wal_path).unwrap().len() > 0);
+    let main_raw = std::fs::read(&src_path).unwrap();
+    assert!(
+        !main_raw
+            .windows(wal_sentinel.len())
+            .any(|w| w == wal_sentinel.as_bytes()),
+        "test setup invariant: sentinel must reside only in WAL before snapshot"
+    );
+
+    let main_before = file_fingerprint(&src_path).unwrap();
+    let wal_before = file_fingerprint(&wal_path).unwrap();
+
+    // 3. Run read-only online backup snapshot while concurrent reader & writer stay open.
+    let meta = snapshot::snapshot_sqlite_readonly(&src_path, &snap_path, None).unwrap();
+    assert!(meta.pages_copied > 0);
+
+    // (a) Source DB main file and WAL file must be completely untouched (size, mtime, exact bytes).
+    let main_after = file_fingerprint(&src_path).unwrap();
+    let wal_after = file_fingerprint(&wal_path).unwrap();
+    assert_eq!(main_before, main_after, "source main DB must not be modified");
+    assert_eq!(wal_before, wal_after, "source WAL file must not be modified");
+
+    // (b) Snapshot MUST see both the base row and the WAL-only committed row.
+    let snap_conn = rusqlite::Connection::open_with_flags(
+        &snap_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let snap_base: String = snap_conn
+        .query_row("SELECT v FROM kv WHERE k = 'base'", [], |r| r.get(0))
+        .unwrap();
+    let snap_wal: String = snap_conn
+        .query_row("SELECT v FROM kv WHERE k = 'wal_only'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(snap_base, "in-main-file");
+    assert_eq!(snap_wal, wal_sentinel);
+
+    drop(snap_conn);
+    let _ = reader.execute_batch("ROLLBACK;");
+    drop(reader);
+    drop(writer);
+
+    // (c) Missing source DB must fail explicitly and must NEVER create the missing file.
+    let missing_path = dir.path().join("does-not-exist.sqlite");
+    let err = snapshot::snapshot_sqlite_readonly(
+        &missing_path,
+        &dir.path().join("missing-snap.sqlite"),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("missing") || err.to_string().contains("inaccessible"),
+        "expected clear missing-source error, got: {err}"
+    );
+    assert!(
+        !missing_path.exists(),
+        "snapshot_sqlite_readonly must never create missing source DB"
+    );
+}
+
+#[test]
+fn progress_emitter_atomic_write_schema_and_secret_redaction() {
+    // 1. DSN, URL, credential, and unbounded string redaction checks.
+    let sentinel_pw = "S3cr3tP@ssw0rdSentinel99";
+    let sentinel_tok = "tok_live_abc123xyz987";
+    let dsn = format!("postgres://trove_admin:{sentinel_pw}@10.0.0.42:5432/trove?sslmode=require");
+    let sanitized_dsn = sanitize_cursor(&dsn);
+    assert!(!sanitized_dsn.contains(sentinel_pw), "leaked password: {sanitized_dsn}");
+    assert!(!sanitized_dsn.contains("10.0.0.42"), "leaked host: {sanitized_dsn}");
+    assert!(sanitized_dsn.contains("[redacted-url]"), "got: {sanitized_dsn}");
+
+    let kv_secret = format!(
+        "phase=sync password={sentinel_pw} Bearer {sentinel_tok} query?sig=deadbeef&token={sentinel_tok}&page=3"
+    );
+    let sanitized_kv = sanitize_cursor(&kv_secret);
+    assert!(!sanitized_kv.contains(sentinel_pw), "leaked password: {sanitized_kv}");
+    assert!(!sanitized_kv.contains(sentinel_tok), "leaked token: {sanitized_kv}");
+    assert!(!sanitized_kv.contains("deadbeef"), "leaked sig: {sanitized_kv}");
+    assert!(sanitized_kv.contains("page=3"), "safe field should remain: {sanitized_kv}");
+
+    let bare_authority = format!("admin:{sentinel_pw}@db.internal:5432");
+    let sanitized_auth = sanitize_cursor(&bare_authority);
+    assert!(!sanitized_auth.contains(sentinel_pw), "leaked authority password: {sanitized_auth}");
+
+    let long_raw = format!("cursor:{}", "a".repeat(500));
+    let bounded = sanitize_cursor(&long_raw);
+    assert!(bounded.len() <= 128, "cursor exceeded 128B cap: len={}", bounded.len());
+    assert!(bounded.ends_with("..."));
+
+    // 2. Atomic write, required JSON schema fields, monotonic timestamp, and zero temp leftovers.
+    let dir = tempfile::tempdir().unwrap();
+    let progress_path = dir.path().join("sub/progress.json");
+    let fake_db = dir.path().join("watched.sqlite");
+    std::fs::write(dir.path().join("watched.sqlite-wal"), vec![0u8; 4096]).unwrap();
+
+    let emitter = ProgressEmitter::with_interval(
+        Some(progress_path.clone()),
+        Some(fake_db),
+        std::time::Duration::from_secs(60),
+    );
+    emitter.emit_transition("materialize", Some("date-type"), 10, 2, Some(&dsn));
+    let first: ProgressSnapshot =
+        serde_json::from_slice(&std::fs::read(&progress_path).unwrap()).unwrap();
+    assert_eq!(first.schema_version, 1);
+    assert_eq!(first.pid, std::process::id());
+    assert_eq!(first.phase, "materialize");
+    assert_eq!(first.view.as_deref(), Some("date-type"));
+    assert_eq!(first.items_done, 10);
+    assert_eq!(first.pages_done, 2);
+    assert_eq!(first.wal_bytes, Some(4096));
+    assert!(first.rss_kib.is_some());
+    assert!(!first.cursor.as_deref().unwrap_or("").contains(sentinel_pw));
+
+    // Non-transition tick within 60s interval is throttled.
+    emitter.emit_tick("materialize", Some("date-type"), 11, 2, Some("batch:1"));
+    assert_eq!(emitter.emitted_count(), 1);
+
+    // View transition forces immediate atomic rewrite.
+    emitter.emit_transition("materialize", Some("native"), 25, 5, Some("page:5"));
+    assert_eq!(emitter.emitted_count(), 2);
+    let second: ProgressSnapshot =
+        serde_json::from_slice(&std::fs::read(&progress_path).unwrap()).unwrap();
+    assert!(second.updated_at_monotonic_ms >= first.updated_at_monotonic_ms);
+    assert_eq!(second.view.as_deref(), Some("native"));
+    assert_eq!(second.items_done, 25);
+    assert_eq!(second.pages_done, 5);
+    assert_eq!(second.cursor.as_deref(), Some("page:5"));
+
+    // Verify no temp files remain alongside progress.json.
+    let leftovers: Vec<_> = std::fs::read_dir(progress_path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(leftovers, vec!["progress.json".to_owned()]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preflight_reports_accurate_accounting_and_never_modifies_inputs() {
+    let fx = SyntheticFixture::build().await;
+
+    // Case 1: Brand-new (non-existent) target CAS root — preflight must NEVER create it.
+    let nonexistent_target = fx._dir.path().join("cas-target-not-created");
+    let bundle_before = file_fingerprint(&fx.bundle_path).unwrap();
+    let source_before = dir_file_fingerprints(&fx.cas_source_dir);
+
+    let report_fresh = preflight::run(PreflightArgs {
+        bundle: fx.bundle_path.clone(),
+        cas_source_roots: vec![fx.cas_source_dir.clone()],
+        cas_target_root: nonexistent_target.clone(),
+        json_report: None,
+    })
+    .await
+    .unwrap();
+    assert!(report_fresh.read_only);
+    assert!(!nonexistent_target.exists(), "preflight must never create target CAS root");
+    assert_eq!(report_fresh.bundle_counts.works, 4);
+    assert_eq!(report_fresh.bundle_counts.work_bodies, 1);
+    assert_eq!(report_fresh.bundle_counts.files, 6);
+    assert!(!report_fresh.cas.target_root_exists);
+    assert_eq!(report_fresh.cas.unique_blobs_total, 6);
+    assert_eq!(report_fresh.cas.source_objects_found, 6);
+    assert_eq!(report_fresh.cas.source_objects_missing, 0);
+    assert_eq!(report_fresh.cas.existing_manifests, 0);
+    assert_eq!(report_fresh.cas.manifests_to_generate, 6);
+    assert_eq!(report_fresh.cas.manifest_bytes_to_generate, 6 * (88 + 32));
+    assert_eq!(
+        report_fresh.cas.object_bytes_to_hash,
+        report_fresh.cas.total_unique_blob_bytes
+    );
+    assert_eq!(report_fresh.ready_denominator.total_file_items, 6);
+    assert_eq!(report_fresh.ready_denominator.resolvable_file_items, 6);
+    assert_eq!(report_fresh.ready_denominator.missing_file_items, 0);
+    assert_eq!(report_fresh.ready_denominator.already_ready_file_items, 0);
+    assert_eq!(report_fresh.search_budget.estimated_documents, 4);
+    assert!(report_fresh.search_budget.work_bodies_bytes > 2500);
+    assert!(report_fresh.search_budget.estimated_search_index_bytes > 0);
+
+    // Case 2: Partially populated target CAS (adopt 2 blobs, delete 1 source blob to verify missing accounting).
+    {
+        let target_store = weft_core::files::FileStore::open(&fx.cas_target_dir).unwrap();
+        let cancel = weft_core::CancellationToken::new();
+        for key in ["w1_orig", "w2_orig"] {
+            let (hash, size) = &fx.blob_hashes[key];
+            let src_file = fx.cas_source_dir.join(&hash[0..2]).join(hash);
+            target_store
+                .adopt_immutable_object(
+                    &src_file,
+                    &weft_core::files::Manifest {
+                        hash: hash.clone(),
+                        size: *size,
+                    },
+                    &cancel,
+                )
+                .unwrap();
+        }
+    }
+    // Remove one un-adopted source object so we verify missing_source = 1.
+    let (missing_hash, _) = &fx.blob_hashes["w4_orig"];
+    std::fs::remove_file(fx.cas_source_dir.join(&missing_hash[0..2]).join(missing_hash)).unwrap();
+
+    let source_after_del = dir_file_fingerprints(&fx.cas_source_dir);
+    let target_before = dir_file_fingerprints(&fx.cas_target_dir);
+    let preflight_json = fx._dir.path().join("preflight-report.json");
+
+    let report_partial = preflight::run(PreflightArgs {
+        bundle: fx.bundle_path.clone(),
+        cas_source_roots: vec![fx.cas_source_dir.clone()],
+        cas_target_root: fx.cas_target_dir.clone(),
+        json_report: Some(preflight_json.clone()),
+    })
+    .await
+    .unwrap();
+    assert!(preflight_json.is_file());
+    assert!(report_partial.cas.target_root_exists);
+    assert_eq!(report_partial.cas.existing_manifests, 2);
+    assert_eq!(report_partial.cas.already_ready_in_target_cas, 2);
+    assert_eq!(report_partial.cas.manifests_to_generate, 3);
+    assert_eq!(report_partial.cas.source_objects_missing, 1);
+    assert_eq!(report_partial.ready_denominator.total_file_items, 6);
+    assert_eq!(report_partial.ready_denominator.resolvable_file_items, 5);
+    assert_eq!(report_partial.ready_denominator.missing_file_items, 1);
+    assert_eq!(report_partial.ready_denominator.already_ready_file_items, 2);
+
+    // Assert zero writes to bundle, source CAS, or target CAS.
+    assert_eq!(bundle_before, file_fingerprint(&fx.bundle_path).unwrap());
+    assert_eq!(source_after_del, dir_file_fingerprints(&fx.cas_source_dir));
+    assert_eq!(target_before, dir_file_fingerprints(&fx.cas_target_dir));
+    let _ = source_before;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn db_stats_reports_readonly_disk_storage_generations_and_bodies() {
+    let fx = SyntheticFixture::build().await;
+    let progress_path = fx._dir.path().join("import-progress.json");
+    let mut args = fx.import_args(true);
+    args.progress_file = Some(progress_path.clone());
+    importer::run(args).await.unwrap();
+    assert!(progress_path.is_file());
+
+    // Materialize a derived view generation directly in this test DB so `weft_mount_derived`
+    // and `weft_mount_generation` are populated for db-stats inspection.
+    #[cfg(target_os = "macos")]
+    {
+        let sqlite_url = importer::sqlite_rwc_url(&fx.sqlite_path).unwrap();
+        let owner = Owner::open_existing(&sqlite_url).await.unwrap();
+        let library = Library::local(owner.clone(), "native-import-test");
+        let store = weft_storage::Store::open_existing(&sqlite_url).await.unwrap();
+        let ns = std::sync::Arc::new(trove_host::mount::derived::Namespace::new(owner.clone()));
+        let catalog = weft_mount_catalog::CatalogStore::initialize(&store)
+            .await
+            .unwrap()
+            .with_derived_namespace(Some(ns.clone()));
+        let root_receipt = library
+            .apply(
+                "db-stats-mount-root".into(),
+                None,
+                vec![trove_core::library::ItemMutation::Create {
+                    temp_id: "root".into(),
+                    kind: trove_core::library::ItemContentKind::Metadata,
+                    types: vec![weft_core::items::DIRECTORY_TYPE.into()],
+                    title: "Stats Mount Root".into(),
+                    properties: trove_core::library::ItemProperties::new(),
+                    file: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let (uid, gid) = bench::current_uid_gid(fx._dir.path()).unwrap();
+        let mount_id = uuid::Uuid::now_v7().to_string();
+        catalog
+            .create_mount(&weft_mount_catalog::MountConfig {
+                mount_id: mount_id.clone(),
+                space: library.space(),
+                root_item_id: root_receipt.created_items["root"].clone(),
+                max_realized_entries: 100_000,
+            })
+            .await
+            .unwrap();
+        catalog.configure_attributes(&mount_id, uid, gid).await.unwrap();
+        let views = bench::load_all_five_views(&library).await.unwrap();
+        let req = weft_mount_catalog::DerivedMount {
+            boundary_id: uuid::Uuid::now_v7().to_string(),
+            parent: weft_mount_catalog::OccurrenceId::ROOT,
+            name: "date-type".into(),
+            plan: trove_host::mount::derived::saved_plan(&views.date_type, &views.date_type.root)
+                .unwrap(),
+        };
+        let _ = Box::pin(bench::compile_into_catalog(
+            &catalog,
+            &ns,
+            &mount_id,
+            &library.space(),
+            &req,
+            None,
+        ))
+        .await
+        .unwrap();
+        drop(catalog);
+        drop(ns);
+        store.close().await.unwrap();
+        owner.close().await.unwrap();
+    }
+
+    // Keep a live WAL connection open with an uncheckpointed write so we verify db-stats
+    // accurately reports non-zero WAL bytes and writes zero bytes to main DB or WAL.
+    let wal_holder = rusqlite::Connection::open(&fx.sqlite_path).unwrap();
+    wal_holder
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE IF NOT EXISTS _db_stats_wal_probe (k INTEGER PRIMARY KEY);
+             INSERT INTO _db_stats_wal_probe VALUES (1);",
+        )
+        .unwrap();
+
+    let main_before = file_fingerprint(&fx.sqlite_path).unwrap();
+    let wal_path = fx.sqlite_path.with_file_name("target.sqlite-wal");
+    let wal_before = file_fingerprint(&wal_path).expect("active WAL file present");
+    assert!(wal_before.0 > 0);
+    let stats_json = fx._dir.path().join("db-stats.json");
+
+    let report = db_stats::run(DbStatsArgs {
+        db: fx.sqlite_path.clone(),
+        json: true,
+        json_report: Some(stats_json.clone()),
+    })
+    .await
+    .unwrap();
+
+    // Source DB and active WAL must never be modified by db-stats.
+    assert_eq!(main_before, file_fingerprint(&fx.sqlite_path).unwrap());
+    assert_eq!(wal_before, file_fingerprint(&wal_path).unwrap());
+    drop(wal_holder);
+    assert!(stats_json.is_file());
+    assert!(report.read_only);
+    assert!(report.disk.main_db_bytes > 0);
+    assert!(report.disk.wal_present && report.disk.wal_bytes > 0);
+    assert!(report.pages.page_size > 0);
+    assert!(report.pages.page_count > 0);
+    assert_eq!(
+        report.pages.freelist_bytes,
+        report.pages.freelist_count * report.pages.page_size
+    );
+    assert!(!report.storage.objects.is_empty());
+    assert_eq!(report.spaces.len(), 1);
+    assert_eq!(report.spaces[0].workspace_id, "native-import-test");
+    assert!(report.bodies.body_state_table_present);
+    assert_eq!(report.bodies.body_state_rows, 1);
+    assert_eq!(report.bodies.body_state_with_text, 1);
+    assert_eq!(report.bodies.work_body_items_alive, 1);
+    assert_eq!(report.bodies.file_items_alive, 6);
+    assert_eq!(report.bodies.local_files_ready, 6);
+
+    #[cfg(target_os = "macos")]
+    {
+        assert!(report.mount_derived_table_rows >= 1);
+        let dt_view = report
+            .mount_views
+            .iter()
+            .find(|v| v.view_name == "date-type")
+            .expect("date-type view generation state reported");
+        assert_eq!(dt_view.phase_counts.get("current").copied(), Some(1));
+        assert!(dt_view.current_gen_seq.is_some());
+    }
+
+    let summary = db_stats::format_human_summary(&report);
+    assert!(summary.contains("SQLite Read-Only Stats"));
+    assert!(summary.contains("Bodies & Files"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn scale_gate_fast_passes_under_15s_with_sql_explain_and_refresh_decisions() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(8 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::spawn(async {
+            // Verify forbidden SQL EXPLAIN pattern detector catches real regressions.
+            let bad_hits = scale_gate::detect_forbidden_plan_patterns(
+                &[
+                    "SCAN weft_item".into(),
+                    "USE TEMP B-TREE FOR ORDER BY".into(),
+                ],
+                false,
+            );
+            assert_eq!(bad_hits.len(), 2, "expected both SCAN and TEMP B-TREE flagged: {bad_hits:?}");
+            let ok_hits = scale_gate::detect_forbidden_plan_patterns(
+                &[
+                    "SEARCH weft_mount_vfs_entry USING INDEX weft_mount_vfs_lookup (mount_id=? AND gen=? AND parent_inode=? AND name=?)".into(),
+                    "SCAN CONSTANT ROW".into(),
+                ],
+                false,
+            );
+            assert!(ok_hits.is_empty(), "false positive hits: {ok_hits:?}");
+
+            let dir = tempfile::tempdir().unwrap();
+            let report_path = dir.path().join("scale-gate-fast.json");
+            let progress_path = dir.path().join("scale-gate-fast-progress.json");
+
+            let report = scale_gate::run_fast(ScaleGateFastArgs {
+                seed: 2026_1207,
+                enforce_objects_local: false,
+                json_report: Some(report_path.clone()),
+                progress_file: Some(progress_path.clone()),
+            })
+            .await
+            .unwrap();
+
+            assert!(
+                report.passed,
+                "scale-gate fast failed: {:?}\nsql={:#?}\nrefresh={:#?}",
+                report.failed_checks, report.sql_explain_checks, report.refresh_decision_checks
+            );
+            assert!(
+                report.total_ms < 15_000.0,
+                "scale-gate fast exceeded 15s budget: {:.1}ms (fixture={:.1}ms, gate={:.1}ms)",
+                report.total_ms,
+                report.fixture_build_ms,
+                report.gate_exec_ms
+            );
+            assert!(report.fixture_build_ms > 0.0);
+            assert!(report.gate_exec_ms > 0.0);
+            assert_eq!(report.sql_explain_checks.len(), 9);
+            assert!(report.sql_explain_checks.iter().all(|c| c.passed));
+            assert!(!report.observed_objects_scope.is_empty());
+            assert!(report_path.is_file());
+            assert!(progress_path.is_file());
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(8 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::spawn(async {
+            let fx = SyntheticFixture::build().await;
+            importer::run(fx.import_args(true)).await.unwrap();
+
+            // Record exact fingerprints of source DB + source CAS before `scale-gate full`.
+            let src_db_before = file_fingerprint(&fx.sqlite_path).unwrap();
+            let src_cas_before = dir_file_fingerprints(&fx.cas_target_dir);
+            let verdict_path = fx._dir.path().join("gate_verdict.json");
+            let progress_path = fx._dir.path().join("gate-full-progress.json");
+
+            let verdict = scale_gate::run_full(ScaleGateFullArgs {
+                db: fx.sqlite_path.clone(),
+                output: verdict_path.clone(),
+                cas_root: Some(fx.cas_target_dir.clone()),
+                space_id: None, // must auto-discover strictly from baseline snapshot
+                flat_dir: None,
+                nested_dir: None,
+                live_batch_size: 4,
+                ext_batch_size: 100,
+                lookup_samples: 32,
+                run_id: Some("test-run-001".into()),
+                waives: Vec::new(),
+                progress_file: Some(progress_path.clone()),
+            })
+            .await
+            .unwrap();
+
+            // Source DB and source CAS must remain completely untouched.
+            assert_eq!(
+                src_db_before,
+                file_fingerprint(&fx.sqlite_path).unwrap(),
+                "scale-gate full must never write to source DB"
+            );
+            assert_eq!(
+                src_cas_before,
+                dir_file_fingerprints(&fx.cas_target_dir),
+                "scale-gate full must never write to source CAS"
+            );
+
+            assert!(verdict_path.is_file());
+            assert!(progress_path.is_file());
+            assert_eq!(verdict.run_id, "test-run-001");
+            assert_eq!(verdict.baseline_workspace_id, "native-import-test");
+            assert!(verdict.all_required_present);
+            assert!(
+                verdict.passed,
+                "expected synthetic scale-gate full to pass, failed={:?}, metrics={:#?}",
+                verdict.failed_metrics, verdict.metrics
+            );
+            for required_view in REQUIRED_FIVE_VIEWS {
+                assert!(
+                    verdict.views_covered.iter().any(|v| v == required_view),
+                    "missing required view {required_view} in {:?}",
+                    verdict.views_covered
+                );
+            }
+            for required_metric in REQUIRED_SECTION_6_6_METRICS {
+                let m = verdict
+                    .metrics
+                    .iter()
+                    .find(|m| m.name == required_metric)
+                    .unwrap_or_else(|| panic!("missing required §6.6 metric {required_metric}"));
+                assert!(m.value.is_some());
+                assert!(!m.unit.is_empty());
+                assert!(!m.measurement_point.is_empty());
+                assert_eq!(m.run_id, "test-run-001");
+            }
+
+            // Direct verdict evaluator checks: missing metric -> fail; threshold breach -> fail;
+            // explicit waiver -> pass with waived_exception recorded.
+            let base_ws = BaselineWorkspace {
+                workspace_id: "ws".into(),
+                epoch: "ep".into(),
+                head: 10,
+                change_head: 10,
+            };
+            let full_views: Vec<String> = REQUIRED_FIVE_VIEWS.iter().map(|s| (*s).into()).collect();
+            let passing_metrics: Vec<GateMetricVerdict> = REQUIRED_SECTION_6_6_METRICS
+                .iter()
+                .map(|name| GateMetricVerdict {
+                    name: (*name).into(),
+                    value: Some(0.5),
+                    threshold: 1.0,
+                    comparator: "<".into(),
+                    unit: "ms".into(),
+                    samples: 10,
+                    measurement_point: "unit-test".into(),
+                    passed: true,
+                    waived_exception: None,
+                    run_id: "r1".into(),
+                })
+                .collect();
+
+            // Missing one metric fails.
+            let missing_one = scale_gate::evaluate_gate_verdict(
+                "r1".into(),
+                &base_ws,
+                1.0,
+                full_views.clone(),
+                Vec::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                passing_metrics[..6].to_vec(),
+                &BTreeMap::new(),
+                100.0,
+                1.0,
+                0,
+                10.0,
+            );
+            assert!(!missing_one.all_required_present);
+            assert!(!missing_one.passed);
+
+            // Failed threshold without waiver fails.
+            let mut breached = passing_metrics.clone();
+            breached[1].value = Some(450.0);
+            breached[1].passed = false;
+            let unwaived = scale_gate::evaluate_gate_verdict(
+                "r2".into(),
+                &base_ws,
+                1.0,
+                full_views.clone(),
+                Vec::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                breached.clone(),
+                &BTreeMap::new(),
+                100.0,
+                1.0,
+                0,
+                10.0,
+            );
+            assert!(unwaived.all_required_present);
+            assert!(!unwaived.passed);
+            assert!(unwaived.failed_metrics.contains(&breached[1].name));
+
+            // Same failed threshold WITH explicit waiver passes and records waived_exception.
+            let mut waives = BTreeMap::new();
+            waives.insert(breached[1].name.clone(), "tracked in W3-spill".into());
+            let waived = scale_gate::evaluate_gate_verdict(
+                "r3".into(),
+                &base_ws,
+                1.0,
+                full_views,
+                Vec::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                breached,
+                &waives,
+                100.0,
+                1.0,
+                0,
+                10.0,
+            );
+            assert!(waived.passed);
+            assert_eq!(
+                waived.metrics[1].waived_exception.as_deref(),
+                Some("tracked in W3-spill")
+            );
+
+            // Verify BaselineSnapshot::capture errors cleanly on missing file.
+            let err = BaselineSnapshot::capture(
+                &fx._dir.path().join("nope.sqlite"),
+                None,
+                None,
+            )
+            .await
+            .err()
+            .expect("expected missing DB error");
+            assert!(err.to_string().contains("missing") || err.to_string().contains("inaccessible"));
+        })
+        .await
+        .unwrap();
+    });
 }

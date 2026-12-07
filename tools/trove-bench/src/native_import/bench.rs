@@ -2,15 +2,19 @@
 //! ext-enrichment no-op, and search benchmarks over an imported Trove SQLite library.
 use super::{
     bundle::BoxError,
-    importer::{resolve_existing_space, sample_rss_kib, sqlite_rwc_url},
-    views::{date_type_program, native_program},
+    importer::{sample_rss_kib, sqlite_rwc_url},
+    progress::{ProgressEmitter, write_json_atomic},
+    snapshot::{BaselineSnapshot, prepare_private_cas_copy},
+    views::{
+        IMPORTED_FILE_VIEW_ID, OBJECTS_VIEW_ID, RATED_VIEW_ID, date_type_program,
+        imported_file_program, native_program, objects_program, rated_program,
+    },
 };
 use clap::Args;
-use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -88,6 +92,9 @@ pub struct BenchArgs {
     /// Optional output path for the structured JSON benchmark report.
     #[arg(long, value_name = "PATH")]
     pub json_report: Option<PathBuf>,
+    /// Optional atomic low-cardinality JSON progress heartbeat file path.
+    #[arg(long, value_name = "PATH")]
+    pub progress_file: Option<PathBuf>,
 }
 
 fn parse_live_batch_size(raw: &str) -> Result<usize, String> {
@@ -201,6 +208,10 @@ pub struct LiveMutationReport {
 #[derive(Clone, Debug, Serialize)]
 pub struct BenchReport {
     pub space_id: String,
+    pub baseline_epoch: String,
+    pub baseline_head: i64,
+    pub baseline_change_head: i64,
+    pub snapshot_ms: f64,
     pub date_type: ViewMaterializeReport,
     pub native: ViewMaterializeReport,
     pub hot_lookup: LatencyStats,
@@ -213,11 +224,11 @@ pub struct BenchReport {
     pub total_ms: f64,
 }
 
-fn elapsed_ms(start: Instant) -> f64 {
+pub(super) fn elapsed_ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
 }
 
-fn summarize_latencies(mut samples: Vec<f64>) -> LatencyStats {
+pub(super) fn summarize_latencies(mut samples: Vec<f64>) -> LatencyStats {
     if samples.is_empty() {
         return LatencyStats {
             samples: 0,
@@ -253,7 +264,7 @@ fn is_iso_day(name: &str) -> bool {
         && b[8..10].iter().all(u8::is_ascii_digit)
 }
 
-async fn install_generation(
+pub(super) async fn install_generation(
     catalog: &CatalogStore,
     next: GenerationRootRef,
     expected: Option<weft_mount_catalog::EntryStamp>,
@@ -351,7 +362,7 @@ async fn install_generation(
     Ok(catalog.lookup(mount, next.parent, &next.name).await?)
 }
 
-async fn compile_into_catalog(
+pub(super) async fn compile_into_catalog(
     catalog: &CatalogStore,
     namespace: &Namespace,
     mount_id: &str,
@@ -360,19 +371,25 @@ async fn compile_into_catalog(
     expected: Option<weft_mount_catalog::EntryStamp>,
 ) -> Result<(Entry, f64), BoxError> {
     let start = Instant::now();
-    let snapshot = namespace
-        .pin(&request.plan, space)
-        .await?
-        .ok_or("failed to pin derived snapshot")?;
-    eprintln!("[bench] {} pin: {:.1}ms", request.name, elapsed_ms(start));
+    let snapshot = namespace.pin(&request.plan, space).await?;
+    eprintln!(
+        "[bench] {} pin (pinned={}): {:.1}ms",
+        request.name,
+        snapshot.is_some(),
+        elapsed_ms(start)
+    );
     let candidate = catalog
-        .begin_derived_using(mount_id, request, Some(&snapshot))
+        .begin_derived_using(mount_id, request, snapshot.as_ref())
         .await?;
     let t_prep = Instant::now();
-    let plan = snapshot
-        .reader
-        .prepare(&request.plan, &snapshot.input)
-        .await?;
+    let plan = match snapshot.as_ref() {
+        Some(snap) => snap.reader.prepare(&request.plan, &snap.input).await?,
+        None => {
+            namespace
+                .prepare(&request.plan, &candidate.binding.input)
+                .await?
+        }
+    };
     eprintln!(
         "[bench] {} prepare: {:.1}ms",
         request.name,
@@ -384,7 +401,7 @@ async fn compile_into_catalog(
         &candidate.binding,
         &plan,
         None,
-        Some(&snapshot),
+        snapshot.as_ref(),
     ))
     .await?;
     eprintln!(
@@ -402,18 +419,18 @@ async fn compile_into_catalog(
     Ok((root, elapsed_ms(start)))
 }
 
-struct WalkedTree {
-    directory_count: usize,
-    file_count: usize,
-    top_level_count: usize,
-    date_mtimes: Vec<DateDirMtime>,
-    newest_date_has_highest_mtime_ns: bool,
-    samples: Vec<(OccurrenceId, String)>,
-    widest_flat_dir: Option<(Vec<String>, usize)>,
-    widest_nested_dir: Option<(Vec<String>, usize)>,
+pub(super) struct WalkedTree {
+    pub directory_count: usize,
+    pub file_count: usize,
+    pub top_level_count: usize,
+    pub date_mtimes: Vec<DateDirMtime>,
+    pub newest_date_has_highest_mtime_ns: bool,
+    pub samples: Vec<(OccurrenceId, String)>,
+    pub widest_flat_dir: Option<(Vec<String>, usize)>,
+    pub widest_nested_dir: Option<(Vec<String>, usize)>,
 }
 
-async fn list_all_children(
+pub(super) async fn list_all_children(
     catalog: &CatalogStore,
     mount_id: &str,
     parent: OccurrenceId,
@@ -431,7 +448,7 @@ async fn list_all_children(
     Ok(out)
 }
 
-async fn walk_materialized_tree(
+pub(super) async fn walk_materialized_tree(
     catalog: &CatalogStore,
     mount_id: &str,
     root: &Entry,
@@ -526,9 +543,16 @@ async fn walk_materialized_tree(
     })
 }
 
-async fn load_saved_or_default_views(
-    library: &Library,
-) -> Result<(ViewPlan, ViewPlan, Vec<ProviderViewSpec>, Option<String>), BoxError> {
+pub(super) struct FiveViewPlans {
+    pub date_type: ViewPlan,
+    pub native: ViewPlan,
+    pub rated: ViewPlan,
+    pub imported_file: ViewPlan,
+    pub objects: ViewPlan,
+    pub providers: Vec<ProviderViewSpec>,
+}
+
+pub(super) async fn load_all_five_views(library: &Library) -> Result<FiveViewPlans, BoxError> {
     let saved = library.saved_views();
     let mut by_id: BTreeMap<String, SavedView> = BTreeMap::new();
     if let Ok(first) = saved.list(String::new(), 128).await {
@@ -562,27 +586,52 @@ async fn load_saved_or_default_views(
         version: (&state).into(),
     };
 
-    let (date_plan, date_saved_id) = if let Some(view) = by_id.get(presets::DATE_TYPE_VIEW) {
-        (
-            ViewPlan::from_compiled(view.definition.clone(), view.matching.clone(), &read_state)?,
-            Some(view.item_id.clone()),
-        )
+    let date_type = if let Some(view) = by_id.get(presets::DATE_TYPE_VIEW) {
+        ViewPlan::from_compiled(view.definition.clone(), view.matching.clone(), &read_state)?
     } else {
         let (def, matching) = date_type_program(&providers)?;
-        (ViewPlan::from_compiled(def, matching, &read_state)?, None)
+        ViewPlan::from_compiled(def, matching, &read_state)?
     };
 
-    let native_plan = if let Some(view) = by_id.get(presets::NATIVE_VIEW) {
+    let native = if let Some(view) = by_id.get(presets::NATIVE_VIEW) {
         ViewPlan::from_compiled(view.definition.clone(), view.matching.clone(), &read_state)?
     } else {
         let (def, matching) = native_program(&providers)?;
         ViewPlan::from_compiled(def, matching, &read_state)?
     };
 
-    Ok((date_plan, native_plan, providers, date_saved_id))
+    let rated = if let Some(view) = by_id.get(RATED_VIEW_ID) {
+        ViewPlan::from_compiled(view.definition.clone(), view.matching.clone(), &read_state)?
+    } else {
+        let (def, matching) = rated_program()?;
+        ViewPlan::from_compiled(def, matching, &read_state)?
+    };
+
+    let imported_file = if let Some(view) = by_id.get(IMPORTED_FILE_VIEW_ID) {
+        ViewPlan::from_compiled(view.definition.clone(), view.matching.clone(), &read_state)?
+    } else {
+        let (def, matching) = imported_file_program()?;
+        ViewPlan::from_compiled(def, matching, &read_state)?
+    };
+
+    let objects = if let Some(view) = by_id.get(OBJECTS_VIEW_ID) {
+        ViewPlan::from_compiled(view.definition.clone(), view.matching.clone(), &read_state)?
+    } else {
+        let (def, matching) = objects_program()?;
+        ViewPlan::from_compiled(def, matching, &read_state)?
+    };
+
+    Ok(FiveViewPlans {
+        date_type,
+        native,
+        rated,
+        imported_file,
+        objects,
+        providers,
+    })
 }
 
-fn parse_view_path(raw: &str, default_view: &str) -> (String, Vec<String>) {
+pub(super) fn parse_view_path(raw: &str, default_view: &str) -> (String, Vec<String>) {
     let trimmed = raw.trim().trim_matches('/');
     let mut parts: Vec<String> = trimmed
         .split('/')
@@ -590,7 +639,10 @@ fn parse_view_path(raw: &str, default_view: &str) -> (String, Vec<String>) {
         .map(str::to_owned)
         .collect();
     if let Some(first) = parts.first()
-        && (first == "date-type" || first == "native")
+        && matches!(
+            first.as_str(),
+            "date-type" | "native" | "rated" | "imported-file" | "_objects"
+        )
     {
         let view = parts.remove(0);
         return (view, parts);
@@ -681,7 +733,7 @@ async fn pick_default_search_query(library: &Library) -> Result<String, BoxError
     Ok("work".into())
 }
 
-async fn current_binding(
+pub(super) async fn current_binding(
     catalog: &CatalogStore,
     mount_id: &str,
     boundary_id: &str,
@@ -695,59 +747,30 @@ async fn current_binding(
         })
 }
 
-fn current_uid_gid(dir: &Path) -> Result<(u32, u32), BoxError> {
+pub(super) fn current_uid_gid(dir: &Path) -> Result<(u32, u32), BoxError> {
     let meta = std::fs::metadata(dir)?;
     Ok((meta.uid(), meta.gid()))
 }
 
-async fn snapshot_sqlite_into(src_url: &str, dest_path: &Path) -> Result<(), BoxError> {
-    let start = Instant::now();
-    // Flush WAL if present, then copy via OS CoW clonefile (APFS instant 0-byte copy on macOS)
-    // when source is a regular file; fall back to VACUUM INTO otherwise.
-    let db = Database::connect(src_url).await?;
-    let _ = db
-        .execute_raw(Statement::from_string(
-            DbBackend::Sqlite,
-            "PRAGMA wal_checkpoint(TRUNCATE);",
-        ))
-        .await;
-    db.close().await?;
-    if let Ok(parsed) = url::Url::parse(src_url)
-        && let Ok(file_path) = parsed.to_file_path()
-        && file_path.is_file()
-    {
-        std::fs::copy(&file_path, dest_path)?;
-    } else {
-        let db = Database::connect(src_url).await?;
-        let escaped = dest_path
-            .to_str()
-            .ok_or("non-utf8 snapshot path")?
-            .replace('\'', "''");
-        db.execute_raw(Statement::from_string(
-            DbBackend::Sqlite,
-            format!("VACUUM INTO '{escaped}'"),
-        ))
-        .await?;
-        db.close().await?;
-    }
-    std::fs::set_permissions(dest_path, std::fs::Permissions::from_mode(0o600))?;
-    eprintln!(
-        "[bench] snapshot_sqlite_into -> {} in {:.1}ms",
-        dest_path.display(),
-        elapsed_ms(start)
-    );
-    Ok(())
-}
-
 async fn run_live_mutations(
-    src_sqlite_url: &str,
+    baseline: &BaselineSnapshot,
     cas_root: Option<&Path>,
     space_id: &str,
     base_providers: &[ProviderViewSpec],
     live_batch_size: usize,
+    progress: &ProgressEmitter,
 ) -> Result<LiveMutationReport, BoxError> {
     let tmp = tempfile::tempdir()?;
     let host_root = tmp.path().join("bench-host");
+    let private_cas = if let Some(src_cas) = cas_root {
+        let cas_dst = tmp.path().join("private-cas");
+        let sampled = baseline.sample_file_hashes(256)?;
+        prepare_private_cas_copy(src_cas, &cas_dst, &sampled)?;
+        Some(cas_dst)
+    } else {
+        None
+    };
+
     let fh_config = weft_file_host::Config {
         data_root: host_root.clone(),
         log_filter: "off".into(),
@@ -758,13 +781,13 @@ async fn run_live_mutations(
             max_staging_bytes: 8 * 1024 * 1024,
         },
     };
-    // Initialize a valid private FileHost layout via public API, then populate its
-    // `library.sqlite` with a clean VACUUM INTO snapshot of `--target-sqlite`.
-    let bootstrap = match cas_root {
+    // Initialize a valid private FileHost layout via public API, then replace its
+    // `library.sqlite` strictly from the quiescent consistent baseline snapshot.
+    let bootstrap = match private_cas.as_ref() {
         Some(cas) => {
             Box::pin(weft_file_host::FileHost::initialize_with_cas(
                 fh_config.clone(),
-                cas.to_path_buf(),
+                cas.clone(),
             ))
             .await?
         }
@@ -772,13 +795,8 @@ async fn run_live_mutations(
     };
     Box::pin(bootstrap.close()).await?;
     let db_path = host_root.join("library.sqlite");
-    for suffix in ["", "-wal", "-shm"] {
-        let p = host_root.join(format!("library.sqlite{suffix}"));
-        if p.exists() {
-            std::fs::remove_file(&p)?;
-        }
-    }
-    Box::pin(snapshot_sqlite_into(src_sqlite_url, &db_path)).await?;
+    baseline.derive_copy_to(&db_path)?;
+    progress.set_wal_watch_db(Some(db_path.clone()));
     {
         use weft_storage::sea_orm::TransactionTrait;
         let snap_url = sqlite_rwc_url(&db_path)?;
@@ -794,13 +812,9 @@ async fn run_live_mutations(
         ensured?;
     }
 
-    let file_host = match cas_root {
+    let file_host = match private_cas {
         Some(cas) => {
-            Box::pin(weft_file_host::FileHost::open_with_cas(
-                fh_config,
-                cas.to_path_buf(),
-            ))
-            .await?
+            Box::pin(weft_file_host::FileHost::open_with_cas(fh_config, cas)).await?
         }
         None => Box::pin(weft_file_host::FileHost::open(fh_config)).await?,
     };
@@ -898,6 +912,7 @@ async fn run_live_mutations(
         plan: saved_plan(&native_plan, &native_plan.root)?,
     };
 
+    progress.emit_transition("live_refresh", None, 0, 0, Some("preparing_views"));
     let date_root = Box::pin(install_generation(
         &catalog,
         Box::pin(mount.prepare_derived(date_req.clone())).await?,
@@ -912,6 +927,7 @@ async fn run_live_mutations(
     .await?;
 
     let live_day = "2026-12-05";
+    progress.emit_transition("live_refresh", Some("date-type"), 0, 0, Some("applying_batch"));
     let (live_refresh, live_work_id, first_live_date_name, _date_root, _native_root) =
         Box::pin(phase_live_refresh(
             &library,
@@ -932,6 +948,7 @@ async fn run_live_mutations(
         ))
         .await?;
 
+    progress.emit_transition("rule_hot_swap", Some("date-type"), live_batch_size as u64, 0, Some("swapping"));
     let (rule_hot_swap, swapped_req) = Box::pin(phase_rule_hot_swap(
         &library,
         &mount,
@@ -947,6 +964,7 @@ async fn run_live_mutations(
     ))
     .await?;
 
+    progress.emit_transition("ext_enrichment", None, live_batch_size as u64, 0, Some("applying_ext"));
     let ext_enrichment = Box::pin(phase_ext_enrichment(
         &library,
         &client,
@@ -972,7 +990,7 @@ async fn run_live_mutations(
     })
 }
 
-fn build_live_batch_mutations(
+pub(super) fn build_live_batch_mutations(
     live_provider_id: &str,
     live_batch_size: usize,
     live_import_ms: i64,
@@ -1167,7 +1185,7 @@ fn build_live_batch_mutations(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn apply_partial_refresh(
+pub(super) async fn apply_partial_refresh(
     label: &str,
     catalog: &CatalogStore,
     namespace: &Namespace,
@@ -1553,19 +1571,21 @@ pub async fn run(args: BenchArgs) -> Result<BenchReport, BoxError> {
 
 async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
     let total_start = Instant::now();
-    let sqlite_url = sqlite_rwc_url(&args.target_sqlite)?;
-    let space_id = match args.space_id.clone() {
-        Some(explicit) => explicit,
-        None => resolve_existing_space(&sqlite_url)
-            .await?
-            .ok_or("no trove workspace found in --target-sqlite; specify --space-id")?,
-    };
+    let progress = ProgressEmitter::new(args.progress_file.clone(), None);
 
-    // Snapshot target SQLite into an isolated scratch file via VACUUM INTO so CatalogStore
-    // materialization shares the exact item epoch/change_head with zero writes to `--target-sqlite`.
-    let scratch_dir = tempfile::tempdir()?;
-    let scratch_db_path = scratch_dir.path().join("bench-ro.sqlite");
-    snapshot_sqlite_into(&sqlite_url, &scratch_db_path).await?;
+    // Acquire one consistent read-only online backup snapshot (never opening source DB
+    // with mode=rwc or immutable=1), then resolve workspace/epoch/head strictly from the baseline.
+    let baseline =
+        BaselineSnapshot::capture(&args.target_sqlite, args.space_id.clone(), Some(progress.clone()))
+            .await?;
+    let space_id = baseline.workspace.workspace_id.clone();
+
+    // Derive phase-private copy for catalog materialization, lookup/getattr, and search.
+    let scratch_db_path = baseline.derive_copy("catalog")?;
+    let scratch_parent = scratch_db_path
+        .parent()
+        .ok_or("baseline derived path has no parent directory")?;
+    progress.set_wal_watch_db(Some(scratch_db_path.clone()));
     let scratch_url = sqlite_rwc_url(&scratch_db_path)?;
     let owner = Owner::open_existing(&scratch_url).await?;
     let library = Library::local(owner.clone(), &space_id);
@@ -1591,10 +1611,13 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
         )
         .await
         .map_err(|e| format!("create scratch root: {e}"))?;
-    let (date_plan, native_plan, providers, _) = load_saved_or_default_views(&library)
+    let views = load_all_five_views(&library)
         .await
         .map_err(|e| format!("load views: {e}"))?;
-    let (uid, gid) = current_uid_gid(scratch_dir.path())?;
+    let date_plan = views.date_type;
+    let native_plan = views.native;
+    let providers = views.providers;
+    let (uid, gid) = current_uid_gid(scratch_parent)?;
     let mount_id = uuid::Uuid::now_v7().to_string();
     catalog
         .create_mount(&MountConfig {
@@ -1623,11 +1646,13 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
         plan: saved_plan(&native_plan, &native_plan.root)?,
     };
 
+    progress.emit_transition("materialize", Some("date-type"), 0, 0, Some("compiling"));
     let (date_root, date_materialize_ms) = Box::pin(compile_into_catalog(
         &catalog, &namespace, &mount_id, &space, &date_req, None,
     ))
     .await
     .map_err(|e| format!("compile date-type: {e}"))?;
+    progress.emit_transition("materialize", Some("native"), 0, 0, Some("compiling"));
     let (native_root, native_materialize_ms) = Box::pin(compile_into_catalog(
         &catalog,
         &namespace,
@@ -1639,6 +1664,7 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
     .await
     .map_err(|e| format!("compile native: {e}"))?;
 
+    progress.emit_transition("walk", Some("date-type"), 0, 0, Some("walking"));
     let date_walk = Box::pin(walk_materialized_tree(
         &catalog,
         &mount_id,
@@ -1648,6 +1674,13 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
     ))
     .await
     .map_err(|e| format!("walk date-type: {e}"))?;
+    progress.emit_transition(
+        "walk",
+        Some("native"),
+        date_walk.file_count as u64,
+        0,
+        Some("walking"),
+    );
     let native_walk = Box::pin(walk_materialized_tree(
         &catalog,
         &mount_id,
@@ -1678,6 +1711,7 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
         }
     }
 
+    progress.emit_transition("hot_lookup", None, 0, 0, Some("warming"));
     // 1 warmup pass, then timed hot lookup & getattr (attributes_native).
     let mut warmed_entries = Vec::with_capacity(sample_pairs.len());
     for (parent, name) in &sample_pairs {
@@ -1709,6 +1743,7 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
     }
 
     // Search benchmark.
+    progress.emit_transition("search", None, sample_pairs.len() as u64, 0, Some("querying"));
     let search_query = match args.search_query.clone() {
         Some(q) if !q.trim().is_empty() => q,
         _ => pick_default_search_query(&library).await?,
@@ -1738,13 +1773,14 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
             .collect(),
     };
 
-    // Release read-only Owner & scratch catalog before cold listings and optional live mutations.
+    // Release phase-private Owner & scratch catalog before cold listings and optional live mutations.
     drop(catalog);
     drop(namespace);
     scratch_store.close().await?;
     owner.close().await?;
 
-    // Cold flat & nested directory listing benchmarks on fresh connections.
+    // Cold flat & nested directory listing benchmarks on fresh isolated baseline copies
+    // (never touching `--target-sqlite`).
     let cold_flat_dir = if let Some(explicit) = args.flat_dir.as_deref() {
         let (view, path) = parse_view_path(explicit, "date-type");
         let def = if view == "native" {
@@ -1752,22 +1788,22 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
         } else {
             &date_plan.definition
         };
+        progress.emit_transition("cold_flat_dir", Some(&view), 0, 0, Some("listing"));
+        let cold_db = baseline.derive_copy("cold-flat")?;
+        let cold_url = sqlite_rwc_url(&cold_db)?;
         Some(
             Box::pin(cold_list_directory(
-                &sqlite_url,
-                &space_id,
-                "flat",
-                &view,
-                def,
-                &providers,
-                &path,
+                &cold_url, &space_id, "flat", &view, def, &providers, &path,
             ))
             .await?,
         )
     } else if let Some((path, _)) = date_walk.widest_flat_dir.as_ref() {
+        progress.emit_transition("cold_flat_dir", Some("date-type"), 0, 0, Some("listing"));
+        let cold_db = baseline.derive_copy("cold-flat")?;
+        let cold_url = sqlite_rwc_url(&cold_db)?;
         Some(
             Box::pin(cold_list_directory(
-                &sqlite_url,
+                &cold_url,
                 &space_id,
                 "flat",
                 "date-type",
@@ -1778,9 +1814,12 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
             .await?,
         )
     } else if let Some((path, _)) = native_walk.widest_flat_dir.as_ref() {
+        progress.emit_transition("cold_flat_dir", Some("native"), 0, 0, Some("listing"));
+        let cold_db = baseline.derive_copy("cold-flat")?;
+        let cold_url = sqlite_rwc_url(&cold_db)?;
         Some(
             Box::pin(cold_list_directory(
-                &sqlite_url,
+                &cold_url,
                 &space_id,
                 "flat",
                 "native",
@@ -1801,22 +1840,22 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
         } else {
             &native_plan.definition
         };
+        progress.emit_transition("cold_nested_dir", Some(&view), 0, 0, Some("listing"));
+        let cold_db = baseline.derive_copy("cold-nested")?;
+        let cold_url = sqlite_rwc_url(&cold_db)?;
         Some(
             Box::pin(cold_list_directory(
-                &sqlite_url,
-                &space_id,
-                "nested",
-                &view,
-                def,
-                &providers,
-                &path,
+                &cold_url, &space_id, "nested", &view, def, &providers, &path,
             ))
             .await?,
         )
     } else if let Some((path, _)) = native_walk.widest_nested_dir.as_ref() {
+        progress.emit_transition("cold_nested_dir", Some("native"), 0, 0, Some("listing"));
+        let cold_db = baseline.derive_copy("cold-nested")?;
+        let cold_url = sqlite_rwc_url(&cold_db)?;
         Some(
             Box::pin(cold_list_directory(
-                &sqlite_url,
+                &cold_url,
                 &space_id,
                 "nested",
                 "native",
@@ -1827,9 +1866,12 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
             .await?,
         )
     } else if let Some((path, _)) = date_walk.widest_nested_dir.as_ref() {
+        progress.emit_transition("cold_nested_dir", Some("date-type"), 0, 0, Some("listing"));
+        let cold_db = baseline.derive_copy("cold-nested")?;
+        let cold_url = sqlite_rwc_url(&cold_db)?;
         Some(
             Box::pin(cold_list_directory(
-                &sqlite_url,
+                &cold_url,
                 &space_id,
                 "nested",
                 "date-type",
@@ -1846,11 +1888,12 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
     let live_mutations = if args.mutate_live {
         Some(
             Box::pin(run_live_mutations(
-                &sqlite_url,
+                &baseline,
                 args.cas_root.as_deref(),
                 &space_id,
                 &providers,
                 args.live_batch_size,
+                &progress,
             ))
             .await?,
         )
@@ -1858,8 +1901,20 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
         None
     };
 
+    progress.emit_transition(
+        "done",
+        None,
+        (date_walk.file_count + native_walk.file_count) as u64,
+        0,
+        Some("complete"),
+    );
+
     let report = BenchReport {
         space_id,
+        baseline_epoch: baseline.workspace.epoch.clone(),
+        baseline_head: baseline.workspace.head,
+        baseline_change_head: baseline.workspace.change_head,
+        snapshot_ms: baseline.meta.snapshot_ms,
         date_type: ViewMaterializeReport {
             view_name: "date-type".into(),
             materialize_ms: date_materialize_ms,
@@ -1884,17 +1939,12 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
         cold_nested_dir,
         search,
         live_mutations,
-        peak_rss_kib: sample_rss_kib(),
+        peak_rss_kib: progress.peak_rss_kib().or_else(sample_rss_kib),
         total_ms: elapsed_ms(total_start),
     };
 
     if let Some(path) = args.json_report.as_deref() {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, serde_json::to_vec_pretty(&report)?)?;
+        write_json_atomic(path, &report)?;
     }
     Ok(report)
 }

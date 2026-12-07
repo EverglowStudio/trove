@@ -202,13 +202,41 @@ native_import import \
   --views-only
 
 # Benchmark read-only views, hot lookup/getattr, cold dir listing, and search
+# (acquires source via read-only SQLite Online Backup snapshot; zero writes to source DB/CAS)
 native_import bench \
   --target-sqlite ./library.sqlite \
-  --search-query "example"
+  --search-query "example" \
+  --progress-file ./bench-progress.json
 
 # Run full live-mutation benchmarks (incremental refresh, rule hot-swap, ext Unchanged)
 native_import bench \
   --target-sqlite ./library.sqlite \
   --mutate-live \
-  --json-report ./bench-report.json
+  --json-report ./bench-report.json \
+  --progress-file ./bench-progress.json
+
+# Fast local scale gate (deterministic skewed synthetic SQLite + ANALYZE, SQL EXPLAIN + Rust refresh decisions)
+native_import scale-gate fast \
+  --seed 20261207 \
+  --json-report ./scale-gate-fast.json \
+  --progress-file ./scale-gate-fast-progress.json
+
+# Full real-library 5-view scale gate emitting structured §6.6 gate_verdict.json
+native_import scale-gate full \
+  --db ./library.sqlite \
+  --output ./gate_verdict.json \
+  --cas-root ./cas \
+  --progress-file ./scale-gate-full-progress.json
+
+# Strictly read-only preflight accounting (source objects, existing manifests, bytes to generate, Ready denominator, search budget)
+native_import preflight \
+  --bundle ./normalized_bundle.sqlite3 \
+  --cas-source-root ./source-cas \
+  --cas-target-root ./target-cas \
+  --json-report ./preflight.json
+
+# Strictly read-only SQLite DB stats (main/WAL/SHM bytes, dbstat/freelist, mount generations per view, work_body counts)
+native_import db-stats \
+  --db ./library.sqlite \
+  --json
 ```
