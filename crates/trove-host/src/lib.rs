@@ -11,9 +11,11 @@ pub mod nofile;
 #[cfg(not(target_os = "ios"))]
 pub mod processing_worker;
 pub mod product_runtime;
+pub mod progress;
 pub mod remote_remux;
 pub mod startup;
 pub mod subscription_pull;
+pub mod sync_init;
 mod transport;
 pub use error::{Error, Result};
 pub use nofile::{
@@ -99,7 +101,65 @@ impl TroveHost {
         cas_root: Option<PathBuf>,
         route: Option<weft_core::peer::RouteConfig>,
     ) -> Result<Arc<Self>> {
-        Self::prepare(config, false, cas_root, JobBudget::default(), route).await
+        let check: weft_file_host::StartupCheck =
+            Box::new(move |platform, files| Box::pin(startup::check(platform, files, false)));
+        Self::spawn_prepare(config, false, cas_root, JobBudget::default(), route, check).await?
+    }
+
+    /// Open an existing library for standalone initial sync against a single explicitly
+    /// routed candidate peer. Refuses to start `Owner` if any other enabled pairing exists
+    /// in the local pairing table, preventing accidental bidirectional sync with old peers.
+    pub async fn open_for_sync(
+        config: Config,
+        cas_root: Option<PathBuf>,
+        route: weft_core::peer::RouteConfig,
+    ) -> Result<Arc<Self>> {
+        route
+            .validate()
+            .map_err(|error| Error::from(sync_init::SyncError::Route(error)))?;
+        let mut allowed = vec![format!(
+            "{}/{}/{}",
+            route.scope.app_id, route.scope.workspace_id, route.lan_pairing_id
+        )];
+        if let Some(cloud) = &route.cloud {
+            allowed.push(format!(
+                "{}/{}/{}",
+                route.scope.app_id, route.scope.workspace_id, cloud.pairing_id
+            ));
+        }
+        let check: weft_file_host::StartupCheck = Box::new(move |platform, files| {
+            Box::pin(async move {
+                let pairings = platform.pairing_restore().await.map_err(|_| {
+                    weft_core::ConnectError::unavailable("failed to inspect persisted pairings")
+                })?;
+                if pairings.iter().any(|record| {
+                    let key = format!("{}/{}/{}", record.app_id, record.workspace_id, record.id);
+                    !allowed.contains(&key)
+                }) {
+                    return Err(weft_core::ConnectError::failed_precondition(
+                        "sync-init requires isolation from other enabled peer pairings",
+                    )
+                    .with_source(sync_init::SyncError::PeerIsolationViolation));
+                }
+                startup::check(platform, files, false).await
+            })
+        });
+        match Self::spawn_prepare(
+            config,
+            false,
+            cas_root,
+            JobBudget::default(),
+            Some(route),
+            check,
+        )
+        .await?
+        {
+            Ok(host) => Ok(host),
+            Err(error) if has_peer_isolation_violation(&error) => {
+                Err(Error::from(sync_init::SyncError::PeerIsolationViolation))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn launch(
@@ -108,17 +168,20 @@ impl TroveHost {
         cas_root: Option<PathBuf>,
         job_budget: JobBudget,
     ) -> Result<Arc<Self>> {
-        let host = Self::prepare(config, initialize, cas_root, job_budget, None).await?;
-        Ok(host)
+        let check: weft_file_host::StartupCheck =
+            Box::new(move |platform, files| Box::pin(startup::check(platform, files, initialize)));
+        Self::spawn_prepare(config, initialize, cas_root, job_budget, None, check).await?
     }
 
-    async fn prepare(
+    #[inline(never)]
+    fn spawn_prepare(
         config: Config,
         initialize: bool,
         cas_root: Option<PathBuf>,
         job_budget: JobBudget,
         route: Option<weft_core::peer::RouteConfig>,
-    ) -> Result<Arc<Self>> {
+        check: weft_file_host::StartupCheck,
+    ) -> tokio::task::JoinHandle<Result<Arc<Self>>> {
         tokio::spawn(async move {
             // Preserve the selected startup branch, never infer it from paths.
             let cas_origin = if cas_root.is_none() {
@@ -126,9 +189,6 @@ impl TroveHost {
             } else {
                 execution_placement::CasOrigin::External
             };
-            let check: weft_file_host::StartupCheck = Box::new(move |platform, files| {
-                Box::pin(startup::check(platform, files, initialize))
-            });
             let files = if initialize {
                 FileHost::initialize_checked(config.files, cas_root, check).await?
             } else {
@@ -198,7 +258,6 @@ impl TroveHost {
                 Err(error) => Error::combine(Err(error), files.close().await.map_err(Error::from)),
             }
         })
-        .await?
     }
     pub fn files(&self) -> Arc<FileHost> {
         self.files.clone()
@@ -560,6 +619,20 @@ impl Drop for TroveHost {
             }
         }
     }
+}
+
+fn has_peer_isolation_violation(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(cause) = current {
+        if matches!(
+            cause.downcast_ref::<sync_init::SyncError>(),
+            Some(sync_init::SyncError::PeerIsolationViolation)
+        ) {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
 }
 
 #[cfg(unix)]

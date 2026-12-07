@@ -108,8 +108,7 @@ impl TroveHost {
         );
         Ok(endpoints)
     }
-    /// Observe route and file failures while mount preparation precedes local listeners.
-    #[cfg(target_os = "macos")]
+    /// Observe route and file failures while mount or initial sync preparation precedes local listeners.
     pub async fn wait_file_services_failure(&self) -> Error {
         file_services_failure(&self.files).await
     }

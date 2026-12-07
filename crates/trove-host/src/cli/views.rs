@@ -1,6 +1,6 @@
 //! Saved View startup selections over the host's existing mount and Owner.
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Instant};
 use trove_core::library::{
     Library,
     views::{ViewLookupRequest, ViewTarget},
@@ -8,10 +8,59 @@ use trove_core::library::{
 use trove_host::{
     Error, Result, TroveHost,
     mount::{Mounted, derived},
+    progress::{ProgressEmitter, ProgressUpdate},
 };
 use weft_mount_catalog::{
     CatalogStore, DerivedGeneration, DerivedPhase, DerivedPlan, OccurrenceId, normalize_name,
 };
+
+const RATED_VIEW_ID: &str = "trove:rated";
+const OBJECTS_VIEW_ID: &str = "trove:objects";
+
+fn is_rated_view(name: &str, view_id: Option<&str>) -> bool {
+    name.eq_ignore_ascii_case("rated")
+        || view_id.is_some_and(|id| {
+            id == RATED_VIEW_ID || id.ends_with(":rated") || id.contains(":rated:")
+        })
+}
+
+fn is_objects_view(name: &str, view_id: Option<&str>) -> bool {
+    name == "_objects" || view_id == Some(OBJECTS_VIEW_ID)
+}
+
+/// Rank saved views for initial publication and mount startup:
+/// lightweight `rated` views publish first so rated media becomes visible promptly,
+/// ordinary views preserve their configured order, and heavy `_objects` views publish last.
+fn publication_priority(name: &str, view_id: Option<&str>) -> u8 {
+    if is_rated_view(name, view_id) {
+        0
+    } else if is_objects_view(name, view_id) {
+        2
+    } else {
+        1
+    }
+}
+
+fn order_for_publication<'a>(
+    selections: &'a [Selection],
+    view_ids: &[Option<String>],
+) -> Vec<&'a Selection> {
+    let mut indexed: Vec<(usize, &'a Selection, Option<&str>)> = selections
+        .iter()
+        .enumerate()
+        .map(|(idx, selection)| {
+            let view_id = view_ids.get(idx).and_then(|id| id.as_deref());
+            (idx, selection, view_id)
+        })
+        .collect();
+    indexed.sort_by_key(|(idx, selection, view_id)| {
+        (publication_priority(&selection.name, *view_id), *idx)
+    });
+    indexed
+        .into_iter()
+        .map(|(_, selection, _)| selection)
+        .collect()
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum BoundaryAction {
@@ -129,6 +178,7 @@ pub(super) async fn publish(
     mounted: &Mounted,
     workspace_id: &str,
     selections: &[Selection],
+    progress: Option<&ProgressEmitter>,
 ) -> Result<()> {
     if selections.is_empty() {
         return Ok(());
@@ -144,7 +194,29 @@ pub(super) async fn publish(
         .derived_generations(mount_id)
         .await
         .map_err(weft_file_host::Error::from)?;
+
+    // Resolve saved view identities up front so lightweight `rated` views always
+    // publish before heavier views (`date-type`, `native`, `imported-file`, `_objects`).
+    let mut view_ids = Vec::with_capacity(selections.len());
     for selection in selections {
+        let saved = library.saved_views().get(selection.item_id.clone()).await?;
+        view_ids.push(Some(saved.definition.identity.id));
+    }
+    let ordered = order_for_publication(selections, &view_ids);
+    let total = ordered.len();
+
+    for (index, selection) in ordered.into_iter().enumerate() {
+        let started = Instant::now();
+        if let Some(emitter) = progress {
+            emitter.emit(ProgressUpdate {
+                phase: "publishing_views",
+                view: Some(&selection.name),
+                items_done: index as u64,
+                pages_done: total as u64,
+                pending: u32::try_from(total - index).unwrap_or(u32::MAX),
+                cursor: &format!("view={}/{total}", index + 1),
+            })?;
+        }
         let plan = library
             .saved_views()
             .open(selection.item_id.clone())
@@ -183,14 +255,14 @@ pub(super) async fn publish(
                 &selection.item_id,
             ))
             .await?;
-        match classify_boundary(
+        let action_label = match classify_boundary(
             &generations,
             &boundary_id,
             parent,
             &selection.name,
             &encoded,
         )? {
-            BoundaryAction::KeepCurrent => continue,
+            BoundaryAction::KeepCurrent => "keep_current",
             BoundaryAction::HotSwap {
                 current_generation_id,
             } => {
@@ -226,6 +298,7 @@ pub(super) async fn publish(
                     expected: Some(entry.stamp()),
                 })
                 .await?;
+                "hot_swap"
             }
             BoundaryAction::InitialPublish => {
                 host.publish_view(derived::Publication {
@@ -247,7 +320,27 @@ pub(super) async fn publish(
                     expected: None,
                 })
                 .await?;
+                "initial_publish"
             }
+        };
+        tracing::info!(
+            target: "trove::views",
+            view = %selection.name,
+            action = action_label,
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            order_index = index + 1,
+            total_views = total,
+            "published saved view boundary"
+        );
+        if let Some(emitter) = progress {
+            emitter.emit(ProgressUpdate {
+                phase: "publishing_views",
+                view: Some(&selection.name),
+                items_done: (index + 1) as u64,
+                pages_done: total as u64,
+                pending: u32::try_from(total - index - 1).unwrap_or(u32::MAX),
+                cursor: &format!("view={}/{total}:done", index + 1),
+            })?;
         }
     }
     Ok(())

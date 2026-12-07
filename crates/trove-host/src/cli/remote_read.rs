@@ -1,10 +1,16 @@
 use crate::host_support::{Error, Result, peer, private_file};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
 use trove_host::mount::RemoteVolume;
-use weft_core::peer::{PeerScope, RouteConfig, RouteError, RouteSession};
+use weft_core::peer::{PeerScope, RouteConfig};
+#[cfg(target_os = "macos")]
+use weft_core::peer::{RouteError, RouteSession};
+#[cfg(target_os = "macos")]
 use weft_core::service::Owner;
+#[cfg(target_os = "macos")]
 use weft_file_cache::ReadPeer;
 use weft_storage::pairings::PairingRecord;
 
@@ -18,11 +24,19 @@ struct Mapping {
     management_token_file: Option<PathBuf>,
 }
 
+/// Verified candidate metadata peer for standalone `sync-init`.
+pub(super) struct SyncPeer {
+    pub(super) route: RouteConfig,
+    pub(super) record: PairingRecord,
+}
+
+#[cfg(target_os = "macos")]
 pub(super) struct MountPeer {
     pub(super) volume: RemoteVolume,
     metadata: Option<(RouteConfig, PairingRecord)>,
 }
 
+#[cfg(target_os = "macos")]
 impl MountPeer {
     pub(super) fn metadata_route(&self) -> Option<RouteConfig> {
         self.metadata.as_ref().map(|(route, _)| route.clone())
@@ -41,11 +55,11 @@ impl MountPeer {
     }
 }
 
-pub(super) fn read(
+fn read_mapping_and_record(
     path: &Path,
     local_workspace_id: &str,
     sync_metadata: bool,
-) -> Result<MountPeer> {
+) -> Result<(Mapping, PeerScope, PairingRecord)> {
     let mapping: Mapping = private_file::json(path)?;
     // Item workspace keys and PeerScope components have different grammars.
     // Compare the actual Item key before looking up any other file.
@@ -70,7 +84,7 @@ pub(super) fn read(
     }
     let scope = PeerScope {
         app_id: "trove".into(),
-        workspace_id: mapping.remote_workspace_id,
+        workspace_id: mapping.remote_workspace_id.clone(),
     };
     scope
         .validate()
@@ -82,6 +96,39 @@ pub(super) fn read(
     record
         .validate()
         .map_err(|_| Error::Invalid("invalid HTTPS peer identity, origin or credentials"))?;
+    Ok((mapping, scope, record))
+}
+
+/// Read and strictly validate the candidate peer mapping for standalone initial sync.
+/// Always enforces synchronized workspace equality and TLS/token validation without opening a mount volume.
+pub(super) fn read_sync_peer(
+    path: &Path,
+    local_workspace_id: &str,
+) -> Result<(SyncPeer, weft_core::client::Client)> {
+    let (mapping, scope, record) = read_mapping_and_record(path, local_workspace_id, true)?;
+    // Validate TLS certificate and bearer token before touching the local library or network.
+    let probe = peer::client(&record)?;
+    let route = RouteConfig {
+        scope,
+        target_node_id: mapping.expected_node_id,
+        lan_pairing_id: record.id.clone(),
+        cloud: None,
+        cached_lan_origins: Vec::new(),
+    };
+    route
+        .validate()
+        .map_err(|_| Error::Invalid("invalid metadata peer route"))?;
+    Ok((SyncPeer { route, record }, probe))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn read(
+    path: &Path,
+    local_workspace_id: &str,
+    sync_metadata: bool,
+) -> Result<MountPeer> {
+    let (mapping, scope, record) =
+        read_mapping_and_record(path, local_workspace_id, sync_metadata)?;
     let client = peer::client(&record)?;
     let volume = match &mapping.management_token_file {
         Some(path) => {

@@ -278,3 +278,67 @@ fn swap_operation_key_is_deterministic_and_supports_round_trip_rule_changes() {
         swap_operation_key(MOUNT, OccurrenceId(18), FIRST, "gen-1", &d2)
     );
 }
+
+#[test]
+fn publication_ordering_places_rated_first_and_objects_last_while_preserving_middle_order() {
+    let inputs = [
+        format!("{}=_objects", "11111111-1111-7111-8111-111111111111"),
+        format!("{}=date-type", "22222222-2222-7222-8222-222222222222"),
+        format!("{}=native", "33333333-3333-7333-8333-333333333333"),
+        format!("{}=imported-file", "44444444-4444-7444-8444-444444444444"),
+        format!("{}=rated", "55555555-5555-7555-8555-555555555555"),
+    ];
+    let selections = parse(&inputs, true).unwrap();
+    let view_ids = vec![
+        Some("trove:objects".into()),
+        Some("trove:date_type".into()),
+        Some("trove:native".into()),
+        Some("trove:imported_file".into()),
+        Some("trove:rated".into()),
+    ];
+    let ordered: Vec<&str> = order_for_publication(&selections, &view_ids)
+        .into_iter()
+        .map(|selection| selection.name.as_str())
+        .collect();
+    assert_eq!(
+        ordered,
+        ["rated", "date-type", "native", "imported-file", "_objects"]
+    );
+}
+
+#[test]
+fn publication_ordering_recognizes_rated_and_objects_by_view_id_even_with_localized_names() {
+    let inputs = [
+        format!("{}=全部文件", "11111111-1111-7111-8111-111111111111"),
+        format!("{}=按日期", "22222222-2222-7222-8222-222222222222"),
+        format!("{}=对象池", "33333333-3333-7333-8333-333333333333"),
+        format!("{}=评分影片", "44444444-4444-7444-8444-444444444444"),
+    ];
+    let selections = parse(&inputs, true).unwrap();
+    let view_ids = vec![
+        Some("trove:native".into()),
+        Some("trove:date_type".into()),
+        Some("trove:objects".into()),
+        Some("trove:rated".into()),
+    ];
+    let ordered: Vec<&str> = order_for_publication(&selections, &view_ids)
+        .into_iter()
+        .map(|selection| selection.name.as_str())
+        .collect();
+    assert_eq!(ordered, ["评分影片", "全部文件", "按日期", "对象池"]);
+
+    // Also recognizes namespaced `:rated:` identities and plain `rated` directory name without view_id.
+    let by_name = parse(
+        &[format!("{FIRST}=date-type"), format!("{SECOND}=rated")],
+        true,
+    )
+    .unwrap();
+    let ordered_by_name: Vec<&str> = order_for_publication(&by_name, &[None, None])
+        .into_iter()
+        .map(|selection| selection.name.as_str())
+        .collect();
+    assert_eq!(ordered_by_name, ["rated", "date-type"]);
+    assert_eq!(publication_priority("custom", Some("custom:rated:v2")), 0);
+    assert_eq!(publication_priority("custom", Some("trove:native")), 1);
+    assert_eq!(publication_priority("_objects", None), 2);
+}

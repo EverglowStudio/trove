@@ -16,6 +16,8 @@ pub enum Error {
         operation: &'static str,
         code: Option<i32>,
     },
+    #[error("initial sync failed: {0}")]
+    SyncInit(#[source] Arc<crate::sync_init::SyncError>),
     #[error(transparent)]
     Files(#[from] weft_file_host::Error),
     #[error("Trove management operation failed")]
@@ -53,6 +55,11 @@ impl From<tokio::task::JoinError> for Error {
 impl From<weft_core::ConnectError> for Error {
     fn from(error: weft_core::ConnectError) -> Self {
         Self::Core(Arc::new(error))
+    }
+}
+impl From<crate::sync_init::SyncError> for Error {
+    fn from(error: crate::sync_init::SyncError) -> Self {
+        Self::SyncInit(Arc::new(error))
     }
 }
 impl Error {

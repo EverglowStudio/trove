@@ -1,7 +1,7 @@
 #[cfg(unix)]
 #[path = "../cli.rs"]
 mod cli;
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[path = "host_support/mod.rs"]
 pub mod host_support;
 

@@ -2,14 +2,18 @@ use clap::{Args as ClapArgs, Parser, Subcommand};
 use std::{path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 #[cfg(target_os = "macos")]
 use trove_host::mount::RemoteVolume;
-use trove_host::{Config, Error, Result, TroveHost};
+use trove_host::{
+    Config, Error, Result, TroveHost,
+    progress::{ProgressEmitter, ProgressUpdate},
+    sync_init::{FrozenTarget, SyncError, SyncInitOptions, parse_target_json, run_sync_init},
+};
+use weft_core::items::ItemSpaceKey;
 use weft_plugin_host::{Endpoint, Executable, Registration};
 
 use trove_host::startup_plugins as plugins;
 #[cfg(target_os = "macos")]
 #[path = "cli/pull.rs"]
 mod pull;
-#[cfg(target_os = "macos")]
 #[path = "cli/remote_read.rs"]
 mod remote_read;
 #[cfg(all(target_os = "macos", test))]
@@ -18,6 +22,8 @@ mod remote_read_tests;
 #[cfg(target_os = "macos")]
 #[path = "cli/views.rs"]
 mod views;
+
+const MAX_TARGET_VERSION_BYTES: u64 = 1024 * 1024;
 
 #[derive(Parser)]
 #[command(
@@ -31,6 +37,9 @@ struct Args {
     /// Explicit external CAS binding; reuse the same directory on every open.
     #[arg(long, global = true, value_name = "DIRECTORY")]
     cas_root: Option<PathBuf>,
+    /// Optional run-scoped JSON progress heartbeat file written atomically.
+    #[arg(long, global = true, value_name = "FILE")]
+    progress_file: Option<PathBuf>,
     /// Maximum total raw ingest scratch bytes. CAS needs additional disk space.
     #[arg(long, default_value_t = 64 * 1024 * 1024 * 1024u64)]
     staging_bytes: u64,
@@ -39,12 +48,16 @@ struct Args {
     #[command(subcommand)]
     command: Command,
 }
+
 #[derive(Subcommand)]
 enum Command {
     /// Explicitly initialize a new library; never replace or repair one.
     Init,
     /// Validate and run an existing library, restoring eligible jobs as their providers register.
     Run(RunArgs),
+    /// Synchronize an existing library against one explicitly specified candidate peer
+    /// using vector-version prefix coverage, verify readiness, run SQLite ANALYZE, and drain cleanly.
+    SyncInit(Box<SyncInitArgs>),
     /// Initialize a new mount domain in an existing library, then mount it.
     #[cfg(target_os = "macos")]
     MountInit(Box<MountArgs>),
@@ -74,10 +87,95 @@ struct RunArgs {
     route_controller: std::net::SocketAddr,
 }
 
+#[derive(ClapArgs)]
+struct SyncInitArgs {
+    /// Private JSON mapping the local Item workspace to the candidate HTTPS peer.
+    #[arg(long, value_name = "FILE")]
+    remote_read_config: PathBuf,
+    /// Existing Item workspace; app_id is always trove.
+    #[arg(long)]
+    workspace_id: String,
+    /// Optional JSON file specifying a frozen target applied_version vector (and optional epoch).
+    #[arg(long, value_name = "FILE")]
+    target_version: Option<PathBuf>,
+    /// Optional root folder Item UUID to verify after sync convergence.
+    #[arg(long)]
+    root_item_id: Option<String>,
+    /// Optional saved View Item UUID(s) to verify after sync convergence.
+    #[arg(long = "saved-view", value_name = "UUID")]
+    saved_views: Vec<String>,
+    /// Optional work_body Item UUID(s) to select and verify ready after sync convergence.
+    #[arg(long = "work-body", value_name = "UUID")]
+    work_bodies: Vec<String>,
+    /// Select and verify every replicated work_body item in the workspace.
+    #[arg(long)]
+    select_all_work_bodies: bool,
+    /// Maximum seconds to wait for sync convergence and post-sync verification.
+    #[arg(long, default_value_t = 1800)]
+    timeout_seconds: u64,
+    /// Poll interval in milliseconds (bounded 10..=5000).
+    #[arg(long, default_value_t = 250)]
+    poll_interval_ms: u64,
+}
+
+impl SyncInitArgs {
+    async fn load_target(&self) -> Result<Option<FrozenTarget>> {
+        let Some(path) = self.target_version.clone() else {
+            return Ok(None);
+        };
+        let space = ItemSpaceKey {
+            app_id: "trove".into(),
+            workspace_id: self.workspace_id.clone(),
+        };
+        tokio::task::spawn_blocking(move || -> Result<FrozenTarget> {
+            use std::io::Read;
+            let meta = std::fs::metadata(&path)?;
+            if !meta.is_file() || meta.len() > MAX_TARGET_VERSION_BYTES {
+                return Err(Error::from(SyncError::InvalidTargetVersion));
+            }
+            let file = std::fs::File::open(&path)?;
+            let mut bytes = Vec::new();
+            file.take(MAX_TARGET_VERSION_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_TARGET_VERSION_BYTES {
+                return Err(Error::from(SyncError::InvalidTargetVersion));
+            }
+            parse_target_json(&bytes, &space).map_err(Error::from)
+        })
+        .await?
+        .map(Some)
+    }
+
+    fn build_options(&self, frozen_target: Option<FrozenTarget>) -> Result<SyncInitOptions> {
+        let options = SyncInitOptions {
+            workspace_id: self.workspace_id.clone(),
+            frozen_target,
+            root_item_id: self.root_item_id.clone(),
+            saved_view_ids: self.saved_views.clone(),
+            work_body_ids: self.work_bodies.clone(),
+            select_all_work_bodies: self.select_all_work_bodies,
+            timeout: Duration::from_secs(self.timeout_seconds),
+            poll_interval: Duration::from_millis(self.poll_interval_ms),
+        };
+        options.validate().map_err(Error::from)?;
+        Ok(options)
+    }
+
+    async fn sync_peer(&self) -> crate::host_support::Result<remote_read::SyncPeer> {
+        let path = self.remote_read_config.clone();
+        let workspace_id = self.workspace_id.clone();
+        let (peer, probe) =
+            tokio::task::spawn_blocking(move || remote_read::read_sync_peer(&path, &workspace_id))
+                .await??;
+        probe.close().await;
+        Ok(peer)
+    }
+}
+
 impl Command {
     fn runtime(&self) -> Option<&RunArgs> {
         match self {
-            Self::Init => None,
+            Self::Init | Self::SyncInit(_) => None,
             Self::Run(args) => Some(args),
             #[cfg(target_os = "macos")]
             Self::MountInit(args) | Self::Mount(args) => Some(&args.runtime),
@@ -186,7 +284,6 @@ impl MountArgs {
 enum DaemonError {
     #[error(transparent)]
     Host(#[from] Error),
-    #[cfg(target_os = "macos")]
     #[error("remote read configuration: {0}")]
     RemoteRead(#[from] crate::host_support::Error),
 }
@@ -199,7 +296,6 @@ pub async fn main() -> ExitCode {
             eprintln!("Trove host failed: {error}");
             match &error {
                 DaemonError::Host(error) => report_cleanup_causes(error, 0),
-                #[cfg(target_os = "macos")]
                 DaemonError::RemoteRead(_) => {}
             }
             ExitCode::FAILURE
@@ -233,10 +329,46 @@ fn report_file_cleanup_causes(error: &weft_file_host::Error, depth: usize) {
         report_file_cleanup_causes(cleanup, depth + 1);
     }
 }
+
 async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
     // Install handlers before reading the peer or opening the library. A signal
     // during bounded startup stays queued for the normal close path.
     let signals = weft_host::Signals::install().map_err(Error::from)?;
+    let progress = args
+        .progress_file
+        .clone()
+        .map(|path| ProgressEmitter::new(path, &args.data_root))
+        .transpose()?;
+
+    if let Command::SyncInit(options) = args.command {
+        let frozen_target = options.load_target().await?;
+        let sync_options = options.build_options(frozen_target)?;
+        let sync_peer = options.sync_peer().await?;
+        let config = Config {
+            files: weft_file_host::Config {
+                data_root: args.data_root,
+                ingest: weft_ingest::Config {
+                    provider_capacity: Default::default(),
+                    lease_ms: 30_000,
+                    call_timeout: Duration::from_secs(3600),
+                    max_staging_bytes: args.staging_bytes,
+                },
+                log_filter: args.log_filter,
+            },
+            routes: None,
+        };
+        return run_sync_command(
+            config,
+            args.cas_root,
+            sync_peer,
+            sync_options,
+            progress,
+            signals,
+        )
+        .await
+        .map_err(DaemonError::Host);
+    }
+
     #[cfg(target_os = "macos")]
     let mut remote = match args.command.mount() {
         Some((options, _)) => options.remote_read().await?,
@@ -245,6 +377,7 @@ async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
     let result = run(
         args,
         signals,
+        progress,
         #[cfg(target_os = "macos")]
         remote.as_mut(),
     )
@@ -259,9 +392,61 @@ async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
     result
 }
 
+async fn run_sync_command(
+    config: Config,
+    cas_root: Option<PathBuf>,
+    sync_peer: remote_read::SyncPeer,
+    sync_options: SyncInitOptions,
+    progress: Option<ProgressEmitter>,
+    mut signals: weft_host::Signals,
+) -> Result<()> {
+    let host = TroveHost::open_for_sync(config, cas_root, sync_peer.route.clone()).await?;
+    let result = async {
+        host.files()
+            .logging()
+            .install_global()
+            .map_err(|error| weft_file_host::Error::LoggingInit(Arc::new(error)))?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let sync_cancel = cancel.clone();
+        let sync_future = run_sync_init(
+            &host,
+            sync_peer.route,
+            sync_peer.record,
+            sync_options,
+            progress.as_ref(),
+            sync_cancel,
+        );
+        tokio::pin!(sync_future);
+        let report = tokio::select! {
+            result = &mut sync_future => result?,
+            _ = signals.wait() => {
+                cancel.cancel();
+                sync_future.await?
+            }
+        };
+        let encoded = serde_json::to_string(&report)
+            .map_err(|_| Error::Invalid("failed to serialize sync-init report"))?;
+        println!("{encoded}");
+        Ok(())
+    }
+    .await;
+    if let Err(error) = &result {
+        tracing::dispatcher::with_default(&host.files().logging().dispatch(), || {
+            tracing::error!(
+                target: "trove::host",
+                operation = "sync_init",
+                error = %error,
+                "standalone initial sync stopped with an error"
+            );
+        });
+    }
+    Error::combine(result, host.close().await)
+}
+
 async fn run(
     args: Args,
     mut signals: weft_host::Signals,
+    progress: Option<ProgressEmitter>,
     #[cfg(target_os = "macos")] mut remote: Option<&mut remote_read::MountPeer>,
 ) -> Result<()> {
     #[cfg(target_os = "macos")]
@@ -329,6 +514,7 @@ async fn run(
         host.files().logging().install_global().map_err(|error| weft_file_host::Error::LoggingInit(Arc::new(error)))?;
         match args.command {
             Command::Init => { println!("{{\"initialized\":true}}"); Ok(()) },
+            Command::SyncInit(_) => unreachable!("sync-init is dispatched before ordinary daemon startup"),
             command => {
                 let RunArgs { local_import, local_import_artifact, .. } = command.runtime().expect("run command");
                 if let (Some(executable), Some(artifact)) = (local_import, local_import_artifact) {
@@ -351,8 +537,28 @@ async fn run(
                     let mounted = tokio::select! {
                         result = async {
                             if metadata_session.is_some() {
+                                if let Some(emitter) = progress.as_ref() {
+                                    emitter.emit(ProgressUpdate {
+                                        phase: "waiting_inputs",
+                                        view: None,
+                                        items_done: 0,
+                                        pages_done: 0,
+                                        pending: u32::try_from(views.len() + 1).unwrap_or(u32::MAX),
+                                        cursor: "mount_inputs",
+                                    })?;
+                                }
                                 let ids: Vec<_> = views.iter().map(|selection| selection.item_id.as_str()).collect();
                                 trove_host::mount::wait_for_inputs(&host, &options.workspace_id, &options.root_item_id, &ids, Duration::from_secs(120)).await?;
+                            }
+                            if let Some(emitter) = progress.as_ref() {
+                                emitter.emit(ProgressUpdate {
+                                    phase: "mounting",
+                                    view: None,
+                                    items_done: 0,
+                                    pages_done: 0,
+                                    pending: 0,
+                                    cursor: "fskit_mount",
+                                })?;
                             }
                             if initialize { host.initialize_mount(options.config(volume)).await }
                             else { host.open_mount(options.config(volume)).await }
@@ -361,7 +567,7 @@ async fn run(
                         _ = signals.wait() => return Ok(()),
                     };
                     tokio::select! {
-                        result = views::publish(&host, &mounted, &options.workspace_id, &views) => result?,
+                        result = views::publish(&host, &mounted, &options.workspace_id, &views, progress.as_ref()) => result?,
                         result = host.wait_mount_stopped() => return result,
                         _ = signals.wait() => return Ok(()),
                     }
@@ -377,6 +583,16 @@ async fn run(
                     status["mount_session"] = serde_json::json!(mounted.info.session.session_id);
                     status
                 } else { status };
+                if let Some(emitter) = progress.as_ref() {
+                    emitter.emit(ProgressUpdate {
+                        phase: "serving",
+                        view: None,
+                        items_done: 0,
+                        pages_done: 0,
+                        pending: 0,
+                        cursor: "ready",
+                    })?;
+                }
                 #[cfg(target_os = "macos")]
                 if let Some(path) = &command.runtime().expect("run command").subscription_pull {
                     return pull::serve(path, &host, &mut signals, args.staging_bytes, status).await;
@@ -412,6 +628,7 @@ mod tests {
             let args =
                 Args::try_parse_from(["trove-daemon", "--data-root", "/library", command]).unwrap();
             assert!(args.cas_root.is_none());
+            assert!(args.progress_file.is_none());
             for options in [
                 vec!["--cas-root", "/external-cas", command],
                 vec![command, "--cas-root", "/external-cas"],
@@ -439,6 +656,111 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn sync_init_cli_parses_all_options_and_global_flags() {
+        let args = Args::try_parse_from([
+            "trove-daemon",
+            "--data-root",
+            "/library",
+            "sync-init",
+            "--cas-root",
+            "/external-cas",
+            "--progress-file",
+            "/tmp/sync.heartbeat.json",
+            "--remote-read-config",
+            "/private/remote-read.json",
+            "--workspace-id",
+            "candidate-ws",
+            "--target-version",
+            "/private/target.json",
+            "--root-item-id",
+            "11111111-1111-4111-8111-111111111111",
+            "--saved-view",
+            "22222222-2222-4222-8222-222222222222",
+            "--saved-view",
+            "33333333-3333-4333-8333-333333333333",
+            "--work-body",
+            "44444444-4444-4444-8444-444444444444",
+            "--select-all-work-bodies",
+            "--timeout-seconds",
+            "300",
+            "--poll-interval-ms",
+            "100",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.cas_root.as_deref(),
+            Some(std::path::Path::new("/external-cas"))
+        );
+        assert_eq!(
+            args.progress_file.as_deref(),
+            Some(std::path::Path::new("/tmp/sync.heartbeat.json"))
+        );
+        let Command::SyncInit(sync) = args.command else {
+            panic!("expected sync-init command");
+        };
+        assert_eq!(sync.workspace_id, "candidate-ws");
+        assert_eq!(
+            sync.remote_read_config,
+            PathBuf::from("/private/remote-read.json")
+        );
+        assert_eq!(
+            sync.target_version,
+            Some(PathBuf::from("/private/target.json"))
+        );
+        assert_eq!(
+            sync.root_item_id.as_deref(),
+            Some("11111111-1111-4111-8111-111111111111")
+        );
+        assert_eq!(sync.saved_views.len(), 2);
+        assert_eq!(sync.work_bodies.len(), 1);
+        assert!(sync.select_all_work_bodies);
+        assert_eq!(sync.timeout_seconds, 300);
+        assert_eq!(sync.poll_interval_ms, 100);
+
+        // sync-init rejects mount-only flags.
+        assert!(
+            Args::try_parse_from([
+                "trove-daemon",
+                "--data-root",
+                "/library",
+                "sync-init",
+                "--remote-read-config",
+                "/private/remote-read.json",
+                "--workspace-id",
+                "ws",
+                "--mount-path",
+                "/mnt",
+            ])
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_init_rejects_invalid_inputs_before_opening_library_or_peer() {
+        let temp = tempfile::tempdir().unwrap();
+        let args = Args::try_parse_from([
+            "trove-daemon",
+            "--data-root",
+            temp.path().join("absent-library").to_str().unwrap(),
+            "sync-init",
+            "--remote-read-config",
+            temp.path().join("absent-peer.json").to_str().unwrap(),
+            "--workspace-id",
+            "candidate-ws",
+            "--root-item-id",
+            "not-a-uuid",
+        ])
+        .unwrap();
+        let error = execute(args).await.unwrap_err();
+        assert!(matches!(
+            error,
+            DaemonError::Host(Error::SyncInit(ref sync))
+                if matches!(sync.as_ref(), SyncError::InvalidInput(_))
+        ));
+        assert!(!temp.path().join("absent-library").exists());
     }
 
     #[cfg(target_os = "macos")]
