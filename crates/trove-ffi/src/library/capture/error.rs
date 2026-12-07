@@ -76,6 +76,7 @@ fn host_error(error: &trove_host::Error, out: &mut Vec<CaptureFailure>) {
         E::MountMetadataRoute(_) => push(out, Kind::Unavailable),
         #[cfg(target_os = "macos")]
         E::MountCommand { .. } => push(out, Kind::Host),
+        E::SyncInit(_) => push(out, Kind::Host),
     }
 }
 

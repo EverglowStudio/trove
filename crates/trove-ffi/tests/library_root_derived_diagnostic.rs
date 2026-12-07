@@ -164,6 +164,7 @@ fn host_error(error: &trove_host::Error, remaining: &mut usize) -> Value {
         Error::Automatic(_) => json!({"kind": "Automatic"}),
         Error::BrowserCapture(_) => json!({"kind": "BrowserCapture"}),
         Error::Execution(_) => json!({"kind": "Execution"}),
+        Error::SyncInit(_) => json!({"kind": "SyncInit"}),
         #[cfg(target_os = "macos")]
         Error::MountCancelled => json!({"kind": "MountCancelled"}),
         #[cfg(target_os = "macos")]
