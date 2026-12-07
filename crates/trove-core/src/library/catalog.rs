@@ -4,6 +4,7 @@
 //! but catalog operations never read Management accounts or their private credentials.
 
 pub mod facts;
+pub mod identity;
 pub mod normalize;
 pub mod projection;
 mod schema;
@@ -46,16 +47,34 @@ pub const HAS_BODY_RELATION: &str = "trove:has_body";
 pub const WORK_ARTIFACT_RELATION: &str = "trove:has_artifact";
 pub const ARTIFACT_FILE_RELATION: &str = "trove:representation";
 pub const LOCATED_AT_RELATION: &str = "trove:located_at";
+pub const RELATED_WORK_RELATION: &str = "trove:related_work";
+pub const RELATED_ARTIFACT_RELATION: &str = "trove:related_artifact";
 pub const WORK_TAG_RELATION: &str = "trove:tagged";
 pub const TAG_PARENT_RELATION: &str = "trove:tag_parent";
 pub const TAG_ALIAS_RELATION: &str = "trove:tag_alias";
-pub const RELATED_TO_RELATION: &str = "trove:related_to";
+/// Retired `Work -> File` shortcut relation. Removed from the catalog schema,
+/// never emitted by projection, and rejected by `assertion_mutation` and
+/// `Catalog::link`. Retained temporarily as a constant only while downstream
+/// crates finish migrating to `File -> Artifact (representation) -> Work (has_artifact)`.
 pub const WORK_FILE_RELATION: &str = "trove:file";
 
 pub const EXTERNAL_ID_PROPERTY: &str = "trove:external_id";
 pub const SOURCE_PROPERTY: &str = "trove:source";
 pub const CONFIRMED_PROPERTY: &str = "trove:confirmed";
 pub const ROLE_PROPERTY: &str = "trove:role";
+pub const RELATION_KIND_PROPERTY: &str = "trove:relation_kind";
+
+/// Allowed directed `trove:relation_kind` values on `trove:related_work`.
+pub const ALLOWED_RELATED_WORK_KINDS: &[&str] = &["reply_to", "quotes", "revision_of", "child_of"];
+/// Allowed directed `trove:relation_kind` values on `trove:related_artifact`.
+pub const ALLOWED_RELATED_ARTIFACT_KINDS: &[&str] = &[
+    "cover_of",
+    "thumbnail_of",
+    "subtitle_of",
+    "extracted_from",
+    "proxy_of",
+    "download_version_of",
+];
 
 /// An exact public source identity. Namespace and value are stored as one scalar
 /// JSON tuple, so concurrent edits cannot splice two different identity pairs.
@@ -141,6 +160,8 @@ pub fn record_mutation(temp_id: String, record: Record) -> Result<ItemMutation, 
         ));
     }
     reserved(&record.properties)?;
+    facts::validate_public_text(&record.title, "catalog record title")?;
+    facts::validate_public_properties(&record.properties)?;
     let mut properties = record.properties;
     if let Some(external) = record.external_id {
         properties.insert(EXTERNAL_ID_PROPERTY.into(), external.key()?.into());
@@ -165,6 +186,7 @@ pub fn work_body_mutation(
     title: String,
     format: Option<&str>,
 ) -> Result<ItemMutation, ConnectError> {
+    facts::validate_public_text(&title, "work body title")?;
     let mut properties = ItemProperties::new();
     if let Some(format) = format {
         nonempty(format, 32, "work body format")?;
@@ -188,28 +210,28 @@ pub fn source_location_mutation(
     rel_path: &str,
     external_id: Option<ExternalId>,
 ) -> Result<ItemMutation, ConnectError> {
-    nonempty(rel_path, 4096, "source relative path")?;
-    let components: Vec<String> = rel_path.split('/').map(str::to_owned).collect();
+    let normalized = identity::normalize_source_rel_path(rel_path)?;
+    let components: Vec<String> = normalized.rel_path.split('/').map(str::to_owned).collect();
     super::views::validate_components(&components, 256)?;
     let mut properties = ItemProperties::new();
     if let Some(root_id) = root_id {
-        nonempty(root_id, 256, "source root id")?;
-        properties.insert(facts::SOURCE_ROOT_ID.into(), root_id.into());
+        let validated = identity::validate_source_root_id(root_id)?;
+        properties.insert(facts::SOURCE_ROOT_ID.into(), validated.into());
     }
-    properties.insert(facts::SOURCE_REL_PATH.into(), rel_path.into());
+    properties.insert(facts::SOURCE_REL_PATH.into(), normalized.rel_path.into());
     properties.insert(
         facts::SOURCE_PARENT_DIR.into(),
-        normalize::source_parent_dir(rel_path).into(),
+        normalized.parent_dir.into(),
     );
     properties.insert(
         facts::SOURCE_DIR_COMPONENTS.into(),
-        serde_json::json!(normalize::source_directory_components(rel_path)),
+        serde_json::json!(normalized.dir_components),
     );
     record_mutation(
         temp_id,
         Record {
             type_id: SOURCE_LOCATION_TYPE.into(),
-            title: components.last().cloned().unwrap_or_default(),
+            title: normalized.leaf,
             external_id,
             properties,
         },
@@ -227,6 +249,7 @@ pub fn assertion_mutation(
 ) -> Result<ItemMutation, ConnectError> {
     nonempty(&relation, 128, "catalog relation")?;
     nonempty(&assertion.source, 1024, "assertion source")?;
+    facts::validate_public_text(&assertion.source, "assertion source")?;
     reserved(&assertion.properties)?;
     if relation == AUTHORED_RELATION && assertion.role.is_none() {
         return Err(ConnectError::invalid_argument(
@@ -238,8 +261,10 @@ pub fn assertion_mutation(
     properties.insert(CONFIRMED_PROPERTY.into(), assertion.confirmed.into());
     if let Some(role) = assertion.role {
         nonempty(&role, 128, "assertion role")?;
+        facts::validate_public_text(&role, "assertion role")?;
         properties.insert(ROLE_PROPERTY.into(), role.into());
     }
+    facts::validate_edge_properties(&relation, &properties)?;
     Ok(ItemMutation::Link {
         temp_id,
         parent: source,
@@ -369,11 +394,17 @@ impl<'a> Catalog<'a> {
         target: String,
         assertion: Assertion,
     ) -> Result<ItemMutationResult, ConnectError> {
-        if relation == WORK_FILE_RELATION || relation == ARTIFACT_FILE_RELATION {
+        if relation == WORK_FILE_RELATION {
+            return Err(ConnectError::invalid_argument(
+                "Work -> File relation trove:file is retired; link via trove:has_artifact and trove:representation",
+            ));
+        } else if relation == ARTIFACT_FILE_RELATION {
             let file = self.library.get(target.clone()).await?;
-            if file.summary.kind != ItemContentKind::File {
+            if file.summary.kind != ItemContentKind::File
+                || !file.summary.types.iter().any(|ty| ty == FILE_TYPE)
+            {
                 return Err(ConnectError::invalid_argument(
-                    "file relation target must have File content",
+                    "representation target must be a trove:file item with File content",
                 ));
             }
         } else if relation == HAS_BODY_RELATION {
@@ -553,5 +584,141 @@ impl<'a> Catalog<'a> {
             limit,
         )
         .await
+    }
+
+    /// Resolve all live File items belonging to a Work by traversing
+    /// `Work -> Artifact (trove:has_artifact) -> File (trove:representation)`.
+    pub async fn files_for_work(&self, work_id: &str) -> Result<Vec<Item>, ConnectError> {
+        let mut artifact_ids = Vec::new();
+        let mut after = String::new();
+        loop {
+            let page = self
+                .library
+                .query(
+                    ItemQuery {
+                        scope: ItemQueryScope::Children {
+                            parent: work_id.to_owned(),
+                            relation: WORK_ARTIFACT_RELATION.into(),
+                        },
+                        predicate: ItemFilter {
+                            types: vec![ARTIFACT_TYPE.into()],
+                            properties: Vec::new(),
+                        }
+                        .into(),
+                        order: Vec::new(),
+                    },
+                    after,
+                    128,
+                )
+                .await?;
+            artifact_ids.extend(page.entries.into_iter().map(|entry| entry.item.id));
+            if !page.has_more {
+                break;
+            }
+            after = page.through;
+        }
+        let mut file_ids = std::collections::BTreeSet::new();
+        for artifact_id in artifact_ids {
+            let mut rep_after = String::new();
+            loop {
+                let page = self
+                    .library
+                    .query(
+                        ItemQuery {
+                            scope: ItemQueryScope::Children {
+                                parent: artifact_id.clone(),
+                                relation: ARTIFACT_FILE_RELATION.into(),
+                            },
+                            predicate: ItemFilter {
+                                types: vec![FILE_TYPE.into()],
+                                properties: Vec::new(),
+                            }
+                            .into(),
+                            order: Vec::new(),
+                        },
+                        rep_after,
+                        128,
+                    )
+                    .await?;
+                file_ids.extend(page.entries.into_iter().map(|entry| entry.item.id));
+                if !page.has_more {
+                    break;
+                }
+                rep_after = page.through;
+            }
+        }
+        let mut files = Vec::with_capacity(file_ids.len());
+        for file_id in file_ids {
+            files.push(self.library.get(file_id).await?);
+        }
+        Ok(files)
+    }
+
+    /// Resolve all live Work items associated with a File by traversing
+    /// `File <- Artifact (trove:representation) <- Work (trove:has_artifact)`.
+    pub async fn works_for_file(&self, file_id: &str) -> Result<Vec<Item>, ConnectError> {
+        let mut artifact_ids = Vec::new();
+        let mut after = String::new();
+        loop {
+            let page = self
+                .library
+                .query(
+                    ItemQuery {
+                        scope: ItemQueryScope::Parents {
+                            child: file_id.to_owned(),
+                            relation: ARTIFACT_FILE_RELATION.into(),
+                        },
+                        predicate: ItemFilter {
+                            types: vec![ARTIFACT_TYPE.into()],
+                            properties: Vec::new(),
+                        }
+                        .into(),
+                        order: Vec::new(),
+                    },
+                    after,
+                    128,
+                )
+                .await?;
+            artifact_ids.extend(page.entries.into_iter().map(|entry| entry.item.id));
+            if !page.has_more {
+                break;
+            }
+            after = page.through;
+        }
+        let mut work_ids = std::collections::BTreeSet::new();
+        for artifact_id in artifact_ids {
+            let mut work_after = String::new();
+            loop {
+                let page = self
+                    .library
+                    .query(
+                        ItemQuery {
+                            scope: ItemQueryScope::Parents {
+                                child: artifact_id.clone(),
+                                relation: WORK_ARTIFACT_RELATION.into(),
+                            },
+                            predicate: ItemFilter {
+                                types: vec![WORK_TYPE.into()],
+                                properties: Vec::new(),
+                            }
+                            .into(),
+                            order: Vec::new(),
+                        },
+                        work_after,
+                        128,
+                    )
+                    .await?;
+                work_ids.extend(page.entries.into_iter().map(|entry| entry.item.id));
+                if !page.has_more {
+                    break;
+                }
+                work_after = page.through;
+            }
+        }
+        let mut works = Vec::with_capacity(work_ids.len());
+        for work_id in work_ids {
+            works.push(self.library.get(work_id).await?);
+        }
+        Ok(works)
     }
 }

@@ -233,8 +233,19 @@ async fn work_body_aba_restore_fencing_cleanup_short_distinct_and_retained_work(
     retained_payload["work"]["body"] = json!(body_b);
     let retained_meta =
         PublicationMetadata::parse(&serde_json::to_vec(&retained_payload).unwrap()).unwrap();
+    let retained_file = publish(&library, &manifest, "retained-body.bin").await;
+    let retained_published = PublishedFile {
+        item_id: &retained_file,
+        first_published_at_ms: Some(1_700_000_000_000),
+        ..PublishedFile::default()
+    };
     let mutations = catalog
-        .publication_mutations(PROVIDER, published, &retained_meta, Some(&retained_item))
+        .publication_mutations(
+            PROVIDER,
+            retained_published,
+            &retained_meta,
+            Some(&retained_item),
+        )
         .await
         .unwrap();
     let version = library.state().await.unwrap().applied_version;
@@ -360,22 +371,28 @@ async fn duplicate_representation_edges_converge_when_bytes_match_and_fail_on_mi
         .apply(
             "inject-conflict-rep".into(),
             None,
-            vec![ItemMutation::Link {
-                temp_id: "conflict-edge".into(),
-                parent: ItemRef::Id(artifact_id.clone()),
-                child: ItemRef::Id(file_b.clone()),
-                relation: ARTIFACT_FILE_RELATION.into(),
-                types: Vec::new(),
-                name: "18.bin".into(),
-                properties: [
-                    (VARIANT_KEY.into(), DEFAULT_VARIANT_KEY.into()),
-                    (IS_PREFERRED.into(), false.into()),
-                    (MEDIA_KIND.into(), "document".into()),
-                    (MEDIA_ROLE.into(), "primary".into()),
-                ]
-                .into(),
-                order: ItemOrderTarget::End,
-            }],
+            vec![
+                ItemMutation::AddType {
+                    item: ItemRef::Id(file_b.clone()),
+                    type_id: FILE_TYPE.into(),
+                },
+                ItemMutation::Link {
+                    temp_id: "conflict-edge".into(),
+                    parent: ItemRef::Id(artifact_id.clone()),
+                    child: ItemRef::Id(file_b.clone()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: "18.bin".into(),
+                    properties: [
+                        (VARIANT_KEY.into(), DEFAULT_VARIANT_KEY.into()),
+                        (IS_PREFERRED.into(), false.into()),
+                        (MEDIA_KIND.into(), "document".into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
         )
         .await
         .unwrap();
@@ -481,8 +498,26 @@ async fn local_promotion_guards_provenance_collisions_curation_retained_work_and
     let library = Library::local(owner.clone(), SPACE);
     let catalog = library.catalog();
     catalog.initialize().await.unwrap();
+    let file_provider = publish(&library, &manifest_a, "provider-a.mp4").await;
     let file_a = publish(&library, &manifest_a, "clip-a.mp4").await;
     let file_b = publish(&library, &manifest_b, "clip-b.mp4").await;
+    library
+        .apply(
+            "tag-promo-files".into(),
+            None,
+            vec![
+                ItemMutation::AddType {
+                    item: ItemRef::Id(file_a.clone()),
+                    type_id: FILE_TYPE.into(),
+                },
+                ItemMutation::AddType {
+                    item: ItemRef::Id(file_b.clone()),
+                    type_id: FILE_TYPE.into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
 
     // 1. Provider-owned Artifact must be rejected before any write (#9).
     let mut provider_payload = envelope("media/provider-owned/1");
@@ -494,7 +529,7 @@ async fn local_promotion_guards_provenance_collisions_curation_retained_work_and
         .project_metadata(
             PROVIDER,
             PublishedFile {
-                item_id: &file_a,
+                item_id: &file_provider,
                 first_published_at_ms: Some(1_700_000_000_000),
                 ..PublishedFile::default()
             },

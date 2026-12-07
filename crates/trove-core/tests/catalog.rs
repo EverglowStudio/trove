@@ -86,10 +86,10 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
     let library = Library::new(client.clone(), "catalog-test");
     let catalog = library.catalog();
     let initialized = catalog.initialize().await.unwrap();
-    // The receipt preserves the base Catalog v3 schema IDs. Its state also
+    // The receipt preserves the base Catalog v4 schema IDs. Its state also
     // includes the directory and subscription schema declarations.
-    assert_eq!(initialized.created_items.len(), 80);
-    assert_eq!(initialized.state.item_count, 84);
+    assert_eq!(initialized.created_items.len(), 81);
+    assert_eq!(initialized.state.item_count, 85);
     let registered_types = library
         .query(
             query(ItemQueryScope::All, TYPE_SCHEMA_TYPE),
@@ -175,6 +175,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             SOURCE_PROPERTY,
             CONFIRMED_PROPERTY,
             ROLE_PROPERTY,
+            RELATION_KIND_PROPERTY,
             facts::TAG_SCOPE_REF,
             facts::PROVIDER_TAG_REF,
             facts::PROVIDER_TAG_KEY,
@@ -235,6 +236,10 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             record(PUBLIC_IDENTITY_TYPE, "Public author", "account-1"),
         ),
         ("first", record(WORK_TYPE, "First work", "work-1")),
+        (
+            "first-artifact",
+            record(ARTIFACT_TYPE, "First media", "artifact-1"),
+        ),
         ("second", record(WORK_TYPE, "Second work", "work-2")),
         ("unrelated", record(WORK_TYPE, "Different role", "work-3")),
         ("tag", record(TAG_TYPE, "Portrait", "tag-1")),
@@ -257,7 +262,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         ItemMutation::Create {
             temp_id: "file".into(),
             kind: ItemContentKind::File,
-            types: Vec::new(),
+            types: vec![FILE_TYPE.into()],
             title: "work.bin".into(),
             properties: Default::default(),
             file: Some(ItemFile {
@@ -333,9 +338,18 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             Some("author"),
         ),
         (
-            "work-file",
-            WORK_FILE_RELATION,
+            "work-artifact",
+            WORK_ARTIFACT_RELATION,
             "first",
+            "first-artifact",
+            "site-a",
+            true,
+            None,
+        ),
+        (
+            "artifact-file",
+            ARTIFACT_FILE_RELATION,
+            "first-artifact",
             "file",
             "site-a",
             true,
@@ -1296,7 +1310,7 @@ async fn presentation_name_index_projects_existing_items_and_binding_edges() {
     let library = Library::local(owner.clone(), "presentation-index");
     library
         .apply(
-            "trove:catalog:schema:v3".into(),
+            "trove:catalog:schema:v4".into(),
             None,
             schema().mutations().unwrap(),
         )
@@ -1321,9 +1335,17 @@ async fn presentation_name_index_projects_existing_items_and_binding_edges() {
                     file: None,
                 },
                 ItemMutation::Create {
+                    temp_id: "artifact".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![ARTIFACT_TYPE.into()],
+                    title: "Artifact".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
                     temp_id: "file".into(),
                     kind: ItemContentKind::File,
-                    types: Vec::new(),
+                    types: vec![FILE_TYPE.into()],
                     title: "canonical".into(),
                     properties: Default::default(),
                     file: Some(ItemFile {
@@ -1333,10 +1355,20 @@ async fn presentation_name_index_projects_existing_items_and_binding_edges() {
                     }),
                 },
                 ItemMutation::Link {
-                    temp_id: "binding".into(),
+                    temp_id: "work-art".into(),
                     parent: ItemRef::Temp("work".into()),
+                    child: ItemRef::Temp("artifact".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    order: ItemOrderTarget::End,
+                    properties: Default::default(),
+                },
+                ItemMutation::Link {
+                    temp_id: "binding".into(),
+                    parent: ItemRef::Temp("artifact".into()),
                     child: ItemRef::Temp("file".into()),
-                    relation: WORK_FILE_RELATION.into(),
+                    relation: ARTIFACT_FILE_RELATION.into(),
                     types: Vec::new(),
                     name: String::new(),
                     order: ItemOrderTarget::End,
@@ -1371,14 +1403,14 @@ async fn presentation_name_index_projects_existing_items_and_binding_edges() {
     );
     let initialized = library.catalog().initialize().await.unwrap();
     assert!(initialized.receipt.applied && initialized.receipt.durable);
-    assert_eq!(initialized.created_items.len(), 80);
+    assert_eq!(initialized.created_items.len(), 81);
     let matches = library.query(query, String::new(), 2).await.unwrap();
     assert_eq!(matches.entries.len(), 1);
     assert_eq!(matches.entries[0].item.id, created.created_items["work"]);
     let edge_query = ItemQuery {
         scope: ItemQueryScope::All,
         predicate: ItemPredicate::Exists {
-            relation: WORK_FILE_RELATION.into(),
+            relation: ARTIFACT_FILE_RELATION.into(),
             direction: ItemRelationDirection::Outgoing,
             edge_predicate: ItemEdgePredicate::Filter {
                 filter: predicate("binding.mp4"),
@@ -1392,7 +1424,10 @@ async fn presentation_name_index_projects_existing_items_and_binding_edges() {
         .await
         .unwrap();
     assert_eq!(matches.entries.len(), 1);
-    assert_eq!(matches.entries[0].item.id, created.created_items["work"]);
+    assert_eq!(
+        matches.entries[0].item.id,
+        created.created_items["artifact"]
+    );
     let version = library.state().await.unwrap();
     let retry = library.catalog().initialize().await.unwrap();
     assert!(retry.receipt.duplicate);

@@ -59,7 +59,7 @@ fn file(id: &str, title: &str) -> ItemMutation {
     ItemMutation::Create {
         temp_id: id.into(),
         kind: ItemContentKind::File,
-        types: Vec::new(),
+        types: vec![FILE_TYPE.into()],
         title: title.into(),
         properties: Default::default(),
         file: Some(ItemFile {
@@ -129,10 +129,16 @@ impl Fixture {
                         [
                             (ALIASES_PROPERTY.into(), json!(["渝中夜游"])),
                             (SUMMARY_PROPERTY.into(), json!("城市摄影记录")),
-                            ("private:credential".into(), json!("onlyprivate-secret")),
                         ]
                         .into(),
                     ),
+                    // Inject an unlisted private property via raw mutation to verify
+                    // catalog search never indexes arbitrary non-public properties.
+                    ItemMutation::SetProperty {
+                        item: ItemRef::Temp("featured".into()),
+                        key: "private:credential".into(),
+                        value: Some(json!("onlyprivate-secret")),
+                    },
                     record(
                         "mass",
                         WORK_TYPE,

@@ -42,7 +42,7 @@ pub(super) fn file() -> ItemMutation {
     ItemMutation::Create {
         temp_id: "file".into(),
         kind: ItemContentKind::File,
-        types: Vec::new(),
+        types: vec![FILE_TYPE.into()],
         title: "one canonical byte object".into(),
         properties: ItemProperties::new(),
         file: Some(ItemFile {

@@ -226,6 +226,7 @@ impl Publications {
                         None
                     },
                     view: self.view.as_ref(),
+                    ..PublishedFile::default()
                 };
                 let result = if request.incremental.is_some() {
                     self.management

@@ -34,8 +34,8 @@ fn compile(definition: &ViewDefinition) -> CompiledQuery {
 
 async fn initialize(library: &Library) {
     let catalog = library.catalog().initialize().await.unwrap();
-    // Catalog v3 definitions are independent of saved-view schemas.
-    assert_eq!(catalog.created_items.len(), 80);
+    // Catalog v4 definitions are independent of saved-view schemas.
+    assert_eq!(catalog.created_items.len(), 81);
     let saved = library.saved_views().initialize().await.unwrap();
     assert_eq!(saved.created_items.len(), 3);
     let retried = library.saved_views().initialize().await.unwrap();
@@ -135,7 +135,7 @@ async fn fixture(library: &Library) -> BTreeMap<String, String> {
     records.push(ItemMutation::Create {
         temp_id: "file".into(),
         kind: ItemContentKind::File,
-        types: Vec::new(),
+        types: vec![FILE_TYPE.into()],
         title: "shared bytes".into(),
         properties: ItemProperties::new(),
         file: Some(ItemFile {

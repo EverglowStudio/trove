@@ -13,9 +13,8 @@ use trove_core::library::{
     catalog::{
         facts::*,
         projection::{
-            MAX_EXT_BYTES, MAX_SUMMARY_BYTES, PUBLICATION_LOCATION_NAMESPACE, PUBLICATION_PROVIDER,
-            PromotionOutcome, PromotionRequest, PublicationMetadata, PublishedFile,
-            SUMMARY_PROPERTY,
+            AccountScope, MAX_EXT_BYTES, MAX_SUMMARY_BYTES, PUBLICATION_PROVIDER, PromotionOutcome,
+            PromotionRequest, PublicationMetadata, PublishedFile, SUMMARY_PROPERTY,
         },
         *,
     },
@@ -292,17 +291,28 @@ async fn published_file_replays_across_reopen_and_concurrent_representations_sha
             work_id
         );
     }
-    let files = edges(&library, &work_id, WORK_FILE_RELATION).await;
-    assert_eq!(files.len(), 2);
-    for (id, name) in [(&first_file, "18.bin"), (&second_file, "18-alt.jpg")] {
+    // Work -> File shortcut relation is retired; zero Work -> File edges are emitted.
+    assert!(
+        edges(&library, &work_id, WORK_FILE_RELATION)
+            .await
+            .is_empty()
+    );
+    let work_files = catalog.files_for_work(&work_id).await.unwrap();
+    assert_eq!(work_files.len(), 2);
+    for (id, meta_bytes) in [(&first_file, &first), (&second_file, &second)] {
+        let parsed = PublicationMetadata::parse(meta_bytes).unwrap();
+        let member_ext = parsed.member_external_id(PROVIDER).unwrap();
+        let expected_file_key = identity::file_external_id(&member_ext, DEFAULT_VARIANT_KEY)
+            .unwrap()
+            .key()
+            .unwrap();
         let file = library.get(id.clone()).await.unwrap();
         assert_eq!(file.summary.file.unwrap().hash, manifest.hash);
-        assert!(file.properties.is_empty());
-        assert!(
-            files
-                .iter()
-                .any(|edge| edge.child == *id && edge.name == name)
-        );
+        assert!(file.summary.types.iter().any(|ty| ty == FILE_TYPE));
+        assert_eq!(file.properties[EXTERNAL_ID_PROPERTY], expected_file_key);
+        let parent_works = catalog.works_for_file(id).await.unwrap();
+        assert_eq!(parent_works.len(), 1);
+        assert_eq!(parent_works[0].summary.id, work_id);
     }
     let directory_entries = edges(
         &library,
@@ -353,7 +363,8 @@ async fn published_file_replays_across_reopen_and_concurrent_representations_sha
     }
     let ready = library.state().await.unwrap();
     assert_eq!(ready.item_count, baseline.item_count + 5);
-    assert_eq!(ready.edge_count, baseline.edge_count + 9);
+    // 1 authored + 2 tagged + 2 has_artifact + 2 representation = 7 (Work -> File retired).
+    assert_eq!(ready.edge_count, baseline.edge_count + 7);
     assert_eq!(ready.change_head, baseline.change_head + 2);
     drop(sibling);
     drop(library);
@@ -375,7 +386,20 @@ async fn published_file_replays_across_reopen_and_concurrent_representations_sha
         .await
         .unwrap();
     assert_eq!(ready, library.state().await.unwrap());
-    assert_eq!(files, edges(&library, &work_id, WORK_FILE_RELATION).await);
+    assert!(
+        edges(&library, &work_id, WORK_FILE_RELATION)
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        library
+            .catalog()
+            .files_for_work(&work_id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(tags, edges(&library, &work_id, WORK_TAG_RELATION).await);
     assert_eq!(authored, edges(&library, &author, AUTHORED_RELATION).await);
     // A previously cataloged work can already have both a publication day
@@ -638,31 +662,48 @@ async fn shared_file_keeps_distinct_members_and_rejects_a_member_rebound_to_othe
     let library = Library::local(owner.clone(), SPACE);
     let catalog = library.catalog();
     catalog.initialize().await.unwrap();
-    let file = publish(&library, &manifest, "shared.bin").await;
+    // Distinct logical members with identical CAS bytes must hold independent File items
+    // so write-ownership isolation prevents cross-member File hijacking.
+    let file_one = publish(&library, &manifest, "shared-1.bin").await;
+    let file_two = publish(&library, &manifest, "shared-2.bin").await;
     let first = envelope("media/1");
     let mut second = envelope("media/2");
     second["media"]["name"] = json!("second.bin");
-    for metadata in [&first, &second, &first] {
-        catalog
-            .project_publication(PROVIDER, &file, &serde_json::to_vec(metadata).unwrap())
-            .await
-            .unwrap();
-    }
+    catalog
+        .project_publication(PROVIDER, &file_one, &serde_json::to_vec(&first).unwrap())
+        .await
+        .unwrap();
+    // Reusing file_one for a DIFFERENT logical member must fail closed!
+    let hijack = catalog
+        .project_publication(PROVIDER, &file_one, &serde_json::to_vec(&second).unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(hijack.code, ErrorCode::FailedPrecondition);
+
+    catalog
+        .project_publication(PROVIDER, &file_two, &serde_json::to_vec(&second).unwrap())
+        .await
+        .unwrap();
+    // Replay on the same owning File item is strictly idempotent.
+    catalog
+        .project_publication(PROVIDER, &file_one, &serde_json::to_vec(&first).unwrap())
+        .await
+        .unwrap();
+
     let work = lookup(&library, WORK_TYPE, "entry/42/18").await;
     let members = edges(&library, &work, WORK_ARTIFACT_RELATION).await;
     assert_eq!(members.len(), 2);
     let mut names = std::collections::BTreeSet::new();
+    let mut bound_files = std::collections::BTreeSet::new();
     for member in members {
         let bindings = edges(&library, &member.child, ARTIFACT_FILE_RELATION).await;
         assert_eq!(bindings.len(), 1);
-        assert_eq!(bindings[0].child, file);
+        bound_files.insert(bindings[0].child.clone());
         names.insert(bindings[0].name.clone());
     }
     assert_eq!(names, ["18.bin".to_owned(), "second.bin".to_owned()].into());
-    let association = edges(&library, &work, WORK_FILE_RELATION).await;
-    assert_eq!(association.len(), 1);
-    assert_eq!(association[0].name, "18.bin");
-    assert!(library.get(file).await.unwrap().properties.is_empty());
+    assert_eq!(bound_files, [file_one, file_two].into());
+    assert!(edges(&library, &work, WORK_FILE_RELATION).await.is_empty());
 
     let input = temp.path().join("different");
     fs::write(&input, b"different content").unwrap();
@@ -800,9 +841,14 @@ async fn authorless_public_metadata_projects_work_media_and_tags_without_author(
         .unwrap();
 
     let work_id = lookup(&library, WORK_TYPE, "entry/42/18").await;
-    let work_edges = edges(&library, &work_id, WORK_FILE_RELATION).await;
-    assert_eq!(work_edges.len(), 1);
-    assert_eq!(work_edges[0].child, file_id);
+    assert!(
+        edges(&library, &work_id, WORK_FILE_RELATION)
+            .await
+            .is_empty()
+    );
+    let work_files = catalog.files_for_work(&work_id).await.unwrap();
+    assert_eq!(work_files.len(), 1);
+    assert_eq!(work_files[0].summary.id, file_id);
     let tag_edges = edges(&library, &work_id, WORK_TAG_RELATION).await;
     assert_eq!(tag_edges.len(), 2);
 
@@ -953,9 +999,34 @@ async fn vnext_ext_cap_lazy_work_body_and_multi_variant_representations() {
             && e.properties[IS_PREFERRED] == false
     }));
 
-    // Write-ownership isolation: neither File item gained metadata properties.
-    assert!(library.get(orig_file).await.unwrap().properties.is_empty());
-    assert!(library.get(hd_file).await.unwrap().properties.is_empty());
+    // Write-ownership isolation: each File item carries only its canonical (member, variant) claim.
+    let member_ext = short_meta.member_external_id(PROVIDER).unwrap();
+    let orig_item = library.get(orig_file).await.unwrap();
+    let hd_item = library.get(hd_file).await.unwrap();
+    assert_eq!(
+        orig_item.properties,
+        [(
+            EXTERNAL_ID_PROPERTY.into(),
+            identity::file_external_id(&member_ext, "original")
+                .unwrap()
+                .key()
+                .unwrap()
+                .into()
+        )]
+        .into()
+    );
+    assert_eq!(
+        hd_item.properties,
+        [(
+            EXTERNAL_ID_PROPERTY.into(),
+            identity::file_external_id(&member_ext, "1080p")
+                .unwrap()
+                .key()
+                .unwrap()
+                .into()
+        )]
+        .into()
+    );
     drop(library);
     owner.close().await.unwrap();
 }
@@ -975,6 +1046,23 @@ async fn atomic_three_branch_local_to_provider_promotion() {
 
     let file_a = publish(&library, &manifest_a, "local-a.mp4").await;
     let file_b = publish(&library, &manifest_b, "local-b.mp4").await;
+    library
+        .apply(
+            "tag-local-files".into(),
+            None,
+            vec![
+                ItemMutation::AddType {
+                    item: ItemRef::Id(file_a.clone()),
+                    type_id: FILE_TYPE.into(),
+                },
+                ItemMutation::AddType {
+                    item: ItemRef::Id(file_b.clone()),
+                    type_id: FILE_TYPE.into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
 
     // Seed two local shells (work + artifact + representation + source_location + tag).
     let seed = library
@@ -1703,12 +1791,14 @@ async fn source_tree_live_publication_fixture() {
         .await
         .unwrap();
 
-    // Verify deterministic trove:source_location properties and artifact edge.
-    let member_ext = initial_meta.member_external_id(PLUGIN_ID).unwrap();
-    let expected_loc_ext = ExternalId {
-        namespace: PUBLICATION_LOCATION_NAMESPACE.into(),
-        value: format!("location:root-42:{}", member_ext.value),
-    };
+    // Verify deterministic trove:source_location properties keyed by
+    // (account_scope, root_id, blake3(canonical_rel_path)).
+    let expected_loc_ext = identity::source_location_external_id(
+        &AccountScope::Shared,
+        "root-42",
+        "dir_a/dir_b/clip.mp4",
+    )
+    .unwrap();
     let loc_lookup = catalog
         .lookup(
             Some(SOURCE_LOCATION_TYPE.into()),
@@ -1731,14 +1821,11 @@ async fn source_tree_live_publication_fixture() {
         json!(["dir_a", "dir_b"])
     );
 
-    let top_member_ext = top_meta.member_external_id(PLUGIN_ID).unwrap();
     let top_loc_lookup = catalog
         .lookup(
             Some(SOURCE_LOCATION_TYPE.into()),
-            ExternalId {
-                namespace: PUBLICATION_LOCATION_NAMESPACE.into(),
-                value: format!("location:{VIEW_ID}:{}", top_member_ext.value),
-            },
+            identity::source_location_external_id(&AccountScope::Shared, VIEW_ID, "top.mp4")
+                .unwrap(),
             String::new(),
             2,
         )
@@ -1897,9 +1984,8 @@ async fn source_tree_live_publication_fixture() {
         EntryIdentity::LocationOccurrence { ref file, .. } if file == &direct_file
     ));
 
-    // 4. Re-publish the same member with moved path "dir_c/renamed.mp4" (same root_folder_id).
-    //    Location updates in place; no extra items/edges and zero ghost entries at dir_a/dir_b/clip.mp4.
-    let counts_before_move = library.state().await.unwrap();
+    // 4. Explicit move of the same member to "dir_c/renamed.mp4" (same root_folder_id)
+    //    retires "dir_a/dir_b/clip.mp4" cleanly with zero ghost entries at dir_a/dir_b/clip.mp4.
     let moved_meta = PublicationMetadata::parse(&make_payload(
         "w/1",
         "m/1",
@@ -1908,6 +1994,14 @@ async fn source_tree_live_publication_fixture() {
         Some("dir_c/renamed.mp4"),
         Some("root-42"),
     ))
+    .unwrap()
+    .with_source_location_move(
+        Some("root-42"),
+        "dir_c/renamed.mp4",
+        Some("root-42"),
+        "dir_a/dir_b/clip.mp4",
+        None,
+    )
     .unwrap();
     catalog
         .project_metadata(
@@ -1921,17 +2015,55 @@ async fn source_tree_live_publication_fixture() {
         )
         .await
         .unwrap();
-    let counts_after_move = library.state().await.unwrap();
-    assert_eq!(counts_after_move.item_count, counts_before_move.item_count);
-    assert_eq!(counts_after_move.edge_count, counts_before_move.edge_count);
+    // Replaying the exact same explicit move is strictly idempotent.
+    let version_after_move = library.state().await.unwrap().applied_version;
+    catalog
+        .project_metadata(
+            PLUGIN_ID,
+            PublishedFile {
+                item_id: &clip_file,
+                view: Some(&view),
+                ..PublishedFile::default()
+            },
+            &moved_meta,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        library.state().await.unwrap().applied_version,
+        version_after_move
+    );
 
-    let moved_loc = library.get(loc_id.clone()).await.unwrap();
+    let moved_loc_ext = identity::source_location_external_id(
+        &AccountScope::Shared,
+        "root-42",
+        "dir_c/renamed.mp4",
+    )
+    .unwrap();
+    let moved_loc_id = catalog
+        .lookup(
+            Some(SOURCE_LOCATION_TYPE.into()),
+            moved_loc_ext,
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    let moved_loc = library.get(moved_loc_id.clone()).await.unwrap();
     assert_eq!(moved_loc.summary.title, "renamed.mp4");
     assert_eq!(moved_loc.properties[SOURCE_PARENT_DIR], "dir_c");
     assert_eq!(moved_loc.properties[SOURCE_REL_PATH], "dir_c/renamed.mp4");
     assert_eq!(
         moved_loc.properties[SOURCE_DIR_COMPONENTS],
         json!(["dir_c"])
+    );
+    assert!(
+        !library.get(loc_id).await.unwrap().summary.alive,
+        "old location must be retired after explicit move"
     );
 
     let (moved_plan, moved_provider_dir) = open_provider_dir().await;
@@ -1987,10 +2119,10 @@ async fn source_tree_live_publication_fixture() {
     assert!(matches!(
         renamed_entry.identity,
         EntryIdentity::LocationOccurrence { ref location, ref file, .. }
-            if location == &loc_id && file == &clip_file
+            if location == &moved_loc_id && file == &clip_file
     ));
 
-    // 5. Move the same member all the way to root level ("moved_root.mp4"):
+    // 5. Explicitly move the same member all the way to root level ("moved_root.mp4"):
     //    dir_c vanishes cleanly and moved_root.mp4 appears directly under <provider>/.
     let root_move_meta = PublicationMetadata::parse(&make_payload(
         "w/1",
@@ -2000,6 +2132,14 @@ async fn source_tree_live_publication_fixture() {
         Some("moved_root.mp4"),
         Some("root-42"),
     ))
+    .unwrap()
+    .with_source_location_move(
+        Some("root-42"),
+        "moved_root.mp4",
+        Some("root-42"),
+        "dir_c/renamed.mp4",
+        None,
+    )
     .unwrap();
     catalog
         .project_metadata(
@@ -2013,7 +2153,23 @@ async fn source_tree_live_publication_fixture() {
         )
         .await
         .unwrap();
-    let root_loc = library.get(loc_id.clone()).await.unwrap();
+    let root_loc_ext =
+        identity::source_location_external_id(&AccountScope::Shared, "root-42", "moved_root.mp4")
+            .unwrap();
+    let root_loc_id = catalog
+        .lookup(
+            Some(SOURCE_LOCATION_TYPE.into()),
+            root_loc_ext,
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    let root_loc = library.get(root_loc_id).await.unwrap();
     assert_eq!(root_loc.summary.title, "moved_root.mp4");
     assert_eq!(root_loc.properties[SOURCE_PARENT_DIR], "");
     assert_eq!(root_loc.properties[SOURCE_REL_PATH], "moved_root.mp4");

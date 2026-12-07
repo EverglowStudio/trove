@@ -47,6 +47,8 @@ pub const PRESENTATION_FACTS: &str = "trove:presentation_facts";
 pub const DEFAULT_VARIANT_KEY: &str = "original";
 /// Hard serialized byte cap for `properties["trove:ext"]` (4 KiB).
 pub const MAX_EXT_BYTES: usize = 4 * 1024;
+/// Maximum JSON nesting depth allowed in `properties["trove:ext"]` and public maps.
+pub const MAX_EXT_DEPTH: usize = 16;
 /// Inline `trove:summary` byte cap (2 KiB). Longer text spills lazily to `trove:work_body`.
 pub const MAX_SUMMARY_BYTES: usize = 2 * 1024;
 
@@ -498,12 +500,262 @@ pub fn fact_property_mutations(
     Ok(mutations)
 }
 
-/// Validate that a `trove:ext` map has safe keys and stays within the 4 KiB
-/// serialized byte budget.
-pub fn validate_ext(ext: &Map<String, Value>) -> Result<(), ConnectError> {
-    for key in ext.keys() {
-        super::nonempty(key, 256, "ext property key")?;
+/// Validate a canonical public `http`/`https` URL and reject credential-bearing,
+/// userinfo-bearing, IP-bearing signed path, or expiring-signature download URLs.
+///
+/// Shared across live catalog projection, historical `native_import`, and public
+/// property/text validation.
+pub fn validate_public_url(raw: &str, field: &str) -> Result<(), ConnectError> {
+    super::nonempty(raw, 4096, field)?;
+    let parsed = url::Url::parse(raw)
+        .map_err(|_| ConnectError::invalid_argument(format!("invalid {field}")))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} must be a public http(s) URL without credentials"
+        )));
     }
+    let mut has_expiry_param = false;
+    let mut has_signing_pair_param = false;
+    for (key, value) in parsed.query_pairs() {
+        let lower = key.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "signature"
+                | "sig"
+                | "key-pair-id"
+                | "policy"
+                | "x-amz-signature"
+                | "x-amz-credential"
+                | "x-amz-security-token"
+                | "x-amz-expires"
+                | "x-goog-signature"
+                | "x-goog-credential"
+                | "x-oss-signature"
+                | "x-signature"
+                | "x-token"
+                | "x-auth-token"
+                | "auth_key"
+                | "access_token"
+                | "refresh_token"
+                | "id_token"
+                | "auth_token"
+                | "session_token"
+                | "global_file_token"
+                | "token"
+                | "cookie"
+                | "expires"
+                | "session"
+                | "session_id"
+                | "sessionid"
+                | "auth"
+                | "authorization"
+                | "api_key"
+                | "apikey"
+                | "secret"
+                | "password"
+                | "passwd"
+                | "pwd"
+                | "jwt"
+                | "hdnea"
+                | "hdnts"
+                | "cf_chl_tk"
+                | "__cf_chl_tk"
+                | "__cf_chl_rt_tk"
+                | "__cf_chl_f_tk"
+                | "client_ip"
+                | "ip_address"
+        ) {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} must not contain credentials or signed query parameters"
+            )));
+        }
+        if contains_jwt(&value) || contains_bearer_token(&value) {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} must not contain credential tokens in query values"
+            )));
+        }
+        if matches!(
+            lower.as_str(),
+            "exp"
+                | "expire"
+                | "e"
+                | "ttl"
+                | "validto"
+                | "valid_to"
+                | "validuntil"
+                | "valid_until"
+                | "deadline"
+                | "ts"
+                | "t"
+        ) {
+            has_expiry_param = true;
+        }
+        if matches!(
+            lower.as_str(),
+            "key"
+                | "hash"
+                | "h"
+                | "sign"
+                | "s"
+                | "k"
+                | "st"
+                | "hmac"
+                | "md5"
+                | "digest"
+                | "verify"
+                | "sec"
+                | "mac"
+        ) {
+            has_signing_pair_param = true;
+        }
+    }
+    if has_expiry_param && has_signing_pair_param {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} must not contain expiring signed download parameters"
+        )));
+    }
+    let path_lower = parsed.path().to_ascii_lowercase();
+    for pattern in [
+        "~hmac=",
+        "~exp=",
+        "token=",
+        "expires=",
+        "signature=",
+        "x-amz-signature=",
+        "auth_key=",
+        "hdnea=",
+        "hdnts=",
+    ] {
+        if path_lower.contains(pattern) {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} must not contain signed CDN path tokens"
+            )));
+        }
+    }
+    let mut path_has_key_seg = false;
+    let mut path_has_ip_or_exp_seg = false;
+    for segment in path_lower.split('/') {
+        if segment.starts_with("key=") && segment.len() > 4 {
+            path_has_key_seg = true;
+        }
+        if let Some(val) = segment
+            .strip_prefix("data=")
+            .or_else(|| segment.strip_prefix("ip="))
+            .or_else(|| segment.strip_prefix("client_ip="))
+            && (val.parse::<std::net::IpAddr>().is_ok() || contains_ipv4_literal(val))
+        {
+            path_has_ip_or_exp_seg = true;
+        }
+        if segment.starts_with("exp=")
+            || segment.starts_with("expire=")
+            || segment.starts_with("ttl=")
+        {
+            path_has_ip_or_exp_seg = true;
+        }
+    }
+    if path_has_key_seg && path_has_ip_or_exp_seg {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} must not contain IP-bound or expiring signed path tokens"
+        )));
+    }
+    if let Some(fragment) = parsed.fragment() {
+        let frag_lower = fragment.to_ascii_lowercase();
+        for pattern in [
+            "access_token=",
+            "refresh_token=",
+            "id_token=",
+            "token=",
+            "signature=",
+            "cookie=",
+            "auth_key=",
+            "session=",
+            "jwt=",
+            "authorization=",
+            "secret=",
+        ] {
+            if frag_lower.contains(pattern) {
+                return Err(ConnectError::invalid_argument(format!(
+                    "{field} must not contain credential fragments"
+                )));
+            }
+        }
+        if contains_jwt(fragment) {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} must not contain JWT fragments"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate public text (`title`, `summary`, `work_body`, `user_note`, string values
+/// inside `trove:ext`, etc.): rejects NUL bytes, inline private/signed/credentialed
+/// URLs (`file://`, userinfo, expiring signatures, etc.), inline JWTs, and raw HTTP
+/// authorization/cookie headers while preserving canonical public URLs and legitimate
+/// private-library relative paths.
+pub fn validate_public_text(text: &str, field: &str) -> Result<(), ConnectError> {
+    if text.contains('\0') {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} must not contain NUL bytes"
+        )));
+    }
+    if contains_jwt(text) {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} must not contain embedded JWT tokens"
+        )));
+    }
+    if contains_credential_header(text) {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} must not contain embedded HTTP authorization or cookie headers"
+        )));
+    }
+    validate_inline_urls(text, field)?;
+    Ok(())
+}
+
+/// Validate a private-library relative path coordinate (`trove:source_rel_path` or
+/// `trove:source_parent_dir`), preserving legitimate nested relative paths while
+/// rejecting absolute host paths, traversal segments, `file://` URIs, NUL, and backslashes.
+pub fn validate_public_relative_path(
+    raw: &str,
+    allow_empty: bool,
+    field: &str,
+) -> Result<(), ConnectError> {
+    if raw.is_empty() {
+        if allow_empty {
+            return Ok(());
+        }
+        return Err(ConnectError::invalid_argument(format!("invalid {field}")));
+    }
+    if raw.contains('\0')
+        || raw.contains('\\')
+        || raw.chars().any(char::is_control)
+        || raw.starts_with('/')
+        || (raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':')
+        || contains_disallowed_scheme(raw)
+    {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} must be a relative library path"
+        )));
+    }
+    for segment in raw.split('/') {
+        if segment.is_empty() || matches!(segment, "." | "..") || segment.trim().is_empty() {
+            return Err(ConnectError::invalid_argument(format!("invalid {field}")));
+        }
+    }
+    Ok(())
+}
+
+/// Recursively validate a `trove:ext` map: checks key safety (blocking secret,
+/// credential, cookie, header, device, and client-IP keys at every nesting level),
+/// inline private/signed URLs inside strings/arrays/objects, recursion depth, and
+/// the 4 KiB serialized byte budget.
+pub fn validate_ext(ext: &Map<String, Value>) -> Result<(), ConnectError> {
+    validate_public_map_recursive(ext, 0, "trove:ext")?;
     let bytes = serde_json::to_vec(ext)
         .map_err(|_| ConnectError::invalid_argument("invalid trove:ext payload"))?;
     if bytes.len() > MAX_EXT_BYTES {
@@ -512,6 +764,600 @@ pub fn validate_ext(ext: &Map<String, Value>) -> Result<(), ConnectError> {
         ));
     }
     Ok(())
+}
+
+/// Recursively validate all properties about to be stored on a public Catalog Item.
+/// Preserves legitimate private-library relative paths while rejecting secrets,
+/// credentialed/signed URLs, and disallowed nested `trove:ext` fields.
+pub fn validate_public_properties(properties: &ItemProperties) -> Result<(), ConnectError> {
+    for (key, value) in properties {
+        super::nonempty(key, 256, "catalog property key")?;
+        if is_forbidden_secret_key(key) {
+            return Err(ConnectError::invalid_argument(format!(
+                "property '{key}' is forbidden in public catalog records"
+            )));
+        }
+        match key.as_str() {
+            EXT_PROPERTY => {
+                let obj = value.as_object().ok_or_else(|| {
+                    ConnectError::invalid_argument("trove:ext must be a JSON object")
+                })?;
+                validate_ext(obj)?;
+            }
+            SOURCE_URL => {
+                let raw = value.as_str().ok_or_else(|| {
+                    ConnectError::invalid_argument("trove:source_url must be a string")
+                })?;
+                validate_public_url(raw, SOURCE_URL)?;
+            }
+            SUMMARY_PROPERTY => {
+                let raw = value.as_str().ok_or_else(|| {
+                    ConnectError::invalid_argument("trove:summary must be a string")
+                })?;
+                validate_public_text(raw, SUMMARY_PROPERTY)?;
+            }
+            USER_NOTE_PROPERTY => {
+                let raw = value.as_str().ok_or_else(|| {
+                    ConnectError::invalid_argument("trove:user_note must be a string")
+                })?;
+                validate_public_text(raw, USER_NOTE_PROPERTY)?;
+            }
+            SOURCE_REL_PATH => {
+                let raw = value.as_str().ok_or_else(|| {
+                    ConnectError::invalid_argument("trove:source_rel_path must be a string")
+                })?;
+                validate_public_relative_path(raw, false, SOURCE_REL_PATH)?;
+            }
+            SOURCE_PARENT_DIR => {
+                let raw = value.as_str().ok_or_else(|| {
+                    ConnectError::invalid_argument("trove:source_parent_dir must be a string")
+                })?;
+                validate_public_relative_path(raw, true, SOURCE_PARENT_DIR)?;
+            }
+            super::EXTERNAL_ID_PROPERTY | SOURCE_KEY | PROVIDER_TAG_KEY => {
+                if let Some(raw) = value.as_str()
+                    && raw.contains('\0')
+                {
+                    return Err(ConnectError::invalid_argument(format!(
+                        "invalid {key} value"
+                    )));
+                }
+            }
+            _ => {
+                validate_public_value_recursive(value, 0, key)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a Catalog relation and its edge properties before writing to the graph.
+///
+/// Enforces:
+/// - Targeted retirement of `Work -> File` (`trove:file`) and untyped `trove:related_to`
+/// - Rejection of unregistered `trove:*` relations
+/// - Required allowlisted `trove:relation_kind` on `trove:related_work` and `trove:related_artifact`
+/// - Per-relation allowed edge property sets for all registered `trove:*` relations
+/// - Full recursive privacy guard on all edge property values
+pub fn validate_edge_properties(
+    relation: &str,
+    properties: &ItemProperties,
+) -> Result<(), ConnectError> {
+    if relation == super::WORK_FILE_RELATION {
+        return Err(ConnectError::invalid_argument(
+            "Work -> File relation trove:file is retired; use trove:has_artifact and trove:representation",
+        ));
+    }
+    if relation == "trove:related_to" {
+        return Err(ConnectError::invalid_argument(
+            "untyped relation trove:related_to is retired; use trove:related_work or trove:related_artifact with trove:relation_kind",
+        ));
+    }
+    if relation == super::RELATED_WORK_RELATION {
+        let kind = properties
+            .get(super::RELATION_KIND_PROPERTY)
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ConnectError::invalid_argument("trove:related_work requires trove:relation_kind")
+            })?;
+        if !super::ALLOWED_RELATED_WORK_KINDS.contains(&kind) {
+            return Err(ConnectError::invalid_argument(format!(
+                "unsupported trove:related_work relation_kind '{kind}'"
+            )));
+        }
+    } else if relation == super::RELATED_ARTIFACT_RELATION {
+        let kind = properties
+            .get(super::RELATION_KIND_PROPERTY)
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ConnectError::invalid_argument(
+                    "trove:related_artifact requires trove:relation_kind",
+                )
+            })?;
+        if !super::ALLOWED_RELATED_ARTIFACT_KINDS.contains(&kind) {
+            return Err(ConnectError::invalid_argument(format!(
+                "unsupported trove:related_artifact relation_kind '{kind}'"
+            )));
+        }
+    }
+
+    if relation.starts_with("trove:") {
+        let allowed = allowed_edge_properties_for_trove_relation(relation).ok_or_else(|| {
+            ConnectError::invalid_argument(format!("unknown trove catalog relation '{relation}'"))
+        })?;
+        for key in properties.keys() {
+            let permitted = allowed.contains(&key.as_str())
+                || (relation == super::ARTIFACT_FILE_RELATION && is_time_property(key))
+                || (matches!(
+                    relation,
+                    super::AUTHORED_RELATION
+                        | super::RELATED_WORK_RELATION
+                        | super::RELATED_ARTIFACT_RELATION
+                        | super::WORK_TAG_RELATION
+                        | super::LOCATED_AT_RELATION
+                ) && is_edge_observation_time_property(key));
+            if !permitted {
+                return Err(ConnectError::invalid_argument(format!(
+                    "property '{key}' is not allowed on relation '{relation}'"
+                )));
+            }
+        }
+    }
+
+    validate_public_properties(properties)
+}
+
+fn is_time_property(key: &str) -> bool {
+    TimeField::ALL
+        .iter()
+        .any(|field| field.property() == key || field.civil_property() == key)
+}
+
+fn is_edge_observation_time_property(key: &str) -> bool {
+    [
+        TimeField::SiteObserved,
+        TimeField::FirstImport,
+        TimeField::LatestImport,
+    ]
+    .iter()
+    .any(|field| field.property() == key || field.civil_property() == key)
+}
+
+fn allowed_edge_properties_for_trove_relation(relation: &str) -> Option<&'static [&'static str]> {
+    Some(match relation {
+        super::PERSON_IDENTITY_RELATION => &[
+            super::SOURCE_PROPERTY,
+            super::CONFIRMED_PROPERTY,
+            "trove:confidence",
+        ],
+        super::AUTHORED_RELATION => &[
+            super::SOURCE_PROPERTY,
+            super::CONFIRMED_PROPERTY,
+            super::ROLE_PROPERTY,
+            SOURCE_PROVIDER,
+            SOURCE_KEY,
+            DATE_FACTS,
+        ],
+        super::IN_COLLECTION_RELATION => &[
+            super::SOURCE_PROPERTY,
+            super::CONFIRMED_PROPERTY,
+            "trove:position",
+            PAGE_ORDINAL,
+            SOURCE_PROVIDER,
+            SOURCE_KEY,
+            DATE_FACTS,
+        ],
+        super::HAS_BODY_RELATION => &[
+            super::SOURCE_PROPERTY,
+            super::CONFIRMED_PROPERTY,
+            BODY_FORMAT_PROPERTY,
+        ],
+        super::WORK_ARTIFACT_RELATION => &[
+            super::SOURCE_PROPERTY,
+            super::CONFIRMED_PROPERTY,
+            SOURCE_PROVIDER,
+            SOURCE_KEY,
+            PAGE_ORDINAL,
+            DATE_FACTS,
+            PRESENTATION_FACTS,
+        ],
+        super::ARTIFACT_FILE_RELATION => &[
+            super::SOURCE_PROPERTY,
+            super::CONFIRMED_PROPERTY,
+            VARIANT_KEY,
+            IS_PREFERRED,
+            MEDIA_KIND,
+            MEDIA_MIME,
+            MEDIA_ROLE,
+            DISPLAY_UNIT_REF,
+            PAGE_ORDINAL,
+            WIDTH,
+            HEIGHT,
+            DURATION_MS,
+            "trove:codec",
+            "trove:bitrate",
+            SOURCE_PROVIDER,
+            SOURCE_KEY,
+            SOURCE_URL,
+            SOURCE_HOST,
+            DATE_FACTS,
+            PRESENTATION_FACTS,
+            EXT_PROPERTY,
+        ],
+        super::LOCATED_AT_RELATION => &[
+            super::SOURCE_PROPERTY,
+            super::CONFIRMED_PROPERTY,
+            SOURCE_PROVIDER,
+            SOURCE_KEY,
+            SOURCE_ROOT_ID,
+            SOURCE_REL_PATH,
+            SOURCE_PARENT_DIR,
+            DATE_FACTS,
+        ],
+        super::RELATED_WORK_RELATION | super::RELATED_ARTIFACT_RELATION => &[
+            super::SOURCE_PROPERTY,
+            super::CONFIRMED_PROPERTY,
+            super::RELATION_KIND_PROPERTY,
+            SOURCE_PROVIDER,
+            SOURCE_KEY,
+            "trove:confidence",
+            DATE_FACTS,
+        ],
+        super::WORK_TAG_RELATION => &[
+            super::SOURCE_PROPERTY,
+            super::CONFIRMED_PROPERTY,
+            super::ROLE_PROPERTY,
+            TAG_SCOPE_REF,
+            PROVIDER_TAG_REF,
+            PROVIDER_TAG_KEY,
+            "trove:confidence",
+            SOURCE_PROVIDER,
+            SOURCE_KEY,
+            DATE_FACTS,
+        ],
+        super::TAG_PARENT_RELATION | super::TAG_ALIAS_RELATION => &[
+            super::SOURCE_PROPERTY,
+            super::CONFIRMED_PROPERTY,
+            SOURCE_PROVIDER,
+            SOURCE_KEY,
+            "trove:confidence",
+        ],
+        _ => return None,
+    })
+}
+
+fn validate_public_map_recursive(
+    map: &Map<String, Value>,
+    depth: usize,
+    field: &str,
+) -> Result<(), ConnectError> {
+    if depth >= MAX_EXT_DEPTH {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} exceeds maximum nesting depth"
+        )));
+    }
+    for (key, value) in map {
+        super::nonempty(key, 256, "ext property key")?;
+        if is_forbidden_secret_key(key) {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} must not contain secret or private key '{key}'"
+            )));
+        }
+        if matches!(
+            key.as_str(),
+            "source_rel_path" | "source_parent_dir" | "root_folder_id" | "source_relative_path"
+        ) && let Some(raw) = value.as_str()
+        {
+            if raw.contains('\0')
+                || raw.contains('\\')
+                || raw.chars().any(char::is_control)
+                || contains_disallowed_scheme(raw)
+                || contains_jwt(raw)
+                || contains_credential_header(raw)
+            {
+                return Err(ConnectError::invalid_argument(format!(
+                    "invalid path field '{key}' in {field}"
+                )));
+            }
+            continue;
+        }
+        validate_public_value_recursive(value, depth + 1, key)?;
+    }
+    Ok(())
+}
+
+fn validate_public_value_recursive(
+    value: &Value,
+    depth: usize,
+    field: &str,
+) -> Result<(), ConnectError> {
+    if depth > MAX_EXT_DEPTH {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} exceeds maximum nesting depth"
+        )));
+    }
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
+        Value::String(text) => {
+            if text.contains('\0') {
+                return Err(ConnectError::invalid_argument(format!(
+                    "{field} must not contain NUL bytes"
+                )));
+            }
+            let trimmed = text.trim();
+            if has_any_url_scheme_prefix(trimmed) {
+                validate_public_url(trimmed, field)?;
+            } else {
+                validate_public_text(text, field)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                validate_public_value_recursive(item, depth + 1, field)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => validate_public_map_recursive(map, depth, field),
+    }
+}
+
+fn normalize_key_token(key: &str) -> String {
+    let base = key.rsplit(':').next().unwrap_or(key);
+    base.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_forbidden_secret_key(key: &str) -> bool {
+    let normalized = normalize_key_token(key);
+    matches!(
+        normalized.as_str(),
+        "cookie"
+            | "cookies"
+            | "setcookie"
+            | "authorization"
+            | "proxyauthorization"
+            | "authheader"
+            | "authheaders"
+            | "requestheader"
+            | "requestheaders"
+            | "responseheader"
+            | "responseheaders"
+            | "rawheaders"
+            | "httpheaders"
+            | "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "idtoken"
+            | "authtoken"
+            | "bearertoken"
+            | "sessiontoken"
+            | "csrftoken"
+            | "xsrftoken"
+            | "globalfiletoken"
+            | "filetoken"
+            | "downloadtoken"
+            | "captchatoken"
+            | "apikey"
+            | "secret"
+            | "secretkey"
+            | "privatekey"
+            | "signingkey"
+            | "clientsecret"
+            | "appsecret"
+            | "password"
+            | "passwd"
+            | "passphrase"
+            | "credential"
+            | "credentials"
+            | "session"
+            | "sessionid"
+            | "phpsessid"
+            | "jsessionid"
+            | "deviceid"
+            | "clientip"
+            | "remoteip"
+            | "xforwardedfor"
+            | "xrealip"
+            | "jwt"
+            | "authkey"
+            | "signature"
+            | "xamzsignature"
+            | "xamzcredential"
+            | "xamzsecuritytoken"
+    )
+}
+
+fn has_any_url_scheme_prefix(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("ftps://")
+        || lower.starts_with("ws://")
+        || lower.starts_with("wss://")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+}
+
+fn contains_disallowed_scheme(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    for scheme in [
+        "file://",
+        "ftp://",
+        "ftps://",
+        "ws://",
+        "wss://",
+        "javascript:",
+        "data:",
+    ] {
+        if find_scheme_occurrence(&lower, scheme).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_scheme_occurrence(lower: &str, scheme: &str) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(pos) = lower[offset..].find(scheme) {
+        let abs = offset + pos;
+        let boundary_ok = abs == 0
+            || !lower.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                && !matches!(lower.as_bytes()[abs - 1], b'+' | b'-' | b'.');
+        if boundary_ok {
+            return Some(abs);
+        }
+        offset = abs + scheme.len();
+    }
+    None
+}
+
+fn validate_inline_urls(text: &str, field: &str) -> Result<(), ConnectError> {
+    let lower = text.to_ascii_lowercase();
+    for disallowed in [
+        "file://",
+        "ftp://",
+        "ftps://",
+        "ws://",
+        "wss://",
+        "javascript:",
+        "data:",
+    ] {
+        if find_scheme_occurrence(&lower, disallowed).is_some() {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} must not contain private or non-http(s) URLs"
+            )));
+        }
+    }
+    for scheme in ["https://", "http://"] {
+        let mut cursor = 0;
+        while let Some(rel) = lower[cursor..].find(scheme) {
+            let start = cursor + rel;
+            let boundary_ok = start == 0
+                || (!lower.as_bytes()[start - 1].is_ascii_alphanumeric()
+                    && !matches!(lower.as_bytes()[start - 1], b'+' | b'-' | b'.'));
+            if !boundary_ok {
+                cursor = start + scheme.len();
+                continue;
+            }
+            let rest = &text[start..];
+            let end_offset = rest
+                .find(|ch: char| {
+                    ch.is_whitespace()
+                        || ch.is_control()
+                        || matches!(ch, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | '`')
+                })
+                .unwrap_or(rest.len());
+            let mut candidate = &rest[..end_offset];
+            while candidate.ends_with(['.', ',', ';', '!', '?']) && !candidate.contains('?') {
+                candidate = &candidate[..candidate.len() - 1];
+            }
+            if candidate.ends_with(['.', ',', ';']) {
+                candidate = &candidate[..candidate.len() - 1];
+            }
+            validate_public_url(candidate, field)?;
+            cursor = start + end_offset.max(scheme.len());
+        }
+    }
+    Ok(())
+}
+
+fn contains_jwt(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut idx = 0;
+    while idx + 3 < bytes.len() {
+        if &bytes[idx..idx + 3] == b"eyJ" && (idx == 0 || !is_jwt_char(bytes[idx - 1])) {
+            let rest = &text[idx..];
+            let end = rest
+                .find(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')))
+                .unwrap_or(rest.len());
+            let token = &rest[..end];
+            let mut parts = token.split('.');
+            if let (Some(h), Some(p), Some(s), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+                && h.len() >= 10
+                && p.len() >= 10
+                && s.len() >= 8
+                && p.starts_with("eyJ")
+            {
+                return true;
+            }
+            idx += end.max(3);
+            continue;
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn is_jwt_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+}
+
+fn contains_bearer_token(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if let Some(pos) = lower.find("bearer ") {
+        let tail = text[pos + 7..].trim_start();
+        let token_len = tail
+            .bytes()
+            .take_while(|b| !b.is_ascii_whitespace())
+            .count();
+        return token_len >= 8;
+    }
+    false
+}
+
+fn contains_credential_header(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if let Some(pos) = lower.find("authorization:") {
+        let rest = lower[pos + "authorization:".len()..].trim_start();
+        if (rest.starts_with("bearer ") || rest.starts_with("basic ") || rest.starts_with("token "))
+            && rest.split_whitespace().nth(1).is_some_and(|v| v.len() >= 6)
+        {
+            return true;
+        }
+    }
+    if let Some(pos) = lower.find("set-cookie:") {
+        let rest = lower[pos + "set-cookie:".len()..].trim_start();
+        if let Some(pair) = rest.split([';', '\n', '\r']).next()
+            && pair.contains('=')
+        {
+            let (k, v) = pair.split_once('=').unwrap_or(("", ""));
+            if !k.trim().is_empty() && !v.trim().is_empty() {
+                return true;
+            }
+        }
+    }
+    for line in lower.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("cookie:") {
+            let rest = rest.trim_start();
+            if let Some(pair) = rest.split([';', '\r']).next()
+                && let Some((k, v)) = pair.split_once('=')
+                && !k.trim().is_empty()
+                && k.trim()
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                && !v.trim().is_empty()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_ipv4_literal(text: &str) -> bool {
+    for token in text.split(|ch: char| !(ch.is_ascii_digit() || ch == '.')) {
+        if token.split('.').count() == 4 && token.parse::<std::net::Ipv4Addr>().is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Build field-level `MapSet` patch mutations for `properties["trove:ext"]` so
@@ -569,5 +1415,108 @@ pub fn truncate_summary(text: &str) -> &str {
         text
     } else {
         &text[..text.floor_char_boundary(MAX_SUMMARY_BYTES)]
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn recursive_ext_guard_rejects_nested_secrets_and_preserves_safe_paths() {
+        let safe = json!({
+            "source_rel_path": "albums/2026/spring/clip.mp4",
+            "root_folder_id": "root-alpha",
+            "gallery_token": "a1b2c3d4e5",
+            "nested": {
+                "public_url": "https://example.org/posts/42?page=2",
+                "items": ["clean value", {"origin_host": "example.org"}]
+            }
+        });
+        validate_ext(safe.as_object().unwrap()).unwrap();
+
+        for bad in [
+            json!({"raw": {"provider": {"params": {"global_file_token": "abc123"}}}}),
+            json!({"nested": [{"request_headers": {"User-Agent": "x"}}]}),
+            json!({"nested": {"cookie": "sid=deadbeef"}}),
+            json!({"nested": {"device_id": "dev-123"}}),
+            json!({"nested": {"client_ip": "203.0.113.10"}}),
+            json!({"nested": {"authorization": "Bearer secret"}}),
+            json!({"links": ["https://cdn.example.org/v.mp4?Expires=1700000000&Signature=abc"]}),
+            json!({"links": ["https://cdn.example.org/key=abc/data=203.0.113.10/video.mp4"]}),
+            json!({"links": ["file:///Users/alice/private.mp4"]}),
+            json!({"note": "Check https://user:pass@example.org/private"}),
+            json!({"note": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturevalue"}),
+        ] {
+            assert!(
+                validate_ext(bad.as_object().unwrap()).is_err(),
+                "expected validate_ext to reject {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_text_guard_rejects_inline_private_urls_and_headers_but_keeps_public_prose() {
+        for safe in [
+            "Ordinary post summary with https://example.org/posts/42 and albums/2026/clip.mp4",
+            "I baked a cookie: chocolate chip!",
+            "Canonical viewkey link: https://example.org/watch?viewkey=deadbeef01",
+        ] {
+            validate_public_text(safe, "summary")
+                .unwrap_or_else(|err| panic!("expected safe text {safe:?} to pass: {err}"));
+        }
+
+        for bad in [
+            "Download: https://cdn.example.org/v.mp4?X-Amz-Signature=deadbeef&X-Amz-Credential=abc",
+            "Direct: https://cdn.example.org/key=deadbeef/data=198.51.100.42/clip.mp4",
+            "Local leak: file:///Users/alice/video.mp4",
+            "Authorization: Bearer topsecretvalue123",
+            "Cookie: session_id=secret123; theme=dark",
+            "Set-Cookie: sid=secret123; HttpOnly",
+            "JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMTIzIn0.abcdefghijk",
+        ] {
+            assert!(
+                validate_public_text(bad, "summary").is_err(),
+                "expected validate_public_text to reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_property_guard_enforces_relation_allowlists_and_retirement() {
+        let mut valid_related = ItemProperties::new();
+        valid_related.insert(super::super::SOURCE_PROPERTY.into(), "provider".into());
+        valid_related.insert(super::super::CONFIRMED_PROPERTY.into(), true.into());
+        valid_related.insert(
+            super::super::RELATION_KIND_PROPERTY.into(),
+            "reply_to".into(),
+        );
+        validate_edge_properties(super::super::RELATED_WORK_RELATION, &valid_related).unwrap();
+
+        // Missing relation_kind is rejected.
+        let mut missing_kind = valid_related.clone();
+        missing_kind.remove(super::super::RELATION_KIND_PROPERTY);
+        assert!(
+            validate_edge_properties(super::super::RELATED_WORK_RELATION, &missing_kind).is_err()
+        );
+
+        // Wrong relation_kind for related_work vs related_artifact is rejected.
+        assert!(
+            validate_edge_properties(super::super::RELATED_ARTIFACT_RELATION, &valid_related)
+                .is_err()
+        );
+
+        // Disallowed edge property on authored is rejected.
+        let mut bad_authored = ItemProperties::new();
+        bad_authored.insert(super::super::SOURCE_PROPERTY.into(), "provider".into());
+        bad_authored.insert(super::super::CONFIRMED_PROPERTY.into(), true.into());
+        bad_authored.insert(super::super::ROLE_PROPERTY.into(), "creator".into());
+        bad_authored.insert(VARIANT_KEY.into(), "original".into());
+        assert!(validate_edge_properties(super::super::AUTHORED_RELATION, &bad_authored).is_err());
+
+        // Retired relations are rejected.
+        assert!(validate_edge_properties(super::super::WORK_FILE_RELATION, &missing_kind).is_err());
+        assert!(validate_edge_properties("trove:related_to", &missing_kind).is_err());
     }
 }

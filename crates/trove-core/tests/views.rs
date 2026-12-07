@@ -353,7 +353,7 @@ async fn native_library_fixture() {
     mutations.push(ItemMutation::Create {
         temp_id: "file".into(),
         kind: ItemContentKind::File,
-        types: Vec::new(),
+        types: vec![FILE_TYPE.into()],
         title: "byte object".into(),
         properties: ItemProperties::new(),
         file: Some(ItemFile {
@@ -2179,7 +2179,7 @@ async fn date_type_work_names_fixture() {
                 ItemMutation::Create {
                     temp_id: "file".into(),
                     kind: ItemContentKind::File,
-                    types: Vec::new(),
+                    types: vec![FILE_TYPE.into()],
                     title: "bytes".into(),
                     properties: ItemProperties::new(),
                     file: Some(ItemFile {

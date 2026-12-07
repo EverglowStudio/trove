@@ -1,36 +1,50 @@
 use super::*;
 use facts::{MediaFacts, PresentationFacts};
+use std::collections::{BTreeMap, BTreeSet};
 use weft_core::items::{ItemPropertyMutation, ItemPropertyPathSegment, ItemPropertyValue};
 
 struct BindingPublication<'a> {
     name: &'a str,
+    member_external_id: &'a ExternalId,
     variant_key: &'a str,
     explicit_preferred: Option<bool>,
     assertion: Assertion,
     facts: Facts,
     ext: Option<&'a Map<String, Value>>,
+    allowed_transfer_file_keys: &'a BTreeSet<String>,
 }
 
-struct LocationPublication<'a> {
+struct LocationContext<'a> {
     provider: &'a str,
     effective_provider: &'a str,
+    account_scope: &'a AccountScope,
     root_id: &'a str,
-    artifact_external_id: &'a ExternalId,
-    source_path: &'a NormalizedSourcePath,
+    primary_path: &'a NormalizedSourcePath,
+    mode: &'a SourceLocationMode,
 }
 
 impl Catalog<'_> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn publication_member(
         &self,
         provider: &str,
+        source_provider: &str,
+        record_pub_provider: bool,
+        effective_scope: &AccountScope,
         publication: PublishedFile<'_>,
         public: &PublicMetadata,
+        media_input: &PublicMedia,
         work: &ItemRef,
         file: &Item,
+        allowed_transfer_file_keys: &BTreeSet<String>,
         mutations: &mut Vec<ItemMutation>,
     ) -> Result<(), ConnectError> {
-        // Import scopes and CAS hashes are independent of the logical member.
-        let external_id = public.member_external_id(provider)?;
+        let Some(member_identity) = public.member_identity(provider, effective_scope)? else {
+            return Err(ConnectError::invalid_argument(
+                "publication_member requires media metadata",
+            ));
+        };
+        let external_id = member_identity.external_id()?;
         let key = external_id.key()?;
         let existing = self
             .lookup(
@@ -51,14 +65,17 @@ impl Catalog<'_> {
                 ));
             }
         };
+        let effective_provider = publication
+            .view_source(provider)
+            .map(canonical_provider_slug)
+            .transpose()?
+            .or_else(|| {
+                observed_string(&existing, facts::SOURCE_PROVIDER)
+                    .and_then(|stored| canonical_provider_slug(stored).ok())
+            })
+            .unwrap_or_else(|| source_provider.to_owned());
         let source = SourceFacts {
-            provider: Some(
-                publication
-                    .view_source(provider)
-                    .or_else(|| observed_string(&existing, facts::SOURCE_PROVIDER))
-                    .unwrap_or(provider)
-                    .into(),
-            ),
+            provider: Some(effective_provider.clone()),
             key,
         };
         let first_import =
@@ -66,23 +83,22 @@ impl Catalog<'_> {
         let previous_import = observed_time(&existing, TimeField::LatestImport).or(first_import);
         let latest_import = previous_import.max(publication.reimported_at_ms);
         let media = MediaFacts {
-            kind: public.media.kind,
-            mime: public.media.mime.clone(),
-            role: public.media.role.unwrap_or(MediaRole::Primary),
+            kind: media_input.kind,
+            mime: media_input.mime.clone(),
+            role: media_input.role.unwrap_or(MediaRole::Primary),
             display_unit_ref: None,
-            page_ordinal: public.media.page_ordinal,
+            page_ordinal: media_input.page_ordinal,
         };
-        let collection = public
-            .media
+        let collection = media_input
             .collection
             .clone()
             .or_else(|| public.work.collection.clone());
-        let source_path = public.media.normalized_source_path()?;
-        let explicit_root_id = public.media.source_root_id()?;
+        let source_path = media_input.normalized_source_path()?;
+        let explicit_root_id = media_input.source_root_id()?;
         let presentation = PresentationFacts {
-            original_name: Some(public.media.name.clone()),
+            original_name: Some(media_input.name.clone()),
             provider_work_id: Some(public.work.external_id.value.clone()),
-            provider_file_id: Some(public.media.external_id.value.clone()),
+            provider_file_id: Some(media_input.external_id.value.clone()),
             source_relative_path: source_path.as_ref().map(|path| path.rel_path.clone()),
             collection,
             binding_key: Some(external_id.value.clone()),
@@ -114,21 +130,21 @@ impl Catalog<'_> {
             ..Facts::default()
         };
         let mut extra_media_props = ItemProperties::new();
-        if let Some(width) = public.media.width {
+        if let Some(width) = media_input.width {
             extra_media_props.insert(facts::WIDTH.into(), width.into());
         }
-        if let Some(height) = public.media.height {
+        if let Some(height) = media_input.height {
             extra_media_props.insert(facts::HEIGHT.into(), height.into());
         }
-        if let Some(duration_ms) = public.media.duration_ms {
+        if let Some(duration_ms) = media_input.duration_ms {
             extra_media_props.insert(facts::DURATION_MS.into(), duration_ms.into());
         }
-        if let Some(url) = &public.media.source_url {
+        if let Some(url) = &media_input.source_url {
             extra_media_props.insert(facts::SOURCE_URL.into(), url.clone().into());
         }
         if let Some(host) = derive_source_host(
-            public.media.source_host.as_deref(),
-            public.media.source_url.as_deref(),
+            media_input.source_host.as_deref(),
+            media_input.source_url.as_deref(),
         ) {
             extra_media_props.insert(facts::SOURCE_HOST.into(), host.into());
         }
@@ -136,17 +152,30 @@ impl Catalog<'_> {
             Some(existing) => {
                 let mut properties = facts::fact_properties(&artifact_facts)?;
                 properties.extend(extra_media_props.clone());
-                if let Some(ext) = &public.media.ext
+                if record_pub_provider {
+                    properties.insert(PUBLICATION_PROVIDER.into(), provider.into());
+                }
+                if let Some(ext) = &media_input.ext
                     && !ext.is_empty()
                 {
                     properties.insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
                 }
                 update_properties(&existing, properties, mutations)?;
-                ItemRef::Id(existing.summary.id)
+                let id = ItemRef::Id(existing.summary.id);
+                if existing.summary.title != media_input.name {
+                    mutations.push(ItemMutation::SetTitle {
+                        item: id.clone(),
+                        title: media_input.name.clone(),
+                    });
+                }
+                id
             }
             None => {
                 let mut initial_props = extra_media_props.clone();
-                if let Some(ext) = &public.media.ext
+                if record_pub_provider {
+                    initial_props.insert(PUBLICATION_PROVIDER.into(), provider.into());
+                }
+                if let Some(ext) = &media_input.ext
                     && !ext.is_empty()
                 {
                     initial_props.insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
@@ -155,7 +184,7 @@ impl Catalog<'_> {
                     "artifact".into(),
                     Record {
                         type_id: ARTIFACT_TYPE.into(),
-                        title: public.media.name.clone(),
+                        title: media_input.name.clone(),
                         external_id: Some(external_id.clone()),
                         properties: initial_props,
                     },
@@ -174,23 +203,22 @@ impl Catalog<'_> {
         )
         .await?;
         if let Some(source_path) = source_path.as_ref() {
-            let effective_provider = source.provider.as_deref().unwrap_or(provider);
-            let root_id = explicit_root_id.unwrap_or(effective_provider);
-            self.upsert_publication_location(
+            let root_id = explicit_root_id.unwrap_or(effective_provider.as_str());
+            self.upsert_publication_locations(
                 &artifact,
-                LocationPublication {
+                LocationContext {
                     provider,
-                    effective_provider,
+                    effective_provider: effective_provider.as_str(),
+                    account_scope: effective_scope,
                     root_id,
-                    artifact_external_id: &external_id,
-                    source_path,
+                    primary_path: source_path,
+                    mode: &media_input.location_mode,
                 },
                 mutations,
             )
             .await?;
         }
-        let variant_key = public
-            .media
+        let variant_key = media_input
             .variant_key
             .as_deref()
             .unwrap_or(facts::DEFAULT_VARIANT_KEY);
@@ -212,9 +240,10 @@ impl Catalog<'_> {
             artifact,
             file,
             BindingPublication {
-                name: &public.media.name,
+                name: &media_input.name,
+                member_external_id: &external_id,
                 variant_key,
-                explicit_preferred: public.media.is_preferred,
+                explicit_preferred: media_input.is_preferred,
                 assertion: Assertion {
                     source: provider.into(),
                     confirmed: false,
@@ -222,27 +251,232 @@ impl Catalog<'_> {
                     properties: extra_media_props,
                 },
                 facts: binding,
-                ext: public.media.ext.as_ref().filter(|ext| !ext.is_empty()),
+                ext: media_input.ext.as_ref().filter(|ext| !ext.is_empty()),
+                allowed_transfer_file_keys,
             },
             mutations,
         )
         .await
     }
 
-    async fn upsert_publication_location(
+    async fn upsert_publication_locations(
         &self,
         artifact: &ItemRef,
-        location: LocationPublication<'_>,
+        ctx: LocationContext<'_>,
         mutations: &mut Vec<ItemMutation>,
     ) -> Result<(), ConnectError> {
-        let LocationPublication {
-            provider,
-            effective_provider,
-            root_id,
-            artifact_external_id,
-            source_path,
-        } = location;
-        let location_external_id = publication_location_external_id(artifact_external_id, root_id);
+        match ctx.mode {
+            SourceLocationMode::Observe => {
+                self.bind_single_location(
+                    artifact,
+                    ctx.provider,
+                    ctx.effective_provider,
+                    ctx.account_scope,
+                    ctx.root_id,
+                    ctx.primary_path,
+                    mutations,
+                )
+                .await
+            }
+            SourceLocationMode::ExplicitMove {
+                prior_root_id,
+                prior_rel_path,
+                prior_binding_edge_id,
+            } => {
+                let ItemRef::Id(artifact_id) = artifact else {
+                    return Err(ConnectError::failed_precondition(
+                        "explicit move requires an existing member with a prior location binding",
+                    ));
+                };
+                let prior_root = prior_root_id.as_deref().unwrap_or(ctx.root_id);
+                let prior_ext = identity::source_location_external_id(
+                    ctx.account_scope,
+                    prior_root,
+                    prior_rel_path,
+                )?;
+                let prior_key = prior_ext.key()?;
+                let new_ext = identity::source_location_external_id(
+                    ctx.account_scope,
+                    ctx.root_id,
+                    &ctx.primary_path.rel_path,
+                )?;
+                let new_key = new_ext.key()?;
+
+                let current_locations = self.children_all(artifact_id, LOCATED_AT_RELATION).await?;
+                let mut prior_match: Option<(String, String)> = None;
+                let mut new_match: Option<(String, String)> = None;
+                for entry in &current_locations {
+                    let Some(edge) = &entry.edge else {
+                        continue;
+                    };
+                    let item = self.library.get(entry.item.id.clone()).await?;
+                    let Some(ext_key) = item
+                        .properties
+                        .get(EXTERNAL_ID_PROPERTY)
+                        .and_then(Value::as_str)
+                    else {
+                        continue;
+                    };
+                    if ext_key == prior_key {
+                        prior_match = Some((edge.id.clone(), item.summary.id.clone()));
+                    }
+                    if ext_key == new_key {
+                        new_match = Some((edge.id.clone(), item.summary.id.clone()));
+                    }
+                }
+
+                if prior_key == new_key {
+                    let Some((edge_id, _)) = prior_match else {
+                        return Err(ConnectError::failed_precondition(
+                            "explicit move prior location binding not found on member",
+                        ));
+                    };
+                    if let Some(expected_edge) = prior_binding_edge_id
+                        && expected_edge != &edge_id
+                    {
+                        return Err(ConnectError::failed_precondition(
+                            "explicit move prior binding edge id mismatch",
+                        ));
+                    }
+                    return self
+                        .bind_single_location(
+                            artifact,
+                            ctx.provider,
+                            ctx.effective_provider,
+                            ctx.account_scope,
+                            ctx.root_id,
+                            ctx.primary_path,
+                            mutations,
+                        )
+                        .await;
+                }
+
+                if let Some((prior_edge_id, prior_loc_id)) = prior_match {
+                    if let Some(expected_edge) = prior_binding_edge_id
+                        && expected_edge != &prior_edge_id
+                    {
+                        return Err(ConnectError::failed_precondition(
+                            "explicit move prior binding edge id mismatch",
+                        ));
+                    }
+                    mutations.push(ItemMutation::Unlink {
+                        edge_id: prior_edge_id.clone(),
+                    });
+                    self.delete_location_if_orphaned(&prior_loc_id, &prior_edge_id, mutations)
+                        .await?;
+                    return self
+                        .bind_single_location(
+                            artifact,
+                            ctx.provider,
+                            ctx.effective_provider,
+                            ctx.account_scope,
+                            ctx.root_id,
+                            ctx.primary_path,
+                            mutations,
+                        )
+                        .await;
+                }
+
+                if new_match.is_some() {
+                    // Idempotent replay of an already-applied move: never disturb
+                    // any new occupant that may now exist at `prior_rel_path`.
+                    return self
+                        .bind_single_location(
+                            artifact,
+                            ctx.provider,
+                            ctx.effective_provider,
+                            ctx.account_scope,
+                            ctx.root_id,
+                            ctx.primary_path,
+                            mutations,
+                        )
+                        .await;
+                }
+
+                Err(ConnectError::failed_precondition(
+                    "explicit move prior location binding not found on member",
+                ))
+            }
+            SourceLocationMode::CompleteScan {
+                additional_rel_paths,
+            } => {
+                let mut scanned: BTreeMap<String, NormalizedSourcePath> = BTreeMap::new();
+                let primary_ext = identity::source_location_external_id(
+                    ctx.account_scope,
+                    ctx.root_id,
+                    &ctx.primary_path.rel_path,
+                )?;
+                scanned.insert(primary_ext.key()?, ctx.primary_path.clone());
+                for extra in additional_rel_paths {
+                    let normalized = normalize_source_rel_path(extra)?;
+                    let ext = identity::source_location_external_id(
+                        ctx.account_scope,
+                        ctx.root_id,
+                        &normalized.rel_path,
+                    )?;
+                    scanned.insert(ext.key()?, normalized);
+                }
+
+                if let ItemRef::Id(artifact_id) = artifact {
+                    let current_locations =
+                        self.children_all(artifact_id, LOCATED_AT_RELATION).await?;
+                    for entry in current_locations {
+                        let Some(edge) = &entry.edge else {
+                            continue;
+                        };
+                        let item = self.library.get(entry.item.id.clone()).await?;
+                        let Some(ext_key) = item
+                            .properties
+                            .get(EXTERNAL_ID_PROPERTY)
+                            .and_then(Value::as_str)
+                        else {
+                            continue;
+                        };
+                        if let Some((loc_scope, loc_root)) =
+                            identity::parse_source_location_scope_and_root(ext_key)
+                            && loc_scope == *ctx.account_scope
+                            && loc_root == ctx.root_id
+                            && !scanned.contains_key(ext_key)
+                        {
+                            mutations.push(ItemMutation::Unlink {
+                                edge_id: edge.id.clone(),
+                            });
+                            self.delete_location_if_orphaned(&item.summary.id, &edge.id, mutations)
+                                .await?;
+                        }
+                    }
+                }
+
+                for path in scanned.values() {
+                    self.bind_single_location(
+                        artifact,
+                        ctx.provider,
+                        ctx.effective_provider,
+                        ctx.account_scope,
+                        ctx.root_id,
+                        path,
+                        mutations,
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn bind_single_location(
+        &self,
+        artifact: &ItemRef,
+        provider: &str,
+        effective_provider: &str,
+        account_scope: &AccountScope,
+        root_id: &str,
+        source_path: &NormalizedSourcePath,
+        mutations: &mut Vec<ItemMutation>,
+    ) -> Result<(), ConnectError> {
+        let location_external_id =
+            identity::source_location_external_id(account_scope, root_id, &source_path.rel_path)?;
         let mut properties = ItemProperties::new();
         properties.insert(facts::SOURCE_PROVIDER.into(), effective_provider.into());
         properties.insert(facts::SOURCE_ROOT_ID.into(), root_id.into());
@@ -268,8 +502,9 @@ impl Catalog<'_> {
             .await?;
         let location_ref = match matches.entries.as_slice() {
             [] => {
+                let temp_id = format!("source-location-{}", mutations.len());
                 mutations.push(record_mutation(
-                    "source-location".into(),
+                    temp_id.clone(),
                     Record {
                         type_id: SOURCE_LOCATION_TYPE.into(),
                         title: source_path.leaf.clone(),
@@ -277,17 +512,34 @@ impl Catalog<'_> {
                         properties,
                     },
                 )?);
-                ItemRef::Temp("source-location".into())
+                ItemRef::Temp(temp_id)
             }
             [entry] if entry.item.kind == ItemContentKind::Metadata => {
                 let existing = self.library.get(entry.item.id.clone()).await?;
                 update_properties(&existing, properties, mutations)?;
-                let id = ItemRef::Id(existing.summary.id);
+                let id = ItemRef::Id(existing.summary.id.clone());
                 if existing.summary.title != source_path.leaf {
                     mutations.push(ItemMutation::SetTitle {
                         item: id.clone(),
                         title: source_path.leaf.clone(),
                     });
+                }
+                // One exact `(account_scope, root_id, rel_path)` coordinate holds one
+                // current member at a time: if a different member previously occupied
+                // this path, retire its stale `located_at` edge cleanly.
+                let parents = self
+                    .parents_all(&existing.summary.id, LOCATED_AT_RELATION)
+                    .await?;
+                let current_artifact_id = match artifact {
+                    ItemRef::Id(id) => Some(id.as_str()),
+                    ItemRef::Temp(_) => None,
+                };
+                for parent in parents {
+                    if current_artifact_id != Some(parent.item.id.as_str())
+                        && let Some(edge) = parent.edge
+                    {
+                        mutations.push(ItemMutation::Unlink { edge_id: edge.id });
+                    }
                 }
                 id
             }
@@ -308,6 +560,98 @@ impl Catalog<'_> {
         .await
     }
 
+    async fn delete_location_if_orphaned(
+        &self,
+        location_id: &str,
+        unlinking_edge_id: &str,
+        mutations: &mut Vec<ItemMutation>,
+    ) -> Result<(), ConnectError> {
+        let parents = self.parents_all(location_id, LOCATED_AT_RELATION).await?;
+        let has_remaining_parent = parents.iter().any(|entry| {
+            entry
+                .edge
+                .as_ref()
+                .is_some_and(|edge| edge.id != unlinking_edge_id)
+        });
+        if !has_remaining_parent {
+            mutations.push(ItemMutation::Delete {
+                item: ItemRef::Id(location_id.to_owned()),
+            });
+        }
+        Ok(())
+    }
+
+    async fn ensure_file_claimed(
+        &self,
+        target_file: &Item,
+        expected_file_ext: &ExternalId,
+        expected_file_key: &str,
+        allowed_transfer_file_keys: &BTreeSet<String>,
+        check_other_claims: bool,
+        mutations: &mut Vec<ItemMutation>,
+    ) -> Result<(), ConnectError> {
+        if let Some(stored) = target_file
+            .properties
+            .get(EXTERNAL_ID_PROPERTY)
+            .and_then(Value::as_str)
+            && stored != expected_file_key
+            && !allowed_transfer_file_keys.contains(stored)
+        {
+            return Err(ConnectError::failed_precondition(
+                "file item is already claimed by a different member or variant",
+            ));
+        }
+        if check_other_claims {
+            let owners = self
+                .lookup(
+                    Some(FILE_TYPE.into()),
+                    expected_file_ext.clone(),
+                    String::new(),
+                    2,
+                )
+                .await?;
+            if owners
+                .entries
+                .iter()
+                .any(|entry| entry.item.id != target_file.summary.id)
+            {
+                return Err(ConnectError::failed_precondition(
+                    "member variant file identity is already claimed by another File item",
+                ));
+            }
+        }
+        if !target_file
+            .summary
+            .types
+            .iter()
+            .any(|ty| ty == CATALOG_TYPE)
+        {
+            mutations.push(ItemMutation::AddType {
+                item: ItemRef::Id(target_file.summary.id.clone()),
+                type_id: CATALOG_TYPE.into(),
+            });
+        }
+        if !target_file.summary.types.iter().any(|ty| ty == FILE_TYPE) {
+            mutations.push(ItemMutation::AddType {
+                item: ItemRef::Id(target_file.summary.id.clone()),
+                type_id: FILE_TYPE.into(),
+            });
+        }
+        if target_file
+            .properties
+            .get(EXTERNAL_ID_PROPERTY)
+            .and_then(Value::as_str)
+            != Some(expected_file_key)
+        {
+            mutations.push(ItemMutation::SetProperty {
+                item: ItemRef::Id(target_file.summary.id.clone()),
+                key: EXTERNAL_ID_PROPERTY.into(),
+                value: Some(expected_file_key.into()),
+            });
+        }
+        Ok(())
+    }
+
     async fn bind_publication_member(
         &self,
         artifact: ItemRef,
@@ -317,12 +661,17 @@ impl Catalog<'_> {
     ) -> Result<(), ConnectError> {
         let BindingPublication {
             name,
+            member_external_id,
             variant_key,
             explicit_preferred,
             mut assertion,
             facts,
             ext,
+            allowed_transfer_file_keys,
         } = publication;
+        let expected_file_ext = identity::file_external_id(member_external_id, variant_key)?;
+        let expected_file_key = expected_file_ext.key()?;
+
         let existing_entries = if let ItemRef::Id(parent) = &artifact {
             let page = self
                 .library
@@ -360,17 +709,22 @@ impl Catalog<'_> {
             .collect();
 
         if matching.is_empty() {
+            self.ensure_file_claimed(
+                file,
+                &expected_file_ext,
+                &expected_file_key,
+                allowed_transfer_file_keys,
+                true,
+                mutations,
+            )
+            .await?;
+
             let any_preferred = existing_entries
                 .iter()
                 .any(|entry| entry.edge.as_ref().is_some_and(edge_is_preferred));
             let is_preferred = explicit_preferred.unwrap_or(!any_preferred);
             if is_preferred {
-                clear_other_preferred(
-                    &existing_entries,
-                    None,
-                    &std::collections::BTreeSet::new(),
-                    mutations,
-                );
+                clear_other_preferred(&existing_entries, None, &BTreeSet::new(), mutations);
             }
             assertion
                 .properties
@@ -412,6 +766,19 @@ impl Catalog<'_> {
                 ));
             }
         }
+        // Reject if caller passed a File already claimed by an unrelated member/variant.
+        if let Some(stored) = file
+            .properties
+            .get(EXTERNAL_ID_PROPERTY)
+            .and_then(Value::as_str)
+            && stored != expected_file_key
+            && !allowed_transfer_file_keys.contains(stored)
+        {
+            return Err(ConnectError::failed_precondition(
+                "file item is already claimed by a different member or variant",
+            ));
+        }
+
         // Deterministically elect the lowest edge ID as canonical and unlink any
         // duplicate replica edges so concurrent appends converge cleanly.
         matching.sort_by(|a, b| {
@@ -424,7 +791,22 @@ impl Catalog<'_> {
             .edge
             .as_ref()
             .ok_or_else(|| ConnectError::internal("missing publication binding"))?;
-        let mut unlinked_edges = std::collections::BTreeSet::new();
+        let canonical_file = if entry.item.id == file.summary.id {
+            file.clone()
+        } else {
+            self.library.get(entry.item.id.clone()).await?
+        };
+        self.ensure_file_claimed(
+            &canonical_file,
+            &expected_file_ext,
+            &expected_file_key,
+            allowed_transfer_file_keys,
+            false,
+            mutations,
+        )
+        .await?;
+
+        let mut unlinked_edges = BTreeSet::new();
         for duplicate in &matching[1..] {
             let dup_edge = duplicate
                 .edge
@@ -535,7 +917,7 @@ pub(super) fn edge_is_preferred(edge: &crate::library::ItemEdge) -> bool {
 fn clear_other_preferred(
     entries: &[crate::library::ItemEntry],
     keep_edge_id: Option<&str>,
-    unlinked_edges: &std::collections::BTreeSet<&str>,
+    unlinked_edges: &BTreeSet<&str>,
     mutations: &mut Vec<ItemMutation>,
 ) {
     for entry in entries {

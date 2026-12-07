@@ -78,7 +78,7 @@ pub(super) async fn index_presentation(
 }
 
 pub fn schema() -> SchemaSet {
-    let mut set = SchemaSet::new("trove:catalog:schema:v3");
+    let mut set = SchemaSet::new("trove:catalog:schema:v4");
     for name in [
         CATALOG_TYPE,
         PERSON_TYPE,
@@ -128,13 +128,25 @@ pub fn schema() -> SchemaSet {
         (
             ARTIFACT_FILE_RELATION,
             &[ARTIFACT_TYPE][..],
-            &[][..],
+            &[FILE_TYPE][..],
             ItemSchemaCardinality::Many,
         ),
         (
             LOCATED_AT_RELATION,
             &[ARTIFACT_TYPE][..],
             &[SOURCE_LOCATION_TYPE][..],
+            ItemSchemaCardinality::Many,
+        ),
+        (
+            RELATED_WORK_RELATION,
+            &[WORK_TYPE][..],
+            &[WORK_TYPE][..],
+            ItemSchemaCardinality::Many,
+        ),
+        (
+            RELATED_ARTIFACT_RELATION,
+            &[ARTIFACT_TYPE][..],
+            &[ARTIFACT_TYPE][..],
             ItemSchemaCardinality::Many,
         ),
         (
@@ -155,18 +167,6 @@ pub fn schema() -> SchemaSet {
             &[TAG_TYPE][..],
             ItemSchemaCardinality::Many,
         ),
-        (
-            RELATED_TO_RELATION,
-            &[CATALOG_TYPE][..],
-            &[CATALOG_TYPE][..],
-            ItemSchemaCardinality::Many,
-        ),
-        (
-            WORK_FILE_RELATION,
-            &[WORK_TYPE][..],
-            &[][..],
-            ItemSchemaCardinality::Many,
-        ),
     ] {
         set.relation(name, source, target, cardinality);
     }
@@ -175,6 +175,7 @@ pub fn schema() -> SchemaSet {
         (SOURCE_PROPERTY, ItemSchemaValueType::String),
         (CONFIRMED_PROPERTY, ItemSchemaValueType::Bool),
         (ROLE_PROPERTY, ItemSchemaValueType::String),
+        (RELATION_KIND_PROPERTY, ItemSchemaValueType::String),
         (TAG_SCOPE_REF, ItemSchemaValueType::Ref),
         (PROVIDER_TAG_REF, ItemSchemaValueType::Ref),
         (PROVIDER_TAG_KEY, ItemSchemaValueType::String),

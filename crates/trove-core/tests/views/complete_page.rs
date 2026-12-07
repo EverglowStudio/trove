@@ -209,7 +209,7 @@ impl ViewRead for MemberSpy {
         else {
             panic!("expected explicit binding roles")
         };
-        assert_eq!(relation, WORK_FILE_RELATION);
+        assert_eq!(relation, ARTIFACT_FILE_RELATION);
         assert!(roles.contains(&MediaRole::Primary));
         let work = summary(12, "video", ItemContentKind::Metadata);
         let file = summary(8, "canonical bytes", ItemContentKind::File);
@@ -521,7 +521,7 @@ fn rated_views(spy: &MemberSpy) -> Views<'_, MemberSpy> {
         id: key.into(),
         operation: Operation::Representations {
             policy: BindingPolicy::Roles {
-                relation: WORK_FILE_RELATION.into(),
+                relation: ARTIFACT_FILE_RELATION.into(),
                 roles: vec![MediaRole::Primary],
                 order: vec![ItemQueryOrder::Time {
                     path: vec![PAGE_ORDINAL.into()],

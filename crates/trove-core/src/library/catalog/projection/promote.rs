@@ -242,6 +242,34 @@ impl Catalog<'_> {
             .filter_map(|entry| entry.edge.as_ref().map(|edge| edge.id.clone()))
             .collect();
         retired_binding_edge_ids.sort();
+        let mut retired_location_edge_ids: Vec<String> = source_locations
+            .iter()
+            .filter_map(|entry| entry.edge.as_ref().map(|edge| edge.id.clone()))
+            .collect();
+        retired_location_edge_ids.sort();
+
+        // File claim keys owned by the retiring local source artifact are eligible
+        // for atomic transfer to the canonical target in this transaction.
+        let mut allowed_transfer_file_keys = BTreeSet::new();
+        if let Some(ext_key) = source_artifact
+            .properties
+            .get(EXTERNAL_ID_PROPERTY)
+            .and_then(Value::as_str)
+            && let Ok((namespace, value)) = serde_json::from_str::<(String, String)>(ext_key)
+        {
+            let source_member_ext = ExternalId { namespace, value };
+            if identity::is_member_external_id(&source_member_ext) {
+                for entry in &source_reps {
+                    if let Some(edge) = &entry.edge
+                        && let Ok(file_ext) =
+                            identity::file_external_id(&source_member_ext, edge_variant_key(edge))
+                        && let Ok(key) = file_ext.key()
+                    {
+                        allowed_transfer_file_keys.insert(key);
+                    }
+                }
+            }
+        }
 
         let primary_rep = source_reps
             .iter()
@@ -353,6 +381,19 @@ impl Catalog<'_> {
                     continue;
                 }
                 merged_variants.insert(variant.to_owned(), (entry.item.id.clone(), src_sig));
+                let target_file = self.library.get(entry.item.id.clone()).await?;
+                let target_file_ext = identity::file_external_id(&member_ext, variant)?;
+                let target_file_key = target_file_ext.key()?;
+                if let Err(err) = transfer_promoted_file_claim(
+                    &target_file,
+                    &target_file_key,
+                    &allowed_transfer_file_keys,
+                    &mut mutations,
+                ) {
+                    return Ok(PromotionOutcome::Conflict {
+                        reason: err.to_string(),
+                    });
+                }
                 let mut props = edge.properties.clone();
                 props.insert(facts::VARIANT_KEY.into(), variant.into());
                 let make_preferred = !target_has_preferred && edge_is_preferred(edge);
@@ -431,9 +472,14 @@ impl Catalog<'_> {
                 &mut mutations,
             );
 
-            // Unlink retired local binding edges explicitly before deleting the local shell
-            // so retired bindings never pin File bytes as OtherReference.
+            // Unlink retired local binding and location edges explicitly before deleting
+            // the local shell so retired bindings never pin File bytes or locations.
             for edge_id in &retired_binding_edge_ids {
+                mutations.push(ItemMutation::Unlink {
+                    edge_id: edge_id.clone(),
+                });
+            }
+            for edge_id in &retired_location_edge_ids {
                 mutations.push(ItemMutation::Unlink {
                     edge_id: edge_id.clone(),
                 });
@@ -487,13 +533,7 @@ impl Catalog<'_> {
         // Branch 2: canonical target Artifact does not exist yet -> validate final
         // `(variant_key -> file_id)` map and curation conflicts before creating
         // canonical entities and retiring the old local shell.
-        let primary_variant = request
-            .metadata
-            .0
-            .media
-            .variant_key
-            .as_deref()
-            .unwrap_or(facts::DEFAULT_VARIANT_KEY);
+        let primary_variant = request.metadata.variant_key();
         let primary_sig = primary_file.as_ref().map(|f| (f.hash.clone(), f.size));
         let mut final_variants: BTreeMap<String, (String, Option<(String, u64)>)> =
             BTreeMap::from([(
@@ -537,7 +577,7 @@ impl Catalog<'_> {
         };
 
         let mut mutations = self
-            .publication_mutations(
+            .publication_mutations_with_file_transfers(
                 request.provider,
                 PublishedFile {
                     item_id: &primary_file_id,
@@ -545,9 +585,11 @@ impl Catalog<'_> {
                     first_published_at_ms: source_first_import,
                     reimported_at_ms: None,
                     view: request.view,
+                    account_scope: None,
                 },
                 request.metadata,
                 retained_work.as_ref(),
+                &allowed_transfer_file_keys,
             )
             .await?;
 
@@ -569,8 +611,22 @@ impl Catalog<'_> {
 
         // Carry validated secondary representations onto the new canonical Artifact.
         for (entry, edge) in secondary_reps {
+            let variant = edge_variant_key(edge);
+            let target_file = self.library.get(entry.item.id.clone()).await?;
+            let target_file_ext = identity::file_external_id(&member_ext, variant)?;
+            let target_file_key = target_file_ext.key()?;
+            if let Err(err) = transfer_promoted_file_claim(
+                &target_file,
+                &target_file_key,
+                &allowed_transfer_file_keys,
+                &mut mutations,
+            ) {
+                return Ok(PromotionOutcome::Conflict {
+                    reason: err.to_string(),
+                });
+            }
             let mut props = edge.properties.clone();
-            props.insert(facts::VARIANT_KEY.into(), edge_variant_key(edge).into());
+            props.insert(facts::VARIANT_KEY.into(), variant.into());
             props.insert(facts::IS_PREFERRED.into(), false.into());
             let temp_id = format!("promote-rep-{}", mutations.len());
             created_binding_temps.push(temp_id.clone());
@@ -639,8 +695,13 @@ impl Catalog<'_> {
             &mut mutations,
         );
 
-        // Explicitly unlink retired local bindings before retiring the old local shell.
+        // Explicitly unlink retired local bindings and locations before retiring the old local shell.
         for edge_id in &retired_binding_edge_ids {
+            mutations.push(ItemMutation::Unlink {
+                edge_id: edge_id.clone(),
+            });
+        }
+        for edge_id in &retired_location_edge_ids {
             mutations.push(ItemMutation::Unlink {
                 edge_id: edge_id.clone(),
             });
@@ -717,7 +778,7 @@ impl Catalog<'_> {
         })
     }
 
-    async fn children_all(
+    pub(super) async fn children_all(
         &self,
         parent: &str,
         relation: &str,
@@ -748,7 +809,7 @@ impl Catalog<'_> {
         }
     }
 
-    async fn parents_all(
+    pub(super) async fn parents_all(
         &self,
         child: &str,
         relation: &str,
@@ -780,8 +841,52 @@ impl Catalog<'_> {
     }
 }
 
+fn transfer_promoted_file_claim(
+    file: &Item,
+    target_file_key: &str,
+    allowed_transfer_file_keys: &BTreeSet<String>,
+    mutations: &mut Vec<ItemMutation>,
+) -> Result<(), ConnectError> {
+    if let Some(stored) = file
+        .properties
+        .get(EXTERNAL_ID_PROPERTY)
+        .and_then(Value::as_str)
+        && stored != target_file_key
+        && !allowed_transfer_file_keys.contains(stored)
+    {
+        return Err(ConnectError::failed_precondition(
+            "promoted file item is already claimed by a different member or variant",
+        ));
+    }
+    if !file.summary.types.iter().any(|ty| ty == CATALOG_TYPE) {
+        mutations.push(ItemMutation::AddType {
+            item: ItemRef::Id(file.summary.id.clone()),
+            type_id: CATALOG_TYPE.into(),
+        });
+    }
+    if !file.summary.types.iter().any(|ty| ty == FILE_TYPE) {
+        mutations.push(ItemMutation::AddType {
+            item: ItemRef::Id(file.summary.id.clone()),
+            type_id: FILE_TYPE.into(),
+        });
+    }
+    if file
+        .properties
+        .get(EXTERNAL_ID_PROPERTY)
+        .and_then(Value::as_str)
+        != Some(target_file_key)
+    {
+        mutations.push(ItemMutation::SetProperty {
+            item: ItemRef::Id(file.summary.id.clone()),
+            key: EXTERNAL_ID_PROPERTY.into(),
+            value: Some(target_file_key.into()),
+        });
+    }
+    Ok(())
+}
+
 fn is_trusted_local_provider(value: &str) -> bool {
-    value == "local" || value == "trove.local" || value == LOCAL_IMPORT_PROVIDER
+    identity::is_local_provider(value)
 }
 
 fn is_trusted_local_item(item: &Item) -> bool {
@@ -805,11 +910,19 @@ fn is_trusted_local_item(item: &Item) -> bool {
         .properties
         .get(EXTERNAL_ID_PROPERTY)
         .and_then(Value::as_str)
-        && let Ok((namespace, _)) = serde_json::from_str::<(String, String)>(ext_key)
-        && !is_trusted_local_provider(&namespace)
-        && namespace != PUBLICATION_MEMBER_NAMESPACE
     {
-        return false;
+        if let Some(class) = identity::parse_member_key_class(ext_key) {
+            return matches!(
+                class,
+                identity::MemberIdentityClass::Local { .. }
+                    | identity::MemberIdentityClass::SingleFileTarget
+            );
+        }
+        if let Ok((namespace, _)) = serde_json::from_str::<(String, String)>(ext_key)
+            && !is_trusted_local_provider(&namespace)
+        {
+            return false;
+        }
     }
     true
 }

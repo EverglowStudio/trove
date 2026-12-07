@@ -1,19 +1,31 @@
-//! Project a provider's public metadata onto an already published File.
+//! Project a provider's public metadata onto a published File or zero-media Work.
 mod members;
 mod promote;
 
 pub use super::facts::{MAX_EXT_BYTES, MAX_SUMMARY_BYTES, SUMMARY_PROPERTY};
+pub use super::identity::{
+    AccountScope, LocalMemberIdentity, LocalPromotionEvidence,
+    MEMBER_NAMESPACE as PUBLICATION_MEMBER_NAMESPACE, MemberIdentity, NormalizedSourcePath,
+    ProviderScopeMode, SOURCE_LOCATION_NAMESPACE as PUBLICATION_LOCATION_NAMESPACE,
+};
 pub use promote::{LocalPromotionSource, PromotionOutcome, PromotionRequest};
 
 use super::{
     facts::{self, FactOrigin, Facts, MediaKind, MediaRole, SourceFacts, TimeField, TimeInput},
+    identity::{
+        self, canonical_provider_slug, normalize_local_source_rel_path, normalize_source_rel_path,
+        validate_source_root_id,
+    },
     normalize::{normalize_kind, normalize_mime, normalize_time},
     *,
 };
 use crate::library::{ItemFile, views::ProviderViewSpec};
 use serde::de::{IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer};
 use serde_json::{Map, Value};
-use std::fmt;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 use weft_core::{
     ErrorCode,
     items::{
@@ -23,11 +35,8 @@ use weft_core::{
 };
 
 pub const PUBLICATION_PROVIDER: &str = "trove:publication_provider";
-const LOCAL_IMPORT_PROVIDER: &str = "weft.local-import";
+const LOCAL_IMPORT_PROVIDER: &str = identity::LOCAL_IMPORT_PLUGIN_ID;
 const MAX_PUBLIC_METADATA_BYTES: usize = 1024 * 1024; // Weft target control message limit.
-const MAX_SOURCE_REL_PATH_BYTES: usize = 4096;
-const MAX_SOURCE_REL_PATH_DEPTH: usize = 256;
-const MAX_SOURCE_ROOT_ID_BYTES: usize = 256;
 pub const WORK_BODY_TEMP_ID: &str = "work-body";
 
 // Require a JSON object at each record boundary. Serde's derived struct
@@ -75,20 +84,66 @@ fn media_role<'de, D: serde::Deserializer<'de>>(
     MediaRole::deserialize(String::deserialize(deserializer)?.into_deserializer()).map(Some)
 }
 
+/// How an observed `trove:source_location` interacts with existing locations
+/// on the same member.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SourceLocationMode {
+    /// Default multi-path coexistence: bind the observed path without retiring
+    /// other existing paths on the same member under the same root.
+    #[default]
+    Observe,
+    /// Explicit move event carrying the prior location binding: retires the
+    /// prior `located_at` binding on this member and binds the new path.
+    /// Replaying the exact same move event is idempotent.
+    ExplicitMove {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prior_root_id: Option<String>,
+        prior_rel_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prior_binding_edge_id: Option<String>,
+    },
+    /// Complete authoritative scan of `(account_scope, root_id)` for this
+    /// member: retires any locations under the same `(account_scope, root_id)`
+    /// absent from the scanned set and binds all scanned paths.
+    CompleteScan {
+        #[serde(default)]
+        additional_rel_paths: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+enum MetadataMemberClass {
+    #[default]
+    Platform,
+    SingleFileTarget {
+        target: String,
+    },
+    Local(LocalMemberIdentity),
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PublicMetadata {
     #[serde(default, deserialize_with = "present_object")]
     author: Option<PublicAuthor>,
+    #[serde(default)]
+    authors: Vec<PublicAuthor>,
     #[serde(deserialize_with = "object")]
     work: PublicWork,
-    #[serde(deserialize_with = "object")]
-    media: PublicMedia,
+    #[serde(default, deserialize_with = "present_object")]
+    media: Option<PublicMedia>,
     #[serde(default)]
-    tags: Vec<String>,
+    tags: Vec<PublicTag>,
+    #[serde(default, deserialize_with = "present")]
+    account_scope: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    scope_mode: Option<ProviderScopeMode>,
+    #[serde(skip)]
+    member_class: MetadataMemberClass,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PublicAuthor {
     #[serde(deserialize_with = "object")]
@@ -103,6 +158,110 @@ struct PublicAuthor {
     source_url: Option<String>,
     #[serde(default, deserialize_with = "present")]
     ext: Option<Map<String, Value>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PublicTag {
+    name: String,
+    namespace: Option<String>,
+    key: Option<String>,
+    translated_name: Option<String>,
+    aliases: Vec<String>,
+    ext: Option<Map<String, Value>>,
+    structured: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicTagObject {
+    name: String,
+    #[serde(default, deserialize_with = "present")]
+    namespace: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    key: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    translated_name: Option<String>,
+    #[serde(default)]
+    aliases: Vec<String>,
+    #[serde(default, deserialize_with = "present")]
+    ext: Option<Map<String, Value>>,
+}
+
+impl<'de> Deserialize<'de> for PublicTag {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TagVisitor;
+        impl<'de> Visitor<'de> for TagVisitor {
+            type Value = PublicTag;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a tag string or structured tag object")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(PublicTag {
+                    name: value.to_owned(),
+                    namespace: None,
+                    key: None,
+                    translated_name: None,
+                    aliases: Vec::new(),
+                    ext: None,
+                    structured: false,
+                })
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(PublicTag {
+                    name: value,
+                    namespace: None,
+                    key: None,
+                    translated_name: None,
+                    aliases: Vec::new(),
+                    ext: None,
+                    structured: false,
+                })
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let obj = PublicTagObject::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(PublicTag {
+                    name: obj.name,
+                    namespace: obj.namespace,
+                    key: obj.key,
+                    translated_name: obj.translated_name,
+                    aliases: obj.aliases,
+                    ext: obj.ext,
+                    structured: true,
+                })
+            }
+        }
+        deserializer.deserialize_any(TagVisitor)
+    }
+}
+
+impl PublicTag {
+    fn canonical_value(&self) -> String {
+        if let Some(key) = &self.key {
+            return key.clone();
+        }
+        if let Some(namespace) = &self.namespace
+            && !namespace.is_empty()
+        {
+            return format!("{namespace}:{}", self.name);
+        }
+        self.name.clone()
+    }
+
+    fn effective_aliases(&self) -> Vec<String> {
+        let mut out = self.aliases.clone();
+        if let Some(translated) = &self.translated_name
+            && translated != &self.name
+        {
+            out.push(translated.clone());
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
 }
 
 #[derive(Deserialize)]
@@ -169,6 +328,8 @@ struct PublicMedia {
     source_rel_path: Option<String>,
     #[serde(skip)]
     explicit_source_root_id: Option<String>,
+    #[serde(default)]
+    location_mode: SourceLocationMode,
     #[serde(default, deserialize_with = "present")]
     ext: Option<Map<String, Value>>,
 }
@@ -186,10 +347,9 @@ enum CompanionRole {
     Metadata,
 }
 
-/// An envelope whose immutable provider bytes passed strict structural validation.
+/// An envelope whose immutable provider bytes passed strict structural and
+/// privacy validation.
 pub struct PublicationMetadata(PublicMetadata);
-pub const PUBLICATION_MEMBER_NAMESPACE: &str = "trove:publication-member";
-pub const PUBLICATION_LOCATION_NAMESPACE: &str = "trove:publication-location";
 
 /// Exact File evidence supplied by the publisher. The view source comes from
 /// the registered plugin's view declaration. Import time belongs to the receipt.
@@ -201,19 +361,20 @@ pub struct PublishedFile<'a> {
     /// Time of a deliberate byte replacement through an import command.
     pub reimported_at_ms: Option<i64>,
     pub view: Option<&'a ProviderViewSpec>,
+    /// Optional explicit account scope for account-scoped providers.
+    pub account_scope: Option<&'a str>,
 }
 
 impl<'a> PublishedFile<'a> {
     fn view_source(self, provider: &str) -> Option<&'a str> {
-        self.view
-            .map(|view| view.id.as_str())
-            .or_else(|| (provider == LOCAL_IMPORT_PROVIDER).then_some("local"))
+        self.view.map(|view| view.id.as_str()).or_else(|| {
+            (provider == LOCAL_IMPORT_PROVIDER).then_some(identity::LOCAL_PROVIDER_SLUG)
+        })
     }
 }
 
 enum EdgePresentation<'a> {
     Plain,
-    InitialFilename(&'a str),
     CreatorRole(&'a str),
 }
 
@@ -225,167 +386,154 @@ fn derive_source_host(source_host: Option<&str>, source_url: Option<&str>) -> Op
     parsed.host_str().map(str::to_ascii_lowercase)
 }
 
-/// Validate a canonical public `http`/`https` source URL and reject
-/// credential-bearing, userinfo-bearing, or signed/expiring download URLs.
-fn validate_public_source_url(raw: &str, field: &str) -> Result<(), ConnectError> {
-    nonempty(raw, 4096, field)?;
-    let parsed = url::Url::parse(raw)
-        .map_err(|_| ConnectError::invalid_argument(format!("invalid {field}")))?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || parsed.host_str().is_none()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        return Err(ConnectError::invalid_argument(format!(
-            "{field} must be a public http(s) URL without credentials"
-        )));
-    }
-    let mut has_expiry_param = false;
-    let mut has_signing_pair_param = false;
-    for (key, _) in parsed.query_pairs() {
-        let lower = key.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "signature"
-                | "sig"
-                | "key-pair-id"
-                | "policy"
-                | "x-amz-signature"
-                | "x-amz-credential"
-                | "x-amz-security-token"
-                | "x-amz-expires"
-                | "x-goog-signature"
-                | "x-goog-credential"
-                | "x-oss-signature"
-                | "auth_key"
-                | "access_token"
-                | "token"
-                | "cookie"
-                | "expires"
-                | "session"
-                | "session_id"
-                | "sessionid"
-                | "auth"
-                | "authorization"
-                | "api_key"
-                | "apikey"
-                | "secret"
-                | "password"
-                | "passwd"
-                | "pwd"
-                | "jwt"
-                | "hdnea"
-                | "hdnts"
-        ) {
-            return Err(ConnectError::invalid_argument(format!(
-                "{field} must not contain credentials or signed query parameters"
-            )));
-        }
-        if matches!(
-            lower.as_str(),
-            "exp"
-                | "expire"
-                | "e"
-                | "ttl"
-                | "validto"
-                | "valid_to"
-                | "validuntil"
-                | "valid_until"
-                | "deadline"
-        ) {
-            has_expiry_param = true;
-        }
-        if matches!(
-            lower.as_str(),
-            "key"
-                | "hash"
-                | "h"
-                | "sign"
-                | "s"
-                | "k"
-                | "st"
-                | "hmac"
-                | "md5"
-                | "digest"
-                | "verify"
-                | "sec"
-        ) {
-            has_signing_pair_param = true;
-        }
-    }
-    if has_expiry_param && has_signing_pair_param {
-        return Err(ConnectError::invalid_argument(format!(
-            "{field} must not contain expiring signed download parameters"
-        )));
-    }
-    let path_lower = parsed.path().to_ascii_lowercase();
-    for pattern in [
-        "~hmac=",
-        "~exp=",
-        "token=",
-        "expires=",
-        "signature=",
-        "x-amz-signature=",
-        "auth_key=",
-        "hdnea=",
-        "hdnts=",
-    ] {
-        if path_lower.contains(pattern) {
-            return Err(ConnectError::invalid_argument(format!(
-                "{field} must not contain signed CDN path tokens"
-            )));
-        }
-    }
-    if let Some(fragment) = parsed.fragment() {
-        let frag_lower = fragment.to_ascii_lowercase();
-        for pattern in [
-            "access_token=",
-            "token=",
-            "signature=",
-            "cookie=",
-            "auth_key=",
-        ] {
-            if frag_lower.contains(pattern) {
-                return Err(ConnectError::invalid_argument(format!(
-                    "{field} must not contain credential fragments"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
 impl PublicationMetadata {
     pub fn work_external_id(&self) -> &ExternalId {
         &self.0.work.external_id
     }
 
-    /// Stable logical occurrence before the publisher resolves bytes or a version.
-    pub fn member_external_id(&self, provider: &str) -> Result<ExternalId, ConnectError> {
-        self.0.member_external_id(provider)
+    /// Returns `true` when this envelope includes a media member (as opposed to
+    /// a zero-media text/metadata-only work).
+    pub fn has_media(&self) -> bool {
+        self.0.media.is_some()
     }
 
-    /// A file-only target has the same identity before and after its bytes arrive.
+    /// All declared author `ExternalId`s in canonical order.
+    pub fn author_external_ids(&self) -> Vec<&ExternalId> {
+        self.0
+            .authors
+            .iter()
+            .map(|author| &author.external_id)
+            .collect()
+    }
+
+    /// Effective representation `variant_key` for media publications.
+    pub fn variant_key(&self) -> &str {
+        self.0
+            .media
+            .as_ref()
+            .and_then(|media| media.variant_key.as_deref())
+            .unwrap_or(facts::DEFAULT_VARIANT_KEY)
+    }
+
+    /// Resolve and validate the effective `AccountScope` combining any explicit
+    /// caller scope, envelope `account_scope`, entity namespace suffixes, and
+    /// declared `scope_mode`.
+    pub fn effective_account_scope(
+        &self,
+        provider: &str,
+        explicit_scope: &AccountScope,
+    ) -> Result<AccountScope, ConnectError> {
+        self.0.effective_account_scope(provider, explicit_scope)
+    }
+
+    /// Validate that every author, work, and media `ExternalId.namespace` is
+    /// authorized for `(effective_provider, account_scope)`.
+    pub fn validate_namespaces(
+        &self,
+        effective_provider: &str,
+        account_scope: &AccountScope,
+    ) -> Result<(), ConnectError> {
+        for author in &self.0.authors {
+            identity::validate_authorized_namespace(
+                effective_provider,
+                account_scope,
+                &author.external_id.namespace,
+            )?;
+        }
+        identity::validate_authorized_namespace(
+            effective_provider,
+            account_scope,
+            &self.0.work.external_id.namespace,
+        )?;
+        if let Some(media) = &self.0.media {
+            identity::validate_authorized_namespace(
+                effective_provider,
+                account_scope,
+                &media.external_id.namespace,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Construct the authoritative typed `MemberIdentity` (one of the three
+    /// explicit classes) or `Ok(None)` for a zero-media work.
+    pub fn member_identity(
+        &self,
+        provider: &str,
+        account_scope: AccountScope,
+    ) -> Result<Option<MemberIdentity>, ConnectError> {
+        self.0.member_identity(provider, &account_scope)
+    }
+
+    /// Stable logical occurrence before the publisher resolves bytes or a version.
+    /// Infers `:account_scope` from envelope/namespace if present; use
+    /// `member_external_id_scoped` to supply an explicit `AccountScope`.
+    pub fn member_external_id(&self, provider: &str) -> Result<ExternalId, ConnectError> {
+        self.member_external_id_scoped(provider, &AccountScope::Shared)
+    }
+
+    /// Stable logical occurrence under an explicit `AccountScope`.
+    pub fn member_external_id_scoped(
+        &self,
+        provider: &str,
+        account_scope: &AccountScope,
+    ) -> Result<ExternalId, ConnectError> {
+        let Some(identity) = self.0.member_identity(provider, account_scope)? else {
+            return Err(ConnectError::invalid_argument(
+                "zero-media publication has no media member identity",
+            ));
+        };
+        identity.external_id()
+    }
+
+    /// A single-file target has the same canonical identity before and after
+    /// its bytes arrive.
     pub fn file_member_external_id(
         provider: &str,
         target: &str,
     ) -> Result<ExternalId, ConnectError> {
-        let source = file_external_id(provider, target);
-        member_external_id(provider, &source, &source)
+        Self::file_member_external_id_scoped(provider, &AccountScope::Shared, target)
     }
 
-    /// The publisher and deletion fence use the same identity for a file-only
-    /// target regardless of whether its source observed a companion role.
+    /// Account-scoped single-file target member identity.
+    pub fn file_member_external_id_scoped(
+        provider: &str,
+        account_scope: &AccountScope,
+        target: &str,
+    ) -> Result<ExternalId, ConnectError> {
+        MemberIdentity::single_file_target(provider, account_scope.clone(), target).external_id()
+    }
+
+    /// The publisher and deletion fence use the same authoritative identity
+    /// for a target regardless of companion role evidence or zero-media shape.
     pub fn target_member_external_id(
         provider: &str,
         target: &str,
         public_metadata: &[u8],
     ) -> Result<Option<ExternalId>, ConnectError> {
+        Self::target_member_external_id_scoped(
+            provider,
+            &AccountScope::Shared,
+            target,
+            public_metadata,
+        )
+    }
+
+    /// Account-scoped target member identity resolution.
+    pub fn target_member_external_id_scoped(
+        provider: &str,
+        account_scope: &AccountScope,
+        target: &str,
+        public_metadata: &[u8],
+    ) -> Result<Option<ExternalId>, ConnectError> {
         if uses_file_identity(provider, public_metadata) {
-            return Self::file_member_external_id(provider, target).map(Some);
+            return Self::file_member_external_id_scoped(provider, account_scope, target).map(Some);
         }
         match Self::parse(public_metadata) {
-            Ok(public) => public.member_external_id(provider).map(Some),
+            Ok(public) => match public.0.member_identity(provider, account_scope)? {
+                Some(id) => id.external_id().map(Some),
+                None => Ok(None),
+            },
             // Invalid envelopes remain errors for the per-target projection.
             Err(_) => Ok(None),
         }
@@ -410,10 +558,12 @@ impl PublicationMetadata {
             let evidence: LocalCompanion = object(&mut json)
                 .and_then(|value| json.end().map(|()| value))
                 .map_err(|_| ConnectError::invalid_argument("invalid local companion metadata"))?;
-            publication.0.media.role = Some(match evidence.companion {
-                CompanionRole::Subtitle => MediaRole::Subtitle,
-                CompanionRole::Metadata => MediaRole::Metadata,
-            });
+            if let Some(media) = publication.0.media.as_mut() {
+                media.role = Some(match evidence.companion {
+                    CompanionRole::Subtitle => MediaRole::Subtitle,
+                    CompanionRole::Metadata => MediaRole::Metadata,
+                });
+            }
         }
         Ok(publication)
     }
@@ -428,29 +578,18 @@ impl PublicationMetadata {
         let mut metadata: PublicMetadata = object(&mut json)
             .and_then(|value| json.end().map(|()| value))
             .map_err(|_| ConnectError::invalid_argument("invalid public publication metadata"))?;
-        if let Some(author) = metadata.author.as_mut() {
-            author.external_id.key()?;
-            if let Some(title) = &author.title {
-                nonempty(title, MAX_ITEM_TITLE_BYTES, "author title")?;
-            }
-            if let Some(role) = &author.role {
-                nonempty(role, 128, "author role")?;
-            }
-            author.aliases.sort_unstable();
-            author.aliases.dedup();
-            for alias in &author.aliases {
-                nonempty(alias, MAX_ITEM_TITLE_BYTES, "author alias")?;
-            }
-            if let Some(url) = &author.source_url {
-                validate_public_source_url(url, "author source url")?;
-            }
-            if let Some(ext) = &author.ext {
-                facts::validate_ext(ext)?;
-            }
+        if metadata.author.is_some() && !metadata.authors.is_empty() {
+            return Err(ConnectError::invalid_argument(
+                "public metadata must specify either 'author' or 'authors', not both",
+            ));
         }
+        if let Some(single) = metadata.author.take() {
+            metadata.authors.push(single);
+        }
+        validate_and_dedup_authors(&mut metadata.authors)?;
         metadata.work.external_id.key()?;
-        metadata.media.external_id.key()?;
         nonempty(&metadata.work.title, MAX_ITEM_TITLE_BYTES, "work title")?;
+        facts::validate_public_text(&metadata.work.title, "work title")?;
         if let Some(value) = &metadata.work.published_at {
             nonempty(value, 64, "work publication time")?;
             if metadata.work.published_at_ms.is_some() {
@@ -459,83 +598,55 @@ impl PublicationMetadata {
                 ));
             }
         }
-        if let Some(summary) = &metadata.work.summary
-            && (summary.contains('\0') || summary.len() > MAX_ITEM_BODY_BYTES)
-        {
-            return Err(ConnectError::invalid_argument("invalid work summary"));
+        if let Some(summary) = &metadata.work.summary {
+            if summary.len() > MAX_ITEM_BODY_BYTES {
+                return Err(ConnectError::invalid_argument("invalid work summary"));
+            }
+            facts::validate_public_text(summary, "work summary")?;
         }
-        if let Some(body) = &metadata.work.body
-            && (body.contains('\0') || body.len() > MAX_ITEM_BODY_BYTES)
-        {
-            return Err(ConnectError::invalid_argument("invalid work body"));
+        if let Some(body) = &metadata.work.body {
+            if body.len() > MAX_ITEM_BODY_BYTES {
+                return Err(ConnectError::invalid_argument("invalid work body"));
+            }
+            facts::validate_public_text(body, "work body")?;
         }
         if let Some(format) = &metadata.work.body_format {
             nonempty(format, 32, "work body format")?;
         }
         if let Some(url) = &metadata.work.source_url {
-            validate_public_source_url(url, "work source url")?;
+            facts::validate_public_url(url, "work source url")?;
         }
         if let Some(host) = &metadata.work.source_host {
             nonempty(host, 255, "work source host")?;
+            facts::validate_public_text(host, "work source host")?;
         }
         if let Some(collection) = &metadata.work.collection {
             nonempty(collection, MAX_ITEM_TITLE_BYTES, "work collection")?;
+            facts::validate_public_text(collection, "work collection")?;
         }
         if let Some(visibility) = &metadata.work.visibility {
             nonempty(visibility, 64, "work visibility")?;
+            facts::validate_public_text(visibility, "work visibility")?;
         }
         if let Some(ext) = &metadata.work.ext {
             facts::validate_ext(ext)?;
         }
-        nonempty(&metadata.media.name, MAX_ITEM_TITLE_BYTES, "media filename")?;
-        if metadata.media.name.contains(['/', '\\'])
-            || matches!(metadata.media.name.as_str(), "." | "..")
-        {
-            return Err(ConnectError::invalid_argument("invalid media filename"));
+        if let Some(media) = metadata.media.as_mut() {
+            validate_media(media)?;
         }
-        if let Some(mime) = &mut metadata.media.mime {
-            *mime = normalize_mime(mime)
-                .ok_or_else(|| ConnectError::invalid_argument("invalid media MIME type"))?;
-        }
-        if metadata.media.page_ordinal.is_some_and(|page| page <= 0) {
-            return Err(ConnectError::invalid_argument("invalid media page ordinal"));
-        }
-        if let Some(collection) = &metadata.media.collection {
-            nonempty(collection, MAX_ITEM_TITLE_BYTES, "media collection")?;
-        }
-        if let Some(variant) = &metadata.media.variant_key {
-            nonempty(variant, 128, "media variant key")?;
-        }
-        for (value, label) in [
-            (metadata.media.width, "media width"),
-            (metadata.media.height, "media height"),
-            (metadata.media.duration_ms, "media duration"),
-        ] {
-            if value.is_some_and(|n| n < 0) {
-                return Err(ConnectError::invalid_argument(format!("invalid {label}")));
+        validate_and_dedup_tags(&mut metadata.tags)?;
+        if let Some(scope) = &metadata.account_scope {
+            let parsed = AccountScope::account(scope.clone())?;
+            if let Some(mode) = metadata.scope_mode {
+                parsed.validate_for_mode(mode)?;
             }
         }
-        if let Some(url) = &metadata.media.source_url {
-            validate_public_source_url(url, "media source url")?;
-        }
-        if let Some(host) = &metadata.media.source_host {
-            nonempty(host, 255, "media source host")?;
-        }
-        if let Some(ext) = &metadata.media.ext {
-            facts::validate_ext(ext)?;
-        }
-        metadata.media.normalized_source_path()?;
-        metadata.media.source_root_id()?;
-        metadata.tags.sort_unstable();
-        metadata.tags.dedup();
-        for tag in &metadata.tags {
-            nonempty(tag, MAX_ITEM_TITLE_BYTES, "public tag")?;
-        }
+        metadata.member_class = MetadataMemberClass::Platform;
         Ok(Self(metadata))
     }
 
-    /// File-only sources contribute the canonical target and its visible name.
-    /// Scope the digest by provider without publishing opaque target input.
+    /// Class 2: Single-file target import carrying the canonical target and its
+    /// visible filename without structured platform work/media metadata.
     pub fn from_file(
         provider: &str,
         target: &str,
@@ -548,6 +659,7 @@ impl PublicationMetadata {
         let kind = normalize_kind(None, mime.as_deref());
         Self(PublicMetadata {
             author: None,
+            authors: Vec::new(),
             work: PublicWork {
                 external_id: external_id.clone(),
                 title: name.into(),
@@ -563,7 +675,7 @@ impl PublicationMetadata {
                 visibility: None,
                 ext: None,
             },
-            media: PublicMedia {
+            media: Some(PublicMedia {
                 external_id,
                 name: name.into(),
                 kind: if kind == MediaKind::Unknown {
@@ -590,101 +702,427 @@ impl PublicationMetadata {
                 source_host: None,
                 source_rel_path: None,
                 explicit_source_root_id: None,
+                location_mode: SourceLocationMode::Observe,
                 ext: None,
-            },
+            }),
             tags: Vec::new(),
+            account_scope: None,
+            scope_mode: None,
+            member_class: MetadataMemberClass::SingleFileTarget {
+                target: target.into(),
+            },
         })
     }
 
-    /// Attach verified local-import `(source_root_id, source_rel_path)` coordinates
-    /// without publishing absolute host filesystem paths.
+    /// Class 3: Local unattributed member keyed by durable `local-member:<uuid>`
+    /// with optional non-secret promotion evidence so renaming or moving the
+    /// file NEVER changes its Catalog identity.
+    pub fn from_local_member(
+        local: LocalMemberIdentity,
+        name: &str,
+        file: &ItemFile,
+        collection: Option<&str>,
+    ) -> Result<Self, ConnectError> {
+        local.external_id()?;
+        nonempty(name, MAX_ITEM_TITLE_BYTES, "media filename")?;
+        if name.contains(['/', '\\']) || matches!(name, "." | "..") {
+            return Err(ConnectError::invalid_argument("invalid media filename"));
+        }
+        facts::validate_public_text(name, "media filename")?;
+        if let Some(col) = collection {
+            nonempty(col, MAX_ITEM_TITLE_BYTES, "media collection")?;
+            facts::validate_public_text(col, "media collection")?;
+        }
+        let work_external_id = local.work_external_id()?;
+        let media_external_id = ExternalId {
+            namespace: identity::LOCAL_PUBLICATION_PROVIDER.into(),
+            value: format!("{}{}", identity::LOCAL_MEMBER_PREFIX, local.member_uuid),
+        };
+        let mime = normalize_mime(&file.media_type);
+        let kind = normalize_kind(None, mime.as_deref());
+        let mut ext = Map::new();
+        if let Some(client) = &local.promotion_evidence.download_client {
+            ext.insert("download_client".into(), client.clone().into());
+        }
+        if let Some(host) = &local.promotion_evidence.origin_host {
+            ext.insert("origin_host".into(), host.clone().into());
+        }
+        if let Some(hash) = &local.promotion_evidence.content_hash {
+            ext.insert("promotion_content_hash".into(), hash.clone().into());
+        }
+        if !ext.is_empty() {
+            facts::validate_ext(&ext)?;
+        }
+        Ok(Self(PublicMetadata {
+            author: None,
+            authors: Vec::new(),
+            work: PublicWork {
+                external_id: work_external_id,
+                title: name.into(),
+                published_at: None,
+                published_at_ms: None,
+                summary: None,
+                body: None,
+                body_format: None,
+                source_url: local.promotion_evidence.source_url.clone(),
+                source_host: local.promotion_evidence.origin_host.clone(),
+                collection: None,
+                is_paid: None,
+                visibility: None,
+                ext: None,
+            },
+            media: Some(PublicMedia {
+                external_id: media_external_id,
+                name: name.into(),
+                kind: if kind == MediaKind::Unknown {
+                    kind_from_extension(name)
+                } else {
+                    kind
+                },
+                mime,
+                role: if name.starts_with("._") {
+                    Some(MediaRole::Appledouble)
+                } else if name == ".DS_Store" {
+                    Some(MediaRole::Metadata)
+                } else {
+                    None
+                },
+                page_ordinal: None,
+                collection: collection.map(str::to_owned),
+                variant_key: None,
+                is_preferred: None,
+                width: None,
+                height: None,
+                duration_ms: None,
+                source_url: local.promotion_evidence.source_url.clone(),
+                source_host: local.promotion_evidence.origin_host.clone(),
+                source_rel_path: None,
+                explicit_source_root_id: None,
+                location_mode: SourceLocationMode::Observe,
+                ext: (!ext.is_empty()).then_some(ext),
+            }),
+            tags: Vec::new(),
+            account_scope: None,
+            scope_mode: None,
+            member_class: MetadataMemberClass::Local(local),
+        }))
+    }
+
+    /// Override the Work `ExternalId` for a local member when grouping multiple
+    /// local members into one local Work (e.g. a local folder or archive batch).
+    pub fn with_local_work_external_id(
+        mut self,
+        work_external_id: ExternalId,
+    ) -> Result<Self, ConnectError> {
+        if !matches!(self.0.member_class, MetadataMemberClass::Local(_)) {
+            return Err(ConnectError::invalid_argument(
+                "with_local_work_external_id requires a local member publication",
+            ));
+        }
+        work_external_id.key()?;
+        identity::validate_authorized_namespace(
+            identity::LOCAL_PUBLICATION_PROVIDER,
+            &AccountScope::Shared,
+            &work_external_id.namespace,
+        )?;
+        self.0.work.external_id = work_external_id;
+        Ok(self)
+    }
+
+    /// Attach an explicit `AccountScope` to this publication metadata.
+    pub fn with_account_scope(mut self, scope: AccountScope) -> Result<Self, ConnectError> {
+        scope.validate()?;
+        if let Some(mode) = self.0.scope_mode {
+            scope.validate_for_mode(mode)?;
+        }
+        self.0.account_scope = scope.as_str().map(str::to_owned);
+        Ok(self)
+    }
+
+    /// Declare whether the provider requires shared or account-scoped identity.
+    pub fn with_scope_mode(mut self, mode: ProviderScopeMode) -> Result<Self, ConnectError> {
+        if let Some(scope) = self.0.account_scope.as_deref() {
+            AccountScope::account(scope)?.validate_for_mode(mode)?;
+        }
+        self.0.scope_mode = Some(mode);
+        Ok(self)
+    }
+
+    /// Attach verified `(source_root_id, source_rel_path)` coordinates using
+    /// default multi-path coexistence (`SourceLocationMode::Observe`).
     pub fn with_source_location(
         mut self,
         root_id: Option<&str>,
         rel_path: &str,
     ) -> Result<Self, ConnectError> {
+        let Some(media) = self.0.media.as_mut() else {
+            return Err(ConnectError::invalid_argument(
+                "zero-media publication cannot attach a source location",
+            ));
+        };
         let normalized = normalize_local_source_rel_path(rel_path)?;
         let validated_root = root_id.map(validate_source_root_id).transpose()?;
-        self.0.media.source_rel_path = Some(normalized.rel_path);
-        self.0.media.explicit_source_root_id = validated_root.map(str::to_owned);
+        media.source_rel_path = Some(normalized.rel_path);
+        media.explicit_source_root_id = validated_root.map(str::to_owned);
+        media.location_mode = SourceLocationMode::Observe;
+        Ok(self)
+    }
+
+    /// Attach an explicit move event (`SourceLocationMode::ExplicitMove`) carrying
+    /// the prior location binding so the old location is retired cleanly while
+    /// replaying the exact same move remains strictly idempotent.
+    pub fn with_source_location_move(
+        mut self,
+        root_id: Option<&str>,
+        rel_path: &str,
+        prior_root_id: Option<&str>,
+        prior_rel_path: &str,
+        prior_binding_edge_id: Option<&str>,
+    ) -> Result<Self, ConnectError> {
+        let Some(media) = self.0.media.as_mut() else {
+            return Err(ConnectError::invalid_argument(
+                "zero-media publication cannot attach a source location move",
+            ));
+        };
+        let normalized = normalize_local_source_rel_path(rel_path)?;
+        let normalized_prior = normalize_local_source_rel_path(prior_rel_path)?;
+        let validated_root = root_id.map(validate_source_root_id).transpose()?;
+        let validated_prior_root = prior_root_id.map(validate_source_root_id).transpose()?;
+        if let Some(edge_id) = prior_binding_edge_id {
+            nonempty(edge_id, 128, "prior binding edge id")?;
+        }
+        media.source_rel_path = Some(normalized.rel_path);
+        media.explicit_source_root_id = validated_root.map(str::to_owned);
+        media.location_mode = SourceLocationMode::ExplicitMove {
+            prior_root_id: validated_prior_root.map(str::to_owned),
+            prior_rel_path: normalized_prior.rel_path,
+            prior_binding_edge_id: prior_binding_edge_id.map(str::to_owned),
+        };
+        Ok(self)
+    }
+
+    /// Attach a complete authoritative scan (`SourceLocationMode::CompleteScan`)
+    /// for `(account_scope, root_id)` retiring any absent paths on that root.
+    pub fn with_source_location_complete_scan(
+        mut self,
+        root_id: Option<&str>,
+        rel_path: &str,
+        additional_rel_paths: Vec<String>,
+    ) -> Result<Self, ConnectError> {
+        let Some(media) = self.0.media.as_mut() else {
+            return Err(ConnectError::invalid_argument(
+                "zero-media publication cannot attach a source location scan",
+            ));
+        };
+        let normalized = normalize_local_source_rel_path(rel_path)?;
+        let validated_root = root_id.map(validate_source_root_id).transpose()?;
+        let mut normalized_extra = Vec::with_capacity(additional_rel_paths.len());
+        for extra in additional_rel_paths {
+            normalized_extra.push(normalize_local_source_rel_path(&extra)?.rel_path);
+        }
+        normalized_extra.sort();
+        normalized_extra.dedup();
+        media.source_rel_path = Some(normalized.rel_path);
+        media.explicit_source_root_id = validated_root.map(str::to_owned);
+        media.location_mode = SourceLocationMode::CompleteScan {
+            additional_rel_paths: normalized_extra,
+        };
         Ok(self)
     }
 }
 
-pub(super) fn validate_source_root_id(raw: &str) -> Result<&str, ConnectError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('/')
-        || trimmed.contains('\\')
-        || trimmed.split('/').any(|part| matches!(part, "." | ".."))
-        || (trimmed.len() >= 2
-            && trimmed.as_bytes()[0].is_ascii_alphabetic()
-            && trimmed.as_bytes()[1] == b':')
-    {
-        return Err(ConnectError::invalid_argument("invalid source root id"));
-    }
-    nonempty(trimmed, MAX_SOURCE_ROOT_ID_BYTES, "source root id")?;
-    Ok(trimmed)
+struct AuthorIdentitySnapshot {
+    title: Option<String>,
+    source_url: Option<String>,
+    ext: Option<Map<String, Value>>,
 }
 
-pub(super) fn normalize_local_source_rel_path(
-    raw: &str,
-) -> Result<NormalizedSourcePath, ConnectError> {
-    if raw.starts_with('/')
-        || (raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':')
-    {
-        return Err(ConnectError::invalid_argument(
-            "source relative path must not be an absolute host path",
-        ));
-    }
-    normalize_source_rel_path(raw)
-}
+fn validate_and_dedup_authors(authors: &mut Vec<PublicAuthor>) -> Result<(), ConnectError> {
+    let mut canonical_by_key: BTreeMap<String, AuthorIdentitySnapshot> = BTreeMap::new();
+    let mut seen_key_role: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    let mut deduped = Vec::with_capacity(authors.len());
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct NormalizedSourcePath {
-    pub rel_path: String,
-    pub parent_dir: String,
-    pub leaf: String,
-    pub dir_components: Vec<String>,
-}
-
-pub(super) fn normalize_source_rel_path(raw: &str) -> Result<NormalizedSourcePath, ConnectError> {
-    if raw.contains('\0') || raw.contains('\\') {
-        return Err(ConnectError::invalid_argument(
-            "invalid source relative path",
-        ));
-    }
-    let segments: Vec<&str> = raw.split('/').filter(|part| !part.is_empty()).collect();
-    if segments.is_empty() || segments.len() > MAX_SOURCE_REL_PATH_DEPTH {
-        return Err(ConnectError::invalid_argument(
-            "invalid source relative path",
-        ));
-    }
-    for segment in &segments {
-        if matches!(*segment, "." | "..")
-            || segment.trim().is_empty()
-            || segment.len() > MAX_ITEM_TITLE_BYTES
-        {
-            return Err(ConnectError::invalid_argument(
-                "invalid source relative path",
-            ));
+    for mut author in std::mem::take(authors) {
+        let ext_key = author.external_id.key()?;
+        if let Some(title) = &author.title {
+            nonempty(title, MAX_ITEM_TITLE_BYTES, "author title")?;
+            facts::validate_public_text(title, "author title")?;
+        }
+        if let Some(role) = &author.role {
+            nonempty(role, 128, "author role")?;
+            facts::validate_public_text(role, "author role")?;
+        }
+        author.aliases.sort_unstable();
+        author.aliases.dedup();
+        for alias in &author.aliases {
+            nonempty(alias, MAX_ITEM_TITLE_BYTES, "author alias")?;
+            facts::validate_public_text(alias, "author alias")?;
+        }
+        if let Some(url) = &author.source_url {
+            facts::validate_public_url(url, "author source url")?;
+        }
+        if let Some(ext) = &author.ext {
+            facts::validate_ext(ext)?;
+        }
+        if let Some(prev) = canonical_by_key.get(&ext_key) {
+            if (author.title.is_some() && prev.title.is_some() && author.title != prev.title)
+                || (author.source_url.is_some()
+                    && prev.source_url.is_some()
+                    && author.source_url != prev.source_url)
+                || (author.ext.is_some() && prev.ext.is_some() && author.ext != prev.ext)
+            {
+                return Err(ConnectError::invalid_argument(
+                    "conflicting duplicate author entries in publication metadata",
+                ));
+            }
+        } else {
+            canonical_by_key.insert(
+                ext_key.clone(),
+                AuthorIdentitySnapshot {
+                    title: author.title.clone(),
+                    source_url: author.source_url.clone(),
+                    ext: author.ext.clone(),
+                },
+            );
+        }
+        if seen_key_role.insert((ext_key, author.role.clone())) {
+            deduped.push(author);
         }
     }
-    let rel_path = segments.join("/");
-    if rel_path.len() > MAX_SOURCE_REL_PATH_BYTES {
-        return Err(ConnectError::invalid_argument(
-            "invalid source relative path",
-        ));
+    *authors = deduped;
+    Ok(())
+}
+
+fn validate_media(media: &mut PublicMedia) -> Result<(), ConnectError> {
+    media.external_id.key()?;
+    nonempty(&media.name, MAX_ITEM_TITLE_BYTES, "media filename")?;
+    if media.name.contains(['/', '\\']) || matches!(media.name.as_str(), "." | "..") {
+        return Err(ConnectError::invalid_argument("invalid media filename"));
     }
-    let parent_dir = super::normalize::source_parent_dir(&rel_path);
-    let dir_components = super::normalize::source_directory_components(&rel_path);
-    let leaf = (*segments.last().unwrap_or(&"")).to_owned();
-    Ok(NormalizedSourcePath {
-        rel_path,
-        parent_dir,
-        leaf,
-        dir_components,
-    })
+    facts::validate_public_text(&media.name, "media filename")?;
+    if let Some(mime) = &mut media.mime {
+        *mime = normalize_mime(mime)
+            .ok_or_else(|| ConnectError::invalid_argument("invalid media MIME type"))?;
+    }
+    if media.page_ordinal.is_some_and(|page| page <= 0) {
+        return Err(ConnectError::invalid_argument("invalid media page ordinal"));
+    }
+    if let Some(collection) = &media.collection {
+        nonempty(collection, MAX_ITEM_TITLE_BYTES, "media collection")?;
+        facts::validate_public_text(collection, "media collection")?;
+    }
+    if let Some(variant) = &media.variant_key {
+        nonempty(variant, 128, "media variant key")?;
+        if variant != variant.trim() || variant.chars().any(char::is_control) {
+            return Err(ConnectError::invalid_argument("invalid media variant key"));
+        }
+    }
+    for (value, label) in [
+        (media.width, "media width"),
+        (media.height, "media height"),
+        (media.duration_ms, "media duration"),
+    ] {
+        if value.is_some_and(|n| n < 0) {
+            return Err(ConnectError::invalid_argument(format!("invalid {label}")));
+        }
+    }
+    if let Some(url) = &media.source_url {
+        facts::validate_public_url(url, "media source url")?;
+    }
+    if let Some(host) = &media.source_host {
+        nonempty(host, 255, "media source host")?;
+        facts::validate_public_text(host, "media source host")?;
+    }
+    if let Some(ext) = &media.ext {
+        facts::validate_ext(ext)?;
+    }
+    let has_path = media.normalized_source_path()?.is_some();
+    media.source_root_id()?;
+    match &mut media.location_mode {
+        SourceLocationMode::Observe => {}
+        SourceLocationMode::ExplicitMove {
+            prior_root_id,
+            prior_rel_path,
+            prior_binding_edge_id,
+        } => {
+            if !has_path {
+                return Err(ConnectError::invalid_argument(
+                    "explicit move requires a target source_rel_path",
+                ));
+            }
+            if let Some(root) = prior_root_id.as_deref() {
+                validate_source_root_id(root)?;
+            }
+            *prior_rel_path = normalize_source_rel_path(prior_rel_path)?.rel_path;
+            if let Some(edge_id) = prior_binding_edge_id.as_deref() {
+                nonempty(edge_id, 128, "prior binding edge id")?;
+            }
+        }
+        SourceLocationMode::CompleteScan {
+            additional_rel_paths,
+        } => {
+            if !has_path {
+                return Err(ConnectError::invalid_argument(
+                    "complete scan requires a primary source_rel_path",
+                ));
+            }
+            for path in additional_rel_paths.iter_mut() {
+                *path = normalize_source_rel_path(path)?.rel_path;
+            }
+            additional_rel_paths.sort();
+            additional_rel_paths.dedup();
+        }
+    }
+    Ok(())
+}
+
+fn validate_and_dedup_tags(tags: &mut Vec<PublicTag>) -> Result<(), ConnectError> {
+    let mut by_key: BTreeMap<String, PublicTag> = BTreeMap::new();
+    for mut tag in std::mem::take(tags) {
+        nonempty(&tag.name, MAX_ITEM_TITLE_BYTES, "public tag")?;
+        facts::validate_public_text(&tag.name, "public tag")?;
+        if let Some(ns) = &tag.namespace {
+            if ns.len() > 1024 || ns.contains('\0') {
+                return Err(ConnectError::invalid_argument(
+                    "invalid public tag namespace",
+                ));
+            }
+            facts::validate_public_text(ns, "public tag namespace")?;
+        }
+        if let Some(key) = &tag.key {
+            nonempty(key, 2048, "public tag key")?;
+            facts::validate_public_text(key, "public tag key")?;
+        }
+        if let Some(translated) = &tag.translated_name {
+            nonempty(
+                translated,
+                MAX_ITEM_TITLE_BYTES,
+                "public tag translated name",
+            )?;
+            facts::validate_public_text(translated, "public tag translated name")?;
+        }
+        tag.aliases.sort_unstable();
+        tag.aliases.dedup();
+        for alias in &tag.aliases {
+            nonempty(alias, MAX_ITEM_TITLE_BYTES, "public tag alias")?;
+            facts::validate_public_text(alias, "public tag alias")?;
+        }
+        if let Some(ext) = &tag.ext {
+            facts::validate_ext(ext)?;
+        }
+        let canonical = tag.canonical_value();
+        if let Some(existing) = by_key.get(&canonical) {
+            if existing != &tag {
+                return Err(ConnectError::invalid_argument(
+                    "conflicting duplicate tag entries in publication metadata",
+                ));
+            }
+        } else {
+            by_key.insert(canonical, tag);
+        }
+    }
+    *tags = by_key.into_values().collect();
+    Ok(())
 }
 
 impl PublicMedia {
@@ -726,23 +1164,70 @@ impl PublicMedia {
     }
 }
 
-pub(super) fn publication_location_external_id(
-    artifact_external_id: &ExternalId,
-    root_id: &str,
-) -> ExternalId {
-    ExternalId {
-        namespace: PUBLICATION_LOCATION_NAMESPACE.into(),
-        value: format!("location:{root_id}:{}", artifact_external_id.value),
-    }
-}
-
 fn uses_file_identity(provider: &str, public_metadata: &[u8]) -> bool {
     provider == LOCAL_IMPORT_PROVIDER || public_metadata.is_empty()
 }
 
 impl PublicMetadata {
-    fn member_external_id(&self, provider: &str) -> Result<ExternalId, ConnectError> {
-        member_external_id(provider, &self.work.external_id, &self.media.external_id)
+    fn effective_account_scope(
+        &self,
+        provider: &str,
+        explicit_scope: &AccountScope,
+    ) -> Result<AccountScope, ConnectError> {
+        explicit_scope.validate()?;
+        let envelope_scope = AccountScope::from_optional(self.account_scope.as_deref())?;
+        let (_, work_scope) =
+            identity::resolve_namespace_account_scope(provider, &self.work.external_id.namespace)?;
+        let media_scope = match &self.media {
+            Some(media) => {
+                identity::resolve_namespace_account_scope(provider, &media.external_id.namespace)?.1
+            }
+            None => AccountScope::Shared,
+        };
+        let mut chosen: Option<&str> = None;
+        for scope in [explicit_scope, &envelope_scope, &work_scope, &media_scope] {
+            if let AccountScope::Account(val) = scope {
+                if let Some(prev) = chosen
+                    && prev != val
+                {
+                    return Err(ConnectError::invalid_argument(
+                        "conflicting account scopes across publication metadata and context",
+                    ));
+                }
+                chosen = Some(val.as_str());
+            }
+        }
+        let resolved = match chosen {
+            Some(val) => AccountScope::Account(val.to_owned()),
+            None => AccountScope::Shared,
+        };
+        if let Some(mode) = self.scope_mode {
+            resolved.validate_for_mode(mode)?;
+        }
+        Ok(resolved)
+    }
+
+    fn member_identity(
+        &self,
+        provider: &str,
+        explicit_scope: &AccountScope,
+    ) -> Result<Option<MemberIdentity>, ConnectError> {
+        let Some(media) = &self.media else {
+            return Ok(None);
+        };
+        let scope = self.effective_account_scope(provider, explicit_scope)?;
+        Ok(Some(match &self.member_class {
+            MetadataMemberClass::Platform => MemberIdentity::platform(
+                provider,
+                scope,
+                self.work.external_id.clone(),
+                media.external_id.clone(),
+            ),
+            MetadataMemberClass::SingleFileTarget { target } => {
+                MemberIdentity::single_file_target(provider, scope, target.clone())
+            }
+            MetadataMemberClass::Local(local) => MemberIdentity::local(local.clone()),
+        }))
     }
 }
 
@@ -751,19 +1236,6 @@ fn file_external_id(provider: &str, target: &str) -> ExternalId {
         namespace: provider.into(),
         value: blake3::hash(target.as_bytes()).to_hex().to_string(),
     }
-}
-
-fn member_external_id(
-    provider: &str,
-    work: &ExternalId,
-    media: &ExternalId,
-) -> Result<ExternalId, ConnectError> {
-    let identity = serde_json::to_vec(&(provider, work, media))
-        .map_err(|_| ConnectError::internal("invalid publication member identity"))?;
-    Ok(ExternalId {
-        namespace: PUBLICATION_MEMBER_NAMESPACE.into(),
-        value: blake3::hash(&identity).to_hex().to_string(),
-    })
 }
 
 fn kind_from_extension(name: &str) -> MediaKind {
@@ -952,6 +1424,18 @@ fn update_properties(
     Ok(())
 }
 
+fn resolve_provider_pair(
+    provider: &str,
+    view_source: Option<&str>,
+) -> Result<(String, bool), ConnectError> {
+    let source_provider = match view_source {
+        Some(view_id) => canonical_provider_slug(view_id)?,
+        None => canonical_provider_slug(provider)?,
+    };
+    let record_publication_provider = view_source.is_some() || source_provider != provider;
+    Ok((source_provider, record_publication_provider))
+}
+
 impl Catalog<'_> {
     /// Apply the allowlisted JSON envelope to the live File UUID from the
     /// publication receipt. Initialize the catalog before processing a job.
@@ -973,6 +1457,102 @@ impl Catalog<'_> {
             &public,
         )
         .await
+    }
+
+    /// Project a zero-media work envelope (Work + optional `work_body` +
+    /// authors + tags without any File or Artifact). Returns the canonical Work ID.
+    pub async fn project_work_publication(
+        &self,
+        provider: &str,
+        public_metadata: &[u8],
+    ) -> Result<String, ConnectError> {
+        let public = PublicationMetadata::parse(public_metadata)?;
+        self.project_work_metadata(provider, None, None, &public)
+            .await
+    }
+
+    /// Project an already-parsed zero-media work envelope with optimistic single retry.
+    pub async fn project_work_metadata(
+        &self,
+        provider: &str,
+        view: Option<&ProviderViewSpec>,
+        account_scope: Option<&str>,
+        public: &PublicationMetadata,
+    ) -> Result<String, ConnectError> {
+        let version = self.library.state().await?.applied_version;
+        let result = self
+            .project_work_metadata_at(provider, view, account_scope, public, version.clone())
+            .await;
+        if let Err(error) = &result
+            && error.code == ErrorCode::Aborted
+        {
+            let current = self.library.state().await?.applied_version;
+            if current != version {
+                return self
+                    .project_work_metadata_at(provider, view, account_scope, public, current)
+                    .await;
+            }
+        }
+        result
+    }
+
+    /// Project a zero-media work envelope against an observed catalog version.
+    pub async fn project_work_metadata_at(
+        &self,
+        provider: &str,
+        view: Option<&ProviderViewSpec>,
+        account_scope: Option<&str>,
+        public: &PublicationMetadata,
+        version: ItemVersion,
+    ) -> Result<String, ConnectError> {
+        nonempty(provider, 1024, "publication provider")?;
+        if public.has_media() {
+            return Err(ConnectError::invalid_argument(
+                "publication with media requires a PublishedFile; use project_metadata",
+            ));
+        }
+        let (work_ref, mutations) = self
+            .work_publication_mutations(provider, view, account_scope, public, None)
+            .await?;
+        let mut created_work_body = None;
+        let mut created_work_id = None;
+        let post_apply_version = if mutations.is_empty() {
+            if self.library.state().await?.applied_version != version {
+                return Err(ConnectError::aborted(
+                    "catalog changed while reading the work publication",
+                ));
+            }
+            version
+        } else {
+            let payload = serde_json::to_vec(&(&version, &mutations))
+                .map_err(|_| ConnectError::internal("invalid work publication command"))?;
+            let command = format!("trove:catalog:work-publication:{}", blake3::hash(&payload));
+            let result = self
+                .library
+                .apply(command, Some(version), mutations)
+                .await?;
+            if !result.receipt.applied || !result.receipt.durable {
+                return Err(ConnectError::failed_precondition(
+                    "work publication was not applied",
+                ));
+            }
+            created_work_body = result.created_items.get(WORK_BODY_TEMP_ID).cloned();
+            created_work_id = result.created_items.get("work").cloned();
+            result.state.applied_version
+        };
+        let work_id = match work_ref {
+            ItemRef::Id(id) => id,
+            ItemRef::Temp(_) => created_work_id
+                .ok_or_else(|| ConnectError::internal("missing created work item"))?,
+        };
+        self.finalize_publication_body(
+            public,
+            Some(&work_id),
+            created_work_body.as_deref(),
+            &post_apply_version,
+        )
+        .await?;
+        Ok(work_id)
     }
 
     /// Apply an already parsed envelope. Errors here can depend on live Catalog or storage state.
@@ -1062,6 +1642,7 @@ impl Catalog<'_> {
         let Some(body_text) = metadata.0.work.body_document() else {
             return Ok(());
         };
+        facts::validate_public_text(body_text, "work body")?;
         if self.library.state().await?.applied_version != *expected_graph_version {
             return Err(ConnectError::aborted(
                 "catalog changed before finalizing publication work body",
@@ -1135,9 +1716,10 @@ impl Catalog<'_> {
         text: &str,
         format: Option<&str>,
     ) -> Result<Option<String>, ConnectError> {
-        if text.contains('\0') || text.len() > MAX_ITEM_BODY_BYTES {
+        if text.len() > MAX_ITEM_BODY_BYTES {
             return Err(ConnectError::invalid_argument("invalid work body text"));
         }
+        facts::validate_public_text(text, "work body")?;
         if let Some(format) = format {
             nonempty(format, 32, "work body format")?;
         }
@@ -1296,6 +1878,7 @@ impl Catalog<'_> {
         text: &str,
         expected_body_version: Option<&ItemVersion>,
     ) -> Result<(), ConnectError> {
+        facts::validate_public_text(text, "work body")?;
         let key = ItemBodyKey {
             space: self.library.space(),
             item_id: body_item_id.to_owned(),
@@ -1324,6 +1907,44 @@ impl Catalog<'_> {
         Ok(())
     }
 
+    /// Plan graph mutations for a zero-media work publication (Work + optional
+    /// `trove:work_body` + multi-author + structured tags, without any File/Artifact).
+    pub async fn work_publication_mutations(
+        &self,
+        provider: &str,
+        view: Option<&ProviderViewSpec>,
+        account_scope: Option<&str>,
+        metadata: &PublicationMetadata,
+        retained_work: Option<&Item>,
+    ) -> Result<(ItemRef, Vec<ItemMutation>), ConnectError> {
+        if metadata.has_media() {
+            return Err(ConnectError::invalid_argument(
+                "work_publication_mutations does not accept media envelopes",
+            ));
+        }
+        let explicit_scope = AccountScope::from_optional(account_scope)?;
+        let effective_scope = metadata.effective_account_scope(provider, &explicit_scope)?;
+        metadata.validate_namespaces(provider, &effective_scope)?;
+        let view_source = view.map(|spec| spec.id.as_str()).or_else(|| {
+            (provider == LOCAL_IMPORT_PROVIDER).then_some(identity::LOCAL_PROVIDER_SLUG)
+        });
+        let (source_provider, record_pub_provider) = resolve_provider_pair(provider, view_source)?;
+        let mut mutations = Vec::new();
+        let work = self
+            .plan_work_authors_and_tags(
+                provider,
+                &source_provider,
+                record_pub_provider,
+                view,
+                &effective_scope,
+                &metadata.0,
+                retained_work,
+                &mut mutations,
+            )
+            .await?;
+        Ok((work, mutations))
+    }
+
     /// Plan a publication against an observed version. The library authority
     /// can identify a Work retained by one of its own member deletions.
     pub async fn publication_mutations(
@@ -1333,7 +1954,34 @@ impl Catalog<'_> {
         metadata: &PublicationMetadata,
         retained_work: Option<&Item>,
     ) -> Result<Vec<ItemMutation>, ConnectError> {
+        self.publication_mutations_with_file_transfers(
+            provider,
+            publication,
+            metadata,
+            retained_work,
+            &BTreeSet::new(),
+        )
+        .await
+    }
+
+    pub(super) async fn publication_mutations_with_file_transfers(
+        &self,
+        provider: &str,
+        publication: PublishedFile<'_>,
+        metadata: &PublicationMetadata,
+        retained_work: Option<&Item>,
+        allowed_transfer_file_keys: &BTreeSet<String>,
+    ) -> Result<Vec<ItemMutation>, ConnectError> {
         let public = &metadata.0;
+        let Some(media) = &public.media else {
+            return Err(ConnectError::invalid_argument(
+                "zero-media publication cannot bind a File item; use project_work_metadata",
+            ));
+        };
+        let explicit_scope = AccountScope::from_optional(publication.account_scope)?;
+        let effective_scope = metadata.effective_account_scope(provider, &explicit_scope)?;
+        metadata.validate_namespaces(provider, &effective_scope)?;
+
         let file = self.library.get(publication.item_id.into()).await?;
         if !file.summary.alive || file.summary.kind != ItemContentKind::File {
             return Err(ConnectError::invalid_argument(
@@ -1343,44 +1991,103 @@ impl Catalog<'_> {
         if publication.file.is_some() && file.summary.file.as_ref() != publication.file {
             return Err(ConnectError::aborted("published File version has changed"));
         }
-        let source_provider = publication.view_source(provider).unwrap_or(provider);
+
+        let (source_provider, record_pub_provider) =
+            resolve_provider_pair(provider, publication.view_source(provider))?;
         let mut mutations = Vec::new();
-        let author = if let Some(author) = &public.author {
-            let mut author_props =
-                ItemProperties::from([(facts::SOURCE_PROVIDER.into(), source_provider.into())]);
-            if publication.view_source(provider).is_some() {
-                author_props.insert(PUBLICATION_PROVIDER.into(), provider.into());
-            }
-            if !author.aliases.is_empty() {
-                author_props.insert(
-                    facts::ALIASES_PROPERTY.into(),
-                    serde_json::json!(author.aliases),
-                );
-            }
-            if let Some(url) = &author.source_url {
-                author_props.insert(facts::SOURCE_URL.into(), url.clone().into());
-            }
-            if let Some(ext) = &author.ext
-                && !ext.is_empty()
-            {
-                author_props.insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
-            }
-            Some(
-                self.publication_record(
-                    "author".into(),
-                    PUBLIC_IDENTITY_TYPE,
-                    &author.external_id,
-                    author.title.as_deref(),
-                    author_props,
-                    &mut mutations,
-                )
-                .await?,
+        let work = self
+            .plan_work_authors_and_tags(
+                provider,
+                &source_provider,
+                record_pub_provider,
+                publication.view,
+                &effective_scope,
+                public,
+                retained_work,
+                &mut mutations,
             )
-        } else {
-            None
-        };
+            .await?;
+
+        self.publication_member(
+            provider,
+            &source_provider,
+            record_pub_provider,
+            &effective_scope,
+            publication,
+            public,
+            media,
+            &work,
+            &file,
+            allowed_transfer_file_keys,
+            &mut mutations,
+        )
+        .await?;
+
+        Ok(mutations)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_work_authors_and_tags(
+        &self,
+        provider: &str,
+        source_provider: &str,
+        record_pub_provider: bool,
+        view: Option<&ProviderViewSpec>,
+        effective_scope: &AccountScope,
+        public: &PublicMetadata,
+        retained_work: Option<&Item>,
+        mutations: &mut Vec<ItemMutation>,
+    ) -> Result<ItemRef, ConnectError> {
+        let mut author_refs: BTreeMap<String, ItemRef> = BTreeMap::new();
+        let mut author_edges: Vec<(ItemRef, String)> = Vec::new();
+        for (idx, author) in public.authors.iter().enumerate() {
+            let ext_key = author.external_id.key()?;
+            let author_ref = if let Some(existing) = author_refs.get(&ext_key) {
+                existing.clone()
+            } else {
+                let mut author_props =
+                    ItemProperties::from([(facts::SOURCE_PROVIDER.into(), source_provider.into())]);
+                if record_pub_provider {
+                    author_props.insert(PUBLICATION_PROVIDER.into(), provider.into());
+                }
+                if !author.aliases.is_empty() {
+                    author_props.insert(
+                        facts::ALIASES_PROPERTY.into(),
+                        serde_json::json!(author.aliases),
+                    );
+                }
+                if let Some(url) = &author.source_url {
+                    author_props.insert(facts::SOURCE_URL.into(), url.clone().into());
+                }
+                if let Some(ext) = &author.ext
+                    && !ext.is_empty()
+                {
+                    author_props.insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
+                }
+                let item_ref = self
+                    .publication_record(
+                        format!("author-{idx}"),
+                        PUBLIC_IDENTITY_TYPE,
+                        &author.external_id,
+                        author.title.as_deref(),
+                        author_props,
+                        mutations,
+                    )
+                    .await?;
+                author_refs.insert(ext_key, item_ref.clone());
+                item_ref
+            };
+            let role = author
+                .role
+                .as_deref()
+                .or_else(|| view.map(ProviderViewSpec::effective_creator_role))
+                .unwrap_or("author")
+                .to_owned();
+            author_edges.push((author_ref, role));
+        }
+
         let mut work_properties = public.work.properties(source_provider)?;
-        if publication.view_source(provider).is_some() {
+        if record_pub_provider {
             work_properties.insert(PUBLICATION_PROVIDER.into(), provider.into());
         }
         let work = if let Some(item) = retained_work {
@@ -1401,7 +2108,7 @@ impl Catalog<'_> {
                 WORK_TYPE,
                 Some(&public.work.title),
                 work_properties,
-                &mut mutations,
+                mutations,
             )?
         } else {
             self.publication_record(
@@ -1410,10 +2117,11 @@ impl Catalog<'_> {
                 &public.work.external_id,
                 Some(&public.work.title),
                 work_properties,
-                &mut mutations,
+                mutations,
             )
             .await?
         };
+
         if public.work.body_document().is_some() {
             let existing_body = match &work {
                 ItemRef::Id(work_id) => self.find_work_body(work_id).await?,
@@ -1447,7 +2155,7 @@ impl Catalog<'_> {
                         &ItemRef::Temp(WORK_BODY_TEMP_ID.into()),
                         provider,
                         EdgePresentation::Plain,
-                        &mut mutations,
+                        mutations,
                     )
                     .await?;
                 }
@@ -1461,56 +2169,58 @@ impl Catalog<'_> {
                 item: ItemRef::Id(body.summary.id),
             });
         }
-        if let Some(author_ref) = author {
-            let role = public
-                .author
-                .as_ref()
-                .and_then(|author| author.role.as_deref())
-                .or_else(|| {
-                    publication
-                        .view
-                        .map(ProviderViewSpec::effective_creator_role)
-                })
-                .unwrap_or("author");
+
+        for (author_ref, role) in &author_edges {
             self.publication_edge(
                 AUTHORED_RELATION,
-                &author_ref,
+                author_ref,
                 &work,
                 provider,
                 EdgePresentation::CreatorRole(role),
-                &mut mutations,
+                mutations,
             )
             .await?;
         }
-        self.publication_edge(
-            WORK_FILE_RELATION,
-            &work,
-            &ItemRef::Id(publication.item_id.into()),
-            provider,
-            EdgePresentation::InitialFilename(&public.media.name),
-            &mut mutations,
-        )
-        .await?;
-        self.publication_member(provider, publication, public, &work, &file, &mut mutations)
-            .await?;
+
+        let tag_namespace = match effective_scope {
+            AccountScope::Shared => provider.to_owned(),
+            AccountScope::Account(acct) => format!("{provider}:{acct}"),
+        };
         for (index, tag) in public.tags.iter().enumerate() {
             let external_id = ExternalId {
-                namespace: provider.into(),
-                value: tag.clone(),
+                namespace: tag_namespace.clone(),
+                value: tag.canonical_value(),
             };
             let mut tag_props =
                 ItemProperties::from([(facts::SOURCE_PROVIDER.into(), source_provider.into())]);
-            if publication.view_source(provider).is_some() {
+            if record_pub_provider {
                 tag_props.insert(PUBLICATION_PROVIDER.into(), provider.into());
+            }
+            if tag.structured || tag.namespace.is_some() {
+                let provider_tag = facts::ProviderTagIdentity {
+                    provider: source_provider.to_owned(),
+                    namespace: tag.namespace.clone().unwrap_or_default(),
+                    normalized_name: tag.name.clone(),
+                };
+                tag_props.insert(facts::PROVIDER_TAG_KEY.into(), provider_tag.key()?.into());
+            }
+            let aliases = tag.effective_aliases();
+            if !aliases.is_empty() {
+                tag_props.insert(facts::ALIASES_PROPERTY.into(), serde_json::json!(aliases));
+            }
+            if let Some(ext) = &tag.ext
+                && !ext.is_empty()
+            {
+                tag_props.insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
             }
             let target = self
                 .publication_record(
                     format!("tag-{index}"),
                     TAG_TYPE,
                     &external_id,
-                    Some(tag),
+                    Some(&tag.name),
                     tag_props,
-                    &mut mutations,
+                    mutations,
                 )
                 .await?;
             self.publication_edge(
@@ -1519,11 +2229,12 @@ impl Catalog<'_> {
                 &target,
                 provider,
                 EdgePresentation::Plain,
-                &mut mutations,
+                mutations,
             )
             .await?;
         }
-        Ok(mutations)
+
+        Ok(work)
     }
 
     async fn publication_record(
@@ -1589,10 +2300,9 @@ impl Catalog<'_> {
         presentation: EdgePresentation<'_>,
         mutations: &mut Vec<ItemMutation>,
     ) -> Result<(), ConnectError> {
-        let (name, role) = match presentation {
-            EdgePresentation::Plain => (None, None),
-            EdgePresentation::InitialFilename(name) => (Some(name), None),
-            EdgePresentation::CreatorRole(role) => (None, Some(role)),
+        let role = match presentation {
+            EdgePresentation::Plain => None,
+            EdgePresentation::CreatorRole(role) => Some(role),
         };
         if let (ItemRef::Id(parent_id), ItemRef::Id(child_id)) = (parent, child) {
             let mut properties = vec![equal(SOURCE_PROPERTY, ItemScalar::String(provider.into()))];
@@ -1629,8 +2339,6 @@ impl Catalog<'_> {
                 .await?;
             match page.entries.as_slice() {
                 [] => {}
-                // Work to File is a content association. Exact file names can
-                // differ between this Work's members bound to the same File.
                 [_] => return Ok(()),
                 _ => {
                     return Err(ConnectError::failed_precondition(
@@ -1640,7 +2348,7 @@ impl Catalog<'_> {
             }
         }
         let temp = format!("edge-{}", mutations.len());
-        let mut mutation = assertion_mutation(
+        let mutation = assertion_mutation(
             temp,
             relation.into(),
             parent.clone(),
@@ -1652,9 +2360,6 @@ impl Catalog<'_> {
                 properties: Default::default(),
             },
         )?;
-        if let (Some(filename), ItemMutation::Link { name, .. }) = (name, &mut mutation) {
-            *name = filename.into();
-        }
         mutations.push(mutation);
         Ok(())
     }
@@ -1785,7 +2490,7 @@ mod tests {
             "http://example.org/posts/2026/sample",
             "https://example.org/series/12?key=public-lookup",
         ] {
-            validate_public_source_url(valid, "source url")
+            facts::validate_public_url(valid, "source url")
                 .unwrap_or_else(|err| panic!("expected canonical URL {valid} to pass, got {err}"));
         }
         for rejected in [
@@ -1808,9 +2513,10 @@ mod tests {
             "https://cdn.example.org/v.mp4?e=1700000000&key=deadbeef",
             "https://cdn.example.org/~hmac=abcdef/v.mp4",
             "https://cdn.example.org/hdnea=exp=123~hmac=abc/v.mp4",
+            "https://cdn.example.org/key=abc/data=203.0.113.42/v.mp4",
             "https://example.org/view#access_token=secret",
         ] {
-            let err = validate_public_source_url(rejected, "source url").unwrap_err();
+            let err = facts::validate_public_url(rejected, "source url").unwrap_err();
             assert_eq!(
                 err.code,
                 ErrorCode::InvalidArgument,

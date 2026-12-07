@@ -16,7 +16,7 @@ async fn native_location_tree_fixture() {
     let preferred_file = ItemMutation::Create {
         temp_id: "preferred-file".into(),
         kind: ItemContentKind::File,
-        types: Vec::new(),
+        types: vec![FILE_TYPE.into()],
         title: "preferred.jpg".into(),
         properties: ItemProperties::new(),
         file: Some(ItemFile {
@@ -28,7 +28,7 @@ async fn native_location_tree_fixture() {
     let secondary_file = ItemMutation::Create {
         temp_id: "secondary-file".into(),
         kind: ItemContentKind::File,
-        types: Vec::new(),
+        types: vec![FILE_TYPE.into()],
         title: "resized.webp".into(),
         properties: ItemProperties::new(),
         file: Some(ItemFile {
@@ -920,7 +920,7 @@ async fn location_tree_pagination_fixture() {
     let file = ItemMutation::Create {
         temp_id: "file".into(),
         kind: ItemContentKind::File,
-        types: Vec::new(),
+        types: vec![FILE_TYPE.into()],
         title: "sample.jpg".into(),
         properties: ItemProperties::new(),
         file: Some(ItemFile {
@@ -1088,7 +1088,7 @@ async fn source_tree_mixed_work_fixture() {
                 ItemMutation::Create {
                     temp_id: "file-loc".into(),
                     kind: ItemContentKind::File,
-                    types: Vec::new(),
+                    types: vec![FILE_TYPE.into()],
                     title: "located.mp4".into(),
                     properties: ItemProperties::new(),
                     file: Some(ItemFile {
@@ -1100,7 +1100,7 @@ async fn source_tree_mixed_work_fixture() {
                 ItemMutation::Create {
                     temp_id: "file-unloc".into(),
                     kind: ItemContentKind::File,
-                    types: Vec::new(),
+                    types: vec![FILE_TYPE.into()],
                     title: "unlocated.mp4".into(),
                     properties: ItemProperties::new(),
                     file: Some(ItemFile {
@@ -1335,7 +1335,7 @@ async fn work_file_leaf_lookup_fixture() {
                 ItemMutation::Create {
                     temp_id: "file".into(),
                     kind: ItemContentKind::File,
-                    types: Vec::new(),
+                    types: vec![FILE_TYPE.into()],
                     title: "raw.mp4".into(),
                     properties: ItemProperties::new(),
                     file: Some(ItemFile {
