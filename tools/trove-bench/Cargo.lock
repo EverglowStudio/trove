@@ -4259,6 +4259,7 @@ dependencies = [
  "bytes",
  "clap",
  "futures",
+ "nix",
  "rusqlite",
  "sea-orm",
  "serde",

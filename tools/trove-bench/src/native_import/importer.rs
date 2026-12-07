@@ -4,7 +4,11 @@ use super::{
         ArtifactRow, AuthorRow, BoxError, Bundle, CollectionRow, EdgeRow, FileRow,
         SourceLocationRow, TagRow, WorkRow,
     },
-    progress::{ProgressEmitter, write_json_atomic},
+    progress::{
+        ProgressEmitter, collect_optional_outputs, collect_optional_paths,
+        validate_output_paths_disjoint, write_json_atomic,
+    },
+    snapshot::is_valid_cas_hash,
     state::ImportState,
     views::{SavedDailyView, save_daily_views},
 };
@@ -1086,7 +1090,7 @@ fn build_source_location_mutations(
 }
 
 fn find_cas_source_file(roots: &[PathBuf], blake3_hex: &str) -> Option<PathBuf> {
-    if blake3_hex.len() < 4 {
+    if !is_valid_cas_hash(blake3_hex) {
         return None;
     }
     let p1 = &blake3_hex[0..2];
@@ -1408,9 +1412,36 @@ pub async fn run(args: ImportArgs) -> Result<ImportReport, BoxError> {
 async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     let total_start = Instant::now();
     let open_start = Instant::now();
+
+    // Validate output paths cannot collide with bundle, target SQLite, state DB, CAS roots, or each other.
+    let outputs = collect_optional_outputs(&[
+        ("--json-report", args.json_report.as_deref()),
+        ("--progress-file", args.progress_file.as_deref()),
+    ]);
+    let effective_state_db = match args.state_db.as_deref() {
+        Some(p) if p.to_str() == Some(":memory:") => None,
+        Some(p) => Some(p.to_path_buf()),
+        None => Some(default_state_db_path(&args.bundle)),
+    };
+    let protected_files = collect_optional_paths(&[
+        ("--bundle", Some(args.bundle.as_path())),
+        ("--target-sqlite", args.target.target_sqlite.as_deref()),
+        ("--state-db", effective_state_db.as_deref()),
+    ]);
+    let mut protected_dirs =
+        collect_optional_paths(&[("--cas-target-root", args.cas_target_root.as_deref())]);
+    for root in &args.cas_source_roots {
+        protected_dirs.push(("--cas-source-root", root.as_path()));
+    }
+    validate_output_paths_disjoint(&outputs, &protected_files, &protected_dirs)?;
+
     let progress = ProgressEmitter::new(
         args.progress_file.clone(),
         args.target.target_sqlite.clone(),
+    );
+    let _liveness = progress.start_liveness_heartbeat(
+        std::time::Duration::from_millis(500),
+        std::time::Duration::from_secs(2),
     );
     progress.emit_transition("open_and_schema", None, 0, 0, Some("migrating"));
 
@@ -1520,7 +1551,13 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     let max_cmd_bytes = MAX_ITEM_COMMAND_BYTES * 3 / 4;
 
     // 1. authors (ORDER BY source_provider, external_val, id)
-    progress.emit_transition("authors", None, apply.items_applied, apply.batches_applied as u64, None);
+    progress.emit_transition(
+        "authors",
+        None,
+        apply.items_applied,
+        apply.batches_applied as u64,
+        None,
+    );
     let phase_start = Instant::now();
     let authors = bundle.authors().await?;
     Box::pin(import_authors(
@@ -1535,7 +1572,13 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     timings.authors_ms = elapsed_ms(phase_start);
 
     // 2. collections (ORDER BY source_provider, external_val, id)
-    progress.emit_transition("collections", None, apply.items_applied, apply.batches_applied as u64, None);
+    progress.emit_transition(
+        "collections",
+        None,
+        apply.items_applied,
+        apply.batches_applied as u64,
+        None,
+    );
     let phase_start = Instant::now();
     let collections = bundle.collections().await?;
     Box::pin(import_collections(
@@ -1550,7 +1593,13 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     timings.collections_ms = elapsed_ms(phase_start);
 
     // 3. tags (ORDER BY source_provider, external_val, id)
-    progress.emit_transition("tags", None, apply.items_applied, apply.batches_applied as u64, None);
+    progress.emit_transition(
+        "tags",
+        None,
+        apply.items_applied,
+        apply.batches_applied as u64,
+        None,
+    );
     let phase_start = Instant::now();
     let tags = bundle.tags().await?;
     Box::pin(import_tags(
@@ -1565,7 +1614,13 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     timings.tags_ms = elapsed_ms(phase_start);
 
     // 4. works (ORDER BY source_provider, COALESCE(primary_author_key, ''), external_val, id)
-    progress.emit_transition("works", None, apply.items_applied, apply.batches_applied as u64, None);
+    progress.emit_transition(
+        "works",
+        None,
+        apply.items_applied,
+        apply.batches_applied as u64,
+        None,
+    );
     let phase_start = Instant::now();
     let works = bundle.works().await?;
     let work_ratings = bundle.work_max_ratings().await?;
@@ -1593,7 +1648,13 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     timings.works_ms = elapsed_ms(phase_start);
 
     // 5. work_bodies (ORDER BY work_id) + trove:has_body + EditItemBody
-    progress.emit_transition("work_bodies", None, apply.items_applied, apply.batches_applied as u64, None);
+    progress.emit_transition(
+        "work_bodies",
+        None,
+        apply.items_applied,
+        apply.batches_applied as u64,
+        None,
+    );
     let phase_start = Instant::now();
     let work_bodies = bundle.work_bodies().await?;
     Box::pin(import_work_bodies(
@@ -1610,7 +1671,13 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     timings.work_bodies_ms = elapsed_ms(phase_start);
 
     // 6. artifacts (ORDER BY source_provider, COALESCE(import_day, ''), external_val, id) + trove:has_artifact
-    progress.emit_transition("artifacts", None, apply.items_applied, apply.batches_applied as u64, None);
+    progress.emit_transition(
+        "artifacts",
+        None,
+        apply.items_applied,
+        apply.batches_applied as u64,
+        None,
+    );
     let phase_start = Instant::now();
     let artifacts = bundle.artifacts().await?;
     let primary_locations = bundle.primary_location_by_artifact().await?;
@@ -1634,7 +1701,13 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     timings.artifacts_ms = elapsed_ms(phase_start);
 
     // 7. files (ORDER BY artifact_id, variant_key, id) — 1-to-1 trove:file + trove:representation
-    progress.emit_transition("files", None, apply.items_applied, apply.batches_applied as u64, None);
+    progress.emit_transition(
+        "files",
+        None,
+        apply.items_applied,
+        apply.batches_applied as u64,
+        None,
+    );
     let phase_start = Instant::now();
     let files = bundle.files().await?;
     let artifact_by_id: BTreeMap<i64, &ArtifactRow> =
@@ -1654,7 +1727,13 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     timings.files_ms = elapsed_ms(phase_start);
 
     // 8. source_locations (ORDER BY source_provider, root_id, parent_dir, rel_path, id) + trove:located_at
-    progress.emit_transition("source_locations", None, apply.items_applied, apply.batches_applied as u64, None);
+    progress.emit_transition(
+        "source_locations",
+        None,
+        apply.items_applied,
+        apply.batches_applied as u64,
+        None,
+    );
     let phase_start = Instant::now();
     let locations = bundle.source_locations().await?;
     Box::pin(import_source_locations(
@@ -1669,7 +1748,13 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     timings.source_locations_ms = elapsed_ms(phase_start);
 
     // 9. edges (ORDER BY from_table, from_id, relation, to_table, to_id, id)
-    progress.emit_transition("edges", None, apply.items_applied, apply.batches_applied as u64, None);
+    progress.emit_transition(
+        "edges",
+        None,
+        apply.items_applied,
+        apply.batches_applied as u64,
+        None,
+    );
     let phase_start = Instant::now();
     let edges = bundle.edges().await?;
     Box::pin(import_edges(
@@ -1708,7 +1793,13 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     // Daily views.
     let views_start = Instant::now();
     let views = if args.save_views {
-        progress.emit_transition("views", None, apply.items_applied, apply.batches_applied as u64, Some("saving_daily_views"));
+        progress.emit_transition(
+            "views",
+            None,
+            apply.items_applied,
+            apply.batches_applied as u64,
+            Some("saving_daily_views"),
+        );
         Box::pin(save_daily_views(&library, &provider_specs)).await?
     } else {
         Vec::new()
@@ -1718,7 +1809,13 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     // Search index rebuild so `trove_search` reflects all imported works/bodies/locations immediately.
     let search_start = Instant::now();
     if !args.skip_search_rebuild {
-        progress.emit_transition("search_rebuild", None, apply.items_applied, apply.batches_applied as u64, Some("rebuilding"));
+        progress.emit_transition(
+            "search_rebuild",
+            None,
+            apply.items_applied,
+            apply.batches_applied as u64,
+            Some("rebuilding"),
+        );
         Box::pin(library.catalog().rebuild_search()).await?;
     }
     timings.search_rebuild_ms = elapsed_ms(search_start);
@@ -1727,14 +1824,24 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     let batches_applied = apply.batches_applied;
     let items_applied = apply.items_applied;
     let wal_checkpoints = apply.wal_checkpoints;
-    let peak_rss_kib = apply.peak_rss_kib;
+    let peak_rss_kib = match (apply.peak_rss_kib, progress.peak_rss_kib()) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
     apply.close().await;
 
     state.close().await?;
     bundle.close().await?;
     owner.close().await?;
 
-    progress.emit_transition("done", None, items_applied, batches_applied as u64, Some("complete"));
+    drop(_liveness);
+    progress.emit_transition(
+        "done",
+        None,
+        items_applied,
+        batches_applied as u64,
+        Some("complete"),
+    );
 
     timings.total_ms = elapsed_ms(total_start);
     let report = ImportReport {

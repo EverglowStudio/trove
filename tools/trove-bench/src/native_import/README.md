@@ -222,10 +222,12 @@ native_import scale-gate fast \
   --progress-file ./scale-gate-fast-progress.json
 
 # Full real-library 5-view scale gate emitting structured §6.6 gate_verdict.json
+# (pass --mount-point <DIR> to measure live FSKit lookup/getattr P99, or --waive mount_hot_lookup_p99_ms=<reason> for offline snapshots)
 native_import scale-gate full \
   --db ./library.sqlite \
   --output ./gate_verdict.json \
   --cas-root ./cas \
+  --mount-point /Volumes/Trove \
   --progress-file ./scale-gate-full-progress.json
 
 # Strictly read-only preflight accounting (source objects, existing manifests, bytes to generate, Ready denominator, search budget)

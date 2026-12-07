@@ -3,8 +3,11 @@
 use super::{
     bundle::BoxError,
     importer::{sample_rss_kib, sqlite_rwc_url},
-    progress::{ProgressEmitter, write_json_atomic},
-    snapshot::{BaselineSnapshot, prepare_private_cas_copy},
+    progress::{
+        ProgressEmitter, collect_optional_outputs, collect_optional_paths,
+        validate_output_paths_disjoint, write_json_atomic,
+    },
+    snapshot::{BaselineSnapshot, create_private_tempdir, prepare_private_cas_copy},
     views::{
         IMPORTED_FILE_VIEW_ID, OBJECTS_VIEW_ID, RATED_VIEW_ID, date_type_program,
         imported_file_program, native_program, objects_program, rated_program,
@@ -23,21 +26,25 @@ use trove_core::library::{
     ItemContentKind, ItemFile, ItemFilter, ItemMutation, ItemOrderTarget, ItemProperties,
     ItemQuery, ItemQueryScope, ItemRef, Library,
     catalog::{
-        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, CATALOG_TYPE, CONFIRMED_PROPERTY,
-        EXTERNAL_ID_PROPERTY, ExternalId, FILE_TYPE, HAS_BODY_RELATION, Record, SOURCE_PROPERTY,
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHORED_RELATION, CATALOG_TYPE, CONFIRMED_PROPERTY,
+        EXTERNAL_ID_PROPERTY, ExternalId, FILE_TYPE, HAS_BODY_RELATION, LOCATED_AT_RELATION,
+        PUBLIC_IDENTITY_TYPE, ROLE_PROPERTY, Record, SOURCE_LOCATION_TYPE, SOURCE_PROPERTY,
         WORK_ARTIFACT_RELATION, WORK_TYPE,
         facts::{
             EXT_PROPERTY, FactOrigin, Facts, IS_PREFERRED, MediaFacts, MediaKind, MediaRole,
-            PresentationFacts, SOURCE_PROVIDER, SUMMARY_PROPERTY, SourceFacts, TimeFact, TimeField,
-            TimeInput, TimePrecision, TimeValue, VARIANT_KEY, ZoneOrigin, fact_properties,
+            PresentationFacts, SOURCE_DIR_COMPONENTS, SOURCE_KEY, SOURCE_PARENT_DIR,
+            SOURCE_PROVIDER, SOURCE_REL_PATH, SOURCE_ROOT_ID, SUMMARY_PROPERTY, SourceFacts,
+            TimeFact, TimeField, TimeInput, TimePrecision, TimeValue, VARIANT_KEY, ZoneOrigin,
+            fact_properties,
         },
+        normalize::{source_directory_components, source_parent_dir},
         record_mutation,
         search::SearchRequest,
         work_body_mutation,
     },
     views::{
-        DateSourceLabel, ProviderViewSpec, ViewDefinition, ViewLookupRequest, ViewPlan, ViewTarget,
-        presets, read::ViewReadState, saved::SavedView,
+        DateSourceLabel, NativeViewLayout, ProviderViewSpec, ViewCompiler, ViewLookupRequest,
+        ViewPlan, ViewTarget, presets, read::ViewReadState, saved::SavedView,
     },
 };
 use trove_host::mount::{
@@ -426,6 +433,7 @@ pub(super) struct WalkedTree {
     pub date_mtimes: Vec<DateDirMtime>,
     pub newest_date_has_highest_mtime_ns: bool,
     pub samples: Vec<(OccurrenceId, String)>,
+    pub file_hashes: Vec<String>,
     pub widest_flat_dir: Option<(Vec<String>, usize)>,
     pub widest_nested_dir: Option<(Vec<String>, usize)>,
 }
@@ -458,6 +466,7 @@ pub(super) async fn walk_materialized_tree(
     let mut directory_count = 0usize;
     let mut file_count = 0usize;
     let mut samples = Vec::new();
+    let mut file_hashes = Vec::new();
     let mut widest_flat_dir: Option<(Vec<String>, usize)> = None;
     let mut widest_nested_dir: Option<(Vec<String>, usize)> = None;
     let mut date_mtimes = Vec::new();
@@ -504,6 +513,13 @@ pub(super) async fn walk_materialized_tree(
                 _ => {
                     file_count += 1;
                     direct_files += 1;
+                    if file_hashes.len() < 64
+                        && let Some(ref f) = child.file
+                        && super::snapshot::is_valid_cas_hash(&f.hash)
+                        && !file_hashes.contains(&f.hash)
+                    {
+                        file_hashes.push(f.hash.clone());
+                    }
                 }
             }
         }
@@ -538,6 +554,7 @@ pub(super) async fn walk_materialized_tree(
         date_mtimes,
         newest_date_has_highest_mtime_ns,
         samples,
+        file_hashes,
         widest_flat_dir,
         widest_nested_dir,
     })
@@ -550,6 +567,19 @@ pub(super) struct FiveViewPlans {
     pub imported_file: ViewPlan,
     pub objects: ViewPlan,
     pub providers: Vec<ProviderViewSpec>,
+}
+
+impl FiveViewPlans {
+    pub(super) fn plan_for_view(&self, view_name: &str) -> Result<&ViewPlan, BoxError> {
+        match view_name {
+            "date-type" => Ok(&self.date_type),
+            "native" => Ok(&self.native),
+            "rated" => Ok(&self.rated),
+            "imported-file" => Ok(&self.imported_file),
+            "_objects" => Ok(&self.objects),
+            other => Err(format!("unsupported view name {other:?}; expected one of date-type, native, rated, imported-file, _objects").into()),
+        }
+    }
 }
 
 pub(super) async fn load_all_five_views(library: &Library) -> Result<FiveViewPlans, BoxError> {
@@ -655,15 +685,25 @@ async fn cold_list_directory(
     space_id: &str,
     label: &'static str,
     view_name: &str,
-    definition: &ViewDefinition,
-    providers: &[ProviderViewSpec],
+    selected_plan: &ViewPlan,
     components: &[String],
 ) -> Result<ColdListReport, BoxError> {
-    // Open a brand-new Owner so SQLite connection caches start cold.
+    // Open a brand-new Owner so SQLite connection caches start cold, binding the EXACT
+    // selected view's compiled definition & matching query via ViewCompiler.
     let owner = Owner::open_existing(sqlite_url).await?;
     let library = Library::local(owner.clone(), space_id);
-    let views = library.views_with_providers(providers)?;
-    let plan = views.open(&definition.identity).await?;
+    let state = library.state().await?;
+    let read_state = ViewReadState {
+        space: library.space(),
+        version: (&state).into(),
+    };
+    let plan = ViewPlan::from_compiled(
+        selected_plan.definition.clone(),
+        selected_plan.matching.clone(),
+        &read_state,
+    )?;
+    let compiler = ViewCompiler::new(owner.clone(), library.space(), (&state).into());
+    let views = compiler.views(&plan)?;
     let mut dir = plan.root.clone();
     for name in components {
         let res = views
@@ -760,7 +800,7 @@ async fn run_live_mutations(
     live_batch_size: usize,
     progress: &ProgressEmitter,
 ) -> Result<LiveMutationReport, BoxError> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = create_private_tempdir("trove-bench-live-")?;
     let host_root = tmp.path().join("bench-host");
     let private_cas = if let Some(src_cas) = cas_root {
         let cas_dst = tmp.path().join("private-cas");
@@ -813,9 +853,7 @@ async fn run_live_mutations(
     }
 
     let file_host = match private_cas {
-        Some(cas) => {
-            Box::pin(weft_file_host::FileHost::open_with_cas(fh_config, cas)).await?
-        }
+        Some(cas) => Box::pin(weft_file_host::FileHost::open_with_cas(fh_config, cas)).await?,
         None => Box::pin(weft_file_host::FileHost::open(fh_config)).await?,
     };
     let owner = file_host.owner();
@@ -868,11 +906,24 @@ async fn run_live_mutations(
         .await?
         .with_derived_namespace(Some(namespace.clone()));
 
-    // Ensure at least one provider exists so hot-swap can mutate its short_code cleanly.
+    // Ensure at least one provider exists so hot-swap can mutate its short_code cleanly,
+    // preferring a creator-layout provider so live batch writes target an isolated creator dir.
     let mut providers = base_providers.to_vec();
     let live_provider_id = if let Some(first) = providers
         .iter()
-        .find(|p| p.layout != trove_core::library::views::NativeViewLayout::SourceTree)
+        .find(|p| {
+            matches!(
+                p.layout,
+                NativeViewLayout::CreatorWorks
+                    | NativeViewLayout::CreatorMediaHybrid
+                    | NativeViewLayout::CreatorFlat
+            )
+        })
+        .or_else(|| {
+            providers
+                .iter()
+                .find(|p| p.layout != NativeViewLayout::SourceTree)
+        })
         .or_else(|| providers.first())
     {
         first.id.clone()
@@ -927,7 +978,13 @@ async fn run_live_mutations(
     .await?;
 
     let live_day = "2026-12-05";
-    progress.emit_transition("live_refresh", Some("date-type"), 0, 0, Some("applying_batch"));
+    progress.emit_transition(
+        "live_refresh",
+        Some("date-type"),
+        0,
+        0,
+        Some("applying_batch"),
+    );
     let (live_refresh, live_work_id, first_live_date_name, _date_root, _native_root) =
         Box::pin(phase_live_refresh(
             &library,
@@ -948,7 +1005,13 @@ async fn run_live_mutations(
         ))
         .await?;
 
-    progress.emit_transition("rule_hot_swap", Some("date-type"), live_batch_size as u64, 0, Some("swapping"));
+    progress.emit_transition(
+        "rule_hot_swap",
+        Some("date-type"),
+        live_batch_size as u64,
+        0,
+        Some("swapping"),
+    );
     let (rule_hot_swap, swapped_req) = Box::pin(phase_rule_hot_swap(
         &library,
         &mount,
@@ -964,7 +1027,13 @@ async fn run_live_mutations(
     ))
     .await?;
 
-    progress.emit_transition("ext_enrichment", None, live_batch_size as u64, 0, Some("applying_ext"));
+    progress.emit_transition(
+        "ext_enrichment",
+        None,
+        live_batch_size as u64,
+        0,
+        Some("applying_ext"),
+    );
     let ext_enrichment = Box::pin(phase_ext_enrichment(
         &library,
         &client,
@@ -990,19 +1059,24 @@ async fn run_live_mutations(
     })
 }
 
+pub(super) const LIVE_BENCH_CREATOR_NAME: &str = "live-bench-creator";
+pub(super) const LIVE_BENCH_SOURCE_DIR: &str = "live-bench";
+
 pub(super) fn build_live_batch_mutations(
     live_provider_id: &str,
     live_batch_size: usize,
     live_import_ms: i64,
-) -> Result<(Vec<ItemMutation>, String), BoxError> {
-    let mut mutations = Vec::with_capacity(live_batch_size * 5);
+) -> Result<(Vec<ItemMutation>, String, String), BoxError> {
+    let mut mutations = Vec::with_capacity(live_batch_size * 5 + 2);
     let mut first_work_temp = String::new();
+    let mut first_file_temp = String::new();
     for i in 0..live_batch_size {
         let w_temp = format!("live-w-{i}");
         let a_temp = format!("live-a-{i}");
         let f_temp = format!("live-f-{i}");
         if i == 0 {
             first_work_temp = w_temp.clone();
+            first_file_temp = f_temp.clone();
         }
         let work_ext = ExternalId {
             namespace: live_provider_id.to_owned(),
@@ -1181,7 +1255,168 @@ pub(super) fn build_live_batch_mutations(
             order: ItemOrderTarget::End,
         });
     }
-    Ok((mutations, first_work_temp))
+    Ok((mutations, first_work_temp, first_file_temp))
+}
+
+/// Build live batch mutations tailored to `spec`'s native view layout so the first newly inserted
+/// file leaf (`first_file_temp`) lands at a deterministic, isolated O(1)-lookup path in `native`
+/// while staying strictly within `MAX_ITEM_MUTATIONS` (<= 902 mutations for batch size 180).
+pub(super) fn build_live_batch_for_provider(
+    spec: &ProviderViewSpec,
+    live_batch_size: usize,
+    live_import_ms: i64,
+) -> Result<(Vec<ItemMutation>, String, String), BoxError> {
+    let (mut mutations, first_work_temp, first_file_temp) =
+        build_live_batch_mutations(&spec.id, live_batch_size, live_import_ms)?;
+
+    match spec.layout {
+        NativeViewLayout::CreatorWorks
+        | NativeViewLayout::CreatorMediaHybrid
+        | NativeViewLayout::CreatorFlat
+        | NativeViewLayout::ChannelDateFlat => {
+            let author_temp = "live-bench-author-0".to_owned();
+            let author_ext = ExternalId {
+                namespace: format!("{}:author", spec.id),
+                value: format!("live-bench-creator-{}", uuid::Uuid::now_v7()),
+            };
+            let author_key = author_ext.key()?;
+            let mut author_props = ItemProperties::new();
+            author_props.insert(SOURCE_PROVIDER.into(), spec.id.clone().into());
+            author_props.insert(SOURCE_KEY.into(), author_key.into());
+            mutations.push(record_mutation(
+                author_temp.clone(),
+                Record {
+                    type_id: PUBLIC_IDENTITY_TYPE.into(),
+                    title: LIVE_BENCH_CREATOR_NAME.to_owned(),
+                    external_id: Some(author_ext),
+                    properties: author_props,
+                },
+            )?);
+            let mut edge_props = ItemProperties::new();
+            edge_props.insert(SOURCE_PROPERTY.into(), spec.id.clone().into());
+            edge_props.insert(CONFIRMED_PROPERTY.into(), true.into());
+            edge_props.insert(ROLE_PROPERTY.into(), spec.effective_creator_role().into());
+            mutations.push(ItemMutation::Link {
+                temp_id: "live-authored-0".into(),
+                parent: ItemRef::Temp(author_temp),
+                child: ItemRef::Temp(first_work_temp.clone()),
+                relation: AUTHORED_RELATION.into(),
+                types: Vec::new(),
+                name: String::new(),
+                properties: edge_props,
+                order: ItemOrderTarget::End,
+            });
+        }
+        NativeViewLayout::SourceTree => {
+            let rel = format!("{LIVE_BENCH_SOURCE_DIR}/live-clip-0000.mp4");
+            let loc_temp = "live-loc-0".to_owned();
+            let loc_ext = ExternalId {
+                namespace: format!("{}:loc", spec.id),
+                value: format!("live-loc-{}", uuid::Uuid::now_v7()),
+            };
+            let loc_key = loc_ext.key()?;
+            let mut loc_props = ItemProperties::new();
+            loc_props.insert(SOURCE_PROVIDER.into(), spec.id.clone().into());
+            loc_props.insert(SOURCE_KEY.into(), loc_key.into());
+            loc_props.insert(SOURCE_ROOT_ID.into(), format!("root-{}", spec.id).into());
+            loc_props.insert(SOURCE_REL_PATH.into(), rel.clone().into());
+            loc_props.insert(SOURCE_PARENT_DIR.into(), source_parent_dir(&rel).into());
+            loc_props.insert(
+                SOURCE_DIR_COMPONENTS.into(),
+                serde_json::to_value(source_directory_components(&rel))?,
+            );
+            mutations.push(record_mutation(
+                loc_temp.clone(),
+                Record {
+                    type_id: SOURCE_LOCATION_TYPE.into(),
+                    title: rel,
+                    external_id: Some(loc_ext),
+                    properties: loc_props,
+                },
+            )?);
+            mutations.push(ItemMutation::Link {
+                temp_id: "live-loc-edge-0".into(),
+                parent: ItemRef::Temp("live-a-0".into()),
+                child: ItemRef::Temp(loc_temp),
+                relation: LOCATED_AT_RELATION.into(),
+                types: Vec::new(),
+                name: String::new(),
+                properties: ItemProperties::new(),
+                order: ItemOrderTarget::End,
+            });
+        }
+        NativeViewLayout::YearFlat | NativeViewLayout::FlatWorks => {}
+    }
+
+    Ok((mutations, first_work_temp, first_file_temp))
+}
+
+/// Search a narrow catalog subtree (bounded by `max_depth`) strictly for a File entry matching
+/// the exact `canonical_item_id` returned in a write receipt.
+pub(super) async fn find_file_in_subtree(
+    catalog: &CatalogStore,
+    mount_id: &str,
+    start_dir: OccurrenceId,
+    target_file_item_id: &str,
+    max_depth: usize,
+) -> Result<Option<Entry>, BoxError> {
+    let mut stack = vec![(start_dir, 0usize)];
+    while let Some((dir_id, depth)) = stack.pop() {
+        let children = list_all_children(catalog, mount_id, dir_id).await?;
+        for child in children {
+            if child.kind == EntryKind::File && child.canonical_item_id == target_file_item_id {
+                return Ok(Some(child));
+            }
+            if child.kind == EntryKind::Directory && depth < max_depth {
+                stack.push((child.occurrence_id, depth + 1));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Verify the exact newly created file item (`target_file_item_id`) appears under `native_root`
+/// for `spec`, using O(1) directory lookups into the synthetic creator/location bucket first.
+pub(super) async fn find_live_entry_in_native(
+    catalog: &CatalogStore,
+    mount_id: &str,
+    native_root: OccurrenceId,
+    spec: &ProviderViewSpec,
+    target_file_item_id: &str,
+) -> Result<Option<Entry>, BoxError> {
+    let provider_label = spec.effective_label();
+    let Ok(provider_dir) = catalog.lookup(mount_id, native_root, provider_label).await else {
+        return Ok(None);
+    };
+    let narrowed_dir = match spec.layout {
+        NativeViewLayout::CreatorWorks
+        | NativeViewLayout::CreatorMediaHybrid
+        | NativeViewLayout::CreatorFlat
+        | NativeViewLayout::ChannelDateFlat => catalog
+            .lookup(
+                mount_id,
+                provider_dir.occurrence_id,
+                LIVE_BENCH_CREATOR_NAME,
+            )
+            .await
+            .ok()
+            .map(|e| e.occurrence_id),
+        NativeViewLayout::SourceTree => catalog
+            .lookup(mount_id, provider_dir.occurrence_id, LIVE_BENCH_SOURCE_DIR)
+            .await
+            .ok()
+            .map(|e| e.occurrence_id),
+        NativeViewLayout::YearFlat => catalog
+            .lookup(mount_id, provider_dir.occurrence_id, "2026")
+            .await
+            .ok()
+            .map(|e| e.occurrence_id),
+        NativeViewLayout::FlatWorks => Some(provider_dir.occurrence_id),
+    };
+    let Some(search_root) = narrowed_dir else {
+        return Ok(None);
+    };
+    find_file_in_subtree(catalog, mount_id, search_root, target_file_item_id, 3).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1266,11 +1501,15 @@ async fn phase_live_refresh(
     date_root: Entry,
     native_root: Entry,
 ) -> Result<(LiveRefreshBench, String, Option<String>, Entry, Entry), BoxError> {
+    let live_provider_spec = providers
+        .iter()
+        .find(|p| p.id == live_provider_id)
+        .ok_or_else(|| format!("live provider spec {live_provider_id:?} missing"))?;
     let ingest_start = Instant::now();
     // 2026-12-05 10:30:00 UTC+8 = 2026-12-05T02:30:00Z = 1_796_437_800_000 ms
     let live_import_ms: i64 = 1_796_437_800_000;
-    let (mutations, first_work_temp) =
-        build_live_batch_mutations(live_provider_id, live_batch_size, live_import_ms)?;
+    let (mutations, first_work_temp, first_file_temp) =
+        build_live_batch_for_provider(live_provider_spec, live_batch_size, live_import_ms)?;
     let live_receipt = Box::pin(library.apply(
         format!("bench-live-batch:{}", uuid::Uuid::now_v7()),
         None,
@@ -1278,6 +1517,7 @@ async fn phase_live_refresh(
     ))
     .await?;
     let live_work_id = live_receipt.created_items[&first_work_temp].clone();
+    let live_file_id = live_receipt.created_items[&first_file_temp].clone();
     let ingest_apply_ms = elapsed_ms(ingest_start);
 
     let (
@@ -1326,24 +1566,19 @@ async fn phase_live_refresh(
         list_all_children(catalog, mount_id, live_video_dir.occurrence_id).await?;
     let first_live_date_name = live_video_children
         .iter()
-        .find(|e| e.name.contains("Live Bench Clip 0000"))
+        .find(|e| e.kind == EntryKind::File && e.canonical_item_id == live_file_id)
         .map(|e| e.name.clone());
     let new_entry_visible_in_date_type = first_live_date_name.is_some();
 
-    let live_provider_label = providers
-        .iter()
-        .find(|p| p.id == live_provider_id)
-        .map(|p| p.effective_label().to_owned())
-        .unwrap_or_else(|| live_provider_id.to_owned());
-    let native_provider_dir = catalog
-        .lookup(mount_id, native_root.occurrence_id, &live_provider_label)
-        .await;
-    let new_entry_visible_in_native = match native_provider_dir {
-        Ok(dir) => !list_all_children(catalog, mount_id, dir.occurrence_id)
-            .await?
-            .is_empty(),
-        Err(_) => false,
-    };
+    let new_entry_visible_in_native = find_live_entry_in_native(
+        catalog,
+        mount_id,
+        native_root.occurrence_id,
+        live_provider_spec,
+        &live_file_id,
+    )
+    .await?
+    .is_some();
 
     Ok((
         LiveRefreshBench {
@@ -1571,13 +1806,31 @@ pub async fn run(args: BenchArgs) -> Result<BenchReport, BoxError> {
 
 async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
     let total_start = Instant::now();
+
+    // Reject output path collisions with `--target-sqlite` (+ sidecars), `--cas-root`, or each other BEFORE writing.
+    let outputs = collect_optional_outputs(&[
+        ("--json-report", args.json_report.as_deref()),
+        ("--progress-file", args.progress_file.as_deref()),
+    ]);
+    let protected_dirs = collect_optional_paths(&[("--cas-root", args.cas_root.as_deref())]);
+    validate_output_paths_disjoint(
+        &outputs,
+        &[("--target-sqlite", args.target_sqlite.as_path())],
+        &protected_dirs,
+    )?;
+
     let progress = ProgressEmitter::new(args.progress_file.clone(), None);
+    let _liveness =
+        progress.start_liveness_heartbeat(Duration::from_millis(250), Duration::from_secs(2));
 
     // Acquire one consistent read-only online backup snapshot (never opening source DB
     // with mode=rwc or immutable=1), then resolve workspace/epoch/head strictly from the baseline.
-    let baseline =
-        BaselineSnapshot::capture(&args.target_sqlite, args.space_id.clone(), Some(progress.clone()))
-            .await?;
+    let baseline = BaselineSnapshot::capture(
+        &args.target_sqlite,
+        args.space_id.clone(),
+        Some(progress.clone()),
+    )
+    .await?;
     let space_id = baseline.workspace.workspace_id.clone();
 
     // Derive phase-private copy for catalog materialization, lookup/getattr, and search.
@@ -1614,9 +1867,7 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
     let views = load_all_five_views(&library)
         .await
         .map_err(|e| format!("load views: {e}"))?;
-    let date_plan = views.date_type;
-    let native_plan = views.native;
-    let providers = views.providers;
+    let providers = views.providers.clone();
     let (uid, gid) = current_uid_gid(scratch_parent)?;
     let mount_id = uuid::Uuid::now_v7().to_string();
     catalog
@@ -1637,13 +1888,13 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
         boundary_id: uuid::Uuid::now_v7().to_string(),
         parent: OccurrenceId::ROOT,
         name: "date-type".into(),
-        plan: saved_plan(&date_plan, &date_plan.root)?,
+        plan: saved_plan(&views.date_type, &views.date_type.root)?,
     };
     let native_req = DerivedMount {
         boundary_id: uuid::Uuid::now_v7().to_string(),
         parent: OccurrenceId::ROOT,
         name: "native".into(),
-        plan: saved_plan(&native_plan, &native_plan.root)?,
+        plan: saved_plan(&views.native, &views.native.root)?,
     };
 
     progress.emit_transition("materialize", Some("date-type"), 0, 0, Some("compiling"));
@@ -1743,7 +1994,13 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
     }
 
     // Search benchmark.
-    progress.emit_transition("search", None, sample_pairs.len() as u64, 0, Some("querying"));
+    progress.emit_transition(
+        "search",
+        None,
+        sample_pairs.len() as u64,
+        0,
+        Some("querying"),
+    );
     let search_query = match args.search_query.clone() {
         Some(q) if !q.trim().is_empty() => q,
         _ => pick_default_search_query(&library).await?,
@@ -1780,20 +2037,21 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
     owner.close().await?;
 
     // Cold flat & nested directory listing benchmarks on fresh isolated baseline copies
-    // (never touching `--target-sqlite`).
+    // (never touching `--target-sqlite`, always binding the exact selected view's compiled plan).
     let cold_flat_dir = if let Some(explicit) = args.flat_dir.as_deref() {
         let (view, path) = parse_view_path(explicit, "date-type");
-        let def = if view == "native" {
-            &native_plan.definition
-        } else {
-            &date_plan.definition
-        };
+        let selected_plan = views.plan_for_view(&view)?;
         progress.emit_transition("cold_flat_dir", Some(&view), 0, 0, Some("listing"));
         let cold_db = baseline.derive_copy("cold-flat")?;
         let cold_url = sqlite_rwc_url(&cold_db)?;
         Some(
             Box::pin(cold_list_directory(
-                &cold_url, &space_id, "flat", &view, def, &providers, &path,
+                &cold_url,
+                &space_id,
+                "flat",
+                &view,
+                selected_plan,
+                &path,
             ))
             .await?,
         )
@@ -1807,8 +2065,7 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
                 &space_id,
                 "flat",
                 "date-type",
-                &date_plan.definition,
-                &providers,
+                &views.date_type,
                 path,
             ))
             .await?,
@@ -1823,8 +2080,7 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
                 &space_id,
                 "flat",
                 "native",
-                &native_plan.definition,
-                &providers,
+                &views.native,
                 path,
             ))
             .await?,
@@ -1835,17 +2091,18 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
 
     let cold_nested_dir = if let Some(explicit) = args.nested_dir.as_deref() {
         let (view, path) = parse_view_path(explicit, "native");
-        let def = if view == "date-type" {
-            &date_plan.definition
-        } else {
-            &native_plan.definition
-        };
+        let selected_plan = views.plan_for_view(&view)?;
         progress.emit_transition("cold_nested_dir", Some(&view), 0, 0, Some("listing"));
         let cold_db = baseline.derive_copy("cold-nested")?;
         let cold_url = sqlite_rwc_url(&cold_db)?;
         Some(
             Box::pin(cold_list_directory(
-                &cold_url, &space_id, "nested", &view, def, &providers, &path,
+                &cold_url,
+                &space_id,
+                "nested",
+                &view,
+                selected_plan,
+                &path,
             ))
             .await?,
         )
@@ -1859,8 +2116,7 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
                 &space_id,
                 "nested",
                 "native",
-                &native_plan.definition,
-                &providers,
+                &views.native,
                 path,
             ))
             .await?,
@@ -1875,8 +2131,7 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
                 &space_id,
                 "nested",
                 "date-type",
-                &date_plan.definition,
-                &providers,
+                &views.date_type,
                 path,
             ))
             .await?,
@@ -1901,6 +2156,7 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
         None
     };
 
+    drop(_liveness);
     progress.emit_transition(
         "done",
         None,

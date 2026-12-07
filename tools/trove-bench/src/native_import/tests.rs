@@ -5,14 +5,18 @@ use super::{
         self, GateMetricVerdict, REQUIRED_FIVE_VIEWS, REQUIRED_SECTION_6_6_METRICS,
         ScaleGateFastArgs, ScaleGateFullArgs,
     },
+    snapshot::BaselineWorkspace,
 };
 use super::{
     bundle::BoxError,
     db_stats::{self, DbStatsArgs},
     importer::{self, ImportArgs, TargetArgs},
     preflight::{self, PreflightArgs},
-    progress::{ProgressEmitter, ProgressSnapshot, sanitize_cursor},
-    snapshot::{self, BaselineSnapshot, BaselineWorkspace},
+    progress::{
+        ProgressEmitter, ProgressSnapshot, monotonic_clock_ms, sanitize_cursor,
+        validate_output_paths_disjoint,
+    },
+    snapshot::{self, BaselineSnapshot},
     views::{IMPORTED_FILE_VIEW_ID, OBJECTS_VIEW_ID, RATED_VIEW_ID},
 };
 use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
@@ -1122,8 +1126,14 @@ fn snapshot_readonly_sees_wal_only_commit_without_modifying_source_and_errors_wh
     // (a) Source DB main file and WAL file must be completely untouched (size, mtime, exact bytes).
     let main_after = file_fingerprint(&src_path).unwrap();
     let wal_after = file_fingerprint(&wal_path).unwrap();
-    assert_eq!(main_before, main_after, "source main DB must not be modified");
-    assert_eq!(wal_before, wal_after, "source WAL file must not be modified");
+    assert_eq!(
+        main_before, main_after,
+        "source main DB must not be modified"
+    );
+    assert_eq!(
+        wal_before, wal_after,
+        "source WAL file must not be modified"
+    );
 
     // (b) Snapshot MUST see both the base row and the WAL-only committed row.
     let snap_conn = rusqlite::Connection::open_with_flags(
@@ -1165,49 +1175,98 @@ fn snapshot_readonly_sees_wal_only_commit_without_modifying_source_and_errors_wh
 
 #[test]
 fn progress_emitter_atomic_write_schema_and_secret_redaction() {
-    // 1. DSN, URL, credential, and unbounded string redaction checks.
+    // 1. Strict allowlist redaction for DSNs, nested URI prefixes, credentials, unknown kv/colon pairs, and unbounded strings.
     let sentinel_pw = "S3cr3tP@ssw0rdSentinel99";
     let sentinel_tok = "tok_live_abc123xyz987";
     let dsn = format!("postgres://trove_admin:{sentinel_pw}@10.0.0.42:5432/trove?sslmode=require");
     let sanitized_dsn = sanitize_cursor(&dsn);
-    assert!(!sanitized_dsn.contains(sentinel_pw), "leaked password: {sanitized_dsn}");
-    assert!(!sanitized_dsn.contains("10.0.0.42"), "leaked host: {sanitized_dsn}");
-    assert!(sanitized_dsn.contains("[redacted-url]"), "got: {sanitized_dsn}");
+    assert!(
+        !sanitized_dsn.contains(sentinel_pw),
+        "leaked password: {sanitized_dsn}"
+    );
+    assert!(
+        !sanitized_dsn.contains("10.0.0.42"),
+        "leaked host: {sanitized_dsn}"
+    );
+    assert_eq!(sanitized_dsn, "[redacted]");
+
+    let nested_uri = format!("prefix:postgres://user:{sentinel_pw}@db.local/app");
+    let sanitized_nested = sanitize_cursor(&nested_uri);
+    assert!(!sanitized_nested.contains(sentinel_pw));
+    assert!(!sanitized_nested.contains("db.local"));
+    assert_eq!(sanitized_nested, "[redacted]");
 
     let kv_secret = format!(
-        "phase=sync password={sentinel_pw} Bearer {sentinel_tok} query?sig=deadbeef&token={sentinel_tok}&page=3"
+        "phase=sync password={sentinel_pw} Bearer {sentinel_tok} query?sig=deadbeef&token={sentinel_tok} page=3 admin:rawsecret"
     );
     let sanitized_kv = sanitize_cursor(&kv_secret);
-    assert!(!sanitized_kv.contains(sentinel_pw), "leaked password: {sanitized_kv}");
-    assert!(!sanitized_kv.contains(sentinel_tok), "leaked token: {sanitized_kv}");
-    assert!(!sanitized_kv.contains("deadbeef"), "leaked sig: {sanitized_kv}");
-    assert!(sanitized_kv.contains("page=3"), "safe field should remain: {sanitized_kv}");
+    assert!(
+        !sanitized_kv.contains(sentinel_pw),
+        "leaked password: {sanitized_kv}"
+    );
+    assert!(
+        !sanitized_kv.contains(sentinel_tok),
+        "leaked token: {sanitized_kv}"
+    );
+    assert!(
+        !sanitized_kv.contains("deadbeef"),
+        "leaked sig: {sanitized_kv}"
+    );
+    assert!(
+        !sanitized_kv.contains("rawsecret"),
+        "leaked unknown colon pair: {sanitized_kv}"
+    );
+    assert!(
+        sanitized_kv.contains("phase=sync"),
+        "safe kv should remain: {sanitized_kv}"
+    );
+    assert!(
+        sanitized_kv.contains("page=3"),
+        "safe kv should remain: {sanitized_kv}"
+    );
 
     let bare_authority = format!("admin:{sentinel_pw}@db.internal:5432");
     let sanitized_auth = sanitize_cursor(&bare_authority);
-    assert!(!sanitized_auth.contains(sentinel_pw), "leaked authority password: {sanitized_auth}");
+    assert!(
+        !sanitized_auth.contains(sentinel_pw),
+        "leaked authority password: {sanitized_auth}"
+    );
 
     let long_raw = format!("cursor:{}", "a".repeat(500));
     let bounded = sanitize_cursor(&long_raw);
-    assert!(bounded.len() <= 128, "cursor exceeded 128B cap: len={}", bounded.len());
+    assert!(
+        bounded.len() <= 128,
+        "cursor exceeded 128B cap: len={}",
+        bounded.len()
+    );
     assert!(bounded.ends_with("..."));
 
-    // 2. Atomic write, required JSON schema fields, monotonic timestamp, and zero temp leftovers.
+    // 2. Atomic write, OS CLOCK_MONOTONIC alignment, required JSON schema fields, and zero temp leftovers.
     let dir = tempfile::tempdir().unwrap();
     let progress_path = dir.path().join("sub/progress.json");
     let fake_db = dir.path().join("watched.sqlite");
     std::fs::write(dir.path().join("watched.sqlite-wal"), vec![0u8; 4096]).unwrap();
 
+    let clock_before = monotonic_clock_ms();
     let emitter = ProgressEmitter::with_interval(
         Some(progress_path.clone()),
         Some(fake_db),
         std::time::Duration::from_secs(60),
     );
     emitter.emit_transition("materialize", Some("date-type"), 10, 2, Some(&dsn));
+    let clock_after = monotonic_clock_ms();
     let first: ProgressSnapshot =
         serde_json::from_slice(&std::fs::read(&progress_path).unwrap()).unwrap();
     assert_eq!(first.schema_version, 1);
     assert_eq!(first.pid, std::process::id());
+    assert!(
+        first.updated_at_monotonic_ms >= clock_before
+            && first.updated_at_monotonic_ms <= clock_after.saturating_add(5_000),
+        "updated_at_monotonic_ms={} must share OS CLOCK_MONOTONIC origin ({}..={})",
+        first.updated_at_monotonic_ms,
+        clock_before,
+        clock_after
+    );
     assert_eq!(first.phase, "materialize");
     assert_eq!(first.view.as_deref(), Some("date-type"));
     assert_eq!(first.items_done, 10);
@@ -1220,9 +1279,14 @@ fn progress_emitter_atomic_write_schema_and_secret_redaction() {
     emitter.emit_tick("materialize", Some("date-type"), 11, 2, Some("batch:1"));
     assert_eq!(emitter.emitted_count(), 1);
 
-    // View transition forces immediate atomic rewrite.
+    // View transition forces immediate atomic rewrite; also verify set_wal_watch_db / peak_wal_bytes / rss_samples.
+    let fake_db2 = dir.path().join("watched2.sqlite");
+    std::fs::write(dir.path().join("watched2.sqlite-wal"), vec![0u8; 8192]).unwrap();
+    emitter.set_wal_watch_db(Some(fake_db2));
     emitter.emit_transition("materialize", Some("native"), 25, 5, Some("page:5"));
     assert_eq!(emitter.emitted_count(), 2);
+    assert_eq!(emitter.peak_wal_bytes(), Some(8192));
+    assert!(emitter.rss_samples() >= 2);
     let second: ProgressSnapshot =
         serde_json::from_slice(&std::fs::read(&progress_path).unwrap()).unwrap();
     assert!(second.updated_at_monotonic_ms >= first.updated_at_monotonic_ms);
@@ -1230,6 +1294,53 @@ fn progress_emitter_atomic_write_schema_and_secret_redaction() {
     assert_eq!(second.items_done, 25);
     assert_eq!(second.pages_done, 5);
     assert_eq!(second.cursor.as_deref(), Some("page:5"));
+
+    // 3. Background LivenessGuard refreshes `updated_at_monotonic_ms` without advancing business counters.
+    let count_before_live = emitter.emitted_count();
+    {
+        let _guard = emitter.start_liveness_heartbeat(
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(20),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while emitter.emitted_count() <= count_before_live {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background liveness heartbeat did not publish within 2s"
+            );
+            std::thread::yield_now();
+        }
+    }
+    let after_live: ProgressSnapshot =
+        serde_json::from_slice(&std::fs::read(&progress_path).unwrap()).unwrap();
+    assert!(after_live.updated_at_monotonic_ms >= second.updated_at_monotonic_ms);
+    assert_eq!(after_live.phase, "materialize");
+    assert_eq!(after_live.view.as_deref(), Some("native"));
+    assert_eq!(after_live.items_done, 25);
+    assert_eq!(after_live.pages_done, 5);
+
+    // 4. Concurrent CAS-style ticks are serialized and never publish out-of-order lower counters.
+    let conc_emitter = ProgressEmitter::with_interval(
+        Some(progress_path.clone()),
+        None,
+        std::time::Duration::ZERO,
+    );
+    conc_emitter.emit_transition("cas_adopt", None, 0, 0, Some("start"));
+    std::thread::scope(|scope| {
+        for worker in 0..4u64 {
+            let e = conc_emitter.clone();
+            scope.spawn(move || {
+                for step in 1..=20u64 {
+                    let v = worker * 20 + step;
+                    e.emit_tick("cas_adopt", None, v, 0, Some(&format!("batch:{v}")));
+                }
+            });
+        }
+    });
+    let final_conc: ProgressSnapshot =
+        serde_json::from_slice(&std::fs::read(&progress_path).unwrap()).unwrap();
+    assert_eq!(final_conc.phase, "cas_adopt");
+    assert_eq!(final_conc.items_done, 80);
 
     // Verify no temp files remain alongside progress.json.
     let leftovers: Vec<_> = std::fs::read_dir(progress_path.parent().unwrap())
@@ -1257,7 +1368,10 @@ async fn preflight_reports_accurate_accounting_and_never_modifies_inputs() {
     .await
     .unwrap();
     assert!(report_fresh.read_only);
-    assert!(!nonexistent_target.exists(), "preflight must never create target CAS root");
+    assert!(
+        !nonexistent_target.exists(),
+        "preflight must never create target CAS root"
+    );
     assert_eq!(report_fresh.bundle_counts.works, 4);
     assert_eq!(report_fresh.bundle_counts.work_bodies, 1);
     assert_eq!(report_fresh.bundle_counts.files, 6);
@@ -1301,7 +1415,12 @@ async fn preflight_reports_accurate_accounting_and_never_modifies_inputs() {
     }
     // Remove one un-adopted source object so we verify missing_source = 1.
     let (missing_hash, _) = &fx.blob_hashes["w4_orig"];
-    std::fs::remove_file(fx.cas_source_dir.join(&missing_hash[0..2]).join(missing_hash)).unwrap();
+    std::fs::remove_file(
+        fx.cas_source_dir
+            .join(&missing_hash[0..2])
+            .join(missing_hash),
+    )
+    .unwrap();
 
     let source_after_del = dir_file_fingerprints(&fx.cas_source_dir);
     let target_before = dir_file_fingerprints(&fx.cas_target_dir);
@@ -1349,7 +1468,9 @@ async fn db_stats_reports_readonly_disk_storage_generations_and_bodies() {
         let sqlite_url = importer::sqlite_rwc_url(&fx.sqlite_path).unwrap();
         let owner = Owner::open_existing(&sqlite_url).await.unwrap();
         let library = Library::local(owner.clone(), "native-import-test");
-        let store = weft_storage::Store::open_existing(&sqlite_url).await.unwrap();
+        let store = weft_storage::Store::open_existing(&sqlite_url)
+            .await
+            .unwrap();
         let ns = std::sync::Arc::new(trove_host::mount::derived::Namespace::new(owner.clone()));
         let catalog = weft_mount_catalog::CatalogStore::initialize(&store)
             .await
@@ -1381,7 +1502,10 @@ async fn db_stats_reports_readonly_disk_storage_generations_and_bodies() {
             })
             .await
             .unwrap();
-        catalog.configure_attributes(&mount_id, uid, gid).await.unwrap();
+        catalog
+            .configure_attributes(&mount_id, uid, gid)
+            .await
+            .unwrap();
         let views = bench::load_all_five_views(&library).await.unwrap();
         let req = weft_mount_catalog::DerivedMount {
             boundary_id: uuid::Uuid::now_v7().to_string(),
@@ -1484,19 +1608,30 @@ fn scale_gate_fast_passes_under_15s_with_sql_explain_and_refresh_decisions() {
         .unwrap();
     runtime.block_on(async {
         tokio::spawn(async {
-            // Verify forbidden SQL EXPLAIN pattern detector catches real regressions.
+            // Verify forbidden SQL EXPLAIN pattern detector catches aliased base-table scans and temp B-trees
+            // while allowing explicit MATERIALIZE CTE scans and SCAN CONSTANT ROW.
             let bad_hits = scale_gate::detect_forbidden_plan_patterns(
                 &[
                     "SCAN weft_item".into(),
+                    "SCAN i".into(),
+                    "SCAN ft USING COVERING INDEX idx_foo".into(),
+                    "SCAN candidate".into(),
                     "USE TEMP B-TREE FOR ORDER BY".into(),
                 ],
                 false,
             );
-            assert_eq!(bad_hits.len(), 2, "expected both SCAN and TEMP B-TREE flagged: {bad_hits:?}");
+            assert_eq!(
+                bad_hits.len(),
+                5,
+                "expected all base-table/alias SCANs and TEMP B-TREE flagged: {bad_hits:?}"
+            );
             let ok_hits = scale_gate::detect_forbidden_plan_patterns(
                 &[
+                    "MATERIALIZE matched".into(),
                     "SEARCH weft_mount_vfs_entry USING INDEX weft_mount_vfs_lookup (mount_id=? AND gen=? AND parent_inode=? AND name=?)".into(),
+                    "SCAN matched".into(),
                     "SCAN CONSTANT ROW".into(),
+                    "SCAN SUBQUERY 1".into(),
                 ],
                 false,
             );
@@ -1529,7 +1664,7 @@ fn scale_gate_fast_passes_under_15s_with_sql_explain_and_refresh_decisions() {
             );
             assert!(report.fixture_build_ms > 0.0);
             assert!(report.gate_exec_ms > 0.0);
-            assert_eq!(report.sql_explain_checks.len(), 9);
+            assert_eq!(report.sql_explain_checks.len(), 10);
             assert!(report.sql_explain_checks.iter().all(|c| c.passed));
             assert!(!report.observed_objects_scope.is_empty());
             assert!(report_path.is_file());
@@ -1557,17 +1692,79 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
             // Record exact fingerprints of source DB + source CAS before `scale-gate full`.
             let src_db_before = file_fingerprint(&fx.sqlite_path).unwrap();
             let src_cas_before = dir_file_fingerprints(&fx.cas_target_dir);
-            let verdict_path = fx._dir.path().join("gate_verdict.json");
+            let verdict_offline_path = fx._dir.path().join("gate_verdict_offline.json");
             let progress_path = fx._dir.path().join("gate-full-progress.json");
 
+            // 1. Offline run WITHOUT `--mount-point`: `mount_hot_lookup_p99_ms` MUST be reported
+            //    as unmeasured (value=None, passed=false) while CatalogStore diagnostics are recorded
+            //    separately, and `gate_verdict.json` MUST still be written!
+            let offline = scale_gate::run_full(ScaleGateFullArgs {
+                db: fx.sqlite_path.clone(),
+                output: verdict_offline_path.clone(),
+                cas_root: Some(fx.cas_target_dir.clone()),
+                space_id: None, // auto-discovered strictly from baseline snapshot
+                mount_point: None,
+                flat_dir: None,
+                nested_dirs: Vec::new(),
+                live_batch_size: 2,
+                ext_batch_size: 100,
+                lookup_samples: 32,
+                run_id: Some("test-run-offline".into()),
+                waives: Vec::new(),
+                progress_file: Some(progress_path.clone()),
+            })
+            .await
+            .unwrap();
+
+            assert!(verdict_offline_path.is_file());
+            assert!(progress_path.is_file());
+            assert!(offline.all_required_present);
+            assert!(offline.catalog_hot_lookup_p99_ms.is_some());
+            assert!(offline.catalog_hot_getattr_p99_ms.is_some());
+            assert!(offline.peak_rss_mib.is_some());
+            assert!(!offline.passed);
+            assert_eq!(
+                offline.failed_metrics,
+                vec!["mount_hot_lookup_p99_ms"],
+                "unexpected offline failures, metrics={:#?}",
+                offline.metrics
+            );
+            let mount_metric = offline
+                .metrics
+                .iter()
+                .find(|m| m.name == "mount_hot_lookup_p99_ms")
+                .unwrap();
+            assert!(mount_metric.value.is_none());
+            assert!(!mount_metric.passed);
+            assert!(mount_metric.measurement_point.contains("unmeasured"));
+
+            // Nested metric MUST measure >= 2 real non-root nested workloads (never `<root>`).
+            let nested_metric = offline
+                .metrics
+                .iter()
+                .find(|m| m.name == "cold_nested_dir_first_page_ms")
+                .unwrap();
+            assert!(nested_metric.passed);
+            assert!(nested_metric.samples >= 2);
+            assert!(!nested_metric.measurement_point.contains("<root>"));
+
+            // 2. Run WITH a real readable `--mount-point` directory + `--cas-root`: ALL 7 metrics pass.
+            let mount_dir = fx._dir.path().join("mock-mount-tree");
+            std::fs::create_dir_all(mount_dir.join("date-type/2026-12-03/video")).unwrap();
+            std::fs::write(mount_dir.join("date-type/2026-12-03/video/a.mp4"), b"1").unwrap();
+            std::fs::create_dir_all(mount_dir.join("native/Provider A")).unwrap();
+            std::fs::write(mount_dir.join("native/Provider A/b.jpg"), b"2").unwrap();
+
+            let verdict_path = fx._dir.path().join("gate_verdict.json");
             let verdict = scale_gate::run_full(ScaleGateFullArgs {
                 db: fx.sqlite_path.clone(),
                 output: verdict_path.clone(),
                 cas_root: Some(fx.cas_target_dir.clone()),
-                space_id: None, // must auto-discover strictly from baseline snapshot
+                space_id: None,
+                mount_point: Some(mount_dir.clone()),
                 flat_dir: None,
-                nested_dir: None,
-                live_batch_size: 4,
+                nested_dirs: Vec::new(),
+                live_batch_size: 2,
                 ext_batch_size: 100,
                 lookup_samples: 32,
                 run_id: Some("test-run-001".into()),
@@ -1590,13 +1787,12 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
             );
 
             assert!(verdict_path.is_file());
-            assert!(progress_path.is_file());
             assert_eq!(verdict.run_id, "test-run-001");
             assert_eq!(verdict.baseline_workspace_id, "native-import-test");
             assert!(verdict.all_required_present);
             assert!(
                 verdict.passed,
-                "expected synthetic scale-gate full to pass, failed={:?}, metrics={:#?}",
+                "expected scale-gate full with --mount-point and --cas-root to pass, failed={:?}, metrics={:#?}",
                 verdict.failed_metrics, verdict.metrics
             );
             for required_view in REQUIRED_FIVE_VIEWS {
@@ -1617,6 +1813,37 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
                 assert!(!m.measurement_point.is_empty());
                 assert_eq!(m.run_id, "test-run-001");
             }
+
+            // 3. Omitting `--cas-root` MUST NOT pretend old_fd_ok = true; `rule_hot_swap_ms` fails
+            //    with `old_fd=unmeasured` AND `gate_verdict.json` is still written!
+            let verdict_nocas_path = fx._dir.path().join("gate_verdict_nocas.json");
+            let nocas = scale_gate::run_full(ScaleGateFullArgs {
+                db: fx.sqlite_path.clone(),
+                output: verdict_nocas_path.clone(),
+                cas_root: None,
+                space_id: None,
+                mount_point: Some(mount_dir),
+                flat_dir: None,
+                nested_dirs: Vec::new(),
+                live_batch_size: 2,
+                ext_batch_size: 100,
+                lookup_samples: 16,
+                run_id: Some("test-run-nocas".into()),
+                waives: Vec::new(),
+                progress_file: None,
+            })
+            .await
+            .unwrap();
+            assert!(verdict_nocas_path.is_file());
+            assert!(!nocas.passed);
+            assert!(nocas.failed_metrics.contains(&"rule_hot_swap_ms".to_owned()));
+            let swap_m = nocas
+                .metrics
+                .iter()
+                .find(|m| m.name == "rule_hot_swap_ms")
+                .unwrap();
+            assert!(!swap_m.passed);
+            assert!(swap_m.measurement_point.contains("old_fd=unmeasured"));
 
             // Direct verdict evaluator checks: missing metric -> fail; threshold breach -> fail;
             // explicit waiver -> pass with waived_exception recorded.
@@ -1652,9 +1879,11 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
                 Vec::new(),
                 BTreeMap::new(),
                 BTreeMap::new(),
+                Some(0.2),
+                Some(0.2),
                 passing_metrics[..6].to_vec(),
                 &BTreeMap::new(),
-                100.0,
+                Some(100.0),
                 1.0,
                 0,
                 10.0,
@@ -1674,9 +1903,11 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
                 Vec::new(),
                 BTreeMap::new(),
                 BTreeMap::new(),
+                Some(0.2),
+                Some(0.2),
                 breached.clone(),
                 &BTreeMap::new(),
-                100.0,
+                Some(100.0),
                 1.0,
                 0,
                 10.0,
@@ -1696,9 +1927,11 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
                 Vec::new(),
                 BTreeMap::new(),
                 BTreeMap::new(),
+                Some(0.2),
+                Some(0.2),
                 breached,
                 &waives,
-                100.0,
+                None,
                 1.0,
                 0,
                 10.0,
@@ -1723,4 +1956,492 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
         .await
         .unwrap();
     });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_disables_peer_replication_enforces_0700_0600_redacts_dsn_and_validates_cas_hashes()
+ {
+    let fx = SyntheticFixture::build().await;
+    importer::run(fx.import_args(true)).await.unwrap();
+
+    // Seed an active peer pairing row with a secret bearer token in the source DB.
+    let secret_token = "live-peer-token-must-be-scrubbed";
+    {
+        let conn = rusqlite::Connection::open(&fx.sqlite_path).unwrap();
+        conn.execute(
+            "INSERT INTO weft_pairing (app_id, workspace_id, id, base_url, trusted_cert_pem, bearer_token, route, enabled) \
+             VALUES ('trove', 'native-import-test', 'peer-1', 'https://peer.internal:8443', 'CERT', ?1, 'direct', 1)",
+            [secret_token],
+        )
+        .unwrap();
+    }
+
+    // Capture baseline & derive two phase copies, and verify sample_file_hashes returns valid 64-hex hashes.
+    let baseline = BaselineSnapshot::capture(&fx.sqlite_path, None, None)
+        .await
+        .unwrap();
+    let sampled_hashes = baseline.sample_file_hashes(16).unwrap();
+    assert_eq!(sampled_hashes.len(), 6);
+    assert!(
+        sampled_hashes
+            .iter()
+            .all(|h| snapshot::is_valid_cas_hash(h))
+    );
+    let derived = baseline.derive_copy("peer-check").unwrap();
+    let explicit_dir = snapshot::create_private_tempdir("trove-explicit-").unwrap();
+    let explicit_copy = explicit_dir.path().join("copy.sqlite");
+    baseline.derive_copy_to(&explicit_copy).unwrap();
+
+    // 1. Source DB MUST still have its untouched pairing row.
+    let src_conn = snapshot::open_sqlite_readonly(&fx.sqlite_path).unwrap();
+    let src_pairings: i64 = src_conn
+        .query_row("SELECT COUNT(*) FROM weft_pairing", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(src_pairings, 1);
+
+    // 2. Derived copies MUST have ZERO rows in `weft_pairing`.
+    for copy_path in [&derived, &explicit_copy] {
+        let copy_conn = snapshot::open_sqlite_readonly(copy_path).unwrap();
+        let count: i64 = copy_conn
+            .query_row("SELECT COUNT(*) FROM weft_pairing", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            count, 0,
+            "weft_pairing must be cleared on disposable copies"
+        );
+    }
+
+    // 3. Staging directory MUST be `0700` and derived DB file MUST be `0600` on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dir_mode = std::fs::metadata(derived.parent().unwrap()).unwrap().mode() & 0o777;
+        let explicit_dir_mode = std::fs::metadata(explicit_dir.path()).unwrap().mode() & 0o777;
+        let file_mode = std::fs::metadata(&derived).unwrap().mode() & 0o777;
+        assert_eq!(
+            dir_mode, 0o700,
+            "staging dir must be 0700, got {:o}",
+            dir_mode
+        );
+        assert_eq!(explicit_dir_mode, 0o700);
+        assert_eq!(
+            file_mode, 0o600,
+            "derived DB file must be 0600, got {:o}",
+            file_mode
+        );
+    }
+
+    // 4. Credential-bearing DSN passed as `--db` MUST never leak secret/host/user into error diagnostics.
+    let dsn_secret = "SuperSecretPgPass88";
+    let dsn_err = snapshot::validate_readable_sqlite_source(Path::new(&format!(
+        "postgres://trove_root:{dsn_secret}@10.20.30.40:5432/prod"
+    )))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        !dsn_err.contains(dsn_secret),
+        "leaked DSN secret: {dsn_err}"
+    );
+    assert!(
+        !dsn_err.contains("10.20.30.40"),
+        "leaked DSN host: {dsn_err}"
+    );
+    assert!(
+        !dsn_err.contains("trove_root"),
+        "leaked DSN user: {dsn_err}"
+    );
+
+    // 5. Invalid/traversal CAS hashes MUST be rejected before joining shard paths.
+    let cas_dst = explicit_dir.path().join("cas-dst");
+    for bad_hash in [
+        "../../etc/passwd",
+        "ABCD".repeat(16).as_str(),
+        "short1234",
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+    ] {
+        assert!(!snapshot::is_valid_cas_hash(bad_hash));
+        assert!(
+            snapshot::copy_single_sharded(&fx.cas_target_dir, &cas_dst, "objects", bad_hash)
+                .is_err(),
+            "copy_single_sharded must reject invalid hash {bad_hash:?}"
+        );
+        assert!(
+            snapshot::prepare_private_cas_copy(
+                &fx.cas_target_dir,
+                &cas_dst,
+                &[bad_hash.to_owned()],
+            )
+            .is_err(),
+            "prepare_private_cas_copy must reject invalid hash {bad_hash:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_wal_zero_sidecar_creation_and_concurrent_writer_pinned_snapshot() {
+    // Part A: Idle WAL-mode DB with NO `-wal` and NO `-shm` in source dir:
+    // snapshot_sqlite_readonly AND db_stats MUST NOT create `-wal` or `-shm` in the source directory!
+    let fx = SyntheticFixture::build().await;
+    importer::run(fx.import_args(true)).await.unwrap();
+    {
+        let conn = rusqlite::Connection::open(&fx.sqlite_path).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    let src_dir = fx.sqlite_path.parent().unwrap();
+    let wal_path = fx.sqlite_path.with_file_name("target.sqlite-wal");
+    let shm_path = fx.sqlite_path.with_file_name("target.sqlite-shm");
+    assert!(
+        !wal_path.exists() && !shm_path.exists(),
+        "setup: idle DB must have no sidecars"
+    );
+
+    let snap_out = src_dir.join("idle-snap.sqlite");
+    let snap_meta = snapshot::snapshot_sqlite_readonly(&fx.sqlite_path, &snap_out, None).unwrap();
+    assert!(snap_meta.staged_idle_copy);
+    assert!(
+        !wal_path.exists(),
+        "snapshot created -wal on idle source DB"
+    );
+    assert!(
+        !shm_path.exists(),
+        "snapshot created -shm on idle source DB"
+    );
+
+    let _stats = db_stats::run(DbStatsArgs {
+        db: fx.sqlite_path.clone(),
+        json: true,
+        json_report: None,
+    })
+    .await
+    .unwrap();
+    assert!(
+        !wal_path.exists(),
+        "db-stats created -wal on idle source DB"
+    );
+    assert!(
+        !shm_path.exists(),
+        "db-stats created -shm on idle source DB"
+    );
+
+    // Part B: Idle WAL DB with an uncheckpointed `-wal` file and NO `-shm` (e.g. cold backup copy):
+    // staging must replay committed WAL rows inside private 0700 tempdir without creating `-shm` in source dir.
+    let wal_only_dir = tempfile::tempdir().unwrap();
+    let orig_db = wal_only_dir.path().join("orig.sqlite");
+    let orig_wal = wal_only_dir.path().join("orig.sqlite-wal");
+    let copied_dir = tempfile::tempdir().unwrap();
+    let copied_db = copied_dir.path().join("unclean.sqlite");
+    let copied_wal = copied_dir.path().join("unclean.sqlite-wal");
+    let copied_shm = copied_dir.path().join("unclean.sqlite-shm");
+    {
+        let w = rusqlite::Connection::open(&orig_db).unwrap();
+        w.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             INSERT INTO t VALUES ('a', 'main');
+             PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO t VALUES ('b', 'uncheckpointed_wal_value');",
+        )
+        .unwrap();
+        std::fs::copy(&orig_db, &copied_db).unwrap();
+        std::fs::copy(&orig_wal, &copied_wal).unwrap();
+    }
+    assert!(!copied_shm.exists());
+    let unclean_snap = wal_only_dir.path().join("unclean-snap.sqlite");
+    let meta_unclean = snapshot::snapshot_sqlite_readonly(&copied_db, &unclean_snap, None).unwrap();
+    assert!(meta_unclean.staged_idle_copy);
+    assert!(
+        !copied_shm.exists(),
+        "snapshot must never create -shm in source dir"
+    );
+    let check_conn = snapshot::open_sqlite_readonly(&unclean_snap).unwrap();
+    let val: String = check_conn
+        .query_row("SELECT v FROM t WHERE k = 'b'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(val, "uncheckpointed_wal_value");
+
+    // Part C: Active `-shm` DB with continuous concurrent writer committing rows during snapshot:
+    // pinned read transaction must complete cleanly without infinite Backup::step restarts.
+    let busy_dir = tempfile::tempdir().unwrap();
+    let busy_db = busy_dir.path().join("busy.sqlite");
+    {
+        let init = rusqlite::Connection::open(&busy_db).unwrap();
+        init.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE log (id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL);
+             INSERT INTO log (payload) VALUES ('seed-0');",
+        )
+        .unwrap();
+    }
+    let stop_writer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started_writer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_clone = stop_writer.clone();
+    let started_clone = started_writer.clone();
+    let busy_db_for_writer = busy_db.clone();
+    let writer_handle = std::thread::spawn(move || {
+        let w = rusqlite::Connection::open(&busy_db_for_writer).unwrap();
+        w.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+        w.execute(
+            "INSERT INTO log (payload) VALUES ('active-writer-ready')",
+            [],
+        )
+        .unwrap();
+        started_clone.store(true, std::sync::atomic::Ordering::Release);
+        let mut seq = 1u64;
+        while !stop_clone.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = w.execute(
+                "INSERT INTO log (payload) VALUES (?1)",
+                [format!("payload-{seq}-{}", "x".repeat(256))],
+            );
+            seq += 1;
+        }
+    });
+    while !started_writer.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    let busy_snap = busy_dir.path().join("busy-snap.sqlite");
+    let busy_meta = snapshot::snapshot_sqlite_readonly(&busy_db, &busy_snap, None).unwrap();
+    stop_writer.store(true, std::sync::atomic::Ordering::Release);
+    writer_handle.join().unwrap();
+    assert!(!busy_meta.staged_idle_copy);
+    assert!(busy_meta.pages_copied > 0);
+    let busy_check = snapshot::open_sqlite_readonly(&busy_snap).unwrap();
+    let busy_rows: i64 = busy_check
+        .query_row("SELECT COUNT(*) FROM log", [], |r| r.get(0))
+        .unwrap();
+    assert!(busy_rows >= 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejects_colliding_output_paths_before_writing() {
+    let fx = SyntheticFixture::build().await;
+    importer::run(fx.import_args(true)).await.unwrap();
+    let db_before = file_fingerprint(&fx.sqlite_path).unwrap();
+    let bundle_before = file_fingerprint(&fx.bundle_path).unwrap();
+
+    // 1. Direct guard checks: same file, -wal/-shm sidecar, inside protected dir, duplicate outputs.
+    let wal_collision = fx.sqlite_path.with_file_name("target.sqlite-wal");
+    let shm_collision = fx.sqlite_path.with_file_name("target.sqlite-shm");
+    assert!(
+        validate_output_paths_disjoint(
+            &[("--progress-file", fx.sqlite_path.as_path())],
+            &[("--db", fx.sqlite_path.as_path())],
+            &[],
+        )
+        .is_err()
+    );
+    assert!(
+        validate_output_paths_disjoint(
+            &[("--json-report", wal_collision.as_path())],
+            &[("--db", fx.sqlite_path.as_path())],
+            &[],
+        )
+        .is_err()
+    );
+    assert!(
+        validate_output_paths_disjoint(
+            &[("--output", shm_collision.as_path())],
+            &[("--db", fx.sqlite_path.as_path())],
+            &[],
+        )
+        .is_err()
+    );
+    assert!(
+        validate_output_paths_disjoint(
+            &[(
+                "--json-report",
+                fx.cas_target_dir.join("report.json").as_path()
+            )],
+            &[],
+            &[("--cas-root", fx.cas_target_dir.as_path())],
+        )
+        .is_err()
+    );
+    let dup = fx._dir.path().join("same.json");
+    assert!(
+        validate_output_paths_disjoint(
+            &[
+                ("--output", dup.as_path()),
+                ("--progress-file", dup.as_path())
+            ],
+            &[],
+            &[],
+        )
+        .is_err()
+    );
+
+    // 2. End-to-end subcommands reject collisions BEFORE modifying source DB or bundle.
+    assert!(
+        db_stats::run(DbStatsArgs {
+            db: fx.sqlite_path.clone(),
+            json: true,
+            json_report: Some(fx.sqlite_path.clone()),
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        preflight::run(PreflightArgs {
+            bundle: fx.bundle_path.clone(),
+            cas_source_roots: vec![fx.cas_source_dir.clone()],
+            cas_target_root: fx.cas_target_dir.clone(),
+            json_report: Some(fx.bundle_path.clone()),
+        })
+        .await
+        .is_err()
+    );
+    let mut bad_import = fx.import_args(false);
+    bad_import.progress_file = Some(fx.sqlite_path.with_file_name("target.sqlite-wal"));
+    assert!(importer::run(bad_import).await.is_err());
+
+    assert_eq!(db_before, file_fingerprint(&fx.sqlite_path).unwrap());
+    assert_eq!(bundle_before, file_fingerprint(&fx.bundle_path).unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn db_stats_fails_closed_on_missing_current_schema_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy_db = dir.path().join("legacy.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&legacy_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE weft_item (local_id INTEGER PRIMARY KEY, alive INTEGER, kind TEXT, types TEXT);",
+        )
+        .unwrap();
+    }
+    let err = db_stats::run(DbStatsArgs {
+        db: legacy_db,
+        json: true,
+        json_report: None,
+    })
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("missing required table"),
+        "db-stats must fail closed on missing current-schema tables, got: {err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preflight_fails_closed_on_non_bundle_corrupt_manifest_and_orphan_target_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_cas = dir.path().join("src-cas");
+    let dst_cas = dir.path().join("dst-cas");
+    std::fs::create_dir_all(&src_cas).unwrap();
+    std::fs::create_dir_all(&dst_cas).unwrap();
+
+    // 1. Non-bundle SQLite DB MUST fail closed instead of reporting 0 files / 0 missing.
+    let non_bundle = dir.path().join("not-a-bundle.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&non_bundle).unwrap();
+        conn.execute_batch("CREATE TABLE random_data (id INTEGER PRIMARY KEY);")
+            .unwrap();
+    }
+    let err = preflight::run(PreflightArgs {
+        bundle: non_bundle,
+        cas_source_roots: vec![src_cas.clone()],
+        cas_target_root: dst_cas.clone(),
+        json_report: None,
+    })
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("missing required table"),
+        "expected non-bundle schema error, got: {err}"
+    );
+
+    // 2. Bundle with invalid/traversal blake3_hex MUST be rejected.
+    let bad_hash_bundle = dir.path().join("bad-hash.sqlite");
+    {
+        let db = Database::connect(importer::sqlite_rwc_url(&bad_hash_bundle).unwrap())
+            .await
+            .unwrap();
+        create_bundle_schema(&db).await.unwrap();
+        db.execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "INSERT INTO files (id, artifact_id, variant_key, is_preferred, media_role, size_bytes, blake3_hex) \
+             VALUES (1, 1, 'original', 1, 'primary', 10, '../../etc/passwd')",
+        ))
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+    }
+    assert!(
+        preflight::run(PreflightArgs {
+            bundle: bad_hash_bundle,
+            cas_source_roots: vec![src_cas.clone()],
+            cas_target_root: dst_cas.clone(),
+            json_report: None,
+        })
+        .await
+        .is_err()
+    );
+
+    // 3. Corrupted manifest + orphan target object (missing from source) MUST NOT be counted Ready/resolvable.
+    let fx = SyntheticFixture::build().await;
+    // Adopt w1_orig validly into target CAS, then corrupt its embedded hash in the manifest header.
+    let (h1, s1) = fx.blob_hashes["w1_orig"].clone();
+    let (h2, s2) = fx.blob_hashes["w2_orig"].clone();
+    {
+        let target_store = weft_core::files::FileStore::open(&fx.cas_target_dir).unwrap();
+        let cancel = weft_core::CancellationToken::new();
+        let src_file = fx.cas_source_dir.join(&h1[0..2]).join(&h1);
+        target_store
+            .adopt_immutable_object(
+                &src_file,
+                &weft_core::files::Manifest {
+                    hash: h1.clone(),
+                    size: s1,
+                },
+                &cancel,
+            )
+            .unwrap();
+    }
+    // Corrupt byte 8 of w1_orig's manifest (the embedded 64-hex hash field), keeping exact byte length & magic!
+    let m1_path = fx
+        .cas_target_dir
+        .join("manifests")
+        .join(&h1[0..2])
+        .join(&h1[2..4])
+        .join(&h1);
+    let mut m1_bytes = std::fs::read(&m1_path).unwrap();
+    m1_bytes[8] = if m1_bytes[8] == b'0' { b'1' } else { b'0' };
+    std::fs::write(&m1_path, &m1_bytes).unwrap();
+
+    // Place w2_orig ONLY in target CAS `objects/` (NO manifest!) and delete it from source CAS:
+    // matches `importer.rs` where an orphan target object without manifest cannot be adopted when source lacks it.
+    let orphan_dst = fx
+        .cas_target_dir
+        .join("objects")
+        .join(&h2[0..2])
+        .join(&h2[2..4])
+        .join(&h2);
+    std::fs::create_dir_all(orphan_dst.parent().unwrap()).unwrap();
+    let src2 = fx.cas_source_dir.join(&h2[0..2]).join(&h2);
+    std::fs::copy(&src2, &orphan_dst).unwrap();
+    std::fs::remove_file(&src2).unwrap();
+    assert_eq!(std::fs::metadata(&orphan_dst).unwrap().len(), s2);
+
+    let report = preflight::run(PreflightArgs {
+        bundle: fx.bundle_path.clone(),
+        cas_source_roots: vec![fx.cas_source_dir.clone()],
+        cas_target_root: fx.cas_target_dir.clone(),
+        json_report: None,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        report.cas.existing_manifests, 0,
+        "corrupted manifest must not count as valid"
+    );
+    assert_eq!(report.cas.invalid_target_manifests, 1);
+    assert_eq!(report.ready_denominator.already_ready_file_items, 0);
+    assert_eq!(report.cas.target_orphan_objects_without_manifest, 1);
+    assert_eq!(report.cas.source_objects_missing, 1);
+    assert_eq!(report.ready_denominator.missing_file_items, 1);
+    assert_eq!(report.ready_denominator.resolvable_file_items, 5);
 }

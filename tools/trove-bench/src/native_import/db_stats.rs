@@ -3,14 +3,21 @@
 //! `weft_mount_generation`/`weft_mount_derived` states per view, and `weft_item_body_state`/`work_body` counts.
 use super::{
     bundle::BoxError,
-    progress::{sanitize_cursor, write_json_atomic},
-    snapshot::{open_sqlite_readonly, validate_readable_sqlite_source},
+    progress::{
+        collect_optional_outputs, sanitize_cursor, validate_output_paths_disjoint,
+        write_json_atomic,
+    },
+    snapshot::{
+        ReadOnlySqliteHandle, sea_select_to_rusqlite, sqlite_table_exists,
+        validate_readable_sqlite_source,
+    },
 };
 use clap::Args;
 use rusqlite::Connection;
+use sea_orm::sea_query::{Alias, Expr, ExprTrait, JoinType, Order, Query};
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
@@ -24,6 +31,15 @@ const PROPERTY_PREFIXES: &[&str] = &[
     "sqlite_autoindex_weft_item_eav_",
     "sqlite_autoindex_weft_item_presence",
     "sqlite_autoindex_weft_item_value_route",
+];
+
+const REQUIRED_CURRENT_SCHEMA_TABLES: [&str; 6] = [
+    "weft_item_space",
+    "weft_item",
+    "weft_item_type",
+    "weft_item_name",
+    "weft_item_body_state",
+    "weft_item_local_file",
 ];
 
 #[derive(Args, Clone, Debug)]
@@ -155,15 +171,6 @@ pub struct DbStatsReport {
     pub elapsed_ms: f64,
 }
 
-fn has_table(conn: &Connection, table: &str) -> Result<bool, BoxError> {
-    let present: i64 = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        [table],
-        |row| row.get(0),
-    )?;
-    Ok(present != 0)
-}
-
 fn sidecar_stat(db_path: &Path, suffix: &str) -> (bool, u64) {
     let mut os = db_path.as_os_str().to_os_string();
     os.push(suffix);
@@ -176,7 +183,7 @@ fn sidecar_stat(db_path: &Path, suffix: &str) -> (bool, u64) {
 fn query_pragma_u64(conn: &Connection, pragma: &str) -> Result<u64, BoxError> {
     let sql = format!("PRAGMA {pragma}");
     let val: i64 = conn.query_row(&sql, [], |row| row.get(0))?;
-    Ok(u64::try_from(val.max(0)).unwrap_or(0))
+    Ok(u64::try_from(val).unwrap_or(0))
 }
 
 fn query_dbstat_rows(conn: &Connection) -> Result<Vec<(String, u64, u64)>, rusqlite::Error> {
@@ -190,8 +197,8 @@ fn query_dbstat_rows(conn: &Connection) -> Result<Vec<(String, u64, u64)>, rusql
                 let pages: i64 = row.get(2)?;
                 Ok((
                     name,
-                    u64::try_from(bytes.max(0)).unwrap_or(0),
-                    u64::try_from(pages.max(0)).unwrap_or(0),
+                    u64::try_from(bytes).unwrap_or(0),
+                    u64::try_from(pages).unwrap_or(0),
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -209,8 +216,8 @@ fn query_dbstat_rows(conn: &Connection) -> Result<Vec<(String, u64, u64)>, rusql
             let pages: i64 = row.get(2)?;
             Ok((
                 name,
-                u64::try_from(bytes.max(0)).unwrap_or(0),
-                u64::try_from(pages.max(0)).unwrap_or(0),
+                u64::try_from(bytes).unwrap_or(0),
+                u64::try_from(pages).unwrap_or(0),
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -218,15 +225,28 @@ fn query_dbstat_rows(conn: &Connection) -> Result<Vec<(String, u64, u64)>, rusql
 }
 
 fn collect_storage_breakdown(conn: &Connection) -> Result<StorageBreakdown, BoxError> {
-    // Catalog table and index metadata from sqlite_master.
-    let mut master_stmt = conn.prepare(
-        "SELECT name, type, tbl_name \
-         FROM sqlite_master \
-         WHERE type IN ('table', 'index') \
-         ORDER BY type DESC, name ASC",
-    )?;
+    // Catalog table and index metadata from sqlite_master via SeaQuery.
+    let master_query = Query::select()
+        .columns([
+            Alias::new("name"),
+            Alias::new("type"),
+            Alias::new("tbl_name"),
+        ])
+        .from(Alias::new("sqlite_master"))
+        .and_where(Expr::col(Alias::new("type")).is_in(["table", "index"]))
+        .order_by(Alias::new("type"), Order::Desc)
+        .order_by(Alias::new("name"), Order::Asc)
+        .to_owned();
+    let (master_sql, master_params) = sea_select_to_rusqlite(&master_query)?;
+    let master_refs: Vec<&dyn rusqlite::ToSql> = master_params
+        .iter()
+        .map(|v| v as &dyn rusqlite::ToSql)
+        .collect();
+    let mut master_stmt = conn.prepare(&master_sql)?;
     let master_entries: Vec<(String, String, String)> = master_stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .query_map(master_refs.as_slice(), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut meta_by_name: BTreeMap<String, (String, String)> = BTreeMap::new();
     for (name, kind, tbl) in &master_entries {
@@ -289,11 +309,16 @@ fn collect_storage_breakdown(conn: &Connection) -> Result<StorageBreakdown, BoxE
             let mut objects = Vec::with_capacity(master_entries.len());
             for (name, kind, table_name) in master_entries {
                 let row_count = if kind == "table" && !name.starts_with("sqlite_") {
-                    let quoted = name.replace('"', "\"\"");
-                    let sql = format!("SELECT COUNT(*) FROM \"{quoted}\"");
-                    conn.query_row(&sql, [], |row| row.get::<_, i64>(0))
+                    let count_query = Query::select()
+                        .expr(Expr::cust("COUNT(*)"))
+                        .from(Alias::new(&name))
+                        .to_owned();
+                    sea_select_to_rusqlite(&count_query)
                         .ok()
-                        .map(|n| u64::try_from(n.max(0)).unwrap_or(0))
+                        .and_then(|(sql, _)| {
+                            conn.query_row(&sql, [], |row| row.get::<_, i64>(0)).ok()
+                        })
+                        .map(|n| u64::try_from(n).unwrap_or(0))
                 } else {
                     None
                 };
@@ -321,17 +346,29 @@ fn collect_storage_breakdown(conn: &Connection) -> Result<StorageBreakdown, BoxE
 }
 
 fn collect_spaces(conn: &Connection) -> Result<Vec<SpaceSummary>, BoxError> {
-    if !has_table(conn, "weft_item_space")? {
-        return Ok(Vec::new());
-    }
-    let mut stmt = conn.prepare(
-        "SELECT app_id, workspace_id, epoch, head, change_head, \
-                item_count, edge_count, pending, raw_bytes, projection_bytes \
-         FROM weft_item_space \
-         ORDER BY app_id ASC, workspace_id ASC",
-    )?;
+    let query = Query::select()
+        .columns([
+            Alias::new("app_id"),
+            Alias::new("workspace_id"),
+            Alias::new("epoch"),
+            Alias::new("head"),
+            Alias::new("change_head"),
+            Alias::new("item_count"),
+            Alias::new("edge_count"),
+            Alias::new("pending"),
+            Alias::new("raw_bytes"),
+            Alias::new("projection_bytes"),
+        ])
+        .from(Alias::new("weft_item_space"))
+        .order_by(Alias::new("app_id"), Order::Asc)
+        .order_by(Alias::new("workspace_id"), Order::Asc)
+        .to_owned();
+    let (sql, params) = sea_select_to_rusqlite(&query)?;
+    let refs: Vec<&dyn rusqlite::ToSql> =
+        params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
-        .query_map([], |row| {
+        .query_map(refs.as_slice(), |row| {
             Ok(SpaceSummary {
                 app_id: row.get(0)?,
                 workspace_id: row.get(1)?,
@@ -363,14 +400,26 @@ fn collect_mount_generations(
 ) -> Result<(usize, usize, Vec<MountViewGenerationStats>), BoxError> {
     let mut gen_rows_by_key: BTreeMap<(String, String), RawGenRow> = BTreeMap::new();
     let mut mount_generation_table_rows = 0usize;
-    if has_table(conn, "weft_mount_generation")? {
-        let mut stmt = conn.prepare(
-            "SELECT mount_id, generation_id, boundary_id, name, nodes \
-             FROM weft_mount_generation \
-             ORDER BY mount_id ASC, name ASC, generation_id ASC",
-        )?;
+    if sqlite_table_exists(conn, "weft_mount_generation")? {
+        let query = Query::select()
+            .columns([
+                Alias::new("mount_id"),
+                Alias::new("generation_id"),
+                Alias::new("boundary_id"),
+                Alias::new("name"),
+                Alias::new("nodes"),
+            ])
+            .from(Alias::new("weft_mount_generation"))
+            .order_by(Alias::new("mount_id"), Order::Asc)
+            .order_by(Alias::new("name"), Order::Asc)
+            .order_by(Alias::new("generation_id"), Order::Asc)
+            .to_owned();
+        let (sql, params) = sea_select_to_rusqlite(&query)?;
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map(refs.as_slice(), |row| {
                 Ok(RawGenRow {
                     mount_id: row.get(0)?,
                     generation_id: row.get(1)?,
@@ -388,18 +437,35 @@ fn collect_mount_generations(
 
     let mut grouped: BTreeMap<(String, String, String), Vec<MountGenerationDetail>> =
         BTreeMap::new();
-    let mut seen_gen_keys = std::collections::BTreeSet::new();
+    let mut seen_gen_keys = BTreeSet::new();
     let mut mount_derived_table_rows = 0usize;
 
-    if has_table(conn, "weft_mount_derived")? {
-        let mut stmt = conn.prepare(
-            "SELECT mount_id, generation_id, boundary_id, name, phase, \
-                    gen_seq, gen_ordinal, input_epoch, input_head, dirty_head \
-             FROM weft_mount_derived \
-             ORDER BY mount_id ASC, name ASC, gen_ordinal ASC, gen_seq ASC",
-        )?;
+    if sqlite_table_exists(conn, "weft_mount_derived")? {
+        let query = Query::select()
+            .columns([
+                Alias::new("mount_id"),
+                Alias::new("generation_id"),
+                Alias::new("boundary_id"),
+                Alias::new("name"),
+                Alias::new("phase"),
+                Alias::new("gen_seq"),
+                Alias::new("gen_ordinal"),
+                Alias::new("input_epoch"),
+                Alias::new("input_head"),
+                Alias::new("dirty_head"),
+            ])
+            .from(Alias::new("weft_mount_derived"))
+            .order_by(Alias::new("mount_id"), Order::Asc)
+            .order_by(Alias::new("name"), Order::Asc)
+            .order_by(Alias::new("gen_ordinal"), Order::Asc)
+            .order_by(Alias::new("gen_seq"), Order::Asc)
+            .to_owned();
+        let (sql, params) = sea_select_to_rusqlite(&query)?;
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map(refs.as_slice(), |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -448,17 +514,12 @@ fn collect_mount_generations(
         }
     }
 
-    // Include any `weft_mount_generation` rows that do not have a paired `weft_mount_derived` row.
     for (key, gen_row) in gen_rows_by_key {
         if seen_gen_keys.contains(&key) {
             continue;
         }
         grouped
-            .entry((
-                gen_row.mount_id,
-                gen_row.name,
-                gen_row.boundary_id.clone(),
-            ))
+            .entry((gen_row.mount_id, gen_row.name, gen_row.boundary_id.clone()))
             .or_default()
             .push(MountGenerationDetail {
                 generation_id: gen_row.generation_id,
@@ -507,95 +568,148 @@ fn collect_mount_generations(
         });
     }
 
-    Ok((mount_generation_table_rows, mount_derived_table_rows, mount_views))
+    Ok((
+        mount_generation_table_rows,
+        mount_derived_table_rows,
+        mount_views,
+    ))
 }
 
 fn collect_body_and_file_stats(conn: &Connection) -> Result<BodyAndFileStats, BoxError> {
-    let mut stats = BodyAndFileStats::default();
-    if has_table(conn, "weft_item_body_state")? {
-        stats.body_state_table_present = true;
-        let (total, selected, initialized, with_text, pending, raw_bytes): (
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-        ) = conn.query_row(
-            "SELECT \
-                COUNT(*), \
-                COALESCE(SUM(CASE WHEN selected != 0 THEN 1 ELSE 0 END), 0), \
-                COALESCE(SUM(CASE WHEN initialized != 0 THEN 1 ELSE 0 END), 0), \
-                COALESCE(SUM(CASE WHEN text IS NOT NULL AND LENGTH(text) > 0 THEN 1 ELSE 0 END), 0), \
-                COALESCE(SUM(CASE WHEN pending > 0 THEN 1 ELSE 0 END), 0), \
-                COALESCE(SUM(raw_bytes), 0) \
-             FROM weft_item_body_state",
-            [],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            },
-        )?;
-        stats.body_state_rows = u64::try_from(total.max(0)).unwrap_or(0);
-        stats.body_state_selected = u64::try_from(selected.max(0)).unwrap_or(0);
-        stats.body_state_initialized = u64::try_from(initialized.max(0)).unwrap_or(0);
-        stats.body_state_with_text = u64::try_from(with_text.max(0)).unwrap_or(0);
-        stats.body_state_pending = u64::try_from(pending.max(0)).unwrap_or(0);
-        stats.body_state_raw_bytes_total = u64::try_from(raw_bytes.max(0)).unwrap_or(0);
-    }
+    let mut stats = BodyAndFileStats {
+        body_state_table_present: true,
+        ..BodyAndFileStats::default()
+    };
 
-    if has_table(conn, "weft_item")? {
-        // Use indexed type lookup via `weft_item_type` + `weft_item_name` when available.
-        if has_table(conn, "weft_item_type")? && has_table(conn, "weft_item_name")? {
-            let wb: i64 = conn.query_row(
-                "SELECT COUNT(*) \
-                 FROM weft_item_type t \
-                 JOIN weft_item_name n ON n.space_id = t.space_id AND n.name_id = t.type_id \
-                 JOIN weft_item i ON i.local_id = t.owner_key \
-                 WHERE t.owner_kind = 0 AND n.name = ?1 AND i.alive != 0",
-                [trove_core::library::catalog::WORK_BODY_TYPE],
-                |row| row.get(0),
-            )?;
-            stats.work_body_items_alive = u64::try_from(wb.max(0)).unwrap_or(0);
-        } else {
-            let wb: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM weft_item WHERE alive != 0 AND types LIKE '%\"trove:work_body\"%'",
-                [],
-                |row| row.get(0),
-            )?;
-            stats.work_body_items_alive = u64::try_from(wb.max(0)).unwrap_or(0);
-        }
+    // 1. `weft_item_body_state` aggregate stats via SeaQuery.
+    let body_query = Query::select()
+        .expr(Expr::cust("COUNT(*)"))
+        .expr(Expr::cust(
+            "COALESCE(SUM(CASE WHEN selected != 0 THEN 1 ELSE 0 END), 0)",
+        ))
+        .expr(Expr::cust(
+            "COALESCE(SUM(CASE WHEN initialized != 0 THEN 1 ELSE 0 END), 0)",
+        ))
+        .expr(Expr::cust(
+            "COALESCE(SUM(CASE WHEN text IS NOT NULL AND LENGTH(text) > 0 THEN 1 ELSE 0 END), 0)",
+        ))
+        .expr(Expr::cust(
+            "COALESCE(SUM(CASE WHEN pending > 0 THEN 1 ELSE 0 END), 0)",
+        ))
+        .expr(Expr::cust("COALESCE(SUM(raw_bytes), 0)"))
+        .from(Alias::new("weft_item_body_state"))
+        .to_owned();
+    let (body_sql, body_params) = sea_select_to_rusqlite(&body_query)?;
+    let body_refs: Vec<&dyn rusqlite::ToSql> = body_params
+        .iter()
+        .map(|v| v as &dyn rusqlite::ToSql)
+        .collect();
+    let (total, selected, initialized, with_text, pending, raw_bytes): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = conn.query_row(&body_sql, body_refs.as_slice(), |row| {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+        ))
+    })?;
+    stats.body_state_rows = u64::try_from(total).unwrap_or(0);
+    stats.body_state_selected = u64::try_from(selected).unwrap_or(0);
+    stats.body_state_initialized = u64::try_from(initialized).unwrap_or(0);
+    stats.body_state_with_text = u64::try_from(with_text).unwrap_or(0);
+    stats.body_state_pending = u64::try_from(pending).unwrap_or(0);
+    stats.body_state_raw_bytes_total = u64::try_from(raw_bytes).unwrap_or(0);
 
-        let (text_alive, file_alive): (i64, i64) = conn.query_row(
-            "SELECT \
-                COALESCE(SUM(CASE WHEN kind = 'text' THEN 1 ELSE 0 END), 0), \
-                COALESCE(SUM(CASE WHEN kind = 'file' THEN 1 ELSE 0 END), 0) \
-             FROM weft_item WHERE alive != 0",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        stats.text_kind_items_alive = u64::try_from(text_alive.max(0)).unwrap_or(0);
-        stats.file_items_alive = u64::try_from(file_alive.max(0)).unwrap_or(0);
-    }
+    // 2. Indexed `trove:work_body` alive item count strictly via current-schema
+    //    `weft_item_type` + `weft_item_name` + `weft_item` (no legacy fallback).
+    let t = Alias::new("t");
+    let n = Alias::new("n");
+    let i = Alias::new("i");
+    let wb_query = Query::select()
+        .expr(Expr::cust("COUNT(*)"))
+        .from_as(Alias::new("weft_item_type"), t.clone())
+        .join_as(
+            JoinType::InnerJoin,
+            Alias::new("weft_item_name"),
+            n.clone(),
+            Expr::col((n.clone(), Alias::new("space_id")))
+                .equals((t.clone(), Alias::new("space_id")))
+                .and(
+                    Expr::col((n.clone(), Alias::new("name_id")))
+                        .equals((t.clone(), Alias::new("type_id"))),
+                ),
+        )
+        .join_as(
+            JoinType::InnerJoin,
+            Alias::new("weft_item"),
+            i.clone(),
+            Expr::col((i.clone(), Alias::new("local_id")))
+                .equals((t.clone(), Alias::new("owner_key"))),
+        )
+        .and_where(Expr::col((t.clone(), Alias::new("owner_kind"))).eq(0_i64))
+        .and_where(
+            Expr::col((n.clone(), Alias::new("name")))
+                .eq(trove_core::library::catalog::WORK_BODY_TYPE),
+        )
+        .and_where(Expr::col((i.clone(), Alias::new("alive"))).ne(0_i64))
+        .to_owned();
+    let (wb_sql, wb_params) = sea_select_to_rusqlite(&wb_query)?;
+    let wb_refs: Vec<&dyn rusqlite::ToSql> = wb_params
+        .iter()
+        .map(|v| v as &dyn rusqlite::ToSql)
+        .collect();
+    let wb: i64 = conn.query_row(&wb_sql, wb_refs.as_slice(), |row| row.get(0))?;
+    stats.work_body_items_alive = u64::try_from(wb).unwrap_or(0);
 
-    if has_table(conn, "weft_item_local_file")? {
-        let (total, ready): (i64, i64) = conn.query_row(
-            "SELECT \
-                COUNT(*), \
-                COALESCE(SUM(CASE WHEN status = 'ready' THEN 1 ELSE 0 END), 0) \
-             FROM weft_item_local_file",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        stats.local_files_total = u64::try_from(total.max(0)).unwrap_or(0);
-        stats.local_files_ready = u64::try_from(ready.max(0)).unwrap_or(0);
-    }
+    // 3. Alive text & file item counts from `weft_item` via SeaQuery.
+    let kind_query = Query::select()
+        .expr(Expr::cust(
+            "COALESCE(SUM(CASE WHEN kind = 'text' THEN 1 ELSE 0 END), 0)",
+        ))
+        .expr(Expr::cust(
+            "COALESCE(SUM(CASE WHEN kind = 'file' THEN 1 ELSE 0 END), 0)",
+        ))
+        .from(Alias::new("weft_item"))
+        .and_where(Expr::col(Alias::new("alive")).ne(0_i64))
+        .to_owned();
+    let (kind_sql, kind_params) = sea_select_to_rusqlite(&kind_query)?;
+    let kind_refs: Vec<&dyn rusqlite::ToSql> = kind_params
+        .iter()
+        .map(|v| v as &dyn rusqlite::ToSql)
+        .collect();
+    let (text_alive, file_alive): (i64, i64) =
+        conn.query_row(&kind_sql, kind_refs.as_slice(), |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    stats.text_kind_items_alive = u64::try_from(text_alive).unwrap_or(0);
+    stats.file_items_alive = u64::try_from(file_alive).unwrap_or(0);
+
+    // 4. Local file ready accounting from `weft_item_local_file` via SeaQuery.
+    let lf_query = Query::select()
+        .expr(Expr::cust("COUNT(*)"))
+        .expr(Expr::cust(
+            "COALESCE(SUM(CASE WHEN status = 'ready' THEN 1 ELSE 0 END), 0)",
+        ))
+        .from(Alias::new("weft_item_local_file"))
+        .to_owned();
+    let (lf_sql, lf_params) = sea_select_to_rusqlite(&lf_query)?;
+    let lf_refs: Vec<&dyn rusqlite::ToSql> = lf_params
+        .iter()
+        .map(|v| v as &dyn rusqlite::ToSql)
+        .collect();
+    let (lf_total, lf_ready): (i64, i64) = conn.query_row(&lf_sql, lf_refs.as_slice(), |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    stats.local_files_total = u64::try_from(lf_total).unwrap_or(0);
+    stats.local_files_ready = u64::try_from(lf_ready).unwrap_or(0);
 
     Ok(stats)
 }
@@ -703,12 +817,15 @@ pub async fn run(args: DbStatsArgs) -> Result<DbStatsReport, BoxError> {
 
 fn run_blocking(args: &DbStatsArgs) -> Result<DbStatsReport, BoxError> {
     let start = Instant::now();
+
+    // Reject output collisions with source `--db` (or its SQLite sidecars) BEFORE reading/writing.
+    let outputs = collect_optional_outputs(&[("--json-report", args.json_report.as_deref())]);
+    validate_output_paths_disjoint(&outputs, &[("--db", args.db.as_path())], &[])?;
+
     let canonical = validate_readable_sqlite_source(&args.db)?;
-    let conn = open_sqlite_readonly(&canonical)?;
 
-    // Sample all tables inside one consistent read transaction.
-    conn.execute_batch("BEGIN DEFERRED;")?;
-
+    // Capture true source disk footprint BEFORE opening SQLite (and open via ReadOnlySqliteHandle
+    // so idle WAL DBs never get sidecar files created in the source directory).
     let main_db_bytes = fs::metadata(&canonical)?.len();
     let (wal_present, wal_bytes) = sidecar_stat(&canonical, "-wal");
     let (shm_present, shm_bytes) = sidecar_stat(&canonical, "-shm");
@@ -723,10 +840,32 @@ fn run_blocking(args: &DbStatsArgs) -> Result<DbStatsReport, BoxError> {
             .saturating_add(shm_bytes),
     };
 
+    let handle = ReadOnlySqliteHandle::open(&canonical)?;
+    let conn = &handle.conn;
+
+    // Sample all tables inside one consistent read transaction.
+    conn.execute_batch("BEGIN DEFERRED;")?;
+
+    // Fail closed if required current-schema tables are missing.
+    let mut missing_tables = Vec::new();
+    for table in REQUIRED_CURRENT_SCHEMA_TABLES {
+        if !sqlite_table_exists(conn, table)? {
+            missing_tables.push(table);
+        }
+    }
+    if !missing_tables.is_empty() {
+        let _ = conn.execute_batch("ROLLBACK;");
+        return Err(format!(
+            "input SQLite does not match current Trove schema (missing required table(s): {})",
+            missing_tables.join(", ")
+        )
+        .into());
+    }
+
     let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
-    let page_size = query_pragma_u64(&conn, "page_size")?;
-    let page_count = query_pragma_u64(&conn, "page_count")?;
-    let freelist_count = query_pragma_u64(&conn, "freelist_count")?;
+    let page_size = query_pragma_u64(conn, "page_size")?;
+    let page_count = query_pragma_u64(conn, "page_count")?;
+    let freelist_count = query_pragma_u64(conn, "freelist_count")?;
     let pages = PageStats {
         journal_mode,
         page_size,
@@ -736,14 +875,14 @@ fn run_blocking(args: &DbStatsArgs) -> Result<DbStatsReport, BoxError> {
         freelist_bytes: freelist_count.saturating_mul(page_size),
     };
 
-    let storage = collect_storage_breakdown(&conn)?;
-    let spaces = collect_spaces(&conn)?;
+    let storage = collect_storage_breakdown(conn)?;
+    let spaces = collect_spaces(conn)?;
     let (mount_generation_table_rows, mount_derived_table_rows, mount_views) =
-        collect_mount_generations(&conn)?;
-    let bodies = collect_body_and_file_stats(&conn)?;
+        collect_mount_generations(conn)?;
+    let bodies = collect_body_and_file_stats(conn)?;
 
     let _ = conn.execute_batch("ROLLBACK;");
-    drop(conn);
+    drop(handle);
 
     let report = DbStatsReport {
         schema_version: 1,

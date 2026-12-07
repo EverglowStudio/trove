@@ -1,12 +1,17 @@
-//! Strictly read-only import preflight accounting: source objects, existing manifests,
-//! bytes to generate, Ready denominator, and search index budget.
+//! Strictly read-only import preflight accounting: required bundle schema validation,
+//! source objects, full WEFTFL02 manifest header verification, bytes to generate,
+//! Ready denominator matching `importer.rs`, and search index budget.
 use super::{
     bundle::BoxError,
-    progress::write_json_atomic,
-    snapshot::open_sqlite_readonly,
+    progress::{collect_optional_outputs, validate_output_paths_disjoint, write_json_atomic},
+    snapshot::{
+        ReadOnlySqliteHandle, is_valid_cas_hash, sanitized_path_label, sea_select_to_rusqlite,
+        sqlite_table_exists,
+    },
 };
 use clap::{ArgAction, Args};
 use rusqlite::Connection;
+use sea_orm::sea_query::{Alias, Expr, ExprTrait, Func, Order, Query, SimpleExpr};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,6 +29,19 @@ const MANIFEST_MAGIC: &[u8; 8] = b"WEFTFL02";
 const MANIFEST_HEADER_BYTES: u64 = 88;
 const MANIFEST_CHUNK_HASH_BYTES: u64 = 32;
 const CAS_CHUNK_SIZE: u64 = weft_core::files::CHUNK_SIZE as u64;
+const MAX_CAS_FILE_SIZE: u64 = weft_core::files::MAX_FILE_SIZE;
+
+const REQUIRED_BUNDLE_TABLES: [&str; 9] = [
+    "authors",
+    "collections",
+    "tags",
+    "works",
+    "work_bodies",
+    "artifacts",
+    "files",
+    "source_locations",
+    "edges",
+];
 
 #[derive(Args, Clone, Debug)]
 pub struct PreflightArgs {
@@ -66,7 +84,9 @@ pub struct CasPreflightAccounting {
     pub source_objects_missing: usize,
     pub source_size_mismatches: usize,
     pub target_objects_present: usize,
+    pub target_orphan_objects_without_manifest: usize,
     pub existing_manifests: usize,
+    pub invalid_target_manifests: usize,
     pub already_ready_in_target_cas: usize,
     pub manifests_to_generate: usize,
     pub manifest_bytes_to_generate: u64,
@@ -115,34 +135,78 @@ pub fn expected_manifest_bytes(file_size: u64) -> u64 {
     MANIFEST_HEADER_BYTES.saturating_add(chunks.saturating_mul(MANIFEST_CHUNK_HASH_BYTES))
 }
 
-fn has_table(conn: &Connection, table: &str) -> Result<bool, BoxError> {
-    let exists: i64 = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        [table],
-        |row| row.get(0),
-    )?;
-    Ok(exists != 0)
-}
-
 fn count_table(conn: &Connection, table: &str) -> Result<u64, BoxError> {
-    if !has_table(conn, table)? {
+    if !sqlite_table_exists(conn, table)? {
         return Ok(0);
     }
-    let sql = format!("SELECT COUNT(*) FROM \"{table}\"");
-    let count: i64 = conn.query_row(&sql, [], |row| row.get(0))?;
-    Ok(u64::try_from(count.max(0)).unwrap_or(0))
+    let query = Query::select()
+        .expr(Expr::cust("COUNT(*)"))
+        .from(Alias::new(table))
+        .to_owned();
+    let (sql, params) = sea_select_to_rusqlite(&query)?;
+    let refs: Vec<&dyn rusqlite::ToSql> =
+        params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+    let count: i64 = conn.query_row(&sql, refs.as_slice(), |row| row.get(0))?;
+    Ok(u64::try_from(count).unwrap_or(0))
 }
 
-fn query_sum_u64(conn: &Connection, table: &str, sql: &str) -> Result<u64, BoxError> {
-    if !has_table(conn, table)? {
+fn count_standalone_artifacts(conn: &Connection) -> Result<u64, BoxError> {
+    let query = Query::select()
+        .expr(Expr::cust("COUNT(*)"))
+        .from(Alias::new("artifacts"))
+        .and_where(Expr::col(Alias::new("work_id")).is_null())
+        .to_owned();
+    let (sql, params) = sea_select_to_rusqlite(&query)?;
+    let refs: Vec<&dyn rusqlite::ToSql> =
+        params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+    let count: i64 = conn.query_row(&sql, refs.as_slice(), |row| row.get(0))?;
+    Ok(u64::try_from(count).unwrap_or(0))
+}
+
+fn blob_len_expr(column: &str) -> SimpleExpr {
+    Func::coalesce([
+        Expr::from(
+            Func::cust(Alias::new("LENGTH"))
+                .arg(Expr::col(Alias::new(column)).cast_as(Alias::new("BLOB"))),
+        ),
+        Expr::val(0_i64),
+    ])
+    .into()
+}
+
+fn query_sum_columns_bytes(
+    conn: &Connection,
+    table: &str,
+    columns: &[&str],
+) -> Result<u64, BoxError> {
+    let mut iter = columns.iter();
+    let Some(&first) = iter.next() else {
         return Ok(0);
+    };
+    let mut sum_expr = blob_len_expr(first);
+    for &col in iter {
+        sum_expr = sum_expr.add(blob_len_expr(col));
     }
-    let val: i64 = conn.query_row(sql, [], |row| row.get(0))?;
-    Ok(u64::try_from(val.max(0)).unwrap_or(0))
+    let total_expr = Func::coalesce([
+        Expr::from(Func::cust(Alias::new("SUM")).arg(sum_expr)),
+        Expr::val(0_i64),
+    ]);
+    let query = Query::select()
+        .expr(total_expr)
+        .from(Alias::new(table))
+        .to_owned();
+    let (sql, params) = sea_select_to_rusqlite(&query)?;
+    let refs: Vec<&dyn rusqlite::ToSql> =
+        params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+    let val: i64 = conn.query_row(&sql, refs.as_slice(), |row| row.get(0))?;
+    Ok(u64::try_from(val).unwrap_or(0))
 }
 
-fn find_source_object_readonly(roots: &[PathBuf], blake3_hex: &str) -> Option<(PathBuf, fs::Metadata)> {
-    if blake3_hex.len() < 4 {
+fn find_source_object_readonly(
+    roots: &[PathBuf],
+    blake3_hex: &str,
+) -> Option<(PathBuf, fs::Metadata)> {
+    if !is_valid_cas_hash(blake3_hex) {
         return None;
     }
     let p1 = &blake3_hex[0..2];
@@ -166,7 +230,7 @@ fn find_source_object_readonly(roots: &[PathBuf], blake3_hex: &str) -> Option<(P
 }
 
 fn sharded_target_path(root: &Path, subdir: &str, hash: &str) -> Option<PathBuf> {
-    if hash.len() < 4 {
+    if !is_valid_cas_hash(hash) {
         return None;
     }
     Some(
@@ -177,18 +241,55 @@ fn sharded_target_path(root: &Path, subdir: &str, hash: &str) -> Option<PathBuf>
     )
 }
 
-fn check_valid_manifest_readonly(path: &Path, expected_file_size: u64) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManifestProbe {
+    Valid,
+    Missing,
+    Invalid,
+}
+
+/// Strictly validate the full 88-byte WEFTFL02 manifest header (`magic`, embedded 64-hex hash,
+/// declared file size, chunk count, and total table byte length) without mutating CAS.
+fn probe_manifest_readonly(
+    path: &Path,
+    expected_hash: &str,
+    expected_file_size: u64,
+) -> ManifestProbe {
+    if !is_valid_cas_hash(expected_hash) || expected_file_size > MAX_CAS_FILE_SIZE {
+        return ManifestProbe::Invalid;
+    }
+    if expected_file_size == 0 && expected_hash != blake3::hash(&[]).to_hex().as_str() {
+        return ManifestProbe::Invalid;
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return ManifestProbe::Missing,
+        Err(_) => return ManifestProbe::Invalid,
     };
-    if !meta.is_file() || meta.len() != expected_manifest_bytes(expected_file_size) {
-        return false;
+    let expected_chunks = expected_file_size.div_ceil(CAS_CHUNK_SIZE);
+    let expected_len = expected_manifest_bytes(expected_file_size);
+    if !meta.is_file() || meta.len() != expected_len {
+        return ManifestProbe::Invalid;
     }
     let Ok(mut file) = fs::File::open(path) else {
-        return false;
+        return ManifestProbe::Invalid;
     };
-    let mut magic = [0u8; 8];
-    file.read_exact(&mut magic).is_ok() && &magic == MANIFEST_MAGIC
+    let mut header = [0u8; MANIFEST_HEADER_BYTES as usize];
+    if file.read_exact(&mut header).is_err() {
+        return ManifestProbe::Invalid;
+    }
+    if &header[0..8] != MANIFEST_MAGIC {
+        return ManifestProbe::Invalid;
+    }
+    if &header[8..72] != expected_hash.as_bytes() {
+        return ManifestProbe::Invalid;
+    }
+    let declared_size = u64::from_le_bytes(header[72..80].try_into().unwrap());
+    let declared_chunks = u64::from_le_bytes(header[80..88].try_into().unwrap());
+    if declared_size != expected_file_size || declared_chunks != expected_chunks {
+        return ManifestProbe::Invalid;
+    }
+    ManifestProbe::Valid
 }
 
 #[cfg(unix)]
@@ -216,70 +317,75 @@ pub async fn run(args: PreflightArgs) -> Result<PreflightReport, BoxError> {
 
 fn run_blocking(args: &PreflightArgs) -> Result<PreflightReport, BoxError> {
     let start = Instant::now();
+
+    // Reject output path collisions with bundle, its sidecars, or CAS directories BEFORE reading/writing.
+    let outputs = collect_optional_outputs(&[("--json-report", args.json_report.as_deref())]);
+    let mut protected_dirs: Vec<(&str, &Path)> = vec![("--cas-target-root", &args.cas_target_root)];
+    for root in &args.cas_source_roots {
+        protected_dirs.push(("--cas-source-root", root.as_path()));
+    }
+    validate_output_paths_disjoint(
+        &outputs,
+        &[("--bundle", args.bundle.as_path())],
+        &protected_dirs,
+    )?;
+
     for root in &args.cas_source_roots {
         let meta = fs::metadata(root).map_err(|err| {
             format!(
                 "CAS source root is missing or inaccessible ({}): {err}",
-                root.display()
+                sanitized_path_label(root)
             )
         })?;
         if !meta.is_dir() {
-            return Err(format!("CAS source root is not a directory: {}", root.display()).into());
+            return Err(format!(
+                "CAS source root is not a directory ({})",
+                sanitized_path_label(root)
+            )
+            .into());
         }
     }
 
-    let conn = open_sqlite_readonly(&args.bundle)?;
+    let handle = ReadOnlySqliteHandle::open(&args.bundle)?;
+    let conn = &handle.conn;
     conn.execute_batch("BEGIN DEFERRED;")?;
 
+    // Fail closed if core normalized bundle tables are missing.
+    let mut missing_tables = Vec::new();
+    for table in REQUIRED_BUNDLE_TABLES {
+        if !sqlite_table_exists(conn, table)? {
+            missing_tables.push(table);
+        }
+    }
+    if !missing_tables.is_empty() {
+        let _ = conn.execute_batch("ROLLBACK;");
+        return Err(format!(
+            "input SQLite is not a valid normalized bundle (missing required table(s): {})",
+            missing_tables.join(", ")
+        )
+        .into());
+    }
+
     let bundle_counts = BundleEntityCounts {
-        provider_specs: count_table(&conn, "provider_specs")?,
-        authors: count_table(&conn, "authors")?,
-        collections: count_table(&conn, "collections")?,
-        tags: count_table(&conn, "tags")?,
-        works: count_table(&conn, "works")?,
-        standalone_artifacts: if has_table(&conn, "artifacts")? {
-            let n: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM artifacts WHERE work_id IS NULL",
-                [],
-                |row| row.get(0),
-            )?;
-            u64::try_from(n.max(0)).unwrap_or(0)
-        } else {
-            0
-        },
-        work_bodies: count_table(&conn, "work_bodies")?,
-        artifacts: count_table(&conn, "artifacts")?,
-        files: count_table(&conn, "files")?,
-        source_locations: count_table(&conn, "source_locations")?,
-        edges: count_table(&conn, "edges")?,
-        ingest_ledger: count_table(&conn, "ingest_ledger")?,
+        provider_specs: count_table(conn, "provider_specs")?,
+        authors: count_table(conn, "authors")?,
+        collections: count_table(conn, "collections")?,
+        tags: count_table(conn, "tags")?,
+        works: count_table(conn, "works")?,
+        standalone_artifacts: count_standalone_artifacts(conn)?,
+        work_bodies: count_table(conn, "work_bodies")?,
+        artifacts: count_table(conn, "artifacts")?,
+        files: count_table(conn, "files")?,
+        source_locations: count_table(conn, "source_locations")?,
+        edges: count_table(conn, "edges")?,
+        ingest_ledger: count_table(conn, "ingest_ledger")?,
     };
 
-    let works_title_summary_bytes = query_sum_u64(
-        &conn,
-        "works",
-        "SELECT COALESCE(SUM(LENGTH(CAST(title AS BLOB)) + COALESCE(LENGTH(CAST(summary AS BLOB)), 0)), 0) FROM works",
-    )?;
-    let work_bodies_bytes = query_sum_u64(
-        &conn,
-        "work_bodies",
-        "SELECT COALESCE(SUM(LENGTH(CAST(body_text AS BLOB))), 0) FROM work_bodies",
-    )?;
-    let authors_bytes = query_sum_u64(
-        &conn,
-        "authors",
-        "SELECT COALESCE(SUM(LENGTH(CAST(title AS BLOB)) + COALESCE(LENGTH(CAST(aliases_json AS BLOB)), 0)), 0) FROM authors",
-    )?;
-    let tags_bytes = query_sum_u64(
-        &conn,
-        "tags",
-        "SELECT COALESCE(SUM(LENGTH(CAST(title AS BLOB)) + COALESCE(LENGTH(CAST(translated_name AS BLOB)), 0)), 0) FROM tags",
-    )?;
-    let source_locations_bytes = query_sum_u64(
-        &conn,
-        "source_locations",
-        "SELECT COALESCE(SUM(LENGTH(CAST(rel_path AS BLOB))), 0) FROM source_locations",
-    )?;
+    let works_title_summary_bytes = query_sum_columns_bytes(conn, "works", &["title", "summary"])?;
+    let work_bodies_bytes = query_sum_columns_bytes(conn, "work_bodies", &["body_text"])?;
+    let authors_bytes = query_sum_columns_bytes(conn, "authors", &["title", "aliases_json"])?;
+    let tags_bytes = query_sum_columns_bytes(conn, "tags", &["title", "translated_name"])?;
+    let source_locations_bytes = query_sum_columns_bytes(conn, "source_locations", &["rel_path"])?;
 
     let estimated_documents = bundle_counts
         .works
@@ -289,7 +395,6 @@ fn run_blocking(args: &PreflightArgs) -> Result<PreflightReport, BoxError> {
         .saturating_add(authors_bytes)
         .saturating_add(tags_bytes)
         .saturating_add(source_locations_bytes);
-    // Conservative search index estimate: inverted postings + literal index + document rows.
     let estimated_search_index_bytes = total_indexed_text_bytes
         .saturating_mul(3)
         .saturating_add(estimated_documents.saturating_mul(512));
@@ -305,11 +410,26 @@ fn run_blocking(args: &PreflightArgs) -> Result<PreflightReport, BoxError> {
         estimated_search_index_bytes,
     };
 
+    let files_query = Query::select()
+        .columns([
+            Alias::new("id"),
+            Alias::new("size_bytes"),
+            Alias::new("blake3_hex"),
+        ])
+        .from(Alias::new("files"))
+        .order_by(Alias::new("id"), Order::Asc)
+        .to_owned();
+    let (files_sql, files_params) = sea_select_to_rusqlite(&files_query)?;
+    let files_refs: Vec<&dyn rusqlite::ToSql> = files_params
+        .iter()
+        .map(|v| v as &dyn rusqlite::ToSql)
+        .collect();
+
     let mut file_hashes: Vec<String> = Vec::new();
     let mut unique_blobs: BTreeMap<String, u64> = BTreeMap::new();
-    if has_table(&conn, "files")? {
-        let mut stmt = conn.prepare("SELECT id, size_bytes, blake3_hex FROM files ORDER BY id ASC")?;
-        let mut rows = stmt.query([])?;
+    {
+        let mut stmt = conn.prepare(&files_sql)?;
+        let mut rows = stmt.query(files_refs.as_slice())?;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
             let raw_size: i64 = row.get(1)?;
@@ -317,6 +437,12 @@ fn run_blocking(args: &PreflightArgs) -> Result<PreflightReport, BoxError> {
             let size = u64::try_from(raw_size)
                 .map_err(|_| format!("negative size_bytes on bundle file id={id}"))?;
             let hash = raw_hash.trim().to_ascii_lowercase();
+            if !is_valid_cas_hash(&hash) {
+                return Err(format!(
+                    "invalid blake3_hex on bundle file id={id}: expected 64 lowercase hex characters"
+                )
+                .into());
+            }
             if let Some(&prev) = unique_blobs.get(&hash)
                 && prev != size
             {
@@ -331,11 +457,11 @@ fn run_blocking(args: &PreflightArgs) -> Result<PreflightReport, BoxError> {
     }
 
     let _ = conn.execute_batch("ROLLBACK;");
-    drop(conn);
+    drop(handle);
 
     let total_unique_blob_bytes: u64 = unique_blobs.values().copied().sum();
-    let target_root_exists = fs::symlink_metadata(&args.cas_target_root)
-        .is_ok_and(|meta| meta.is_dir());
+    let target_root_exists =
+        fs::symlink_metadata(&args.cas_target_root).is_ok_and(|meta| meta.is_dir());
     let target_dev = nearest_existing_device_id(&args.cas_target_root);
 
     let blobs_vec: Vec<(String, u64)> = unique_blobs.into_iter().collect();
@@ -344,7 +470,9 @@ fn run_blocking(args: &PreflightArgs) -> Result<PreflightReport, BoxError> {
     let source_objects_missing = AtomicUsize::new(0);
     let source_size_mismatches = AtomicUsize::new(0);
     let target_objects_present = AtomicUsize::new(0);
+    let target_orphan_objects_without_manifest = AtomicUsize::new(0);
     let existing_manifests = AtomicUsize::new(0);
+    let invalid_target_manifests = AtomicUsize::new(0);
     let already_ready_in_target_cas = AtomicUsize::new(0);
     let manifests_to_generate = AtomicUsize::new(0);
     let manifest_bytes_to_generate = AtomicU64::new(0);
@@ -375,15 +503,27 @@ fn run_blocking(args: &PreflightArgs) -> Result<PreflightReport, BoxError> {
                         && sharded_target_path(&args.cas_target_root, "objects", hash)
                             .and_then(|p| fs::symlink_metadata(p).ok())
                             .is_some_and(|m| m.is_file() && m.len() == size);
-                    let target_manifest_ok = target_root_exists
-                        && sharded_target_path(&args.cas_target_root, "manifests", hash)
-                            .is_some_and(|p| check_valid_manifest_readonly(&p, size));
+                    let manifest_probe = if target_root_exists {
+                        sharded_target_path(&args.cas_target_root, "manifests", hash)
+                            .map_or(ManifestProbe::Invalid, |p| {
+                                probe_manifest_readonly(&p, hash, size)
+                            })
+                    } else {
+                        ManifestProbe::Missing
+                    };
+                    let target_manifest_ok = manifest_probe == ManifestProbe::Valid;
 
                     if target_obj_ok {
                         target_objects_present.fetch_add(1, Ordering::Relaxed);
                     }
-                    if target_manifest_ok {
-                        existing_manifests.fetch_add(1, Ordering::Relaxed);
+                    match manifest_probe {
+                        ManifestProbe::Valid => {
+                            existing_manifests.fetch_add(1, Ordering::Relaxed);
+                        }
+                        ManifestProbe::Invalid => {
+                            invalid_target_manifests.fetch_add(1, Ordering::Relaxed);
+                        }
+                        ManifestProbe::Missing => {}
                     }
 
                     let source_probe = find_source_object_readonly(&args.cas_source_roots, hash);
@@ -403,11 +543,15 @@ fn run_blocking(args: &PreflightArgs) -> Result<PreflightReport, BoxError> {
                         }
                     }
 
+                    // Match `importer.rs::adopt_and_register_cas`:
+                    // - Already ready iff target has BOTH matching object AND valid WEFTFL02 manifest.
+                    // - Otherwise resolvable ONLY when a valid source object exists in `--cas-source-root`.
+                    //   A target-side orphan object lacking a valid manifest cannot be adopted without source.
                     if target_obj_ok && target_manifest_ok {
                         already_ready_in_target_cas.fetch_add(1, Ordering::Relaxed);
                         local_resolvable.push(hash.clone());
                         local_ready.push(hash.clone());
-                    } else if target_obj_ok || source_ok {
+                    } else if source_ok {
                         local_resolvable.push(hash.clone());
                         if !target_manifest_ok {
                             manifests_to_generate.fetch_add(1, Ordering::Relaxed);
@@ -415,7 +559,7 @@ fn run_blocking(args: &PreflightArgs) -> Result<PreflightReport, BoxError> {
                                 .fetch_add(expected_manifest_bytes(size), Ordering::Relaxed);
                             object_bytes_to_hash.fetch_add(size, Ordering::Relaxed);
                         }
-                        if !target_obj_ok && source_ok {
+                        if !target_obj_ok {
                             if source_same_dev {
                                 object_bytes_to_hardlink.fetch_add(size, Ordering::Relaxed);
                             } else {
@@ -423,6 +567,9 @@ fn run_blocking(args: &PreflightArgs) -> Result<PreflightReport, BoxError> {
                             }
                         }
                     } else {
+                        if target_obj_ok && !target_manifest_ok {
+                            target_orphan_objects_without_manifest.fetch_add(1, Ordering::Relaxed);
+                        }
                         source_objects_missing.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -440,7 +587,10 @@ fn run_blocking(args: &PreflightArgs) -> Result<PreflightReport, BoxError> {
     let already_ready = already_ready_set.into_inner().unwrap();
 
     let total_file_items = file_hashes.len();
-    let resolvable_file_items = file_hashes.iter().filter(|h| resolvable.contains(*h)).count();
+    let resolvable_file_items = file_hashes
+        .iter()
+        .filter(|h| resolvable.contains(*h))
+        .count();
     let already_ready_file_items = file_hashes
         .iter()
         .filter(|h| already_ready.contains(*h))
@@ -459,7 +609,9 @@ fn run_blocking(args: &PreflightArgs) -> Result<PreflightReport, BoxError> {
         source_objects_missing: source_objects_missing.into_inner(),
         source_size_mismatches: source_size_mismatches.into_inner(),
         target_objects_present: target_objects_present.into_inner(),
+        target_orphan_objects_without_manifest: target_orphan_objects_without_manifest.into_inner(),
         existing_manifests: existing_manifests.into_inner(),
+        invalid_target_manifests: invalid_target_manifests.into_inner(),
         already_ready_in_target_cas: already_ready_in_target_cas.into_inner(),
         manifests_to_generate: manifests_to_generate.into_inner(),
         manifest_bytes_to_generate: manifest_bytes,
