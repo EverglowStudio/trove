@@ -441,7 +441,13 @@ async fn gallery_provider_imports_zip_and_selected_pages_and_reopens_without_ret
             .await
             .unwrap();
         assert_eq!(reps.entries.len(), 1);
-        assert!(reps.entries[0].item.types.iter().any(|ty| ty == FILE_TYPE));
+        assert!(
+            reps.entries[0]
+                .item
+                .types
+                .iter()
+                .any(|ty| ty == catalog::FILE_TYPE)
+        );
         let edge = reps.entries[0].edge.clone().unwrap();
         let origin = edge.properties[EXT_PROPERTY][MEMBER_ORIGIN].clone();
         origins.insert(origin["file_id"].as_i64().unwrap(), origin);
@@ -454,9 +460,15 @@ async fn gallery_provider_imports_zip_and_selected_pages_and_reopens_without_ret
     assert_eq!(origins[&31]["gallery_page_ordinal"], json!(1));
     assert_eq!(origins[&32]["gallery_page_ordinal"], json!(2));
     assert_eq!(
-        origins[&41]["archive_source_path"],
-        json!("/data/additional.zip")
+        origins[&41]["archive_rel_path"],
+        json!("data/additional.zip")
     );
+    assert_eq!(
+        origins[&41]["declared_rel_path"],
+        json!("data/additional.zip/extra/other.png")
+    );
+    assert!(origins[&41].get("archive_source_path").is_none());
+    assert!(origins[&41].get("declared_source_path").is_none());
     assert!(
         before.report
             == metadata::audit(&source, &library, &host.files().owner())
@@ -505,8 +517,48 @@ async fn gallery_provider_imports_zip_and_selected_pages_and_reopens_without_ret
     assert_eq!(fs::read(media.join("direct.zip")).unwrap(), decode(ZIP_HEX));
 }
 
+#[test]
+fn gallery_provenance_logical_relative_coordinates_reject_host_paths_and_urls() {
+    assert_eq!(
+        logical_relative_coordinate("/data/direct.zip", "archive_rel_path").unwrap(),
+        "data/direct.zip"
+    );
+    assert_eq!(
+        logical_relative_coordinate("data/direct.zip/book/page.png", "declared_rel_path").unwrap(),
+        "data/direct.zip/book/page.png"
+    );
+    for bad in [
+        "",
+        "//server/share/direct.zip",
+        "C:\\data\\direct.zip",
+        "C:/data/direct.zip",
+        "/data/../secret.zip",
+        "file:///data/direct.zip",
+        "https://example.invalid/direct.zip?token=abc",
+    ] {
+        assert_eq!(
+            logical_relative_coordinate(bad, "archive_rel_path").err(),
+            Some(Failure("gallery_member_path_invalid")),
+            "expected rejection for {bad:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gallery_member_link_uses_schema_v4_artifact_representation_and_survives_audit() {
+async fn gallery_member_link_uses_schema_v4_canonical_identity_relative_coords_and_recently_deleted()
+ {
+    use trove_core::library::{
+        catalog::{EXTERNAL_ID_PROPERTY, FILE_TYPE},
+        views::{DirectoryKey, presets::DATE_TYPE_VIEW},
+    };
+    use trove_management::{
+        ManagementStore,
+        api::{
+            PublicationFile, RestoreMemberRequest, TrashMember, TrashMemberRequest, TrashOrigin,
+        },
+        recently_deleted::TrashScope,
+    };
+
     let fixture = fixture().await;
     let source = fixture.source().await;
     let (host, library) = imported(&fixture, &source).await;
@@ -530,6 +582,7 @@ async fn gallery_member_link_uses_schema_v4_artifact_representation_and_survives
         .clone();
     let members = source.gallery_members_page(2, 0, 0, 16).await.unwrap();
     assert_eq!(members.len(), 3);
+    let page_hash = "22".repeat(32);
     let created = library
         .apply(
             "synthetic-gallery-files".into(),
@@ -554,7 +607,7 @@ async fn gallery_member_link_uses_schema_v4_artifact_representation_and_survives
                     title: "page.png".into(),
                     properties: ItemProperties::new(),
                     file: Some(ItemFile {
-                        hash: "22".repeat(32),
+                        hash: page_hash.clone(),
                         size: 1,
                         media_type: "image/png".into(),
                     }),
@@ -565,15 +618,50 @@ async fn gallery_member_link_uses_schema_v4_artifact_representation_and_survives
         .unwrap();
     let untyped_id = created.created_items["untyped-file"].clone();
     let typed_id = created.created_items["typed-file"].clone();
-    // Missing FILE_TYPE on target must be rejected.
+    // Missing FILE_TYPE or missing canonical trove:member-file claim must be rejected.
+    for target in [&untyped_id, &typed_id] {
+        assert_eq!(
+            link_member_file(
+                &library,
+                MemberLink {
+                    snapshot: source.snapshot(),
+                    member: &members[0],
+                    work: &work_id,
+                    file_item_id: target,
+                    archive_item_id: &typed_id,
+                    archive_cas_blake3: &"33".repeat(32),
+                    actual_member_path: "book/page2.png",
+                    archive_entry: 1,
+                    archive_ordinal: 1,
+                    gallery_ordinal: 1,
+                    reconciled: true,
+                    name: "0001_page2.png",
+                },
+            )
+            .await
+            .err(),
+            Some(Failure("gallery_work_link"))
+        );
+    }
+
+    let member_ext = stash_gallery_member_external_id(&members[0]).unwrap();
+    let file_ext = bytes::stash_member_file_external_id(&member_ext, "primary").unwrap();
+    let typed_item = library.get(typed_id.clone()).await.unwrap();
+    bytes::ensure_file_claim(&library, typed_item, &file_ext, "synthetic-gallery-binding")
+        .await
+        .unwrap();
+
+    // Unsafe archive/source path traversal must be rejected before writing to graph.
+    let mut bad_member = members[0].clone();
+    bad_member.archive.path = "//unc-host/share/direct.zip".into();
     assert_eq!(
         link_member_file(
             &library,
             MemberLink {
                 snapshot: source.snapshot(),
-                member: &members[0],
+                member: &bad_member,
                 work: &work_id,
-                file_item_id: &untyped_id,
+                file_item_id: &typed_id,
                 archive_item_id: &typed_id,
                 archive_cas_blake3: &"33".repeat(32),
                 actual_member_path: "book/page2.png",
@@ -586,8 +674,9 @@ async fn gallery_member_link_uses_schema_v4_artifact_representation_and_survives
         )
         .await
         .err(),
-        Some(Failure("gallery_work_link"))
+        Some(Failure("gallery_member_path_invalid"))
     );
+
     assert!(
         !link_member_file(
             &library,
@@ -648,11 +737,22 @@ async fn gallery_member_link_uses_schema_v4_artifact_representation_and_survives
         .await
         .unwrap();
     assert_eq!(artifacts.entries.len(), 1);
+    let artifact_id = artifacts.entries[0].item.id.clone();
+    let artifact_item = library.get(artifact_id.clone()).await.unwrap();
+    let expected_member_key = member_ext.key().unwrap();
+    assert_eq!(
+        artifact_item.properties.get(EXTERNAL_ID_PROPERTY),
+        Some(&json!(expected_member_key))
+    );
+    assert_eq!(
+        artifact_item.properties.get(PUBLICATION_PROVIDER),
+        Some(&json!(bytes::STASH_PUBLICATION_PROVIDER))
+    );
     let reps = library
         .query(
             ItemQuery {
                 scope: ItemQueryScope::Children {
-                    parent: artifacts.entries[0].item.id.clone(),
+                    parent: artifact_id.clone(),
                     relation: ARTIFACT_FILE_RELATION.into(),
                 },
                 predicate: Default::default(),
@@ -666,19 +766,22 @@ async fn gallery_member_link_uses_schema_v4_artifact_representation_and_survives
     assert_eq!(reps.entries.len(), 1);
     assert_eq!(reps.entries[0].item.id, typed_id);
     let edge = reps.entries[0].edge.as_ref().unwrap();
+    let origin = &edge.properties[EXT_PROPERTY][MEMBER_ORIGIN];
+    assert_eq!(origin["version"], json!(2));
+    assert_eq!(origin["archive_rel_path"], json!("data/direct.zip"));
     assert_eq!(
-        edge.properties[EXT_PROPERTY][MEMBER_ORIGIN]["actual_member_path"],
-        json!("book/page2.png")
+        origin["declared_rel_path"],
+        json!("data/direct.zip/book/renamed.png")
     );
-    assert_eq!(
-        edge.properties[EXT_PROPERTY][MEMBER_ORIGIN]["gallery_page_ordinal"],
-        json!(1)
-    );
+    assert!(origin.get("archive_source_path").is_none());
+    assert!(origin.get("declared_source_path").is_none());
+    assert_eq!(origin["actual_member_path"], json!("book/page2.png"));
+    assert_eq!(origin["gallery_page_ordinal"], json!(1));
     let legacy = library
         .query(
             ItemQuery {
                 scope: ItemQueryScope::Children {
-                    parent: work_id,
+                    parent: work_id.clone(),
                     relation: catalog::WORK_FILE_RELATION.into(),
                 },
                 predicate: Default::default(),
@@ -690,6 +793,116 @@ async fn gallery_member_link_uses_schema_v4_artifact_representation_and_survives
         .await
         .unwrap();
     assert!(legacy.entries.is_empty());
+
+    // Trashing this gallery page must persist the canonical trove:publication-member
+    // key readable by `recently_deleted` and restore cleanly.
+    let space = library.space();
+    let scope = TrashScope::library_owner(&space.workspace_id).unwrap();
+    let trash_receipt = host
+        .management()
+        .delete_member(
+            &scope,
+            TrashMemberRequest {
+                workspace_id: space.workspace_id.clone(),
+                command_id: uuid::Uuid::now_v7().to_string(),
+                member: Some(TrashMember {
+                    work_id: work_id.clone(),
+                    artifact_id: artifact_id.clone(),
+                    binding_id: edge.id.clone(),
+                    file_id: typed_id.clone(),
+                    file: Some(PublicationFile {
+                        hash: page_hash,
+                        size: 1,
+                        media_type: "image/png".into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .into(),
+                origin: Some(TrashOrigin {
+                    view_version: 1,
+                    name: "0001_page2.png".into(),
+                    parent_json: serde_json::to_vec(&DirectoryKey {
+                        library: space.clone(),
+                        view: DATE_TYPE_VIEW.into(),
+                        node: "test".into(),
+                        groups: Vec::new(),
+                    })
+                    .unwrap(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (pub_excluded, var_excluded) = {
+        let ws = space.workspace_id.clone();
+        let key = expected_member_key.clone();
+        host.files()
+            .owner()
+            .storage(move |store| {
+                Box::pin(async move {
+                    let pub_ex =
+                        ManagementStore::recently_deleted_excludes_publication_in_transaction(
+                            store.connection(),
+                            &ws,
+                            &key,
+                        )
+                        .await
+                        .unwrap();
+                    let var_ex = ManagementStore::recently_deleted_excludes_variant_in_transaction(
+                        store.connection(),
+                        &ws,
+                        &key,
+                        "primary",
+                    )
+                    .await
+                    .unwrap();
+                    Ok((pub_ex, var_ex))
+                })
+            })
+            .await
+            .unwrap()
+    };
+    assert!(pub_excluded);
+    assert!(var_excluded);
+    host.management()
+        .restore_member(
+            &scope,
+            RestoreMemberRequest {
+                key: trash_receipt.key.clone(),
+                command_id: uuid::Uuid::now_v7().to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let still_excluded = {
+        let ws = space.workspace_id.clone();
+        let key = expected_member_key.clone();
+        host.files()
+            .owner()
+            .storage(move |store| {
+                Box::pin(async move {
+                    Ok(
+                        ManagementStore::recently_deleted_excludes_publication_in_transaction(
+                            store.connection(),
+                            &ws,
+                            &key,
+                        )
+                        .await
+                        .unwrap(),
+                    )
+                })
+            })
+            .await
+            .unwrap()
+    };
+    assert!(!still_excluded);
+
     assert!(
         before.report
             == metadata::audit(&source, &library, &host.files().owner())

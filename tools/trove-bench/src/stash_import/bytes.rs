@@ -21,12 +21,14 @@ use std::{
 use trove_core::library::{
     Library,
     catalog::{
-        self, ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, Assertion, ExternalId, FILE_TYPE,
-        WORK_ARTIFACT_RELATION, WORK_TYPE,
+        self, ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, Assertion, CATALOG_TYPE, EXTERNAL_ID_PROPERTY,
+        ExternalId, FILE_TYPE, WORK_ARTIFACT_RELATION, WORK_TYPE,
         facts::{
-            IS_PREFERRED, MEDIA_KIND, MediaKind, MediaRole, SOURCE_KEY, SOURCE_PROVIDER,
-            VARIANT_KEY,
+            DEFAULT_VARIANT_KEY, IS_PREFERRED, MEDIA_KIND, MediaKind, MediaRole, SOURCE_KEY,
+            SOURCE_PROVIDER, VARIANT_KEY, validate_edge_properties,
         },
+        identity::{self, AccountScope, FileIdentity, MemberIdentity},
+        projection::PUBLICATION_PROVIDER,
     },
 };
 use trove_host::TroveHost;
@@ -36,10 +38,66 @@ use trove_management::api::{
 use weft_core::{
     files::FileReader,
     items::{
-        Item, ItemContentKind, ItemFile, ItemMutation, ItemProperties, ItemRef, LocalFileStatus,
+        Item, ItemContentKind, ItemFile, ItemMutation, ItemProperties, ItemPropertyMutation,
+        ItemPropertyValue, ItemRef, LocalFileStatus,
     },
 };
 use weft_plugin_host::Registration;
+
+pub(super) const STASH_PROVIDER_SLUG: &str = "stash";
+pub(super) const STASH_PUBLICATION_PROVIDER: &str = "trove.stash";
+
+pub(super) fn stash_scene_member_external_id(scene_id: i64, file_id: i64) -> Result<ExternalId> {
+    MemberIdentity::platform(
+        STASH_PUBLICATION_PROVIDER,
+        AccountScope::Shared,
+        ExternalId {
+            namespace: STASH_PUBLICATION_PROVIDER.into(),
+            value: format!("scenes:{scene_id}"),
+        },
+        ExternalId {
+            namespace: STASH_PUBLICATION_PROVIDER.into(),
+            value: format!("files:{file_id}"),
+        },
+    )
+    .external_id()
+    .map_err(|_| Failure("cas_work_link"))
+}
+
+pub(super) fn stash_single_file_external_id(target: &str) -> Result<ExternalId> {
+    let member_ext = MemberIdentity::single_file_target(
+        STASH_PUBLICATION_PROVIDER,
+        AccountScope::Shared,
+        target.to_owned(),
+    )
+    .external_id()
+    .map_err(|_| Failure("cas_file_identity"))?;
+    FileIdentity::new(member_ext, DEFAULT_VARIANT_KEY)
+        .and_then(|identity| identity.external_id())
+        .map_err(|_| Failure("cas_file_identity"))
+}
+
+pub(super) fn stash_member_file_external_id(
+    member_ext: &ExternalId,
+    variant_key: &str,
+) -> Result<ExternalId> {
+    FileIdentity::new(member_ext.clone(), variant_key)
+        .and_then(|identity| identity.external_id())
+        .map_err(|_| Failure("cas_file_identity"))
+}
+
+pub(super) fn has_canonical_file_claim(item: &Item) -> bool {
+    item.summary.kind == ItemContentKind::File
+        && item.summary.types.iter().any(|ty| ty == FILE_TYPE)
+        && item
+            .properties
+            .get(EXTERNAL_ID_PROPERTY)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|key| {
+                serde_json::from_str::<(&str, &str)>(key)
+                    .is_ok_and(|(namespace, _)| namespace == identity::FILE_NAMESPACE)
+            })
+}
 
 #[derive(Args)]
 pub struct Options {
@@ -91,7 +149,7 @@ impl FromStr for Mapping {
 
 struct Selected {
     origin: FileOrigin,
-    works: BTreeMap<String, bool>,
+    works: BTreeMap<String, (i64, bool)>,
 }
 pub(super) struct Pinned {
     pub(super) path: PathBuf,
@@ -188,7 +246,10 @@ async fn select(
                 let mut comparable = file.clone();
                 comparable.primary = entry.origin.primary;
                 if comparable != entry.origin
-                    || entry.works.insert(work.clone(), file.primary).is_some()
+                    || entry
+                        .works
+                        .insert(work.clone(), (record.id, file.primary))
+                        .is_some()
                 {
                     return Err(Failure("cas_source_conflict"));
                 }
@@ -424,6 +485,7 @@ pub async fn run(
     };
     let binding = digest(&(source.snapshot(), library.space()))?;
     for (id, selected, pinned) in inputs {
+        let file_external_id = stash_single_file_external_id(&format!("files:{id}"))?;
         let mut publication = publish(
             source,
             host,
@@ -432,6 +494,7 @@ pub async fn run(
             pinned,
             PublishOptions {
                 binding: &binding,
+                file_external_id: &file_external_id,
                 max_file_bytes: options.max_file_bytes,
                 artifact: &artifact,
                 md5_program: &options.md5_program,
@@ -444,14 +507,15 @@ pub async fn run(
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or(Failure("cas_source_basename"))?;
-        for (work, primary) in &selected.works {
+        for (work, &(scene_id, primary)) in &selected.works {
             let duplicate = link_work_file(
                 library,
                 source.snapshot(),
                 work,
+                scene_id,
                 id,
                 basename,
-                *primary,
+                primary,
                 &publication.item.summary.id,
             )
             .await?;
@@ -491,35 +555,75 @@ pub async fn run(
     Ok(report)
 }
 
-pub(super) async fn ensure_file_type(library: &Library, item: Item, binding: &str) -> Result<Item> {
+pub(super) async fn ensure_file_claim(
+    library: &Library,
+    item: Item,
+    file_external_id: &ExternalId,
+    binding: &str,
+) -> Result<Item> {
     if item.summary.kind != ItemContentKind::File || item.summary.file.is_none() {
         return Err(Failure("cas_target_not_file"));
     }
-    if item.summary.types.iter().any(|ty| ty == FILE_TYPE) {
+    let ext_key = file_external_id
+        .key()
+        .map_err(|_| Failure("cas_file_identity"))?;
+    let existing_ext = item
+        .properties
+        .get(EXTERNAL_ID_PROPERTY)
+        .and_then(serde_json::Value::as_str);
+    if let Some(existing) = existing_ext
+        && existing != ext_key
+    {
+        return Err(Failure("cas_file_identity_conflict"));
+    }
+    let mut mutations = Vec::new();
+    if !item.summary.types.iter().any(|ty| ty == CATALOG_TYPE) {
+        mutations.push(ItemMutation::AddType {
+            item: ItemRef::Id(item.summary.id.clone()),
+            type_id: CATALOG_TYPE.into(),
+        });
+    }
+    if !item.summary.types.iter().any(|ty| ty == FILE_TYPE) {
+        mutations.push(ItemMutation::AddType {
+            item: ItemRef::Id(item.summary.id.clone()),
+            type_id: FILE_TYPE.into(),
+        });
+    }
+    if existing_ext != Some(ext_key.as_str()) {
+        mutations.push(ItemMutation::EditProperties {
+            item: ItemRef::Id(item.summary.id.clone()),
+            mutations: vec![ItemPropertyMutation::MapSet {
+                path: Vec::new(),
+                key: EXTERNAL_ID_PROPERTY.into(),
+                value: ItemPropertyValue::Atomic(json!(ext_key)),
+            }],
+        });
+    }
+    if mutations.is_empty() {
         return Ok(item);
     }
-    let tagged = library
+    let claimed = library
         .apply(
             format!(
-                "stash-cas-file-type-v1:{}",
-                digest(&(binding, &item.summary.id))?
+                "stash-cas-file-claim-v2:{}",
+                digest(&(binding, &item.summary.id, &ext_key))?
             ),
             None,
-            vec![ItemMutation::AddType {
-                item: ItemRef::Id(item.summary.id.clone()),
-                type_id: FILE_TYPE.into(),
-            }],
+            mutations,
         )
         .await
         .map_err(|_| Failure("cas_file_type"))?;
-    metadata::check_receipt(&tagged)?;
+    metadata::check_receipt(&claimed)?;
     let refreshed = library
         .get(item.summary.id.clone())
         .await
         .map_err(|_| Failure("cas_file_metadata"))?;
-    if refreshed.properties != item.properties
+    let mut expected_props = item.properties.clone();
+    expected_props.insert(EXTERNAL_ID_PROPERTY.into(), json!(ext_key));
+    if refreshed.properties != expected_props
         || refreshed.summary.title != item.summary.title
         || refreshed.summary.file != item.summary.file
+        || !refreshed.summary.types.iter().any(|ty| ty == CATALOG_TYPE)
         || !refreshed.summary.types.iter().any(|ty| ty == FILE_TYPE)
     {
         return Err(Failure("cas_file_metadata_changed"));
@@ -527,10 +631,12 @@ pub(super) async fn ensure_file_type(library: &Library, item: Item, binding: &st
     Ok(refreshed)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn link_work_file(
     library: &Library,
     snapshot: &str,
     work: &str,
+    scene_id: i64,
     file_id: i64,
     basename: &str,
     primary: bool,
@@ -540,24 +646,26 @@ async fn link_work_file(
         .get(file_item_id.into())
         .await
         .map_err(|_| Failure("cas_work_link"))?;
-    if file.summary.kind != ItemContentKind::File
-        || !file.summary.types.iter().any(|ty| ty == FILE_TYPE)
-    {
+    if !has_canonical_file_claim(&file) {
         return Err(Failure("cas_work_link"));
     }
-    let source_tag = format!("stash:{snapshot}");
     let variant_key = if primary { "primary" } else { "alternative" };
+    let member_ext = stash_scene_member_external_id(scene_id, file_id)?;
+    let file_rep_key = FileIdentity::new(member_ext.clone(), variant_key)
+        .and_then(|identity| identity.key())
+        .map_err(|_| Failure("cas_work_link"))?;
     let artifact = catalog::record_mutation(
         "artifact".into(),
         catalog::Record {
             type_id: ARTIFACT_TYPE.into(),
             title: basename.into(),
-            external_id: Some(ExternalId {
-                namespace: source_tag.clone(),
-                value: format!("scene-file:{work}:{file_id}"),
-            }),
+            external_id: Some(member_ext),
             properties: [
-                (SOURCE_PROVIDER.into(), json!("stash")),
+                (SOURCE_PROVIDER.into(), json!(STASH_PROVIDER_SLUG)),
+                (
+                    PUBLICATION_PROVIDER.into(),
+                    json!(STASH_PUBLICATION_PROVIDER),
+                ),
                 (SOURCE_KEY.into(), json!(format!("files:{file_id}"))),
                 (metadata::SNAPSHOT.into(), json!(snapshot)),
                 (MEDIA_KIND.into(), json!("video")),
@@ -572,7 +680,7 @@ async fn link_work_file(
         ItemRef::Id(work.into()),
         ItemRef::Temp("artifact".into()),
         Assertion {
-            source: source_tag.clone(),
+            source: STASH_PUBLICATION_PROVIDER.into(),
             confirmed: true,
             role: None,
             properties: ItemProperties::new(),
@@ -592,13 +700,16 @@ async fn link_work_file(
     )?;
     rep_properties.insert(VARIANT_KEY.into(), json!(variant_key));
     rep_properties.insert(IS_PREFERRED.into(), json!(primary));
+    rep_properties.insert(SOURCE_KEY.into(), json!(file_rep_key));
+    validate_edge_properties(ARTIFACT_FILE_RELATION, &rep_properties)
+        .map_err(|_| Failure("cas_work_link"))?;
     let representation = catalog::assertion_mutation(
         "representation".into(),
         ARTIFACT_FILE_RELATION.into(),
         ItemRef::Temp("artifact".into()),
         ItemRef::Id(file_item_id.into()),
         Assertion {
-            source: source_tag,
+            source: STASH_PUBLICATION_PROVIDER.into(),
             confirmed: true,
             role: None,
             properties: rep_properties,
@@ -607,7 +718,10 @@ async fn link_work_file(
     .map_err(|_| Failure("cas_work_link"))?;
     let receipt = library
         .apply(
-            format!("stash-cas-link-v3:{}", digest(&(snapshot, file_id, work))?),
+            format!(
+                "stash-cas-link-v4:{}",
+                digest(&(snapshot, scene_id, file_id, work))?
+            ),
             None,
             vec![artifact, work_artifact, representation],
         )
@@ -666,6 +780,7 @@ pub(super) fn pin(path: &Path, size: u64) -> Result<Pinned> {
 /// and complete CAS readback. The caller adds only its source assertions.
 pub(super) struct PublishOptions<'a> {
     pub binding: &'a str,
+    pub file_external_id: &'a ExternalId,
     pub max_file_bytes: u64,
     pub artifact: &'a str,
     pub md5_program: &'a Path,
@@ -681,6 +796,7 @@ pub(super) async fn publish(
 ) -> Result<Publication> {
     let PublishOptions {
         binding,
+        file_external_id,
         max_file_bytes,
         artifact,
         md5_program,
@@ -837,7 +953,7 @@ pub(super) async fn publish(
     let readback = readback(&files, library, &item, &hashes.sha256).await?;
     pinned.check()?;
     let readback_ns = elapsed_ns(readback_started);
-    let item = ensure_file_type(library, item, binding).await?;
+    let item = ensure_file_claim(library, item, file_external_id, binding).await?;
     let duplicate = management
         .submit(submit)
         .await
@@ -1291,9 +1407,19 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn work_file_link_uses_schema_v4_artifact_representation_and_requires_file_type() {
+    async fn work_file_link_uses_schema_v4_canonical_identity_and_recently_deleted_contract() {
         use crate::tests::{Fixture, close_source, imported};
-        use trove_core::library::catalog::WORK_FILE_RELATION;
+        use trove_core::library::{
+            catalog::WORK_FILE_RELATION,
+            views::{DirectoryKey, presets::DATE_TYPE_VIEW},
+        };
+        use trove_management::{
+            ManagementStore,
+            api::{
+                PublicationFile, RestoreMemberRequest, TrashMember, TrashMemberRequest, TrashOrigin,
+            },
+            recently_deleted::TrashScope,
+        };
         use weft_core::items::{ItemPredicate, ItemQuery, ItemQueryScope};
 
         let fixture = Fixture::new(2).await;
@@ -1320,6 +1446,7 @@ mod tests {
             .item
             .id
             .clone();
+        let file_hash = "ab".repeat(32);
         let created = library
             .apply(
                 "raw-file".into(),
@@ -1331,7 +1458,7 @@ mod tests {
                     title: "shared.bin".into(),
                     properties: ItemProperties::new(),
                     file: Some(ItemFile {
-                        hash: "ab".repeat(32),
+                        hash: file_hash.clone(),
                         size: 3,
                         media_type: "video/mp4".into(),
                     }),
@@ -1340,12 +1467,13 @@ mod tests {
             .await
             .unwrap();
         let raw_file_id = created.created_items["file"].clone();
-        // Representation targets without trove:file must be rejected.
+        // Representation targets without trove:file and canonical trove:member-file claim must be rejected.
         assert_eq!(
             link_work_file(
                 &library,
                 source.snapshot(),
                 &work_id,
+                4,
                 1,
                 "shared.bin",
                 true,
@@ -1355,25 +1483,46 @@ mod tests {
             .err(),
             Some(Failure("cas_work_link"))
         );
+        let file_ext = stash_single_file_external_id("files:1").unwrap();
         let raw_item = library.get(raw_file_id.clone()).await.unwrap();
-        let tagged = ensure_file_type(&library, raw_item, "synthetic-binding")
+        let claimed = ensure_file_claim(&library, raw_item, &file_ext, "synthetic-binding")
             .await
             .unwrap();
-        assert!(tagged.summary.types.iter().any(|ty| ty == FILE_TYPE));
-        let state_after_tag = library.state().await.unwrap();
-        let tagged_repeat = ensure_file_type(&library, tagged, "synthetic-binding")
+        assert!(claimed.summary.types.iter().any(|ty| ty == FILE_TYPE));
+        assert!(claimed.summary.types.iter().any(|ty| ty == CATALOG_TYPE));
+        assert_eq!(
+            claimed.properties.get(EXTERNAL_ID_PROPERTY),
+            Some(&json!(file_ext.key().unwrap()))
+        );
+        let state_after_claim = library.state().await.unwrap();
+        let claimed_repeat = ensure_file_claim(&library, claimed, &file_ext, "synthetic-binding")
             .await
             .unwrap();
-        assert_eq!(state_after_tag, library.state().await.unwrap());
+        assert_eq!(state_after_claim, library.state().await.unwrap());
+        // Conflicting File identity claim must fail closed.
+        let other_file_ext = stash_single_file_external_id("files:999").unwrap();
+        assert_eq!(
+            ensure_file_claim(
+                &library,
+                claimed_repeat.clone(),
+                &other_file_ext,
+                "synthetic-binding"
+            )
+            .await
+            .err(),
+            Some(Failure("cas_file_identity_conflict"))
+        );
+
         assert!(
             !link_work_file(
                 &library,
                 source.snapshot(),
                 &work_id,
+                4,
                 1,
                 "shared.bin",
                 true,
-                &tagged_repeat.summary.id,
+                &claimed_repeat.summary.id,
             )
             .await
             .unwrap()
@@ -1384,10 +1533,11 @@ mod tests {
                 &library,
                 source.snapshot(),
                 &work_id,
+                4,
                 1,
                 "shared.bin",
                 true,
-                &tagged_repeat.summary.id,
+                &claimed_repeat.summary.id,
             )
             .await
             .unwrap()
@@ -1410,11 +1560,21 @@ mod tests {
             .unwrap();
         assert_eq!(artifacts.entries.len(), 1);
         let artifact_id = artifacts.entries[0].item.id.clone();
+        let artifact_item = library.get(artifact_id.clone()).await.unwrap();
+        let expected_member_key = stash_scene_member_external_id(4, 1).unwrap().key().unwrap();
+        assert_eq!(
+            artifact_item.properties.get(EXTERNAL_ID_PROPERTY),
+            Some(&json!(expected_member_key))
+        );
+        assert_eq!(
+            artifact_item.properties.get(PUBLICATION_PROVIDER),
+            Some(&json!(STASH_PUBLICATION_PROVIDER))
+        );
         let reps = library
             .query(
                 ItemQuery {
                     scope: ItemQueryScope::Children {
-                        parent: artifact_id,
+                        parent: artifact_id.clone(),
                         relation: ARTIFACT_FILE_RELATION.into(),
                     },
                     predicate: ItemPredicate::default(),
@@ -1427,11 +1587,21 @@ mod tests {
             .unwrap();
         assert_eq!(reps.entries.len(), 1);
         assert_eq!(reps.entries[0].item.id, raw_file_id);
+        let binding_edge = reps.entries[0].edge.as_ref().unwrap();
+        let expected_rep_key =
+            FileIdentity::new(stash_scene_member_external_id(4, 1).unwrap(), "primary")
+                .unwrap()
+                .key()
+                .unwrap();
+        assert_eq!(
+            binding_edge.properties.get(SOURCE_KEY),
+            Some(&json!(expected_rep_key))
+        );
         let legacy = library
             .query(
                 ItemQuery {
                     scope: ItemQueryScope::Children {
-                        parent: work_id,
+                        parent: work_id.clone(),
                         relation: WORK_FILE_RELATION.into(),
                     },
                     predicate: ItemPredicate::default(),
@@ -1443,6 +1613,117 @@ mod tests {
             .await
             .unwrap();
         assert!(legacy.entries.is_empty());
+
+        // Trashing this Stash scene file must persist the canonical trove:publication-member
+        // key readable by `recently_deleted` and restore cleanly.
+        let space = library.space();
+        let scope = TrashScope::library_owner(&space.workspace_id).unwrap();
+        let trash_receipt = host
+            .management()
+            .delete_member(
+                &scope,
+                TrashMemberRequest {
+                    workspace_id: space.workspace_id.clone(),
+                    command_id: uuid::Uuid::now_v7().to_string(),
+                    member: Some(TrashMember {
+                        work_id: work_id.clone(),
+                        artifact_id: artifact_id.clone(),
+                        binding_id: binding_edge.id.clone(),
+                        file_id: raw_file_id.clone(),
+                        file: Some(PublicationFile {
+                            hash: file_hash,
+                            size: 3,
+                            media_type: "video/mp4".into(),
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    origin: Some(TrashOrigin {
+                        view_version: 1,
+                        name: "shared.bin".into(),
+                        parent_json: serde_json::to_vec(&DirectoryKey {
+                            library: space.clone(),
+                            view: DATE_TYPE_VIEW.into(),
+                            node: "test".into(),
+                            groups: Vec::new(),
+                        })
+                        .unwrap(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let (pub_excluded, var_excluded) = {
+            let ws = space.workspace_id.clone();
+            let key = expected_member_key.clone();
+            host.files()
+                .owner()
+                .storage(move |store| {
+                    Box::pin(async move {
+                        let pub_ex =
+                            ManagementStore::recently_deleted_excludes_publication_in_transaction(
+                                store.connection(),
+                                &ws,
+                                &key,
+                            )
+                            .await
+                            .unwrap();
+                        let var_ex =
+                            ManagementStore::recently_deleted_excludes_variant_in_transaction(
+                                store.connection(),
+                                &ws,
+                                &key,
+                                "primary",
+                            )
+                            .await
+                            .unwrap();
+                        Ok((pub_ex, var_ex))
+                    })
+                })
+                .await
+                .unwrap()
+        };
+        assert!(pub_excluded);
+        assert!(var_excluded);
+        host.management()
+            .restore_member(
+                &scope,
+                RestoreMemberRequest {
+                    key: trash_receipt.key.clone(),
+                    command_id: uuid::Uuid::now_v7().to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let still_excluded = {
+            let ws = space.workspace_id.clone();
+            let key = expected_member_key.clone();
+            host.files()
+                .owner()
+                .storage(move |store| {
+                    Box::pin(async move {
+                        Ok(
+                            ManagementStore::recently_deleted_excludes_publication_in_transaction(
+                                store.connection(),
+                                &ws,
+                                &key,
+                            )
+                            .await
+                            .unwrap(),
+                        )
+                    })
+                })
+                .await
+                .unwrap()
+        };
+        assert!(!still_excluded);
+
         metadata::audit(&source, &library, &host.files().owner())
             .await
             .unwrap();

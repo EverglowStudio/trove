@@ -22,12 +22,14 @@ use std::{
 use trove_core::library::{
     Library,
     catalog::{
-        self, ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, Assertion, ExternalId, FILE_TYPE,
-        WORK_ARTIFACT_RELATION, WORK_TYPE,
+        self, ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, Assertion, ExternalId, WORK_ARTIFACT_RELATION,
+        WORK_TYPE,
         facts::{
             EXT_PROPERTY, IS_PREFERRED, MEDIA_KIND, MediaKind, MediaRole, PAGE_ORDINAL, SOURCE_KEY,
-            SOURCE_PROVIDER, VARIANT_KEY,
+            SOURCE_PROVIDER, VARIANT_KEY, validate_edge_properties, validate_public_relative_path,
         },
+        identity::{AccountScope, FileIdentity, MemberIdentity},
+        projection::PUBLICATION_PROVIDER,
     },
 };
 use trove_host::TroveHost;
@@ -36,6 +38,36 @@ use weft_core::items::*;
 
 pub const MEMBER_ORIGIN: &str = "stash:gallery_member";
 const MAX_MEMBERS: usize = 32_768;
+
+fn logical_relative_coordinate(raw: &str, field: &str) -> Result<String> {
+    // Strip at most a single leading '/' so rooted Stash declarations become
+    // logical relative coordinates, while rejecting '//' (UNC), Windows drives,
+    // '..' traversal segments, URLs, and embedded credentials.
+    let relative = raw.strip_prefix('/').unwrap_or(raw);
+    validate_public_relative_path(relative, false, field)
+        .map_err(|_| Failure("gallery_member_path_invalid"))?;
+    Ok(relative.to_owned())
+}
+
+fn stash_gallery_member_external_id(member: &GalleryMember) -> Result<ExternalId> {
+    MemberIdentity::platform(
+        bytes::STASH_PUBLICATION_PROVIDER,
+        AccountScope::Shared,
+        ExternalId {
+            namespace: bytes::STASH_PUBLICATION_PROVIDER.into(),
+            value: format!("galleries:{}", member.gallery_id),
+        },
+        ExternalId {
+            namespace: bytes::STASH_PUBLICATION_PROVIDER.into(),
+            value: format!(
+                "images:{}:files:{}:archive:{}",
+                member.image_id, member.file.file_id, member.archive.file_id
+            ),
+        },
+    )
+    .external_id()
+    .map_err(|_| Failure("gallery_work_link"))
+}
 
 #[derive(Args)]
 pub struct Options {
@@ -445,18 +477,25 @@ async fn link_member_file(library: &Library, link: MemberLink<'_>) -> Result<boo
         .get(link.file_item_id.into())
         .await
         .map_err(|_| Failure("gallery_work_link"))?;
-    if file.summary.kind != ItemContentKind::File
-        || !file.summary.types.iter().any(|ty| ty == FILE_TYPE)
-    {
+    if !bytes::has_canonical_file_claim(&file) {
         return Err(Failure("gallery_work_link"));
     }
     let member = link.member;
-    let source_tag = format!("stash:{}", link.snapshot);
     let variant_key = if member.file.primary {
         "primary"
     } else {
         "alternative"
     };
+    let archive_rel_path = logical_relative_coordinate(&member.archive.path, "archive_rel_path")?;
+    let declared_rel_path = logical_relative_coordinate(&member.file.path, "declared_rel_path")?;
+    validate_public_relative_path(&member.declared_member_path, false, "declared_member_path")
+        .map_err(|_| Failure("gallery_member_path_invalid"))?;
+    validate_public_relative_path(link.actual_member_path, false, "actual_member_path")
+        .map_err(|_| Failure("gallery_member_path_invalid"))?;
+    let member_ext = stash_gallery_member_external_id(member)?;
+    let file_rep_key = FileIdentity::new(member_ext.clone(), variant_key)
+        .and_then(|identity| identity.key())
+        .map_err(|_| Failure("gallery_work_link"))?;
     let member_digest = digest(&(
         link.snapshot,
         member.gallery_id,
@@ -470,15 +509,13 @@ async fn link_member_file(library: &Library, link: MemberLink<'_>) -> Result<boo
         catalog::Record {
             type_id: ARTIFACT_TYPE.into(),
             title: link.name.into(),
-            external_id: Some(ExternalId {
-                namespace: source_tag.clone(),
-                value: format!(
-                    "gallery-member:{}:{}:{}:{}",
-                    member.gallery_id, member.image_id, member.file.file_id, member.archive.file_id
-                ),
-            }),
+            external_id: Some(member_ext),
             properties: [
-                (SOURCE_PROVIDER.into(), json!("stash")),
+                (SOURCE_PROVIDER.into(), json!(bytes::STASH_PROVIDER_SLUG)),
+                (
+                    PUBLICATION_PROVIDER.into(),
+                    json!(bytes::STASH_PUBLICATION_PROVIDER),
+                ),
                 (
                     SOURCE_KEY.into(),
                     json!(format!(
@@ -500,7 +537,7 @@ async fn link_member_file(library: &Library, link: MemberLink<'_>) -> Result<boo
         ItemRef::Id(link.work.into()),
         ItemRef::Temp("artifact".into()),
         Assertion {
-            source: source_tag.clone(),
+            source: bytes::STASH_PUBLICATION_PROVIDER.into(),
             confirmed: true,
             role: None,
             properties: [(PAGE_ORDINAL.into(), json!(link.gallery_ordinal as i64))].into(),
@@ -520,23 +557,24 @@ async fn link_member_file(library: &Library, link: MemberLink<'_>) -> Result<boo
     )?;
     properties.insert(VARIANT_KEY.into(), json!(variant_key));
     properties.insert(IS_PREFERRED.into(), json!(member.file.primary));
+    properties.insert(SOURCE_KEY.into(), json!(file_rep_key));
     properties.insert(
         EXT_PROPERTY.into(),
         json!({
             MEMBER_ORIGIN: {
-                "version": 1,
+                "version": 2,
                 "snapshot": link.snapshot,
                 "gallery_id": member.gallery_id,
                 "image_id": member.image_id,
                 "file_id": member.file.file_id,
                 "primary": member.file.primary,
                 "archive_file_id": member.archive.file_id,
-                "archive_source_path": member.archive.path,
+                "archive_rel_path": archive_rel_path,
                 "archive_item_id": link.archive_item_id,
                 "archive_cas_blake3": link.archive_cas_blake3,
                 "declared_member_path": member.declared_member_path,
                 "actual_member_path": link.actual_member_path,
-                "declared_source_path": member.file.path,
+                "declared_rel_path": declared_rel_path,
                 "archive_entry": link.archive_entry,
                 "archive_page_ordinal": link.archive_ordinal,
                 "gallery_page_ordinal": link.gallery_ordinal,
@@ -545,13 +583,15 @@ async fn link_member_file(library: &Library, link: MemberLink<'_>) -> Result<boo
             }
         }),
     );
+    validate_edge_properties(ARTIFACT_FILE_RELATION, &properties)
+        .map_err(|_| Failure("gallery_work_link"))?;
     let representation = catalog::assertion_mutation(
         "representation".into(),
         ARTIFACT_FILE_RELATION.into(),
         ItemRef::Temp("artifact".into()),
         ItemRef::Id(link.file_item_id.into()),
         Assertion {
-            source: source_tag,
+            source: bytes::STASH_PUBLICATION_PROVIDER.into(),
             confirmed: true,
             role: None,
             properties,
@@ -560,7 +600,7 @@ async fn link_member_file(library: &Library, link: MemberLink<'_>) -> Result<boo
     .map_err(|_| Failure("gallery_work_link"))?;
     let linked = library
         .apply(
-            format!("stash-gallery-link-v2:{member_digest}"),
+            format!("stash-gallery-link-v3:{member_digest}"),
             None,
             vec![artifact, work_artifact, representation],
         )
@@ -608,6 +648,13 @@ async fn import_member(
     let path = stage(&stage_root, &binding, &extension, &input)?;
     drop(input);
     let pinned = bytes::pin(&path, member.file.size)?;
+    let variant_key = if member.file.primary {
+        "primary"
+    } else {
+        "alternative"
+    };
+    let member_ext = stash_gallery_member_external_id(member)?;
+    let file_external_id = bytes::stash_member_file_external_id(&member_ext, variant_key)?;
     let publication = bytes::publish(
         source,
         host,
@@ -616,6 +663,7 @@ async fn import_member(
         pinned,
         bytes::PublishOptions {
             binding: &binding,
+            file_external_id: &file_external_id,
             max_file_bytes: MAX_PAGE_BYTES,
             artifact,
             md5_program: &options.md5_program,
@@ -695,6 +743,8 @@ async fn process_archive(
         library.space(),
         group.origin.file_id,
     ))?;
+    let archive_file_ext =
+        bytes::stash_single_file_external_id(&format!("archives:{}", group.origin.file_id))?;
     let publication = bytes::publish(
         source,
         host,
@@ -703,6 +753,7 @@ async fn process_archive(
         pinned,
         bytes::PublishOptions {
             binding: &binding,
+            file_external_id: &archive_file_ext,
             max_file_bytes: options.max_file_bytes,
             artifact,
             md5_program: &options.md5_program,

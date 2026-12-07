@@ -379,12 +379,16 @@ Successful pages also record the complete Stash declaration in the source tree,
 including the `.zip` directory segment. New and repeated imports both perform
 these source assertions.
 
-Each image representation assertion stores `stash:gallery_member` inside `trove:ext`:
-snapshot, Gallery/Image/File IDs, primary flag, archive
-File ID/source path/CAS reference, declared and actual member paths, original
-declared source path, original ZIP entry locator, natural archive page ordinal,
-Gallery page ordinal, source MD5 and exact-path/digest match method. This retains
-all source identities without changing ingest-published File properties.
+Each image representation assertion stores `stash:gallery_member` (v2) inside
+`trove:ext`: snapshot, Gallery/Image/File IDs, primary flag, archive File ID,
+logical relative archive path (`archive_rel_path`), archive CAS reference,
+declared and actual member paths, logical relative declared path
+(`declared_rel_path`), original ZIP entry locator, natural archive page ordinal,
+Gallery page ordinal, source MD5 and exact-path/digest match method. All path
+coordinates in `trove:ext` are validated as logical relative paths without host
+prefixes. Both Scene and Gallery Artifacts derive canonical `trove:publication-member`
+and `trove:member-file` identities through `trove_core::library::catalog::identity`
+without changing ingest-published File payload properties.
 Within an archive, actual full member paths use Weft's natural order. Multiple
 archives use source archive File ID order. Gallery ordinals and display names
 are independent of the requested batch and include every representation. Display
