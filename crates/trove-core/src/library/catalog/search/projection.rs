@@ -1034,7 +1034,9 @@ pub(super) async fn documents(
                 };
                 match reader.store.item_body_get(&key).await {
                     Ok(snapshot) => {
-                        if let Some(text) = snapshot.text {
+                        if snapshot.state.availability == ItemBodyAvailability::Ready
+                            && let Some(text) = snapshot.text
+                        {
                             doc.index_body_text(&text);
                         }
                     }
@@ -1044,7 +1046,7 @@ pub(super) async fn documents(
             }
         }
         directory_fields(&mut doc, &paths, &item.id);
-        if !doc.fields.is_empty() || !doc.body_keys.is_empty() {
+        if !doc.fields.is_empty() || !doc.body_keys.is_empty() || !doc.body_items.is_empty() {
             documents.push(doc);
         }
     }

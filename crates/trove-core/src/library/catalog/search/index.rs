@@ -1,7 +1,8 @@
 use super::{
-    HIT_BATCH, Rank, item_error,
+    HIT_BATCH, Rank, SearchReadiness, item_error,
     projection::{self, Document, INPUT_BATCH},
 };
+use crate::library::catalog::WORK_BODY_TYPE;
 use std::collections::{BTreeMap, BTreeSet};
 use weft_core::{ConnectError, items::*};
 use weft_storage::{
@@ -348,6 +349,141 @@ pub(super) async fn state(
         .transpose()
 }
 
+/// Read `trove_search_watermark` without executing DDL when the search tables
+/// have not yet been provisioned on SQLite.
+pub(super) async fn state_if_provisioned(
+    store: &Store,
+    space: &ItemSpaceKey,
+) -> Result<Option<State>, ConnectError> {
+    let conn = store.connection();
+    let table_exists = if conn.get_database_backend() == DbBackend::Postgres {
+        let pg_stmt = Query::select()
+            .expr(1)
+            .from("pg_tables")
+            .and_where(Expr::col("schemaname").eq(Func::cust("current_schema")))
+            .and_where(Expr::col("tablename").eq(STATE))
+            .to_owned();
+        db!(conn.query_one(&pg_stmt))
+            .map_err(database_error)?
+            .is_some()
+    } else {
+        let sqlite_stmt = Query::select()
+            .expr(1)
+            .from("sqlite_schema")
+            .and_where(Expr::col("type").eq("table"))
+            .and_where(Expr::col("name").eq(STATE))
+            .to_owned();
+        db!(conn.query_one(&sqlite_stmt))
+            .map_err(database_error)?
+            .is_some()
+    };
+    if !table_exists {
+        return Ok(None);
+    }
+    let shape = Query::select()
+        .columns([
+            "format",
+            "incarnation",
+            "epoch",
+            "change_head",
+            "body_epoch",
+            "body_position",
+            "building_after",
+        ])
+        .from(STATE)
+        .limit(0)
+        .to_owned();
+    if db!(conn.query_all(&shape)).is_err() {
+        return Ok(None);
+    }
+    state(store, space).await
+}
+
+pub(super) async fn readiness(
+    store: &Store,
+    space: &ItemSpaceKey,
+) -> Result<SearchReadiness, ConnectError> {
+    let body_sync = store
+        .item_body_sync_readiness(space, Some(&[WORK_BODY_TYPE.to_owned()]))
+        .await
+        .map_err(item_error)?;
+    let graph_version = ItemReadVersion {
+        epoch: body_sync.graph_epoch.clone(),
+        change_head: body_sync.graph_change_head,
+    };
+    let graph_pending = body_sync.graph_pending;
+    let body_cursor = body_sync.body_change_cursor.clone();
+    let search_state = state_if_provisioned(store, space).await?;
+    let (search_version, search_body_cursor, search_incarnation, index_caught_up, building) =
+        if graph_version.epoch.is_empty() {
+            (None, None, None, true, false)
+        } else if let Some(st) = search_state {
+            let caught_up = st.format == FORMAT
+                && st.ready()
+                && st.version == graph_version
+                && st.body_cursor.as_ref() == Some(&body_cursor);
+            let building = !st.ready();
+            (
+                Some(st.version),
+                st.body_cursor,
+                Some(st.incarnation),
+                caught_up,
+                building,
+            )
+        } else {
+            (None, None, None, false, false)
+        };
+    Ok(SearchReadiness {
+        space: space.clone(),
+        graph_version,
+        graph_pending,
+        body_cursor,
+        body_sync,
+        search_version,
+        search_body_cursor,
+        search_incarnation,
+        index_caught_up,
+        building,
+    })
+}
+
+/// Fast O(1) check used by non-blocking `search_if_ready`: returns the ready
+/// `State` only when the local search index already covers the current graph
+/// watermark and body discovery watermark with zero pending catch-up work.
+pub(super) async fn ready_current_state(
+    store: &Store,
+    space: &ItemSpaceKey,
+) -> Result<Option<State>, ConnectError> {
+    let latest = version(store, space).await?;
+    if latest.epoch.is_empty() {
+        return Ok(Some(State {
+            format: FORMAT,
+            version: latest,
+            incarnation: String::new(),
+            body_cursor: None,
+            building_after: None,
+        }));
+    }
+    let Some(current) = state_if_provisioned(store, space).await? else {
+        return Ok(None);
+    };
+    if current.format != FORMAT || !current.ready() || current.version != latest {
+        return Ok(None);
+    }
+    let body_changes = store
+        .item_body_changes(space, current.body_cursor.as_ref(), 1)
+        .await
+        .map_err(item_error)?;
+    if !body_changes.entries.is_empty()
+        || body_changes.has_more
+        || body_changes.reset
+        || current.body_cursor.as_ref() != Some(&body_changes.through)
+    {
+        return Ok(None);
+    }
+    Ok(Some(current))
+}
+
 fn conditional(space: &ItemSpaceKey, state: &State) -> Cond {
     let mut cond = Cond::all()
         .add(Expr::col("workspace").eq(&space.workspace_id))
@@ -623,24 +759,54 @@ async fn continue_rebuild(
     Ok(current)
 }
 
+fn body_reset_requires_rebuild(prior: &State, body_changes: &ItemBodyChanges) -> bool {
+    // A replica with zero previously published bodies holds the synthesized empty-index
+    // epoch at position 0. When the first body is selected or synced, `weft_item_body_clock`
+    // is created with a fresh UUIDv7 epoch and `reset == true`. Reconciling from position 0
+    // incrementally indexes all newly-ready bodies without discarding the graph index.
+    // Only a reset after previously indexing bodies (`position > 0`) requires a full rebuild.
+    body_changes.reset && prior.body_cursor.as_ref().is_some_and(|c| c.position > 0)
+}
+
+fn ready_body_ids(entries: Vec<ItemBodyState>) -> BTreeSet<String> {
+    entries
+        .into_iter()
+        .filter(|entry| entry.availability == ItemBodyAvailability::Ready)
+        .map(|entry| entry.key.item_id)
+        .collect()
+}
+
 pub(super) async fn synchronize(
     store: &Store,
     space: &ItemSpaceKey,
     force: bool,
 ) -> Result<State, ConnectError> {
+    synchronize_step(store, space, force)
+        .await
+        .map(|(state, _)| state)
+}
+
+pub(super) async fn synchronize_step(
+    store: &Store,
+    space: &ItemSpaceKey,
+    force: bool,
+) -> Result<(State, bool), ConnectError> {
     let latest = version(store, space).await?;
     if latest.epoch.is_empty() {
-        return Ok(State {
-            format: FORMAT,
-            version: latest,
-            incarnation: String::new(),
-            body_cursor: None,
-            building_after: None,
-        });
+        return Ok((
+            State {
+                format: FORMAT,
+                version: latest,
+                incarnation: String::new(),
+                body_cursor: None,
+                building_after: None,
+            },
+            false,
+        ));
     }
     ensure_local_layout(store).await?;
-    let prior = state(store, space).await?;
-    let prior = match prior {
+    let initial = state(store, space).await?;
+    let prior = match initial.clone() {
         Some(prior) if !force && prior.format == FORMAT && prior.version.epoch == latest.epoch => {
             prior
         }
@@ -651,19 +817,22 @@ pub(super) async fn synchronize(
         .as_deref()
         .is_some_and(|after| after != FINISHED_SCAN)
     {
-        return continue_rebuild(store, space, &latest, prior).await;
+        let next = continue_rebuild(store, space, &latest, prior).await?;
+        let progressed = initial.as_ref() != Some(&next);
+        return Ok((next, progressed));
     }
     if prior.version == latest {
         let body_changes = store
             .item_body_changes(space, prior.body_cursor.as_ref(), INPUT_BATCH as u32)
             .await
             .map_err(item_error)?;
-        if body_changes.reset && prior.body_cursor.is_some() {
-            return begin_rebuild(store, space, latest, Some(&prior)).await;
+        if body_reset_requires_rebuild(&prior, &body_changes) {
+            let next = begin_rebuild(store, space, latest, Some(&prior)).await?;
+            return Ok((next, true));
         }
         if body_changes.entries.is_empty() && !body_changes.has_more {
             if prior.ready() && prior.body_cursor.as_ref() == Some(&body_changes.through) {
-                return Ok(prior);
+                return Ok((prior, false));
             }
             let next = State {
                 body_cursor: Some(body_changes.through),
@@ -671,38 +840,40 @@ pub(super) async fn synchronize(
                 ..prior.clone()
             };
             write(store, space, Some(&prior), &next, Some(&[]), Vec::new()).await?;
-            return Ok(next);
+            return Ok((next, true));
         }
-        let touched_bodies: BTreeSet<String> = body_changes
-            .entries
-            .into_iter()
-            .map(|entry| entry.key.item_id)
-            .collect();
-        let mut affected = dependents(store, space, &touched_bodies).await?;
-        affected
-            .extend(projection::affected_by_edges(store, space, &latest, &touched_bodies).await?);
-        let affected: Vec<_> = affected.into_iter().collect();
-        let mut documents = Vec::new();
-        for ids in affected.chunks(INPUT_BATCH) {
-            let query = ItemQuery {
-                scope: ItemQueryScope::All,
-                predicate: ItemPredicate::Ids { ids: ids.to_vec() },
-                order: Vec::new(),
-            };
-            let page = store
-                .item_query_checked(space, &latest, &query, "", INPUT_BATCH as u32)
-                .await
-                .map_err(item_error)?;
-            documents.extend(
-                projection::documents(
-                    store,
-                    space,
-                    &latest,
-                    page.entries.into_iter().map(|row| row.item).collect(),
-                )
-                .await?,
+        let touched_bodies = ready_body_ids(body_changes.entries);
+        let (affected, documents) = if touched_bodies.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let mut affected = dependents(store, space, &touched_bodies).await?;
+            affected.extend(
+                projection::affected_by_edges(store, space, &latest, &touched_bodies).await?,
             );
-        }
+            let affected: Vec<_> = affected.into_iter().collect();
+            let mut documents = Vec::new();
+            for ids in affected.chunks(INPUT_BATCH) {
+                let query = ItemQuery {
+                    scope: ItemQueryScope::All,
+                    predicate: ItemPredicate::Ids { ids: ids.to_vec() },
+                    order: Vec::new(),
+                };
+                let page = store
+                    .item_query_checked(space, &latest, &query, "", INPUT_BATCH as u32)
+                    .await
+                    .map_err(item_error)?;
+                documents.extend(
+                    projection::documents(
+                        store,
+                        space,
+                        &latest,
+                        page.entries.into_iter().map(|row| row.item).collect(),
+                    )
+                    .await?,
+                );
+            }
+            (affected, documents)
+        };
         let next = State {
             body_cursor: Some(body_changes.through),
             building_after: body_changes.has_more.then(|| FINISHED_SCAN.to_owned()),
@@ -717,18 +888,20 @@ pub(super) async fn synchronize(
             documents,
         )
         .await?;
-        return Ok(next);
+        return Ok((next, true));
     }
     let Some(changes) = store
         .item_change_summary_page(space, &prior.version, &latest)
         .await
         .map_err(item_error)?
     else {
-        return begin_rebuild(store, space, latest, Some(&prior)).await;
+        let next = begin_rebuild(store, space, latest, Some(&prior)).await?;
+        return Ok((next, true));
     };
     let delta = changes.summary;
     if delta.definitions_changed {
-        return begin_rebuild(store, space, latest, Some(&prior)).await;
+        let next = begin_rebuild(store, space, latest, Some(&prior)).await?;
+        return Ok((next, true));
     }
     let mut touched = delta.touched_item_ids;
     touched.extend(delta.edge_endpoint_ids);
@@ -739,10 +912,11 @@ pub(super) async fn synchronize(
             .item_body_changes(space, prior.body_cursor.as_ref(), INPUT_BATCH as u32)
             .await
             .map_err(item_error)?;
-        if body_changes.reset && prior.body_cursor.is_some() {
-            return begin_rebuild(store, space, latest, Some(&prior)).await;
+        if body_reset_requires_rebuild(&prior, &body_changes) {
+            let next = begin_rebuild(store, space, latest, Some(&prior)).await?;
+            return Ok((next, true));
         }
-        touched.extend(body_changes.entries.into_iter().map(|e| e.key.item_id));
+        touched.extend(ready_body_ids(body_changes.entries));
         next_body_cursor = Some(body_changes.through);
         body_has_more = body_changes.has_more;
     }
@@ -788,7 +962,7 @@ pub(super) async fn synchronize(
         documents,
     )
     .await?;
-    Ok(next)
+    Ok((next, true))
 }
 
 pub(super) async fn posting_cost<'a>(
@@ -1422,6 +1596,563 @@ mod tests {
             .unwrap();
         assert_eq!(result.total, 1);
         assert_eq!(result.hits[0].item_id, second);
+        owner.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn replica_work_body_transitions_from_not_loaded_to_ready_without_full_rebuild() {
+        use crate::library::catalog::{
+            HAS_BODY_RELATION, WORK_BODY_TYPE,
+            facts::SUMMARY_PROPERTY,
+            search::{search_readiness, step_search_warmup, warm_search_until_ready},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let peer_a_db = format!("sqlite:{}", temp.path().join("peer-a.sqlite").display());
+        let peer_b_db = format!("sqlite:{}", temp.path().join("peer-b.sqlite").display());
+        let peer_a = Owner::open(&peer_a_db).await.unwrap();
+        let peer_b = Owner::open(&peer_b_db).await.unwrap();
+
+        let space_name = "work-body-sync-search";
+        let lib_a = Library::local(Arc::clone(&peer_a), space_name);
+        let lib_b = Library::local(Arc::clone(&peer_b), space_name);
+        let space = lib_a.space();
+
+        lib_a.catalog().initialize().await.unwrap();
+
+        let summary_text = "Short harbor overview within two kibibytes.";
+        let created = lib_a
+            .apply(
+                "seed-works-with-bodies".into(),
+                None,
+                vec![
+                    crate::library::catalog::record_mutation(
+                        "work-summary".into(),
+                        Record {
+                            title: "Harbor Chronicle".into(),
+                            type_id: WORK_TYPE.into(),
+                            external_id: None,
+                            properties: ItemProperties::from([(
+                                SUMMARY_PROPERTY.into(),
+                                serde_json::json!(summary_text),
+                            )]),
+                        },
+                    )
+                    .unwrap(),
+                    ItemMutation::Create {
+                        temp_id: "body-summary".into(),
+                        kind: ItemContentKind::Text,
+                        types: vec![WORK_BODY_TYPE.into()],
+                        title: String::new(),
+                        properties: Default::default(),
+                        file: None,
+                    },
+                    ItemMutation::Link {
+                        temp_id: "has-body-summary".into(),
+                        parent: ItemRef::Temp("work-summary".into()),
+                        child: ItemRef::Temp("body-summary".into()),
+                        relation: HAS_BODY_RELATION.into(),
+                        types: Vec::new(),
+                        name: "body".into(),
+                        properties: Default::default(),
+                        order: ItemOrderTarget::End,
+                    },
+                    // Also include a body-only Work (empty title, no summary) to prove
+                    // dependency tracking works even before any fields/body keys exist.
+                    crate::library::catalog::record_mutation(
+                        "work-body-only".into(),
+                        Record {
+                            title: String::new(),
+                            type_id: WORK_TYPE.into(),
+                            external_id: None,
+                            properties: Default::default(),
+                        },
+                    )
+                    .unwrap(),
+                    ItemMutation::Create {
+                        temp_id: "body-only".into(),
+                        kind: ItemContentKind::Text,
+                        types: vec![WORK_BODY_TYPE.into()],
+                        title: String::new(),
+                        properties: Default::default(),
+                        file: None,
+                    },
+                    ItemMutation::Link {
+                        temp_id: "has-body-only".into(),
+                        parent: ItemRef::Temp("work-body-only".into()),
+                        child: ItemRef::Temp("body-only".into()),
+                        relation: HAS_BODY_RELATION.into(),
+                        types: Vec::new(),
+                        name: "body".into(),
+                        properties: Default::default(),
+                        order: ItemOrderTarget::End,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let work_id = created.created_items["work-summary"].clone();
+        let body_id = created.created_items["body-summary"].clone();
+        let body_only_work_id = created.created_items["work-body-only"].clone();
+        let body_only_id = created.created_items["body-only"].clone();
+
+        // Populate body text on Peer A with a unique token strictly past 2 KiB.
+        let deep_padding = "neutral archive paragraph filler text. ".repeat(70); // > 2700 bytes
+        assert!(deep_padding.len() > 2048);
+        let deep_token_v1 = "quasarlantern991";
+        let deep_token_v2 = "nebulaobservatory774";
+        let body_only_token = "solitarybeacon448";
+        let long_body_v1 = format!("{deep_padding} {deep_token_v1} tail");
+        let body_only_text = format!("{deep_padding} {body_only_token} tail");
+
+        {
+            let space_a = space.clone();
+            let b1 = body_id.clone();
+            let b2 = body_only_id.clone();
+            let t1 = long_body_v1.clone();
+            let t2 = body_only_text.clone();
+            peer_a
+                .storage(move |store| {
+                    Box::pin(async move {
+                        store
+                            .item_body_edit(
+                                &ItemBodyKey {
+                                    space: space_a.clone(),
+                                    item_id: b1,
+                                },
+                                "edit-long-body-v1",
+                                None,
+                                &t1,
+                            )
+                            .await
+                            .map_err(item_error)?;
+                        store
+                            .item_body_edit(
+                                &ItemBodyKey {
+                                    space: space_a,
+                                    item_id: b2,
+                                },
+                                "edit-body-only-v1",
+                                None,
+                                &t2,
+                            )
+                            .await
+                            .map_err(item_error)?;
+                        Ok(())
+                    })
+                })
+                .await
+                .unwrap();
+        }
+
+        // Replicate ONLY the graph batches from Peer A to Peer B (bodies remain NotLoaded).
+        let (manifests, chunks) = {
+            let space_a = space.clone();
+            peer_a
+                .storage(move |store| {
+                    Box::pin(async move {
+                        let mut manifests = Vec::new();
+                        let mut chunks = Vec::new();
+                        let mut after = 0u64;
+                        loop {
+                            let page = store
+                                .item_page(&space_a, None, after, 128)
+                                .await
+                                .map_err(item_error)?;
+                            if page.entries.is_empty() {
+                                break;
+                            }
+                            after = page.through;
+                            for batch in page.entries {
+                                for part in &batch.manifest.parts {
+                                    let mut offset = 0u32;
+                                    while offset < part.bytes {
+                                        if let Some(chunk) = store
+                                            .item_fragment(
+                                                &space_a,
+                                                &batch.batch_id,
+                                                &part.doc_id,
+                                                offset,
+                                            )
+                                            .await
+                                            .map_err(item_error)?
+                                        {
+                                            chunks.push(chunk);
+                                        }
+                                        offset += MAX_ITEM_FRAGMENT_CHUNK_BYTES as u32;
+                                    }
+                                }
+                                manifests.push(batch.manifest);
+                            }
+                            if !page.has_more {
+                                break;
+                            }
+                        }
+                        Ok((manifests, chunks))
+                    })
+                })
+                .await
+                .unwrap()
+        };
+        {
+            let space_b = space.clone();
+            peer_b
+                .storage(move |store| {
+                    Box::pin(async move {
+                        for manifest in &manifests {
+                            store
+                                .item_receive_manifest(&space_b, manifest)
+                                .await
+                                .map_err(item_error)?;
+                        }
+                        for chunk in &chunks {
+                            store
+                                .item_receive_fragment(&space_b, chunk)
+                                .await
+                                .map_err(item_error)?;
+                        }
+                        Ok(())
+                    })
+                })
+                .await
+                .unwrap();
+        }
+
+        // Peer B has the graph items but zero loaded bodies yet.
+        let initial_readiness = search_readiness(&peer_b, space.clone()).await.unwrap();
+        assert_eq!(initial_readiness.body_sync.total_alive_bodies, 2);
+        assert_eq!(initial_readiness.body_sync.ready_bodies, 0);
+        assert_eq!(initial_readiness.body_sync.unselected_bodies, 2);
+        assert!(!initial_readiness.index_caught_up);
+        assert!(!initial_readiness.is_fully_ready());
+
+        // Non-blocking search returns None before warmup finishes.
+        let query_deep = |term: &str| SearchRequest {
+            text: term.into(),
+            scope: ItemQueryScope::All,
+            predicate: Default::default(),
+            after: String::new(),
+            limit: 10,
+        };
+        assert!(
+            lib_b
+                .catalog()
+                .search_if_ready(query_deep(deep_token_v1))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Warm Peer B's search index while bodies are still NotLoaded.
+        let warmed = warm_search_until_ready(&peer_b, space.clone(), None)
+            .await
+            .unwrap();
+        assert!(warmed.ready);
+        let original_incarnation = warmed.incarnation.clone();
+        assert!(!original_incarnation.is_empty());
+
+        let after_warm = search_readiness(&peer_b, space.clone()).await.unwrap();
+        assert!(after_warm.index_caught_up);
+        assert!(!after_warm.body_sync.is_ready());
+        assert!(!after_warm.is_fully_ready());
+
+        // Summary token is recalled, while deep body tokens past 2 KiB are absent.
+        let summary_hit = lib_b
+            .catalog()
+            .search_if_ready(query_deep("overview"))
+            .await
+            .unwrap()
+            .expect("index is caught up to current watermarks");
+        assert_eq!(summary_hit.total, 1);
+        assert_eq!(summary_hit.hits[0].item_id, work_id);
+        assert_eq!(
+            lib_b
+                .catalog()
+                .search_if_ready(query_deep(deep_token_v1))
+                .await
+                .unwrap()
+                .unwrap()
+                .total,
+            0
+        );
+        assert_eq!(
+            lib_b
+                .catalog()
+                .search_if_ready(query_deep(body_only_token))
+                .await
+                .unwrap()
+                .unwrap()
+                .total,
+            0
+        );
+
+        // Select the bodies on Peer B (transition NotLoaded -> AwaitingInitialization).
+        {
+            let space_b = space.clone();
+            let ids = vec![body_id.clone(), body_only_id.clone()];
+            peer_b
+                .storage(move |store| {
+                    Box::pin(async move {
+                        let count = store
+                            .item_body_select_batch(
+                                &space_b,
+                                &ids,
+                                &ItemBodyBatchSelection::Select {
+                                    semantic_types: Some(vec![WORK_BODY_TYPE.into()]),
+                                    skip_ineligible: false,
+                                },
+                            )
+                            .await
+                            .map_err(item_error)?;
+                        assert_eq!(count, 2);
+                        Ok(())
+                    })
+                })
+                .await
+                .unwrap();
+        }
+        // Advancing warmup past AwaitingInitialization selection MUST NOT trigger a full rebuild.
+        let after_select_step = step_search_warmup(&peer_b, space.clone()).await.unwrap();
+        assert!(after_select_step.ready);
+        assert!(after_select_step.progressed);
+        assert_eq!(
+            after_select_step.incarnation, original_incarnation,
+            "selecting first bodies on an empty replica must not trigger a full search rebuild"
+        );
+        assert_eq!(
+            lib_b
+                .catalog()
+                .search_if_ready(query_deep(deep_token_v1))
+                .await
+                .unwrap()
+                .unwrap()
+                .total,
+            0
+        );
+
+        // Now replicate the body batches from Peer A to Peer B so both bodies become Ready.
+        for target_body in [&body_id, &body_only_id] {
+            let key = ItemBodyKey {
+                space: space.clone(),
+                item_id: target_body.clone(),
+            };
+            let key_a = key.clone();
+            let body_batches = peer_a
+                .storage(move |store| {
+                    Box::pin(async move {
+                        let page = store
+                            .item_body_page(&key_a, 0, MAX_ITEM_IMPORT_BATCHES as u32)
+                            .await
+                            .map_err(item_error)?;
+                        Ok(page
+                            .entries
+                            .into_iter()
+                            .map(|batch| ItemBodyImport {
+                                key: batch.key,
+                                schema_version: batch.schema_version,
+                                batch_id: batch.batch_id,
+                                bytes: batch.bytes,
+                            })
+                            .collect::<Vec<_>>())
+                    })
+                })
+                .await
+                .unwrap();
+            peer_b
+                .storage(move |store| {
+                    Box::pin(async move {
+                        let imported = store
+                            .item_body_import_many(&key, &body_batches)
+                            .await
+                            .map_err(item_error)?;
+                        assert_eq!(imported.state.availability, ItemBodyAvailability::Ready);
+                        Ok(())
+                    })
+                })
+                .await
+                .unwrap();
+        }
+
+        // Before catch-up: body sync is ready, search index watermark lags body cursor.
+        let before_catchup = search_readiness(&peer_b, space.clone()).await.unwrap();
+        assert!(before_catchup.body_sync.is_ready());
+        assert_eq!(before_catchup.body_sync.ready_bodies, 2);
+        assert!(!before_catchup.index_caught_up);
+        assert!(!before_catchup.is_fully_ready());
+
+        // Single incremental warmup step re-indexes both owning Works with ZERO full rebuild.
+        let catchup = step_search_warmup(&peer_b, space.clone()).await.unwrap();
+        assert!(catchup.ready);
+        assert!(catchup.progressed);
+        assert_eq!(
+            catchup.incarnation, original_incarnation,
+            "newly-ready work_body items must re-index incrementally without full rebuild"
+        );
+
+        let converged = search_readiness(&peer_b, space.clone()).await.unwrap();
+        assert!(converged.is_fully_ready());
+
+        let deep_hit = lib_b
+            .catalog()
+            .search_if_ready(query_deep(deep_token_v1))
+            .await
+            .unwrap()
+            .expect("index caught up after body sync");
+        assert_eq!(deep_hit.total, 1);
+        assert_eq!(deep_hit.hits[0].item_id, work_id);
+
+        let body_only_hit = lib_b
+            .catalog()
+            .search_if_ready(query_deep(body_only_token))
+            .await
+            .unwrap()
+            .expect("index caught up for body-only Work");
+        assert_eq!(body_only_hit.total, 1);
+        assert_eq!(body_only_hit.hits[0].item_id, body_only_work_id);
+
+        // Update the body on Peer A, sync only the new body delta, and verify incremental refresh.
+        let long_body_v2 = format!("{deep_padding} {deep_token_v2} tail");
+        {
+            let key = ItemBodyKey {
+                space: space.clone(),
+                item_id: body_id.clone(),
+            };
+            let key_a = key.clone();
+            let delta = peer_a
+                .storage(move |store| {
+                    Box::pin(async move {
+                        let before_head = store
+                            .item_body_state(&key_a)
+                            .await
+                            .map_err(item_error)?
+                            .head;
+                        store
+                            .item_body_edit(&key_a, "edit-long-body-v2", None, &long_body_v2)
+                            .await
+                            .map_err(item_error)?;
+                        let page = store
+                            .item_body_page(&key_a, before_head, MAX_ITEM_IMPORT_BATCHES as u32)
+                            .await
+                            .map_err(item_error)?;
+                        Ok(page
+                            .entries
+                            .into_iter()
+                            .map(|batch| ItemBodyImport {
+                                key: batch.key,
+                                schema_version: batch.schema_version,
+                                batch_id: batch.batch_id,
+                                bytes: batch.bytes,
+                            })
+                            .collect::<Vec<_>>())
+                    })
+                })
+                .await
+                .unwrap();
+            peer_b
+                .storage(move |store| {
+                    Box::pin(async move {
+                        store
+                            .item_body_import_many(&key, &delta)
+                            .await
+                            .map_err(item_error)?;
+                        Ok(())
+                    })
+                })
+                .await
+                .unwrap();
+        }
+        let delta_step = step_search_warmup(&peer_b, space.clone()).await.unwrap();
+        assert!(delta_step.ready && delta_step.progressed);
+        assert_eq!(delta_step.incarnation, original_incarnation);
+        assert_eq!(
+            lib_b
+                .catalog()
+                .search_if_ready(query_deep(deep_token_v1))
+                .await
+                .unwrap()
+                .unwrap()
+                .total,
+            0
+        );
+        let updated_hit = lib_b
+            .catalog()
+            .search_if_ready(query_deep(deep_token_v2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated_hit.total, 1);
+        assert_eq!(updated_hit.hits[0].item_id, work_id);
+
+        peer_a.close().await.unwrap();
+        peer_b.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_warmup_progresses_in_bounded_steps_and_unblocks_non_blocking_search() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = format!("sqlite:{}", temp.path().join("warmup.sqlite").display());
+        let owner = Owner::open(&database).await.unwrap();
+        let library = Library::local(Arc::clone(&owner), "search-bg-warmup");
+        library.catalog().initialize().await.unwrap();
+        let total_works = INPUT_BATCH * BUILD_PAGES_PER_TURN + 32;
+        let mutations = (0..total_works)
+            .map(|i| work(format!("w-{i}"), format!("Warmup Beacon {i:04}")))
+            .collect();
+        library
+            .apply("seed-warmup-works".into(), None, mutations)
+            .await
+            .unwrap();
+
+        let query = SearchRequest {
+            text: format!("Warmup Beacon {:04}", total_works - 1),
+            scope: ItemQueryScope::All,
+            predicate: Default::default(),
+            after: String::new(),
+            limit: 10,
+        };
+        assert!(
+            library
+                .catalog()
+                .search_if_ready(query.clone())
+                .await
+                .unwrap()
+                .is_none(),
+            "non-blocking search must return None before warmup"
+        );
+        let first_step = library.catalog().step_search_warmup().await.unwrap();
+        assert!(!first_step.ready && first_step.progressed);
+        let mid_readiness = library.catalog().search_readiness().await.unwrap();
+        assert!(mid_readiness.building);
+        assert!(!mid_readiness.index_caught_up);
+        assert!(
+            library
+                .catalog()
+                .search_if_ready(query.clone())
+                .await
+                .unwrap()
+                .is_none(),
+            "non-blocking search must stay None while background rebuild is in progress"
+        );
+
+        let done = library.catalog().warm_search().await.unwrap();
+        assert!(done.ready);
+        assert_eq!(done.incarnation, first_step.incarnation);
+        let final_readiness = library.catalog().search_readiness().await.unwrap();
+        assert!(final_readiness.is_fully_ready());
+        assert!(!final_readiness.building);
+
+        let page = library
+            .catalog()
+            .search_if_ready(query)
+            .await
+            .unwrap()
+            .expect("non-blocking search serves immediately once warmed");
+        assert_eq!(page.total, 1);
+
+        // Idempotent no-op warmup step when already caught up.
+        let idle = library.catalog().step_search_warmup().await.unwrap();
+        assert!(idle.ready && !idle.progressed);
         owner.close().await.unwrap();
     }
 

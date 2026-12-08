@@ -90,6 +90,44 @@ pub struct SearchPage {
     pub next: Option<String>,
 }
 
+/// Point-in-time synchronization status comparing the live Item graph watermark,
+/// replicated `trove:work_body` sync readiness/cursor, and local `trove_search`
+/// watermark so hosts and verification tools can track convergence distinctly.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchReadiness {
+    pub space: ItemSpaceKey,
+    pub graph_version: ItemReadVersion,
+    pub graph_pending: u32,
+    pub body_cursor: ItemBodyChangeCursor,
+    pub body_sync: ItemBodySyncReadiness,
+    pub search_version: Option<ItemReadVersion>,
+    pub search_body_cursor: Option<ItemBodyChangeCursor>,
+    pub search_incarnation: Option<String>,
+    pub index_caught_up: bool,
+    pub building: bool,
+}
+
+impl SearchReadiness {
+    /// True when the graph has no pending batches, every alive `trove:work_body`
+    /// is selected and `Ready` with zero pending body batches, and the local
+    /// search index has caught up to both the graph and body watermarks.
+    pub fn is_fully_ready(&self) -> bool {
+        self.index_caught_up && self.body_sync.is_ready()
+    }
+}
+
+/// Result of one bounded search warmup / incremental catch-up step.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchWarmupStep {
+    pub version: ItemReadVersion,
+    pub body_cursor: Option<ItemBodyChangeCursor>,
+    pub incarnation: String,
+    pub ready: bool,
+    pub progressed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Rank {
     summary: bool,
@@ -172,6 +210,90 @@ pub async fn validate_search_index(store: &Store) -> Result<(), ConnectError> {
     index::validate_layout(store).await
 }
 
+/// Inspect graph watermark, `trove:work_body` sync readiness/watermark, and local
+/// search index watermark inside an existing `Store` without writing DDL.
+pub async fn search_readiness_in_store(
+    store: &Store,
+    space: &ItemSpaceKey,
+) -> Result<SearchReadiness, ConnectError> {
+    index::readiness(store, space).await
+}
+
+/// Inspect graph watermark, `trove:work_body` sync readiness/watermark, and local
+/// search index watermark through a storage `Owner` without writing DDL.
+pub async fn search_readiness(
+    owner: &Owner,
+    space: ItemSpaceKey,
+) -> Result<SearchReadiness, ConnectError> {
+    owner
+        .storage(move |store| Box::pin(async move { index::readiness(store, &space).await }))
+        .await
+}
+
+/// Execute at most one bounded search index warmup or incremental catch-up step
+/// directly against a `Store`.
+pub async fn step_search_warmup_in_store(
+    store: &Store,
+    space: &ItemSpaceKey,
+) -> Result<SearchWarmupStep, ConnectError> {
+    let (state, progressed) = index::synchronize_step(store, space, false).await?;
+    let ready = state.ready();
+    let incarnation = state.rebuild_id().to_owned();
+    Ok(SearchWarmupStep {
+        ready,
+        version: state.version,
+        body_cursor: state.body_cursor,
+        incarnation,
+        progressed,
+    })
+}
+
+/// Execute at most one bounded search index warmup or incremental catch-up step
+/// through a storage `Owner`, releasing the owner immediately afterwards so
+/// background warmup tasks can yield cleanly between turns.
+pub async fn step_search_warmup(
+    owner: &Owner,
+    space: ItemSpaceKey,
+) -> Result<SearchWarmupStep, ConnectError> {
+    owner
+        .storage(move |store| {
+            Box::pin(async move { step_search_warmup_in_store(store, &space).await })
+        })
+        .await
+}
+
+/// Repeatedly advance bounded search warmup steps, yielding between turns so
+/// concurrent writers and mount operations are not starved, until the index is
+/// ready or `max_steps` is reached.
+pub async fn warm_search_until_ready(
+    owner: &Owner,
+    space: ItemSpaceKey,
+    max_steps: Option<usize>,
+) -> Result<SearchWarmupStep, ConnectError> {
+    let mut steps = 0usize;
+    let mut restarts = 0usize;
+    let mut previous_incarnation: Option<String> = None;
+    loop {
+        let step = step_search_warmup(owner, space.clone()).await?;
+        steps += 1;
+        if step.ready || max_steps.is_some_and(|limit| steps >= limit) {
+            return Ok(step);
+        }
+        if previous_incarnation
+            .as_deref()
+            .is_some_and(|id| id != step.incarnation)
+        {
+            restarts += 1;
+            if restarts == 3 {
+                return Err(item_error(ItemError::StaleVersion));
+            }
+        }
+        previous_incarnation = Some(step.incarnation);
+        #[cfg(not(target_arch = "wasm32"))]
+        tokio::task::yield_now().await;
+    }
+}
+
 pub(super) fn item_error(error: ItemError) -> ConnectError {
     match error {
         ItemError::InvalidKey | ItemError::InvalidPage | ItemError::InvalidVersion => {
@@ -208,6 +330,58 @@ impl Catalog<'_> {
             ConnectError::failed_precondition("catalog search rebuild requires the local owner")
         })?;
         Ok(prepare(owner, &self.library.space(), true).await?.version)
+    }
+
+    /// Inspect graph watermark, `trove:work_body` sync readiness, and local search
+    /// watermark without blocking or triggering index rebuild work.
+    pub async fn search_readiness(&self) -> Result<SearchReadiness, ConnectError> {
+        let owner = self.library.search_owner.as_ref().ok_or_else(|| {
+            ConnectError::failed_precondition("catalog search readiness requires the local owner")
+        })?;
+        search_readiness(owner, self.library.space()).await
+    }
+
+    /// Execute at most one bounded search warmup / incremental catch-up step
+    /// against the local search owner.
+    pub async fn step_search_warmup(&self) -> Result<SearchWarmupStep, ConnectError> {
+        let owner = self.library.search_owner.as_ref().ok_or_else(|| {
+            ConnectError::failed_precondition("catalog search warmup requires the local owner")
+        })?;
+        step_search_warmup(owner, self.library.space()).await
+    }
+
+    /// Warm the local search index in bounded yielding steps until caught up.
+    pub async fn warm_search(&self) -> Result<SearchWarmupStep, ConnectError> {
+        let owner = self.library.search_owner.as_ref().ok_or_else(|| {
+            ConnectError::failed_precondition("catalog search warmup requires the local owner")
+        })?;
+        warm_search_until_ready(owner, self.library.space(), None).await
+    }
+
+    /// Serve a search query immediately when the local index already matches the
+    /// current graph and body watermarks, or return `Ok(None)` without blocking
+    /// foreground callers on a cold rebuild or pending catch-up.
+    pub async fn search_if_ready(
+        &self,
+        request: SearchRequest,
+    ) -> Result<Option<SearchPage>, ConnectError> {
+        let owner = self.library.search_owner.as_ref().ok_or_else(|| {
+            ConnectError::failed_precondition(
+                "non-blocking catalog search requires the local owner",
+            )
+        })?;
+        let query = validate(&request)?;
+        let space = self.library.space();
+        owner
+            .storage(move |store| {
+                Box::pin(async move {
+                    let Some(state) = index::ready_current_state(store, &space).await? else {
+                        return Ok(None);
+                    };
+                    page(store, &space, state, request, &query).await.map(Some)
+                })
+            })
+            .await
     }
 }
 
@@ -530,7 +704,8 @@ async fn match_document(
         };
         match store.item_body_get(&key).await {
             Ok(snapshot) => {
-                if let Some(text) = snapshot.text
+                if snapshot.state.availability == ItemBodyAvailability::Ready
+                    && let Some(text) = snapshot.text
                     && let Some(candidate) = document.hit_body_text(&text, query, evidence)
                 {
                     let replace = match &best {
