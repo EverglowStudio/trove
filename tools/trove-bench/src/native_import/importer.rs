@@ -3147,7 +3147,6 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
         &artifact_by_id,
         &resolved_artifact_scopes,
         &edges,
-        &locations,
         &author_scopes,
         &state,
     );

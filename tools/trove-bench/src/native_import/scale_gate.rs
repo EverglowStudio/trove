@@ -10,11 +10,11 @@ use super::{
         ColdListReport, ExtEnrichmentBench, FskitHotStats, RSS_BUDGET_BYTES, RuleHotSwapBench,
         WAL_BUDGET_BYTES, apply_any_refresh_timed, build_live_batch_for_provider,
         build_live_batch_mutations, cold_first_page_directory, compile_into_catalog,
-        count_retiring_generations, current_uid_gid, elapsed_ms, find_file_in_subtree,
-        find_live_entry_in_native, install_generation, list_all_children, load_all_five_views,
-        measure_fskit_hot_stats, parse_ext_batch_size, parse_view_path, plan_refresh_only,
-        run_pure_metadata_slow_batch, run_rule_hot_switch_suite, scope_label, summarize_latencies,
-        walk_materialized_tree,
+        count_retiring_generations, current_binding, current_uid_gid, elapsed_ms,
+        find_file_in_subtree, find_live_entry_in_native, install_generation, list_all_children,
+        load_all_five_views, measure_fskit_hot_stats, parse_ext_batch_size, parse_view_path,
+        plan_refresh_only, run_pure_metadata_slow_batch, run_rule_hot_switch_suite, scope_label,
+        summarize_latencies, validate_fskit_mount_path, walk_materialized_tree,
     },
     bundle::BoxError,
     importer::{sample_rss_kib, sqlite_rwc_url},
@@ -59,7 +59,10 @@ use trove_core::library::{
         normalize::{source_directory_components, source_parent_dir},
         record_mutation, work_body_mutation,
     },
-    views::{NativeViewLayout, Operation, ProviderViewSpec, ViewPlan, read::ViewReadState},
+    views::{
+        EntryIdentity, NativeViewLayout, ObjectsRefreshPlan, Operation, ProviderViewSpec, ViewPlan,
+        localize_objects_refresh, read::ViewReadState,
+    },
 };
 use trove_host::mount::{
     CacheLimits, WritebackLimits,
@@ -70,10 +73,10 @@ use weft_core::{
     client::Client,
     items::{
         DIRECTORY_TYPE, DateCountMode, DateGroupKey, DateMemberFilter, DateQuery, DateRelationStep,
-        DateSourceSelector, DateUnitSelector, EditItemBody, ItemBodyKey, ItemGroupRequest,
-        ItemGroupSelector, ItemPredicate, ItemRelationDirection, ItemSelection,
-        ItemSelectionCountRequest, ItemSelectionExplainRequest, ItemSelectionMemberRequest,
-        ItemSelectionScope, ItemSpaceKey,
+        DateSourceSelector, DateUnitSelector, EditItemBody, ItemBodyKey, ItemChangeDelta,
+        ItemGroupRequest, ItemGroupSelector, ItemPredicate, ItemReadVersion, ItemRelationDirection,
+        ItemSelection, ItemSelectionCountRequest, ItemSelectionExplainRequest,
+        ItemSelectionMemberRequest, ItemSelectionScope, ItemSpaceKey,
     },
     service::Owner,
 };
@@ -82,9 +85,88 @@ use weft_mount_bridge::FileSystemType;
 use weft_mount_catalog::{CatalogStore, DerivedMount, EntryKind, MountConfig, OccurrenceId};
 use weft_storage::Store;
 
+/// Inputs for evaluating the mandatory `_objects` refresh gate on Write 1 (new `File` with
+/// `Artifact -> representation -> File`). Rejects BOTH stale `Unchanged` and unbounded `Full`.
+#[derive(Clone, Debug)]
+pub(super) struct ObjectsWrite1GateInput<'a> {
+    pub observed_scope: &'a str,
+    pub dirty_subtrees: Option<usize>,
+    pub generation_before: i64,
+    pub generation_after: i64,
+    pub expected_new_file_id: &'a str,
+    pub expected_new_file_name: &'a str,
+    pub exact_new_leaf_verified: bool,
+    pub localized_plan: Option<&'a ObjectsRefreshPlan>,
+    pub max_bounded_recomputed_rows: usize,
+    pub enforced: bool,
+}
+
+/// Evaluate the mandatory `_objects` refresh gate on a new `File` write:
+/// - Must choose `Partial` (strictly rejecting both stale `Unchanged` and `Full`),
+/// - Must advance generation ordinal,
+/// - Must expose the exact newly added `File` leaf in the refreshed `_objects` view, and
+/// - Direct `localize_objects_refresh` must return `ObjectsRefreshPlan::LocalTargets` with
+///   bounded `recomputed_rows` covering only the affected target `File`(s).
+pub(super) fn evaluate_objects_write1_gate(
+    input: &ObjectsWrite1GateInput<'_>,
+) -> RefreshDecisionCheck {
+    let scope_is_partial = input.observed_scope == "Partial";
+    let gen_advanced = input.generation_after > input.generation_before;
+    let (localized_ok, localized_detail) = match input.localized_plan {
+        Some(ObjectsRefreshPlan::LocalTargets {
+            present,
+            removed_item_ids,
+            recomputed_rows,
+        }) => {
+            let contains_new_file = present.iter().any(|entry| {
+                matches!(&entry.identity, EntryIdentity::Item { id, .. } if id == input.expected_new_file_id)
+                    && entry.name == input.expected_new_file_name
+            });
+            let bounded = *recomputed_rows > 0
+                && *recomputed_rows <= input.max_bounded_recomputed_rows
+                && present.len() <= input.max_bounded_recomputed_rows
+                && removed_item_ids.is_empty();
+            let ok = contains_new_file && bounded;
+            (
+                ok,
+                format!(
+                    "LocalTargets(present={}, removed={}, recomputed_rows={}, contains_new_file={contains_new_file}, max_recomputed={})",
+                    present.len(),
+                    removed_item_ids.len(),
+                    recomputed_rows,
+                    input.max_bounded_recomputed_rows
+                ),
+            )
+        }
+        Some(ObjectsRefreshPlan::Unchanged { recomputed_rows }) => (
+            false,
+            format!("Unchanged(recomputed_rows={recomputed_rows})"),
+        ),
+        Some(ObjectsRefreshPlan::Full) => (false, "Full".into()),
+        None => (false, "missing_change_summary".into()),
+    };
+
+    let all_ok = scope_is_partial && gen_advanced && input.exact_new_leaf_verified && localized_ok;
+    RefreshDecisionCheck {
+        name: "write1_objects_localized_partial".into(),
+        view: "_objects".into(),
+        observed_scope: input.observed_scope.to_owned(),
+        expected_scope: "Partial".into(),
+        dirty_subtrees: input.dirty_subtrees,
+        generation_before: input.generation_before,
+        generation_after: input.generation_after,
+        exact_new_leaf_verified: Some(input.exact_new_leaf_verified),
+        enforced: input.enforced,
+        passed: all_ok || !input.enforced,
+        detail: format!(
+            "scope_is_partial={scope_is_partial}, gen_advanced={gen_advanced}, exact_new_leaf_verified={}, localize_objects_refresh={localized_detail}",
+            input.exact_new_leaf_verified
+        ),
+    }
+}
+
 /// Default enforcement toggle for W3 refresh localization assertions (`imported-file` Unchanged
-/// on non-`local` batches and `_objects` non-Full). Flip to `true` in a 1-line commit right after
-/// `trove-core` + `trove-host` W3 localization lands.
+/// on non-`local` batches and `_objects` localized Partial).
 pub const DEFAULT_ENFORCE_W3_REFRESH: bool = true;
 
 pub const REQUIRED_FIVE_VIEWS: [&str; 5] =
@@ -2149,9 +2231,32 @@ pub async fn run_fast(args: ScaleGateFastArgs) -> Result<ScaleGateFastReport, Bo
         },
     });
 
-    // 1e. `_objects`: observe scope clearly; enforce non-Full when `--enforce-w3-refresh` or `--enforce-objects-local` is set.
+    // 1e. `_objects`: must refresh via `Partial` (neither stale `Unchanged` nor unbounded `Full`),
+    //     expose the exact newly-added File leaf in the refreshed view, AND pass direct
+    //     `localize_objects_refresh` with bounded `recomputed_rows` matching only the new File.
     let obj_ord_before = current_gen_ordinal(&db_path, &mount_id, &objects_boundary)?;
-    let (obj_dec, _) = plan_refresh_only(
+    let obj_prev_binding = current_binding(&catalog, &mount_id, &objects_boundary).await?;
+    let state_after_write1 = library.state().await?;
+    let target_ver_write1: ItemReadVersion = (&state_after_write1).into();
+    let localized_objects_plan = match store
+        .item_change_summary(&space, &obj_prev_binding.input.version, &target_ver_write1)
+        .await?
+    {
+        ItemChangeDelta::Summary(summary) => Some(
+            localize_objects_refresh(
+                &store,
+                &space,
+                &target_ver_write1,
+                &views.objects,
+                &views.objects.root,
+                &summary,
+            )
+            .await?,
+        ),
+        ItemChangeDelta::Unchanged => Some(ObjectsRefreshPlan::Unchanged { recomputed_rows: 0 }),
+        ItemChangeDelta::EpochChanged | ItemChangeDelta::Overflow => Some(ObjectsRefreshPlan::Full),
+    };
+    let (observed_objects_scope, obj_dirty, _objects_root) = Box::pin(apply_any_refresh(
         &library,
         &catalog,
         &namespace,
@@ -2159,35 +2264,48 @@ pub async fn run_fast(args: ScaleGateFastArgs) -> Result<ScaleGateFastReport, Bo
         &space,
         &objects_boundary,
         &objects_req,
-    )
+        _objects_root,
+    ))
     .await?;
-    let observed_objects_scope = scope_label(&obj_dec).to_owned();
+    let obj_ord_after = current_gen_ordinal(&db_path, &mount_id, &objects_boundary)?;
+    let expected_new_file_hash = blake3::hash(b"live-bench-blob-0000").to_hex().to_string();
+    let objects_new_leaf_ok = match catalog
+        .lookup(
+            &mount_id,
+            _objects_root.occurrence_id,
+            &expected_new_file_hash,
+        )
+        .await
+    {
+        Ok(entry) => {
+            entry.kind == EntryKind::File
+                && entry.name == expected_new_file_hash
+                && entry.canonical_item_id == new_file_id
+                && entry
+                    .file
+                    .as_ref()
+                    .is_some_and(|f| f.hash == expected_new_file_hash)
+        }
+        Err(_) => false,
+    };
     eprintln!(
-        "[scale-gate fast] _objects refresh decision on new media write: {observed_objects_scope} (enforce_w3_refresh={enforce_w3})"
+        "[scale-gate fast] _objects refresh decision on new media write: {observed_objects_scope} (leaf_ok={objects_new_leaf_ok}, enforce_w3_refresh={enforce_w3})"
     );
-    let objects_is_non_full = observed_objects_scope != "Full";
-    refresh_decision_checks.push(RefreshDecisionCheck {
-        name: "write1_objects_non_full".into(),
-        view: "_objects".into(),
-        observed_scope: observed_objects_scope.clone(),
-        expected_scope: "Partial|Unchanged".into(),
-        dirty_subtrees: None,
+    refresh_decision_checks.push(evaluate_objects_write1_gate(&ObjectsWrite1GateInput {
+        observed_scope: &observed_objects_scope,
+        dirty_subtrees: obj_dirty,
         generation_before: obj_ord_before,
-        generation_after: obj_ord_before,
-        exact_new_leaf_verified: None,
+        generation_after: obj_ord_after,
+        expected_new_file_id: &new_file_id,
+        expected_new_file_name: &expected_new_file_hash,
+        exact_new_leaf_verified: objects_new_leaf_ok,
+        localized_plan: localized_objects_plan.as_ref(),
+        max_bounded_recomputed_rows: 1,
         enforced: enforce_w3,
-        passed: objects_is_non_full || !enforce_w3,
-        detail: if enforce_w3 {
-            format!("enforced non-Full check; observed={observed_objects_scope}")
-        } else {
-            format!(
-                "observed={observed_objects_scope} (pass --enforce-w3-refresh or --enforce-objects-local once W3 merges)"
-            )
-        },
-    });
+    }));
 
-    // Advance `_objects` and `imported-file` bindings so Write 2 tests pure ext enrichment cleanly
-    // from an up-to-date generation baseline.
+    // Advance `imported-file` watermark so Write 2 tests pure ext enrichment cleanly from an
+    // up-to-date generation baseline (`_objects` was already refreshed above).
     let (_, _, _imported_root) = Box::pin(apply_any_refresh(
         &library,
         &catalog,
@@ -2197,17 +2315,6 @@ pub async fn run_fast(args: ScaleGateFastArgs) -> Result<ScaleGateFastReport, Bo
         &imported_boundary,
         &imported_req,
         _imported_root,
-    ))
-    .await?;
-    let (_, _, _objects_root) = Box::pin(apply_any_refresh(
-        &library,
-        &catalog,
-        &namespace,
-        &mount_id,
-        &space,
-        &objects_boundary,
-        &objects_req,
-        _objects_root,
     ))
     .await?;
 
@@ -2452,6 +2559,9 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
         ("--mount-path", args.mount_path.as_deref()),
     ]);
     validate_output_paths_disjoint(&outputs, &[("--db", args.db.as_path())], &protected_dirs)?;
+    if let Some(mp) = args.mount_path.as_deref() {
+        let _ = validate_fskit_mount_path(mp)?;
+    }
 
     let run_id = args
         .run_id

@@ -314,23 +314,215 @@ pub(super) fn scope_label(decision: &DerivedRefresh) -> &'static str {
     }
 }
 
-/// Measure hot `stat` (`symlink_metadata`) and first-page `readdir` (`<= 128` entries) latency
-/// directly through a live mounted filesystem path (`--mount-path`).
-/// Never substitutes offline `CatalogStore` timings.
-pub(super) fn measure_fskit_hot_stats(
-    mount_path: &Path,
-    max_samples: usize,
-) -> Result<FskitHotStats, BoxError> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ParsedMountEntry {
+    pub source: String,
+    pub mountpoint: PathBuf,
+    pub fstype: String,
+}
+
+fn redact_mount_source(source: &str) -> String {
+    match source.split_once('?') {
+        Some((base, _)) => format!("{base}?<redacted>"),
+        None => source.to_owned(),
+    }
+}
+
+/// Parse macOS `/sbin/mount` output lines of the form:
+/// `<source> on <mountpoint> (<fstype>[, <opt>, ...])`.
+pub(super) fn parse_macos_mount_table(output: &str) -> Vec<ParsedMountEntry> {
+    let mut entries = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some(without_close) = trimmed.strip_suffix(')') else {
+            continue;
+        };
+        let Some((head, options)) = without_close.rsplit_once(" (") else {
+            continue;
+        };
+        let Some(fstype) = options.split(',').next().map(str::trim) else {
+            continue;
+        };
+        if fstype.is_empty() {
+            continue;
+        }
+        let Some((source, mountpoint)) = head.split_once(" on ") else {
+            continue;
+        };
+        let source = source.trim();
+        let mountpoint = mountpoint.trim();
+        if source.is_empty() || mountpoint.is_empty() {
+            continue;
+        }
+        entries.push(ParsedMountEntry {
+            source: source.to_owned(),
+            mountpoint: PathBuf::from(mountpoint),
+            fstype: fstype.to_owned(),
+        });
+    }
+    entries
+}
+
+#[cfg(not(target_os = "macos"))]
+fn parse_unix_mount_table(output: &str) -> Vec<ParsedMountEntry> {
+    let mut entries = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some(without_close) = trimmed.strip_suffix(')') else {
+            continue;
+        };
+        let Some((head, _options)) = without_close.rsplit_once(" (") else {
+            continue;
+        };
+        let Some((before_type, fstype)) = head.rsplit_once(" type ") else {
+            continue;
+        };
+        let fstype = fstype.trim();
+        let Some((source, mountpoint)) = before_type.split_once(" on ") else {
+            continue;
+        };
+        let source = source.trim();
+        let mountpoint = mountpoint.trim();
+        if source.is_empty() || mountpoint.is_empty() || fstype.is_empty() {
+            continue;
+        }
+        entries.push(ParsedMountEntry {
+            source: source.to_owned(),
+            mountpoint: PathBuf::from(mountpoint),
+            fstype: fstype.to_owned(),
+        });
+    }
+    entries
+}
+
+fn is_valid_weftfs_entry(entry: &ParsedMountEntry) -> bool {
+    entry.fstype == "weftfs" && entry.source.starts_with("weftfs://")
+}
+
+/// Verify that `canonical_path` resolves to an actual mounted `weftfs` filesystem
+/// (`fstype == "weftfs"` and `source` starting with `weftfs://`) at its deepest
+/// matching OS mountpoint, with no conflicting mount at that mountpoint and no
+/// nested non-`weftfs` child mount underneath `canonical_path`.
+pub(super) fn verify_weftfs_mount_entries(
+    canonical_path: &Path,
+    entries: &[ParsedMountEntry],
+) -> Result<ParsedMountEntry, BoxError> {
+    let mut deepest_depth: Option<usize> = None;
+    let mut deepest: Vec<&ParsedMountEntry> = Vec::new();
+
+    for entry in entries {
+        if canonical_path.starts_with(&entry.mountpoint) {
+            let depth = entry.mountpoint.components().count();
+            match deepest_depth {
+                None => {
+                    deepest_depth = Some(depth);
+                    deepest.clear();
+                    deepest.push(entry);
+                }
+                Some(best) if depth > best => {
+                    deepest_depth = Some(depth);
+                    deepest.clear();
+                    deepest.push(entry);
+                }
+                Some(best) if depth == best => {
+                    deepest.push(entry);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if deepest.is_empty() {
+        return Err(format!(
+            "--mount-path '{}' does not match any mounted OS filesystem (expected a mounted weftfs volume)",
+            canonical_path.display()
+        )
+        .into());
+    }
+
+    if deepest.len() > 1 || !is_valid_weftfs_entry(deepest[0]) {
+        let actual = deepest[0];
+        return Err(format!(
+            "--mount-path '{}' is not a mounted weftfs filesystem (resolved mountpoint '{}', fstype='{}', source='{}'); refusing to report local directory timings as live FSKit latency",
+            canonical_path.display(),
+            actual.mountpoint.display(),
+            actual.fstype,
+            redact_mount_source(&actual.source),
+        )
+        .into());
+    }
+
+    // Refuse any non-`weftfs` child mount nested under `--mount-path` so walking subdirectories
+    // cannot silently measure an ordinary local filesystem.
+    for entry in entries {
+        if entry.mountpoint != canonical_path
+            && entry.mountpoint.starts_with(canonical_path)
+            && !is_valid_weftfs_entry(entry)
+        {
+            return Err(format!(
+                "--mount-path '{}' contains nested non-weftfs mount '{}' (fstype='{}')",
+                canonical_path.display(),
+                entry.mountpoint.display(),
+                entry.fstype,
+            )
+            .into());
+        }
+    }
+
+    Ok(deepest[0].clone())
+}
+
+/// Validate that `--mount-path` is a readable directory backed by a real live `weftfs`
+/// OS mount (`weftfs://` + `weftfs` filesystem type). Never uses `unsafe` code.
+pub(super) fn validate_fskit_mount_path(mount_path: &Path) -> Result<PathBuf, BoxError> {
     let meta = fs::metadata(mount_path)
         .map_err(|err| format!("--mount-path is missing or inaccessible: {err}"))?;
     if !meta.is_dir() {
         return Err("--mount-path must be a readable directory".into());
     }
+    let canonical = fs::canonicalize(mount_path)
+        .map_err(|err| format!("failed to canonicalize --mount-path: {err}"))?;
+
+    #[cfg(target_os = "macos")]
+    let output = std::process::Command::new("/sbin/mount")
+        .output()
+        .map_err(|err| format!("failed to inspect OS mount table via /sbin/mount: {err}"))?;
+    #[cfg(not(target_os = "macos"))]
+    let output = std::process::Command::new("mount")
+        .output()
+        .map_err(|err| format!("failed to inspect OS mount table via mount: {err}"))?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "OS mount table inspection failed with status {}",
+            output.status
+        )
+        .into());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    #[cfg(target_os = "macos")]
+    let entries = parse_macos_mount_table(&stdout);
+    #[cfg(not(target_os = "macos"))]
+    let entries = parse_unix_mount_table(&stdout);
+
+    let _ = verify_weftfs_mount_entries(&canonical, &entries)?;
+    Ok(canonical)
+}
+
+/// Measure hot `stat` (`symlink_metadata`) and first-page `readdir` (`<= 128` entries) latency
+/// directly through a live mounted `weftfs` filesystem path (`--mount-path`).
+/// Fails closed if `--mount-path` is not a mounted `weftfs` volume; never substitutes
+/// offline `CatalogStore` or local APFS timings.
+pub(super) fn measure_fskit_hot_stats(
+    mount_path: &Path,
+    max_samples: usize,
+) -> Result<FskitHotStats, BoxError> {
+    let canonical = validate_fskit_mount_path(mount_path)?;
     let dir_cap = max_samples.clamp(1, 32);
     let mut entry_paths = Vec::with_capacity(max_samples);
     let mut dir_paths = Vec::with_capacity(dir_cap);
-    dir_paths.push(mount_path.to_path_buf());
-    let mut stack: Vec<(PathBuf, usize)> = vec![(mount_path.to_path_buf(), 0)];
+    dir_paths.push(canonical.clone());
+    let mut stack: Vec<(PathBuf, usize)> = vec![(canonical, 0)];
     while let Some((dir, depth)) = stack.pop() {
         if entry_paths.len() >= max_samples && dir_paths.len() >= dir_cap {
             break;
@@ -2901,6 +3093,9 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
         &[("--target-sqlite", args.target_sqlite.as_path())],
         &protected_dirs,
     )?;
+    if let Some(mp) = args.mount_path.as_deref() {
+        let _ = validate_fskit_mount_path(mp)?;
+    }
 
     let progress = ProgressEmitter::new(args.progress_file.clone(), None);
     // Continuous background sampler for RSS, SQLite WAL, and retiring generation peaks.

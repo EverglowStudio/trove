@@ -734,19 +734,43 @@ async fn bench_read_only_and_mutate_live_verify_refresh_hotswap_and_unchanged_in
         "read-only bench must not mutate target SQLite"
     );
 
-    // 2. Live-mutation benchmark mode: Partial refresh on BOTH date-type & native + all 5 scopes,
-    //    single-plugin + global rule hot-switch via complete_derived_rule_switch with zero CRDT writes,
-    //    open old fd continuous read + candidate failure keeping active generation, and genuine 100-item
-    //    pure metadata slow batch hitting Unchanged across all 5 views.
-    let mount_dir = fx._dir.path().join("bench-mock-mount");
-    std::fs::create_dir_all(mount_dir.join("date-type/2026-12-03/video")).unwrap();
-    std::fs::write(mount_dir.join("date-type/2026-12-03/video/a.mp4"), b"1").unwrap();
+    // 2. Live-mutation benchmark mode: first verify passing an ordinary local directory as
+    //    `--mount-path` fails closed (never reporting APFS timings as live FSKit latency).
+    let ordinary_dir = fx._dir.path().join("bench-ordinary-local-dir");
+    std::fs::create_dir_all(ordinary_dir.join("date-type/2026-12-03/video")).unwrap();
+    std::fs::write(ordinary_dir.join("date-type/2026-12-03/video/a.mp4"), b"1").unwrap();
+    let bad_mount_err = bench::run(BenchArgs {
+        target_sqlite: fx.sqlite_path.clone(),
+        cas_root: Some(fx.cas_target_dir.clone()),
+        space_id: Some("native-import-test".into()),
+        mount_path: Some(ordinary_dir),
+        wide_flat_dir: None,
+        nested_dirs: Vec::new(),
+        search_query: Some("Panorama".into()),
+        mutate_live: false,
+        live_batch_size: 8,
+        ext_batch_size: 100,
+        lookup_samples: 16,
+        json_report: None,
+        progress_file: None,
+    })
+    .await
+    .expect_err("ordinary local directory must be rejected as --mount-path");
+    assert!(
+        bad_mount_err.to_string().contains("weftfs"),
+        "expected weftfs mount validation error, got: {bad_mount_err}"
+    );
+
+    //    Now run full live-mutation benchmark mode (Partial refresh on BOTH date-type & native +
+    //    all 5 scopes, single-plugin + global rule hot-switch via complete_derived_rule_switch
+    //    with zero CRDT writes, open old fd continuous read + candidate failure keeping active
+    //    generation, and genuine 100-item pure metadata slow batch hitting Unchanged across all 5 views).
     let report_path = fx._dir.path().join("bench-live-report.json");
     let live = bench::run(BenchArgs {
         target_sqlite: fx.sqlite_path.clone(),
         cas_root: Some(fx.cas_target_dir.clone()),
         space_id: Some("native-import-test".into()),
-        mount_path: Some(mount_dir),
+        mount_path: None,
         wide_flat_dir: None,
         nested_dirs: Vec::new(),
         search_query: Some("Panorama".into()),
@@ -760,12 +784,8 @@ async fn bench_read_only_and_mutate_live_verify_refresh_hotswap_and_unchanged_in
     .await
     .unwrap();
     assert!(report_path.is_file());
-    assert!(live.fskit_p99_ms.is_some());
-    assert!(
-        live.fskit_hot
-            .as_ref()
-            .is_some_and(|h| h.stat.samples > 0 && h.readdir.samples > 0)
-    );
+    assert!(live.fskit_p99_ms.is_none());
+    assert!(live.fskit_hot.is_none());
     let lm = live.live_mutations.expect("live_mutations present");
     assert_eq!(lm.live_refresh.batch_items, 8);
     assert!(lm.live_refresh.date_type_is_partial);
@@ -1725,15 +1745,25 @@ fn scale_gate_fast_passes_under_15s_with_sql_explain_and_refresh_decisions() {
             assert!(report.gate_exec_ms > 0.0);
             assert_eq!(report.sql_explain_checks.len(), 13);
             assert!(report.sql_explain_checks.iter().all(|c| c.passed));
-            assert!(!report.observed_objects_scope.is_empty());
-            assert!(!report.observed_imported_file_scope.is_empty());
-            assert!(
-                report
-                    .refresh_decision_checks
-                    .iter()
-                    .any(|c| c.name == "write1_imported_file_non_local_unchanged"
-                        && c.expected_scope == "Unchanged")
-            );
+            assert_eq!(report.observed_objects_scope, "Partial");
+            assert_eq!(report.observed_imported_file_scope, "Unchanged");
+            assert!(report.refresh_decision_checks.iter().any(|c| {
+                c.name == "write1_objects_localized_partial"
+                    && c.observed_scope == "Partial"
+                    && c.expected_scope == "Partial"
+                    && c.exact_new_leaf_verified == Some(true)
+                    && c.enforced
+                    && c.passed
+                    && c.detail.contains("LocalTargets")
+                    && c.detail.contains("recomputed_rows=1")
+            }));
+            assert!(report.refresh_decision_checks.iter().any(|c| {
+                c.name == "write1_imported_file_non_local_unchanged"
+                    && c.expected_scope == "Unchanged"
+                    && c.observed_scope == "Unchanged"
+                    && c.enforced
+                    && c.passed
+            }));
             assert!(
                 report
                     .refresh_decision_checks
@@ -1834,27 +1864,48 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
             assert!(nested_metric.samples >= 2);
             assert!(!nested_metric.measurement_point.contains("<root>"));
 
-            // 2. Run WITH a real readable `--mount-path` directory + `--cas-root`: ALL 7 metrics pass.
-            let mount_dir = fx._dir.path().join("mock-mount-tree");
-            std::fs::create_dir_all(mount_dir.join("date-type/2026-12-03/video")).unwrap();
-            std::fs::write(mount_dir.join("date-type/2026-12-03/video/a.mp4"), b"1").unwrap();
-            std::fs::create_dir_all(mount_dir.join("native/Provider A")).unwrap();
-            std::fs::write(mount_dir.join("native/Provider A/b.jpg"), b"2").unwrap();
+            // 2. Passing an ordinary unmounted local directory as `--mount-path` MUST fail closed!
+            let ordinary_dir = fx._dir.path().join("ordinary-local-dir");
+            std::fs::create_dir_all(ordinary_dir.join("date-type/2026-12-03/video")).unwrap();
+            std::fs::write(ordinary_dir.join("date-type/2026-12-03/video/a.mp4"), b"1").unwrap();
+            let reject_err = scale_gate::run_full(ScaleGateFullArgs {
+                db: fx.sqlite_path.clone(),
+                output: fx._dir.path().join("gate_verdict_bad_mount.json"),
+                cas_root: Some(fx.cas_target_dir.clone()),
+                space_id: None,
+                mount_path: Some(ordinary_dir),
+                wide_flat_dir: None,
+                nested_dirs: Vec::new(),
+                live_batch_size: 2,
+                ext_batch_size: 100,
+                lookup_samples: 16,
+                run_id: Some("test-run-bad-mount".into()),
+                waives: Vec::new(),
+                progress_file: None,
+            })
+            .await
+            .expect_err("ordinary local directory must fail FSKit weftfs mount validation");
+            assert!(
+                reject_err.to_string().contains("weftfs"),
+                "expected weftfs mount validation error, got: {reject_err}"
+            );
 
+            // 3. Offline snapshot run WITH `--cas-root` + explicit waiver for unmounted FSKit P99:
+            //    all 6 offline metrics pass cleanly and `mount_hot_lookup_p99_ms` is recorded as waived.
             let verdict_path = fx._dir.path().join("gate_verdict.json");
             let verdict = scale_gate::run_full(ScaleGateFullArgs {
                 db: fx.sqlite_path.clone(),
                 output: verdict_path.clone(),
                 cas_root: Some(fx.cas_target_dir.clone()),
                 space_id: None,
-                mount_path: Some(mount_dir.clone()),
+                mount_path: None,
                 wide_flat_dir: None,
                 nested_dirs: Vec::new(),
                 live_batch_size: 2,
                 ext_batch_size: 100,
                 lookup_samples: 32,
                 run_id: Some("test-run-001".into()),
-                waives: Vec::new(),
+                waives: vec!["mount_hot_lookup_p99_ms=offline_unit_test_no_weftfs_mount".into()],
                 progress_file: Some(progress_path.clone()),
             })
             .await
@@ -1876,13 +1927,8 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
             assert_eq!(verdict.run_id, "test-run-001");
             assert_eq!(verdict.baseline_workspace_id, "native-import-test");
             assert!(verdict.all_required_present);
-            assert!(verdict.fskit_p99_ms.is_some());
-            assert!(
-                verdict
-                    .fskit_hot
-                    .as_ref()
-                    .is_some_and(|h| h.stat.samples > 0 && h.readdir.samples > 0)
-            );
+            assert!(verdict.fskit_p99_ms.is_none());
+            assert!(verdict.fskit_hot.is_none());
             assert!(
                 verdict
                     .cold_flat_dir
@@ -1913,7 +1959,7 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
             assert!(verdict.peak_retiring_generations >= 1);
             assert!(
                 verdict.passed,
-                "expected scale-gate full with --mount-path and --cas-root to pass, failed={:?}, metrics={:#?}",
+                "expected scale-gate full with --cas-root and mount waiver to pass, failed={:?}, metrics={:#?}",
                 verdict.failed_metrics, verdict.metrics
             );
             for required_view in REQUIRED_FIVE_VIEWS {
@@ -1929,13 +1975,18 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
                     .iter()
                     .find(|m| m.name == required_metric)
                     .unwrap_or_else(|| panic!("missing required §6.6 metric {required_metric}"));
-                assert!(m.value.is_some());
+                if required_metric == "mount_hot_lookup_p99_ms" {
+                    assert!(m.value.is_none());
+                    assert!(m.waived_exception.is_some());
+                } else {
+                    assert!(m.value.is_some());
+                }
                 assert!(!m.unit.is_empty());
                 assert!(!m.measurement_point.is_empty());
                 assert_eq!(m.run_id, "test-run-001");
             }
 
-            // 3. Omitting `--cas-root` MUST NOT pretend old_fd_ok = true; `rule_hot_swap_ms` fails
+            // 4. Omitting `--cas-root` MUST NOT pretend old_fd_ok = true; `rule_hot_swap_ms` fails
             //    with `old_fd=unmeasured` AND `gate_verdict.json` is still written!
             let verdict_nocas_path = fx._dir.path().join("gate_verdict_nocas.json");
             let nocas = scale_gate::run_full(ScaleGateFullArgs {
@@ -1943,14 +1994,14 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
                 output: verdict_nocas_path.clone(),
                 cas_root: None,
                 space_id: None,
-                mount_path: Some(mount_dir),
+                mount_path: None,
                 wide_flat_dir: None,
                 nested_dirs: Vec::new(),
                 live_batch_size: 2,
                 ext_batch_size: 100,
                 lookup_samples: 16,
                 run_id: Some("test-run-nocas".into()),
-                waives: Vec::new(),
+                waives: vec!["mount_hot_lookup_p99_ms=offline_unit_test_no_weftfs_mount".into()],
                 progress_file: None,
             })
             .await
@@ -6118,41 +6169,62 @@ async fn version_pins_import_funnel_accounting_idempotency_and_conflicts() {
     .await
     .unwrap();
 
-    // 8 ingest_ledger rows exercising every funnel bucket:
-    //  1. Ready + inserted under acct-a
-    //  2. Ready + inserted under acct-b (isolated scope despite same external_val & target_key)
+    // Add optional `source_id` column and insert 9 `ingest_ledger` rows exercising every funnel bucket:
+    //  1. Ready + inserted under Account A's explicit subscription UUID
+    //  2. Ready + inserted under Account B's explicit subscription UUID (isolated scope despite same external_val & target_key)
     //  3. Empty version_pin -> input only (not pinned)
     //  4. Unknown external_val -> pinned only (not mappable)
     //  5. Missing CAS blob -> mappable only (not ready, never inserted)
-    //  6. Wrong hash against acct-a's Ready File -> mappable + ready + conflict
-    //  7. Distinct target_key aliasing acct-a's already-bound File -> mappable + ready + conflict
+    //  6. Wrong hash against Account A's Ready File -> mappable + ready + conflict
+    //  7. Distinct target_key aliasing Account A's already-bound File -> mappable + ready + conflict
     //  8. Exact duplicate of row 1 -> mappable + ready + already_present
+    //  9. Valid Ready file + creator author, but NO `source_id`/`subscription_id` AND NO matching
+    //     `trove:subscription` item in target DB -> MUST be unmappable (NEVER falls back to creator UUID!)
+    let sub_a_uuid = uuid::Uuid::now_v7().to_string();
+    let sub_b_uuid = uuid::Uuid::now_v7().to_string();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "ALTER TABLE ingest_ledger ADD COLUMN source_id TEXT",
+    ))
+    .await
+    .unwrap();
     db.execute_raw(Statement::from_sql_and_values(
         DbBackend::Sqlite,
-        "INSERT INTO ingest_ledger (id, provider_id, account_scope, target_key, version_pin, blake3_hex, size_bytes, external_ns, external_val) VALUES \
-         (1, 'provider-a', 'acct-a', 'media:clip-1', 'pin-a-v1', ?, ?, 'provider-a:acct-a', 'shared-media-1'), \
-         (2, 'provider-a', 'acct-b', 'media:clip-1', 'pin-b-v1', ?, ?, 'provider-a:acct-b', 'shared-media-1'), \
-         (3, 'provider-a', 'acct-a', 'media:unpinned', '', ?, ?, 'provider-a:acct-a', 'shared-media-1'), \
-         (4, 'provider-a', 'acct-a', 'media:orphan', 'pin-orphan', ?, ?, 'provider-a:acct-a', 'nonexistent-media'), \
-         (5, 'provider-a', 'acct-a', 'media:nocas', 'pin-nocas', ?, ?, 'provider-a:acct-a', 'missing-cas-media'), \
-         (6, 'provider-a', 'acct-a', 'media:clip-1', 'pin-a-v1', ?, ?, 'provider-a:acct-a', 'shared-media-1'), \
-         (7, 'provider-a', 'acct-a', 'media:clip-1-alias', 'pin-a-alias', ?, ?, 'provider-a:acct-a', 'shared-media-1'), \
-         (8, 'provider-a', 'acct-a', 'media:clip-1', 'pin-a-v1', ?, ?, 'provider-a:acct-a', 'shared-media-1')",
+        "INSERT INTO ingest_ledger (id, provider_id, account_scope, target_key, version_pin, blake3_hex, size_bytes, external_ns, external_val, source_id) VALUES \
+         (1, 'provider-a', 'acct-a', 'media:clip-1', 'pin-a-v1', ?, ?, 'provider-a:acct-a', 'shared-media-1', ?), \
+         (2, 'provider-a', 'acct-b', 'media:clip-1', 'pin-b-v1', ?, ?, 'provider-a:acct-b', 'shared-media-1', ?), \
+         (3, 'provider-a', 'acct-a', 'media:unpinned', '', ?, ?, 'provider-a:acct-a', 'shared-media-1', ?), \
+         (4, 'provider-a', 'acct-a', 'media:orphan', 'pin-orphan', ?, ?, 'provider-a:acct-a', 'nonexistent-media', ?), \
+         (5, 'provider-a', 'acct-a', 'media:nocas', 'pin-nocas', ?, ?, 'provider-a:acct-a', 'missing-cas-media', ?), \
+         (6, 'provider-a', 'acct-a', 'media:clip-1', 'pin-a-v1', ?, ?, 'provider-a:acct-a', 'shared-media-1', ?), \
+         (7, 'provider-a', 'acct-a', 'media:clip-1-alias', 'pin-a-alias', ?, ?, 'provider-a:acct-a', 'shared-media-1', ?), \
+         (8, 'provider-a', 'acct-a', 'media:clip-1', 'pin-a-v1', ?, ?, 'provider-a:acct-a', 'shared-media-1', ?), \
+         (9, 'provider-a', 'acct-a', 'media:creator-only-no-sub', 'pin-no-sub', ?, ?, 'provider-a:acct-a', 'shared-media-1', NULL)",
         vec![
             hash_a.clone().into(),
             (bytes_a.len() as i64).into(),
+            sub_a_uuid.clone().into(),
             hash_b.clone().into(),
             (bytes_b.len() as i64).into(),
+            sub_b_uuid.into(),
             hash_a.clone().into(),
             (bytes_a.len() as i64).into(),
+            sub_a_uuid.clone().into(),
             hash_a.clone().into(),
             (bytes_a.len() as i64).into(),
+            sub_a_uuid.clone().into(),
             hash_missing.into(),
             (bytes_missing.len() as i64).into(),
+            sub_a_uuid.clone().into(),
             hash_wrong.into(),
             (bytes_a.len() as i64).into(),
+            sub_a_uuid.clone().into(),
             hash_a.clone().into(),
             (bytes_a.len() as i64).into(),
+            sub_a_uuid.clone().into(),
+            hash_a.clone().into(),
+            (bytes_a.len() as i64).into(),
+            sub_a_uuid.into(),
             hash_a.into(),
             (bytes_a.len() as i64).into(),
         ],
@@ -6187,8 +6259,8 @@ async fn version_pins_import_funnel_accounting_idempotency_and_conflicts() {
     })
     .await
     .unwrap();
-    assert_eq!(report_nocas.version_pin_input, 8);
-    assert_eq!(report_nocas.version_pin_pinned, 7);
+    assert_eq!(report_nocas.version_pin_input, 9);
+    assert_eq!(report_nocas.version_pin_pinned, 8);
     assert_eq!(report_nocas.version_pin_mappable, 6);
     assert_eq!(report_nocas.version_pin_ready, 0);
     assert_eq!(report_nocas.version_pin_inserted, 0);
@@ -6222,8 +6294,8 @@ async fn version_pins_import_funnel_accounting_idempotency_and_conflicts() {
     })
     .await
     .unwrap();
-    assert_eq!(report.version_pin_input, 8);
-    assert_eq!(report.version_pin_pinned, 7);
+    assert_eq!(report.version_pin_input, 9);
+    assert_eq!(report.version_pin_pinned, 8);
     assert_eq!(report.version_pin_mappable, 6);
     assert_eq!(report.version_pin_ready, 5);
     assert_eq!(report.version_pin_inserted, 2);
@@ -6255,8 +6327,8 @@ async fn version_pins_import_funnel_accounting_idempotency_and_conflicts() {
     })
     .await
     .unwrap();
-    assert_eq!(replay.version_pin_input, 8);
-    assert_eq!(replay.version_pin_pinned, 7);
+    assert_eq!(replay.version_pin_input, 9);
+    assert_eq!(replay.version_pin_pinned, 8);
     assert_eq!(replay.version_pin_mappable, 6);
     assert_eq!(replay.version_pin_ready, 5);
     assert_eq!(replay.version_pin_inserted, 0);
@@ -6276,7 +6348,10 @@ async fn version_pins_e2e_real_ingest_subscription_all_four_scenarios() {
     };
     use trove_core::library::{
         ItemFilter, ItemQuery,
-        catalog::{ExternalId, FILE_TYPE, PUBLIC_IDENTITY_TYPE},
+        catalog::{
+            ExternalId, FILE_TYPE, SubscriptionConfig, SubscriptionDraft, SubscriptionFilters,
+            SubscriptionKind, SubscriptionRoute,
+        },
     };
     use weft_core::{files::FileStore, managed_files::ManagedFiles};
     use weft_ingest::{
@@ -6517,7 +6592,7 @@ async fn version_pins_e2e_real_ingest_subscription_all_four_scenarios() {
             (clip1_v1.len() as i64).into(),
             clip_unready_hash.clone().into(),
             (clip_unready_bytes.len() as i64).into(),
-            clip_nocas_hash.into(),
+            clip_nocas_hash.clone().into(),
             (clip_nocas_bytes.len() as i64).into(),
         ],
     ))
@@ -6525,16 +6600,18 @@ async fn version_pins_e2e_real_ingest_subscription_all_four_scenarios() {
     .unwrap();
     db.close().await.unwrap();
 
-    // Run real `native_import` registering verified offline version pins into `weft-ingest`.
+    // Regression (a): With ONLY creator items (NO `trove:subscription` item in target DB and NO
+    // `source_id`/`subscription_id` column in bundle), `native_import` MUST NOT fall back to the
+    // creator UUID as `source_id`! All 3 rows must be counted unmappable (`inserted == 0`).
     let space_name = "vp-e2e";
-    let import_report = importer::run(ImportArgs {
-        bundle: bundle_path,
+    let unsub_report = importer::run(ImportArgs {
+        bundle: bundle_path.clone(),
         target: TargetArgs {
             target_sqlite: Some(target_db.clone()),
             target_postgres: None,
         },
         cas_target_root: Some(cas_target.clone()),
-        cas_source_roots: vec![cas_source],
+        cas_source_roots: vec![cas_source.clone()],
         register_ready: true,
         batch_size: 16,
         checkpoint_every: 0,
@@ -6551,64 +6628,76 @@ async fn version_pins_e2e_real_ingest_subscription_all_four_scenarios() {
     })
     .await
     .unwrap();
-    assert_eq!(import_report.version_pin_input, 3);
-    assert_eq!(import_report.version_pin_pinned, 3);
-    assert_eq!(import_report.version_pin_mappable, 3);
-    assert_eq!(import_report.version_pin_ready, 2);
-    assert_eq!(import_report.version_pin_inserted, 2);
-    assert_eq!(import_report.version_pin_already_present, 0);
-    assert_eq!(import_report.version_pin_conflicts, 0);
+    assert_eq!(unsub_report.version_pin_input, 3);
+    assert_eq!(unsub_report.version_pin_pinned, 3);
+    assert_eq!(
+        unsub_report.version_pin_mappable, 0,
+        "rows lacking explicit source_id and matching trove:subscription must NEVER fall back to creator UUID"
+    );
+    assert_eq!(unsub_report.version_pin_ready, 0);
+    assert_eq!(unsub_report.version_pin_inserted, 0);
 
-    // Look up imported Author A/B UUIDs and File UUIDs from the imported Trove library.
+    // Regression (b): Create real `trove:subscription` Catalog items in the target DB:
+    //  - `sub_a_coll` (`Collection` subscription matching `(trove.provider-a, media:clip-1)` under `acct-a`)
+    //  - `sub_b_coll` (`Collection` subscription matching `(trove.provider-a, media:clip-1)` under `acct-b`)
+    // Note `sub_a_coll.item_id` is a dedicated subscription UUID (NOT a creator UUID!).
     let target_url = importer::sqlite_rwc_url(&target_db).unwrap();
-    let (author_a_uuid, author_b_uuid, file_clip1_uuid, file_unready_uuid) = {
+    let (sub_a_uuid, sub_b_uuid, file_clip1_uuid, file_unready_uuid) = {
         let owner = Owner::open_existing(&target_url).await.unwrap();
         let library = Library::local(owner.clone(), space_name);
         let catalog = library.catalog();
-        let author_a_ext = trove_core::library::catalog::identity::scoped_author_external_id(
-            "trove.provider-a",
-            &trove_core::library::catalog::identity::AccountScope::account("acct-a").unwrap(),
-            &ExternalId {
-                namespace: "provider-a".into(),
-                value: "creator-a".into(),
-            },
-        )
-        .unwrap();
-        let author_b_ext = trove_core::library::catalog::identity::scoped_author_external_id(
-            "trove.provider-a",
-            &trove_core::library::catalog::identity::AccountScope::account("acct-b").unwrap(),
-            &ExternalId {
-                namespace: "provider-a".into(),
-                value: "creator-b".into(),
-            },
-        )
-        .unwrap();
-        let author_a = catalog
-            .lookup(
-                Some(PUBLIC_IDENTITY_TYPE.into()),
-                author_a_ext,
-                String::new(),
-                4,
+        let sub_a = catalog
+            .ensure_subscription(
+                "ensure-sub-a-coll".into(),
+                SubscriptionDraft {
+                    kind: SubscriptionKind::Collection,
+                    title: "Account A Collection Sub".into(),
+                    external_id: ExternalId {
+                        namespace: "provider-a:acct-a".into(),
+                        value: "media:clip-1".into(),
+                    },
+                    source_provider: "trove.provider-a".into(),
+                    config: SubscriptionConfig {
+                        enabled: true,
+                        interval_secs: 3600,
+                        filters: SubscriptionFilters::default(),
+                        route_policy: SubscriptionRoute::Direct,
+                        execution_node_id: "node-1".into(),
+                        parent_item_id: None,
+                        account_ref: None,
+                        initial_window: None,
+                    },
+                },
             )
             .await
-            .unwrap()
-            .entries[0]
-            .item
-            .id
-            .clone();
-        let author_b = catalog
-            .lookup(
-                Some(PUBLIC_IDENTITY_TYPE.into()),
-                author_b_ext,
-                String::new(),
-                4,
+            .unwrap();
+        let sub_b = catalog
+            .ensure_subscription(
+                "ensure-sub-b-coll".into(),
+                SubscriptionDraft {
+                    kind: SubscriptionKind::Collection,
+                    title: "Account B Collection Sub".into(),
+                    external_id: ExternalId {
+                        namespace: "provider-a:acct-b".into(),
+                        value: "media:clip-1".into(),
+                    },
+                    source_provider: "trove.provider-a".into(),
+                    config: SubscriptionConfig {
+                        enabled: true,
+                        interval_secs: 3600,
+                        filters: SubscriptionFilters::default(),
+                        route_policy: SubscriptionRoute::Direct,
+                        execution_node_id: "node-1".into(),
+                        parent_item_id: None,
+                        account_ref: None,
+                        initial_window: None,
+                    },
+                },
             )
             .await
-            .unwrap()
-            .entries[0]
-            .item
-            .id
-            .clone();
+            .unwrap();
+        assert_ne!(sub_a.item_id, sub_b.item_id);
+
         let files_page = library
             .query(
                 ItemQuery {
@@ -6652,8 +6741,135 @@ async fn version_pins_e2e_real_ingest_subscription_all_four_scenarios() {
             .id
             .clone();
         owner.close().await.unwrap();
-        (author_a, author_b, file_clip1, file_unready)
+        (sub_a.item_id, sub_b.item_id, file_clip1, file_unready)
     };
+
+    // Build a second sealed bundle exercising BOTH authoritative binding paths under `sub_a_uuid`:
+    //  - Row 1 (`media:clip-1`): NO explicit `source_id`/`subscription_id` -> resolved authoritatively
+    //    from the live `trove:subscription` Catalog item matching `(trove.provider-a, media:clip-1)`!
+    //  - Row 2 (`media:clip-unready`): explicit `subscription_id = sub_a_uuid`.
+    //  - Row 3 (`media:clip-nocas`): explicit `source_id = sub_a_uuid`.
+    let bundle_bound = dir.path().join("vp-e2e-bound.sqlite3");
+    let db2 = Database::connect(importer::sqlite_rwc_url(&bundle_bound).unwrap())
+        .await
+        .unwrap();
+    create_bundle_schema(&db2).await.unwrap();
+    db2.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "ALTER TABLE ingest_ledger ADD COLUMN source_id TEXT",
+    ))
+    .await
+    .unwrap();
+    db2.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "ALTER TABLE ingest_ledger ADD COLUMN subscription_id TEXT",
+    ))
+    .await
+    .unwrap();
+    db2.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO authors (id, source_provider, external_ns, external_val, title) VALUES \
+         (1, 'provider-a', 'provider-a:acct-a', 'creator-a', 'Creator A'), \
+         (2, 'provider-a', 'provider-a:acct-b', 'creator-b', 'Creator B')",
+    ))
+    .await
+    .unwrap();
+    db2.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO works (id, source_provider, external_ns, external_val, title, published_ms) VALUES \
+         (1, 'provider-a', 'provider-a:acct-a', 'w-clip1', 'Clip 1', 1796270400000), \
+         (2, 'provider-a', 'provider-a:acct-a', 'w-unready', 'Clip Unready', 1796270400000), \
+         (3, 'provider-a', 'provider-a:acct-a', 'w-nocas', 'Clip No CAS', 1796270400000)",
+    ))
+    .await
+    .unwrap();
+    db2.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO edges (id, relation, from_table, from_id, to_table, to_id, role) VALUES \
+         (1, 'trove:authored', 'authors', 1, 'works', 1, 'creator'), \
+         (2, 'trove:authored', 'authors', 1, 'works', 2, 'creator'), \
+         (3, 'trove:authored', 'authors', 1, 'works', 3, 'creator')",
+    ))
+    .await
+    .unwrap();
+    db2.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO artifacts (id, work_id, source_provider, external_ns, external_val, title, media_kind, media_mime, original_name, first_import_ms, latest_import_ms) VALUES \
+         (1, 1, 'provider-a', 'provider-a:acct-a', 'art-clip1', 'clip1.mp4', 'video', 'video/mp4', 'clip1.mp4', 1796270400000, 1796270400000), \
+         (2, 2, 'provider-a', 'provider-a:acct-a', 'art-unready', 'unready.mp4', 'video', 'video/mp4', 'unready.mp4', 1796270400000, 1796270400000), \
+         (3, 3, 'provider-a', 'provider-a:acct-a', 'art-nocas', 'nocas.mp4', 'video', 'video/mp4', 'nocas.mp4', 1796270400000, 1796270400000)",
+    ))
+    .await
+    .unwrap();
+    db2.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT INTO files (id, artifact_id, variant_key, is_preferred, media_role, size_bytes, blake3_hex) VALUES \
+         (1, 1, 'original', 1, 'primary', ?, ?), \
+         (2, 2, 'original', 1, 'primary', ?, ?), \
+         (3, 3, 'original', 1, 'primary', ?, ?)",
+        vec![
+            (clip1_v1.len() as i64).into(),
+            clip1_v1_hash.clone().into(),
+            (clip_unready_bytes.len() as i64).into(),
+            clip_unready_hash.clone().into(),
+            (clip_nocas_bytes.len() as i64).into(),
+            clip_nocas_hash.clone().into(),
+        ],
+    ))
+    .await
+    .unwrap();
+    db2.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT INTO ingest_ledger (id, provider_id, account_scope, target_key, version_pin, blake3_hex, size_bytes, external_ns, external_val, source_id, subscription_id) VALUES \
+         (1, 'provider-a', 'acct-a', 'media:clip-1', 'pin-v1', ?, ?, 'provider-a:acct-a', 'art-clip1', NULL, NULL), \
+         (2, 'provider-a', 'acct-a', 'media:clip-unready', 'pin-u1', ?, ?, 'provider-a:acct-a', 'art-unready', NULL, ?), \
+         (3, 'provider-a', 'acct-a', 'media:clip-nocas', 'pin-nocas', ?, ?, 'provider-a:acct-a', 'art-nocas', ?, NULL)",
+        vec![
+            clip1_v1_hash.clone().into(),
+            (clip1_v1.len() as i64).into(),
+            clip_unready_hash.clone().into(),
+            (clip_unready_bytes.len() as i64).into(),
+            sub_a_uuid.clone().into(),
+            clip_nocas_hash.into(),
+            (clip_nocas_bytes.len() as i64).into(),
+            sub_a_uuid.clone().into(),
+        ],
+    ))
+    .await
+    .unwrap();
+    db2.close().await.unwrap();
+
+    let import_report = importer::run(ImportArgs {
+        bundle: bundle_bound,
+        target: TargetArgs {
+            target_sqlite: Some(target_db.clone()),
+            target_postgres: None,
+        },
+        cas_target_root: Some(cas_target.clone()),
+        cas_source_roots: vec![cas_source],
+        register_ready: true,
+        batch_size: 16,
+        checkpoint_every: 0,
+        save_views: false,
+        views_only: false,
+        space_id: Some(space_name.into()),
+        profile_name: None,
+        state_db: Some(PathBuf::from(":memory:")),
+        creator_aliases: None,
+        require_canonical_creators: false,
+        skip_search_rebuild: true,
+        json_report: None,
+        progress_file: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(import_report.version_pin_input, 3);
+    assert_eq!(import_report.version_pin_pinned, 3);
+    assert_eq!(import_report.version_pin_mappable, 3);
+    assert_eq!(import_report.version_pin_ready, 2);
+    assert_eq!(import_report.version_pin_inserted, 2);
+    assert_eq!(import_report.version_pin_already_present, 0);
+    assert_eq!(import_report.version_pin_conflicts, 0);
 
     // Spin up a REAL `weft-ingest::IngestRuntime` + `FileStore` + mock `Plugin` over Unix socket.
     let store = Arc::new(Store::open_existing(&target_url).await.unwrap());
@@ -6663,14 +6879,14 @@ async fn version_pins_e2e_real_ingest_subscription_all_four_scenarios() {
         workspace_id: space_name.into(),
     };
     let scope_a = super::version_pins::management_publication_scope(
-        &author_a_uuid,
+        &sub_a_uuid,
         "trove.provider-a",
         space_name,
         &node_id,
     )
     .unwrap();
     let scope_b = super::version_pins::management_publication_scope(
-        &author_b_uuid,
+        &sub_b_uuid,
         "trove.provider-a",
         space_name,
         &node_id,
@@ -7022,4 +7238,220 @@ async fn version_pins_e2e_real_ingest_subscription_all_four_scenarios() {
         .close()
         .await
         .unwrap();
+}
+
+#[test]
+fn objects_write1_gate_rejects_stale_unchanged_full_and_unbounded_recompute() {
+    use super::scale_gate::{ObjectsWrite1GateInput, evaluate_objects_write1_gate};
+    use trove_core::library::{
+        ItemContentKind, ItemFile, ItemSummary,
+        views::{EntryIdentity, ObjectsRefreshPlan, ResultUnit, ViewEntry, ViewTarget},
+    };
+
+    let new_file_id = "01950000-0000-7000-8000-000000000001";
+    let new_file_hash = blake3::hash(b"live-bench-blob-0000").to_hex().to_string();
+    let sample_entry = ViewEntry {
+        identity: EntryIdentity::Item {
+            unit: ResultUnit::Artifact,
+            id: new_file_id.to_owned(),
+        },
+        name: new_file_hash.clone(),
+        target: ViewTarget::File {
+            item: ItemSummary {
+                id: new_file_id.to_owned(),
+                kind: ItemContentKind::File,
+                types: vec!["trove:file".into()],
+                title: "live-clip-0000.mp4".into(),
+                file: Some(ItemFile {
+                    hash: new_file_hash.clone(),
+                    size: 1024,
+                    media_type: "application/octet-stream".into(),
+                }),
+                alive: true,
+            },
+        },
+        field_used: None,
+        date_family: None,
+        mtime_ns: None,
+    };
+
+    let valid_plan = ObjectsRefreshPlan::LocalTargets {
+        present: vec![sample_entry.clone()],
+        removed_item_ids: BTreeSet::new(),
+        recomputed_rows: 1,
+    };
+
+    // 1. Stale `Unchanged` must NEVER pass even if generation stayed unchanged.
+    let stale_unchanged = evaluate_objects_write1_gate(&ObjectsWrite1GateInput {
+        observed_scope: "Unchanged",
+        dirty_subtrees: Some(0),
+        generation_before: 5,
+        generation_after: 5,
+        expected_new_file_id: new_file_id,
+        expected_new_file_name: &new_file_hash,
+        exact_new_leaf_verified: false,
+        localized_plan: Some(&ObjectsRefreshPlan::Unchanged { recomputed_rows: 1 }),
+        max_bounded_recomputed_rows: 1,
+        enforced: true,
+    });
+    assert!(!stale_unchanged.passed);
+    assert_eq!(stale_unchanged.expected_scope, "Partial");
+    assert_eq!(stale_unchanged.observed_scope, "Unchanged");
+
+    // 2. Unbounded `Full` rebuild must NEVER pass even if the new leaf became visible.
+    let full_rebuild = evaluate_objects_write1_gate(&ObjectsWrite1GateInput {
+        observed_scope: "Full",
+        dirty_subtrees: None,
+        generation_before: 5,
+        generation_after: 6,
+        expected_new_file_id: new_file_id,
+        expected_new_file_name: &new_file_hash,
+        exact_new_leaf_verified: true,
+        localized_plan: Some(&ObjectsRefreshPlan::Full),
+        max_bounded_recomputed_rows: 1,
+        enforced: true,
+    });
+    assert!(!full_rebuild.passed);
+    assert_eq!(full_rebuild.observed_scope, "Full");
+
+    // 3. `Partial` with unbounded `recomputed_rows` (full-root scan masquerading as LocalTargets) must FAIL.
+    let unbounded_local = ObjectsRefreshPlan::LocalTargets {
+        present: vec![sample_entry],
+        removed_item_ids: BTreeSet::new(),
+        recomputed_rows: 500,
+    };
+    let unbounded_check = evaluate_objects_write1_gate(&ObjectsWrite1GateInput {
+        observed_scope: "Partial",
+        dirty_subtrees: Some(0),
+        generation_before: 5,
+        generation_after: 6,
+        expected_new_file_id: new_file_id,
+        expected_new_file_name: &new_file_hash,
+        exact_new_leaf_verified: true,
+        localized_plan: Some(&unbounded_local),
+        max_bounded_recomputed_rows: 1,
+        enforced: true,
+    });
+    assert!(!unbounded_check.passed);
+
+    // 4. `Partial` with missing new leaf in the refreshed catalog view must FAIL.
+    let missing_leaf = evaluate_objects_write1_gate(&ObjectsWrite1GateInput {
+        observed_scope: "Partial",
+        dirty_subtrees: Some(0),
+        generation_before: 5,
+        generation_after: 6,
+        expected_new_file_id: new_file_id,
+        expected_new_file_name: &new_file_hash,
+        exact_new_leaf_verified: false,
+        localized_plan: Some(&valid_plan),
+        max_bounded_recomputed_rows: 1,
+        enforced: true,
+    });
+    assert!(!missing_leaf.passed);
+
+    // 5. Genuine `Partial` + advanced generation + verified new leaf + bounded `LocalTargets` PASSES.
+    let ok = evaluate_objects_write1_gate(&ObjectsWrite1GateInput {
+        observed_scope: "Partial",
+        dirty_subtrees: Some(0),
+        generation_before: 5,
+        generation_after: 6,
+        expected_new_file_id: new_file_id,
+        expected_new_file_name: &new_file_hash,
+        exact_new_leaf_verified: true,
+        localized_plan: Some(&valid_plan),
+        max_bounded_recomputed_rows: 1,
+        enforced: true,
+    });
+    assert!(
+        ok.passed,
+        "expected valid localized Partial gate to pass: {ok:?}"
+    );
+    assert_eq!(ok.exact_new_leaf_verified, Some(true));
+}
+
+#[test]
+fn fskit_mount_validator_rejects_ordinary_dir_and_accepts_weftfs_mount() {
+    use super::bench::{
+        measure_fskit_hot_stats, parse_macos_mount_table, validate_fskit_mount_path,
+        verify_weftfs_mount_entries,
+    };
+
+    // 1. Live host check: an ordinary temp directory MUST be rejected fail-closed!
+    let temp = tempfile::tempdir().unwrap();
+    let err = validate_fskit_mount_path(temp.path())
+        .expect_err("ordinary temp directory must be rejected by FSKit mount validator");
+    assert!(
+        err.to_string().contains("weftfs"),
+        "expected weftfs error, got: {err}"
+    );
+    let hot_err = measure_fskit_hot_stats(temp.path(), 16)
+        .expect_err("measure_fskit_hot_stats must reject ordinary temp directory");
+    assert!(hot_err.to_string().contains("weftfs"));
+
+    // 2. macOS `/sbin/mount` table parsing and deepest-mount matching checks.
+    let sample_table = "\
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse)
+weftfs://127.0.0.1:4321/?mount=mnt-1&token=supersecret on /Volumes/Trove Library (weftfs, local, nodev, nosuid)
+/dev/disk4s1 on /Volumes/Trove Library/nested-apfs (apfs, local)
+weftfs://127.0.0.1:4322/?mount=mnt-2&token=secret2 on /Volumes/FakeWeft (apfs, local)
+/dev/disk4s2 on /Volumes/WrongSource (weftfs, local)
+";
+    let entries = parse_macos_mount_table(sample_table);
+    assert_eq!(entries.len(), 6);
+
+    // Exact weftfs mountpoint with spaces succeeds when there is no nested non-weftfs child mount.
+    let clean_table = "\
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+weftfs://127.0.0.1:4321/?mount=mnt-1&token=supersecret on /Volumes/Trove Library (weftfs, local, nodev, nosuid)
+";
+    let clean_entries = parse_macos_mount_table(clean_table);
+    let exact = verify_weftfs_mount_entries(Path::new("/Volumes/Trove Library"), &clean_entries)
+        .expect("exact weftfs mount must pass");
+    assert_eq!(exact.fstype, "weftfs");
+    assert_eq!(exact.mountpoint, PathBuf::from("/Volumes/Trove Library"));
+
+    // Subdirectory inside a valid weftfs mount also resolves to the ancestor weftfs mount.
+    let subdir = verify_weftfs_mount_entries(
+        Path::new("/Volumes/Trove Library/date-type/2026-11-07/video"),
+        &clean_entries,
+    )
+    .expect("subdirectory inside weftfs mount must pass");
+    assert_eq!(subdir.mountpoint, PathBuf::from("/Volumes/Trove Library"));
+
+    // Sibling prefix path MUST NOT match `/Volumes/Trove Library`.
+    let sibling_err =
+        verify_weftfs_mount_entries(Path::new("/Volumes/Trove Library sibling"), &clean_entries)
+            .expect_err("sibling path on APFS must be rejected");
+    assert!(sibling_err.to_string().contains("apfs"));
+
+    // Ordinary directory under `/` is rejected.
+    let tmp_err = verify_weftfs_mount_entries(Path::new("/private/tmp/ordinary"), &clean_entries)
+        .expect_err("ordinary path under / must be rejected");
+    assert!(tmp_err.to_string().contains("apfs"));
+
+    // Nested non-weftfs child mount under `--mount-path` is rejected.
+    let nested_parent_err =
+        verify_weftfs_mount_entries(Path::new("/Volumes/Trove Library"), &entries)
+            .expect_err("weftfs mount containing nested apfs child mount must be rejected");
+    assert!(nested_parent_err.to_string().contains("nested non-weftfs"));
+    let nested_child_err =
+        verify_weftfs_mount_entries(Path::new("/Volumes/Trove Library/nested-apfs"), &entries)
+            .expect_err("nested apfs mount must be rejected");
+    assert!(nested_child_err.to_string().contains("apfs"));
+
+    // Wrong fstype with `weftfs://` source is rejected AND token query is redacted from error.
+    let fake_err = verify_weftfs_mount_entries(Path::new("/Volumes/FakeWeft"), &entries)
+        .expect_err("apfs mount with weftfs:// source must be rejected");
+    let fake_msg = fake_err.to_string();
+    assert!(fake_msg.contains("apfs"));
+    assert!(
+        !fake_msg.contains("secret2"),
+        "mount error must redact query tokens: {fake_msg}"
+    );
+
+    // `weftfs` fstype with non-`weftfs://` source is rejected.
+    let wrong_src_err = verify_weftfs_mount_entries(Path::new("/Volumes/WrongSource"), &entries)
+        .expect_err("weftfs mount without weftfs:// source must be rejected");
+    assert!(wrong_src_err.to_string().contains("/dev/disk4s2"));
 }

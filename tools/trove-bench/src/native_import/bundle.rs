@@ -171,6 +171,7 @@ pub struct IngestLedgerRow {
     pub external_ns: Option<String>,
     pub external_val: Option<String>,
     pub source_id: Option<String>,
+    pub subscription_id: Option<String>,
     pub canonical_id: Option<String>,
     pub file_id: Option<i64>,
     pub artifact_id: Option<i64>,
@@ -920,6 +921,7 @@ impl Bundle {
             .order_by(Alias::new("id"), Order::Asc);
         for optional_col in [
             "source_id",
+            "subscription_id",
             "canonical_id",
             "file_id",
             "artifact_id",
@@ -943,6 +945,7 @@ impl Bundle {
                 external_ns: opt_str(&row, "external_ns")?,
                 external_val: opt_str(&row, "external_val")?,
                 source_id: opt_col_str(&row, &cols, "source_id")?,
+                subscription_id: opt_col_str(&row, &cols, "subscription_id")?,
                 canonical_id: opt_col_str(&row, &cols, "canonical_id")?,
                 file_id: opt_col_i64(&row, &cols, "file_id")?,
                 artifact_id: opt_col_i64(&row, &cols, "artifact_id")?,

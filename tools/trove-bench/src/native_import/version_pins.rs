@@ -13,11 +13,14 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
-use trove_core::library::catalog::{
-    ExternalId, facts,
-    identity::{self, AccountScope},
+use trove_core::library::{
+    Library,
+    catalog::{
+        ExternalId, SubscriptionKind, facts,
+        identity::{self, AccountScope},
+    },
 };
-use weft_core::{files::FileStore, items::ItemSpaceKey};
+use weft_core::{files::FileStore, items::ItemSpaceKey, service::Owner};
 use weft_ingest::{
     JobStore, MAX_OFFLINE_VERSION_PIN_BATCH, OfflineVersionPinEntry, OfflineVersionPinOutcome,
     OfflineVersionPinScope,
@@ -61,9 +64,9 @@ pub struct ImportedFileTarget {
 pub struct ImportedScopeContext {
     pub files: Vec<ImportedFileTarget>,
     /// Populated only when a work has a single unique imported author `(author_uuid, author_scope)`.
+    /// Used ONLY to match an existing live `trove:subscription` (`PublicIdentity`) item in the
+    /// target library — NEVER used as a fallback `source_id` without a `trove:subscription` item.
     pub work_unique_author: BTreeMap<i64, (String, AccountScope)>,
-    /// Populated only when an artifact has a single unique `source_locations.root_id`.
-    pub artifact_unique_root: BTreeMap<i64, String>,
 }
 
 /// Compute the exact `weft-ingest` `publication_scope` digest used by
@@ -355,69 +358,203 @@ impl<'a> FileLookupIndex<'a> {
     }
 }
 
+#[derive(Clone, Debug)]
+struct CatalogSubscriptionEntry {
+    item_id: String,
+    plugin_id: String,
+    scope: AccountScope,
+    account_ref: Option<String>,
+}
+
+/// Authoritative index of live `trove:subscription` Catalog items in the target library.
+#[derive(Clone, Debug, Default)]
+struct SubscriptionLookup {
+    /// Indexed by `(canonical_plugin_id, subscription_external_val)`.
+    by_provider_and_target: BTreeMap<(String, String), Vec<CatalogSubscriptionEntry>>,
+    /// Indexed by `item_id` strictly for live `SubscriptionKind::PublicIdentity` items.
+    public_identity_by_item_id: BTreeMap<String, CatalogSubscriptionEntry>,
+}
+
+fn subscription_matches_scope(
+    sub: &CatalogSubscriptionEntry,
+    effective_scope: &AccountScope,
+) -> bool {
+    match effective_scope {
+        AccountScope::Account(acct) => match &sub.scope {
+            AccountScope::Account(sub_acct) => sub_acct == acct,
+            AccountScope::Shared => sub.account_ref.as_deref() == Some(acct.as_str()),
+        },
+        AccountScope::Shared => sub.scope == AccountScope::Shared && sub.account_ref.is_none(),
+    }
+}
+
+impl SubscriptionLookup {
+    fn resolve_by_target(
+        &self,
+        plugin_id: &str,
+        effective_scope: &AccountScope,
+        canonical_target_key: &str,
+    ) -> Option<String> {
+        let entries = self
+            .by_provider_and_target
+            .get(&(plugin_id.to_owned(), canonical_target_key.to_owned()))?;
+        let mut matched: Option<&str> = None;
+        for entry in entries {
+            if !subscription_matches_scope(entry, effective_scope) {
+                continue;
+            }
+            if matched.is_some() {
+                // Ambiguous match across multiple subscriptions: fail closed (unmappable).
+                return None;
+            }
+            matched = Some(entry.item_id.as_str());
+        }
+        matched.map(str::to_owned)
+    }
+
+    fn resolve_public_identity_item(
+        &self,
+        author_uuid: &str,
+        plugin_id: &str,
+        effective_scope: &AccountScope,
+    ) -> Option<String> {
+        let entry = self.public_identity_by_item_id.get(author_uuid)?;
+        if entry.plugin_id != plugin_id || !subscription_matches_scope(entry, effective_scope) {
+            return None;
+        }
+        Some(entry.item_id.clone())
+    }
+}
+
+async fn load_catalog_subscriptions(
+    target_url: &str,
+    workspace_id: &str,
+) -> Result<SubscriptionLookup, BoxError> {
+    let owner = Owner::open_existing(target_url).await?;
+    let load_res: Result<SubscriptionLookup, BoxError> = async {
+        let library = Library::local(owner.clone(), workspace_id);
+        let catalog = library.catalog();
+        let mut lookup = SubscriptionLookup::default();
+        let mut cursor = String::new();
+        loop {
+            let page = catalog.subscriptions(cursor, 128).await?;
+            for entry in page.entries {
+                let Ok(sub) = catalog.subscription(entry.item.id).await else {
+                    continue;
+                };
+                if !is_canonical_uuid(&sub.item_id) {
+                    continue;
+                }
+                let Ok((_, plugin_id)) =
+                    canonical_ingest_plugin_id(&sub.subscription.source_provider)
+                else {
+                    continue;
+                };
+                let Ok((_, sub_scope)) = identity::resolve_namespace_account_scope(
+                    &sub.subscription.source_provider,
+                    &sub.subscription.external_id.namespace,
+                ) else {
+                    continue;
+                };
+                let target_key = sub.subscription.external_id.value.trim().to_owned();
+                if target_key.is_empty() {
+                    continue;
+                }
+                let record = CatalogSubscriptionEntry {
+                    item_id: sub.item_id.clone(),
+                    plugin_id: plugin_id.clone(),
+                    scope: sub_scope,
+                    account_ref: sub.subscription.config.account_ref.clone(),
+                };
+                lookup
+                    .by_provider_and_target
+                    .entry((plugin_id, target_key))
+                    .or_default()
+                    .push(record.clone());
+                if sub.subscription.kind == SubscriptionKind::PublicIdentity {
+                    lookup
+                        .public_identity_by_item_id
+                        .insert(sub.item_id, record);
+                }
+            }
+            if !page.has_more || page.through.is_empty() {
+                break;
+            }
+            cursor = page.through;
+        }
+        Ok(lookup)
+    }
+    .await;
+    let close_res = owner.close().await;
+    let lookup = load_res?;
+    close_res?;
+    Ok(lookup)
+}
+
+/// Resolve the authoritative management `source_id` / `trove:subscription` item UUID.
+///
+/// Accepts ONLY:
+/// 1. An explicit canonical UUID supplied in `ingest_ledger.source_id` or `subscription_id`, OR
+/// 2. An existing live `trove:subscription` Catalog item in the target library matching
+///    `(provider, canonical_target_key)` (or the work's unique subscribed `PublicIdentity` item).
+///
+/// NEVER falls back to an unsubscribed creator UUID, `source_locations.root_id`, or account label.
 fn resolve_source_id(
     row: &IngestLedgerRow,
+    plugin_id: &str,
+    canonical_target_key: &str,
     target: &ImportedFileTarget,
     ctx: &ImportedScopeContext,
+    subscriptions: &SubscriptionLookup,
 ) -> Option<String> {
     let raw_acct = row.account_scope.trim();
+    let explicit_acct_scope = if is_default_scope_label(raw_acct) {
+        AccountScope::Shared
+    } else {
+        AccountScope::account(raw_acct).ok()?
+    };
+    let effective_scope = merge_ledger_scopes(&target.artifact_scope, &explicit_acct_scope)?;
 
-    // 1. Explicit management source_id / subscription item_id column always wins.
-    if let Some(explicit_source) = row
+    // 1. Explicit authoritative management `source_id` / `subscription_id` column.
+    let explicit_source = row
         .source_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let explicit_sub = row
+        .subscription_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (explicit_source, explicit_sub) {
+        (Some(src), Some(sub)) if src != sub => return None,
+        (Some(id), _) | (None, Some(id)) => {
+            if !is_canonical_uuid(id) {
+                return None;
+            }
+            return Some(id.to_owned());
+        }
+        (None, None) => {}
+    }
+
+    // 2. Authoritative live `trove:subscription` item matching `(provider, canonical_target_key)`.
+    if let Some(sub_id) =
+        subscriptions.resolve_by_target(plugin_id, &effective_scope, canonical_target_key)
     {
-        if explicit_source.contains('\0') {
-            return None;
-        }
-        return Some(explicit_source.to_owned());
+        return Some(sub_id);
     }
 
-    let work_author = target
-        .work_row_id
-        .and_then(|wid| ctx.work_unique_author.get(&wid));
-    let artifact_root = ctx.artifact_unique_root.get(&target.artifact_row_id);
-
-    match &target.artifact_scope {
-        AccountScope::Account(art_acct) => {
-            // Double-check strict account boundary before emitting a scope.
-            if !is_default_scope_label(raw_acct) && raw_acct != art_acct {
-                return None;
-            }
-            if let Some((author_uuid, AccountScope::Account(author_acct))) = work_author
-                && author_acct == art_acct
-            {
-                return Some(author_uuid.clone());
-            }
-            if is_canonical_uuid(art_acct) {
-                return Some(art_acct.clone());
-            }
-            if let Some(root_id) = artifact_root {
-                return Some(format!("{root_id}:acct:{art_acct}"));
-            }
-            Some(art_acct.clone())
-        }
-        AccountScope::Shared => {
-            if is_default_scope_label(raw_acct) {
-                if let Some((author_uuid, AccountScope::Shared)) = work_author {
-                    return Some(author_uuid.clone());
-                }
-                if let Some(root_id) = artifact_root {
-                    return Some(root_id.clone());
-                }
-                return None;
-            }
-            if is_canonical_uuid(raw_acct) {
-                return Some(raw_acct.to_owned());
-            }
-            if let Some((author_uuid, AccountScope::Shared)) = work_author {
-                return Some(format!("{author_uuid}:acct:{raw_acct}"));
-            }
-            Some(raw_acct.to_owned())
-        }
+    // 3. Authoritative live `trove:subscription` (`PublicIdentity`) attached to the work's unique author.
+    if let Some(work_id) = target.work_row_id
+        && let Some((author_uuid, author_scope)) = ctx.work_unique_author.get(&work_id)
+        && author_scope == &target.artifact_scope
+        && let Some(sub_id) =
+            subscriptions.resolve_public_identity_item(author_uuid, plugin_id, &effective_scope)
+    {
+        return Some(sub_id);
     }
+
+    None
 }
 
 struct ResolvedPinCandidate {
@@ -590,6 +727,7 @@ pub async fn register_offline_version_pins(
     }
 
     progress.emit_transition("version_pins", None, 0, 0, Some("mapping"));
+    let subscriptions = load_catalog_subscriptions(target_url, &space.workspace_id).await?;
     let store = Store::open_existing(target_url).await?;
     let result: Result<VersionPinStats, BoxError> = async {
         let node_id = store.identity().await?;
@@ -653,7 +791,14 @@ pub async fn register_offline_version_pins(
             ) else {
                 continue;
             };
-            let Some(source_id) = resolve_source_id(row, target, scope_ctx) else {
+            let Some(source_id) = resolve_source_id(
+                row,
+                &plugin_id,
+                &canonical_id,
+                target,
+                scope_ctx,
+                &subscriptions,
+            ) else {
                 continue;
             };
             let Ok(pub_scope) =
@@ -844,14 +989,13 @@ pub async fn register_offline_version_pins(
     Ok(stats)
 }
 
-/// Collect unique `(work_id -> (author_uuid, author_scope))` and `(artifact_id -> root_id)` maps
-/// from bundle edges and source locations.
+/// Collect unique `(work_id -> (author_uuid, author_scope))` and canonical imported File targets
+/// from bundle rows.
 pub fn build_scope_context(
     files: &[super::bundle::FileRow],
     artifact_by_id: &BTreeMap<i64, &super::bundle::ArtifactRow>,
     resolved_artifacts: &BTreeMap<i64, (String, String, AccountScope)>,
     edges: &[super::bundle::EdgeRow],
-    locations: &[super::bundle::SourceLocationRow],
     author_scopes: &BTreeMap<i64, AccountScope>,
     state: &super::state::ImportState,
 ) -> ImportedScopeContext {
@@ -882,28 +1026,6 @@ pub fn build_scope_context(
             && let Some(scope) = author_scopes.get(&aid)
         {
             work_unique_author.insert(wid, (author_uuid.to_owned(), scope.clone()));
-        }
-    }
-
-    let mut artifact_roots: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
-    for loc in locations {
-        if loc.is_current_occupant == Some(false) {
-            continue;
-        }
-        let root_id = loc.root_id.trim();
-        if !root_id.is_empty() {
-            artifact_roots
-                .entry(loc.artifact_id)
-                .or_default()
-                .insert(root_id.to_owned());
-        }
-    }
-    let mut artifact_unique_root = BTreeMap::new();
-    for (aid, roots) in artifact_roots {
-        if roots.len() == 1
-            && let Some(root_id) = roots.into_iter().next()
-        {
-            artifact_unique_root.insert(aid, root_id);
         }
     }
 
@@ -959,6 +1081,5 @@ pub fn build_scope_context(
     ImportedScopeContext {
         files: imported_files,
         work_unique_author,
-        artifact_unique_root,
     }
 }
