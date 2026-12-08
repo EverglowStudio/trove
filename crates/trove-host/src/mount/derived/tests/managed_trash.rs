@@ -80,25 +80,26 @@ async fn selected_occurrence() {
         size: manifest.size,
         media_type: "application/octet-stream".into(),
     };
-    let created = library
-        .apply(
-            id(),
-            None,
-            vec![ItemMutation::Create {
-                temp_id: "body".into(),
-                kind: ItemContentKind::File,
-                types: vec![],
-                title: "body".into(),
-                properties: Default::default(),
-                file: Some(bytes.clone()),
-            }],
-        )
-        .await
-        .unwrap();
-    let file_id = &created.created_items["body"];
     let primary_name = "first: (2) 100%.bin";
     let second_name = "First: (2) 100%.bin";
-    for name in [primary_name, second_name] {
+    let mut file_ids = Vec::new();
+    for (temp_id, name) in [("body-1", primary_name), ("body-2", second_name)] {
+        let created = library
+            .apply(
+                id(),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: temp_id.into(),
+                    kind: ItemContentKind::File,
+                    types: vec![trove_core::library::catalog::FILE_TYPE.into()],
+                    title: "body".into(),
+                    properties: Default::default(),
+                    file: Some(bytes.clone()),
+                }],
+            )
+            .await
+            .unwrap();
+        let file_id = created.created_items[temp_id].clone();
         let payload = serde_json::json!({
             "author": {"external_id": {"namespace": "fixture", "value": "test-author"}},
             "work": {"external_id": {"namespace": "fixture", "value": name}, "title": name},
@@ -109,7 +110,7 @@ async fn selected_occurrence() {
             .project_metadata(
                 "fixture",
                 PublishedFile {
-                    item_id: file_id,
+                    item_id: &file_id,
                     file: Some(&bytes),
                     first_published_at_ms: Some(1_780_358_400_000),
                     ..Default::default()
@@ -118,7 +119,10 @@ async fn selected_occurrence() {
             )
             .await
             .unwrap();
+        file_ids.push(file_id);
     }
+    let file_id = &file_ids[0];
+    let second_file_id = &file_ids[1];
     let saved = library.saved_views();
     saved.initialize().await.unwrap();
     let date = presets::date_type();
@@ -210,9 +214,9 @@ async fn selected_occurrence() {
         .iter()
         .find(|e| e.name.ends_with(second_name))
         .expect("second file in date view");
-    for entry in [first, second] {
+    for (entry, expected_file_id) in [(first, file_id), (second, second_file_id)] {
         assert_eq!(entry.kind, EntryKind::File);
-        assert_eq!(&entry.canonical_item_id, file_id);
+        assert_eq!(&entry.canonical_item_id, expected_file_id);
         assert_eq!(entry.file.as_ref(), Some(&bytes));
         assert_eq!(
             store

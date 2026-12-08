@@ -340,5 +340,41 @@ fn publication_ordering_recognizes_rated_and_objects_by_view_id_even_with_locali
     assert_eq!(ordered_by_name, ["rated", "date-type"]);
     assert_eq!(publication_priority("custom", Some("custom:rated:v2")), 0);
     assert_eq!(publication_priority("custom", Some("trove:native")), 1);
-    assert_eq!(publication_priority("_objects", None), 2);
+    assert_eq!(publication_priority("custom", Some("trove:date_type")), 1);
+    assert_eq!(
+        publication_priority("imported-file", Some("trove:imported_file")),
+        2
+    );
+    assert_eq!(publication_priority("_objects", None), 3);
+
+    // Heavy `imported-file` and `_objects` always sort behind `rated`, `date-type`,
+    // and `native` even when listed first on the command line.
+    let reversed = parse(
+        &[
+            format!("{}=imported-file", "11111111-1111-7111-8111-111111111111"),
+            format!("{}=_objects", "22222222-2222-7222-8222-222222222222"),
+            format!("{}=native", "33333333-3333-7333-8333-333333333333"),
+            format!("{}=date-type", "44444444-4444-7444-8444-444444444444"),
+            format!("{}=rated", "55555555-5555-7555-8555-555555555555"),
+        ],
+        true,
+    )
+    .unwrap();
+    let ordered_reversed: Vec<&str> = order_for_publication(
+        &reversed,
+        &[
+            Some("trove:imported_file".into()),
+            Some("trove:objects".into()),
+            Some("trove:native".into()),
+            Some("trove:date_type".into()),
+            Some("trove:rated".into()),
+        ],
+    )
+    .into_iter()
+    .map(|selection| selection.name.as_str())
+    .collect();
+    assert_eq!(
+        ordered_reversed,
+        ["rated", "native", "date-type", "imported-file", "_objects"]
+    );
 }

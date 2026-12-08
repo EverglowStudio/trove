@@ -998,3 +998,335 @@ async fn source_tree_local_insert_narrows_and_creator_relation_forces_full_refre
     drop(mount);
     host.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imported_file_location_tree_skips_non_local_batches_including_multi_commit_bursts_and_recompiles_local_changes()
+ {
+    use trove_core::library::catalog::{
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION, FILE_TYPE,
+        LOCATED_AT_RELATION, SOURCE_LOCATION_TYPE, WORK_ARTIFACT_RELATION,
+        facts::{RATING100, SOURCE_PARENT_DIR, SOURCE_PROVIDER, SOURCE_REL_PATH, SOURCE_ROOT_ID},
+    };
+    let file_item = |name: &str, hash: &str, size: u64| ItemMutation::Create {
+        temp_id: name.into(),
+        title: name.into(),
+        kind: ItemContentKind::File,
+        types: vec![FILE_TYPE.into()],
+        properties: Default::default(),
+        file: Some(ItemFile {
+            hash: format!("{hash:0<64}"),
+            size,
+            media_type: "application/octet-stream".into(),
+        }),
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("library.sqlite").display()
+    );
+    let owner = Owner::open(&db).await.unwrap();
+    let lib = Library::local(owner.clone(), "imported-file-scope");
+    lib.catalog().initialize().await.unwrap();
+
+    // Seed one `local` Work with `SourceLocation` (`located_at`) AND one existing
+    // online Work without `located_at`.
+    let mut loc_props = ItemProperties::default();
+    loc_props.insert(SOURCE_ROOT_ID.into(), json!("root-mac"));
+    loc_props.insert(SOURCE_PARENT_DIR.into(), json!("photos/2026"));
+    loc_props.insert(SOURCE_REL_PATH.into(), json!("photos/2026/local1.jpg"));
+    let mut local_work_props = ItemProperties::default();
+    local_work_props.insert(SOURCE_PROVIDER.into(), json!("local"));
+    let mut online_work_props = ItemProperties::default();
+    online_work_props.insert(SOURCE_PROVIDER.into(), json!("alpha"));
+
+    let initial = apply(
+        &lib,
+        vec![
+            ItemMutation::Create {
+                temp_id: "local_work".into(),
+                title: "Local Album".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![WORK_TYPE.into()],
+                properties: local_work_props,
+                file: None,
+            },
+            item("local_art", &[ARTIFACT_TYPE]),
+            file_item("local_file", "a1", 100),
+            ItemMutation::Create {
+                temp_id: "local_loc".into(),
+                title: "local1.jpg".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![SOURCE_LOCATION_TYPE.into()],
+                properties: loc_props,
+                file: None,
+            },
+            link("local_work", "local_art", WORK_ARTIFACT_RELATION),
+            link("local_art", "local_file", ARTIFACT_FILE_RELATION),
+            link("local_art", "local_loc", LOCATED_AT_RELATION),
+            item("online_author", &[AUTHOR_TYPE]),
+            ItemMutation::Create {
+                temp_id: "online_work".into(),
+                title: "Online Post".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![WORK_TYPE.into()],
+                properties: online_work_props,
+                file: None,
+            },
+            item("online_art", &[ARTIFACT_TYPE]),
+            file_item("online_file", "b2", 200),
+            link("online_author", "online_work", AUTHORED_RELATION),
+            link("online_work", "online_art", WORK_ARTIFACT_RELATION),
+            link("online_art", "online_file", ARTIFACT_FILE_RELATION),
+        ],
+    )
+    .await;
+
+    // Build exact production `imported-file` (`Operation::LocationTree`) plan.
+    let query = QueryRef {
+        id: "trove:imported_file:works".into(),
+        version: 1,
+    };
+    let registry = QueryRegistry::new(vec![QuerySpec {
+        identity: query.clone(),
+        scope: ItemQueryScope::All,
+        predicate: ItemPredicate::from(ItemFilter {
+            types: vec![WORK_TYPE.into()],
+            properties: Vec::new(),
+        })
+        .into(),
+        result_unit: ResultUnit::Work,
+    }])
+    .unwrap();
+    let def = ViewDefinition {
+        identity: ViewRef {
+            id: "trove:imported_file".into(),
+            version: 1,
+        },
+        query,
+        unit: DateUnitSelector::Identity,
+        dates: DatePolicy {
+            fields: vec![presets::field(
+                trove_core::library::catalog::facts::TimeField::Published,
+                DateSourceSelector::Unit,
+            )],
+            reduce: DateSourceReduce::Earliest,
+            group_tz: DateTimeZone::Named { name: "UTC".into() },
+        },
+        minimum_date: None,
+        order: vec![ItemQueryOrder::Title {
+            direction: ItemSortDirection::Asc,
+        }],
+        providers: Vec::new(),
+        tree: Node {
+            id: "imported-file:locations".into(),
+            operation: Operation::LocationTree {
+                tree: presets::location_tree_spec(),
+                name: name(NameToken::OriginalName),
+            },
+        },
+    };
+    let ns = Namespace::new(owner.clone());
+    let plan = Views::new(&lib, registry, vec![def.clone()])
+        .unwrap()
+        .open(&def.identity)
+        .await
+        .unwrap();
+    let initial_input = input(&lib).await;
+    let prepared = ns
+        .prepare(&saved_plan(&plan, &plan.root).unwrap(), &initial_input)
+        .await
+        .unwrap();
+    let mut binding = DerivedBinding {
+        input: initial_input,
+        plan: prepared,
+        generation_id: uuid::Uuid::now_v7().to_string(),
+    };
+
+    // Case A: Single online subscription batch (new Work + Artifact + File linked
+    // to existing online Author, ZERO `located_at`) -> MUST be `Unchanged`.
+    apply(
+        &lib,
+        vec![
+            item("sub_work", &[WORK_TYPE]),
+            item("sub_art", &[ARTIFACT_TYPE]),
+            file_item("sub_file", "c3", 300),
+            ItemMutation::Link {
+                temp_id: uuid::Uuid::now_v7().to_string(),
+                parent: ItemRef::Id(initial["online_author"].clone()),
+                child: ItemRef::Temp("sub_work".into()),
+                relation: AUTHORED_RELATION.into(),
+                types: vec![],
+                name: String::new(),
+                order: ItemOrderTarget::End,
+                properties: Default::default(),
+            },
+            link("sub_work", "sub_art", WORK_ARTIFACT_RELATION),
+            link("sub_art", "sub_file", ARTIFACT_FILE_RELATION),
+        ],
+    )
+    .await;
+    assert!(
+        matches!(
+            step(&ns, &lib, &mut binding).await,
+            DerivedRefresh::Unchanged(_)
+        ),
+        "new online subscription batch must keep imported-file Unchanged"
+    );
+
+    // Case B: Editing existing online Work (title + rating) and appending another
+    // online Artifact + File -> MUST remain `Unchanged`.
+    apply(
+        &lib,
+        vec![
+            ItemMutation::SetTitle {
+                item: ItemRef::Id(initial["online_work"].clone()),
+                title: "Online Post Updated".into(),
+            },
+            ItemMutation::SetProperty {
+                item: ItemRef::Id(initial["online_work"].clone()),
+                key: RATING100.into(),
+                value: Some(json!(80)),
+            },
+            item("online_art_2", &[ARTIFACT_TYPE]),
+            file_item("online_file_2", "d4", 400),
+            ItemMutation::Link {
+                temp_id: uuid::Uuid::now_v7().to_string(),
+                parent: ItemRef::Id(initial["online_work"].clone()),
+                child: ItemRef::Temp("online_art_2".into()),
+                relation: WORK_ARTIFACT_RELATION.into(),
+                types: vec![],
+                name: String::new(),
+                order: ItemOrderTarget::End,
+                properties: Default::default(),
+            },
+            link("online_art_2", "online_file_2", ARTIFACT_FILE_RELATION),
+        ],
+    )
+    .await;
+    assert!(
+        matches!(
+            step(&ns, &lib, &mut binding).await,
+            DerivedRefresh::Unchanged(_)
+        ),
+        "editing existing online Work must keep imported-file Unchanged"
+    );
+
+    // Case C: Coalesced multi-commit burst (> 256 items across 12 commits) of
+    // online subscription imports -> paging MUST still prove `Unchanged`.
+    for batch in 0..12u32 {
+        let mut mutations = Vec::new();
+        for idx in 0..10u32 {
+            let work = format!("burst_w_{batch}_{idx}");
+            let art = format!("burst_a_{batch}_{idx}");
+            let file = format!("burst_f_{batch}_{idx}");
+            mutations.push(item(&work, &[WORK_TYPE]));
+            mutations.push(item(&art, &[ARTIFACT_TYPE]));
+            mutations.push(file_item(
+                &file,
+                &format!("{batch:02x}{idx:02x}"),
+                u64::from(batch * 100 + idx + 1),
+            ));
+            mutations.push(link(&work, &art, WORK_ARTIFACT_RELATION));
+            mutations.push(link(&art, &file, ARTIFACT_FILE_RELATION));
+        }
+        apply(&lib, mutations).await;
+    }
+    assert!(
+        matches!(
+            step(&ns, &lib, &mut binding).await,
+            DerivedRefresh::Unchanged(_)
+        ),
+        "multi-commit >256-item online burst must page and keep imported-file Unchanged"
+    );
+
+    // Case D: Importing a new `local` item with `located_at` + `SourceLocation` -> MUST be `Full`.
+    let mut loc2_props = ItemProperties::default();
+    loc2_props.insert(SOURCE_ROOT_ID.into(), json!("root-mac"));
+    loc2_props.insert(SOURCE_PARENT_DIR.into(), json!("photos/2026"));
+    loc2_props.insert(SOURCE_REL_PATH.into(), json!("photos/2026/local2.jpg"));
+    apply(
+        &lib,
+        vec![
+            item("local_work_2", &[WORK_TYPE]),
+            item("local_art_2", &[ARTIFACT_TYPE]),
+            file_item("local_file_2", "e5", 500),
+            ItemMutation::Create {
+                temp_id: "local_loc_2".into(),
+                title: "local2.jpg".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![SOURCE_LOCATION_TYPE.into()],
+                properties: loc2_props,
+                file: None,
+            },
+            link("local_work_2", "local_art_2", WORK_ARTIFACT_RELATION),
+            link("local_art_2", "local_file_2", ARTIFACT_FILE_RELATION),
+            link("local_art_2", "local_loc_2", LOCATED_AT_RELATION),
+        ],
+    )
+    .await;
+    assert!(
+        matches!(step(&ns, &lib, &mut binding).await, DerivedRefresh::Full(_)),
+        "new local file with located_at must trigger Full refresh"
+    );
+
+    // Case E1: Editing the `local` Work (without touching Artifact or located_at) -> MUST be `Full`.
+    apply(
+        &lib,
+        vec![ItemMutation::SetTitle {
+            item: ItemRef::Id(initial["local_work"].clone()),
+            title: "Local Album Renamed".into(),
+        }],
+    )
+    .await;
+    assert!(
+        matches!(step(&ns, &lib, &mut binding).await, DerivedRefresh::Full(_)),
+        "editing a local Work with located Artifact must trigger Full refresh"
+    );
+
+    // Case E2: Editing the `local` File (1-hop incoming representation to located Artifact) -> `Full`.
+    apply(
+        &lib,
+        vec![ItemMutation::SetTitle {
+            item: ItemRef::Id(initial["local_file"].clone()),
+            title: "local1-renamed.jpg".into(),
+        }],
+    )
+    .await;
+    assert!(
+        matches!(step(&ns, &lib, &mut binding).await, DerivedRefresh::Full(_)),
+        "editing a File attached to a located Artifact must trigger Full refresh"
+    );
+
+    // Case E3: Editing a `SourceLocation` relative path -> `Full`.
+    apply(
+        &lib,
+        vec![ItemMutation::SetProperty {
+            item: ItemRef::Id(initial["local_loc"].clone()),
+            key: SOURCE_REL_PATH.into(),
+            value: Some(json!("photos/2026/moved.jpg")),
+        }],
+    )
+    .await;
+    assert!(
+        matches!(step(&ns, &lib, &mut binding).await, DerivedRefresh::Full(_)),
+        "editing SourceLocation path must trigger Full refresh"
+    );
+
+    // Case E4: Deleting the `local` Work without deleting `located_at` -> `Full`.
+    apply(
+        &lib,
+        vec![ItemMutation::Delete {
+            item: ItemRef::Id(initial["local_work"].clone()),
+        }],
+    )
+    .await;
+    assert!(
+        matches!(step(&ns, &lib, &mut binding).await, DerivedRefresh::Full(_)),
+        "deleting a local Work must trigger Full refresh"
+    );
+
+    drop(lib);
+    drop(ns);
+    owner.close().await.unwrap();
+}

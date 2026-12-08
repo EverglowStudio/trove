@@ -85,7 +85,7 @@ async fn import_file_item(
             vec![ItemMutation::Create {
                 temp_id: "file".into(),
                 kind: ItemContentKind::File,
-                types: vec![],
+                types: vec![trove_core::library::catalog::FILE_TYPE.into()],
                 title: name.into(),
                 properties: Default::default(),
                 file: Some(file.clone()),
@@ -120,8 +120,6 @@ async fn publish_work_media(
         "image" => "image/jpeg",
         _ => "application/octet-stream",
     };
-    let (file_id, file) =
-        import_file_item(library, owner, scratch, filename, media_type, bytes).await;
     let payload = serde_json::json!({
         "author": {
             "external_id": { "namespace": provider, "value": author_key },
@@ -140,6 +138,46 @@ async fn publish_work_media(
         }
     });
     let metadata = PublicationMetadata::parse(&serde_json::to_vec(&payload).unwrap()).unwrap();
+    let file_ext_key = trove_core::library::catalog::identity::file_external_id(
+        &metadata.member_external_id(provider).unwrap(),
+        metadata.variant_key(),
+    )
+    .unwrap()
+    .key()
+    .unwrap();
+    std::fs::write(scratch, bytes).unwrap();
+    let manifest = owner.files().unwrap().import_file(scratch).await.unwrap();
+    let file = ItemFile {
+        hash: manifest.hash,
+        size: manifest.size,
+        media_type: media_type.into(),
+    };
+    let mut file_properties = ItemProperties::default();
+    file_properties.insert(
+        trove_core::library::catalog::EXTERNAL_ID_PROPERTY.into(),
+        file_ext_key.into(),
+    );
+    let file_id = library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "file".into(),
+                kind: ItemContentKind::File,
+                types: vec![
+                    trove_core::library::catalog::CATALOG_TYPE.into(),
+                    trove_core::library::catalog::FILE_TYPE.into(),
+                ],
+                title: filename.into(),
+                properties: file_properties,
+                file: Some(file.clone()),
+            }],
+        )
+        .await
+        .unwrap()
+        .created_items
+        .remove("file")
+        .unwrap();
     library
         .catalog()
         .project_metadata(
@@ -1146,6 +1184,33 @@ async fn exercise_native_hybrid_rename_and_visibility() {
     h.close().await;
 }
 
+async fn assert_native_full_fallback(
+    namespace: &Namespace,
+    catalog: &CatalogStore,
+    mount_id: &str,
+    space: &ItemSpaceKey,
+    request: &DerivedMount,
+    root: weft_mount_catalog::Entry,
+) -> weft_mount_catalog::Entry {
+    let snapshot = namespace.pin(&request.plan, space).await.unwrap().unwrap();
+    let prev = current_binding(catalog, mount_id).await;
+    let decision = snapshot
+        .reader
+        .plan_refresh(&prev, &snapshot.input)
+        .await
+        .unwrap();
+    assert!(matches!(decision, DerivedRefresh::Full(_)));
+    let full = Box::pin(complete_full_native(catalog, mount_id, request, &snapshot)).await;
+    let updated = Box::pin(generation::install_generation(
+        catalog,
+        full,
+        Some(root.stamp()),
+    ))
+    .await;
+    drop(snapshot);
+    updated
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_refresh_falls_back_to_full_on_unprovable_cross_provider_or_overflow_changes() {
     Box::pin(exercise_native_full_fallbacks()).await;
@@ -1164,7 +1229,7 @@ async fn exercise_native_full_fallbacks() {
     library.saved_views().initialize().await.unwrap();
 
     let scratch = tmp.path().join("scratch.bin");
-    let (work_a, _) = publish_work_media(
+    let (work_a, _) = Box::pin(publish_work_media(
         &library,
         &owner,
         &scratch,
@@ -1178,9 +1243,9 @@ async fn exercise_native_full_fallbacks() {
         "video",
         b"move-video",
         JULY_01,
-    )
+    ))
     .await;
-    let (work_del, _) = publish_work_media(
+    let (work_del, _) = Box::pin(publish_work_media(
         &library,
         &owner,
         &scratch,
@@ -1194,7 +1259,7 @@ async fn exercise_native_full_fallbacks() {
         "image",
         b"del-image",
         JULY_01,
-    )
+    ))
     .await;
 
     let providers = native_providers();
@@ -1224,11 +1289,11 @@ async fn exercise_native_full_fallbacks() {
         name: "native".into(),
         plan: saved_plan(&plan, &plan.root).unwrap(),
     };
-    let mut root = generation::install_generation(
+    let mut root = Box::pin(generation::install_generation(
         &catalog,
         mount.prepare_derived(request.clone()).await.unwrap(),
         None,
-    )
+    ))
     .await;
 
     // Fallback 1: Editing `trove:source_provider` moves a Work across partitions (`alpha` -> `beta`).
@@ -1244,17 +1309,10 @@ async fn exercise_native_full_fallbacks() {
         )
         .await
         .unwrap();
-    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
-    let prev = current_binding(&catalog, mount_id).await;
-    let decision = snapshot
-        .reader
-        .plan_refresh(&prev, &snapshot.input)
-        .await
-        .unwrap();
-    assert!(matches!(decision, DerivedRefresh::Full(_)));
-    let full = complete_full_native(&catalog, mount_id, &request, &snapshot).await;
-    root = generation::install_generation(&catalog, full, Some(root.stamp())).await;
-    drop(snapshot);
+    root = Box::pin(assert_native_full_fallback(
+        &namespace, &catalog, mount_id, &space, &request, root,
+    ))
+    .await;
 
     // Fallback 2: Renaming an Author (`AUTHOR_TYPE`) can affect multiple providers.
     let authors = library
@@ -1285,17 +1343,10 @@ async fn exercise_native_full_fallbacks() {
         )
         .await
         .unwrap();
-    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
-    let prev = current_binding(&catalog, mount_id).await;
-    let decision = snapshot
-        .reader
-        .plan_refresh(&prev, &snapshot.input)
-        .await
-        .unwrap();
-    assert!(matches!(decision, DerivedRefresh::Full(_)));
-    let full = complete_full_native(&catalog, mount_id, &request, &snapshot).await;
-    root = generation::install_generation(&catalog, full, Some(root.stamp())).await;
-    drop(snapshot);
+    root = Box::pin(assert_native_full_fallback(
+        &namespace, &catalog, mount_id, &space, &request, root,
+    ))
+    .await;
 
     // Fallback 3: Hard-deleting an existing Work forces full recompilation.
     library
@@ -1308,17 +1359,10 @@ async fn exercise_native_full_fallbacks() {
         )
         .await
         .unwrap();
-    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
-    let prev = current_binding(&catalog, mount_id).await;
-    let decision = snapshot
-        .reader
-        .plan_refresh(&prev, &snapshot.input)
-        .await
-        .unwrap();
-    assert!(matches!(decision, DerivedRefresh::Full(_)));
-    let full = complete_full_native(&catalog, mount_id, &request, &snapshot).await;
-    root = generation::install_generation(&catalog, full, Some(root.stamp())).await;
-    drop(snapshot);
+    root = Box::pin(assert_native_full_fallback(
+        &namespace, &catalog, mount_id, &space, &request, root,
+    ))
+    .await;
 
     // Fallback 4: Single-batch ItemChangeSummary overflow (> 256 items) forces Full.
     let overflow: Vec<_> = (0..260)
@@ -1332,17 +1376,10 @@ async fn exercise_native_full_fallbacks() {
         })
         .collect();
     library.apply(id(), None, overflow).await.unwrap();
-    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
-    let prev = current_binding(&catalog, mount_id).await;
-    let decision = snapshot
-        .reader
-        .plan_refresh(&prev, &snapshot.input)
-        .await
-        .unwrap();
-    assert!(matches!(decision, DerivedRefresh::Full(_)));
-    let full = complete_full_native(&catalog, mount_id, &request, &snapshot).await;
-    let _root = generation::install_generation(&catalog, full, Some(root.stamp())).await;
-    drop(snapshot);
+    let _root = Box::pin(assert_native_full_fallback(
+        &namespace, &catalog, mount_id, &space, &request, root,
+    ))
+    .await;
 
     mount.close().await.unwrap();
     host.close().await.unwrap();

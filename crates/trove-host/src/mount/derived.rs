@@ -5,21 +5,21 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     error::Error as _,
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     sync::{Arc, Mutex},
 };
 use trove_core::library::views::{
-    DirectoryKey, EntryIdentity, ViewCompiler, ViewEntry, ViewGeneration, ViewPlan,
-    ViewReadSnapshot, ViewTarget, presets::DATE_TYPE_VIEW,
+    DirectoryKey, EntryIdentity, ProviderViewSpec, RENDERER_VERSION, ViewCompiler, ViewEntry,
+    ViewGeneration, ViewPlan, ViewReadSnapshot, ViewTarget, presets::DATE_TYPE_VIEW,
 };
 use weft_core::{ConnectError, ErrorCode, service::Owner};
 use weft_mount_catalog::{
     CatalogError, CatalogResult, DerivedBinding, DerivedDirectory, DerivedEntry, DerivedFuture,
     DerivedInputVersion, DerivedMount, DerivedNamespace, DerivedPage, DerivedPlan, DerivedRefresh,
     DerivedSnapshot, DerivedTarget, EntryStamp, GenerationPublication, MAX_DERIVED_KEY_BYTES,
-    MAX_DERIVED_PAGE_BYTES, MAX_DERIVED_PLAN_BYTES, OccurrenceId,
+    MAX_DERIVED_PAGE_BYTES, MAX_DERIVED_PLAN_BYTES, OccurrenceId, compute_derived_plan_digest,
 };
 use weft_storage::{
     ItemReadSnapshot,
@@ -29,10 +29,14 @@ use weft_storage::{
 pub(super) mod pacing;
 pub(super) mod recent;
 mod refresh;
+pub(super) mod rule_switch;
 #[cfg(test)]
 mod tests;
 
+pub use rule_switch::with_runtime_providers;
+
 pub const FORMAT: u32 = 1;
+const RATED_VIEW_ID: &str = "trove:rated";
 const MAX_DIRECTORY_ENTRIES: u32 = 1_000_000;
 const MAX_CACHED_DIRECTORIES: usize = 16;
 #[cfg(not(test))]
@@ -550,13 +554,40 @@ impl PageCursor {
     }
 }
 
+/// Structured failure metadata captured when derived planning or materialization
+/// fails so `mount.rs` logs the exact view, generation, stage, and error string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DerivedFailureContext {
+    pub stage: &'static str,
+    pub generation_id: Option<String>,
+    pub view_name: Option<String>,
+    pub error: String,
+}
+
+pub(super) struct ActiveGenerationGuard<'a> {
+    namespace: &'a Namespace,
+    generation_id: String,
+}
+
+impl Drop for ActiveGenerationGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.namespace.active_generations.lock() {
+            active.remove(&self.generation_id);
+        }
+    }
+}
+
 /// The caller already owns this Owner. No Store, task, token or registry is opened.
 pub struct Namespace {
     owner: Arc<Owner>,
     authority: Option<Authority>,
     pacer: Option<Arc<pacing::RefreshPacer>>,
     pub(super) recent_changes: tokio::sync::Notify,
+    pub(super) rule_changes: tokio::sync::Notify,
     pending_pages: Mutex<PendingPages>,
+    active_generations: Mutex<BTreeSet<String>>,
+    last_failure: Mutex<Option<DerivedFailureContext>>,
+    known_runtime_provider_ids: Mutex<BTreeSet<String>>,
     #[cfg(test)]
     materializations: AtomicUsize,
 }
@@ -564,6 +595,7 @@ pub struct Namespace {
 struct PinnedViewReader<'a> {
     namespace: &'a Namespace,
     reads: ViewReadSnapshot,
+    _foreground_guard: Option<pacing::ForegroundRefreshGuard>,
 }
 
 impl Namespace {
@@ -590,7 +622,11 @@ impl Namespace {
             authority,
             pacer: None,
             recent_changes: tokio::sync::Notify::new(),
+            rule_changes: tokio::sync::Notify::new(),
             pending_pages: Mutex::default(),
+            active_generations: Mutex::default(),
+            last_failure: Mutex::default(),
+            known_runtime_provider_ids: Mutex::default(),
             #[cfg(test)]
             materializations: AtomicUsize::new(0),
         }
@@ -610,6 +646,74 @@ impl Namespace {
         if let Some(pacer) = &self.pacer {
             pacer.notify_immediate_flush();
         }
+    }
+
+    pub(super) fn notify_rule_change(&self) {
+        self.rule_changes.notify_one();
+    }
+
+    pub(super) fn track_active_generation(
+        &self,
+        generation_id: String,
+    ) -> ActiveGenerationGuard<'_> {
+        if let Ok(mut active) = self.active_generations.lock() {
+            active.insert(generation_id.clone());
+        }
+        ActiveGenerationGuard {
+            namespace: self,
+            generation_id,
+        }
+    }
+
+    pub(super) fn is_generation_active(&self, generation_id: &str) -> bool {
+        self.active_generations
+            .lock()
+            .is_ok_and(|active| active.contains(generation_id))
+    }
+
+    pub(super) fn record_failure(
+        &self,
+        stage: &'static str,
+        generation_id: Option<String>,
+        view_name: Option<String>,
+        error: &CatalogError,
+    ) {
+        if let Ok(mut last) = self.last_failure.lock() {
+            *last = Some(DerivedFailureContext {
+                stage,
+                generation_id,
+                view_name,
+                error: error.to_string(),
+            });
+        }
+    }
+
+    pub(crate) fn take_last_failure(&self) -> Option<DerivedFailureContext> {
+        self.last_failure
+            .lock()
+            .ok()
+            .and_then(|mut last| last.take())
+    }
+
+    pub(crate) fn record_runtime_providers(&self, providers: &[ProviderViewSpec]) {
+        if let Ok(mut known) = self.known_runtime_provider_ids.lock() {
+            for spec in providers {
+                known.insert(spec.id.clone());
+            }
+        }
+    }
+
+    pub(crate) fn merge_runtime_providers(
+        &self,
+        existing: &[ProviderViewSpec],
+        runtime: &[ProviderViewSpec],
+    ) -> Vec<ProviderViewSpec> {
+        let known = self
+            .known_runtime_provider_ids
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        rule_switch::merge_runtime_providers(existing, runtime, &known)
     }
 
     pub(super) fn manages_files(&self) -> bool {
@@ -637,24 +741,54 @@ impl Namespace {
         input: &DerivedInputVersion,
         snapshot: Option<&ItemReadSnapshot>,
     ) -> CatalogResult<DerivedPlan> {
-        let plan = decode_plan(encoded)?
-            .with_input_version(&input.space, &input.version)
-            .map_err(catalog_error)?;
-        let root: DirectoryKey = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES)?;
-        self.compiler(input, snapshot)
-            .views(&plan)
-            .map_err(catalog_error)?
-            .validate_directory(&plan.definition.identity, &root)
-            .await
-            .map_err(catalog_error)?;
-        let prepared = saved_plan(&plan, &root)?;
-        if prepared.digest != encoded.digest || prepared.root != encoded.root {
-            return Err(CatalogError::Conflict);
+        let result = async {
+            let plan = decode_plan(encoded)?
+                .with_input_version(&input.space, &input.version)
+                .map_err(catalog_error)?;
+            let root: DirectoryKey = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES)?;
+            self.compiler(input, snapshot)
+                .views(&plan)
+                .map_err(catalog_error)?
+                .validate_directory(&plan.definition.identity, &root)
+                .await
+                .map_err(catalog_error)?;
+            let prepared = saved_plan(&plan, &root)?;
+            if prepared.digest != encoded.digest || prepared.root != encoded.root {
+                return Err(CatalogError::Conflict);
+            }
+            Ok(prepared)
         }
-        Ok(prepared)
+        .await;
+        if let Err(error) = &result {
+            self.record_failure("prepare", None, plan_view_id(encoded), error);
+        }
+        result
     }
 
     async fn directory_page(
+        &self,
+        binding: &DerivedBinding,
+        directory: &DerivedDirectory,
+        after: &str,
+        limit: u32,
+        snapshot: Option<&ViewReadSnapshot>,
+    ) -> CatalogResult<DerivedPage> {
+        let _active = self.track_active_generation(binding.generation_id.clone());
+        let result = self
+            .directory_page_inner(binding, directory, after, limit, snapshot)
+            .await;
+        if let Err(error) = &result {
+            self.record_failure(
+                "page",
+                Some(binding.generation_id.clone()),
+                plan_view_id(&binding.plan),
+                error,
+            );
+        }
+        result
+    }
+
+    async fn directory_page_inner(
         &self,
         binding: &DerivedBinding,
         directory: &DerivedDirectory,
@@ -798,17 +932,97 @@ impl Namespace {
     }
 }
 
+/// Compute the peer-identical, input-version-independent `DerivedPlan::digest`
+/// binding format, boundary root, resolved definition hash, renderer version,
+/// and the order-independent set of runtime `ProviderViewSpec` rules.
+pub fn compute_view_plan_digest(plan: &ViewPlan, root: &DirectoryKey) -> CatalogResult<String> {
+    let root_dir = DerivedDirectory {
+        key: encode(root, MAX_DERIVED_KEY_BYTES)?,
+    };
+    let renderer_version = format!("trove-views-v{RENDERER_VERSION}");
+    let serialized_providers: Vec<(String, Vec<u8>)> = plan
+        .definition
+        .providers
+        .iter()
+        .map(|spec| {
+            let bytes = serde_json::to_vec(spec).map_err(|_| CatalogError::Invalid)?;
+            Ok((spec.id.clone(), bytes))
+        })
+        .collect::<CatalogResult<_>>()?;
+    let components: Vec<(&str, &[u8])> = serialized_providers
+        .iter()
+        .map(|(id, bytes)| (id.as_str(), bytes.as_slice()))
+        .collect();
+    compute_derived_plan_digest(
+        FORMAT,
+        &root_dir,
+        plan.generation.plan.as_bytes(),
+        &renderer_version,
+        &components,
+    )
+}
+
+fn is_rated_view_id(view_id: &str) -> bool {
+    view_id == RATED_VIEW_ID || view_id.ends_with(":rated") || view_id.contains(":rated:")
+}
+
+pub(super) fn is_partitioned_plan(encoded: &DerivedPlan) -> bool {
+    if encoded.format != FORMAT {
+        return false;
+    }
+    let Ok(plan) = decode_plan(encoded) else {
+        return false;
+    };
+    let Ok(root) = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES) else {
+        return false;
+    };
+    plan.is_partitioned(&root)
+}
+
+/// Strictly prioritize lightweight/high-frequency views (`rated`, `date-type`,
+/// `native`) ahead of heavy background views (`imported-file`, `_objects`).
+pub(super) fn view_refresh_priority(encoded: &DerivedPlan) -> pacing::ViewRefreshPriority {
+    if encoded.format != FORMAT {
+        return pacing::ViewRefreshPriority::Background;
+    }
+    let Ok(plan) = decode_plan(encoded) else {
+        return pacing::ViewRefreshPriority::Background;
+    };
+    let Ok(root) = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES) else {
+        return pacing::ViewRefreshPriority::Background;
+    };
+    if plan.is_partitioned(&root) || is_rated_view_id(&plan.definition.identity.id) {
+        pacing::ViewRefreshPriority::Foreground
+    } else {
+        pacing::ViewRefreshPriority::Background
+    }
+}
+
+pub(super) fn plan_view_id(encoded: &DerivedPlan) -> Option<String> {
+    if encoded.format == recent::FORMAT {
+        return Some(recent::NAME.to_owned());
+    }
+    if encoded.format != FORMAT {
+        return None;
+    }
+    serde_json::from_slice::<ViewPlan>(&encoded.bytes)
+        .ok()
+        .map(|plan| plan.definition.identity.id)
+}
+
 /// Encode the exact compiled definition, including all QueryRef expansions.
 /// `root` may select an affected child group; its key stays stable across inputs.
 pub fn saved_plan(plan: &ViewPlan, root: &DirectoryKey) -> CatalogResult<DerivedPlan> {
     plan.node(root).map_err(catalog_error)?;
+    let root_dir = DerivedDirectory {
+        key: encode(root, MAX_DERIVED_KEY_BYTES)?,
+    };
+    let digest = compute_view_plan_digest(plan, root)?;
     let encoded = DerivedPlan {
         format: FORMAT,
         bytes: encode(plan, MAX_DERIVED_PLAN_BYTES)?,
-        digest: plan.generation.plan.clone(),
-        root: DerivedDirectory {
-            key: encode(root, MAX_DERIVED_KEY_BYTES)?,
-        },
+        digest,
+        root: root_dir,
     };
     decode_plan(&encoded)?;
     Ok(encoded)
@@ -816,20 +1030,11 @@ pub fn saved_plan(plan: &ViewPlan, root: &DirectoryKey) -> CatalogResult<Derived
 
 impl DerivedNamespace for Namespace {
     fn live_directories(&self, encoded: &DerivedPlan) -> bool {
-        self.foreground_refresh(encoded)
+        is_partitioned_plan(encoded)
     }
 
     fn foreground_refresh(&self, encoded: &DerivedPlan) -> bool {
-        if encoded.format != FORMAT {
-            return false;
-        }
-        let Ok(plan) = decode_plan(encoded) else {
-            return false;
-        };
-        let Ok(root) = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES) else {
-            return false;
-        };
-        plan.is_partitioned(&root)
+        view_refresh_priority(encoded) == pacing::ViewRefreshPriority::Foreground
     }
 
     fn pin<'a>(
@@ -838,12 +1043,19 @@ impl DerivedNamespace for Namespace {
         space: &'a ItemSpaceKey,
     ) -> DerivedFuture<'a, Option<DerivedSnapshot<'a>>> {
         Box::pin(async move {
-            if !self.foreground_refresh(encoded) {
+            if encoded.format != FORMAT {
                 return Ok(None);
             }
+            let priority = view_refresh_priority(encoded);
             if let Some(pacer) = &self.pacer {
-                pacer.wait_before_pin(&encoded.digest, space).await;
+                pacer
+                    .wait_before_pin(&encoded.digest, priority, space)
+                    .await;
             }
+            if priority != pacing::ViewRefreshPriority::Foreground {
+                return Ok(None);
+            }
+            let foreground_guard = self.pacer.as_ref().map(|pacer| pacer.enter_foreground());
             let key = space.clone();
             let reads = self
                 .owner
@@ -858,6 +1070,7 @@ impl DerivedNamespace for Namespace {
                 reader: Box::new(PinnedViewReader {
                     namespace: self,
                     reads: ViewReadSnapshot::new(reads),
+                    _foreground_guard: foreground_guard,
                 }),
             }))
         })
@@ -1117,11 +1330,12 @@ fn decode_plan(encoded: &DerivedPlan) -> CatalogResult<ViewPlan> {
         },
     )
     .map_err(catalog_error)?;
-    if encoded.digest != plan.generation.plan {
-        return Err(CatalogError::Conflict);
-    }
     let root: DirectoryKey = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES)?;
     plan.node(&root).map_err(catalog_error)?;
+    let expected_digest = compute_view_plan_digest(&plan, &root)?;
+    if encoded.digest != expected_digest {
+        return Err(CatalogError::Conflict);
+    }
     Ok(plan)
 }
 

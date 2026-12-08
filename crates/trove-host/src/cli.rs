@@ -580,6 +580,7 @@ async fn run(
     };
     #[cfg(target_os = "macos")]
     let mut metadata_session = None;
+    let mut signal_shutdown = false;
     let result = async {
         host.files().logging().install_global().map_err(|error| weft_file_host::Error::LoggingInit(Arc::new(error)))?;
         match args.command {
@@ -634,12 +635,18 @@ async fn run(
                             else { host.open_mount(options.config(volume)).await }
                         } => result?,
                         error = host.wait_file_services_failure() => return Err(error),
-                        _ = signals.wait() => return Ok(()),
+                        _ = signals.wait() => {
+                            signal_shutdown = true;
+                            return Ok(());
+                        }
                     };
                     tokio::select! {
                         result = views::publish(&host, &mounted, &options.workspace_id, &views, progress.as_ref()) => result?,
                         result = host.wait_mount_stopped() => return result,
-                        _ = signals.wait() => return Ok(()),
+                        _ = signals.wait() => {
+                            signal_shutdown = true;
+                            return Ok(());
+                        }
                     }
                     Some(mounted)
                 } else { None };
@@ -670,7 +677,10 @@ async fn run(
                 weft_host::announce(status).map_err(Error::from)?;
                 tokio::select! {
                     result = host.wait_stopped() => result,
-                    _ = signals.wait() => Ok(()),
+                    _ = signals.wait() => {
+                        signal_shutdown = true;
+                        Ok(())
+                    }
                 }
             }
         }
@@ -685,7 +695,23 @@ async fn run(
         Some(session) => Error::combine(result, session.close().await.map_err(Error::from)),
         None => result,
     };
-    Error::combine(result, host.close().await)
+    finalize_shutdown(result, host.close().await, signal_shutdown)
+}
+
+/// Treat `Error::MountCancelled` during an operator-initiated signal shutdown
+/// (`SIGTERM`/`SIGINT`) as a clean exit (`0`) so macOS LaunchAgents configured
+/// with `KeepAlive: { SuccessfulExit: False }` do not respawn on graceful stop.
+fn finalize_shutdown(
+    run_result: Result<()>,
+    close_result: Result<()>,
+    signal_shutdown: bool,
+) -> Result<()> {
+    let close_result = match close_result {
+        #[cfg(target_os = "macos")]
+        Err(Error::MountCancelled) if signal_shutdown => Ok(()),
+        other => other,
+    };
+    Error::combine(run_result, close_result)
 }
 
 #[cfg(test)]
@@ -1036,5 +1062,27 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn signal_shutdown_treats_mount_cancelled_as_clean_exit_for_launchd_keepalive() {
+        assert!(finalize_shutdown(Ok(()), Err(Error::MountCancelled), true).is_ok());
+        assert!(matches!(
+            finalize_shutdown(Ok(()), Err(Error::MountCancelled), false),
+            Err(Error::MountCancelled)
+        ));
+        assert!(matches!(
+            finalize_shutdown(Ok(()), Err(Error::Invalid("close failed")), true),
+            Err(Error::Invalid("close failed"))
+        ));
+        assert!(matches!(
+            finalize_shutdown(
+                Err(Error::Invalid("run failed")),
+                Err(Error::MountCancelled),
+                true
+            ),
+            Err(Error::Invalid("run failed"))
+        ));
     }
 }

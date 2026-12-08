@@ -15,6 +15,8 @@ use weft_mount_catalog::{
 };
 
 const RATED_VIEW_ID: &str = "trove:rated";
+const DATE_TYPE_VIEW_ID: &str = "trove:date_type";
+const NATIVE_VIEW_ID: &str = "trove:native";
 const OBJECTS_VIEW_ID: &str = "trove:objects";
 
 fn is_rated_view(name: &str, view_id: Option<&str>) -> bool {
@@ -24,20 +26,30 @@ fn is_rated_view(name: &str, view_id: Option<&str>) -> bool {
         })
 }
 
+fn is_foreground_partitioned_view(name: &str, view_id: Option<&str>) -> bool {
+    name.eq_ignore_ascii_case("date-type")
+        || name.eq_ignore_ascii_case("native")
+        || matches!(view_id, Some(DATE_TYPE_VIEW_ID | NATIVE_VIEW_ID))
+}
+
 fn is_objects_view(name: &str, view_id: Option<&str>) -> bool {
     name == "_objects" || view_id == Some(OBJECTS_VIEW_ID)
 }
 
 /// Rank saved views for initial publication and mount startup:
-/// lightweight `rated` views publish first so rated media becomes visible promptly,
-/// ordinary views preserve their configured order, and heavy `_objects` views publish last.
+/// 0: lightweight `rated` views publish first,
+/// 1: high-frequency partitioned views (`date-type`, `native`) publish ahead of heavy views,
+/// 2: `imported-file` and custom background views,
+/// 3: heaviest `_objects` view publishes last.
 fn publication_priority(name: &str, view_id: Option<&str>) -> u8 {
     if is_rated_view(name, view_id) {
         0
-    } else if is_objects_view(name, view_id) {
-        2
-    } else {
+    } else if is_foreground_partitioned_view(name, view_id) {
         1
+    } else if is_objects_view(name, view_id) {
+        3
+    } else {
+        2
     }
 }
 
@@ -185,6 +197,10 @@ pub(super) async fn publish(
     }
     let files = host.files();
     let library = Library::local(files.owner(), workspace_id);
+    // Clean up any orphaned `phase='preparing'` generations left behind by an
+    // earlier crash or failed candidate before classifying boundaries.
+    let _ = host.cleanup_orphan_view_preparations().await?;
+    let runtime_providers = host.management().provider_views().await;
     let catalog = CatalogStore::open(&files.platform())
         .await
         .map_err(weft_file_host::Error::from)?;
@@ -195,8 +211,9 @@ pub(super) async fn publish(
         .await
         .map_err(weft_file_host::Error::from)?;
 
-    // Resolve saved view identities up front so lightweight `rated` views always
-    // publish before heavier views (`date-type`, `native`, `imported-file`, `_objects`).
+    // Resolve saved view identities up front so foreground views (`rated`,
+    // `date-type`, `native`) always publish ahead of heavy views
+    // (`imported-file`, `_objects`).
     let mut view_ids = Vec::with_capacity(selections.len());
     for selection in selections {
         let saved = library.saved_views().get(selection.item_id.clone()).await?;
@@ -221,20 +238,20 @@ pub(super) async fn publish(
                 },
             })?;
         }
-        let plan = library
+        let saved_plan_raw = library
             .saved_views()
             .open(selection.item_id.clone())
             .await?;
-        let mut directory = plan.root.clone();
+        let mut directory = saved_plan_raw.root.clone();
         for name in &selection.path {
             let result = library
                 .saved_views()
                 .lookup(
                     selection.item_id.clone(),
                     ViewLookupRequest {
-                        view: plan.definition.identity.clone(),
+                        view: saved_plan_raw.definition.identity.clone(),
                         directory,
-                        generation: plan.generation.clone(),
+                        generation: saved_plan_raw.generation.clone(),
                         name: name.clone(),
                     },
                 )
@@ -247,6 +264,28 @@ pub(super) async fn publish(
             };
             directory = key;
         }
+        // Overlay runtime plugin manifests without writing anything to CRDT.
+        let plan = if runtime_providers.is_empty() {
+            saved_plan_raw
+        } else {
+            let mut merged: std::collections::BTreeMap<String, _> = saved_plan_raw
+                .definition
+                .providers
+                .iter()
+                .map(|spec| (spec.id.clone(), spec.clone()))
+                .collect();
+            for spec in &runtime_providers {
+                merged.insert(spec.id.clone(), spec.clone());
+            }
+            let merged_vec: Vec<_> = merged.into_values().collect();
+            let candidate = derived::with_runtime_providers(&saved_plan_raw, &merged_vec)
+                .map_err(weft_file_host::Error::from)?;
+            if candidate.node(&directory).is_ok() {
+                candidate
+            } else {
+                saved_plan_raw
+            }
+        };
         let encoded =
             derived::saved_plan(&plan, &directory).map_err(weft_file_host::Error::from)?;
         let boundary_id = host
@@ -259,6 +298,12 @@ pub(super) async fn publish(
                 &selection.item_id,
             ))
             .await?;
+        let desired_mount = weft_mount_catalog::DerivedMount {
+            boundary_id: boundary_id.clone(),
+            parent,
+            name: selection.name.clone(),
+            plan: encoded.clone(),
+        };
         let action_label = match classify_boundary(
             &generations,
             &boundary_id,
@@ -270,39 +315,47 @@ pub(super) async fn publish(
             BoundaryAction::HotSwap {
                 current_generation_id,
             } => {
-                let existing = catalog
-                    .applied_lookup(mount_id, parent, &selection.name)
+                if !catalog
+                    .derived_rule_switch_needed(mount_id, &desired_mount)
                     .await
-                    .map_err(weft_file_host::Error::from)?;
-                let Some(entry) =
-                    existing.filter(|entry| entry.canonical_item_id == current_generation_id)
-                else {
-                    return Err(Error::Invalid(
-                        "--view differs from its existing mount boundary",
-                    ));
-                };
-                let operation_id = host
-                    .management()
-                    .store
-                    .reserve_named_uuid(swap_operation_key(
-                        mount_id,
+                    .map_err(weft_file_host::Error::from)?
+                {
+                    "keep_current"
+                } else {
+                    let existing = catalog
+                        .applied_lookup(mount_id, parent, &selection.name)
+                        .await
+                        .map_err(weft_file_host::Error::from)?;
+                    let Some(entry) =
+                        existing.filter(|entry| entry.canonical_item_id == current_generation_id)
+                    else {
+                        return Err(Error::Invalid(
+                            "--view differs from its existing mount boundary",
+                        ));
+                    };
+                    let operation_id = host
+                        .management()
+                        .store
+                        .reserve_named_uuid(swap_operation_key(
+                            mount_id,
+                            parent,
+                            &boundary_id,
+                            &current_generation_id,
+                            &encoded.digest,
+                        ))
+                        .await?;
+                    host.publish_view(derived::Publication {
+                        operation_id,
+                        boundary_id,
                         parent,
-                        &boundary_id,
-                        &current_generation_id,
-                        &encoded.digest,
-                    ))
+                        name: selection.name.clone(),
+                        plan,
+                        directory,
+                        expected: Some(entry.stamp()),
+                    })
                     .await?;
-                host.publish_view(derived::Publication {
-                    operation_id,
-                    boundary_id,
-                    parent,
-                    name: selection.name.clone(),
-                    plan,
-                    directory,
-                    expected: Some(entry.stamp()),
-                })
-                .await?;
-                "hot_swap"
+                    "hot_swap"
+                }
             }
             BoundaryAction::InitialPublish => {
                 host.publish_view(derived::Publication {

@@ -47,6 +47,19 @@ async fn publish(
         }
         .into(),
     };
+    let metadata = PublicationMetadata::from_file("fixture", name, name, &file, None);
+    let file_ext_key = trove_core::library::catalog::identity::file_external_id(
+        &metadata.member_external_id("fixture").unwrap(),
+        metadata.variant_key(),
+    )
+    .unwrap()
+    .key()
+    .unwrap();
+    let mut file_properties = trove_core::library::ItemProperties::default();
+    file_properties.insert(
+        trove_core::library::catalog::EXTERNAL_ID_PROPERTY.into(),
+        file_ext_key.into(),
+    );
     let item_id = library
         .apply(
             id(),
@@ -54,9 +67,12 @@ async fn publish(
             vec![ItemMutation::Create {
                 temp_id: "body".into(),
                 kind: ItemContentKind::File,
-                types: vec![],
+                types: vec![
+                    trove_core::library::catalog::CATALOG_TYPE.into(),
+                    trove_core::library::catalog::FILE_TYPE.into(),
+                ],
                 title: name.into(),
-                properties: Default::default(),
+                properties: file_properties,
                 file: Some(file.clone()),
             }],
         )
@@ -65,7 +81,6 @@ async fn publish(
         .created_items
         .remove("body")
         .unwrap();
-    let metadata = PublicationMetadata::from_file("fixture", name, name, &file, None);
     library
         .catalog()
         .project_metadata(
@@ -777,12 +792,31 @@ async fn retained_day() {
         },
     });
     let metadata = PublicationMetadata::parse(&serde_json::to_vec(&public).unwrap()).unwrap();
+    let member2 = library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "body2".into(),
+                kind: ItemContentKind::File,
+                types: vec![trove_core::library::catalog::FILE_TYPE.into()],
+                title: "new member.mp4".into(),
+                properties: Default::default(),
+                file: restored_file.file.clone(),
+            }],
+        )
+        .await
+        .unwrap()
+        .created_items
+        .remove("body2")
+        .unwrap();
+    let _ = member;
     library
         .catalog()
         .project_metadata(
             "fixture",
             PublishedFile {
-                item_id: &member,
+                item_id: &member2,
                 file: restored_file.file.as_ref(),
                 first_published_at_ms: Some(JULY_02 + 2 * DAY_MS),
                 ..Default::default()

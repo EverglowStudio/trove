@@ -259,7 +259,7 @@ async fn assert_publication_and_config_batches(
         .storage(move |store| {
             Box::pin(async move {
                 assert_eq!(through.change_head - after.change_head, 3);
-                for (items, edges) in [(1, 1), (3, 5), (0, 0)] {
+                for (items, edges) in [(1, 1), (3, 4), (0, 0)] {
                     let end = after.change_head + 1;
                     let page = store
                         .item_change_summary_page_through(&space, &after, &through, end)

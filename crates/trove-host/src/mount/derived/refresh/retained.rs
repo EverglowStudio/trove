@@ -2,8 +2,9 @@
 //! retained Work is updated without moving between partitions.
 use super::*;
 use trove_core::library::catalog::{
-    ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHORED_RELATION, CATALOG_TYPE, IN_COLLECTION_RELATION,
-    LOCATED_AT_RELATION, WORK_ARTIFACT_RELATION, WORK_TYPE, facts::SOURCE_PROVIDER,
+    ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHORED_RELATION, CATALOG_TYPE, FILE_TYPE,
+    IN_COLLECTION_RELATION, LOCATED_AT_RELATION, WORK_ARTIFACT_RELATION, WORK_TYPE,
+    facts::SOURCE_PROVIDER,
 };
 use weft_storage::{
     items::publication::{publication_edges_from, publication_edges_to, publication_item},
@@ -14,6 +15,8 @@ pub(super) struct MemberChanges {
     members: BTreeSet<String>,
     owners: BTreeSet<String>,
     existing_works: BTreeSet<String>,
+    claimed_files: BTreeSet<String>,
+    created_item_ids: BTreeSet<String>,
 }
 
 pub(super) struct NativeAddedChanges {
@@ -24,6 +27,8 @@ pub(super) struct NativeAddedChanges {
 
 pub(super) struct NativePublicationChanges {
     existing_works: BTreeSet<String>,
+    claimed_files: BTreeSet<String>,
+    created_item_ids: BTreeSet<String>,
     works: BTreeSet<String>,
     unresolved_artifacts: BTreeSet<String>,
     created_candidates: BTreeSet<String>,
@@ -67,6 +72,8 @@ pub(super) fn visibility_changes(
         members,
         owners: touched,
         existing_works: BTreeSet::new(),
+        claimed_files: BTreeSet::new(),
+        created_item_ids: BTreeSet::new(),
     })
 }
 
@@ -74,23 +81,21 @@ pub(super) fn publication_changes(
     footprint: &ViewFootprint,
     summary: &ItemChangeSummary,
 ) -> Option<MemberChanges> {
-    if summary.existing_edges_changed {
+    if summary.existing_edges_changed || summary.files_changed {
         return None;
     }
-    let existing_works: BTreeSet<_> = summary
-        .touched_item_ids
-        .difference(&summary.created_item_ids)
-        .cloned()
-        .collect();
-    if !existing_works.is_disjoint(&summary.membership_item_ids) {
-        return None;
-    }
-    let mut owners = existing_works.clone();
+    let mut added_bound_files = BTreeSet::new();
+    let mut owners = BTreeSet::new();
     let mut members = BTreeSet::new();
     for edge in &summary.added_edges {
         let artifact = match edge.relation.as_str() {
             WORK_ARTIFACT_RELATION => &edge.child,
-            ARTIFACT_FILE_RELATION => &edge.parent,
+            ARTIFACT_FILE_RELATION => {
+                if summary.created_item_ids.contains(&edge.parent) {
+                    added_bound_files.insert(edge.child.clone());
+                }
+                &edge.parent
+            }
             AUTHORED_RELATION => {
                 owners.insert(edge.child.clone());
                 continue;
@@ -103,13 +108,29 @@ pub(super) fn publication_changes(
         }
         members.insert(artifact.clone());
     }
-    if owners.is_empty() || members.is_empty() {
+    let existing: BTreeSet<_> = summary
+        .touched_item_ids
+        .difference(&summary.created_item_ids)
+        .cloned()
+        .collect();
+    let claimed_files: BTreeSet<_> = existing.intersection(&added_bound_files).cloned().collect();
+    let existing_works: BTreeSet<_> = existing.difference(&claimed_files).cloned().collect();
+    if !existing_works.is_disjoint(&summary.membership_item_ids) {
+        return None;
+    }
+    if !claimed_files.is_disjoint(&summary.title_item_ids) {
+        return None;
+    }
+    owners.extend(existing_works.iter().cloned());
+    if (owners.is_empty() && claimed_files.is_empty()) || members.is_empty() {
         return None;
     }
     Some(MemberChanges {
         members,
         owners,
         existing_works,
+        claimed_files,
+        created_item_ids: summary.created_item_ids.clone(),
     })
 }
 
@@ -135,8 +156,13 @@ async fn read_at(
     if ItemReadVersion::from(&state) != *version {
         return Err(ItemError::StaleVersion);
     }
-    for id in changes.existing_works {
-        if !exclusive_work(tx, space, &id).await? {
+    for id in &changes.existing_works {
+        if !exclusive_work(tx, space, id).await? {
+            return Ok(None);
+        }
+    }
+    for id in &changes.claimed_files {
+        if !exclusive_claimed_file(tx, space, id, &changes.created_item_ids).await? {
             return Ok(None);
         }
     }
@@ -274,15 +300,8 @@ pub(super) fn native_publication_changes(
     {
         return None;
     }
-    let existing_works: BTreeSet<_> = summary
-        .touched_item_ids
-        .difference(&summary.created_item_ids)
-        .cloned()
-        .collect();
-    if existing_works.is_empty() || !existing_works.is_disjoint(&summary.membership_item_ids) {
-        return None;
-    }
-    let mut works = existing_works.clone();
+    let mut added_bound_files = BTreeSet::new();
+    let mut works = BTreeSet::new();
     let mut unresolved_artifacts = BTreeSet::new();
     for edge in &summary.added_edges {
         match edge.relation.as_str() {
@@ -292,13 +311,35 @@ pub(super) fn native_publication_changes(
             AUTHORED_RELATION | IN_COLLECTION_RELATION => {
                 works.insert(edge.child.clone());
             }
-            ARTIFACT_FILE_RELATION | LOCATED_AT_RELATION => {
+            ARTIFACT_FILE_RELATION => {
+                if summary.created_item_ids.contains(&edge.parent) {
+                    added_bound_files.insert(edge.child.clone());
+                }
+                unresolved_artifacts.insert(edge.parent.clone());
+            }
+            LOCATED_AT_RELATION => {
                 unresolved_artifacts.insert(edge.parent.clone());
             }
             relation if !footprint.relations.contains(relation) => continue,
             _ => return None,
         }
     }
+    let existing: BTreeSet<_> = summary
+        .touched_item_ids
+        .difference(&summary.created_item_ids)
+        .cloned()
+        .collect();
+    let claimed_files: BTreeSet<_> = existing.intersection(&added_bound_files).cloned().collect();
+    let existing_works: BTreeSet<_> = existing.difference(&claimed_files).cloned().collect();
+    if (existing_works.is_empty() && claimed_files.is_empty())
+        || !existing_works.is_disjoint(&summary.membership_item_ids)
+    {
+        return None;
+    }
+    if !claimed_files.is_disjoint(&summary.title_item_ids) {
+        return None;
+    }
+    works.extend(existing_works.iter().cloned());
     let created_candidates = if summary.touched_types.contains(WORK_TYPE) {
         summary
             .created_item_ids
@@ -311,6 +352,8 @@ pub(super) fn native_publication_changes(
     };
     Some(NativePublicationChanges {
         existing_works,
+        claimed_files,
+        created_item_ids: summary.created_item_ids.clone(),
         works,
         unresolved_artifacts,
         created_candidates,
@@ -374,6 +417,11 @@ async fn read_native_publication_works_at(
     }
     for id in &changes.existing_works {
         if !exclusive_native_work(tx, space, id).await? {
+            return Ok(None);
+        }
+    }
+    for id in &changes.claimed_files {
+        if !exclusive_claimed_file(tx, space, id, &changes.created_item_ids).await? {
             return Ok(None);
         }
     }
@@ -529,6 +577,81 @@ async fn exclusive_native_work(
             .is_empty()
         {
             return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Prove that an existing `File` item modified during `project_metadata` (adding
+/// `trove:catalog`/`trove:file` types and its claim key) was previously unbound
+/// and is only referenced by Artifacts created in the very same commit.
+async fn exclusive_claimed_file(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    id: &str,
+    created_item_ids: &BTreeSet<String>,
+) -> ItemResult<bool> {
+    let Some(item) = publication_item(tx, space, id).await? else {
+        return Ok(false);
+    };
+    if item.summary.kind != ItemContentKind::File
+        || item
+            .summary
+            .types
+            .iter()
+            .any(|kind| !matches!(kind.as_str(), CATALOG_TYPE | FILE_TYPE))
+    {
+        return Ok(false);
+    }
+    for relation in [
+        WORK_ARTIFACT_RELATION,
+        ARTIFACT_FILE_RELATION,
+        LOCATED_AT_RELATION,
+        AUTHORED_RELATION,
+        IN_COLLECTION_RELATION,
+    ] {
+        if !publication_edges_from(tx, space, id, relation, None, 1)
+            .await?
+            .is_empty()
+        {
+            return Ok(false);
+        }
+    }
+    for relation in [WORK_ARTIFACT_RELATION, LOCATED_AT_RELATION] {
+        if !publication_edges_to(tx, space, id, relation, None, 1)
+            .await?
+            .is_empty()
+        {
+            return Ok(false);
+        }
+    }
+    let mut after = None;
+    let mut edges_read = 0usize;
+    loop {
+        let limit = MAX_ITEM_PAGE.min((MAX_CHANGE_SUMMARY_IDS + 1 - edges_read) as u32);
+        let page = publication_edges_to(
+            tx,
+            space,
+            id,
+            ARTIFACT_FILE_RELATION,
+            after.as_deref(),
+            limit,
+        )
+        .await?;
+        edges_read += page.len();
+        if edges_read > MAX_CHANGE_SUMMARY_IDS {
+            return Ok(false);
+        }
+        after = page.last().map(|edge| edge.id.clone());
+        let more = page.len() == limit as usize;
+        if page
+            .iter()
+            .any(|edge| !created_item_ids.contains(&edge.parent))
+        {
+            return Ok(false);
+        }
+        if !more {
+            break;
         }
     }
     Ok(true)

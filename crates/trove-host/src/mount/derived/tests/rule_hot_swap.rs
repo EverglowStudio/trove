@@ -538,3 +538,484 @@ async fn exercise_rule_hot_swap() {
     mount.close().await.unwrap();
     host.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_manifest_rule_hot_switch_updates_native_and_date_type_with_zero_crdt_writes_cow_reuse_and_failure_isolation()
+ {
+    Box::pin(exercise_runtime_manifest_rule_hot_switch()).await;
+}
+
+async fn exercise_runtime_manifest_rule_hot_switch() {
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let host = crate::TroveHost::initialize(mount_tests::library(&tmp.path().join("library")))
+        .await
+        .unwrap();
+    let config = mount_tests::config(&host, tmp.path().join("unused")).await;
+    let owner = host.files().owner();
+    let library = Library::local(owner.clone(), &config.workspace_id);
+    library.catalog().initialize().await.unwrap();
+    library.saved_views().initialize().await.unwrap();
+
+    // Seed one media item under provider `alpha` and one under provider `beta`.
+    for (prov, creator, work_key, work_title, media_key, fname, bytes) in [
+        (
+            "alpha",
+            "Creator Alpha",
+            "alpha-w1",
+            "Alpha Work",
+            "alpha-m1",
+            "alpha.mp4",
+            PAYLOAD,
+        ),
+        (
+            "beta",
+            "Creator Beta",
+            "beta-w1",
+            "Beta Work",
+            "beta-m1",
+            "beta.mp4",
+            b"beta-video-payload-v1".as_slice(),
+        ),
+    ] {
+        let input = tmp.path().join(fname);
+        std::fs::write(&input, bytes).unwrap();
+        let manifest = owner.files().unwrap().import_file(&input).await.unwrap();
+        let file_meta = ItemFile {
+            hash: manifest.hash,
+            size: manifest.size,
+            media_type: "video/mp4".into(),
+        };
+        let file_id = library
+            .apply(
+                id(),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: "file".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![],
+                    title: fname.into(),
+                    properties: Default::default(),
+                    file: Some(file_meta.clone()),
+                }],
+            )
+            .await
+            .unwrap()
+            .created_items["file"]
+            .clone();
+        let payload = serde_json::json!({
+            "author": {
+                "external_id": { "namespace": prov, "value": format!("{prov}-c1") },
+                "title": creator,
+                "role": "creator"
+            },
+            "work": {
+                "external_id": { "namespace": prov, "value": work_key },
+                "title": work_title
+            },
+            "media": {
+                "external_id": { "namespace": prov, "value": media_key },
+                "name": fname,
+                "kind": "video"
+            }
+        });
+        let facts = PublicationMetadata::parse(&serde_json::to_vec(&payload).unwrap()).unwrap();
+        library
+            .catalog()
+            .project_metadata(
+                prov,
+                PublishedFile {
+                    item_id: &file_id,
+                    file: Some(&file_meta),
+                    first_published_at_ms: Some(JULY_01),
+                    ..Default::default()
+                },
+                &facts,
+            )
+            .await
+            .unwrap();
+    }
+
+    let make_spec = |prov: &str, label: &str, code: &str| ProviderViewSpec {
+        id: prov.into(),
+        label: label.into(),
+        short_code: Some(code.into()),
+        layout: NativeViewLayout::CreatorWorks,
+        creator_role: None,
+        group_as_work_in_date_type: false,
+        date_keep_videos_flat: false,
+        date_source_label: Some(DateSourceLabel {
+            code: Some(code.into()),
+            max_chars: 48,
+            separator: None,
+        }),
+        date_creator_split_at: None,
+    };
+
+    // Saved view items in CRDT carry ZERO provider-specific rules (`providers = []`).
+    let saved = library.saved_views();
+    let date_base_def = presets::date_type();
+    let native_base_def = presets::native();
+    let registry = presets::registry().unwrap();
+    let date_view_id = saved
+        .create(
+            id(),
+            None,
+            date_base_def.clone(),
+            registry.compile(&date_base_def.query).unwrap(),
+            true,
+        )
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+    let native_view_id = saved
+        .create(
+            id(),
+            None,
+            native_base_def.clone(),
+            registry.compile(&native_base_def.query).unwrap(),
+            true,
+        )
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+
+    let runtime_v1 = vec![
+        make_spec("alpha", "Alpha", "a1"),
+        make_spec("beta", "Beta", "b1"),
+    ];
+    let runtime_v1_reordered = vec![
+        make_spec("beta", "Beta", "b1"),
+        make_spec("alpha", "Alpha", "a1"),
+    ];
+
+    let date_plan_v1 = with_runtime_providers(
+        &saved.open(date_view_id.clone()).await.unwrap(),
+        &runtime_v1,
+    )
+    .unwrap();
+    let date_plan_v1_reordered = with_runtime_providers(
+        &saved.open(date_view_id).await.unwrap(),
+        &runtime_v1_reordered,
+    )
+    .unwrap();
+    let native_plan_v1 =
+        with_runtime_providers(&saved.open(native_view_id).await.unwrap(), &runtime_v1).unwrap();
+
+    // Digest determinism: peer-identical across provider ordering and change_head advances.
+    let digest_a = compute_view_plan_digest(&date_plan_v1, &date_plan_v1.root).unwrap();
+    let digest_b =
+        compute_view_plan_digest(&date_plan_v1_reordered, &date_plan_v1_reordered.root).unwrap();
+    assert_eq!(digest_a, digest_b);
+    let rebound_higher_head = date_plan_v1
+        .with_input_version(
+            &date_plan_v1.root.library,
+            &ItemReadVersion {
+                epoch: date_plan_v1.generation.epoch.clone(),
+                change_head: date_plan_v1.generation.change_head + 99,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        digest_a,
+        compute_view_plan_digest(&rebound_higher_head, &rebound_higher_head.root).unwrap()
+    );
+
+    let namespace = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
+    namespace.record_runtime_providers(&runtime_v1);
+    let mut options = config.options();
+    options.derived_namespace = Some(namespace.clone());
+    let mount = host.files().initialize_mount(options).await.unwrap();
+    let catalog = CatalogStore::open(&host.files().platform())
+        .await
+        .unwrap()
+        .with_derived_namespace(Some(namespace.clone()));
+    let mount_id = &config.mount_id;
+
+    let date_boundary_id = id();
+    let native_boundary_id = id();
+    let date_req_v1 = DerivedMount {
+        boundary_id: date_boundary_id.clone(),
+        parent: OccurrenceId::ROOT,
+        name: "date-type".into(),
+        plan: saved_plan(&date_plan_v1, &date_plan_v1.root).unwrap(),
+    };
+    let native_req_v1 = DerivedMount {
+        boundary_id: native_boundary_id.clone(),
+        parent: OccurrenceId::ROOT,
+        name: "native".into(),
+        plan: saved_plan(&native_plan_v1, &native_plan_v1.root).unwrap(),
+    };
+    let date_root_v1 = generation::install_generation(
+        &catalog,
+        mount.prepare_derived(date_req_v1.clone()).await.unwrap(),
+        None,
+    )
+    .await;
+    let native_root_v1 = generation::install_generation(
+        &catalog,
+        mount.prepare_derived(native_req_v1.clone()).await.unwrap(),
+        None,
+    )
+    .await;
+
+    let info = mount
+        .bootstrap(wire::BootstrapRequest {
+            mount_id: mount_id.clone(),
+            process: weft_file_host::mount::extension_process_identity(std::process::id(), id())
+                .unwrap(),
+        })
+        .await
+        .unwrap();
+    let session = info.session.clone();
+
+    // Open a file handle on v1 (`a1.*`) BEFORE the runtime rule hot-switch.
+    let v1_chain = lookup_chain(
+        &mount,
+        &session,
+        &info.root,
+        &["date-type", "2026-07-01", "video"],
+    )
+    .await;
+    let old_name = "a1.Creator Alpha Alpha Work.mp4";
+    let new_name = "a2.Creator Alpha Alpha Work.mp4";
+    assert!(
+        list_names(&mount, &session, v1_chain.last().unwrap())
+            .await
+            .contains(&old_name.to_owned())
+    );
+    let old_file = mount
+        .lookup(wire::LookupRequest {
+            target: target(&session, v1_chain.last().unwrap()),
+            name: old_name.into(),
+        })
+        .await
+        .unwrap();
+    let opened_old = mount
+        .open(wire::OpenRequest {
+            target: target(&session, &old_file),
+            handle_id: id(),
+            mode: wire::OpenMode::Read,
+        })
+        .await
+        .unwrap();
+    let old_handle = wire::HandleRequest {
+        session: session.clone(),
+        handle_id: opened_old.handle_id,
+    };
+    reclaim_chain(&mount, &session, v1_chain).await;
+
+    // Record exact CRDT version BEFORE updating ONLY `alpha` (`a1 -> a2`, `Alpha -> AlphaV2`).
+    let version_before = ItemReadVersion::from(&library.state().await.unwrap());
+    let runtime_v2 = vec![
+        make_spec("alpha", "AlphaV2", "a2"),
+        make_spec("beta", "Beta", "b1"),
+    ];
+
+    // Switch `date-type` via `prepare_rule_switch_candidate` + `derived_rule_switch_needed`
+    // + `complete_derived_rule_switch` with ZERO CRDT writes!
+    let date_current = catalog
+        .current_derived_generation(mount_id, &date_boundary_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let date_plan_v2 = with_runtime_providers(&date_plan_v1, &runtime_v2).unwrap();
+    let date_desired_v2 = DerivedMount {
+        boundary_id: date_boundary_id.clone(),
+        parent: OccurrenceId::ROOT,
+        name: "date-type".into(),
+        plan: saved_plan(&date_plan_v2, &date_plan_v2.root).unwrap(),
+    };
+    assert!(
+        catalog
+            .derived_rule_switch_needed(mount_id, &date_desired_v2)
+            .await
+            .unwrap()
+    );
+    let date_ready_v2 = rule_switch::prepare_rule_switch_candidate(
+        &catalog,
+        &host.files(),
+        &namespace,
+        mount_id,
+        &date_current,
+        &date_desired_v2,
+        &date_plan_v2,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap()
+    .expect("date-type rule switch must produce Ready candidate");
+    let date_root_v2 =
+        generation::install_generation(&catalog, date_ready_v2, Some(date_root_v1.stamp())).await;
+    assert_ne!(
+        date_root_v2.canonical_item_id,
+        date_root_v1.canonical_item_id
+    );
+    assert!(
+        !catalog
+            .derived_rule_switch_needed(mount_id, &date_desired_v2)
+            .await
+            .unwrap()
+    );
+
+    // Switch `native` via `prepare_rule_switch_candidate`: MUST CoW-reuse untouched `beta`!
+    let native_current = catalog
+        .current_derived_generation(mount_id, &native_boundary_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let native_plan_v2 = with_runtime_providers(&native_plan_v1, &runtime_v2).unwrap();
+    let native_desired_v2 = DerivedMount {
+        boundary_id: native_boundary_id.clone(),
+        parent: OccurrenceId::ROOT,
+        name: "native".into(),
+        plan: saved_plan(&native_plan_v2, &native_plan_v2.root).unwrap(),
+    };
+    assert!(
+        catalog
+            .derived_rule_switch_needed(mount_id, &native_desired_v2)
+            .await
+            .unwrap()
+    );
+    let mat_before_native_switch = namespace.materialization_count();
+    let native_ready_v2 = rule_switch::prepare_rule_switch_candidate(
+        &catalog,
+        &host.files(),
+        &namespace,
+        mount_id,
+        &native_current,
+        &native_desired_v2,
+        &native_plan_v2,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap()
+    .expect("native rule switch must produce Ready candidate");
+    let mat_after_native_switch = namespace.materialization_count();
+    // Root + AlphaV2 + AlphaV2/Creator Alpha + AlphaV2/Creator Alpha/Alpha Work = 4 directories;
+    // untouched `Beta` (3 dirs) and `local` (1 dir) MUST NOT be rematerialized!
+    let rematerialized = mat_after_native_switch - mat_before_native_switch;
+    assert!(
+        rematerialized <= 4,
+        "expected CoW reuse of untouched Beta/local branches (<= 4 dir materializations), got {rematerialized}"
+    );
+    let _native_root_v2 =
+        generation::install_generation(&catalog, native_ready_v2, Some(native_root_v1.stamp()))
+            .await;
+
+    // Verify ZERO CRDT writes across BOTH hot-switches!
+    let version_after = ItemReadVersion::from(&library.state().await.unwrap());
+    assert_eq!(
+        version_before, version_after,
+        "runtime manifest rule hot-switch must perform ZERO CRDT writes"
+    );
+
+    // Verify new `date-type` name (`a2.*`) and new `native` directory label (`AlphaV2`, `Beta`).
+    let v2_chain = lookup_chain(
+        &mount,
+        &session,
+        &info.root,
+        &["date-type", "2026-07-01", "video"],
+    )
+    .await;
+    let v2_names = list_names(&mount, &session, v2_chain.last().unwrap()).await;
+    assert!(v2_names.contains(&new_name.to_owned()), "got {v2_names:?}");
+    assert!(!v2_names.contains(&old_name.to_owned()), "got {v2_names:?}");
+    reclaim_chain(&mount, &session, v2_chain).await;
+
+    let native_chain = lookup_chain(&mount, &session, &info.root, &["native"]).await;
+    let native_dirs = list_names(&mount, &session, native_chain.last().unwrap()).await;
+    assert!(
+        native_dirs.contains(&"AlphaV2".to_owned()),
+        "got {native_dirs:?}"
+    );
+    assert!(
+        native_dirs.contains(&"Beta".to_owned()),
+        "got {native_dirs:?}"
+    );
+    reclaim_chain(&mount, &session, native_chain).await;
+
+    // Open old file handle from v1 MUST STILL read cleanly after cutover!
+    let old_read = mount
+        .read(wire::ReadRequest {
+            handle: old_handle.clone(),
+            offset: 0,
+            length: 128,
+        })
+        .await
+        .unwrap();
+    assert_eq!(old_read.data.as_slice(), PAYLOAD);
+
+    // Failure isolation: a cancelled candidate during `prepare_rule_switch_candidate`
+    // MUST clean up its `phase='preparing'` row immediately and leave `Current` untouched!
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let runtime_v3 = vec![
+        make_spec("alpha", "AlphaV3", "a3"),
+        make_spec("beta", "Beta", "b1"),
+    ];
+    let date_current_v2 = catalog
+        .current_derived_generation(mount_id, &date_boundary_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let date_plan_v3 = with_runtime_providers(&date_plan_v2, &runtime_v3).unwrap();
+    let date_desired_v3 = DerivedMount {
+        boundary_id: date_boundary_id.clone(),
+        parent: OccurrenceId::ROOT,
+        name: "date-type".into(),
+        plan: saved_plan(&date_plan_v3, &date_plan_v3.root).unwrap(),
+    };
+    let failed_res = rule_switch::prepare_rule_switch_candidate(
+        &catalog,
+        &host.files(),
+        &namespace,
+        mount_id,
+        &date_current_v2,
+        &date_desired_v3,
+        &date_plan_v3,
+        &cancelled,
+    )
+    .await;
+    assert!(matches!(failed_res, Err(CatalogError::Closed)));
+    let rows_after_fail = catalog.derived_generations(mount_id).await.unwrap();
+    assert!(
+        !rows_after_fail
+            .iter()
+            .any(|row| row.phase == DerivedPhase::Preparing),
+        "failed/cancelled rule switch must leave ZERO orphaned preparing rows"
+    );
+    let still_active = catalog
+        .current_derived_generation(mount_id, &date_boundary_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        still_active.binding.generation_id, date_root_v2.canonical_item_id,
+        "failed rule switch must keep active generation untouched"
+    );
+
+    // Plugin removal (`alpha` removed, only `beta` remains): merge drops `alpha` cleanly.
+    let runtime_beta_only = vec![make_spec("beta", "Beta", "b1")];
+    let merged_after_remove =
+        namespace.merge_runtime_providers(&date_plan_v2.definition.providers, &runtime_beta_only);
+    assert_eq!(merged_after_remove.len(), 1);
+    assert_eq!(merged_after_remove[0].id, "beta");
+
+    MountService::close(mount.as_ref(), old_handle)
+        .await
+        .unwrap();
+    mount
+        .reclaim(wire::ReclaimRequest {
+            target: target(&session, &old_file),
+            retain_id: old_file.retain_id.unwrap(),
+        })
+        .await
+        .unwrap();
+    mount.detach(session).await.unwrap();
+    mount.close().await.unwrap();
+    host.close().await.unwrap();
+}

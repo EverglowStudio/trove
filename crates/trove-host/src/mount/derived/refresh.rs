@@ -2,15 +2,30 @@
 //! read version. A failure to prove a subtree stable recompiles it normally.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
-use trove_core::library::views::{
-    DateGroupKey, GroupValue, ImportDayPartitions, PartitionedViewRefresh, SourceTree,
-    ViewFootprint, ViewLookupRequest, read::HYDRATION_PATHS,
+use trove_core::library::{
+    catalog::{
+        SOURCE_LOCATION_TYPE,
+        facts::{SOURCE_PARENT_DIR, SOURCE_REL_PATH, SOURCE_ROOT_ID},
+    },
+    views::{
+        DateGroupKey, GroupValue, ImportDayPartitions, LocationTreeSpec, Operation,
+        PartitionedViewRefresh, SourceTree, ViewFootprint, ViewLookupRequest,
+        read::HYDRATION_PATHS,
+    },
 };
 use weft_core::service::StorageFuture;
 use weft_mount_catalog::DerivedRootAppend;
-use weft_storage::{Store, items::*};
+use weft_storage::{
+    Store,
+    items::{
+        publication::{publication_edges_from, publication_edges_to},
+        *,
+    },
+};
 
 mod retained;
+
+const MAX_LOCATION_PROBES: usize = 2048;
 
 enum Scope {
     Unchanged,
@@ -29,6 +44,31 @@ impl Namespace {
         target: &DerivedInputVersion,
         snapshot: Option<&ItemReadSnapshot>,
     ) -> CatalogResult<DerivedRefresh> {
+        let _fg_guard = if snapshot.is_none()
+            && view_refresh_priority(&current.plan) == pacing::ViewRefreshPriority::Foreground
+        {
+            self.pacer.as_ref().map(|pacer| pacer.enter_foreground())
+        } else {
+            None
+        };
+        let result = self.refresh_plan_inner(current, target, snapshot).await;
+        if let Err(error) = &result {
+            self.record_failure(
+                "plan_refresh",
+                Some(current.generation_id.clone()),
+                plan_view_id(&current.plan),
+                error,
+            );
+        }
+        result
+    }
+
+    async fn refresh_plan_inner(
+        &self,
+        current: &DerivedBinding,
+        target: &DerivedInputVersion,
+        snapshot: Option<&ItemReadSnapshot>,
+    ) -> CatalogResult<DerivedRefresh> {
         let plan = decode_plan(&current.plan)?;
         let root: DirectoryKey = decode(&current.plan.root.key, MAX_DERIVED_KEY_BYTES)?;
         let key = target.space.clone();
@@ -38,6 +78,14 @@ impl Namespace {
         let paths = if from != expected && plan.is_partitioned(&root) {
             Box::pin(self.partitioned_changes(&plan, &root, footprint, target, snapshot, from))
                 .await?
+        } else if from != expected
+            && let Some(tree) = location_tree_spec(&plan, &root, &footprint)
+        {
+            if Box::pin(self.location_tree_unchanged(tree, target, snapshot, from)).await? {
+                Some((Vec::new(), Vec::new(), None))
+            } else {
+                None
+            }
         } else {
             let candidate = plan.clone();
             let boundary = root.clone();
@@ -247,6 +295,259 @@ impl Namespace {
         )
         .map(Some)
     }
+
+    /// Prove that a change window `[from, target.version]` touches ZERO items,
+    /// edges, or properties relevant to a `LocationTree` view (`imported-file`),
+    /// paging through coalesced multi-commit bursts so non-local writes never
+    /// force a `Scope::Full` rebuild or `gen_seq` churn.
+    async fn location_tree_unchanged(
+        &self,
+        tree: &LocationTreeSpec,
+        target: &DerivedInputVersion,
+        snapshot: Option<&ItemReadSnapshot>,
+        mut from: ItemReadVersion,
+    ) -> CatalogResult<bool> {
+        while from != target.version {
+            let tree_spec = tree.clone();
+            let input = target.clone();
+            let Some(through) = self
+                .read_refresh(snapshot, move |store| {
+                    Box::pin(async move {
+                        location_tree_page_unchanged(store, &input, &from, &tree_spec).await
+                    })
+                })
+                .await?
+            else {
+                return Ok(false);
+            };
+            from = through;
+        }
+        Ok(true)
+    }
+}
+
+fn location_tree_spec<'a>(
+    plan: &'a ViewPlan,
+    root: &DirectoryKey,
+    footprint: &ViewFootprint,
+) -> Option<&'a LocationTreeSpec> {
+    if footprint.reads_all_items
+        || footprint.indirect_owners
+        || footprint.related_titles
+        || footprint.reads_namespace_titles
+    {
+        return None;
+    }
+    let Ok(node) = plan.node(root) else {
+        return None;
+    };
+    let Operation::LocationTree { tree, .. } = &node.operation else {
+        return None;
+    };
+    if tree.location.is_empty() || tree.location.len() > 2 {
+        return None;
+    }
+    Some(tree)
+}
+
+async fn location_tree_page_unchanged(
+    store: &Store,
+    target: &DerivedInputVersion,
+    from: &ItemReadVersion,
+    tree: &LocationTreeSpec,
+) -> ItemResult<Option<ItemReadVersion>> {
+    let Some(page) = store
+        .item_change_summary_page_through(
+            &target.space,
+            from,
+            &target.version,
+            target.version.change_head,
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    if page.through == *from {
+        return Ok(None);
+    }
+    if location_tree_summary_affected(store, &target.space, &target.version, tree, &page.summary)
+        .await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(page.through))
+}
+
+async fn location_tree_summary_affected(
+    store: &Store,
+    key: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    tree: &LocationTreeSpec,
+    s: &ItemChangeSummary,
+) -> ItemResult<bool> {
+    if s.definitions_changed || s.sets_overflow || s.items_overflow || s.edges_overflow {
+        return Ok(true);
+    }
+    let Some(terminal) = tree.location.last() else {
+        return Ok(true);
+    };
+    // Direct location relation, location item type, or location path property changes
+    // always require recompiling the LocationTree view.
+    if s.relations.contains(&terminal.relation)
+        || s.touched_types.contains(SOURCE_LOCATION_TYPE)
+        || s.membership_types.contains(SOURCE_LOCATION_TYPE)
+    {
+        return Ok(true);
+    }
+    for path in [&tree.root_id_path, &tree.parent_dir_path, &tree.rel_path] {
+        if let Some(prop) = path.first()
+            && s.properties.contains(prop)
+        {
+            return Ok(true);
+        }
+    }
+    for prop in [SOURCE_ROOT_ID, SOURCE_PARENT_DIR, SOURCE_REL_PATH] {
+        if s.properties.contains(prop) {
+            return Ok(true);
+        }
+    }
+
+    // Newly created items in a page without any terminal (`located_at`) relation change
+    // cannot already participate in a pre-existing location tree unless an added edge
+    // connects them to a pre-existing item (which is captured via `edge_endpoint_ids`).
+    let mut existing_candidates = BTreeSet::new();
+    for id in s
+        .touched_item_ids
+        .iter()
+        .chain(s.edge_endpoint_ids.iter())
+        .chain(s.file_item_ids.iter())
+        .chain(s.membership_item_ids.iter())
+        .chain(s.title_item_ids.iter())
+    {
+        if !s.created_item_ids.contains(id) {
+            existing_candidates.insert(id.clone());
+        }
+    }
+    if existing_candidates.is_empty() {
+        return Ok(false);
+    }
+
+    let terminal_relations = BTreeSet::from([terminal.relation.clone()]);
+    if related(
+        store,
+        key,
+        version,
+        &existing_candidates,
+        &terminal_relations,
+        None,
+    )
+    .await?
+    {
+        return Ok(true);
+    }
+
+    // Check 1-hop neighbors along the optional parent step (e.g. `Work --artifact--> Artifact`)
+    // and incoming `file_relation` (`Artifact --representation--> File`) to catch edits or
+    // deletions of a Work or File whose linked Artifact already holds a `located_at` edge.
+    let tx = store.item_query_snapshot().await?;
+    let neighbors = async {
+        let state = Store::item_state_in_transaction(&tx, key).await?;
+        if ItemReadVersion::from(&state) != *version {
+            return Err(ItemError::StaleVersion);
+        }
+        let mut neighbors = BTreeSet::new();
+        let mut edges_read = 0usize;
+        let parent_step = (tree.location.len() == 2).then(|| &tree.location[0]);
+        for id in &existing_candidates {
+            if let Some(step0) = parent_step {
+                let mut after = None;
+                loop {
+                    let remaining = MAX_LOCATION_PROBES + 1 - edges_read;
+                    let limit = MAX_ITEM_PAGE.min(remaining as u32);
+                    let page = match step0.direction {
+                        ItemRelationDirection::Outgoing => {
+                            publication_edges_from(
+                                &tx,
+                                key,
+                                id,
+                                &step0.relation,
+                                after.as_deref(),
+                                limit,
+                            )
+                            .await?
+                        }
+                        ItemRelationDirection::Incoming => {
+                            publication_edges_to(
+                                &tx,
+                                key,
+                                id,
+                                &step0.relation,
+                                after.as_deref(),
+                                limit,
+                            )
+                            .await?
+                        }
+                    };
+                    edges_read += page.len();
+                    if edges_read > MAX_LOCATION_PROBES {
+                        return Ok(None);
+                    }
+                    after = page.last().map(|edge| edge.id.clone());
+                    let more = page.len() == limit as usize;
+                    for edge in page {
+                        let neighbor = match step0.direction {
+                            ItemRelationDirection::Outgoing => edge.child,
+                            ItemRelationDirection::Incoming => edge.parent,
+                        };
+                        if !existing_candidates.contains(&neighbor) {
+                            neighbors.insert(neighbor);
+                        }
+                    }
+                    if !more {
+                        break;
+                    }
+                }
+            }
+            let mut after = None;
+            loop {
+                let remaining = MAX_LOCATION_PROBES + 1 - edges_read;
+                let limit = MAX_ITEM_PAGE.min(remaining as u32);
+                let page = publication_edges_to(
+                    &tx,
+                    key,
+                    id,
+                    &tree.file_relation,
+                    after.as_deref(),
+                    limit,
+                )
+                .await?;
+                edges_read += page.len();
+                if edges_read > MAX_LOCATION_PROBES {
+                    return Ok(None);
+                }
+                after = page.last().map(|edge| edge.id.clone());
+                let more = page.len() == limit as usize;
+                for edge in page {
+                    if !existing_candidates.contains(&edge.parent) {
+                        neighbors.insert(edge.parent);
+                    }
+                }
+                if !more {
+                    break;
+                }
+            }
+        }
+        Ok(Some(neighbors))
+    }
+    .await;
+    tx.rollback().await?;
+    let Some(neighbors) = neighbors? else {
+        return Ok(true);
+    };
+    if neighbors.is_empty() {
+        return Ok(false);
+    }
+    related(store, key, version, &neighbors, &terminal_relations, None).await
 }
 
 async fn partitioned_page(
@@ -361,15 +662,17 @@ async fn related(
     if relations.len() > MAX_CHANGE_SUMMARY_NAMES {
         return Ok(true);
     }
-    store
-        .item_relations_checked(
-            key,
-            version,
-            &ids.iter().cloned().collect::<Vec<_>>(),
-            &relations.iter().cloned().collect::<Vec<_>>(),
-            direction,
-        )
-        .await
+    let all_ids: Vec<String> = ids.iter().cloned().collect();
+    let rels: Vec<String> = relations.iter().cloned().collect();
+    for chunk in all_ids.chunks(MAX_CHANGE_SUMMARY_IDS) {
+        if store
+            .item_relations_checked(key, version, chunk, &rels, direction)
+            .await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn scope(

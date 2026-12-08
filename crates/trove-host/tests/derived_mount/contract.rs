@@ -176,9 +176,10 @@ pub async fn publish(
         "product publication execution order invalid",
     )?;
     let current = native.current(name).await?;
+    let expected_digest = derived::compute_view_plan_digest(&selection.plan, &selection.directory)?;
     check(
         current.binding.generation_id == publication.request.next.generation_id
-            && current.binding.plan.digest == selection.plan.generation.plan,
+            && current.binding.plan.digest == expected_digest,
         "published plan is not the exact product plan",
     )?;
     record(
@@ -944,9 +945,10 @@ async fn first_conflict_and_version(
     )?;
     let current2 = native.current("versioned").await?;
     let new_root = native.root(&current2).await?;
+    let expected_digest2 = derived::compute_view_plan_digest(&plan2, &plan2.root)?;
     check(
         current2.boundary_id == boundary
-            && current2.binding.plan.digest == plan2.generation.plan
+            && current2.binding.plan.digest == expected_digest2
             && new_root.root.file_id == old_root.root.file_id
             && new_root.root.native_incarnation != old_root.root.native_incarnation,
         "v2 replaced the stable boundary identity or kept the wrong plan",

@@ -116,6 +116,11 @@ impl Config {
         {
             return Err(Error::Invalid("mount configuration"));
         }
+        if self.max_realized_entries > derived::pacing::MAX_SAFE_REALIZED_ENTRIES {
+            return Err(Error::Invalid(
+                "max_realized_entries exceeds 8M safety guardrail",
+            ));
+        }
         // The OS mount table is line-oriented. Spaces remain supported.
         if !self.path.is_absolute()
             || self
@@ -171,6 +176,7 @@ pub(crate) struct Lifetime {
     failure: watch::Receiver<Option<Error>>,
     mounted: watch::Receiver<Option<Arc<MountHost>>>,
     namespace: watch::Receiver<Option<Arc<derived::Namespace>>>,
+    mount_id: Option<String>,
 }
 
 struct MountCommands<M, U, R> {
@@ -194,7 +200,8 @@ impl Lifetime {
         config: Config,
         initialize: bool,
     ) -> Self {
-        Self::spawn(move |signals| async move {
+        let mount_id = config.mount_id.clone();
+        let mut lifetime = Self::spawn(move |signals| async move {
             run(
                 &files,
                 management,
@@ -209,7 +216,9 @@ impl Lifetime {
                 crate::transport::file_services_failure(&files),
             )
             .await
-        })
+        });
+        lifetime.mount_id = Some(mount_id);
+        lifetime
     }
 
     fn spawn<F: Future<Output = Result<()>> + Send + 'static>(
@@ -241,6 +250,7 @@ impl Lifetime {
             failure: failed,
             mounted: attached,
             namespace: namespace_rx,
+            mount_id: None,
         }
     }
 
@@ -271,6 +281,12 @@ impl Lifetime {
     }
 }
 
+struct AttachedMount {
+    host: Arc<MountHost>,
+    namespace: Option<Arc<derived::Namespace>>,
+    mount_id: Option<String>,
+}
+
 impl TroveHost {
     /// Publish one saved derived boundary through the attached shared host.
     /// Expected stamps and retained-input lifetime are checked by that host.
@@ -278,19 +294,58 @@ impl TroveHost {
         &self,
         request: derived::Publication,
     ) -> Result<weft_mount_catalog::GenerationPublication> {
-        let (mount, namespace) = self.attached_mount_and_namespace()?;
-        if let Some(namespace) = namespace {
+        let attached = self.attached_mount_context()?;
+        if let Some(namespace) = attached.namespace {
             namespace.notify_immediate_flush();
         }
-        derived::publish(&mount, request).await.map_err(Error::from)
+        derived::publish(&attached.host, request)
+            .await
+            .map_err(Error::from)
     }
 
     pub async fn refresh_views(&self) -> Result<bool> {
-        let (mount, namespace) = self.attached_mount_and_namespace()?;
-        if let Some(namespace) = namespace {
+        let attached = self.attached_mount_context()?;
+        if let Some(namespace) = attached.namespace {
             namespace.notify_immediate_flush();
         }
-        mount.refresh_derived().await.map_err(Error::from)
+        attached.host.refresh_derived().await.map_err(Error::from)
+    }
+
+    /// Reconcile mounted derived views against current runtime plugin manifests
+    /// (`Management::provider_views`) with zero CRDT writes.
+    pub async fn reconcile_view_rules(&self) -> Result<usize> {
+        let attached = self.attached_mount_context()?;
+        let namespace = attached
+            .namespace
+            .ok_or(Error::Invalid("derived namespace is not attached"))?;
+        let mount_id = attached
+            .mount_id
+            .ok_or(Error::Invalid("mount identifier is unavailable"))?;
+        namespace.notify_rule_change();
+        derived::rule_switch::reconcile_mounted_rules(
+            &self.files,
+            self.management().as_ref(),
+            &attached.host,
+            &namespace,
+            &mount_id,
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Release and prune any orphaned `phase='preparing'` derived generations on
+    /// the attached mount without disturbing currently active compilations.
+    pub async fn cleanup_orphan_view_preparations(&self) -> Result<usize> {
+        let attached = self.attached_mount_context()?;
+        let mount_id = attached
+            .mount_id
+            .ok_or(Error::Invalid("mount identifier is unavailable"))?;
+        derived::rule_switch::cleanup_orphan_preparing_generations(
+            &self.files,
+            &mount_id,
+            attached.namespace.as_deref(),
+        )
+        .await
     }
 
     /// Observe failed derived candidates while the last published generation
@@ -300,12 +355,10 @@ impl TroveHost {
     }
 
     fn attached_mount(&self) -> Result<Arc<MountHost>> {
-        self.attached_mount_and_namespace().map(|(mount, _)| mount)
+        self.attached_mount_context().map(|attached| attached.host)
     }
 
-    fn attached_mount_and_namespace(
-        &self,
-    ) -> Result<(Arc<MountHost>, Option<Arc<derived::Namespace>>)> {
+    fn attached_mount_context(&self) -> Result<AttachedMount> {
         let admission = self.admission.lock().expect("Trove host admission");
         if admission.close.is_some() {
             return Err(Error::Invalid("host closing"));
@@ -317,13 +370,17 @@ impl TroveHost {
         if lifetime.stop.is_cancelled() {
             return Err(Error::MountCancelled);
         }
-        let mounted = lifetime
+        let host = lifetime
             .mounted
             .borrow()
             .clone()
             .ok_or(Error::Invalid("mount is not attached"))?;
         let namespace = lifetime.namespace.borrow().clone();
-        Ok((mounted, namespace))
+        Ok(AttachedMount {
+            host,
+            namespace,
+            mount_id: lifetime.mount_id.clone(),
+        })
     }
 
     /// Explicitly initialize a new mount domain inside this existing library,
@@ -339,13 +396,18 @@ impl TroveHost {
 
     fn start_mount(&self, config: Config, initialize: bool) -> Result<Opening> {
         config.validate()?;
-        let mut admission = self.admission.lock().expect("Trove host admission");
-        if admission.close.is_some() || admission.mount.is_some() {
-            return Err(Error::Invalid("mount already started or host closing"));
-        }
-        let mount = Lifetime::start(self.files.clone(), self.management(), config, initialize);
-        let opening = mount.opening.clone();
-        admission.mount = Some(mount);
+        let workspace_id = config.workspace_id.clone();
+        let opening = {
+            let mut admission = self.admission.lock().expect("Trove host admission");
+            if admission.close.is_some() || admission.mount.is_some() {
+                return Err(Error::Invalid("mount already started or host closing"));
+            }
+            let mount = Lifetime::start(self.files.clone(), self.management(), config, initialize);
+            let opening = mount.opening.clone();
+            admission.mount = Some(mount);
+            opening
+        };
+        let _ = self.ensure_search_warmup(Some(workspace_id));
         Ok(opening)
     }
 
@@ -402,6 +464,7 @@ where
         files.owner(),
         weft_mount_catalog::CatalogStore::new(&files.platform()),
         config.mount_id.clone(),
+        Some(files.root().join("library.sqlite-wal")),
         stop.clone(),
         derived::pacing::RefreshPolicy::default(),
     );
@@ -483,17 +546,36 @@ where
             let mut derived = mounted.derived_failure();
             let private_directory =
                 recent::maintain(files, &management, mounted, &config, &namespace);
+            let rule_switcher = derived::rule_switch::maintain(
+                files,
+                &management,
+                mounted,
+                &namespace,
+                &config.mount_id,
+                stop.clone(),
+            );
             tokio::pin!(private_directory);
+            tokio::pin!(rule_switcher);
             loop {
-                if derived.borrow_and_update().is_some() {
+                let candidate_error = derived.borrow_and_update().clone();
+                if let Some(error) = candidate_error {
                     // The typed failure remains available through view_failure.
-                    // A rejected candidate leaves the published generation open.
-                    tracing::warn!(target: "trove::views", category = "derived_candidate_failed");
+                    // A rejected candidate leaves the published generation open;
+                    // emit full structured diagnostics and reclaim orphaned
+                    // `phase='preparing'` rows.
+                    let _ = report_and_cleanup_derived_failure(
+                        files,
+                        &config.mount_id,
+                        &namespace,
+                        &error,
+                    )
+                    .await;
                 }
                 tokio::select! { biased;
                     error = &mut service_failure => break Err(error),
                     _ = stop.cancelled() => break Ok(()),
                     result = &mut private_directory => break result,
+                    result = &mut rule_switcher => break result,
                     error = mounted.wait_failure() => break Err(error.into()),
                     result = connection.done.clone() => break match result {
                         Err(error) => Err(error),
@@ -574,5 +656,87 @@ fn retain_failure(failure: &watch::Sender<Option<Error>>, result: &Result<()>) {
                 false
             }
         });
+    }
+}
+
+/// Emit structured diagnostics for a failed derived candidate (never dropping
+/// the `weft_file_host::Error` payload) and reclaim any orphaned
+/// `phase='preparing'` generations that are not owned by an active compilation.
+pub(crate) async fn report_and_cleanup_derived_failure(
+    files: &FileHost,
+    mount_id: &str,
+    namespace: &derived::Namespace,
+    error: &weft_file_host::Error,
+) -> usize {
+    let context = namespace.take_last_failure();
+    let mut view_name = context.as_ref().and_then(|c| c.view_name.clone());
+    let mut generation = context.as_ref().and_then(|c| c.generation_id.clone());
+    let mut boundary_id: Option<String> = None;
+    let stage = context.as_ref().map_or("refresh", |c| c.stage);
+    let detail = context
+        .as_ref()
+        .map_or_else(|| error.to_string(), |c| c.error.clone());
+
+    if let Ok(catalog) = weft_mount_catalog::CatalogStore::open(&files.platform()).await
+        && let Ok(rows) = catalog.derived_generations(mount_id).await
+    {
+        let matched = generation
+            .as_deref()
+            .and_then(|gen_id| rows.iter().find(|row| row.binding.generation_id == gen_id))
+            .or_else(|| {
+                rows.iter().find(|row| {
+                    row.phase == weft_mount_catalog::DerivedPhase::Preparing
+                        && !namespace.is_generation_active(&row.binding.generation_id)
+                })
+            })
+            .or_else(|| {
+                view_name.as_deref().and_then(|name| {
+                    rows.iter().find(|row| {
+                        row.name == name
+                            || derived::plan_view_id(&row.binding.plan).as_deref() == Some(name)
+                    })
+                })
+            });
+        if let Some(row) = matched {
+            view_name = Some(row.name.clone());
+            boundary_id = Some(row.boundary_id.clone());
+            if generation.is_none() {
+                generation = Some(row.binding.generation_id.clone());
+            }
+        }
+    }
+
+    tracing::warn!(
+        target: "trove::views",
+        category = "derived_candidate_failed",
+        mount_id = %mount_id,
+        view_name = %view_name.as_deref().unwrap_or("unknown"),
+        boundary_id = %boundary_id.as_deref().unwrap_or("unknown"),
+        generation = %generation.as_deref().unwrap_or("none"),
+        stage = stage,
+        error = %error,
+        detail = %detail,
+        "derived candidate failed; active generation remains readable"
+    );
+
+    match derived::rule_switch::cleanup_orphan_preparing_generations(
+        files,
+        mount_id,
+        Some(namespace),
+    )
+    .await
+    {
+        Ok(cleaned) => cleaned,
+        Err(cleanup_error) => {
+            tracing::warn!(
+                target: "trove::views",
+                category = "derived_candidate_failed",
+                mount_id = %mount_id,
+                stage = "orphan_preparing_cleanup",
+                error = %cleanup_error,
+                "failed to clean up orphaned preparing derived generations"
+            );
+            0
+        }
     }
 }
