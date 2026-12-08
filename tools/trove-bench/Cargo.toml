@@ -56,15 +56,15 @@ unicode-normalization = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v7"] }
 web-time = "1"
-weft-archive = { git = "https://github.com/EverglowStudio/weft.git", rev = "6fc2f3c0e348390cb02a4919a39268c7ea3e5b0c" }
-weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "6fc2f3c0e348390cb02a4919a39268c7ea3e5b0c", features = ["postgres"] }
-weft-file-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "6fc2f3c0e348390cb02a4919a39268c7ea3e5b0c" }
-weft-ingest = { git = "https://github.com/EverglowStudio/weft.git", rev = "6fc2f3c0e348390cb02a4919a39268c7ea3e5b0c" }
-weft-media = { git = "https://github.com/EverglowStudio/weft.git", rev = "6fc2f3c0e348390cb02a4919a39268c7ea3e5b0c" }
-weft-mount-bridge = { git = "https://github.com/EverglowStudio/weft.git", rev = "6fc2f3c0e348390cb02a4919a39268c7ea3e5b0c" }
-weft-mount-catalog = { git = "https://github.com/EverglowStudio/weft.git", rev = "6fc2f3c0e348390cb02a4919a39268c7ea3e5b0c" }
-weft-plugin-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "6fc2f3c0e348390cb02a4919a39268c7ea3e5b0c" }
-weft-storage = { git = "https://github.com/EverglowStudio/weft.git", rev = "6fc2f3c0e348390cb02a4919a39268c7ea3e5b0c" }
+weft-archive = { git = "https://github.com/EverglowStudio/weft.git", rev = "83219722fa0dec43fa2732e60d835f55009041c2" }
+weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "83219722fa0dec43fa2732e60d835f55009041c2", features = ["postgres"] }
+weft-file-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "83219722fa0dec43fa2732e60d835f55009041c2" }
+weft-ingest = { git = "https://github.com/EverglowStudio/weft.git", rev = "83219722fa0dec43fa2732e60d835f55009041c2" }
+weft-media = { git = "https://github.com/EverglowStudio/weft.git", rev = "83219722fa0dec43fa2732e60d835f55009041c2" }
+weft-mount-bridge = { git = "https://github.com/EverglowStudio/weft.git", rev = "83219722fa0dec43fa2732e60d835f55009041c2" }
+weft-mount-catalog = { git = "https://github.com/EverglowStudio/weft.git", rev = "83219722fa0dec43fa2732e60d835f55009041c2" }
+weft-plugin-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "83219722fa0dec43fa2732e60d835f55009041c2" }
+weft-storage = { git = "https://github.com/EverglowStudio/weft.git", rev = "83219722fa0dec43fa2732e60d835f55009041c2" }
 
 [profile.dev]
 debug = 0
@@ -84,5 +84,5 @@ strip = "none"
 incremental = false
 
 [patch.crates-io]
-tracing-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "6fc2f3c0e348390cb02a4919a39268c7ea3e5b0c" }
-generic-btree = { git = "https://github.com/EverglowStudio/weft.git", rev = "6fc2f3c0e348390cb02a4919a39268c7ea3e5b0c" }
+tracing-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "83219722fa0dec43fa2732e60d835f55009041c2" }
+generic-btree = { git = "https://github.com/EverglowStudio/weft.git", rev = "83219722fa0dec43fa2732e60d835f55009041c2" }
