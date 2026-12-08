@@ -81,7 +81,15 @@ impl Namespace {
         } else if from != expected
             && let Some(tree) = location_tree_spec(&plan, &root, &footprint)
         {
-            if Box::pin(self.location_tree_unchanged(tree, target, snapshot, from)).await? {
+            if Box::pin(self.location_tree_unchanged(
+                tree,
+                Arc::clone(&footprint),
+                target,
+                snapshot,
+                from,
+            ))
+            .await?
+            {
                 Some((Vec::new(), Vec::new(), None))
             } else {
                 None
@@ -373,17 +381,19 @@ impl Namespace {
     async fn location_tree_unchanged(
         &self,
         tree: &LocationTreeSpec,
+        footprint: Arc<ViewFootprint>,
         target: &DerivedInputVersion,
         snapshot: Option<&ItemReadSnapshot>,
         mut from: ItemReadVersion,
     ) -> CatalogResult<bool> {
         while from != target.version {
             let tree_spec = tree.clone();
+            let fp = Arc::clone(&footprint);
             let input = target.clone();
             let Some(through) = self
                 .read_refresh(snapshot, move |store| {
                     Box::pin(async move {
-                        location_tree_page_unchanged(store, &input, &from, &tree_spec).await
+                        location_tree_page_unchanged(store, &input, &from, &tree_spec, &fp).await
                     })
                 })
                 .await?
@@ -462,6 +472,7 @@ async fn location_tree_page_unchanged(
     target: &DerivedInputVersion,
     from: &ItemReadVersion,
     tree: &LocationTreeSpec,
+    footprint: &ViewFootprint,
 ) -> ItemResult<Option<ItemReadVersion>> {
     let Some(page) = store
         .item_change_summary_page_through(
@@ -477,8 +488,15 @@ async fn location_tree_page_unchanged(
     if page.through == *from {
         return Ok(None);
     }
-    if location_tree_summary_affected(store, &target.space, &target.version, tree, &page.summary)
-        .await?
+    if location_tree_summary_affected(
+        store,
+        &target.space,
+        &target.version,
+        tree,
+        footprint,
+        &page.summary,
+    )
+    .await?
     {
         return Ok(None);
     }
@@ -490,6 +508,7 @@ async fn location_tree_summary_affected(
     key: &ItemSpaceKey,
     version: &ItemReadVersion,
     tree: &LocationTreeSpec,
+    footprint: &ViewFootprint,
     s: &ItemChangeSummary,
 ) -> ItemResult<bool> {
     if s.definitions_changed || s.sets_overflow || s.items_overflow || s.edges_overflow {
@@ -519,20 +538,45 @@ async fn location_tree_summary_affected(
         }
     }
 
-    // Newly created items in a page without any terminal (`located_at`) relation change
-    // cannot already participate in a pre-existing location tree unless an added edge
-    // connects them to a pre-existing item (which is captured via `edge_endpoint_ids`).
+    // Collect only existing items whose observed change actually intersects this
+    // LocationTree view's footprint (ignoring irrelevant property/relation edits
+    // such as pure `trove:ext`, `trove:summary`, or `trove:work_body` enrichment).
     let mut existing_candidates = BTreeSet::new();
-    for id in s
-        .touched_item_ids
-        .iter()
-        .chain(s.edge_endpoint_ids.iter())
-        .chain(s.file_item_ids.iter())
-        .chain(s.membership_item_ids.iter())
-        .chain(s.title_item_ids.iter())
-    {
+    let props_relevant = !s.properties.is_disjoint(&footprint.properties);
+    let rels_relevant = !s.relations.is_disjoint(&footprint.relations);
+    let titles_relevant = footprint.reads_work_titles || footprint.related_titles;
+    let files_relevant = footprint.reads_files && s.files_changed;
+    for id in s.membership_item_ids.iter() {
         if !s.created_item_ids.contains(id) {
             existing_candidates.insert(id.clone());
+        }
+    }
+    if props_relevant {
+        for id in &s.touched_item_ids {
+            if !s.created_item_ids.contains(id) {
+                existing_candidates.insert(id.clone());
+            }
+        }
+    }
+    if rels_relevant {
+        for id in &s.edge_endpoint_ids {
+            if !s.created_item_ids.contains(id) {
+                existing_candidates.insert(id.clone());
+            }
+        }
+    }
+    if files_relevant {
+        for id in &s.file_item_ids {
+            if !s.created_item_ids.contains(id) {
+                existing_candidates.insert(id.clone());
+            }
+        }
+    }
+    if titles_relevant {
+        for id in &s.title_item_ids {
+            if !s.created_item_ids.contains(id) {
+                existing_candidates.insert(id.clone());
+            }
         }
     }
     if existing_candidates.is_empty() {
