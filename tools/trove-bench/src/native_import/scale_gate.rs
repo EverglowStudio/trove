@@ -85,7 +85,7 @@ use weft_storage::Store;
 /// Default enforcement toggle for W3 refresh localization assertions (`imported-file` Unchanged
 /// on non-`local` batches and `_objects` non-Full). Flip to `true` in a 1-line commit right after
 /// `trove-core` + `trove-host` W3 localization lands.
-pub const DEFAULT_ENFORCE_W3_REFRESH: bool = false;
+pub const DEFAULT_ENFORCE_W3_REFRESH: bool = true;
 
 pub const REQUIRED_FIVE_VIEWS: [&str; 5] =
     ["date-type", "native", "rated", "imported-file", "_objects"];
