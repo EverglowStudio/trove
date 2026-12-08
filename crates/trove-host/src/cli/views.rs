@@ -197,16 +197,13 @@ pub(super) async fn publish(
     }
     let files = host.files();
     let library = Library::local(files.owner(), workspace_id);
-    // Clean up any orphaned `phase='preparing'` generations left behind by an
-    // earlier crash or failed candidate before classifying boundaries.
-    let _ = host.cleanup_orphan_view_preparations().await?;
     let runtime_providers = host.management().provider_views().await;
     let catalog = CatalogStore::open(&files.platform())
         .await
         .map_err(weft_file_host::Error::from)?;
     let mount_id = &mounted.info.session.mount_id;
     let parent = OccurrenceId(mounted.info.root.entry.occurrence_id);
-    let generations = catalog
+    let mut generations = catalog
         .derived_generations(mount_id)
         .await
         .map_err(weft_file_host::Error::from)?;
@@ -239,20 +236,10 @@ pub(super) async fn publish(
             })?;
         }
         let saved_item = library.saved_views().get(selection.item_id.clone()).await?;
-        let merged_providers = if runtime_providers.is_empty() {
-            saved_item.definition.providers
-        } else {
-            let mut merged: std::collections::BTreeMap<String, _> = saved_item
-                .definition
-                .providers
-                .into_iter()
-                .map(|spec| (spec.id.clone(), spec))
-                .collect();
-            for spec in &runtime_providers {
-                merged.insert(spec.id.clone(), spec.clone());
-            }
-            merged.into_values().collect()
-        };
+        let merged_providers = derived::overlay_runtime_providers(
+            &saved_item.definition.providers,
+            &runtime_providers,
+        );
         let plan = library
             .saved_views()
             .open_with_runtime_providers(selection.item_id.clone(), &merged_providers)
@@ -292,6 +279,23 @@ pub(super) async fn publish(
                 &selection.item_id,
             ))
             .await?;
+        // Only clean up orphaned `phase='preparing'` rows strictly for this
+        // boundary when it has no active `Current` generation yet.
+        let has_current = generations
+            .iter()
+            .any(|row| row.boundary_id == boundary_id && row.phase == DerivedPhase::Current);
+        let has_preparing = generations
+            .iter()
+            .any(|row| row.boundary_id == boundary_id && row.phase == DerivedPhase::Preparing);
+        if !has_current
+            && has_preparing
+            && host.cleanup_orphan_view_preparations(&boundary_id).await? > 0
+        {
+            generations = catalog
+                .derived_generations(mount_id)
+                .await
+                .map_err(weft_file_host::Error::from)?;
+        }
         let desired_mount = weft_mount_catalog::DerivedMount {
             boundary_id: boundary_id.clone(),
             parent,

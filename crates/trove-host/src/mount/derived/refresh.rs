@@ -57,6 +57,7 @@ impl Namespace {
                 "plan_refresh",
                 Some(current.generation_id.clone()),
                 plan_view_id(&current.plan),
+                Some(&current.plan),
                 error,
             );
         }
@@ -443,12 +444,33 @@ async fn objects_page(
     }
 }
 
+fn predicate_is_owner_local(predicate: &ItemPredicate) -> bool {
+    match predicate {
+        ItemPredicate::And { predicates } | ItemPredicate::Or { predicates } => {
+            predicates.iter().all(predicate_is_owner_local)
+        }
+        ItemPredicate::Not { predicate } => predicate_is_owner_local(predicate),
+        ItemPredicate::Filter { .. }
+        | ItemPredicate::Ids { .. }
+        | ItemPredicate::Title { .. }
+        | ItemPredicate::FileHash { .. }
+        | ItemPredicate::PathLeaf { .. }
+        | ItemPredicate::PropertyState { .. } => true,
+        ItemPredicate::Scope { .. }
+        | ItemPredicate::ScopeEdge { .. }
+        | ItemPredicate::Relation { .. }
+        | ItemPredicate::Exists { .. } => false,
+    }
+}
+
 fn location_tree_spec<'a>(
     plan: &'a ViewPlan,
     root: &DirectoryKey,
     footprint: &ViewFootprint,
 ) -> Option<&'a LocationTreeSpec> {
-    if footprint.reads_all_items
+    if *root != plan.root
+        || !plan.has_local_anchors()
+        || footprint.reads_all_items
         || footprint.indirect_owners
         || footprint.related_titles
         || footprint.reads_namespace_titles
@@ -461,7 +483,13 @@ fn location_tree_spec<'a>(
     let Operation::LocationTree { tree, .. } = &node.operation else {
         return None;
     };
-    if tree.location.is_empty() || tree.location.len() > 2 {
+    if tree.location.is_empty()
+        || tree.location.len() > 2
+        || !tree
+            .location
+            .iter()
+            .all(|step| predicate_is_owner_local(&step.target_predicate))
+    {
         return None;
     }
     Some(tree)

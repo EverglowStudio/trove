@@ -5,15 +5,15 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     error::Error as _,
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     sync::{Arc, Mutex},
 };
 use trove_core::library::views::{
     DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES, DirectoryKey, EntryIdentity, MaterializeBudget,
-    MaterializedDirectory, ProviderViewSpec, ViewCompiler, ViewEntry, ViewGeneration, ViewPlan,
-    ViewReadSnapshot, ViewTarget, presets::DATE_TYPE_VIEW,
+    MaterializedDirectory, ViewCompiler, ViewEntry, ViewGeneration, ViewPlan, ViewReadSnapshot,
+    ViewTarget, presets::DATE_TYPE_VIEW,
 };
 use weft_core::{ConnectError, ErrorCode, service::Owner};
 use weft_mount_catalog::{
@@ -34,7 +34,7 @@ pub(super) mod rule_switch;
 #[cfg(test)]
 mod tests;
 
-pub use rule_switch::with_runtime_providers;
+pub use rule_switch::{overlay_runtime_providers, with_runtime_providers};
 
 pub const FORMAT: u32 = 1;
 const RATED_VIEW_ID: &str = "trove:rated";
@@ -572,13 +572,18 @@ impl PageCursor {
     }
 }
 
+const MAX_PENDING_FAILURES: usize = 64;
+
 /// Structured failure metadata captured when derived planning or materialization
-/// fails so `mount.rs` logs the exact view, generation, stage, and error string.
+/// fails so `mount.rs` logs the exact view, generation, stage, and error string
+/// and scopes orphan cleanup strictly to the failed boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DerivedFailureContext {
     pub stage: &'static str,
     pub generation_id: Option<String>,
     pub view_name: Option<String>,
+    pub plan_digest: Option<String>,
+    pub root_key: Option<Vec<u8>>,
     pub error: String,
 }
 
@@ -604,8 +609,8 @@ pub struct Namespace {
     pub(super) rule_changes: tokio::sync::Notify,
     pending_pages: Mutex<PendingPages>,
     active_generations: Mutex<BTreeSet<String>>,
-    last_failure: Mutex<Option<DerivedFailureContext>>,
-    known_runtime_provider_ids: Mutex<BTreeSet<String>>,
+    boundary_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pending_failures: Mutex<VecDeque<DerivedFailureContext>>,
     #[cfg(test)]
     materializations: AtomicUsize,
 }
@@ -643,8 +648,8 @@ impl Namespace {
             rule_changes: tokio::sync::Notify::new(),
             pending_pages: Mutex::default(),
             active_generations: Mutex::default(),
-            last_failure: Mutex::default(),
-            known_runtime_provider_ids: Mutex::default(),
+            boundary_locks: Mutex::default(),
+            pending_failures: Mutex::default(),
             #[cfg(test)]
             materializations: AtomicUsize::new(0),
         }
@@ -689,49 +694,45 @@ impl Namespace {
             .is_ok_and(|active| active.contains(generation_id))
     }
 
+    pub(crate) fn boundary_lock(&self, boundary_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .boundary_locks
+            .lock()
+            .expect("derived boundary lock table");
+        locks
+            .entry(boundary_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     pub(super) fn record_failure(
         &self,
         stage: &'static str,
         generation_id: Option<String>,
         view_name: Option<String>,
+        plan: Option<&DerivedPlan>,
         error: &CatalogError,
     ) {
-        if let Ok(mut last) = self.last_failure.lock() {
-            *last = Some(DerivedFailureContext {
+        if let Ok(mut queue) = self.pending_failures.lock() {
+            while queue.len() >= MAX_PENDING_FAILURES {
+                queue.pop_front();
+            }
+            queue.push_back(DerivedFailureContext {
                 stage,
                 generation_id,
                 view_name,
+                plan_digest: plan.map(|p| p.digest.clone()),
+                root_key: plan.map(|p| p.root.key.clone()),
                 error: error.to_string(),
             });
         }
     }
 
-    pub(crate) fn take_last_failure(&self) -> Option<DerivedFailureContext> {
-        self.last_failure
+    pub(crate) fn drain_failures(&self) -> Vec<DerivedFailureContext> {
+        self.pending_failures
             .lock()
-            .ok()
-            .and_then(|mut last| last.take())
-    }
-
-    pub(crate) fn record_runtime_providers(&self, providers: &[ProviderViewSpec]) {
-        if let Ok(mut known) = self.known_runtime_provider_ids.lock() {
-            for spec in providers {
-                known.insert(spec.id.clone());
-            }
-        }
-    }
-
-    pub(crate) fn merge_runtime_providers(
-        &self,
-        existing: &[ProviderViewSpec],
-        runtime: &[ProviderViewSpec],
-    ) -> Vec<ProviderViewSpec> {
-        let known = self
-            .known_runtime_provider_ids
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
-        rule_switch::merge_runtime_providers(existing, runtime, &known)
+            .map(|mut queue| queue.drain(..).collect())
+            .unwrap_or_default()
     }
 
     pub(super) fn manages_files(&self) -> bool {
@@ -778,7 +779,7 @@ impl Namespace {
         }
         .await;
         if let Err(error) = &result {
-            self.record_failure("prepare", None, plan_view_id(encoded), error);
+            self.record_failure("prepare", None, plan_view_id(encoded), Some(encoded), error);
         }
         result
     }
@@ -800,6 +801,7 @@ impl Namespace {
                 "page",
                 Some(binding.generation_id.clone()),
                 plan_view_id(&binding.plan),
+                Some(&binding.plan),
                 error,
             );
         }

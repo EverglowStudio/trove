@@ -5,6 +5,7 @@
 use super::*;
 use crate::mount::tests as mount_tests;
 use std::collections::BTreeSet;
+use tokio_util::sync::CancellationToken;
 use trove_core::library::{
     ItemFilter, ItemQuery,
     catalog::{
@@ -740,7 +741,6 @@ async fn exercise_runtime_manifest_rule_hot_switch() {
     );
 
     let namespace = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
-    namespace.record_runtime_providers(&runtime_v1);
     let mut options = config.options();
     options.derived_namespace = Some(namespace.clone());
     let mount = host.files().initialize_mount(options).await.unwrap();
@@ -1013,12 +1013,11 @@ async fn exercise_runtime_manifest_rule_hot_switch() {
         "failed rule switch must keep active generation untouched"
     );
 
-    // Plugin removal (`alpha` removed, only `beta` remains): merge drops `alpha` cleanly.
+    // Plugin removal (`alpha` removed, only `beta` remains): stateless overlay drops `alpha` cleanly.
     let runtime_beta_only = vec![make_spec("beta", "Beta", "b1")];
-    let merged_after_remove =
-        namespace.merge_runtime_providers(&date_plan_v2.definition.providers, &runtime_beta_only);
-    assert_eq!(merged_after_remove.len(), 1);
-    assert_eq!(merged_after_remove[0].id, "beta");
+    let overlaid_after_remove = overlay_runtime_providers(&[], &runtime_beta_only);
+    assert_eq!(overlaid_after_remove.len(), 1);
+    assert_eq!(overlaid_after_remove[0].id, "beta");
 
     MountService::close(mount.as_ref(), old_handle)
         .await
@@ -1033,4 +1032,402 @@ async fn exercise_runtime_manifest_rule_hot_switch() {
     mount.detach(session).await.unwrap();
     mount.close().await.unwrap();
     host.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removed_runtime_provider_drops_after_host_restart_matching_live_peer() {
+    Box::pin(exercise_restart_drops_removed_runtime_provider()).await;
+}
+
+async fn exercise_restart_drops_removed_runtime_provider() {
+    let make_spec = |prov: &str, label: &str, code: &str| ProviderViewSpec {
+        id: prov.into(),
+        label: label.into(),
+        short_code: Some(code.into()),
+        layout: NativeViewLayout::CreatorWorks,
+        creator_role: None,
+        group_as_work_in_date_type: false,
+        date_keep_videos_flat: false,
+        date_source_label: Some(DateSourceLabel {
+            code: Some(code.into()),
+            max_chars: 48,
+            separator: None,
+        }),
+        date_creator_split_at: None,
+    };
+
+    let runtime_v1 = vec![
+        make_spec("alpha", "Alpha", "a1"),
+        make_spec("beta", "Beta", "b1"),
+    ];
+    let runtime_v2_alpha_removed = vec![make_spec("beta", "Beta", "b1")];
+
+    struct SeededPeer {
+        host: Arc<crate::TroveHost>,
+        mount: Arc<weft_file_host::mount::MountHost>,
+        namespace: Arc<Namespace>,
+        config: crate::mount::Config,
+        date_boundary_id: String,
+        native_boundary_id: String,
+    }
+
+    async fn seed_peer(root_dir: &std::path::Path, runtime_v1: &[ProviderViewSpec]) -> SeededPeer {
+        let host = crate::TroveHost::initialize(mount_tests::library(&root_dir.join("library")))
+            .await
+            .unwrap();
+        let config = mount_tests::config(&host, root_dir.join("unused")).await;
+        let owner = host.files().owner();
+        let library = Library::local(owner.clone(), &config.workspace_id);
+        library.catalog().initialize().await.unwrap();
+        library.saved_views().initialize().await.unwrap();
+
+        for (prov, creator, title, filename) in [
+            ("alpha", "Creator Alpha", "Alpha Work", "alpha.mp4"),
+            ("beta", "Creator Beta", "Beta Work", "beta.mp4"),
+        ] {
+            let input = root_dir.join(filename);
+            std::fs::write(&input, PAYLOAD).unwrap();
+            let manifest = owner.files().unwrap().import_file(&input).await.unwrap();
+            let file_meta = ItemFile {
+                hash: manifest.hash,
+                size: manifest.size,
+                media_type: "video/mp4".into(),
+            };
+            let file_id = library
+                .apply(
+                    id(),
+                    None,
+                    vec![ItemMutation::Create {
+                        temp_id: "file".into(),
+                        kind: ItemContentKind::File,
+                        types: vec![],
+                        title: filename.into(),
+                        properties: Default::default(),
+                        file: Some(file_meta.clone()),
+                    }],
+                )
+                .await
+                .unwrap()
+                .created_items["file"]
+                .clone();
+            let payload = serde_json::json!({
+                "author": {
+                    "external_id": { "namespace": prov, "value": format!("creator-{prov}") },
+                    "title": creator,
+                    "role": "creator"
+                },
+                "work": {
+                    "external_id": { "namespace": prov, "value": format!("work-{prov}") },
+                    "title": title
+                },
+                "media": {
+                    "external_id": { "namespace": prov, "value": format!("media-{prov}") },
+                    "name": filename,
+                    "kind": "video"
+                }
+            });
+            let facts = PublicationMetadata::parse(&serde_json::to_vec(&payload).unwrap()).unwrap();
+            library
+                .catalog()
+                .project_metadata(
+                    prov,
+                    PublishedFile {
+                        item_id: &file_id,
+                        file: Some(&file_meta),
+                        first_published_at_ms: Some(JULY_01),
+                        ..Default::default()
+                    },
+                    &facts,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Saved preset views carry ZERO provider rules in CRDT (`providers = []`).
+        let saved = library.saved_views();
+        let registry = presets::registry().unwrap();
+        let date_def = presets::date_type();
+        let native_def = presets::native();
+        let date_view_id = saved
+            .create(
+                id(),
+                None,
+                date_def.clone(),
+                registry.compile(&date_def.query).unwrap(),
+                true,
+            )
+            .await
+            .unwrap()
+            .created_items[CREATED_VIEW]
+            .clone();
+        let native_view_id = saved
+            .create(
+                id(),
+                None,
+                native_def.clone(),
+                registry.compile(&native_def.query).unwrap(),
+                true,
+            )
+            .await
+            .unwrap()
+            .created_items[CREATED_VIEW]
+            .clone();
+
+        let date_plan_v1 = saved
+            .open_with_runtime_providers(date_view_id.clone(), runtime_v1)
+            .await
+            .unwrap();
+        let native_plan_v1 = saved
+            .open_with_runtime_providers(native_view_id.clone(), runtime_v1)
+            .await
+            .unwrap();
+
+        let namespace = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
+        let mut options = config.options();
+        options.derived_namespace = Some(namespace.clone());
+        let mount = host.files().initialize_mount(options).await.unwrap();
+        let catalog = CatalogStore::open(&host.files().platform())
+            .await
+            .unwrap()
+            .with_derived_namespace(Some(namespace.clone()));
+
+        let date_boundary_id = id();
+        let native_boundary_id = id();
+        let date_req = DerivedMount {
+            boundary_id: date_boundary_id.clone(),
+            parent: OccurrenceId::ROOT,
+            name: "date-type".into(),
+            plan: saved_plan(&date_plan_v1, &date_plan_v1.root).unwrap(),
+        };
+        let native_req = DerivedMount {
+            boundary_id: native_boundary_id.clone(),
+            parent: OccurrenceId::ROOT,
+            name: "native".into(),
+            plan: saved_plan(&native_plan_v1, &native_plan_v1.root).unwrap(),
+        };
+        let _ = generation::install_generation(
+            &catalog,
+            mount.prepare_derived(date_req).await.unwrap(),
+            None,
+        )
+        .await;
+        let _ = generation::install_generation(
+            &catalog,
+            mount.prepare_derived(native_req).await.unwrap(),
+            None,
+        )
+        .await;
+
+        SeededPeer {
+            host,
+            mount,
+            namespace,
+            config,
+            date_boundary_id,
+            native_boundary_id,
+        }
+    }
+
+    // Peer 1 (live): mounts with [alpha, beta], stays open, then reconciles when `alpha` is removed.
+    let tmp_live = tempfile::tempdir().unwrap();
+    let SeededPeer {
+        host: live_host,
+        mount: live_mount,
+        namespace: live_ns,
+        config: live_config,
+        date_boundary_id: live_date_b,
+        native_boundary_id: live_native_b,
+    } = Box::pin(seed_peer(tmp_live.path(), &runtime_v1)).await;
+    // Reconcile once with v1 while running (no-op), then remove `alpha` while running.
+    assert_eq!(
+        rule_switch::reconcile_mounted_rules_with_providers(
+            &live_host.files(),
+            &live_mount,
+            &live_ns,
+            &live_config.mount_id,
+            &runtime_v1,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    let live_switched = rule_switch::reconcile_mounted_rules_with_providers(
+        &live_host.files(),
+        &live_mount,
+        &live_ns,
+        &live_config.mount_id,
+        &runtime_v2_alpha_removed,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(live_switched, 2);
+
+    let live_catalog = CatalogStore::open(&live_host.files().platform())
+        .await
+        .unwrap();
+    let live_date_gen = live_catalog
+        .current_derived_generation(&live_config.mount_id, &live_date_b)
+        .await
+        .unwrap()
+        .unwrap();
+    let live_native_gen = live_catalog
+        .current_derived_generation(&live_config.mount_id, &live_native_b)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Peer 2 (restarted): mounts with [alpha, beta], FULLY STOPS TroveHost + MountHost,
+    // then reopens with a brand-new TroveHost + Namespace (ZERO in-memory history!)
+    // without plugin `alpha` (`runtime = [beta]`).
+    let tmp_restarted = tempfile::tempdir().unwrap();
+    let SeededPeer {
+        host: host_before,
+        mount: mount_before,
+        namespace: _ns_before,
+        config: restart_config,
+        date_boundary_id: restart_date_b,
+        native_boundary_id: restart_native_b,
+    } = Box::pin(seed_peer(tmp_restarted.path(), &runtime_v1)).await;
+    let crdt_before_restart = ItemReadVersion::from(
+        &Library::local(host_before.files().owner(), &restart_config.workspace_id)
+            .state()
+            .await
+            .unwrap(),
+    );
+    mount_before.close().await.unwrap();
+    host_before.close().await.unwrap();
+
+    // Fresh process / fresh TroveHost::open + fresh Namespace!
+    let reopened =
+        crate::TroveHost::open(mount_tests::library(&tmp_restarted.path().join("library")))
+            .await
+            .unwrap();
+    let reopened_ns = Arc::new(Namespace::for_mount(
+        reopened.files().owner(),
+        reopened.management(),
+        None,
+    ));
+    let mut reopened_opts = restart_config.options();
+    reopened_opts.derived_namespace = Some(reopened_ns.clone());
+    let reopened_mount = reopened.files().open_mount(reopened_opts).await.unwrap();
+
+    let restarted_switched = rule_switch::reconcile_mounted_rules_with_providers(
+        &reopened.files(),
+        &reopened_mount,
+        &reopened_ns,
+        &restart_config.mount_id,
+        &runtime_v2_alpha_removed,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        restarted_switched, 2,
+        "restarted host without plugin alpha must drop alpha on both date-type and native"
+    );
+
+    // Zero CRDT writes on restart + reconciliation.
+    let crdt_after_restart = ItemReadVersion::from(
+        &Library::local(reopened.files().owner(), &restart_config.workspace_id)
+            .state()
+            .await
+            .unwrap(),
+    );
+    assert_eq!(crdt_before_restart, crdt_after_restart);
+
+    let restarted_catalog = CatalogStore::open(&reopened.files().platform())
+        .await
+        .unwrap();
+    let restarted_date_gen = restarted_catalog
+        .current_derived_generation(&restart_config.mount_id, &restart_date_b)
+        .await
+        .unwrap()
+        .unwrap();
+    let restarted_native_gen = restarted_catalog
+        .current_derived_generation(&restart_config.mount_id, &restart_native_b)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Verify `alpha` did NOT survive restart as an embedded rule!
+    let restarted_date_plan = decode_plan(&restarted_date_gen.binding.plan).unwrap();
+    let restarted_native_plan = decode_plan(&restarted_native_gen.binding.plan).unwrap();
+    assert_eq!(
+        restarted_date_plan
+            .definition
+            .providers
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["beta"]
+    );
+    assert_eq!(
+        restarted_native_plan
+            .definition
+            .providers
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["beta"]
+    );
+
+    // Verify restarted host and live peer match on exact providers and compiled digests
+    // (comparing `ViewPlan::generation.plan` which is workspace-ID-independent!).
+    let live_date_plan = decode_plan(&live_date_gen.binding.plan).unwrap();
+    let live_native_plan = decode_plan(&live_native_gen.binding.plan).unwrap();
+    assert_eq!(
+        restarted_date_plan.generation.plan,
+        live_date_plan.generation.plan
+    );
+    assert_eq!(
+        restarted_native_plan.generation.plan,
+        live_native_plan.generation.plan
+    );
+    // And verify the mounted digest matches `ViewPlan::derived_plan_digest` byte-for-byte.
+    assert_eq!(
+        restarted_date_gen.binding.plan.digest,
+        restarted_date_plan
+            .derived_plan_digest(FORMAT, &restarted_date_plan.root)
+            .unwrap()
+    );
+    assert_eq!(
+        restarted_native_gen.binding.plan.digest,
+        restarted_native_plan
+            .derived_plan_digest(FORMAT, &restarted_native_plan.root)
+            .unwrap()
+    );
+
+    // Confirm mounted `native` root no longer shows registered `"Alpha"` (now unregistered `"alpha"`).
+    let info = reopened_mount
+        .bootstrap(wire::BootstrapRequest {
+            mount_id: restart_config.mount_id.clone(),
+            process: weft_file_host::mount::extension_process_identity(std::process::id(), id())
+                .unwrap(),
+        })
+        .await
+        .unwrap();
+    let native_chain = lookup_chain(&reopened_mount, &info.session, &info.root, &["native"]).await;
+    let native_dirs =
+        list_names(&reopened_mount, &info.session, native_chain.last().unwrap()).await;
+    assert!(
+        native_dirs.contains(&"Beta".to_owned()),
+        "got {native_dirs:?}"
+    );
+    assert!(
+        !native_dirs.contains(&"Alpha".to_owned()),
+        "removed runtime provider Alpha must not survive host restart: {native_dirs:?}"
+    );
+    assert!(
+        native_dirs.contains(&"alpha".to_owned()),
+        "works for removed runtime provider should fall back to unregistered bucket: {native_dirs:?}"
+    );
+    reclaim_chain(&reopened_mount, &info.session, native_chain).await;
+    reopened_mount.detach(info.session).await.unwrap();
+
+    reopened_mount.close().await.unwrap();
+    reopened.close().await.unwrap();
+    live_mount.close().await.unwrap();
+    live_host.close().await.unwrap();
 }

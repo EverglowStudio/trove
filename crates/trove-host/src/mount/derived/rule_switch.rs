@@ -28,26 +28,98 @@ const MAX_RULE_SWITCH_RETRIES: usize = 3;
 const MAX_PROMOTE_STEPS: usize = 64;
 const MAX_PRUNE_BATCHES: usize = 64;
 
-/// Merge runtime plugin `ProviderViewSpec`s with an existing plan's provider specs.
+/// Overlay live runtime plugin `ProviderViewSpec`s onto an authoritative base
+/// provider list (from the CRDT `SavedView` definition) in canonical `id` order.
 ///
-/// Providers previously supplied by runtime plugins (`known_runtime_ids`) are replaced
-/// or removed according to the latest `runtime` list, while any non-runtime specs
-/// explicitly embedded in a saved view definition are preserved untouched.
-pub(crate) fn merge_runtime_providers(
-    existing: &[ProviderViewSpec],
+/// Because this function is completely stateless (never reading stale runtime
+/// providers persisted inside a mounted `ViewPlan` or in-memory process history),
+/// a restarted host and a live peer always compile byte-identical plans and
+/// digests from the same current plugin manifests.
+pub fn overlay_runtime_providers(
+    base: &[ProviderViewSpec],
     runtime: &[ProviderViewSpec],
-    known_runtime_ids: &BTreeSet<String>,
 ) -> Vec<ProviderViewSpec> {
     let mut merged: BTreeMap<String, ProviderViewSpec> = BTreeMap::new();
-    for spec in existing {
-        if !known_runtime_ids.contains(&spec.id) {
-            merged.insert(spec.id.clone(), spec.clone());
-        }
+    for spec in base {
+        merged.insert(spec.id.clone(), spec.clone());
     }
     for spec in runtime {
         merged.insert(spec.id.clone(), spec.clone());
     }
     merged.into_values().collect()
+}
+
+/// Resolve the authoritative CRDT base `ProviderViewSpec` list for a mounted
+/// preset view by reading its matching `SavedView` from CRDT storage.
+///
+/// Returns `Ok(None)` for inline (non-preset) views so runtime plugin updates
+/// never disturb inline views.
+async fn resolve_preset_base_providers(
+    files: &FileHost,
+    old_plan: &ViewPlan,
+) -> std::result::Result<Option<Vec<ProviderViewSpec>>, ConnectError> {
+    let as_saved = SavedView {
+        item_id: String::new(),
+        definition: old_plan.definition.clone(),
+        matching: old_plan.matching.clone(),
+        enabled: true,
+    };
+    let Some(kind) = as_saved.preset_kind() else {
+        return Ok(None);
+    };
+
+    let library =
+        trove_core::library::Library::local(files.owner(), &old_plan.root.library.workspace_id);
+    let saved_views = library.saved_views();
+    for attempt in 0..3usize {
+        let mut after = String::new();
+        let mut matches: Vec<Vec<ProviderViewSpec>> = Vec::new();
+        let mut retry = false;
+        loop {
+            match saved_views.list(after, 128).await {
+                Ok(page) => {
+                    for saved in page.entries {
+                        if saved.preset_kind() == Some(kind)
+                            && saved.definition.identity == old_plan.definition.identity
+                            && saved.definition.query == old_plan.definition.query
+                            && saved.definition.unit == old_plan.definition.unit
+                            && saved.definition.dates == old_plan.definition.dates
+                            && saved.definition.minimum_date == old_plan.definition.minimum_date
+                            && saved.definition.order == old_plan.definition.order
+                            && saved.matching == old_plan.matching
+                        {
+                            matches.push(saved.definition.providers);
+                        }
+                    }
+                    if !page.has_more || page.through.is_empty() {
+                        break;
+                    }
+                    after = page.through;
+                }
+                Err(error) if error.code == ErrorCode::Aborted && attempt + 1 < 3 => {
+                    retry = true;
+                    break;
+                }
+                Err(error) if error.code == ErrorCode::NotFound => {
+                    return Ok(Some(Vec::new()));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if retry {
+            tokio::task::yield_now().await;
+            continue;
+        }
+        if matches.len() == 1
+            || (matches.len() > 1 && matches.windows(2).all(|pair| pair[0] == pair[1]))
+        {
+            return Ok(Some(matches.remove(0)));
+        }
+        return Ok(Some(Vec::new()));
+    }
+    Err(ConnectError::aborted(
+        "saved view listing contended during rule reconciliation",
+    ))
 }
 
 /// Rebuild a `ViewPlan` against runtime plugin manifest specs via
@@ -226,13 +298,29 @@ fn native_branch_layout(
     ))
 }
 
-/// Clean up orphaned `phase='preparing'` derived generations while skipping any
-/// generation currently owned by an active compilation in `namespace`.
-pub(crate) async fn cleanup_orphan_preparing_generations(
+/// Clean up orphaned `phase='preparing'` derived generations strictly scoped to
+/// one `boundary_id` (and optionally one exact `expected_generation_id`).
+///
+/// Acquires the per-boundary lock non-blockingly (`try_lock_owned`) and re-reads
+/// `derived_generations` under that lock so an active preparation on this or any
+/// other boundary can never be released out from under its compiler.
+pub(crate) async fn cleanup_orphan_preparing_for_boundary(
     files: &FileHost,
     mount_id: &str,
+    boundary_id: &str,
+    expected_generation_id: Option<&str>,
     namespace: Option<&Namespace>,
 ) -> crate::Result<usize> {
+    let _boundary_guard = if let Some(ns) = namespace {
+        let lock = ns.boundary_lock(boundary_id);
+        let Ok(guard) = lock.try_lock_owned() else {
+            return Ok(0);
+        };
+        Some(guard)
+    } else {
+        None
+    };
+
     let catalog = CatalogStore::open(&files.platform())
         .await
         .map_err(weft_file_host::Error::from)?;
@@ -241,10 +329,11 @@ pub(crate) async fn cleanup_orphan_preparing_generations(
         .await
         .map_err(weft_file_host::Error::from)?;
     let mut cleaned = 0usize;
-    for row in generations
-        .into_iter()
-        .filter(|row| row.phase == DerivedPhase::Preparing)
-    {
+    for row in generations.into_iter().filter(|row| {
+        row.phase == DerivedPhase::Preparing
+            && row.boundary_id == boundary_id
+            && expected_generation_id.is_none_or(|expected| row.binding.generation_id == expected)
+    }) {
         if namespace.is_some_and(|ns| ns.is_generation_active(&row.binding.generation_id)) {
             continue;
         }
@@ -323,6 +412,10 @@ pub(crate) async fn prepare_rule_switch_candidate(
     new_plan: &ViewPlan,
     stop: &CancellationToken,
 ) -> CatalogResult<Option<GenerationRootRef>> {
+    let _boundary_guard = namespace
+        .boundary_lock(&current.boundary_id)
+        .lock_owned()
+        .await;
     if !catalog
         .derived_rule_switch_needed(mount_id, desired)
         .await?
@@ -393,6 +486,7 @@ pub(crate) async fn prepare_rule_switch_candidate(
                 "rule_switch",
                 Some(gen_id.clone()),
                 Some(current.name.clone()),
+                Some(&desired.plan),
                 &error,
             );
             release_and_prune_preparation(files, catalog, mount_id, &gen_id).await;
@@ -485,7 +579,6 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
     runtime_providers: &[ProviderViewSpec],
     stop: &CancellationToken,
 ) -> crate::Result<usize> {
-    namespace.record_runtime_providers(runtime_providers);
     let catalog = CatalogStore::open(&files.platform())
         .await
         .map_err(weft_file_host::Error::from)?
@@ -533,9 +626,25 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
             else {
                 break;
             };
-            let merged = namespace
-                .merge_runtime_providers(&old_plan.definition.providers, runtime_providers);
-            let new_plan = match with_runtime_providers(&old_plan, &merged) {
+            let base_providers = match resolve_preset_base_providers(files, &old_plan).await {
+                Ok(Some(base)) => base,
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "trove::views",
+                        category = "derived_candidate_failed",
+                        view_name = %current.name,
+                        boundary_id = %current.boundary_id,
+                        generation = %current.binding.generation_id,
+                        stage = "rule_switch_resolve_saved_view",
+                        error = %error,
+                        "failed to resolve saved preset view for rule switch; keeping active generation"
+                    );
+                    break;
+                }
+            };
+            let effective = overlay_runtime_providers(&base_providers, runtime_providers);
+            let new_plan = match with_runtime_providers(&old_plan, &effective) {
                 Ok(plan) => plan,
                 Err(error) => {
                     tracing::warn!(
@@ -551,6 +660,19 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                     break;
                 }
             };
+            if new_plan.node(&root).is_err() {
+                tracing::warn!(
+                    target: "trove::views",
+                    category = "derived_candidate_failed",
+                    view_name = %current.name,
+                    boundary_id = %current.boundary_id,
+                    generation = %current.binding.generation_id,
+                    stage = "rule_switch_root",
+                    error = "mounted boundary root no longer exists in updated runtime provider rules",
+                    "runtime provider update removed mounted subdirectory root; keeping active generation"
+                );
+                break;
+            }
             let encoded = match saved_plan(&new_plan, &root) {
                 Ok(encoded) => encoded,
                 Err(error) => {
@@ -715,7 +837,6 @@ pub(crate) async fn maintain(
 ) -> crate::Result<()> {
     let mut changes = files.owner().changes();
     let mut last_providers = canonical_provider_specs(management.provider_views().await);
-    namespace.record_runtime_providers(&last_providers);
     let _ = reconcile_mounted_rules_with_providers(
         files,
         mounted,

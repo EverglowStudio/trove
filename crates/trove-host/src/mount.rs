@@ -333,16 +333,19 @@ impl TroveHost {
         .await
     }
 
-    /// Release and prune any orphaned `phase='preparing'` derived generations on
-    /// the attached mount without disturbing currently active compilations.
-    pub async fn cleanup_orphan_view_preparations(&self) -> Result<usize> {
+    /// Release and prune orphaned `phase='preparing'` derived generations strictly
+    /// scoped to one `boundary_id` on the attached mount without disturbing any
+    /// other boundary or active compilation.
+    pub async fn cleanup_orphan_view_preparations(&self, boundary_id: &str) -> Result<usize> {
         let attached = self.attached_mount_context()?;
         let mount_id = attached
             .mount_id
             .ok_or(Error::Invalid("mount identifier is unavailable"))?;
-        derived::rule_switch::cleanup_orphan_preparing_generations(
+        derived::rule_switch::cleanup_orphan_preparing_for_boundary(
             &self.files,
             &mount_id,
+            boundary_id,
+            None,
             attached.namespace.as_deref(),
         )
         .await
@@ -660,83 +663,116 @@ fn retain_failure(failure: &watch::Sender<Option<Error>>, result: &Result<()>) {
 }
 
 /// Emit structured diagnostics for a failed derived candidate (never dropping
-/// the `weft_file_host::Error` payload) and reclaim any orphaned
-/// `phase='preparing'` generations that are not owned by an active compilation.
+/// the `weft_file_host::Error` payload) and reclaim orphaned `phase='preparing'`
+/// rows strictly scoped to the specific failed boundary without ever touching
+/// another boundary's live preparation.
 pub(crate) async fn report_and_cleanup_derived_failure(
     files: &FileHost,
     mount_id: &str,
     namespace: &derived::Namespace,
     error: &weft_file_host::Error,
 ) -> usize {
-    let context = namespace.take_last_failure();
-    let mut view_name = context.as_ref().and_then(|c| c.view_name.clone());
-    let mut generation = context.as_ref().and_then(|c| c.generation_id.clone());
-    let mut boundary_id: Option<String> = None;
-    let stage = context.as_ref().map_or("refresh", |c| c.stage);
-    let detail = context
-        .as_ref()
-        .map_or_else(|| error.to_string(), |c| c.error.clone());
+    let contexts = namespace.drain_failures();
+    if contexts.is_empty() {
+        tracing::warn!(
+            target: "trove::views",
+            category = "derived_candidate_failed",
+            mount_id = %mount_id,
+            view_name = "unknown",
+            boundary_id = "unknown",
+            generation = "none",
+            stage = "refresh",
+            error = %error,
+            detail = %error,
+            "derived candidate failed; active generation remains readable"
+        );
+        return 0;
+    }
 
-    if let Ok(catalog) = weft_mount_catalog::CatalogStore::open(&files.platform()).await
-        && let Ok(rows) = catalog.derived_generations(mount_id).await
-    {
-        let matched = generation
-            .as_deref()
-            .and_then(|gen_id| rows.iter().find(|row| row.binding.generation_id == gen_id))
-            .or_else(|| {
-                rows.iter().find(|row| {
-                    row.phase == weft_mount_catalog::DerivedPhase::Preparing
-                        && !namespace.is_generation_active(&row.binding.generation_id)
-                })
-            })
-            .or_else(|| {
-                view_name.as_deref().and_then(|name| {
-                    rows.iter().find(|row| {
-                        row.name == name
-                            || derived::plan_view_id(&row.binding.plan).as_deref() == Some(name)
-                    })
-                })
-            });
-        if let Some(row) = matched {
-            view_name = Some(row.name.clone());
-            boundary_id = Some(row.boundary_id.clone());
-            if generation.is_none() {
-                generation = Some(row.binding.generation_id.clone());
+    let rows = match weft_mount_catalog::CatalogStore::open(&files.platform()).await {
+        Ok(catalog) => catalog.derived_generations(mount_id).await.ok(),
+        Err(_) => None,
+    };
+
+    let mut total_cleaned = 0usize;
+    for context in contexts {
+        let mut view_name = context.view_name.clone();
+        let mut generation = context.generation_id.clone();
+        let mut boundary_id: Option<String> = None;
+        let mut expected_preparing_gen: Option<String> = None;
+
+        if let Some(rows) = &rows {
+            let matched = context
+                .generation_id
+                .as_deref()
+                .and_then(|gen_id| rows.iter().find(|row| row.binding.generation_id == gen_id))
+                .or_else(|| {
+                    if context.generation_id.is_some() {
+                        return None;
+                    }
+                    let digest = context.plan_digest.as_deref()?;
+                    let root_key = context.root_key.as_deref()?;
+                    let mut matching_rows = rows.iter().filter(|row| {
+                        row.binding.plan.digest == digest && row.binding.plan.root.key == root_key
+                    });
+                    let first = matching_rows.next()?;
+                    if matching_rows.any(|row| row.boundary_id != first.boundary_id) {
+                        return None;
+                    }
+                    Some(first)
+                });
+            if let Some(row) = matched {
+                view_name = Some(row.name.clone());
+                boundary_id = Some(row.boundary_id.clone());
+                if generation.is_none() {
+                    generation = Some(row.binding.generation_id.clone());
+                }
+                if context.generation_id.as_deref() == Some(row.binding.generation_id.as_str())
+                    && row.phase == weft_mount_catalog::DerivedPhase::Preparing
+                {
+                    expected_preparing_gen = Some(row.binding.generation_id.clone());
+                }
+            }
+        }
+
+        tracing::warn!(
+            target: "trove::views",
+            category = "derived_candidate_failed",
+            mount_id = %mount_id,
+            view_name = %view_name.as_deref().unwrap_or("unknown"),
+            boundary_id = %boundary_id.as_deref().unwrap_or("unknown"),
+            generation = %generation.as_deref().unwrap_or("none"),
+            stage = context.stage,
+            error = %error,
+            detail = %context.error,
+            "derived candidate failed; active generation remains readable"
+        );
+
+        let Some(failed_boundary_id) = boundary_id else {
+            continue;
+        };
+        match derived::rule_switch::cleanup_orphan_preparing_for_boundary(
+            files,
+            mount_id,
+            &failed_boundary_id,
+            expected_preparing_gen.as_deref(),
+            Some(namespace),
+        )
+        .await
+        {
+            Ok(cleaned) => total_cleaned += cleaned,
+            Err(cleanup_error) => {
+                tracing::warn!(
+                    target: "trove::views",
+                    category = "derived_candidate_failed",
+                    mount_id = %mount_id,
+                    boundary_id = %failed_boundary_id,
+                    stage = "orphan_preparing_cleanup",
+                    error = %cleanup_error,
+                    "failed to clean up orphaned preparing derived generation"
+                );
             }
         }
     }
-
-    tracing::warn!(
-        target: "trove::views",
-        category = "derived_candidate_failed",
-        mount_id = %mount_id,
-        view_name = %view_name.as_deref().unwrap_or("unknown"),
-        boundary_id = %boundary_id.as_deref().unwrap_or("unknown"),
-        generation = %generation.as_deref().unwrap_or("none"),
-        stage = stage,
-        error = %error,
-        detail = %detail,
-        "derived candidate failed; active generation remains readable"
-    );
-
-    match derived::rule_switch::cleanup_orphan_preparing_generations(
-        files,
-        mount_id,
-        Some(namespace),
-    )
-    .await
-    {
-        Ok(cleaned) => cleaned,
-        Err(cleanup_error) => {
-            tracing::warn!(
-                target: "trove::views",
-                category = "derived_candidate_failed",
-                mount_id = %mount_id,
-                stage = "orphan_preparing_cleanup",
-                error = %cleanup_error,
-                "failed to clean up orphaned preparing derived generations"
-            );
-            0
-        }
-    }
+    total_cleaned
 }

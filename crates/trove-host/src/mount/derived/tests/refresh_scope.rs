@@ -1742,3 +1742,215 @@ async fn objects_view_localizes_representation_edges_and_matches_full_rebuild() 
     drop(ns);
     owner.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn location_tree_with_related_author_exists_predicate_invalidates_on_author_property_change()
+{
+    use trove_core::library::{
+        ItemEdgePredicate,
+        catalog::{
+            ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION, FILE_TYPE,
+            LOCATED_AT_RELATION, SOURCE_LOCATION_TYPE, WORK_ARTIFACT_RELATION, WORK_TYPE,
+            facts::{MEDIA_ROLE, SOURCE_PARENT_DIR, SOURCE_REL_PATH, SOURCE_ROOT_ID},
+        },
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let owner = Owner::open(&format!(
+        "sqlite:{}",
+        dir.path().join("location-tree-related-pred.db").display()
+    ))
+    .await
+    .unwrap();
+    let lib = Library::local(owner.clone(), "location-tree-related-pred");
+    lib.catalog().initialize().await.unwrap();
+
+    let mut extra_schema = SchemaSet::new("test:location_author_filter");
+    extra_schema.property(
+        "test:author_approved",
+        ItemSchemaValueType::Integer,
+        ItemSchemaCardinality::One,
+        true,
+    );
+    apply(&lib, extra_schema.mutations().unwrap()).await;
+
+    let mut author_props = ItemProperties::default();
+    author_props.insert("test:author_approved".into(), json!(1));
+    let mut loc_props = ItemProperties::default();
+    loc_props.insert(SOURCE_ROOT_ID.into(), json!("root-mac"));
+    loc_props.insert(SOURCE_PARENT_DIR.into(), json!("photos"));
+    loc_props.insert(SOURCE_REL_PATH.into(), json!("photos/approved.jpg"));
+
+    let mut rep_props = ItemProperties::default();
+    rep_props.insert(MEDIA_ROLE.into(), json!("primary"));
+
+    let seeded = apply(
+        &lib,
+        vec![
+            ItemMutation::Create {
+                temp_id: "author".into(),
+                title: "Approved Author".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![AUTHOR_TYPE.into()],
+                properties: author_props,
+                file: None,
+            },
+            item("work", &[WORK_TYPE]),
+            item("art", &[ARTIFACT_TYPE]),
+            ItemMutation::Create {
+                temp_id: "file".into(),
+                title: "approved.jpg".into(),
+                kind: ItemContentKind::File,
+                types: vec![FILE_TYPE.into()],
+                properties: Default::default(),
+                file: Some(ItemFile {
+                    hash: "cc".repeat(32),
+                    size: 128,
+                    media_type: "image/jpeg".into(),
+                }),
+            },
+            ItemMutation::Create {
+                temp_id: "loc".into(),
+                title: "approved.jpg".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![SOURCE_LOCATION_TYPE.into()],
+                properties: loc_props,
+                file: None,
+            },
+            link("author", "work", AUTHORED_RELATION),
+            link("work", "art", WORK_ARTIFACT_RELATION),
+            ItemMutation::Link {
+                temp_id: uuid::Uuid::now_v7().to_string(),
+                parent: ItemRef::Temp("art".into()),
+                child: ItemRef::Temp("file".into()),
+                relation: ARTIFACT_FILE_RELATION.into(),
+                types: vec![],
+                name: String::new(),
+                order: ItemOrderTarget::End,
+                properties: rep_props,
+            },
+            link("art", "loc", LOCATED_AT_RELATION),
+        ],
+    )
+    .await;
+
+    // Build a LocationTree view whose Work selection requires an incoming
+    // `authored` Author with `test:author_approved == 1`.
+    let query = QueryRef {
+        id: "test:location_approved_author".into(),
+        version: 1,
+    };
+    let selection_predicate = ItemPredicate::And {
+        predicates: vec![
+            ItemPredicate::from(ItemFilter {
+                types: vec![WORK_TYPE.into()],
+                properties: Vec::new(),
+            }),
+            ItemPredicate::Exists {
+                relation: AUTHORED_RELATION.into(),
+                direction: ItemRelationDirection::Incoming,
+                edge_predicate: ItemEdgePredicate::default(),
+                target_predicate: Box::new(ItemPredicate::from(ItemFilter {
+                    types: vec![AUTHOR_TYPE.into()],
+                    properties: vec![ItemPropertyFilter {
+                        path: vec!["test:author_approved".into()],
+                        operator: ItemPropertyOperator::Eq,
+                        value: ItemScalar::Integer(1),
+                    }],
+                })),
+            },
+        ],
+    };
+    let registry = QueryRegistry::new(vec![QuerySpec {
+        identity: query.clone(),
+        scope: ItemQueryScope::All,
+        predicate: selection_predicate.into(),
+        result_unit: ResultUnit::Work,
+    }])
+    .unwrap();
+    let def = ViewDefinition {
+        identity: ViewRef {
+            id: "test:approved_locations".into(),
+            version: 1,
+        },
+        query,
+        unit: DateUnitSelector::Identity,
+        dates: DatePolicy {
+            fields: vec![presets::field(
+                trove_core::library::catalog::facts::TimeField::Published,
+                DateSourceSelector::Unit,
+            )],
+            reduce: DateSourceReduce::Earliest,
+            group_tz: DateTimeZone::Named { name: "UTC".into() },
+        },
+        minimum_date: None,
+        order: vec![ItemQueryOrder::Title {
+            direction: ItemSortDirection::Asc,
+        }],
+        providers: Vec::new(),
+        tree: Node {
+            id: "approved:locations".into(),
+            operation: Operation::LocationTree {
+                tree: presets::location_tree_spec(),
+                name: name(NameToken::OriginalName),
+            },
+        },
+    };
+    let plan = Views::new(&lib, registry, vec![def.clone()])
+        .unwrap()
+        .open(&def.identity)
+        .await
+        .unwrap();
+    assert!(
+        !plan.has_local_anchors(),
+        "Exists selection predicate must disqualify owner-local LocationTree shortcut"
+    );
+
+    let ns = Namespace::new(owner.clone());
+    let initial_input = input(&lib).await;
+    let prepared = ns
+        .prepare(&saved_plan(&plan, &plan.root).unwrap(), &initial_input)
+        .await
+        .unwrap();
+    let mut binding = DerivedBinding {
+        input: initial_input,
+        plan: prepared,
+        generation_id: uuid::Uuid::now_v7().to_string(),
+    };
+    let initial_page = ns.page(&binding, &binding.plan.root, "", 32).await.unwrap();
+    assert_eq!(
+        initial_page
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["photos"]
+    );
+
+    // Mutate ONLY the Author's `test:author_approved` from 1 -> 0 (touching ZERO
+    // Work, Artifact, File, or SourceLocation items). Must NOT return Unchanged!
+    apply(
+        &lib,
+        vec![ItemMutation::SetProperty {
+            item: ItemRef::Id(seeded["author"].clone()),
+            key: "test:author_approved".into(),
+            value: Some(json!(0)),
+        }],
+    )
+    .await;
+    let refresh = step(&ns, &lib, &mut binding).await;
+    assert!(
+        matches!(refresh, DerivedRefresh::Full(_)),
+        "LocationTree with Exists(authored) Author predicate must invalidate when Author property changes, got {refresh:?}"
+    );
+    binding.generation_id = uuid::Uuid::now_v7().to_string();
+    let updated_page = ns.page(&binding, &binding.plan.root, "", 32).await.unwrap();
+    assert!(
+        updated_page.entries.is_empty(),
+        "excluding the Author must remove its Work from the LocationTree view"
+    );
+
+    drop(lib);
+    drop(ns);
+    owner.close().await.unwrap();
+}

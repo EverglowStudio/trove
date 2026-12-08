@@ -735,15 +735,20 @@ async fn derived_candidate_failure_logs_structured_context_and_cleans_orphan_pre
     )
     .await;
 
-    // Create one orphaned `preparing` generation on `failed_boundary` and one
-    // actively-owned `preparing` generation on `active_boundary`.
+    // Create one orphaned `preparing` generation on `failed_boundary` (boundary A)
+    // and one freshly committed `preparing` generation on `active_boundary` (boundary B)
+    // that has NOT entered `directory_page` yet (so it is NOT in `namespace.active_generations`).
     let orphan_prep = catalog.begin_derived(mount_id, &req_failed).await.unwrap();
     let active_prep = catalog.begin_derived(mount_id, &req_active).await.unwrap();
-    let active_guard = namespace.track_active_generation(active_prep.binding.generation_id.clone());
+    assert!(
+        !namespace.is_generation_active(&active_prep.binding.generation_id),
+        "test must exercise the window before boundary B enters its first page callback"
+    );
     namespace.record_failure(
         "page",
         Some(orphan_prep.binding.generation_id.clone()),
         Some("date-type".into()),
+        Some(&req_failed.plan),
         &CatalogError::Capacity,
     );
 
@@ -771,7 +776,7 @@ async fn derived_candidate_failure_logs_structured_context_and_cleans_orphan_pre
         let ns = namespace.clone();
         let mid = mount_id.clone();
         WithDispatch {
-            dispatch,
+            dispatch: dispatch.clone(),
             inner: Box::pin(async move {
                 crate::mount::report_and_cleanup_derived_failure(&files, &mid, &ns, &err).await
             }),
@@ -781,7 +786,7 @@ async fn derived_candidate_failure_logs_structured_context_and_cleans_orphan_pre
 
     assert_eq!(
         cleaned, 1,
-        "only the orphaned preparing generation must be released"
+        "only boundary A's orphaned preparing generation must be released"
     );
 
     // Verify structured tracing event carried view_name, boundary_id, generation, stage, and error.
@@ -818,28 +823,59 @@ async fn derived_candidate_failure_logs_structured_context_and_cleans_orphan_pre
         );
     }
 
-    // Orphaned preparing generation is gone; active compiling boundary's preparing
-    // generation stays untouched while its guard is held.
+    // Boundary A's orphaned preparing row is gone; boundary B's preparing row
+    // stays 100% untouched even though B was not yet in `active_generations`!
     let remaining = catalog.derived_generations(mount_id).await.unwrap();
     assert!(
         !remaining
             .iter()
             .any(|row| row.binding.generation_id == orphan_prep.binding.generation_id),
-        "orphaned preparing generation must be released and pruned"
+        "failed boundary A's orphaned preparing generation must be released and pruned"
     );
     assert!(
         remaining.iter().any(|row| {
             row.binding.generation_id == active_prep.binding.generation_id
                 && row.phase == DerivedPhase::Preparing
         }),
-        "actively compiling boundary's preparing generation must not be disrupted"
+        "boundary B's live preparing generation must never be released by boundary A's failure"
     );
 
-    // Once the active guard drops, cleanup removes the remaining preparing row cleanly.
-    drop(active_guard);
-    let cleaned_after = rule_switch::cleanup_orphan_preparing_generations(
+    // An unattributed failure (no failure context) must log and touch ZERO rows.
+    let cleaned_unattributed = crate::mount::report_and_cleanup_derived_failure(
         &host.files(),
         mount_id,
+        &namespace,
+        &weft_file_host::Error::Catalog(CatalogError::Conflict),
+    )
+    .await;
+    assert_eq!(cleaned_unattributed, 0);
+
+    // Holding boundary B's per-boundary lock prevents same-boundary cleanup too.
+    let boundary_b_lock = namespace
+        .boundary_lock(&active_boundary_id)
+        .lock_owned()
+        .await;
+    let cleaned_while_locked = rule_switch::cleanup_orphan_preparing_for_boundary(
+        &host.files(),
+        mount_id,
+        &active_boundary_id,
+        None,
+        Some(&namespace),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        cleaned_while_locked, 0,
+        "locked boundary B must not have its preparing row released"
+    );
+
+    // Once boundary B's lock drops, per-boundary cleanup removes B's orphaned row cleanly.
+    drop(boundary_b_lock);
+    let cleaned_after = rule_switch::cleanup_orphan_preparing_for_boundary(
+        &host.files(),
+        mount_id,
+        &active_boundary_id,
+        None,
         Some(&namespace),
     )
     .await
