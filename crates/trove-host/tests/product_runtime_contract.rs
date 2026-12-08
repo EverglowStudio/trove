@@ -88,8 +88,8 @@ impl Fixture {
         }
         let mut gates = Vec::new();
         for (role, name) in [
-            ("file-store-migration", "migration.lock"),
-            ("file-store-writers", "active-writers.lock"),
+            ("cas-migration", "migration.lock"),
+            ("cas-writers", "active-writers.lock"),
         ] {
             let path = legacy.join(name);
             fs::write(&path, format!("existing {role} gate")).unwrap();

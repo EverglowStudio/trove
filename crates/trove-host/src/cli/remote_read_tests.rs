@@ -22,7 +22,7 @@ fn write_private(path: &Path, bytes: &[u8]) {
 const PEER_WORKSPACE: &str = "fixture-peer";
 const NODE: &str = "fixture-node";
 fn local_workspace() -> String {
-    format!("file-store:{}", "a".repeat(64))
+    format!("archive:{}", "a".repeat(64))
 }
 
 fn mapping(root: &Path, local: &str, remote: &str) -> PathBuf {

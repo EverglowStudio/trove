@@ -74,6 +74,8 @@ pub struct Request {
     pub writer_lock_fd: Option<i32>,
     pub source_lock_fds: Vec<SourceLockFd>,
 }
+pub(crate) const SOURCE_LOCK_ROLES: [&str; 2] = ["cas-migration", "cas-writers"];
+
 impl Request {
     pub fn validate(&self) -> Result<()> {
         self.binding().map(|_| ())
@@ -94,7 +96,7 @@ impl Request {
         for (index, source) in self.source_lock_fds.iter().enumerate() {
             if source.fd < 3
                 || Some(source.fd) == self.writer_lock_fd
-                || source.role != ["file-store-migration", "file-store-writers"][index]
+                || source.role != SOURCE_LOCK_ROLES[index]
                 || self.source_lock_fds[..index]
                     .iter()
                     .any(|other| other.fd == source.fd)

@@ -158,8 +158,8 @@ pub(super) fn load(request: &Request) -> Result<Binding> {
                 return Err(Error::Invalid("external CAS directory required"));
             }
             for (gate, (role, basename)) in binding.source_gates.iter().zip([
-                ("file-store-migration", "migration.lock"),
-                ("file-store-writers", "active-writers.lock"),
+                (super::SOURCE_LOCK_ROLES[0], "migration.lock"),
+                (super::SOURCE_LOCK_ROLES[1], "active-writers.lock"),
             ]) {
                 canonical(&gate.path)?;
                 if gate.role != role

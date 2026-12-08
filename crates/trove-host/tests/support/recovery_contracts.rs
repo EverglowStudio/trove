@@ -235,7 +235,7 @@ async fn abandoned_recover_observer_keeps_all_gates_until_real_database_close() 
         writer_lock_fd: Some(writer.as_raw_fd()),
         source_lock_fds: sources
             .iter()
-            .zip(["file-store-migration", "file-store-writers"])
+            .zip(["cas-migration", "cas-writers"])
             .map(|(file, role)| SourceLockFd {
                 role: role.into(),
                 fd: file.as_raw_fd(),

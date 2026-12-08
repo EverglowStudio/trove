@@ -430,7 +430,7 @@ cargo test --locked -p trove-host --features nas --test nas_management_auth_cont
   -- --exact --ignored --test-threads=1
 ```
 
-### Serving a shared file-store object library
+### Serving a shared external CAS object library
 
 Keep the NAS database and role state on local storage. Initialize the role
 once in its own PostgreSQL database and data root. A SQLite backup on the SSD
@@ -441,7 +441,7 @@ Configure two read-only bind mounts under the initialized role root:
 
 | Host directory | Role directory |
 | --- | --- |
-| The authoritative file-store objects | `cas/objects` |
+| The authoritative external CAS objects | `cas/objects` |
 | The manifests admitted for this library | `cas/manifests` |
 
 Leave locks, staging and progress in the role's private writable root. Restrict
@@ -452,7 +452,7 @@ ACL. Admit only the exact hashes and sizes referenced by the chosen library.
 Both stores address bodies by whole-file BLAKE3. A verified Weft body can be
 published by a no-replace hard link on the same filesystem. If another inode
 already occupies the name, verify its contents, not just its size. A bare
-file-store object also needs a verified `WEFTFL02` chunk manifest. Preparing
+external CAS object also needs a verified `WEFTFL02` chunk manifest. Preparing
 one version does not prepare the rest of a disk. Retain the sources until the
 authoritative names have been verified. Neither reader may unlink shared bodies
 based on its own database alone.

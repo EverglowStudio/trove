@@ -313,7 +313,7 @@ Partial libraries and shared-only databases are rejected without repair.
 
 The generation's exact CAS binding is either internal `library/cas` or an
 explicit canonical absolute external CAS root. External bindings require the
-ordered `file-store-migration` / `file-store-writers` pair: existing
+ordered `cas-migration` / `cas-writers` pair: existing
 `migration.lock` / `active-writers.lock` in one directory, with fixed device
 and inode. Internal bindings have no source gates. External libraries must not
 contain a second `library/cas`. Objects remain at the external root's original
@@ -609,10 +609,9 @@ below; use the original values without converting punctuation or generating IDs)
 }
 ```
 
-The local Item workspace, including a `file-store:` prefix when present, must
-match `--workspace-id` byte for byte. A mismatch stops before opening the
-referenced Pair file, credentials or library. Only the remote workspace uses
-PeerScope grammar. The [ordinary Pair file](src/bin/trove-nas-mount/README.md)
+The local Item workspace must match `--workspace-id` byte for byte. A mismatch
+stops before opening the referenced Pair file, credentials or library. Only the
+remote workspace uses PeerScope grammar. The [ordinary Pair file](src/bin/trove-nas-mount/README.md)
 must specify that exact remote workspace, an HTTPS origin, a nonempty trusted
 PEM and a separate bearer token file. Keep all four files on the Mac and use
 absolute paths to regular files. Neither JSON file nor the token may have group
@@ -635,7 +634,7 @@ specified root and saved View Items. A warm replica can publish its existing
 Views while offline. Committed Item updates reach the existing local View
 publisher, and file bytes are read through the block cache on demand.
 
-An independently imported `file-store:…` workspace can use the read mapping
+An independently imported local workspace can use the read mapping
 with its own local identity. To replicate subscription metadata and browse
 historical members in one View, the history and subscriptions must belong to
 the same logical Item workspace. The metadata mode checks this before opening
