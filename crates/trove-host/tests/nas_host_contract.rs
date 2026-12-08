@@ -21,6 +21,7 @@ mod mount_trash;
 #[path = "../src/bin/trove-nas-mount/pair.rs"]
 mod pair;
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 #[path = "../src/cli/remote_read.rs"]
 mod remote_read;
 #[path = "../src/bin/trove-nas/retention.rs"]

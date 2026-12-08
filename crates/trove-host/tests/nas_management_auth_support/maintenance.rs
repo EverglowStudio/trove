@@ -61,7 +61,6 @@ async fn real_nas_maintenance_waits_for_https_reads_and_reopens_the_same_run() {
     let operations = manifest.parent().unwrap().to_owned();
     let cursor = operations.join("cursor");
     let gate = fs::OpenOptions::new()
-        .write(true)
         .create(true)
         .append(true)
         .open(operations.join(".adoption.lock"))

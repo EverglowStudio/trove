@@ -42,17 +42,17 @@ pub struct AckProxy {
 }
 impl AckProxy {
     pub async fn start(tls: &Tls, nas: u16) -> Self {
-        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from_pem_slice(tls.cert.as_bytes()).unwrap()],
-            PrivateKeyDer::from_pem_slice(tls.key.as_bytes()).unwrap(),
-        )
-        .unwrap();
+        #[allow(deprecated)]
+        let crypto_provider = rustls::crypto::ring::default_provider();
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from_pem_slice(tls.cert.as_bytes()).unwrap()],
+                PrivateKeyDer::from_pem_slice(tls.key.as_bytes()).unwrap(),
+            )
+            .unwrap();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let accept = TlsAcceptor::from(Arc::new(config));
         let listener = listen().await;

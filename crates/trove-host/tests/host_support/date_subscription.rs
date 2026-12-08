@@ -143,6 +143,7 @@ async fn prepare(
     (key, rev, draft.config)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn observe(
     nas: &NasHost,
     replica: &Library,
@@ -197,7 +198,7 @@ pub(super) async fn observe(
     let command = state.active_command_id.unwrap();
     let mut names = Vec::new();
     let mut first_day = None;
-    for (index, ((source, body), gate)) in samples().into_iter().zip([b'm', b'l']).enumerate() {
+    for (index, ((source, body), gate)) in samples().into_iter().zip(*b"ml").enumerate() {
         let file_id = tokio::time::timeout(WAIT, async {
             let mut changes = nas.owner().changes();
             loop {

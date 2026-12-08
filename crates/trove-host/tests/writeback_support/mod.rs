@@ -217,7 +217,7 @@ pub fn mount_options(root_item_id: String) -> MountOptions {
         catalog: weft_mount_catalog::MountConfig {
             mount_id: support::id(),
             space: support::space(),
-            root_item_id: root_item_id,
+            root_item_id,
             max_realized_entries: 128,
         },
         cache: weft_file_cache::CacheLimits {
