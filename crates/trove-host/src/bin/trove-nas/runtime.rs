@@ -246,6 +246,7 @@ impl Services {
         trove_host::startup::check(platform.clone(), file_store.clone(), initialize).await?;
         self.owner = Some(Owner::open_existing(&url).await?);
         let owner = self.owner.as_ref().expect("opened Owner");
+        owner.set_auto_select_bodies(Some(trove_host::work_body_selection_policy()))?;
         weft_account_private::PrivateSyncExtension::attach(owner)?;
         if owner.identity() != identity {
             return Err(Error::Invalid("NAS Owner and ingest identities differ"));

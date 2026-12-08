@@ -24,9 +24,9 @@ use weft_core::{
     client::Client,
     items::{
         DIRECTORY_TYPE, GetItem, GetItemManifest, ItemBodyAvailability, ItemBodyKey, ItemBodyState,
-        ItemContentKind, ItemFilter, ItemManifest, ItemPeerVersion, ItemQuery, ItemQueryScope,
-        ItemSpaceKey, ItemSpaceState, ItemVersion, ListItemBodies, MAX_ITEM_BODY_HEADS,
-        MAX_SPACE_PEERS, PageItems, QueryItems, ReadItemBodyStates, SelectItemBody,
+        ItemBodySyncReadiness, ItemContentKind, ItemFilter, ItemManifest, ItemPeerVersion,
+        ItemQuery, ItemQueryScope, ItemSpaceKey, ItemSpaceState, ItemVersion, MAX_ITEM_BODY_HEADS,
+        MAX_SPACE_PEERS, PageItems, QueryItems, ReadItemBodyStates,
     },
     peer::{RouteConfig, RouteError, RouteLease, RoutePhase, RouteSession},
     proto::weft::peers::v1::PeerIdentity,
@@ -703,6 +703,43 @@ pub struct AnalyzeReport {
     pub elapsed_ms: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodyReadinessReport {
+    pub ready: bool,
+    pub total_alive_bodies: u64,
+    pub selected_bodies: u64,
+    pub ready_bodies: u64,
+    pub unselected_bodies: u64,
+    pub pending_bodies: u64,
+    pub deleted_selected_bodies: u64,
+    pub body_applied_version_digest: String,
+}
+
+impl From<&ItemBodySyncReadiness> for BodyReadinessReport {
+    fn from(readiness: &ItemBodySyncReadiness) -> Self {
+        Self {
+            ready: readiness.is_ready(),
+            total_alive_bodies: readiness.total_alive_bodies,
+            selected_bodies: readiness.selected_bodies,
+            ready_bodies: readiness.ready_bodies,
+            unselected_bodies: readiness.unselected_bodies,
+            pending_bodies: readiness.pending_bodies,
+            deleted_selected_bodies: readiness.deleted_selected_bodies,
+            body_applied_version_digest: readiness.body_applied_version_digest.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchReadinessReport {
+    pub ready: bool,
+    pub epoch: String,
+    pub change_head: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_position: Option<u64>,
+    pub elapsed_ms: u64,
+}
+
 /// Structured JSON summary emitted by `trove-daemon sync-init`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncInitReport {
@@ -722,7 +759,9 @@ pub struct SyncInitReport {
     pub target_applied_version: ItemVersion,
     pub frozen_target_used: bool,
     pub checks: VerificationReport,
+    pub body_readiness: BodyReadinessReport,
     pub analyze: AnalyzeReport,
+    pub search_readiness: SearchReadinessReport,
     pub session_drained: bool,
     pub search_warmup_deferred: bool,
     pub elapsed_ms: u64,
@@ -816,11 +855,12 @@ enum SessionOutcome {
 
 /// Execute standalone initial sync against the single explicitly bound candidate peer.
 ///
-/// Validates route/workspace binding up front, probes remote identity + `epoch` + writer-ID
-/// disjointness BEFORE enabling replication on every connection (including reconnects),
-/// rechecks live/frozen target convergence after post-sync verification, drains the
-/// `RouteSession` cleanly, re-verifies the drained local state, executes SQLite `ANALYZE`,
-/// and leaves background search warmup to the resident daemon.
+/// Validates route/workspace binding up front, enables automatic `trove:work_body` body
+/// selection, probes remote identity + `epoch` + writer-ID disjointness BEFORE enabling
+/// replication on every connection (including reconnects), verifies all three readiness
+/// invariants (graph vector-version coverage + `pending == 0`, `item_body_sync_readiness`,
+/// and post-sync SQLite `ANALYZE` + search index catch-up), drains the `RouteSession`
+/// cleanly, and re-verifies the drained local database state before reporting `synced: true`.
 pub async fn run_sync_init(
     host: &TroveHost,
     route: RouteConfig,
@@ -839,6 +879,7 @@ pub async fn run_sync_init(
         workspace_id: options.workspace_id.clone(),
     };
     let owner = host.files().owner();
+    owner.set_auto_select_bodies(Some(crate::work_body_selection_policy()))?;
     let mut tracker = ConvergenceTracker::new(space.clone(), options.frozen_target.clone())?;
 
     if let Some(emitter) = progress {
@@ -1000,6 +1041,38 @@ pub async fn run_sync_init(
         return Err(Error::from(error));
     }
 
+    let final_body_readiness = await_bounded(
+        host,
+        &cancel,
+        deadline,
+        "post_drain",
+        DeadlineCounters {
+            missing_operations: 0,
+            local_pending: final_local.pending,
+            pending_work_bodies: 0,
+        },
+        async {
+            owner
+                .item_body_sync_readiness(space.clone(), Some(vec![WORK_BODY_TYPE.into()]))
+                .await
+                .map_err(Error::from)
+        },
+    )
+    .await?;
+    if !final_body_readiness.is_ready() {
+        emit_failed(
+            progress,
+            FailureCursor::WorkBodiesCheckFailed,
+            version_total(&final_local.applied_version),
+            final_local.change_head,
+            final_local.pending,
+        );
+        return Err(Error::from(SyncError::VerificationFailed(
+            "work_body readiness check failed",
+        )));
+    }
+    let body_readiness = BodyReadinessReport::from(&final_body_readiness);
+
     let remote_epoch = tracker
         .expected_remote_epoch()
         .ok_or_else(|| Error::from(SyncError::InvalidSpaceState))?
@@ -1034,6 +1107,68 @@ pub async fn run_sync_init(
 
     if let Some(emitter) = progress {
         emitter.emit(ProgressUpdate {
+            phase: "warming_search",
+            view: None,
+            items_done: version_total(&final_local.applied_version),
+            pages_done: final_local.change_head,
+            pending: final_local.pending,
+            cursor: ProgressCursor::WarmingSearch {
+                route_generation: converged.route_generation,
+                local_head: final_local.head,
+                local_change_head: final_local.change_head,
+            },
+        })?;
+    }
+    let search_started = Instant::now();
+    let search_watermark = match await_bounded(
+        host,
+        &cancel,
+        deadline,
+        "warming_search",
+        DeadlineCounters::default(),
+        crate::search_warmup::catch_up_workspace(&owner, &options.workspace_id),
+    )
+    .await
+    {
+        Ok(watermark) => watermark,
+        Err(error) => {
+            emit_failed(
+                progress,
+                FailureCursor::SearchCheckFailed,
+                version_total(&final_local.applied_version),
+                final_local.change_head,
+                final_local.pending,
+            );
+            return Err(error);
+        }
+    };
+    let search_ready = search_watermark.covers(
+        &final_local.epoch,
+        final_local.change_head,
+        &final_body_readiness.body_change_cursor,
+    );
+    if !search_ready {
+        emit_failed(
+            progress,
+            FailureCursor::SearchCheckFailed,
+            version_total(&final_local.applied_version),
+            final_local.change_head,
+            final_local.pending,
+        );
+        return Err(Error::from(SyncError::VerificationFailed(
+            "search index readiness check failed",
+        )));
+    }
+    let search_readiness = SearchReadinessReport {
+        ready: true,
+        epoch: search_watermark.epoch,
+        change_head: search_watermark.change_head,
+        body_position: search_watermark.body_position,
+        elapsed_ms: u64::try_from(search_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    };
+
+    if let Some(emitter) = progress {
+        emitter.emit(ProgressUpdate {
             phase: "ready",
             view: None,
             items_done: version_total(&final_local.applied_version),
@@ -1065,12 +1200,14 @@ pub async fn run_sync_init(
         target_applied_version: converged.target_version,
         frozen_target_used: options.frozen_target.is_some(),
         checks,
+        body_readiness,
         analyze: AnalyzeReport {
             executed: true,
             elapsed_ms: analyze_ms,
         },
+        search_readiness,
         session_drained: true,
-        search_warmup_deferred: true,
+        search_warmup_deferred: false,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
 }
@@ -1918,13 +2055,13 @@ async fn sync_and_verify_work_bodies(
     progress: Option<&ProgressEmitter>,
     cancel: &CancellationToken,
 ) -> Result<Option<WorkBodiesCheckReport>> {
-    let (target_ids, missing_ids) = await_bounded(
+    let missing_ids = await_bounded(
         host,
         cancel,
         deadline,
         "syncing_work_bodies",
         DeadlineCounters::default(),
-        collect_work_body_targets(owner, space, options),
+        validate_explicit_work_body_ids(owner, space, &options.work_body_ids),
     )
     .await?;
 
@@ -1932,51 +2069,35 @@ async fn sync_and_verify_work_bodies(
         return Ok(Some(WorkBodiesCheckReport {
             checked: true,
             ready: false,
-            selected_count: target_ids.len(),
+            selected_count: options
+                .work_body_ids
+                .len()
+                .saturating_sub(missing_ids.len()),
             ready_count: 0,
             pending_ids: Vec::new(),
             missing_ids,
         }));
     }
 
-    if target_ids.is_empty() {
-        return Ok(Some(WorkBodiesCheckReport {
-            checked: true,
-            ready: true,
-            selected_count: 0,
-            ready_count: 0,
-            pending_ids: Vec::new(),
-            missing_ids: Vec::new(),
-        }));
-    }
-
+    // Reconcile automatic selection for every alive `trove:work_body` item
+    // (and unselect any deleted tombstones) via the paginated weft-core API.
+    let policy = crate::work_body_selection_policy();
+    let semantic_filter = Some(vec![WORK_BODY_TYPE.to_owned()]);
     await_bounded(
         host,
         cancel,
         deadline,
         "syncing_work_bodies",
-        DeadlineCounters {
-            pending_work_bodies: target_ids.len(),
-            ..Default::default()
-        },
+        DeadlineCounters::default(),
         async {
-            for id in &target_ids {
-                owner
-                    .item_body_select(SelectItemBody {
-                        key: ItemBodyKey {
-                            space: space.clone(),
-                            item_id: id.clone(),
-                        },
-                        selected: true,
-                    })
-                    .await?;
-            }
-            Ok(())
+            owner
+                .select_missing_item_bodies(space.clone(), policy.clone())
+                .await
+                .map_err(Error::from)
         },
     )
     .await?;
 
-    let ordered_ids: Vec<String> = target_ids.into_iter().collect();
     let mut changes = owner.changes();
     let mut route_watch = session.watch();
 
@@ -1989,8 +2110,67 @@ async fn sync_and_verify_work_bodies(
         };
         changes.borrow_and_update().clone()?;
 
+        let mut readiness = await_bounded(
+            host,
+            cancel,
+            deadline,
+            "syncing_work_bodies",
+            DeadlineCounters::default(),
+            async {
+                owner
+                    .item_body_sync_readiness(space.clone(), semantic_filter.clone())
+                    .await
+                    .map_err(Error::from)
+            },
+        )
+        .await?;
+        if readiness.unselected_bodies > 0 || readiness.deleted_selected_bodies > 0 {
+            await_bounded(
+                host,
+                cancel,
+                deadline,
+                "syncing_work_bodies",
+                DeadlineCounters {
+                    pending_work_bodies: usize::try_from(
+                        readiness.unselected_bodies + readiness.pending_bodies,
+                    )
+                    .unwrap_or(usize::MAX),
+                    ..Default::default()
+                },
+                async {
+                    owner
+                        .select_missing_item_bodies(space.clone(), policy.clone())
+                        .await
+                        .map_err(Error::from)
+                },
+            )
+            .await?;
+            readiness = await_bounded(
+                host,
+                cancel,
+                deadline,
+                "syncing_work_bodies",
+                DeadlineCounters::default(),
+                async {
+                    owner
+                        .item_body_sync_readiness(space.clone(), semantic_filter.clone())
+                        .await
+                        .map_err(Error::from)
+                },
+            )
+            .await?;
+        }
+
+        let local_pending_bodies = usize::try_from(
+            readiness
+                .unselected_bodies
+                .saturating_add(readiness.pending_bodies)
+                .saturating_add(readiness.deleted_selected_bodies),
+        )
+        .unwrap_or(usize::MAX);
         let counters = DeadlineCounters {
-            pending_work_bodies: ordered_ids.len(),
+            local_pending: readiness.graph_pending,
+            pending_work_bodies: local_pending_bodies,
             ..Default::default()
         };
 
@@ -2014,75 +2194,130 @@ async fn sync_and_verify_work_bodies(
             .check_remote_continuity(&remote_space, attempt_generation)
             .map_err(Error::from)?;
 
-        let (ready_count, mut pending_ids) = match await_bounded(
-            host,
-            cancel,
-            deadline,
-            "syncing_work_bodies",
-            counters,
-            async { Ok(check_body_batch_readiness(owner, &lease, space, &ordered_ids).await) },
-        )
-        .await?
-        {
-            Ok(batch) => batch,
-            Err(error) => {
-                handle_lease_error(session, &lease, &error)?;
-                return Ok(None);
+        let total_alive = usize::try_from(readiness.total_alive_bodies).unwrap_or(usize::MAX);
+        let mut ready_count = usize::try_from(readiness.ready_bodies).unwrap_or(usize::MAX);
+        let mut pending_count = local_pending_bodies;
+
+        if readiness.is_ready() {
+            if readiness.total_alive_bodies == 0 && options.work_body_ids.is_empty() {
+                if let Some(emitter) = progress {
+                    emitter.emit(ProgressUpdate {
+                        phase: "syncing_work_bodies",
+                        view: None,
+                        items_done: 0,
+                        pages_done: 0,
+                        pending: 0,
+                        cursor: ProgressCursor::SyncingWorkBodies { ready: 0, total: 0 },
+                    })?;
+                }
+                return Ok(Some(WorkBodiesCheckReport {
+                    checked: true,
+                    ready: true,
+                    selected_count: 0,
+                    ready_count: 0,
+                    pending_ids: Vec::new(),
+                    missing_ids: Vec::new(),
+                }));
             }
-        };
+
+            let ordered_ids = await_bounded(
+                host,
+                cancel,
+                deadline,
+                "syncing_work_bodies",
+                counters,
+                collect_alive_work_body_ids(owner, space, &options.work_body_ids),
+            )
+            .await?;
+
+            let (batch_ready, mut pending_ids) = match await_bounded(
+                host,
+                cancel,
+                deadline,
+                "syncing_work_bodies",
+                counters,
+                async { Ok(check_body_batch_readiness(owner, &lease, space, &ordered_ids).await) },
+            )
+            .await?
+            {
+                Ok(batch) => batch,
+                Err(error) => {
+                    handle_lease_error(session, &lease, &error)?;
+                    return Ok(None);
+                }
+            };
+            ready_count = batch_ready;
+            pending_count = pending_ids.len();
+
+            if pending_ids.is_empty() {
+                let unready = await_bounded(
+                    host,
+                    cancel,
+                    deadline,
+                    "syncing_work_bodies",
+                    counters,
+                    async {
+                        let mut unready = Vec::new();
+                        for id in &ordered_ids {
+                            let snapshot = owner
+                                .item_body_get(ItemBodyKey {
+                                    space: space.clone(),
+                                    item_id: id.clone(),
+                                })
+                                .await?;
+                            if snapshot.state.availability != ItemBodyAvailability::Ready
+                                || snapshot.state.pending != 0
+                                || snapshot.text.is_none()
+                            {
+                                unready.push(id.clone());
+                            }
+                        }
+                        Ok(unready)
+                    },
+                )
+                .await?;
+                pending_ids = unready;
+                pending_count = pending_ids.len();
+                if pending_ids.is_empty() {
+                    if let Some(emitter) = progress {
+                        emitter.emit(ProgressUpdate {
+                            phase: "syncing_work_bodies",
+                            view: None,
+                            items_done: ordered_ids.len() as u64,
+                            pages_done: ordered_ids.len() as u64,
+                            pending: 0,
+                            cursor: ProgressCursor::SyncingWorkBodies {
+                                ready: ordered_ids.len(),
+                                total: ordered_ids.len(),
+                            },
+                        })?;
+                    }
+                    return Ok(Some(WorkBodiesCheckReport {
+                        checked: true,
+                        ready: true,
+                        selected_count: usize::try_from(readiness.selected_bodies)
+                            .unwrap_or(ordered_ids.len()),
+                        ready_count: usize::try_from(readiness.ready_bodies)
+                            .unwrap_or(ordered_ids.len()),
+                        pending_ids: Vec::new(),
+                        missing_ids: Vec::new(),
+                    }));
+                }
+            }
+        }
 
         if let Some(emitter) = progress {
             emitter.emit(ProgressUpdate {
                 phase: "syncing_work_bodies",
                 view: None,
                 items_done: ready_count as u64,
-                pages_done: ordered_ids.len() as u64,
-                pending: u32::try_from(pending_ids.len()).unwrap_or(u32::MAX),
+                pages_done: total_alive as u64,
+                pending: u32::try_from(pending_count).unwrap_or(u32::MAX),
                 cursor: ProgressCursor::SyncingWorkBodies {
                     ready: ready_count,
-                    total: ordered_ids.len(),
+                    total: total_alive,
                 },
             })?;
-        }
-
-        if pending_ids.is_empty() {
-            let unready = await_bounded(
-                host,
-                cancel,
-                deadline,
-                "syncing_work_bodies",
-                counters,
-                async {
-                    let mut unready = Vec::new();
-                    for id in &ordered_ids {
-                        let snapshot = owner
-                            .item_body_get(ItemBodyKey {
-                                space: space.clone(),
-                                item_id: id.clone(),
-                            })
-                            .await?;
-                        if snapshot.state.availability != ItemBodyAvailability::Ready
-                            || snapshot.state.pending != 0
-                            || snapshot.text.is_none()
-                        {
-                            unready.push(id.clone());
-                        }
-                    }
-                    Ok(unready)
-                },
-            )
-            .await?;
-            pending_ids = unready;
-            if pending_ids.is_empty() {
-                return Ok(Some(WorkBodiesCheckReport {
-                    checked: true,
-                    ready: true,
-                    selected_count: ordered_ids.len(),
-                    ready_count: ordered_ids.len(),
-                    pending_ids: Vec::new(),
-                    missing_ids: Vec::new(),
-                }));
-            }
         }
 
         let now = tokio::time::Instant::now();
@@ -2090,8 +2325,8 @@ async fn sync_and_verify_work_bodies(
             return Err(Error::from(SyncError::DeadlineExceeded {
                 phase: "syncing_work_bodies",
                 missing_operations: 0,
-                local_pending: 0,
-                pending_work_bodies: pending_ids.len(),
+                local_pending: readiness.graph_pending,
+                pending_work_bodies: pending_count,
             }));
         }
         let wait = (deadline - now).min(options.poll_interval);
@@ -2115,15 +2350,13 @@ async fn sync_and_verify_work_bodies(
     }
 }
 
-async fn collect_work_body_targets(
+async fn validate_explicit_work_body_ids(
     owner: &Arc<Owner>,
     space: &ItemSpaceKey,
-    options: &SyncInitOptions,
-) -> Result<(BTreeSet<String>, Vec<String>)> {
-    let mut target_ids: BTreeSet<String> = BTreeSet::new();
-    let mut missing_ids: Vec<String> = Vec::new();
-
-    for id in &options.work_body_ids {
+    explicit_ids: &[String],
+) -> Result<Vec<String>> {
+    let mut missing_ids = Vec::new();
+    for id in explicit_ids {
         match owner
             .item_get(GetItem {
                 space: space.clone(),
@@ -2134,78 +2367,42 @@ async fn collect_work_body_targets(
             Ok(item)
                 if item.summary.alive
                     && item.summary.kind == ItemContentKind::Text
-                    && item.summary.types.iter().any(|ty| ty == WORK_BODY_TYPE) =>
-            {
-                target_ids.insert(id.clone());
-            }
+                    && item.summary.types.iter().any(|ty| ty == WORK_BODY_TYPE) => {}
             Ok(_) => missing_ids.push(id.clone()),
             Err(error) if error.code == ErrorCode::NotFound => missing_ids.push(id.clone()),
             Err(error) => return Err(error.into()),
         }
     }
+    Ok(missing_ids)
+}
 
-    if options.select_all_work_bodies {
-        let mut after = String::new();
-        loop {
-            let page = owner
-                .item_query(QueryItems {
-                    space: space.clone(),
-                    query: ItemQuery {
-                        scope: ItemQueryScope::All,
-                        predicate: ItemFilter {
-                            types: vec![WORK_BODY_TYPE.into()],
-                            properties: Vec::new(),
-                        }
-                        .into(),
-                        order: Vec::new(),
-                    },
-                    after: after.clone(),
-                    limit: 128,
-                })
-                .await?;
-            for entry in page.entries {
-                if entry.item.alive && entry.item.kind == ItemContentKind::Text {
-                    target_ids.insert(entry.item.id);
-                }
-            }
-            if !page.has_more {
-                break;
-            }
-            after = page.through;
-        }
-    }
-
-    // Include any already-selected `trove:work_body` items on this local replica.
+async fn collect_alive_work_body_ids(
+    owner: &Arc<Owner>,
+    space: &ItemSpaceKey,
+    explicit_ids: &[String],
+) -> Result<Vec<String>> {
+    let mut target_ids: BTreeSet<String> = explicit_ids.iter().cloned().collect();
     let mut after = String::new();
     loop {
         let page = owner
-            .item_body_selected(ListItemBodies {
+            .item_query(QueryItems {
                 space: space.clone(),
+                query: ItemQuery {
+                    scope: ItemQueryScope::All,
+                    predicate: ItemFilter {
+                        types: vec![WORK_BODY_TYPE.into()],
+                        properties: Vec::new(),
+                    }
+                    .into(),
+                    order: Vec::new(),
+                },
                 after: after.clone(),
                 limit: 128,
             })
             .await?;
         for entry in page.entries {
-            if target_ids.contains(&entry.key.item_id) {
-                continue;
-            }
-            match owner
-                .item_get(GetItem {
-                    space: space.clone(),
-                    item_id: entry.key.item_id.clone(),
-                })
-                .await
-            {
-                Ok(item)
-                    if item.summary.alive
-                        && item.summary.kind == ItemContentKind::Text
-                        && item.summary.types.iter().any(|ty| ty == WORK_BODY_TYPE) =>
-                {
-                    target_ids.insert(entry.key.item_id);
-                }
-                Ok(_) => {}
-                Err(error) if error.code == ErrorCode::NotFound => {}
-                Err(error) => return Err(error.into()),
+            if entry.item.alive && entry.item.kind == ItemContentKind::Text {
+                target_ids.insert(entry.item.id);
             }
         }
         if !page.has_more {
@@ -2213,8 +2410,7 @@ async fn collect_work_body_targets(
         }
         after = page.through;
     }
-
-    Ok((target_ids, missing_ids))
+    Ok(target_ids.into_iter().collect())
 }
 
 async fn check_body_batch_readiness(

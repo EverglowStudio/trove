@@ -30,6 +30,7 @@ const ALLOWED_CURSOR_MARKERS: &[&str] = &[
     "root_check_failed",
     "saved_views_check_failed",
     "work_bodies_check_failed",
+    "search_check_failed",
     "post_drain_failed",
     "mount_inputs",
     "fskit_mount",
@@ -44,6 +45,7 @@ pub enum FailureCursor {
     RootCheckFailed,
     SavedViewsCheckFailed,
     WorkBodiesCheckFailed,
+    SearchCheckFailed,
     PostDrainFailed,
 }
 
@@ -54,6 +56,7 @@ impl FailureCursor {
             Self::RootCheckFailed => "root_check_failed",
             Self::SavedViewsCheckFailed => "saved_views_check_failed",
             Self::WorkBodiesCheckFailed => "work_bodies_check_failed",
+            Self::SearchCheckFailed => "search_check_failed",
             Self::PostDrainFailed => "post_drain_failed",
         }
     }
@@ -93,6 +96,11 @@ pub enum ProgressCursor {
         total: usize,
     },
     Analyzing {
+        route_generation: u64,
+        local_head: u64,
+        local_change_head: u64,
+    },
+    WarmingSearch {
         route_generation: u64,
         local_head: u64,
         local_change_head: u64,
@@ -145,6 +153,11 @@ impl ProgressCursor {
             } => format!("gen={route_generation}:views_expected={expected}"),
             Self::SyncingWorkBodies { ready, total } => format!("bodies_ready={ready}/{total}"),
             Self::Analyzing {
+                route_generation,
+                local_head,
+                local_change_head,
+            } => format!("gen={route_generation}:head={local_head}:chg={local_change_head}"),
+            Self::WarmingSearch {
                 route_generation,
                 local_head,
                 local_change_head,

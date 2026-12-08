@@ -106,6 +106,14 @@ impl TroveHost {
                 native_directory,
             ),
         );
+        if admission.search_warmup.is_none() {
+            admission.search_warmup =
+                Some(Arc::new(crate::search_warmup::SearchWarmupWorker::start(
+                    self.files.owner(),
+                    self.files.logging().dispatch(),
+                    Vec::new(),
+                )));
+        }
         Ok(endpoints)
     }
     /// Observe route and file failures while mount or initial sync preparation precedes local listeners.

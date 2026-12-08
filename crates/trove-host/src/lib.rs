@@ -13,6 +13,7 @@ pub mod processing_worker;
 pub mod product_runtime;
 pub mod progress;
 pub mod remote_remux;
+pub mod search_warmup;
 pub mod startup;
 pub mod subscription_pull;
 pub mod sync_init;
@@ -22,6 +23,7 @@ pub use nofile::{
     DEFAULT_NOFILE_TARGET, NofileLimit, compute_nofile_target, ensure_default_nofile_soft_limit,
     raise_nofile_soft_limit,
 };
+pub use search_warmup::{SearchWarmupSnapshot, SearchWatermarkState, work_body_selection_policy};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -43,6 +45,7 @@ type Completion = weft_core::task::Owned<Result<()>>;
 struct Admission {
     close: Option<Completion>,
     transport: Option<Completion>,
+    search_warmup: Option<Arc<search_warmup::SearchWarmupWorker>>,
     automatic: Option<Arc<trove_management::browser_credentials::AutomaticSession>>,
     capture: Option<Arc<browser_capture::BrowserCapture>>,
     preview: Option<Arc<image_preview::ImagePreview>>,
@@ -103,7 +106,16 @@ impl TroveHost {
     ) -> Result<Arc<Self>> {
         let check: weft_file_host::StartupCheck =
             Box::new(move |platform, files| Box::pin(startup::check(platform, files, false)));
-        Self::spawn_prepare(config, false, cas_root, JobBudget::default(), route, check).await?
+        Self::spawn_prepare(
+            config,
+            false,
+            cas_root,
+            JobBudget::default(),
+            route,
+            check,
+            true,
+        )
+        .await?
     }
 
     /// Open an existing library for standalone initial sync against a single explicitly
@@ -151,6 +163,7 @@ impl TroveHost {
             JobBudget::default(),
             Some(route),
             check,
+            false,
         )
         .await?
         {
@@ -170,7 +183,16 @@ impl TroveHost {
     ) -> Result<Arc<Self>> {
         let check: weft_file_host::StartupCheck =
             Box::new(move |platform, files| Box::pin(startup::check(platform, files, initialize)));
-        Self::spawn_prepare(config, initialize, cas_root, job_budget, None, check).await?
+        Self::spawn_prepare(
+            config,
+            initialize,
+            cas_root,
+            job_budget,
+            None,
+            check,
+            !initialize,
+        )
+        .await?
     }
 
     #[inline(never)]
@@ -181,6 +203,7 @@ impl TroveHost {
         job_budget: JobBudget,
         route: Option<weft_core::peer::RouteConfig>,
         check: weft_file_host::StartupCheck,
+        start_search_warmup: bool,
     ) -> tokio::task::JoinHandle<Result<Arc<Self>>> {
         tokio::spawn(async move {
             // Preserve the selected startup branch, never infer it from paths.
@@ -200,6 +223,7 @@ impl TroveHost {
             let opened = async {
                 let platform = files.platform();
                 let owner = files.owner();
+                owner.set_auto_select_bodies(Some(work_body_selection_policy()))?;
                 weft_account_private::PrivateSyncExtension::attach(&owner)?;
                 let mut store =
                     ManagementStore::open_with_job_budget(&platform, job_budget).await?;
@@ -247,14 +271,26 @@ impl TroveHost {
             }
             .await;
             match opened {
-                Ok(management) => Ok(Arc::new(Self {
-                    files,
-                    management,
-                    cas_origin,
-                    local_stop: tokio_util::sync::CancellationToken::new(),
-                    platform_stop: weft_core::CancellationToken::new(),
-                    admission: Mutex::new(Admission::default()),
-                })),
+                Ok(management) => {
+                    let search_warmup = start_search_warmup.then(|| {
+                        Arc::new(search_warmup::SearchWarmupWorker::start(
+                            files.owner(),
+                            files.logging().dispatch(),
+                            Vec::new(),
+                        ))
+                    });
+                    Ok(Arc::new(Self {
+                        files,
+                        management,
+                        cas_origin,
+                        local_stop: tokio_util::sync::CancellationToken::new(),
+                        platform_stop: weft_core::CancellationToken::new(),
+                        admission: Mutex::new(Admission {
+                            search_warmup,
+                            ..Admission::default()
+                        }),
+                    }))
+                }
                 Err(error) => Error::combine(Err(error), files.close().await.map_err(Error::from)),
             }
         })
@@ -264,6 +300,40 @@ impl TroveHost {
     }
     pub fn management(&self) -> Arc<Management> {
         self.management.clone()
+    }
+
+    /// Ensure the non-blocking background search warmup worker is running and
+    /// optionally prioritize a specific workspace.
+    pub fn ensure_search_warmup(&self, workspace_id: Option<String>) -> Result<()> {
+        let mut admission = self.admission.lock().expect("Trove host admission");
+        if admission.close.is_some() {
+            return Err(Error::Invalid("host closing"));
+        }
+        if let Some(worker) = &admission.search_warmup {
+            if let Some(ws) = workspace_id {
+                worker.add_workspace(ws);
+            }
+            return Ok(());
+        }
+        let initial = workspace_id.into_iter().collect();
+        admission.search_warmup = Some(Arc::new(search_warmup::SearchWarmupWorker::start(
+            self.files.owner(),
+            self.files.logging().dispatch(),
+            initial,
+        )));
+        Ok(())
+    }
+
+    /// Observe the non-blocking background search warmup worker's state.
+    pub fn search_warmup_status(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<SearchWarmupSnapshot>> {
+        self.admission
+            .lock()
+            .expect("Trove host admission")
+            .search_warmup
+            .as_ref()
+            .map(|worker| worker.status())
     }
 
     /// Observe collection, durable save/sync and authentication separately.
@@ -509,6 +579,10 @@ impl TroveHost {
         if let Some(capture) = &capture {
             capture.begin_close();
         }
+        let search_warmup = admission.search_warmup.clone();
+        if let Some(warmup) = &search_warmup {
+            warmup.begin_close();
+        }
         let local_stop = self.local_stop.clone();
         let platform_stop = self.platform_stop.clone();
         let transport = admission.transport.clone();
@@ -533,6 +607,10 @@ impl TroveHost {
                 Some(capture) => capture.close().await,
                 None => Ok(()),
             };
+            let search_warmup = match search_warmup {
+                Some(warmup) => warmup.close().await,
+                None => Ok(()),
+            };
             local_stop.cancel();
             platform_stop.cancel();
             // Management.close also closes ingest. media derivation's withdrawal, provider
@@ -547,7 +625,10 @@ impl TroveHost {
             };
             let preview = Error::combine(
                 automatic,
-                Error::combine(capture, Error::combine(preview, remux)),
+                Error::combine(
+                    search_warmup,
+                    Error::combine(capture, Error::combine(preview, remux)),
+                ),
             );
             // Native Complete/Reclaim transport outlives unmount and every
             // accepted native reply. The shared Owner is still open here.
@@ -603,6 +684,14 @@ impl Drop for TroveHost {
             }
             if let Some(capture) = &self.admission.lock().expect("Trove host admission").capture {
                 capture.begin_close();
+            }
+            if let Some(warmup) = &self
+                .admission
+                .lock()
+                .expect("Trove host admission")
+                .search_warmup
+            {
+                warmup.begin_close();
             }
             if let Some(preview) = &self.admission.lock().expect("Trove host admission").preview {
                 preview.begin_close();

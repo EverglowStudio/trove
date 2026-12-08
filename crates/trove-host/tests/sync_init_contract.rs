@@ -407,7 +407,7 @@ async fn sync_init_end_to_end_verifies_root_saved_views_work_body_analyze_and_pr
 
     assert!(report.synced);
     assert!(report.session_drained);
-    assert!(report.search_warmup_deferred);
+    assert!(!report.search_warmup_deferred);
     assert!(report.frozen_target_used);
     assert_eq!(report.local_pending, 0);
     assert_eq!(report.remote_epoch, source_state.epoch);
@@ -425,6 +425,14 @@ async fn sync_init_end_to_end_verifies_root_saved_views_work_body_analyze_and_pr
     assert!(report.checks.work_bodies.ready);
     assert_eq!(report.checks.work_bodies.selected_count, 1);
     assert_eq!(report.checks.work_bodies.ready_count, 1);
+    assert!(report.body_readiness.ready);
+    assert_eq!(report.body_readiness.total_alive_bodies, 1);
+    assert_eq!(report.body_readiness.selected_bodies, 1);
+    assert_eq!(report.body_readiness.unselected_bodies, 0);
+    assert_eq!(report.body_readiness.pending_bodies, 0);
+    assert_eq!(report.body_readiness.ready_bodies, 1);
+    assert!(report.search_readiness.ready);
+    assert!(report.search_readiness.change_head >= report.local_change_head);
     assert!(report.analyze.executed);
 
     // Verify SQLite ANALYZE populated sqlite_stat1.
@@ -1907,4 +1915,374 @@ async fn stalled_peer_respects_short_timeout_and_cancellation_with_clean_drain()
     local.close().await.unwrap();
     stop_blackhole.cancel();
     let _ = blackhole_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_init_auto_selects_all_work_bodies_reports_readiness_and_warms_full_body_search() {
+    use trove_core::library::catalog::search::SearchRequest;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source_root = root.join("source");
+    let target_root = root.join("target");
+
+    let source = TroveHost::initialize(host_config(&source_root))
+        .await
+        .unwrap();
+    let (root_id, saved_view_ids, first_body_id) = seed_source_library(&source).await;
+
+    // Add a second alive work_body with a unique token beyond the 2 KiB summary
+    // prefix AND a third work_body that is deleted so readiness must report
+    // exactly 2 alive selected bodies and 0 deleted selected bodies.
+    let lib = Library::local(source.files().owner(), WORKSPACE);
+    let created = lib
+        .apply(
+            uuid_id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "work-deep".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into()],
+                    title: "Deep Body Chronicle".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "body-deep".into(),
+                    kind: ItemContentKind::Text,
+                    types: vec![WORK_BODY_TYPE.into()],
+                    title: "Deep Body".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "link-deep".into(),
+                    parent: ItemRef::Temp("work-deep".into()),
+                    child: ItemRef::Temp("body-deep".into()),
+                    relation: HAS_BODY_RELATION.into(),
+                    types: vec![],
+                    name: String::new(),
+                    order: ItemOrderTarget::End,
+                    properties: Default::default(),
+                },
+                ItemMutation::Create {
+                    temp_id: "body-deleted".into(),
+                    kind: ItemContentKind::Text,
+                    types: vec![WORK_BODY_TYPE.into()],
+                    title: "Deleted Body".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let deep_work_id = created.created_items["work-deep"].clone();
+    let deep_body_id = created.created_items["body-deep"].clone();
+    let deleted_body_id = created.created_items["body-deleted"].clone();
+    let deep_token = "xylophone9472tailmarker";
+    let long_body = format!("{} {deep_token}", "ordinary prose ".repeat(220));
+    assert!(long_body.len() > 3000);
+    let deep_key = ItemBodyKey {
+        space: space(),
+        item_id: deep_body_id.clone(),
+    };
+    let deep_initial = source
+        .files()
+        .owner()
+        .item_body_get(deep_key.clone())
+        .await
+        .unwrap();
+    source
+        .files()
+        .owner()
+        .item_body_edit(EditItemBody {
+            key: deep_key,
+            command_id: uuid_id(),
+            expected_version: Some(deep_initial.state.applied_version),
+            text: long_body.clone(),
+        })
+        .await
+        .unwrap();
+    let deleted_key = ItemBodyKey {
+        space: space(),
+        item_id: deleted_body_id.clone(),
+    };
+    let deleted_initial = source
+        .files()
+        .owner()
+        .item_body_get(deleted_key.clone())
+        .await
+        .unwrap();
+    source
+        .files()
+        .owner()
+        .item_body_edit(EditItemBody {
+            key: deleted_key,
+            command_id: uuid_id(),
+            expected_version: Some(deleted_initial.state.applied_version),
+            text: "removed-body-text".into(),
+        })
+        .await
+        .unwrap();
+    lib.apply(
+        uuid_id(),
+        None,
+        vec![ItemMutation::Delete {
+            item: ItemRef::Id(deleted_body_id),
+        }],
+    )
+    .await
+    .unwrap();
+
+    let tls = TlsFixture::generate();
+    let server = PeerServer::start(&source, &tls, "127.0.0.1:0".parse().unwrap()).await;
+    TroveHost::initialize(host_config(&target_root))
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    let (route, record) = route_and_record(
+        source.files().owner().identity(),
+        &server.url(),
+        &tls.cert_pem,
+    );
+    let target = TroveHost::open_for_sync(host_config(&target_root), None, route.clone())
+        .await
+        .unwrap();
+
+    // Intentionally pass NO `--work-body` IDs and `select_all_work_bodies: false`:
+    // automatic `trove:work_body` selection policy must select and drain BOTH alive bodies!
+    let report = run_sync_init(
+        &target,
+        route,
+        record,
+        SyncInitOptions {
+            workspace_id: WORKSPACE.into(),
+            frozen_target: None,
+            root_item_id: Some(root_id),
+            saved_view_ids,
+            work_body_ids: Vec::new(),
+            select_all_work_bodies: false,
+            timeout: Duration::from_secs(30),
+            poll_interval: Duration::from_millis(25),
+        },
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(report.synced);
+    assert!(report.session_drained);
+    assert!(!report.search_warmup_deferred);
+    assert_eq!(report.local_pending, 0);
+    assert!(report.analyze.executed);
+    assert!(sqlite_stat1_row_count(&target).await > 0);
+
+    // Verify body readiness invariants and JSON report fields.
+    assert!(report.body_readiness.ready);
+    assert_eq!(report.body_readiness.total_alive_bodies, 2);
+    assert_eq!(report.body_readiness.selected_bodies, 2);
+    assert_eq!(report.body_readiness.unselected_bodies, 0);
+    assert_eq!(report.body_readiness.pending_bodies, 0);
+    assert_eq!(report.body_readiness.ready_bodies, 2);
+    assert_eq!(report.body_readiness.deleted_selected_bodies, 0);
+
+    // Verify search readiness invariant.
+    assert!(report.search_readiness.ready);
+    assert_eq!(report.search_readiness.epoch, report.local_epoch);
+    assert!(report.search_readiness.change_head >= report.local_change_head);
+
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["body_readiness"]["total_alive_bodies"], 2);
+    assert_eq!(json["body_readiness"]["selected_bodies"], 2);
+    assert_eq!(json["body_readiness"]["pending_bodies"], 0);
+    assert_eq!(json["body_readiness"]["ready_bodies"], 2);
+    assert_eq!(json["search_readiness"]["ready"], true);
+
+    // Both alive work bodies replicated cleanly on target.
+    for (body_id, expected) in [
+        (&first_body_id, WORK_BODY_TEXT),
+        (&deep_body_id, long_body.as_str()),
+    ] {
+        let snap = target
+            .files()
+            .owner()
+            .item_body_get(ItemBodyKey {
+                space: space(),
+                item_id: body_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(snap.text.as_deref(), Some(expected));
+    }
+
+    // Immediate foreground search recalls the deep token beyond the 2 KiB summary prefix.
+    let target_lib = Library::local(target.files().owner(), WORKSPACE);
+    let page = target_lib
+        .catalog()
+        .search(SearchRequest {
+            text: deep_token.into(),
+            scope: ItemQueryScope::All,
+            predicate: ItemPredicate::default(),
+            after: String::new(),
+            limit: 16,
+        })
+        .await
+        .unwrap();
+    assert!(
+        page.hits.iter().any(|hit| hit.item_id == deep_work_id),
+        "expected full-body search hit for {deep_work_id}, got {:?}",
+        page.hits
+            .iter()
+            .map(|hit| (&hit.item_id, &hit.title))
+            .collect::<Vec<_>>()
+    );
+
+    target.close().await.unwrap();
+    server.stop().await;
+    source.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_host_runs_non_blocking_background_search_warmup_and_auto_selects_work_bodies() {
+    use trove_core::library::catalog::search::SearchRequest;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_root = temp.path().join("library");
+
+    // Seed a library with a Work + long work_body, then close WITHOUT running search.
+    let seeded = TroveHost::initialize(host_config(&data_root))
+        .await
+        .unwrap();
+    let lib = Library::local(seeded.files().owner(), WORKSPACE);
+    lib.catalog().initialize().await.unwrap();
+    let created = lib
+        .apply(
+            uuid_id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "work".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into()],
+                    title: "Warmup Verification Work".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "body".into(),
+                    kind: ItemContentKind::Text,
+                    types: vec![WORK_BODY_TYPE.into()],
+                    title: "Warmup Body".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "link".into(),
+                    parent: ItemRef::Temp("work".into()),
+                    child: ItemRef::Temp("body".into()),
+                    relation: HAS_BODY_RELATION.into(),
+                    types: vec![],
+                    name: String::new(),
+                    order: ItemOrderTarget::End,
+                    properties: Default::default(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let work_id = created.created_items["work"].clone();
+    let body_id = created.created_items["body"].clone();
+    let warmup_token = "quasarwarmup7731marker";
+    let body_text = format!("{} {warmup_token}", "background warmup filler ".repeat(160));
+    let body_key = ItemBodyKey {
+        space: space(),
+        item_id: body_id,
+    };
+    let body_initial = seeded
+        .files()
+        .owner()
+        .item_body_get(body_key.clone())
+        .await
+        .unwrap();
+    seeded
+        .files()
+        .owner()
+        .item_body_edit(EditItemBody {
+            key: body_key,
+            command_id: uuid_id(),
+            expected_version: Some(body_initial.state.applied_version),
+            text: body_text,
+        })
+        .await
+        .unwrap();
+    seeded.close().await.unwrap();
+
+    // Reopen host: must return promptly while background warmup catches up search index.
+    let reopened = TroveHost::open(host_config(&data_root)).await.unwrap();
+    assert_eq!(
+        reopened.files().owner().auto_select_bodies(),
+        Some(trove_host::work_body_selection_policy())
+    );
+    let mut warmup_rx = reopened
+        .search_warmup_status()
+        .expect("TroveHost::open must start background search warmup");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            {
+                let snap = warmup_rx.borrow_and_update();
+                if snap.cycles_completed >= 1 && snap.warmed_workspaces.contains(WORKSPACE) {
+                    assert!(
+                        snap.last_error.is_none(),
+                        "warmup error: {:?}",
+                        snap.last_error
+                    );
+                    break;
+                }
+            }
+            warmup_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("background search warmup should finish promptly");
+
+    // Verify search watermark now covers current head & body cursor, and token is immediately searchable.
+    let state = reopened.files().owner().item_state(space()).await.unwrap();
+    let readiness = reopened
+        .files()
+        .owner()
+        .item_body_sync_readiness(space(), Some(vec![WORK_BODY_TYPE.into()]))
+        .await
+        .unwrap();
+    let watermark = trove_host::search_warmup::inspect_search_watermark(
+        reopened.files().owner().as_ref(),
+        WORKSPACE,
+    )
+    .await
+    .unwrap()
+    .expect("search watermark must be populated by background warmup");
+    assert!(watermark.covers(
+        &state.epoch,
+        state.change_head,
+        &readiness.body_change_cursor
+    ));
+
+    let page = Library::local(reopened.files().owner(), WORKSPACE)
+        .catalog()
+        .search(SearchRequest {
+            text: warmup_token.into(),
+            scope: ItemQueryScope::All,
+            predicate: ItemPredicate::default(),
+            after: String::new(),
+            limit: 16,
+        })
+        .await
+        .unwrap();
+    assert!(page.hits.iter().any(|hit| hit.item_id == work_id));
+
+    reopened.close().await.unwrap();
 }
