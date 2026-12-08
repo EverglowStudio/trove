@@ -816,9 +816,11 @@ pub fn native() -> ViewDefinition {
 }
 
 pub fn native_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
+    let mut canonical = providers.to_vec();
+    canonical.sort_by(|a, b| a.id.cmp(&b.id));
     let mut branches = Vec::new();
     let mut registered_predicates = Vec::new();
-    for spec in providers {
+    for spec in &canonical {
         let provider = spec.id.as_str();
         let label = spec.effective_label().to_owned();
         let role = spec.effective_creator_role();
@@ -894,7 +896,7 @@ pub fn native_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
     // instead of dumping into an `other` catch-all.
     let mut view = definition(
         NATIVE_VIEW,
-        providers.to_vec(),
+        canonical,
         node(
             "native:root",
             Operation::Branch {
@@ -1118,7 +1120,9 @@ fn flat_files(type_group: &str, id: &str, predicate: ItemPredicate) -> Branch {
 }
 
 pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
-    let grouped_videos = providers
+    let mut canonical = providers.to_vec();
+    canonical.sort_by(|a, b| a.id.cmp(&b.id));
+    let grouped_videos = canonical
         .iter()
         .filter(|spec| spec.group_as_work_in_date_type && !spec.date_keep_videos_flat)
         .map(|spec| property(SOURCE_PROVIDER, &spec.id))
@@ -1133,7 +1137,7 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
             },
         )
     };
-    let work_predicates = providers
+    let work_predicates = canonical
         .iter()
         .filter(|spec| spec.group_as_work_in_date_type)
         .map(|spec| {
@@ -1150,7 +1154,7 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
         })
         .collect::<Vec<_>>();
 
-    let mut other_branches = date_creator_branches(providers, "other");
+    let mut other_branches = date_creator_branches(&canonical, "other");
     if !work_predicates.is_empty() {
         other_branches.push(Branch {
             id: "work".into(),
@@ -1176,7 +1180,7 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
     }
     other_branches.push(flat_files("other", "files", ItemPredicate::default()));
 
-    let mut video_branches = date_creator_branches(providers, "video");
+    let mut video_branches = date_creator_branches(&canonical, "video");
     video_branches.push(flat_files("video", "files", ItemPredicate::default()));
     let video_files = node(
         "date_type:video:policy",
@@ -1190,7 +1194,7 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
     // scope selection knows each provider's declared layout semantics.
     let mut view = definition(
         DATE_TYPE_VIEW,
-        providers.to_vec(),
+        canonical,
         node(
             "date_type:days",
             Operation::Group {

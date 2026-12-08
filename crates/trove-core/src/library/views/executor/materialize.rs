@@ -8,11 +8,13 @@
 //!
 //! Phase 1b merges the sorted candidate runs globally, reserving every literal
 //! name across ALL pages (including late-page literal `a (2).jpg` or earlier
-//! sort keys appearing on the last page) before assigning collision ordinals.
+//! sort keys appearing on the last page) before assigning collision ordinals
+//! using disk-spillable collision sets and slot-sorted override files so wide
+//! colliding directories stay strictly within `MaterializeBudget`.
 //!
 //! Phase 2 streams disambiguated named pages on demand (`read_page`) and serves
 //! O(log N) indexed point lookups (`lookup_name`) without retaining all entries
-//! in memory.
+//! or overrides in memory.
 use super::{
     date_names::{self, DateCollisionKey, ExecutedEntry},
     *,
@@ -30,12 +32,17 @@ use std::{
     sync::Mutex,
 };
 
-/// Default in-memory budget (64 MiB) for pending directory payloads and
-/// candidate sort runs before spilling to anonymous temporary storage.
+/// Default in-memory budget (64 MiB) for pending directory payloads, candidate
+/// sort runs, collision state, and name overrides before spilling to anonymous
+/// temporary storage.
 pub const DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
 const SPILL_BLOCK_ENTRIES: usize = 128;
+#[cfg(not(target_arch = "wasm32"))]
+const STRING_RUN_BLOCK_ENTRIES: usize = 64;
+#[cfg(not(target_arch = "wasm32"))]
+const STRING_RUN_COMPACT_THRESHOLD: usize = 8;
 #[cfg(not(target_arch = "wasm32"))]
 const SPILL_IO_BUFFER_BYTES: usize = 16 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
@@ -44,8 +51,9 @@ const MAX_SPILL_RECORD_BYTES: usize = 4 * 1024 * 1024;
 /// Bounded memory and cardinality limits for two-phase directory materialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaterializeBudget {
-    /// Maximum in-memory bytes retained for pending entry buffers and external
-    /// sort runs before spilling to anonymous temporary files.
+    /// Maximum in-memory bytes retained for pending entry buffers, external
+    /// sort runs, collision tracking, and disambiguation overrides before
+    /// spilling to anonymous temporary files.
     pub max_memory_bytes: usize,
     /// Hard upper bound on total entries in one materialized directory.
     pub max_entries: u32,
@@ -76,7 +84,26 @@ pub struct MaterializeStats {
     pub colliding_entries: usize,
     pub entries_spilled: bool,
     pub sort_runs_spilled: usize,
+    pub collisions_spilled: bool,
+    pub overrides_spilled: bool,
     pub peak_buffer_bytes: usize,
+}
+
+#[derive(Default)]
+struct BudgetTracker {
+    live_bytes: usize,
+    peak_bytes: usize,
+}
+
+impl BudgetTracker {
+    fn add(&mut self, bytes: usize) {
+        self.live_bytes = self.live_bytes.saturating_add(bytes);
+        self.peak_bytes = self.peak_bytes.max(self.live_bytes);
+    }
+
+    fn sub(&mut self, bytes: usize) {
+        self.live_bytes = self.live_bytes.saturating_sub(bytes);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +226,18 @@ fn estimate_entry_bytes(entry: &ViewEntry) -> usize {
     std::mem::size_of::<ViewEntry>() + entry.name.len() + target_bytes + identity_bytes
 }
 
+fn estimate_string_set_entry_bytes(s: &str) -> usize {
+    std::mem::size_of::<String>() + s.len() + 32
+}
+
+fn estimate_override_entry_bytes(s: &str) -> usize {
+    std::mem::size_of::<u32>() + std::mem::size_of::<String>() + s.len() + 32
+}
+
+fn estimate_collision_item_bytes(base: &str) -> usize {
+    std::mem::size_of::<(String, u32, bool)>() + base.len()
+}
+
 fn name_hash64(name: &str) -> u64 {
     let hash = blake3::hash(name.as_bytes());
     let mut bytes = [0u8; 8];
@@ -284,6 +323,22 @@ fn write_framed_json<W: Write, T: Serialize>(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn write_framed_str<W: Write>(writer: &mut W, value: &str) -> Result<u64, ConnectError> {
+    let bytes = value.as_bytes();
+    if bytes.len() > MAX_SPILL_RECORD_BYTES {
+        return Err(ConnectError::resource_exhausted(
+            "materialized spill record exceeds limit",
+        ));
+    }
+    let len = u32::try_from(bytes.len()).map_err(|_| spill_io_error())?;
+    writer
+        .write_all(&len.to_le_bytes())
+        .map_err(|_| spill_io_error())?;
+    writer.write_all(bytes).map_err(|_| spill_io_error())?;
+    Ok(4 + u64::from(len))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn read_framed_len<R: Read>(reader: &mut R) -> Result<Option<u32>, ConnectError> {
     let mut header = [0u8; 4];
     match reader.read_exact(&mut header) {
@@ -296,6 +351,20 @@ fn read_framed_len<R: Read>(reader: &mut R) -> Result<Option<u32>, ConnectError>
         return Err(spill_io_error());
     }
     Ok(Some(len))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_framed_str<R: Read>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> Result<Option<(String, u64)>, ConnectError> {
+    let Some(len) = read_framed_len(reader)? else {
+        return Ok(None);
+    };
+    buf.resize(len as usize, 0);
+    reader.read_exact(buf).map_err(|_| spill_io_error())?;
+    let s = String::from_utf8(buf.clone()).map_err(|_| spill_io_error())?;
+    Ok(Some((s, 4 + u64::from(len))))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -470,11 +539,33 @@ impl EntryBacking {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn live_bytes(&self) -> usize {
+        match self {
+            Self::Memory { bytes, .. } => *bytes,
+            Self::Spilled(_) => 0,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spill_now(&mut self, tracker: &mut BudgetTracker) -> Result<(), ConnectError> {
+        let Self::Memory { entries, bytes } = self else {
+            return Ok(());
+        };
+        let mut writer = SpillEntryWriter::new()?;
+        for existing in entries.drain(..) {
+            writer.push(&existing)?;
+        }
+        tracker.sub(*bytes);
+        *self = Self::Spilled(writer);
+        Ok(())
+    }
+
     fn push(
         &mut self,
         entry: ViewEntry,
         budget: usize,
-        peak: &mut usize,
+        tracker: &mut BudgetTracker,
     ) -> Result<(), ConnectError> {
         match self {
             Self::Memory { entries, bytes } => {
@@ -486,6 +577,7 @@ impl EntryBacking {
                     for existing in entries.drain(..) {
                         writer.push(&existing)?;
                     }
+                    tracker.sub(*bytes);
                     writer.push(&entry)?;
                     *self = Self::Spilled(writer);
                     return Ok(());
@@ -493,7 +585,7 @@ impl EntryBacking {
                 #[cfg(target_arch = "wasm32")]
                 let _ = budget;
                 *bytes = next_bytes;
-                *peak = (*peak).max(*bytes);
+                tracker.add(entry_bytes);
                 entries.push(entry);
                 Ok(())
             }
@@ -604,6 +696,7 @@ impl SpillRunReader<'_> {
 struct CandidateSorter {
     in_memory: Vec<NamingCandidate>,
     in_memory_bytes: usize,
+    #[cfg(not(target_arch = "wasm32"))]
     sort_budget: usize,
     #[cfg(not(target_arch = "wasm32"))]
     runs: Vec<SpillRun>,
@@ -611,29 +704,47 @@ struct CandidateSorter {
 
 impl CandidateSorter {
     fn new(sort_budget: usize) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let _ = sort_budget;
         Self {
             in_memory: Vec::new(),
             in_memory_bytes: 0,
+            #[cfg(not(target_arch = "wasm32"))]
             sort_budget: sort_budget.max(1),
             #[cfg(not(target_arch = "wasm32"))]
             runs: Vec::new(),
         }
     }
 
-    fn push(&mut self, candidate: NamingCandidate, peak: &mut usize) -> Result<(), ConnectError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn live_bytes(&self) -> usize {
+        self.in_memory_bytes
+    }
+
+    fn push(
+        &mut self,
+        candidate: NamingCandidate,
+        tracker: &mut BudgetTracker,
+    ) -> Result<(), ConnectError> {
         let bytes = candidate.approx_bytes();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.in_memory.is_empty()
+            && self.in_memory_bytes.saturating_add(bytes) > self.sort_budget
+        {
+            self.flush_run(tracker)?;
+        }
         self.in_memory_bytes = self.in_memory_bytes.saturating_add(bytes);
-        *peak = (*peak).max(self.in_memory_bytes);
+        tracker.add(bytes);
         self.in_memory.push(candidate);
         #[cfg(not(target_arch = "wasm32"))]
         if self.in_memory_bytes > self.sort_budget {
-            self.flush_run()?;
+            self.flush_run(tracker)?;
         }
         Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn flush_run(&mut self) -> Result<(), ConnectError> {
+    fn flush_run(&mut self, tracker: &mut BudgetTracker) -> Result<(), ConnectError> {
         if self.in_memory.is_empty() {
             return Ok(());
         }
@@ -641,6 +752,7 @@ impl CandidateSorter {
         let run = SpillRun::from_sorted(&self.in_memory)?;
         self.runs.push(run);
         self.in_memory.clear();
+        tracker.sub(self.in_memory_bytes);
         self.in_memory_bytes = 0;
         Ok(())
     }
@@ -656,12 +768,18 @@ impl CandidateSorter {
         }
     }
 
-    fn prepare_for_scans(&mut self) -> Result<(), ConnectError> {
+    fn prepare_for_scans(
+        &mut self,
+        tracker: &mut BudgetTracker,
+        force_spill: bool,
+    ) -> Result<(), ConnectError> {
         #[cfg(not(target_arch = "wasm32"))]
-        if !self.runs.is_empty() {
-            self.flush_run()?;
+        if !self.runs.is_empty() || force_spill {
+            self.flush_run(tracker)?;
             return Ok(());
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (tracker, force_spill);
         self.in_memory.sort();
         Ok(())
     }
@@ -698,6 +816,731 @@ impl CandidateSorter {
     }
 }
 
+/// Disk-backed sorted string run with sparse block offsets (zero strings held
+/// in RAM) supporting O(log(N/64) + 64) point lookups.
+#[cfg(not(target_arch = "wasm32"))]
+struct SpillStringRun {
+    anon: AnonymousSpillFile,
+    block_offsets: Vec<u64>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SpillStringRun {
+    fn from_sorted_iter<'a>(
+        items: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self, ConnectError> {
+        let anon = AnonymousSpillFile::create()?;
+        let mut writer = BufWriter::with_capacity(SPILL_IO_BUFFER_BYTES, &anon.file);
+        let mut block_offsets = Vec::new();
+        let mut offset = 0u64;
+        for (count, s) in items.into_iter().enumerate() {
+            if count.is_multiple_of(STRING_RUN_BLOCK_ENTRIES) {
+                block_offsets.push(offset);
+            }
+            let written = write_framed_str(&mut writer, s)?;
+            offset = offset.checked_add(written).ok_or_else(spill_io_error)?;
+        }
+        writer.flush().map_err(|_| spill_io_error())?;
+        drop(writer);
+        Ok(Self {
+            anon,
+            block_offsets,
+        })
+    }
+
+    fn merge_runs(mut runs: Vec<Self>) -> Result<Self, ConnectError> {
+        let mut readers: Vec<SpillStringRunReader<'_>> = runs
+            .iter_mut()
+            .map(Self::open_reader)
+            .collect::<Result<_, _>>()?;
+        let mut heap = BinaryHeap::<Reverse<(String, usize)>>::new();
+        for (idx, reader) in readers.iter_mut().enumerate() {
+            if let Some(s) = reader.next_str()? {
+                heap.push(Reverse((s, idx)));
+            }
+        }
+        let anon = AnonymousSpillFile::create()?;
+        let mut writer = BufWriter::with_capacity(SPILL_IO_BUFFER_BYTES, &anon.file);
+        let mut block_offsets = Vec::new();
+        let mut offset = 0u64;
+        let mut count = 0usize;
+        let mut last: Option<String> = None;
+        while let Some(Reverse((s, idx))) = heap.pop() {
+            if last.as_deref() != Some(s.as_str()) {
+                if count.is_multiple_of(STRING_RUN_BLOCK_ENTRIES) {
+                    block_offsets.push(offset);
+                }
+                let written = write_framed_str(&mut writer, &s)?;
+                offset = offset.checked_add(written).ok_or_else(spill_io_error)?;
+                count += 1;
+                last = Some(s);
+            }
+            if let Some(next) = readers[idx].next_str()? {
+                heap.push(Reverse((next, idx)));
+            }
+        }
+        writer.flush().map_err(|_| spill_io_error())?;
+        drop(writer);
+        Ok(Self {
+            anon,
+            block_offsets,
+        })
+    }
+
+    fn open_reader(&mut self) -> Result<SpillStringRunReader<'_>, ConnectError> {
+        self.anon
+            .file
+            .seek(SeekFrom::Start(0))
+            .map_err(|_| spill_io_error())?;
+        Ok(SpillStringRunReader {
+            reader: BufReader::with_capacity(SPILL_IO_BUFFER_BYTES, &mut self.anon.file),
+            buf: Vec::new(),
+        })
+    }
+
+    fn read_key_at(&mut self, offset: u64, buf: &mut Vec<u8>) -> Result<String, ConnectError> {
+        self.anon
+            .file
+            .seek(SeekFrom::Start(offset))
+            .map_err(|_| spill_io_error())?;
+        let Some((key, _)) = read_framed_str(&mut self.anon.file, buf)? else {
+            return Err(spill_io_error());
+        };
+        Ok(key)
+    }
+
+    fn contains(&mut self, needle: &str) -> Result<bool, ConnectError> {
+        if self.block_offsets.is_empty() {
+            return Ok(false);
+        }
+        let mut buf = Vec::new();
+        let mut lo = 0usize;
+        let mut hi = self.block_offsets.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let first = self.read_key_at(self.block_offsets[mid], &mut buf)?;
+            if first.as_str() <= needle {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            return Ok(false);
+        }
+        let block_idx = lo - 1;
+        let start_offset = self.block_offsets[block_idx];
+        let end_offset = self.block_offsets.get(block_idx + 1).copied();
+        self.anon
+            .file
+            .seek(SeekFrom::Start(start_offset))
+            .map_err(|_| spill_io_error())?;
+        let mut reader = BufReader::with_capacity(SPILL_IO_BUFFER_BYTES, &mut self.anon.file);
+        let mut pos = start_offset;
+        while end_offset.is_none_or(|end| pos < end) {
+            let Some((entry, consumed)) = read_framed_str(&mut reader, &mut buf)? else {
+                break;
+            };
+            pos = pos.checked_add(consumed).ok_or_else(spill_io_error)?;
+            match entry.as_str().cmp(needle) {
+                std::cmp::Ordering::Equal => return Ok(true),
+                std::cmp::Ordering::Greater => return Ok(false),
+                std::cmp::Ordering::Less => {}
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct SpillStringRunReader<'a> {
+    reader: BufReader<&'a mut File>,
+    buf: Vec<u8>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SpillStringRunReader<'_> {
+    fn next_str(&mut self) -> Result<Option<String>, ConnectError> {
+        Ok(read_framed_str(&mut self.reader, &mut self.buf)?.map(|(s, _)| s))
+    }
+}
+
+/// Bounded-memory string set used for `occupied` (date-names) and `used`
+/// (readable-names), spilling sorted runs to anonymous disk files once the
+/// in-memory set reaches its budget slice.
+struct SpillStringSet {
+    mem: BTreeSet<String>,
+    mem_bytes: usize,
+    total_len: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    budget: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    runs: Vec<SpillStringRun>,
+    #[cfg(not(target_arch = "wasm32"))]
+    runs_index_bytes: usize,
+}
+
+impl SpillStringSet {
+    fn new(budget: usize) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let _ = budget;
+        Self {
+            mem: BTreeSet::new(),
+            mem_bytes: 0,
+            total_len: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            budget: budget.max(1),
+            #[cfg(not(target_arch = "wasm32"))]
+            runs: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            runs_index_bytes: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.total_len
+    }
+
+    fn is_spilled(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.runs.is_empty() {
+            return true;
+        }
+        false
+    }
+
+    fn contains(&mut self, needle: &str) -> Result<bool, ConnectError> {
+        if self.mem.contains(needle) {
+            return Ok(true);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        for run in &mut self.runs {
+            if run.contains(needle)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn insert(&mut self, value: String, tracker: &mut BudgetTracker) -> Result<bool, ConnectError> {
+        if self.contains(&value)? {
+            return Ok(false);
+        }
+        let item_bytes = estimate_string_set_entry_bytes(&value);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.mem.is_empty()
+            && self
+                .mem_bytes
+                .saturating_add(self.runs_index_bytes)
+                .saturating_add(item_bytes)
+                > self.budget
+        {
+            self.flush_run(tracker)?;
+        }
+        self.mem.insert(value);
+        self.mem_bytes = self.mem_bytes.saturating_add(item_bytes);
+        self.total_len += 1;
+        tracker.add(item_bytes);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.mem_bytes.saturating_add(self.runs_index_bytes) > self.budget {
+            self.flush_run(tracker)?;
+        }
+        Ok(true)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn flush_run(&mut self, tracker: &mut BudgetTracker) -> Result<(), ConnectError> {
+        if self.mem.is_empty() {
+            return Ok(());
+        }
+        let run = SpillStringRun::from_sorted_iter(self.mem.iter().map(String::as_str))?;
+        let run_idx_bytes = run
+            .block_offsets
+            .len()
+            .saturating_mul(std::mem::size_of::<u64>());
+        self.runs.push(run);
+        self.mem.clear();
+        tracker.sub(self.mem_bytes);
+        self.mem_bytes = 0;
+        self.runs_index_bytes = self.runs_index_bytes.saturating_add(run_idx_bytes);
+        tracker.add(run_idx_bytes);
+
+        if self.runs.len() >= STRING_RUN_COMPACT_THRESHOLD {
+            let old_idx_bytes = self.runs_index_bytes;
+            let runs = std::mem::take(&mut self.runs);
+            let merged = SpillStringRun::merge_runs(runs)?;
+            let new_idx_bytes = merged
+                .block_offsets
+                .len()
+                .saturating_mul(std::mem::size_of::<u64>());
+            self.runs.push(merged);
+            tracker.sub(old_idx_bytes);
+            self.runs_index_bytes = new_idx_bytes;
+            tracker.add(new_idx_bytes);
+        }
+        Ok(())
+    }
+
+    fn release(mut self, tracker: &mut BudgetTracker) {
+        self.mem.clear();
+        tracker.sub(self.mem_bytes);
+        #[cfg(not(target_arch = "wasm32"))]
+        tracker.sub(self.runs_index_bytes);
+    }
+}
+
+/// Bounded-memory queue for colliding `(base, slot, is_dir)` tuples produced by
+/// Pass 1 of `resolve_date_names`, spilling sequentially to disk when exceeding
+/// its budget slice so even a single wide colliding bucket stays within RAM.
+struct SpillCollisionStream {
+    mem: Vec<(String, u32, bool)>,
+    mem_bytes: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    budget: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    spilled: Option<BufWriter<File>>,
+    #[cfg(all(not(target_arch = "wasm32"), not(unix)))]
+    path: Option<std::path::PathBuf>,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(unix)))]
+impl Drop for SpillCollisionStream {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_collision_record<W: Write>(
+    writer: &mut W,
+    base: &str,
+    slot: u32,
+    is_dir: bool,
+) -> Result<(), ConnectError> {
+    writer
+        .write_all(&slot.to_le_bytes())
+        .map_err(|_| spill_io_error())?;
+    writer
+        .write_all(&[u8::from(is_dir)])
+        .map_err(|_| spill_io_error())?;
+    write_framed_str(writer, base)?;
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_collision_record<R: Read>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> Result<Option<(String, u32, bool)>, ConnectError> {
+    let mut header = [0u8; 5];
+    match reader.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(_) => return Err(spill_io_error()),
+    }
+    let slot = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let is_dir = header[4] != 0;
+    let Some((base, _)) = read_framed_str(reader, buf)? else {
+        return Err(spill_io_error());
+    };
+    Ok(Some((base, slot, is_dir)))
+}
+
+impl SpillCollisionStream {
+    fn new(budget: usize) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let _ = budget;
+        Self {
+            mem: Vec::new(),
+            mem_bytes: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            budget: budget.max(1),
+            #[cfg(not(target_arch = "wasm32"))]
+            spilled: None,
+            #[cfg(all(not(target_arch = "wasm32"), not(unix)))]
+            path: None,
+        }
+    }
+
+    fn is_spilled(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.spilled.is_some() {
+            return true;
+        }
+        false
+    }
+
+    fn push(
+        &mut self,
+        base: String,
+        slot: u32,
+        is_dir: bool,
+        tracker: &mut BudgetTracker,
+    ) -> Result<(), ConnectError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(writer) = &mut self.spilled {
+            return write_collision_record(writer, &base, slot, is_dir);
+        }
+        let item_bytes = estimate_collision_item_bytes(&base);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.mem_bytes.saturating_add(item_bytes) > self.budget {
+            let anon = AnonymousSpillFile::create()?;
+            #[cfg(not(unix))]
+            let mut anon = anon;
+            #[cfg(not(unix))]
+            {
+                self.path = anon.path.take();
+            }
+            let mut writer = BufWriter::with_capacity(SPILL_IO_BUFFER_BYTES, anon.file);
+            for (prev_base, prev_slot, prev_dir) in self.mem.drain(..) {
+                write_collision_record(&mut writer, &prev_base, prev_slot, prev_dir)?;
+            }
+            tracker.sub(self.mem_bytes);
+            self.mem_bytes = 0;
+            write_collision_record(&mut writer, &base, slot, is_dir)?;
+            self.spilled = Some(writer);
+            return Ok(());
+        }
+        self.mem_bytes = self.mem_bytes.saturating_add(item_bytes);
+        tracker.add(item_bytes);
+        self.mem.push((base, slot, is_dir));
+        Ok(())
+    }
+
+    fn drain_each(
+        mut self,
+        tracker: &mut BudgetTracker,
+        mut visit: impl FnMut(&mut BudgetTracker, String, u32, bool) -> Result<(), ConnectError>,
+    ) -> Result<(), ConnectError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(mut writer) = self.spilled.take() {
+            writer.flush().map_err(|_| spill_io_error())?;
+            let mut file = writer.into_inner().map_err(|_| spill_io_error())?;
+            file.seek(SeekFrom::Start(0))
+                .map_err(|_| spill_io_error())?;
+            let mut reader = BufReader::with_capacity(SPILL_IO_BUFFER_BYTES, file);
+            let mut buf = Vec::new();
+            while let Some((base, slot, is_dir)) = read_collision_record(&mut reader, &mut buf)? {
+                visit(tracker, base, slot, is_dir)?;
+            }
+            return Ok(());
+        }
+        let mem = std::mem::take(&mut self.mem);
+        let bytes = self.mem_bytes;
+        self.mem_bytes = 0;
+        for (base, slot, is_dir) in mem {
+            visit(tracker, base, slot, is_dir)?;
+        }
+        tracker.sub(bytes);
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_override_record<W: Write>(
+    writer: &mut W,
+    slot: u32,
+    name: &str,
+) -> Result<u64, ConnectError> {
+    writer
+        .write_all(&slot.to_le_bytes())
+        .map_err(|_| spill_io_error())?;
+    let written = write_framed_str(writer, name)?;
+    Ok(4 + written)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_override_record<R: Read>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> Result<Option<(u32, String, u64)>, ConnectError> {
+    let mut header = [0u8; 4];
+    match reader.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(_) => return Err(spill_io_error()),
+    }
+    let slot = u32::from_le_bytes(header);
+    let Some((name, consumed)) = read_framed_str(reader, buf)? else {
+        return Err(spill_io_error());
+    };
+    Ok(Some((slot, name, 4 + consumed)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct SpillOverrideRun {
+    anon: AnonymousSpillFile,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SpillOverrideRun {
+    fn from_sorted_map(map: &BTreeMap<u32, String>) -> Result<Self, ConnectError> {
+        let anon = AnonymousSpillFile::create()?;
+        let mut writer = BufWriter::with_capacity(SPILL_IO_BUFFER_BYTES, &anon.file);
+        for (&slot, name) in map {
+            write_override_record(&mut writer, slot, name)?;
+        }
+        writer.flush().map_err(|_| spill_io_error())?;
+        drop(writer);
+        Ok(Self { anon })
+    }
+
+    fn open_reader(&mut self) -> Result<SpillOverrideRunReader<'_>, ConnectError> {
+        self.anon
+            .file
+            .seek(SeekFrom::Start(0))
+            .map_err(|_| spill_io_error())?;
+        Ok(SpillOverrideRunReader {
+            reader: BufReader::with_capacity(SPILL_IO_BUFFER_BYTES, &mut self.anon.file),
+            buf: Vec::new(),
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct SpillOverrideRunReader<'a> {
+    reader: BufReader<&'a mut File>,
+    buf: Vec<u8>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SpillOverrideRunReader<'_> {
+    fn next_entry(&mut self) -> Result<Option<(u32, String)>, ConnectError> {
+        Ok(read_override_record(&mut self.reader, &mut self.buf)?.map(|(s, n, _)| (s, n)))
+    }
+}
+
+/// Slot-sorted disk-backed disambiguation override map supporting O(log(M/128))
+/// range application during `read_page`.
+#[cfg(not(target_arch = "wasm32"))]
+struct SpilledOverrides {
+    /// `(first_slot_in_block, byte_offset)` every `SPILL_BLOCK_ENTRIES` records.
+    block_index: Vec<(u32, u64)>,
+    file: Mutex<File>,
+    #[cfg(not(unix))]
+    path: Option<std::path::PathBuf>,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(unix)))]
+impl Drop for SpilledOverrides {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SpilledOverrides {
+    fn merge_runs(mut runs: Vec<SpillOverrideRun>) -> Result<Self, ConnectError> {
+        let mut readers: Vec<SpillOverrideRunReader<'_>> = runs
+            .iter_mut()
+            .map(SpillOverrideRun::open_reader)
+            .collect::<Result<_, _>>()?;
+        let mut heap = BinaryHeap::<Reverse<(u32, String, usize)>>::new();
+        for (idx, reader) in readers.iter_mut().enumerate() {
+            if let Some((slot, name)) = reader.next_entry()? {
+                heap.push(Reverse((slot, name, idx)));
+            }
+        }
+        let anon = AnonymousSpillFile::create()?;
+        #[cfg(not(unix))]
+        let mut anon = anon;
+        #[cfg(not(unix))]
+        let path = anon.path.take();
+        let mut writer = BufWriter::with_capacity(SPILL_IO_BUFFER_BYTES, anon.file);
+        let mut block_index = Vec::new();
+        let mut offset = 0u64;
+        let mut count = 0usize;
+        while let Some(Reverse((slot, name, idx))) = heap.pop() {
+            if count.is_multiple_of(SPILL_BLOCK_ENTRIES) {
+                block_index.push((slot, offset));
+            }
+            let written = write_override_record(&mut writer, slot, &name)?;
+            offset = offset.checked_add(written).ok_or_else(spill_io_error)?;
+            count += 1;
+            if let Some((next_slot, next_name)) = readers[idx].next_entry()? {
+                heap.push(Reverse((next_slot, next_name, idx)));
+            }
+        }
+        writer.flush().map_err(|_| spill_io_error())?;
+        let mut file = writer.into_inner().map_err(|_| spill_io_error())?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|_| spill_io_error())?;
+        Ok(Self {
+            block_index,
+            file: Mutex::new(file),
+            #[cfg(not(unix))]
+            path,
+        })
+    }
+
+    fn visit_all(
+        &self,
+        mut visit: impl FnMut(u32, &str) -> Result<(), ConnectError>,
+    ) -> Result<(), ConnectError> {
+        let mut file = self.file.lock().map_err(|_| spill_io_error())?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|_| spill_io_error())?;
+        let mut reader = BufReader::with_capacity(SPILL_IO_BUFFER_BYTES, &mut *file);
+        let mut buf = Vec::new();
+        while let Some((slot, name, _)) = read_override_record(&mut reader, &mut buf)? {
+            visit(slot, &name)?;
+        }
+        Ok(())
+    }
+
+    fn apply_range(&self, start_slot: u32, page: &mut [ViewEntry]) -> Result<(), ConnectError> {
+        if page.is_empty() || self.block_index.is_empty() {
+            return Ok(());
+        }
+        let end_slot = start_slot.saturating_add(page.len() as u32);
+        // Find the last block whose `first_slot <= start_slot` (or block 0 if all > start_slot).
+        let pos = self
+            .block_index
+            .partition_point(|&(first_slot, _)| first_slot <= start_slot);
+        let block_idx = pos.saturating_sub(1);
+        let seek_offset = self.block_index[block_idx].1;
+
+        let mut file = self.file.lock().map_err(|_| spill_io_error())?;
+        file.seek(SeekFrom::Start(seek_offset))
+            .map_err(|_| spill_io_error())?;
+        let mut reader = BufReader::with_capacity(SPILL_IO_BUFFER_BYTES, &mut *file);
+        let mut buf = Vec::new();
+        while let Some((slot, name, _)) = read_override_record(&mut reader, &mut buf)? {
+            if slot < start_slot {
+                continue;
+            }
+            if slot >= end_slot {
+                break;
+            }
+            page[(slot - start_slot) as usize].name = name;
+        }
+        Ok(())
+    }
+}
+
+struct OverrideBacking {
+    mem: BTreeMap<u32, String>,
+    mem_bytes: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    budget: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    runs: Vec<SpillOverrideRun>,
+}
+
+impl OverrideBacking {
+    fn new(budget: usize) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let _ = budget;
+        Self {
+            mem: BTreeMap::new(),
+            mem_bytes: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            budget: budget.max(1),
+            #[cfg(not(target_arch = "wasm32"))]
+            runs: Vec::new(),
+        }
+    }
+
+    fn insert(
+        &mut self,
+        slot: u32,
+        name: String,
+        tracker: &mut BudgetTracker,
+    ) -> Result<(), ConnectError> {
+        let item_bytes = estimate_override_entry_bytes(&name);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.mem.is_empty() && self.mem_bytes.saturating_add(item_bytes) > self.budget {
+            self.flush_run(tracker)?;
+        }
+        self.mem.insert(slot, name);
+        self.mem_bytes = self.mem_bytes.saturating_add(item_bytes);
+        tracker.add(item_bytes);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.mem_bytes > self.budget {
+            self.flush_run(tracker)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn flush_run(&mut self, tracker: &mut BudgetTracker) -> Result<(), ConnectError> {
+        if self.mem.is_empty() {
+            return Ok(());
+        }
+        let run = SpillOverrideRun::from_sorted_map(&self.mem)?;
+        self.runs.push(run);
+        self.mem.clear();
+        tracker.sub(self.mem_bytes);
+        self.mem_bytes = 0;
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        tracker: &mut BudgetTracker,
+    ) -> Result<(FinishedOverrides, bool), ConnectError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut this = self;
+            if !this.runs.is_empty() {
+                this.flush_run(tracker)?;
+                let spilled = SpilledOverrides::merge_runs(this.runs)?;
+                return Ok((FinishedOverrides::Spilled(spilled), true));
+            }
+            Ok((FinishedOverrides::Memory(this.mem), false))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = tracker;
+            Ok((FinishedOverrides::Memory(self.mem), false))
+        }
+    }
+}
+
+enum FinishedOverrides {
+    Memory(BTreeMap<u32, String>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Spilled(SpilledOverrides),
+}
+
+impl FinishedOverrides {
+    fn visit_all(
+        &self,
+        mut visit: impl FnMut(u32, &str) -> Result<(), ConnectError>,
+    ) -> Result<(), ConnectError> {
+        match self {
+            Self::Memory(map) => {
+                for (&slot, name) in map {
+                    visit(slot, name)?;
+                }
+                Ok(())
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Spilled(spilled) => spilled.visit_all(visit),
+        }
+    }
+
+    fn apply_range(&self, start_slot: u32, page: &mut [ViewEntry]) -> Result<(), ConnectError> {
+        match self {
+            Self::Memory(map) => {
+                for (idx, entry) in page.iter_mut().enumerate() {
+                    let slot = start_slot + idx as u32;
+                    if let Some(renamed) = map.get(&slot) {
+                        entry.name.clone_from(renamed);
+                    }
+                }
+                Ok(())
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Spilled(spilled) => spilled.apply_range(start_slot, page),
+        }
+    }
+}
+
 /// Two-phase streaming directory materialization builder.
 pub(super) struct DirectoryMaterializer {
     mode: NamingMode,
@@ -707,14 +1550,13 @@ pub(super) struct DirectoryMaterializer {
     sorter: CandidateSorter,
     name_hashes: Vec<u64>,
     total_entries: usize,
-    peak_entry_bytes: usize,
-    peak_sort_bytes: usize,
+    tracker: BudgetTracker,
 }
 
 impl DirectoryMaterializer {
     pub(super) fn new(mode: NamingMode, budget: MaterializeBudget) -> Self {
-        let entry_budget = (budget.max_memory_bytes * 3 / 4).max(1);
-        let sort_budget = (budget.max_memory_bytes / 4).max(1);
+        let entry_budget = (budget.max_memory_bytes / 2).max(1);
+        let sort_budget = budget.max_memory_bytes.saturating_sub(entry_budget).max(1);
         Self {
             mode,
             budget,
@@ -723,8 +1565,7 @@ impl DirectoryMaterializer {
             sorter: CandidateSorter::new(sort_budget),
             name_hashes: Vec::new(),
             total_entries: 0,
-            peak_entry_bytes: 0,
-            peak_sort_bytes: 0,
+            tracker: BudgetTracker::default(),
         }
     }
 
@@ -740,7 +1581,7 @@ impl DirectoryMaterializer {
                 NamingMode::Calendar => {
                     self.name_hashes.push(name_hash64(&item.entry.name));
                     self.entries
-                        .push(item.entry, self.entry_budget, &mut self.peak_entry_bytes)?;
+                        .push(item.entry, self.entry_budget, &mut self.tracker)?;
                 }
                 NamingMode::DateNames => {
                     let base = date_names::normalized_literal(&item);
@@ -753,7 +1594,7 @@ impl DirectoryMaterializer {
                     item.escaped = false;
                     self.name_hashes.push(name_hash64(&base));
                     self.entries
-                        .push(item.entry, self.entry_budget, &mut self.peak_entry_bytes)?;
+                        .push(item.entry, self.entry_budget, &mut self.tracker)?;
                     self.sorter.push(
                         NamingCandidate {
                             base,
@@ -761,7 +1602,7 @@ impl DirectoryMaterializer {
                             slot,
                             is_dir,
                         },
-                        &mut self.peak_sort_bytes,
+                        &mut self.tracker,
                     )?;
                 }
                 NamingMode::ReadableNames => {
@@ -771,7 +1612,7 @@ impl DirectoryMaterializer {
                     item.entry.name = canonical.clone();
                     self.name_hashes.push(name_hash64(&canonical));
                     self.entries
-                        .push(item.entry, self.entry_budget, &mut self.peak_entry_bytes)?;
+                        .push(item.entry, self.entry_budget, &mut self.tracker)?;
                     self.sorter.push(
                         NamingCandidate {
                             base: canonical,
@@ -779,7 +1620,7 @@ impl DirectoryMaterializer {
                             slot,
                             is_dir: false,
                         },
-                        &mut self.peak_sort_bytes,
+                        &mut self.tracker,
                     )?;
                 }
             }
@@ -792,24 +1633,74 @@ impl DirectoryMaterializer {
         mut self,
         generation: ViewGeneration,
     ) -> Result<MaterializedDirectory, ConnectError> {
-        let mut overrides = BTreeMap::<u32, String>::new();
         let mut colliding_entries = 0usize;
+        let mut collisions_spilled = false;
+
+        // If Phase 1 buffers still hold significant RAM before collision
+        // resolution, spill them to disk so Phase 2 stays strictly within
+        // `self.budget.max_memory_bytes`.
+        #[cfg(not(target_arch = "wasm32"))]
+        let force_spill_sorter = if self.mode != NamingMode::Calendar
+            && self
+                .entries
+                .live_bytes()
+                .saturating_add(self.sorter.live_bytes())
+                > self.budget.max_memory_bytes / 2
+        {
+            self.entries.spill_now(&mut self.tracker)?;
+            true
+        } else {
+            false
+        };
+        #[cfg(target_arch = "wasm32")]
+        let force_spill_sorter = false;
+
+        let remaining = self
+            .budget
+            .max_memory_bytes
+            .saturating_sub(self.tracker.live_bytes)
+            .max(1);
+        let occupied_budget = (remaining / 2).max(1);
+        let stream_budget = (remaining / 4).max(1);
+        let override_budget = remaining
+            .saturating_sub(occupied_budget)
+            .saturating_sub(stream_budget)
+            .max(1);
+        let mut overrides_backing = OverrideBacking::new(override_budget);
 
         match self.mode {
             NamingMode::Calendar => {}
             NamingMode::ReadableNames => {
-                self.sorter.prepare_for_scans()?;
-                resolve_readable_names(&mut self.sorter, &mut overrides, &mut colliding_entries)?;
+                self.sorter
+                    .prepare_for_scans(&mut self.tracker, force_spill_sorter)?;
+                collisions_spilled = resolve_readable_names(
+                    &mut self.sorter,
+                    occupied_budget,
+                    &mut overrides_backing,
+                    &mut self.tracker,
+                    &mut colliding_entries,
+                )?;
             }
             NamingMode::DateNames => {
-                self.sorter.prepare_for_scans()?;
-                resolve_date_names(&mut self.sorter, &mut overrides, &mut colliding_entries)?;
+                self.sorter
+                    .prepare_for_scans(&mut self.tracker, force_spill_sorter)?;
+                collisions_spilled = resolve_date_names(
+                    &mut self.sorter,
+                    occupied_budget,
+                    stream_budget,
+                    &mut overrides_backing,
+                    &mut self.tracker,
+                    &mut colliding_entries,
+                )?;
             }
         }
 
-        for (&slot, final_name) in &overrides {
-            self.name_hashes[slot as usize] = name_hash64(final_name);
-        }
+        let (overrides, overrides_spilled) = overrides_backing.finish(&mut self.tracker)?;
+        let name_hashes = &mut self.name_hashes;
+        overrides.visit_all(|slot, final_name| {
+            name_hashes[slot as usize] = name_hash64(final_name);
+            Ok(())
+        })?;
         let mut name_index: Vec<(u64, u32)> = self
             .name_hashes
             .into_iter()
@@ -823,7 +1714,9 @@ impl DirectoryMaterializer {
             colliding_entries,
             entries_spilled: self.entries.is_spilled(),
             sort_runs_spilled: self.sorter.spilled_runs(),
-            peak_buffer_bytes: self.peak_entry_bytes.saturating_add(self.peak_sort_bytes),
+            collisions_spilled,
+            overrides_spilled,
+            peak_buffer_bytes: self.tracker.peak_bytes,
         };
         let entries = self.entries.finish()?;
 
@@ -839,203 +1732,146 @@ impl DirectoryMaterializer {
 
 fn resolve_readable_names(
     sorter: &mut CandidateSorter,
-    overrides: &mut BTreeMap<u32, String>,
+    used_budget: usize,
+    overrides: &mut OverrideBacking,
+    tracker: &mut BudgetTracker,
     colliding_entries: &mut usize,
-) -> Result<(), ConnectError> {
-    let mut used = BTreeSet::<String>::new();
-    let mut current_base: Option<String> = None;
-    let mut current_group: Vec<(CandidateSortKey, u32)> = Vec::new();
-
-    let flush_group = |base: &str,
-                       group: &mut Vec<(CandidateSortKey, u32)>,
-                       used: &mut BTreeSet<String>,
-                       overrides: &mut BTreeMap<u32, String>,
-                       colliding_entries: &mut usize|
-     -> Result<(), ConnectError> {
-        if group.is_empty() {
-            return Ok(());
-        }
-        if group.len() == 1 {
-            // Single entry keeps its exact canonical base name; only track `used`
-            // if a hashed overflow bucket could ever need it (literal bases escape `~`).
-            group.clear();
-            return Ok(());
-        }
-        *colliding_entries += group.len();
-        for pair in group.windows(2) {
-            if pair[0].0 == pair[1].0 {
-                return Err(plan::invalid("duplicate materialized entry identity"));
-            }
-        }
-        for (rank, (_, slot)) in group.drain(..).enumerate() {
-            let name = readable_names::numbered_materialized(base, rank, used)?;
-            if rank >= readable_names::BUCKET_LIMIT as usize && !used.insert(name.clone()) {
-                return Err(plan::invalid("duplicate materialized directory name"));
-            }
-            if rank > 0 {
-                overrides.insert(slot, name);
-            }
-        }
-        Ok(())
-    };
+) -> Result<bool, ConnectError> {
+    let mut used = SpillStringSet::new(used_budget);
+    let mut prev_base: Option<String> = None;
+    let mut prev_sort_key: Option<CandidateSortKey> = None;
+    let mut group_len = 0usize;
 
     sorter.visit_sorted(|cand| {
-        if current_base.as_deref() != Some(cand.base.as_str()) {
-            if let Some(prev) = current_base.take() {
-                flush_group(
-                    &prev,
-                    &mut current_group,
-                    &mut used,
-                    overrides,
-                    colliding_entries,
-                )?;
+        if prev_base.as_deref() == Some(cand.base.as_str()) {
+            if prev_sort_key.as_ref() == Some(&cand.sort_key) {
+                return Err(plan::invalid("duplicate materialized entry identity"));
             }
-            current_base = Some(cand.base);
+            let rank = group_len;
+            if group_len == 1 {
+                *colliding_entries += 2;
+            } else {
+                *colliding_entries += 1;
+            }
+            group_len += 1;
+            prev_sort_key = Some(cand.sort_key);
+            let base = prev_base.as_deref().unwrap_or("");
+            let used_len = used.len();
+            let name =
+                readable_names::numbered_materialized_with(base, rank, used_len, |candidate| {
+                    used.contains(candidate)
+                })?;
+            if rank >= readable_names::BUCKET_LIMIT as usize
+                && !used.insert(name.clone(), tracker)?
+            {
+                return Err(plan::invalid("duplicate materialized directory name"));
+            }
+            overrides.insert(cand.slot, name, tracker)?;
+        } else {
+            prev_base = Some(cand.base);
+            prev_sort_key = Some(cand.sort_key);
+            group_len = 1;
         }
-        current_group.push((cand.sort_key, cand.slot));
         Ok(())
     })?;
-    if let Some(prev) = current_base.take() {
-        flush_group(
-            &prev,
-            &mut current_group,
-            &mut used,
-            overrides,
-            colliding_entries,
-        )?;
-    }
-    Ok(())
+
+    let spilled = used.is_spilled();
+    used.release(tracker);
+    Ok(spilled)
 }
 
 fn resolve_date_names(
     sorter: &mut CandidateSorter,
-    overrides: &mut BTreeMap<u32, String>,
+    occupied_budget: usize,
+    stream_budget: usize,
+    overrides: &mut OverrideBacking,
+    tracker: &mut BudgetTracker,
     colliding_entries: &mut usize,
-) -> Result<(), ConnectError> {
-    // Pass 1: stream sorted candidates, validate duplicate identities within
-    // identical bases, and capture only colliding buckets (`count >= 2`).
-    let mut colliding_buckets = BTreeMap::<String, Vec<(u32, bool)>>::new();
-    let mut current_base: Option<String> = None;
-    let mut current_group: Vec<(CandidateSortKey, u32, bool)> = Vec::new();
+) -> Result<bool, ConnectError> {
+    let mut occupied = SpillStringSet::new(occupied_budget);
+    let mut collisions = SpillCollisionStream::new(stream_budget);
 
-    let flush_date_group = |base: String,
-                            group: &mut Vec<(CandidateSortKey, u32, bool)>,
-                            colliding_buckets: &mut BTreeMap<String, Vec<(u32, bool)>>,
-                            colliding_entries: &mut usize|
-     -> Result<(), ConnectError> {
-        if group.len() < 2 {
-            group.clear();
-            return Ok(());
-        }
-        for pair in group.windows(2) {
-            if pair[0].0 == pair[1].0 {
+    // Pass 1: single O(1)-state pass over sorted candidates.
+    // - Captures only colliding duplicate slots (`rank >= 1`) into a
+    //   disk-spillable collision stream.
+    // - Reserves every colliding base AND every literal name anywhere in the
+    //   directory that carries a ` (N)` suffix (since generated disambiguated
+    //   candidates always end with ` (N)` / ` (N).ext`), guaranteeing global
+    //   parity even when literal `a (2).jpg` or an earlier sort key sits on
+    //   the last page.
+    let mut prev_base: Option<String> = None;
+    let mut prev_sort_key: Option<CandidateSortKey> = None;
+    let mut group_len = 0usize;
+
+    sorter.visit_sorted(|cand| {
+        if prev_base.as_deref() == Some(cand.base.as_str()) {
+            if prev_sort_key.as_ref() == Some(&cand.sort_key) {
                 return Err(plan::invalid("duplicate date directory entry identity"));
             }
-        }
-        *colliding_entries += group.len();
-        let slots = group
-            .drain(..)
-            .map(|(_, slot, is_dir)| (slot, is_dir))
-            .collect();
-        colliding_buckets.insert(base, slots);
-        Ok(())
-    };
-
-    sorter.visit_sorted(|cand| {
-        if current_base.as_deref() != Some(cand.base.as_str()) {
-            if let Some(prev) = current_base.take() {
-                flush_date_group(
-                    prev,
-                    &mut current_group,
-                    &mut colliding_buckets,
-                    colliding_entries,
-                )?;
+            if group_len == 1 {
+                *colliding_entries += 2;
+                occupied.insert(cand.base.clone(), tracker)?;
+            } else {
+                *colliding_entries += 1;
             }
-            current_base = Some(cand.base);
-        }
-        current_group.push((cand.sort_key, cand.slot, cand.is_dir));
-        Ok(())
-    })?;
-    if let Some(prev) = current_base.take() {
-        flush_date_group(
-            prev,
-            &mut current_group,
-            &mut colliding_buckets,
-            colliding_entries,
-        )?;
-    }
-
-    if colliding_buckets.is_empty() {
-        return Ok(());
-    }
-
-    // Build an O(log K) stem-prefix index per extension over all colliding
-    // buckets so Pass 2 reserves every literal `a (N).ext` anywhere in the
-    // directory (including the last page and cross file/dir types).
-    let mut stems_by_ext = BTreeMap::<String, Vec<String>>::new();
-    let mut occupied = BTreeSet::<String>::new();
-    for (base, slots) in &colliding_buckets {
-        occupied.insert(base.clone());
-        let has_file = slots.iter().any(|(_, is_dir)| !*is_dir);
-        let has_dir = slots.iter().any(|(_, is_dir)| *is_dir);
-        if has_file {
-            let (stem, ext) = date_names::split_date_extension(base, false);
-            stems_by_ext
-                .entry(ext.to_owned())
-                .or_default()
-                .push(stem.to_owned());
-        }
-        if has_dir {
-            let (stem, ext) = date_names::split_date_extension(base, true);
-            stems_by_ext
-                .entry(ext.to_owned())
-                .or_default()
-                .push(stem.to_owned());
-        }
-    }
-    for stems in stems_by_ext.values_mut() {
-        stems.sort();
-        stems.dedup();
-    }
-
-    // Pass 2: reserve every literal name across ALL pages that could collide
-    // with any generated ` (N)` candidate.
-    let mut last_seen_base = String::new();
-    sorter.visit_sorted(|cand| {
-        if cand.base == last_seen_base {
-            return Ok(());
-        }
-        last_seen_base.clone_from(&cand.base);
-        for is_dir in [false, true] {
-            if let Some((prefix, ext, _)) = date_names::strip_collision_ordinal(&cand.base, is_dir)
-                && let Some(stems) = stems_by_ext.get(ext)
+            group_len += 1;
+            prev_sort_key = Some(cand.sort_key);
+            collisions.push(cand.base, cand.slot, cand.is_dir, tracker)?;
+        } else {
+            if let Some(finished_base) = prev_base.take()
+                && group_len == 1
+                && (date_names::strip_collision_ordinal(&finished_base, false).is_some()
+                    || date_names::strip_collision_ordinal(&finished_base, true).is_some())
             {
-                let idx = stems.partition_point(|s| s.as_str() < prefix);
-                if stems.get(idx).is_some_and(|s| s.starts_with(prefix)) {
-                    occupied.insert(cand.base.clone());
-                    break;
-                }
+                occupied.insert(finished_base, tracker)?;
+            }
+            prev_base = Some(cand.base);
+            prev_sort_key = Some(cand.sort_key);
+            group_len = 1;
+        }
+        Ok(())
+    })?;
+    if let Some(finished_base) = prev_base.take()
+        && group_len == 1
+        && (date_names::strip_collision_ordinal(&finished_base, false).is_some()
+            || date_names::strip_collision_ordinal(&finished_base, true).is_some())
+    {
+        occupied.insert(finished_base, tracker)?;
+    }
+
+    if *colliding_entries == 0 {
+        let spilled = occupied.is_spilled() || collisions.is_spilled();
+        occupied.release(tracker);
+        collisions.drain_each(tracker, |_, _, _, _| Ok(()))?;
+        return Ok(spilled);
+    }
+
+    // Pass 2: stream colliding duplicate slots in exact `base ASC` +
+    // `DateCollisionKey ASC` order, assigning ordinals identically to
+    // `date_names::assign_materialized` while spilling both `occupied` and
+    // `overrides` under budget.
+    let stream_spilled = collisions.is_spilled();
+    let mut cur_base = String::new();
+    let mut next_number = 2u32;
+    collisions.drain_each(tracker, |tracker, base, slot, is_dir| {
+        if base != cur_base {
+            cur_base = base;
+            next_number = 2;
+        }
+        loop {
+            let candidate = date_names::numbered(&cur_base, next_number, is_dir)?;
+            next_number = next_number.checked_add(1).ok_or_else(name_capacity)?;
+            if occupied.insert(candidate.clone(), tracker)? {
+                overrides.insert(slot, candidate, tracker)?;
+                break;
             }
         }
         Ok(())
     })?;
 
-    // Assign disambiguated ordinals in exact `base ASC` + `DateCollisionKey ASC`
-    // order, identical to `date_names::assign_materialized`.
-    for (base, slots) in colliding_buckets {
-        let mut number = 2u32;
-        for (slot, is_dir) in slots.into_iter().skip(1) {
-            loop {
-                let candidate = date_names::numbered(&base, number, is_dir)?;
-                number = number.checked_add(1).ok_or_else(name_capacity)?;
-                if occupied.insert(candidate.clone()) {
-                    overrides.insert(slot, candidate);
-                    break;
-                }
-            }
-        }
-    }
-    Ok(())
+    let spilled = stream_spilled || occupied.is_spilled();
+    occupied.release(tracker);
+    Ok(spilled)
 }
 
 /// Fixed-generation materialized directory supporting bounded-memory streaming
@@ -1044,7 +1880,7 @@ fn resolve_date_names(
 pub struct MaterializedDirectory {
     generation: ViewGeneration,
     entries: FinishedEntries,
-    overrides: BTreeMap<u32, String>,
+    overrides: FinishedOverrides,
     name_index: Vec<(u64, u32)>,
     stats: MaterializeStats,
 }
@@ -1075,12 +1911,7 @@ impl MaterializedDirectory {
         }
         let end = offset.saturating_add(limit).min(total);
         let mut page = self.entries.read_range(offset, end)?;
-        for (idx, entry) in page.iter_mut().enumerate() {
-            let slot = (offset + idx) as u32;
-            if let Some(renamed) = self.overrides.get(&slot) {
-                entry.name.clone_from(renamed);
-            }
-        }
+        self.overrides.apply_range(offset as u32, &mut page)?;
         Ok(page)
     }
 
@@ -1105,20 +1936,22 @@ impl MaterializedDirectory {
 
     /// Materialize all disambiguated entries into a `Vec<ViewEntry>`.
     pub fn into_vec(self) -> Result<Vec<ViewEntry>, ConnectError> {
-        match self.entries {
-            FinishedEntries::Memory(mut entries) => {
-                for (slot, renamed) in self.overrides {
+        match (self.entries, self.overrides) {
+            (FinishedEntries::Memory(mut entries), FinishedOverrides::Memory(overrides)) => {
+                for (slot, renamed) in overrides {
                     entries[slot as usize].name = renamed;
                 }
                 Ok(entries)
             }
             #[cfg(not(target_arch = "wasm32"))]
-            FinishedEntries::Spilled(_) => {
-                let total = self.len();
+            (entries, overrides) => {
+                let total = entries.len();
                 let mut out = Vec::with_capacity(total);
                 let mut offset = 0usize;
                 while offset < total {
-                    let page = self.read_page(offset, SPILL_BLOCK_ENTRIES)?;
+                    let end = offset.saturating_add(SPILL_BLOCK_ENTRIES).min(total);
+                    let mut page = entries.read_range(offset, end)?;
+                    overrides.apply_range(offset as u32, &mut page)?;
                     offset += page.len();
                     out.extend(page);
                 }
@@ -1261,6 +2094,11 @@ mod tests {
             "expected tight 4 KiB budget to spill >=2 external sort runs, got {}",
             materialized.stats().sort_runs_spilled
         );
+        assert!(
+            materialized.stats().peak_buffer_bytes <= 4 * 1024,
+            "peak buffer bytes {} exceeded 4 KiB budget",
+            materialized.stats().peak_buffer_bytes
+        );
         assert_eq!(materialized.len(), expected.len());
 
         // Page 1 must reflect the LAST page's literal `a (2).jpg` reservation AND
@@ -1308,6 +2146,99 @@ mod tests {
     }
 
     #[test]
+    fn wide_245b_colliding_directory_spills_occupied_and_overrides_within_strict_8kib_budget() {
+        let long_base = format!("{}.jpg", "x".repeat(241));
+        assert_eq!(long_base.len(), 245);
+        let literal_5 = format!("{} (5).jpg", "x".repeat(241));
+        let literal_100 = format!("{} (100).jpg", "x".repeat(241));
+
+        // 320 colliding siblings sharing a 245-byte base name (unspilled occupied +
+        // overrides alone would exceed 160 KiB!) plus late literal reservations.
+        let mut all_items = Vec::with_capacity(322);
+        for i in 0..320usize {
+            // Scramble mtime order across pages so external sort must globally order them.
+            let mtime = if i == 319 {
+                1_000_000
+            } else {
+                10_000_000_000 + ((319 - i) as i64) * 1_000_000
+            };
+            all_items.push(file_entry(&format!("col-{i:04}"), &long_base, mtime));
+        }
+        all_items.push(file_entry("lit-5", &literal_5, 90_000_000_000));
+        all_items.push(file_entry("lit-100", &literal_100, 91_000_000_000));
+
+        let mut expected_items = all_items.clone();
+        date_names::assign_materialized(&mut expected_items).unwrap();
+        let expected: Vec<ViewEntry> = expected_items.into_iter().map(|i| i.entry).collect();
+
+        let budget_bytes = 8 * 1024;
+        let mut materializer = DirectoryMaterializer::new(
+            NamingMode::DateNames,
+            MaterializeBudget::new(10_000, budget_bytes),
+        );
+        for chunk in all_items.chunks(25) {
+            materializer.push_page(chunk.to_vec()).unwrap();
+        }
+        let materialized = materializer.finish(test_generation()).unwrap();
+        let stats = materialized.stats();
+
+        assert!(stats.entries_spilled, "entries must spill under 8 KiB");
+        assert!(
+            stats.sort_runs_spilled >= 2,
+            "sort runs must spill under 8 KiB"
+        );
+        assert!(
+            stats.collisions_spilled,
+            "collision occupied/stream state must spill under 8 KiB"
+        );
+        assert!(
+            stats.overrides_spilled,
+            "disambiguation overrides must spill under 8 KiB"
+        );
+        assert!(
+            stats.peak_buffer_bytes <= budget_bytes,
+            "peak_buffer_bytes {} must stay strictly <= budget {}",
+            stats.peak_buffer_bytes,
+            budget_bytes
+        );
+
+        let mut streamed = Vec::with_capacity(materialized.len());
+        let mut offset = 0usize;
+        while offset < materialized.len() {
+            let page = materialized.read_page(offset, 29).unwrap();
+            offset += page.len();
+            streamed.extend(page);
+        }
+        assert_eq!(streamed, expected);
+
+        // Verify late literals preserved their exact slots and lookup_name works over spilled overrides.
+        assert_eq!(
+            materialized
+                .lookup_name(&literal_5)
+                .unwrap()
+                .unwrap()
+                .identity,
+            expected[320].identity
+        );
+        assert_eq!(
+            materialized
+                .lookup_name(&literal_100)
+                .unwrap()
+                .unwrap()
+                .identity,
+            expected[321].identity
+        );
+        assert_eq!(
+            materialized
+                .lookup_name(&long_base)
+                .unwrap()
+                .unwrap()
+                .identity,
+            expected[319].identity
+        );
+    }
+
+    #[test]
     fn streaming_spill_readable_names_and_calendar_exact_parity() {
         let mut raw_entries = Vec::new();
         raw_entries.push(file_entry("id-z", "shared.txt", 100));
@@ -1318,23 +2249,41 @@ mod tests {
                 200 + i as i64,
             ));
         }
-        // Late-page duplicate with lexicographically earlier identity `id-a`.
+        // Late-page duplicates with lexicographically earlier identities + >128 collisions
+        // on a long base to exercise `used` overflow spilling in `ReadableNames` mode.
         raw_entries.push(file_entry("id-a", "shared.txt", 300));
         raw_entries.push(file_entry("id-m", "shared.txt", 400));
+        let long_readable = format!("{}.txt", "r".repeat(240));
+        for i in 0..140usize {
+            raw_entries.push(file_entry(
+                &format!("rl-{i:04}"),
+                &long_readable,
+                500 + i as i64,
+            ));
+        }
 
         let mut expected: Vec<ViewEntry> = raw_entries.iter().map(|i| i.entry.clone()).collect();
         executor::assign_materialized_names_pub(&mut expected).unwrap();
 
+        let budget_bytes = 8 * 1024;
         let mut materializer = DirectoryMaterializer::new(
             NamingMode::ReadableNames,
-            MaterializeBudget::new(10_000, 4 * 1024),
+            MaterializeBudget::new(10_000, budget_bytes),
         );
         for chunk in raw_entries.chunks(32) {
             materializer.push_page(chunk.to_vec()).unwrap();
         }
         let materialized = materializer.finish(test_generation()).unwrap();
-        assert!(materialized.stats().entries_spilled);
-        assert!(materialized.stats().sort_runs_spilled >= 2);
+        let stats = materialized.stats();
+        assert!(stats.entries_spilled);
+        assert!(stats.sort_runs_spilled >= 2);
+        assert!(stats.overrides_spilled);
+        assert!(
+            stats.peak_buffer_bytes <= budget_bytes,
+            "readable_names peak {} must stay <= budget {}",
+            stats.peak_buffer_bytes,
+            budget_bytes
+        );
 
         let mut streamed = Vec::new();
         let mut offset = 0usize;
@@ -1370,6 +2319,7 @@ mod tests {
         }
         let cal_done = cal.finish(test_generation()).unwrap();
         assert!(cal_done.stats().entries_spilled);
+        assert!(cal_done.stats().peak_buffer_bytes <= 4 * 1024);
         assert_eq!(
             cal_done.lookup_name("2026-259").unwrap().unwrap().name,
             "2026-259"

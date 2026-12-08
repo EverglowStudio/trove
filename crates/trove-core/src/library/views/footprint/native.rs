@@ -8,6 +8,7 @@
 //! (`dirty_subtrees`). Safely falls back to `NativeRefreshPlan::Full` whenever
 //! old ownership is unprovable.
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::library::catalog::{
     ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION, COLLECTION_TYPE,
     IN_COLLECTION_RELATION, LOCATED_AT_RELATION, ROLE_PROPERTY, SOURCE_LOCATION_TYPE,
@@ -496,6 +497,7 @@ fn mark_registered_provider_subtrees(
 
 /// Extract the top-level directory component from a normalized relative source path
 /// (`None` when the file sits directly at the root with a single component).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn top_location_component(rel_path: &str) -> Option<String> {
     let trimmed = rel_path.trim().trim_start_matches('/');
     let (first, rest) = trimmed.split_once('/')?;
@@ -634,40 +636,71 @@ async fn localize_native_in_tx(
     let mut candidate_locations = BTreeSet::<String>::new();
     let mut candidate_files = BTreeSet::<String>::new();
 
+    let mut old_work_ids = BTreeSet::<String>::new();
+    let mut old_owned_year_works = BTreeSet::<String>::new();
     if let Some(old) = old_ownership {
         for item in old {
             if !item.work_id.is_empty() {
                 candidate_works.insert(item.work_id.clone());
+                old_work_ids.insert(item.work_id.clone());
+                if item.year.is_some() {
+                    old_owned_year_works.insert(item.work_id.clone());
+                }
             }
         }
     }
 
     // Inspect all touched items and edge endpoints to resolve every affected Work.
     let mut inspect_ids = summary.touched_item_ids.clone();
+    inspect_ids.extend(summary.membership_item_ids.iter().cloned());
     inspect_ids.extend(summary.edge_endpoint_ids.iter().cloned());
     inspect_ids.extend(summary.file_item_ids.iter().cloned());
     if inspect_ids.len() > MAX_CHANGE_SUMMARY_IDS {
         return Ok(NativeRefreshPlan::Full);
     }
 
+    let work_membership_changed = summary.membership_types.contains(WORK_TYPE);
+    let artifact_membership_changed = summary.membership_types.contains(ARTIFACT_TYPE);
+    let author_membership_changed = summary.membership_types.contains(AUTHOR_TYPE);
+    let collection_membership_changed = summary.membership_types.contains(COLLECTION_TYPE);
+    let location_membership_changed = summary.membership_types.contains(SOURCE_LOCATION_TYPE);
+
     for id in inspect_ids {
         let Some(item) = publication_item(tx, space, &id).await? else {
             return Ok(NativeRefreshPlan::Full);
         };
         let types = &item.summary.types;
+        let existing_membership_changed =
+            summary.membership_item_ids.contains(&id) && !summary.created_item_ids.contains(&id);
+
         if types.iter().any(|t| t == WORK_TYPE) {
             candidate_works.insert(id.clone());
+        } else if existing_membership_changed && work_membership_changed {
+            // A pre-existing item may have dropped `trove:work`; if caller-supplied
+            // prior ownership covers it, its old buckets will be invalidated below,
+            // otherwise fail closed to Full so it is never left visible.
+            if !old_work_ids.contains(&id) {
+                return Ok(NativeRefreshPlan::Full);
+            }
         }
-        if types.iter().any(|t| t == ARTIFACT_TYPE) {
+        if types.iter().any(|t| t == ARTIFACT_TYPE)
+            || (existing_membership_changed && artifact_membership_changed)
+        {
             candidate_artifacts.insert(id.clone());
         }
-        if types.iter().any(|t| t == AUTHOR_TYPE) {
+        if types.iter().any(|t| t == AUTHOR_TYPE)
+            || (existing_membership_changed && author_membership_changed)
+        {
             candidate_authors.insert(id.clone());
         }
-        if types.iter().any(|t| t == COLLECTION_TYPE) {
+        if types.iter().any(|t| t == COLLECTION_TYPE)
+            || (existing_membership_changed && collection_membership_changed)
+        {
             candidate_collections.insert(id.clone());
         }
-        if types.iter().any(|t| t == SOURCE_LOCATION_TYPE) {
+        if types.iter().any(|t| t == SOURCE_LOCATION_TYPE)
+            || (existing_membership_changed && location_membership_changed)
+        {
             candidate_locations.insert(id.clone());
         }
         if item.summary.kind == weft_core::items::ItemContentKind::File {
@@ -695,6 +728,8 @@ async fn localize_native_in_tx(
         };
         candidate_artifacts.extend(parents);
     }
+    let year_edge_or_artifact_changed =
+        summary.relations.contains(WORK_ARTIFACT_RELATION) || !candidate_artifacts.is_empty();
     // Artifact -> Work (incoming work_artifact)
     for art_id in candidate_artifacts {
         let Some(parents) =
@@ -741,8 +776,13 @@ async fn localize_native_in_tx(
     let existing_date_edited = date_property_changed(summary)
         && !summary
             .touched_item_ids
-            .is_subset(&summary.created_item_ids)
-        && old_ownership.is_none();
+            .is_subset(&summary.created_item_ids);
+    let unit_date_edited = [TimeField::Published, TimeField::ContentCreated]
+        .iter()
+        .any(|field| {
+            summary.properties.contains(field.property())
+                || summary.properties.contains(field.civil_property())
+        });
     let include_all_authored_roles = (summary.existing_edges_changed
         && summary.relations.contains(AUTHORED_RELATION))
         || summary.properties.contains(ROLE_PROPERTY);
@@ -751,7 +791,11 @@ async fn localize_native_in_tx(
         include_retained_edges: true,
         include_all_authored_roles,
         fallback_source_tree_top_group: existing_rel_path_edited,
-        fallback_year_flat_top_group: existing_date_edited,
+        existing_date_edited,
+        unit_date_edited,
+        year_edge_or_artifact_changed,
+        created_work_ids: summary.created_item_ids.clone(),
+        old_owned_year_works,
     };
 
     let work_vec: Vec<String> = candidate_works.into_iter().collect();
@@ -777,7 +821,11 @@ struct OwnershipReadOptions {
     include_retained_edges: bool,
     include_all_authored_roles: bool,
     fallback_source_tree_top_group: bool,
-    fallback_year_flat_top_group: bool,
+    existing_date_edited: bool,
+    unit_date_edited: bool,
+    year_edge_or_artifact_changed: bool,
+    created_work_ids: BTreeSet<String>,
+    old_owned_year_works: BTreeSet<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -965,10 +1013,30 @@ async fn read_works_ownership_in_tx(
                 }
             }
             Some(presets::NativeViewLayout::YearFlat) => {
-                if opts.fallback_year_flat_top_group {
+                let Some(tz) = date_layout::resolve_group_tz(&plan.definition.dates.group_tz)
+                else {
+                    owner.provider_subtree_fallback = true;
+                    out.push(owner);
+                    continue;
+                };
+                let unit_year = [TimeField::Published, TimeField::ContentCreated]
+                    .into_iter()
+                    .find_map(|field| {
+                        date_layout::year_key_from_property(&item.properties, field, &tz)
+                    });
+                let old_year_unknown = opts.include_retained_edges
+                    && !opts.created_work_ids.contains(work_id)
+                    && !opts.old_owned_year_works.contains(work_id);
+                let year_may_have_shifted = old_year_unknown
+                    && (opts.existing_date_edited
+                        || (!item.summary.alive && unit_year.is_none())
+                        || (opts.year_edge_or_artifact_changed
+                            && (unit_year.is_none() || opts.unit_date_edited)));
+                if year_may_have_shifted {
                     owner.provider_subtree_fallback = true;
                 } else {
-                    owner.year = resolve_native_year_key(tx, space, &item, &mut edges_read).await?;
+                    owner.year =
+                        resolve_native_year_key(tx, space, &item, &tz, &mut edges_read).await?;
                     if owner.year.is_none() {
                         owner.provider_subtree_fallback = true;
                     }
@@ -988,12 +1056,13 @@ async fn resolve_native_year_key(
     tx: &DatabaseTransaction,
     space: &ItemSpaceKey,
     work: &crate::library::Item,
+    tz: &jiff::tz::TimeZone,
     edges_read: &mut usize,
 ) -> ItemResult<Option<DateGroupKey>> {
     // Follow `presets::native_dates()`: Published > ContentCreated (on Work),
-    // then FirstImport > FilesystemBirth > FilesystemMtime (earliest across Artifacts).
+    // then FirstImport > FilesystemBirth > FilesystemMtime (earliest across live Artifacts).
     for field in [TimeField::Published, TimeField::ContentCreated] {
-        if let Some(year) = date_layout::year_key_from_property(&work.properties, field) {
+        if let Some(year) = date_layout::year_key_from_property(&work.properties, field, tz) {
             return Ok(Some(year));
         }
     }
@@ -1010,7 +1079,12 @@ async fn resolve_native_year_key(
     };
     let mut art_props = Vec::new();
     for edge in art_edges {
-        if let Some(art) = publication_item(tx, space, &edge.child).await? {
+        if !edge.alive || !edge.visible {
+            continue;
+        }
+        if let Some(art) = publication_item(tx, space, &edge.child).await?
+            && art.summary.alive
+        {
             art_props.push(art.properties);
         }
     }
@@ -1021,7 +1095,7 @@ async fn resolve_native_year_key(
     ] {
         let mut earliest: Option<DateGroupKey> = None;
         for props in &art_props {
-            if let Some(year) = date_layout::year_key_from_property(props, field) {
+            if let Some(year) = date_layout::year_key_from_property(props, field, tz) {
                 earliest = Some(match earliest {
                     None => year,
                     Some(prev) => min_year_key(prev, year),

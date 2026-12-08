@@ -1508,14 +1508,7 @@ impl<R: QueryRead> ViewRead for R {
             Err(_) => return Ok(out),
         };
         let mut resolved = std::collections::BTreeSet::new();
-        let is_utc_plus_8 = matches!(
-            &selection.dates.group_tz,
-            weft_core::items::DateTimeZone::Named { name } if name == date_layout::GROUP_TZ
-        ) || matches!(
-            selection.dates.group_tz,
-            weft_core::items::DateTimeZone::Fixed { seconds }
-                if i64::from(seconds) == date_layout::UTC_PLUS_8_SECS
-        );
+        let batch_tz = date_layout::resolve_group_tz(&selection.dates.group_tz);
         let unit_prefix_len = selection
             .dates
             .fields
@@ -1532,10 +1525,11 @@ impl<R: QueryRead> ViewRead for R {
             .count();
         let all_unit_dates =
             !selection.dates.fields.is_empty() && unit_prefix_len == selection.dates.fields.len();
-        let can_batch_unit_dates =
-            !selection.is_composite() && is_utc_plus_8 && unit_prefix_len > 0;
 
-        if can_batch_unit_dates {
+        if !selection.is_composite()
+            && unit_prefix_len > 0
+            && let Some(tz) = batch_tz.as_ref()
+        {
             let unit_fields = &selection.dates.fields[..unit_prefix_len];
             match key {
                 Grouping::Relation { steps } | Grouping::NamedRelation { steps, .. }
@@ -1559,6 +1553,7 @@ impl<R: QueryRead> ViewRead for R {
                                 chunk,
                                 unit_fields,
                                 all_unit_dates,
+                                tz,
                                 &mut out,
                                 &mut resolved,
                             )
@@ -1578,6 +1573,7 @@ impl<R: QueryRead> ViewRead for R {
                         selection,
                         &path[0],
                         groups,
+                        tz,
                         &mut out,
                         &mut resolved,
                     )
@@ -1709,6 +1705,7 @@ async fn batch_relation_group_mtimes<R: QueryRead>(
     target_ids: &[String],
     unit_fields: &[weft_core::items::DateField],
     all_unit_dates: bool,
+    tz: &jiff::tz::TimeZone,
     out: &mut std::collections::BTreeMap<String, i64>,
     resolved: &mut std::collections::BTreeSet<String>,
 ) -> Result<(), ConnectError> {
@@ -1769,7 +1766,7 @@ async fn batch_relation_group_mtimes<R: QueryRead>(
     let unit_mtimes: std::collections::BTreeMap<&str, i64> = hydrated
         .iter()
         .filter_map(|(id, props)| {
-            date_layout::properties_calendar_mtime_ns(props, unit_fields)
+            date_layout::properties_calendar_mtime_ns(props, unit_fields, tz)
                 .map(|mtime| (id.as_str(), mtime))
         })
         .collect();
@@ -1813,6 +1810,7 @@ async fn batch_property_group_mtimes<R: QueryRead>(
     selection: &Selection,
     property: &str,
     groups: &[GroupValue],
+    tz: &jiff::tz::TimeZone,
     out: &mut std::collections::BTreeMap<String, i64>,
     resolved: &mut std::collections::BTreeSet<String>,
 ) -> Result<(), ConnectError> {
@@ -1913,7 +1911,7 @@ async fn batch_property_group_mtimes<R: QueryRead>(
             continue;
         };
         let Some(mtime_ns) =
-            date_layout::properties_calendar_mtime_ns(props, &selection.dates.fields)
+            date_layout::properties_calendar_mtime_ns(props, &selection.dates.fields, tz)
         else {
             continue;
         };

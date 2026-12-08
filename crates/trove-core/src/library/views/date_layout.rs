@@ -59,15 +59,45 @@ pub(super) fn retained_import_day(properties: &ItemProperties) -> Option<super::
     Some(super::DateGroupKey::Unknown)
 }
 
-/// Extract the UTC+8 calendar year group key for a single `TimeField` from
-/// hydrated properties, returning `None` when the field is absent or invalid.
+/// Resolve a `DateTimeZone` using the bundled IANA database (exact historical
+/// DST transitions for named zones, matching Weft's calendar grouping) and
+/// reserving fixed-offset arithmetic strictly for explicit `DateTimeZone::Fixed`.
+pub(super) fn resolve_group_tz(zone: &super::DateTimeZone) -> Option<jiff::tz::TimeZone> {
+    match zone {
+        super::DateTimeZone::Named { name } => {
+            if name.is_empty() || name.len() > 128 {
+                return None;
+            }
+            jiff::tz::TimeZoneDatabase::bundled().get(name).ok()
+        }
+        super::DateTimeZone::Fixed { seconds } => {
+            let offset = jiff::tz::Offset::from_seconds(*seconds).ok()?;
+            Some(jiff::tz::TimeZone::fixed(offset))
+        }
+    }
+}
+
+fn date_from_ms_in_tz(utc_ms: i64, tz: &jiff::tz::TimeZone) -> Option<NaiveDate> {
+    let ts = jiff::Timestamp::from_millisecond(utc_ms).ok()?;
+    let d = ts.to_zoned(tz.clone()).date();
+    NaiveDate::from_ymd_opt(
+        i32::from(d.year()),
+        u32::try_from(d.month()).ok()?,
+        u32::try_from(d.day()).ok()?,
+    )
+}
+
+/// Extract the calendar year group key for a single `TimeField` from hydrated
+/// properties under `tz`, returning `None` when the field is absent or invalid.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn year_key_from_property(
     properties: &ItemProperties,
     field: TimeField,
+    tz: &jiff::tz::TimeZone,
 ) -> Option<super::DateGroupKey> {
     if let Some(value) = properties.get(field.property()) {
         let ms = value.as_i64()?;
-        let date = utc_plus_8_date_from_ms(ms)?;
+        let date = date_from_ms_in_tz(ms, tz)?;
         return Some(super::DateGroupKey::Year {
             year: i16::try_from(date.year()).ok()?,
         });
@@ -82,11 +112,13 @@ pub(super) fn year_key_from_property(
     None
 }
 
-/// Resolve the UTC+8 calendar day mtime (nanoseconds since Unix epoch) of one
-/// unit directly from its hydrated properties using `fields` priority order.
+/// Resolve the calendar day mtime (nanoseconds since Unix epoch) of one unit
+/// directly from its hydrated properties using `fields` priority order and the
+/// exact `group_tz` conversion matching Weft's SQL calendar grouping.
 pub(super) fn properties_calendar_mtime_ns(
     properties: &ItemProperties,
     fields: &[super::DateField],
+    tz: &jiff::tz::TimeZone,
 ) -> Option<i64> {
     for field in fields {
         if field.source != super::DateSourceSelector::Unit {
@@ -96,7 +128,7 @@ pub(super) fn properties_calendar_mtime_ns(
             && let Some(ms) = properties
                 .get(instant_key.as_str())
                 .and_then(|v| v.as_i64())
-            && let Some(date) = utc_plus_8_date_from_ms(ms)
+            && let Some(date) = date_from_ms_in_tz(ms, tz)
         {
             return end_of_day_utc_plus_8_ns(date);
         }

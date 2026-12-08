@@ -13,9 +13,11 @@ mod objects;
 pub use native::{NativePartitionedRefresh, NativeRefreshPlan, NativeWorkOwnership};
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{localize_native_refresh, read_native_work_ownership};
+pub use objects::{
+    MAX_MERGED_OBJECTS_TRACKING_IDS, ObjectsChangeCandidates, ObjectsRefreshPlan, ObjectsViewSpec,
+};
 #[cfg(not(target_arch = "wasm32"))]
-pub use objects::localize_objects_refresh;
-pub use objects::{ObjectsChangeCandidates, ObjectsRefreshPlan, ObjectsViewSpec};
+pub use objects::{localize_objects_refresh, localize_objects_refresh_candidates};
 
 #[derive(Debug, Default)]
 pub struct ViewFootprint {

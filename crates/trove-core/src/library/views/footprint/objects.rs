@@ -7,12 +7,13 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use weft_core::items::{
     ItemChangeSummary, ItemEdgePredicate, ItemPredicate, ItemRelationDirection,
+    MAX_CHANGE_SUMMARY_IDS,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
 use weft_core::items::{
     ItemContentKind, ItemError, ItemQuery, ItemQueryScope, ItemReadVersion, ItemResult,
-    ItemSpaceKey, MAX_CHANGE_SUMMARY_IDS, MAX_ITEM_PAGE,
+    ItemSpaceKey, MAX_ITEM_PAGE,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use weft_storage::{
@@ -20,6 +21,10 @@ use weft_storage::{
     items::publication::{publication_edges_from, publication_edges_to, publication_item},
     sea_orm::DatabaseTransaction,
 };
+
+/// Upper bound on auxiliary item/endpoint tracking sets merged across a
+/// multi-page `[from, target]` summary window before failing closed to `Full`.
+pub const MAX_MERGED_OBJECTS_TRACKING_IDS: usize = 4096;
 
 /// Structural shape of a flat incoming-relation union File view (e.g. `_objects`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +50,51 @@ pub struct ObjectsChangeCandidates {
     pub membership_changed_ids: BTreeSet<String>,
     pub created_ids: BTreeSet<String>,
     pub property_changed_ids: BTreeSet<String>,
+    /// Set to `true` if merging across pages exceeded safe cardinality bounds;
+    /// forces `localize_objects_refresh_candidates` to fail closed to `Full`.
+    pub overflowed: bool,
+}
+
+impl ObjectsChangeCandidates {
+    /// Merge another summary page's candidates across the same `[from, target]`
+    /// delta window, summing `added_in_edge_counts` and unioning all candidate
+    /// and endpoint sets before visibility evaluation.
+    ///
+    /// Returns `false` (and sets `self.overflowed = true`) when merged
+    /// cardinality exceeds safe bounds so callers fail closed to `Full`.
+    pub fn merge(&mut self, other: Self) -> bool {
+        if self.overflowed || other.overflowed {
+            self.overflowed = true;
+            return false;
+        }
+        self.direct_targets.extend(other.direct_targets);
+        self.membership_parents.extend(other.membership_parents);
+        for (id, count) in other.added_in_edge_counts {
+            let slot = self.added_in_edge_counts.entry(id).or_default();
+            *slot = slot.saturating_add(count);
+        }
+        self.existing_edges_changed |= other.existing_edges_changed;
+        self.edge_endpoint_ids.extend(other.edge_endpoint_ids);
+        self.file_changed_ids.extend(other.file_changed_ids);
+        self.membership_changed_ids
+            .extend(other.membership_changed_ids);
+        self.created_ids.extend(other.created_ids);
+        self.property_changed_ids.extend(other.property_changed_ids);
+
+        if self.direct_targets.len() > MAX_CHANGE_SUMMARY_IDS
+            || self.membership_parents.len() > MAX_CHANGE_SUMMARY_IDS
+            || self.added_in_edge_counts.len() > MAX_CHANGE_SUMMARY_IDS
+            || self.edge_endpoint_ids.len() > MAX_MERGED_OBJECTS_TRACKING_IDS
+            || self.file_changed_ids.len() > MAX_MERGED_OBJECTS_TRACKING_IDS
+            || self.membership_changed_ids.len() > MAX_MERGED_OBJECTS_TRACKING_IDS
+            || self.created_ids.len() > MAX_MERGED_OBJECTS_TRACKING_IDS
+            || self.property_changed_ids.len() > MAX_MERGED_OBJECTS_TRACKING_IDS
+        {
+            self.overflowed = true;
+            return false;
+        }
+        true
+    }
 }
 
 /// Result of target-File-level localization for an incoming-relation union File view.
@@ -255,18 +305,40 @@ pub async fn localize_objects_refresh(
     root: &DirectoryKey,
     summary: &ItemChangeSummary,
 ) -> ItemResult<ObjectsRefreshPlan> {
-    let Some(spec) = plan.objects_view_spec(root) else {
+    if plan.objects_view_spec(root).is_none() {
         return Ok(ObjectsRefreshPlan::Full);
-    };
+    }
     let Some(candidates) = plan.objects_change_candidates(root, summary) else {
         return Ok(ObjectsRefreshPlan::Full);
     };
+    localize_objects_refresh_candidates(store, space, version, plan, root, &candidates).await
+}
+
+/// Evaluate pre-accumulated (potentially multi-page merged) `ObjectsChangeCandidates`
+/// across an entire `[from, target]` window at the exact pinned `version`.
+/// Fails closed to `ObjectsRefreshPlan::Full` whenever `candidates.overflowed`
+/// or any safety bound is exceeded.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn localize_objects_refresh_candidates(
+    store: &Store,
+    space: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    plan: &ViewPlan,
+    root: &DirectoryKey,
+    candidates: &ObjectsChangeCandidates,
+) -> ItemResult<ObjectsRefreshPlan> {
+    let Some(spec) = plan.objects_view_spec(root) else {
+        return Ok(ObjectsRefreshPlan::Full);
+    };
+    if candidates.overflowed {
+        return Ok(ObjectsRefreshPlan::Full);
+    }
     if candidates.direct_targets.is_empty() && candidates.membership_parents.is_empty() {
         return Ok(ObjectsRefreshPlan::Unchanged { recomputed_rows: 0 });
     }
 
     let tx = store.item_query_snapshot().await?;
-    let snapshot_result = evaluate_candidates_in_tx(&tx, space, version, &spec, &candidates).await;
+    let snapshot_result = evaluate_candidates_in_tx(&tx, space, version, &spec, candidates).await;
     tx.rollback().await?;
     let evaluation = match snapshot_result? {
         CandidateEvaluation::Full => return Ok(ObjectsRefreshPlan::Full),

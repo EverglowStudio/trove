@@ -9,12 +9,14 @@ mod executor;
 mod file_names;
 mod footprint;
 pub use footprint::{
-    NativePartitionedRefresh, NativeRefreshPlan, NativeWorkOwnership, ObjectsChangeCandidates,
-    ObjectsRefreshPlan, ObjectsViewSpec, ViewFootprint,
+    MAX_MERGED_OBJECTS_TRACKING_IDS, NativePartitionedRefresh, NativeRefreshPlan,
+    NativeWorkOwnership, ObjectsChangeCandidates, ObjectsRefreshPlan, ObjectsViewSpec,
+    ViewFootprint,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use footprint::{
-    localize_native_refresh, localize_objects_refresh, read_native_work_ownership,
+    localize_native_refresh, localize_objects_refresh, localize_objects_refresh_candidates,
+    read_native_work_ownership,
 };
 mod lower;
 pub mod names;

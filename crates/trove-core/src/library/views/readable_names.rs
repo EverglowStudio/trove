@@ -92,10 +92,22 @@ pub(super) fn numbered(base: &str, index: usize) -> Result<String, ConnectError>
 
 /// A complete directory can assign ordinals beyond the stateless lookup budget.
 /// Literal parentheses and tildes are escaped in every base.
+#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(super) fn numbered_materialized(
     base: &str,
     rank: usize,
     used: &BTreeSet<String>,
+) -> Result<String, ConnectError> {
+    numbered_materialized_with(base, rank, used.len(), |candidate| {
+        Ok(used.contains(candidate))
+    })
+}
+
+pub(super) fn numbered_materialized_with(
+    base: &str,
+    rank: usize,
+    used_len: usize,
+    mut contains: impl FnMut(&str) -> Result<bool, ConnectError>,
 ) -> Result<String, ConnectError> {
     if rank < BUCKET_LIMIT as usize {
         return numbered(base, rank);
@@ -117,24 +129,27 @@ pub(super) fn numbered_materialized(
         let hash = blake3::hash(base.as_bytes()).to_hex();
         // Each attempt has a different tag even on a full hash collision. One
         // more candidate than the number of assigned names guarantees a slot.
-        (0..=used.len())
-            .find_map(|attempt| {
-                let tag = if attempt <= 12 {
-                    hash[..16 + 4 * attempt].to_owned()
-                } else {
-                    format!("{hash}{attempt:x}")
-                };
-                let budget = 255 - 1 - tag.len() - suffix.len() - ext.len();
-                let mut end = stem.floor_char_boundary(budget);
-                // The base can also encode one Unicode scalar as several %XX bytes.
-                while end > 0 && unescape(&stem[..end]).is_err() {
-                    end = stem.floor_char_boundary(end - 1);
-                }
-                let prefix = &stem[..end];
-                let candidate = format!("{prefix}~{tag}{suffix}{ext}");
-                (!used.contains(&candidate)).then_some(candidate)
-            })
-            .ok_or_else(super::executor::name_capacity)?
+        let mut chosen = None;
+        for attempt in 0..=used_len {
+            let tag = if attempt <= 12 {
+                hash[..16 + 4 * attempt].to_owned()
+            } else {
+                format!("{hash}{attempt:x}")
+            };
+            let budget = 255 - 1 - tag.len() - suffix.len() - ext.len();
+            let mut end = stem.floor_char_boundary(budget);
+            // The base can also encode one Unicode scalar as several %XX bytes.
+            while end > 0 && unescape(&stem[..end]).is_err() {
+                end = stem.floor_char_boundary(end - 1);
+            }
+            let prefix = &stem[..end];
+            let candidate = format!("{prefix}~{tag}{suffix}{ext}");
+            if !contains(&candidate)? {
+                chosen = Some(candidate);
+                break;
+            }
+        }
+        chosen.ok_or_else(super::executor::name_capacity)?
     };
     if name.len() > 255
         || name.is_empty()

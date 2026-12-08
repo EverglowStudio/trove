@@ -3061,10 +3061,12 @@ fn identity_key(entry: &ViewEntry) -> Result<String, ConnectError> {
     serde_json::to_string(&entry.identity).map_err(|_| plan::invalid("entry identity encoding"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn assign_materialized_names_pub(entries: &mut [ViewEntry]) -> Result<(), ConnectError> {
     assign_materialized_names(entries)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn assign_materialized_names(entries: &mut [ViewEntry]) -> Result<(), ConnectError> {
     if let [only] = entries {
         let (base, _) = readable_names::parse(&only.name)?;

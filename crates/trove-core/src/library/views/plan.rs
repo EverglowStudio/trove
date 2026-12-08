@@ -780,20 +780,13 @@ pub(crate) fn page_limit(after: &str, limit: u32) -> Result<(), ConnectError> {
 }
 
 pub(crate) fn detect_preset_kind(definition: &ViewDefinition) -> Option<saved::SavedPresetKind> {
-    let mut sorted_providers = definition.providers.clone();
-    sorted_providers.sort_by(|a, b| a.id.cmp(&b.id));
-    let sorted_differs = sorted_providers != definition.providers;
-
-    if definition.tree == presets::native_with_providers(&definition.providers).tree
-        || (sorted_differs
-            && definition.tree == presets::native_with_providers(&sorted_providers).tree)
-    {
+    // Only recognize definitions whose branch tree already matches the canonical
+    // provider-id-sorted preset tree so one digest can never represent two
+    // different branch listing or cursor orders.
+    if definition.tree == presets::native_with_providers(&definition.providers).tree {
         return Some(saved::SavedPresetKind::Native);
     }
-    if definition.tree == presets::date_type_with_providers(&definition.providers).tree
-        || (sorted_differs
-            && definition.tree == presets::date_type_with_providers(&sorted_providers).tree)
-    {
+    if definition.tree == presets::date_type_with_providers(&definition.providers).tree {
         return Some(saved::SavedPresetKind::DateType);
     }
     None

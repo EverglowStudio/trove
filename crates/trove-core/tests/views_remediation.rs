@@ -17,10 +17,11 @@ use trove_core::library::{
     views::{
         DateGroupKey, DatePolicy, DateSourceReduce, DateSourceSelector, DateTimeZone,
         DateUnitSelector, DirectoryKey, EntryIdentity, GroupValue, MaterializeBudget, MemberOpen,
-        MinimumDate, NativeRefreshPlan, NativeViewLayout, Node, ObjectsRefreshPlan, Operation,
-        ProviderViewSpec, QueryRef, QueryRegistry, QuerySpec, ResultUnit, SavedPresetKind,
-        ViewDefinition, ViewEntry, ViewPlan, ViewRef, ViewTarget, Views, localize_native_refresh,
-        localize_objects_refresh,
+        MinimumDate, NativeRefreshPlan, NativeViewLayout, Node, ObjectsChangeCandidates,
+        ObjectsRefreshPlan, Operation, ProviderViewSpec, QueryRef, QueryRegistry, QuerySpec,
+        ResultUnit, SavedPresetKind, ViewDefinition, ViewEntry, ViewPageRequest, ViewPlan, ViewRef,
+        ViewTarget, Views, date_layout, localize_native_refresh, localize_objects_refresh,
+        localize_objects_refresh_candidates,
         names::{NameTemplate, NameToken},
         presets::{self, DATE_TYPE_VIEW, NATIVE_VIEW},
         read_native_work_ownership, renderer_version_tag,
@@ -28,7 +29,7 @@ use trove_core::library::{
 };
 use weft_core::{
     client::Client,
-    items::{ItemChangeDelta, ItemChangeSummary, ItemReadVersion},
+    items::{ItemChangeDelta, ItemChangeSummary, ItemReadVersion, MAX_CHANGE_SUMMARY_IDS},
     service::Owner,
 };
 
@@ -1839,6 +1840,1095 @@ async fn materialize_directory_bounded_end_to_end_date_type_spill_matches_in_mem
             .expect("indexed lookup must find globally disambiguated name");
         assert_eq!(&hit.name, expected_name);
     }
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn batched_native_group_mtimes_match_historical_shanghai_dst_june_2_identically() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("shanghai-dst.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let library = init_library(&owner, "shanghai-dst").await;
+
+    // 1988-06-01T15:30:00Z falls during China's 1988 summer DST (UTC+9), so in
+    // `Asia/Shanghai` it is 1988-06-02 00:30:00+09:00 (June 2), whereas fixed
+    // UTC+8 would wrongly yield 1988-06-01 23:30:00+08:00 (June 1).
+    let dst_1988_ms: i64 = 581_182_200_000;
+    let june_2_mtime = date_layout::calendar_mtime_ns(DateGroupKey::Day {
+        year: 1988,
+        month: 6,
+        day: 2,
+    })
+    .unwrap();
+    let june_1_mtime = date_layout::calendar_mtime_ns(DateGroupKey::Day {
+        year: 1988,
+        month: 6,
+        day: 1,
+    })
+    .unwrap();
+    assert_ne!(june_1_mtime, june_2_mtime);
+
+    library
+        .apply(
+            "seed-dst".into(),
+            None,
+            vec![
+                // Creator A (batched Tier 1 path): every Work carries unit Published date.
+                ItemMutation::Create {
+                    temp_id: "c-batched".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![AUTHOR_TYPE.into()],
+                    title: "Batched Creator".into(),
+                    properties: ItemProperties::new(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "w-batched".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into()],
+                    title: "DST Work Batched".into(),
+                    properties: [
+                        (SOURCE_PROVIDER.into(), "alpha".into()),
+                        (TimeField::Published.property().into(), dst_1988_ms.into()),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                link(
+                    "e-batched",
+                    ItemRef::Temp("c-batched".into()),
+                    ItemRef::Temp("w-batched".into()),
+                    AUTHORED_RELATION,
+                    [(ROLE_PROPERTY.into(), "creator".into())].into(),
+                ),
+                // Creator B (Tier 2 fallback path): mixes a dated Work with an undated Work so
+                // `!all_unit_dates` forces Tier 2 Weft SQL calendar grouping for Creator B!
+                ItemMutation::Create {
+                    temp_id: "c-fallback".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![AUTHOR_TYPE.into()],
+                    title: "Fallback Creator".into(),
+                    properties: ItemProperties::new(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "w-fb-dated".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into()],
+                    title: "DST Work Fallback".into(),
+                    properties: [
+                        (SOURCE_PROVIDER.into(), "alpha".into()),
+                        (TimeField::Published.property().into(), dst_1988_ms.into()),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "w-fb-undated".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into()],
+                    title: "Undated Work".into(),
+                    properties: [(SOURCE_PROVIDER.into(), "alpha".into())].into(),
+                    file: None,
+                },
+                link(
+                    "e-fb-1",
+                    ItemRef::Temp("c-fallback".into()),
+                    ItemRef::Temp("w-fb-dated".into()),
+                    AUTHORED_RELATION,
+                    [(ROLE_PROPERTY.into(), "creator".into())].into(),
+                ),
+                link(
+                    "e-fb-2",
+                    ItemRef::Temp("c-fallback".into()),
+                    ItemRef::Temp("w-fb-undated".into()),
+                    AUTHORED_RELATION,
+                    [(ROLE_PROPERTY.into(), "creator".into())].into(),
+                ),
+                // Unregistered provider Work (hits `batch_property_group_mtimes`).
+                ItemMutation::Create {
+                    temp_id: "w-unreg".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into()],
+                    title: "Unreg DST Work".into(),
+                    properties: [
+                        (SOURCE_PROVIDER.into(), "unreg".into()),
+                        (TimeField::Published.property().into(), dst_1988_ms.into()),
+                    ]
+                    .into(),
+                    file: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let providers = vec![provider_spec(
+        "alpha",
+        "Alpha",
+        "al",
+        NativeViewLayout::CreatorWorks,
+        false,
+    )];
+    let views = library.views_with_providers(&providers).unwrap();
+    let native_id = ViewRef {
+        id: NATIVE_VIEW.into(),
+        version: presets::VIEW_VERSION,
+    };
+    let plan = views.open(&native_id).await.unwrap();
+    let root_entries = views
+        .materialize_directory(&plan.definition.identity, &plan.root, &plan.generation, 128)
+        .await
+        .unwrap();
+
+    let alpha_dir = root_entries
+        .iter()
+        .find_map(|e| match &e.target {
+            ViewTarget::Directory { key } if e.name == "Alpha" => Some(key.clone()),
+            _ => None,
+        })
+        .expect("Alpha provider directory must exist");
+    let unreg_entry = root_entries
+        .iter()
+        .find(|e| e.name == "unreg")
+        .expect("unreg provider directory must exist");
+    assert_eq!(
+        unreg_entry.mtime_ns,
+        Some(june_2_mtime),
+        "property-grouped batched mtime in Asia/Shanghai must resolve 1988-06-01T15:30:00Z to June 2"
+    );
+
+    let creators = views
+        .materialize_directory(&plan.definition.identity, &alpha_dir, &plan.generation, 128)
+        .await
+        .unwrap();
+    let batched_creator = creators
+        .iter()
+        .find(|e| e.name == "Batched Creator")
+        .unwrap();
+    let fallback_creator = creators
+        .iter()
+        .find(|e| e.name == "Fallback Creator")
+        .unwrap();
+    assert_eq!(
+        batched_creator.mtime_ns,
+        Some(june_2_mtime),
+        "batched relation group mtime must match historical Asia/Shanghai DST June 2"
+    );
+    assert_eq!(
+        fallback_creator.mtime_ns,
+        Some(june_2_mtime),
+        "non-batched Tier 2 calendar probe must match June 2"
+    );
+    assert_eq!(
+        batched_creator.mtime_ns, fallback_creator.mtime_ns,
+        "batched and non-batched group mtimes must be identical"
+    );
+
+    // Explicit fixed UTC+8 policy must preserve fixed-offset semantics (June 1).
+    let mut fixed_def = presets::native_with_providers(&providers);
+    fixed_def.identity.id = "fixture:native:fixed8".into();
+    fixed_def.dates.group_tz = DateTimeZone::Fixed { seconds: 8 * 3600 };
+    let fixed_views = Views::new(
+        &library,
+        presets::registry().unwrap(),
+        vec![fixed_def.clone()],
+    )
+    .unwrap();
+    let fixed_plan = fixed_views.open(&fixed_def.identity).await.unwrap();
+    let fixed_root = fixed_views
+        .materialize_directory(
+            &fixed_plan.definition.identity,
+            &fixed_plan.root,
+            &fixed_plan.generation,
+            128,
+        )
+        .await
+        .unwrap();
+    let fixed_alpha = fixed_root
+        .iter()
+        .find_map(|e| match &e.target {
+            ViewTarget::Directory { key } if e.name == "Alpha" => Some(key.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let fixed_creators = fixed_views
+        .materialize_directory(
+            &fixed_plan.definition.identity,
+            &fixed_alpha,
+            &fixed_plan.generation,
+            128,
+        )
+        .await
+        .unwrap();
+    let fixed_batched = fixed_creators
+        .iter()
+        .find(|e| e.name == "Batched Creator")
+        .unwrap();
+    let fixed_fallback = fixed_creators
+        .iter()
+        .find(|e| e.name == "Fallback Creator")
+        .unwrap();
+    assert_eq!(fixed_batched.mtime_ns, Some(june_1_mtime));
+    assert_eq!(fixed_fallback.mtime_ns, Some(june_1_mtime));
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn objects_multi_page_first_links_merge_prevents_false_unchanged_and_fails_closed_on_overflow()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!(
+        "sqlite:{}",
+        temp.path().join("objects-multipage.db").display()
+    );
+    let owner = Owner::open(&db).await.unwrap();
+    let library = Library::new(Client::direct(Arc::clone(&owner)), "objects-multipage");
+    let mut open_schema = weft_core::items::schema::SchemaSet::new("fixture:objects:mp:v1");
+    for prop in [
+        TimeField::FirstImport.property(),
+        TimeField::FirstImport.civil_property(),
+    ] {
+        open_schema.property(
+            prop,
+            weft_core::items::ItemSchemaValueType::Integer,
+            weft_core::items::ItemSchemaCardinality::One,
+            true,
+        );
+    }
+    Client::direct(Arc::clone(&owner))
+        .item_apply(open_schema.command(library.space()).unwrap())
+        .await
+        .unwrap();
+    library.saved_views().initialize().await.unwrap();
+
+    // Seed:
+    // - `f_new`: untyped File with 0 incoming edges (NOT visible at v0).
+    // - `f_existing`: untyped File already linked to `a0` (ALREADY visible at v0).
+    let seed = library
+        .apply(
+            "seed-mp".into(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "f_new".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "new-untyped.jpg".into(),
+                    properties: ItemProperties::new(),
+                    file: Some(file_payload(9101, "image/jpeg")),
+                },
+                ItemMutation::Create {
+                    temp_id: "a0".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![ARTIFACT_TYPE.into()],
+                    title: "a0".into(),
+                    properties: ItemProperties::new(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "f_existing".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "existing-untyped.jpg".into(),
+                    properties: ItemProperties::new(),
+                    file: Some(file_payload(9102, "image/jpeg")),
+                },
+                link(
+                    "e0",
+                    ItemRef::Temp("a0".into()),
+                    ItemRef::Temp("f_existing".into()),
+                    ARTIFACT_FILE_RELATION,
+                    [(MEDIA_ROLE.into(), "primary".into())].into(),
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+    let f_new = seed.created_items["f_new"].clone();
+    let f_existing = seed.created_items["f_existing"].clone();
+
+    let (base_plan, mut tracked) = materialize_objects(&library).await;
+    assert!(!tracked.contains_key(&f_new));
+    assert!(tracked.contains_key(&f_existing));
+    let v0 = ItemReadVersion::from(&library.state().await.unwrap());
+
+    // Summary page 1 (v0 -> v1): Artifact A1 links to `f_new` and `f_existing`.
+    library
+        .apply(
+            "page-1".into(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "a1".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![ARTIFACT_TYPE.into()],
+                    title: "a1".into(),
+                    properties: ItemProperties::new(),
+                    file: None,
+                },
+                link(
+                    "e1-new",
+                    ItemRef::Temp("a1".into()),
+                    ItemRef::Id(f_new.clone()),
+                    ARTIFACT_FILE_RELATION,
+                    [(MEDIA_ROLE.into(), "primary".into())].into(),
+                ),
+                link(
+                    "e1-ex",
+                    ItemRef::Temp("a1".into()),
+                    ItemRef::Id(f_existing.clone()),
+                    ARTIFACT_FILE_RELATION,
+                    [(MEDIA_ROLE.into(), "primary".into())].into(),
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+    let v1 = ItemReadVersion::from(&library.state().await.unwrap());
+    let s1 = change_summary(&owner, &library, &v0, &v1).await;
+
+    // Summary page 2 (v1 -> v2): Artifact A2 ALSO links to `f_new` and `f_existing`.
+    library
+        .apply(
+            "page-2".into(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "a2".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![ARTIFACT_TYPE.into()],
+                    title: "a2".into(),
+                    properties: ItemProperties::new(),
+                    file: None,
+                },
+                link(
+                    "e2-new",
+                    ItemRef::Temp("a2".into()),
+                    ItemRef::Id(f_new.clone()),
+                    ARTIFACT_FILE_RELATION,
+                    [(MEDIA_ROLE.into(), "primary".into())].into(),
+                ),
+                link(
+                    "e2-ex",
+                    ItemRef::Temp("a2".into()),
+                    ItemRef::Id(f_existing.clone()),
+                    ARTIFACT_FILE_RELATION,
+                    [(MEDIA_ROLE.into(), "primary".into())].into(),
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+    let v2 = ItemReadVersion::from(&library.state().await.unwrap());
+    let s2 = change_summary(&owner, &library, &v1, &v2).await;
+
+    // Verify per-page evaluation at `v2` would see `added == 1 < live == 2` and miss `f_new`,
+    // demonstrating why accumulating `added_in_edge_counts` across pages is essential.
+    let page1_only = base_plan
+        .objects_change_candidates(&base_plan.root, &s1)
+        .expect("page 1 candidates");
+    let page1_at_v2 = owner
+        .storage({
+            let space = library.space();
+            let plan_c = base_plan.clone();
+            let root_c = base_plan.root.clone();
+            let v2_c = v2.clone();
+            let p1_c = page1_only.clone();
+            move |store| {
+                Box::pin(async move {
+                    localize_objects_refresh_candidates(
+                        store, &space, &v2_c, &plan_c, &root_c, &p1_c,
+                    )
+                    .await
+                    .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))
+                })
+            }
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(page1_at_v2, ObjectsRefreshPlan::Unchanged { .. }),
+        "unmerged page 1 at v2 illustrates the bug by returning Unchanged, got {page1_at_v2:?}"
+    );
+
+    let mut merged = page1_only;
+    let page2 = base_plan
+        .objects_change_candidates(&base_plan.root, &s2)
+        .expect("page 2 candidates");
+    assert!(merged.merge(page2));
+    assert_eq!(merged.added_in_edge_counts.get(&f_new), Some(&2));
+    assert_eq!(merged.added_in_edge_counts.get(&f_existing), Some(&2));
+
+    let space = library.space();
+    let plan_c = base_plan.clone();
+    let root_c = base_plan.root.clone();
+    let v2_c = v2.clone();
+    let merged_c = merged.clone();
+    let result = owner
+        .storage(move |store| {
+            Box::pin(async move {
+                localize_objects_refresh_candidates(
+                    store, &space, &v2_c, &plan_c, &root_c, &merged_c,
+                )
+                .await
+                .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))
+            })
+        })
+        .await
+        .unwrap();
+
+    // `f_new` MUST appear in `present` (NOT falsely treated as `Unchanged`),
+    // while `f_existing` (which had untouched pre-existing `a0`) stays excluded from `present`!
+    match &result {
+        ObjectsRefreshPlan::LocalTargets {
+            present,
+            removed_item_ids,
+            recomputed_rows,
+        } => {
+            assert_eq!(*recomputed_rows, 2);
+            assert!(removed_item_ids.is_empty());
+            assert_eq!(present.len(), 1);
+            assert_eq!(entry_item_id(&present[0]), f_new);
+        }
+        other => panic!("expected LocalTargets with f_new, got {other:?}"),
+    }
+    apply_objects_delta(&mut tracked, &result);
+    assert_eq!(tracked, materialize_objects(&library).await.1);
+
+    // Overflowing merge MUST return false, set `overflowed`, and fail closed to `Full`.
+    let mut big = ObjectsChangeCandidates::default();
+    let mut extra = ObjectsChangeCandidates::default();
+    for i in 0..=MAX_CHANGE_SUMMARY_IDS {
+        extra.direct_targets.insert(format!("id-{i}"));
+    }
+    assert!(!big.merge(extra));
+    assert!(big.overflowed);
+    let space = library.space();
+    let plan_c = base_plan.clone();
+    let root_c = base_plan.root.clone();
+    let overflow_res = owner
+        .storage(move |store| {
+            Box::pin(async move {
+                localize_objects_refresh_candidates(store, &space, &v2, &plan_c, &root_c, &big)
+                    .await
+                    .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(overflow_res, ObjectsRefreshPlan::Full);
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_year_flat_edge_only_shift_invalidates_old_2025_and_new_2024_years() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("year-shift.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let library = init_library(&owner, "year-shift").await;
+    let providers = native_test_providers();
+
+    let ts_2024_ms: i64 = 1_715_000_000_000; // 2024-05-06
+    let ts_2025_ms: i64 = 1_746_500_000_000; // 2025-05-06
+
+    // Seed under YearFlat provider `"gamma"`:
+    // - `w_sib`: sibling 2025 Work (keeps 2025 directory alive after `w_shift` leaves!)
+    // - `w_shift`: Work with NO unit date linked to `a_2025` (currently in 2025!)
+    // - `a_2024`: existing unlinked Artifact with FirstImport in 2024
+    let seed = library
+        .apply(
+            "seed-year-shift".into(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "w_sib".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into()],
+                    title: "Sibling 2025".into(),
+                    properties: [
+                        (SOURCE_PROVIDER.into(), "gamma".into()),
+                        (TimeField::Published.property().into(), ts_2025_ms.into()),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "w_shift".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into()],
+                    title: "Shifting Work".into(),
+                    properties: [(SOURCE_PROVIDER.into(), "gamma".into())].into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "a_2025".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![ARTIFACT_TYPE.into()],
+                    title: "Art 2025".into(),
+                    properties: [(TimeField::FirstImport.property().into(), ts_2025_ms.into())]
+                        .into(),
+                    file: None,
+                },
+                link(
+                    "e_2025",
+                    ItemRef::Temp("w_shift".into()),
+                    ItemRef::Temp("a_2025".into()),
+                    WORK_ARTIFACT_RELATION,
+                    ItemProperties::new(),
+                ),
+                ItemMutation::Create {
+                    temp_id: "a_2024".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![ARTIFACT_TYPE.into()],
+                    title: "Art 2024".into(),
+                    properties: [(TimeField::FirstImport.property().into(), ts_2024_ms.into())]
+                        .into(),
+                    file: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let w_shift = seed.created_items["w_shift"].clone();
+    let a_2024 = seed.created_items["a_2024"].clone();
+
+    let views = library.views_with_providers(&providers).unwrap();
+    let native_id = ViewRef {
+        id: NATIVE_VIEW.into(),
+        version: presets::VIEW_VERSION,
+    };
+    let base_plan = views.open(&native_id).await.unwrap();
+    let v0 = ItemReadVersion::from(&library.state().await.unwrap());
+
+    // Capture prior ownership (`year == 2025`).
+    let old_owner = owner
+        .storage({
+            let space = library.space();
+            let ver = v0.clone();
+            let plan = base_plan.clone();
+            let ids = vec![w_shift.clone()];
+            move |store| {
+                Box::pin(async move {
+                    read_native_work_ownership(store, &space, &ver, &plan, &ids)
+                        .await
+                        .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))
+                })
+            }
+        })
+        .await
+        .unwrap()
+        .expect("prior YearFlat ownership must be readable");
+    assert_eq!(old_owner[0].year, Some(DateGroupKey::Year { year: 2025 }));
+
+    // Edge-only change: link existing `a_2024` to `w_shift` (ZERO date properties modified!).
+    library
+        .apply(
+            "link-2024-art".into(),
+            None,
+            vec![link(
+                "e_2024",
+                ItemRef::Id(w_shift),
+                ItemRef::Id(a_2024),
+                WORK_ARTIFACT_RELATION,
+                ItemProperties::new(),
+            )],
+        )
+        .await
+        .unwrap();
+    let v1 = ItemReadVersion::from(&library.state().await.unwrap());
+    let summary = change_summary(&owner, &library, &v0, &v1).await;
+
+    // 1. Without prior ownership: must invalidate the entire `gamma` provider subtree
+    // (NOT only 2024, which would leave `w_shift`'s stale leaf in reused 2025!),
+    // while keeping unrelated providers (`alpha`, `beta`, `delta`, `epsilon`) untouched!
+    let without_old = owner
+        .storage({
+            let space = library.space();
+            let ver = v1.clone();
+            let plan = base_plan.clone();
+            let root = base_plan.root.clone();
+            let summary = summary.clone();
+            move |store| {
+                Box::pin(async move {
+                    localize_native_refresh(store, &space, &ver, &plan, &root, &summary, None)
+                        .await
+                        .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))
+                })
+            }
+        })
+        .await
+        .unwrap();
+    let NativeRefreshPlan::Partial(p_no_old) = without_old else {
+        panic!("expected provider-scoped Partial refresh, got {without_old:?}");
+    };
+    assert_eq!(
+        directory_provider_ids(&p_no_old.dirty_directories),
+        BTreeSet::from(["gamma".to_string()])
+    );
+    let gamma_provider_dir = p_no_old
+        .dirty_directories
+        .iter()
+        .find(|d| d != &&base_plan.root)
+        .unwrap();
+    assert!(
+        p_no_old.dirty_subtrees.contains(gamma_provider_dir),
+        "unknown old year on edge-only shift must invalidate the full gamma provider subtree, got {:?}",
+        p_no_old.dirty_subtrees
+    );
+
+    // 2. With prior ownership: invalidates BOTH old year (2025) AND new year (2024) precisely!
+    let with_old = owner
+        .storage({
+            let space = library.space();
+            let ver = v1;
+            let plan = base_plan.clone();
+            let root = base_plan.root.clone();
+            move |store| {
+                Box::pin(async move {
+                    localize_native_refresh(
+                        store,
+                        &space,
+                        &ver,
+                        &plan,
+                        &root,
+                        &summary,
+                        Some(&old_owner),
+                    )
+                    .await
+                    .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))
+                })
+            }
+        })
+        .await
+        .unwrap();
+    let NativeRefreshPlan::Partial(p_with_old) = with_old else {
+        panic!("expected year-scoped Partial refresh with old ownership, got {with_old:?}");
+    };
+    assert_eq!(
+        directory_provider_ids(&p_with_old.dirty_directories),
+        BTreeSet::from(["gamma".to_string()])
+    );
+    let years: BTreeSet<i16> = directory_last_values(&p_with_old.dirty_subtrees)
+        .into_iter()
+        .filter_map(|v| match v {
+            GroupValue::Date {
+                key: DateGroupKey::Year { year },
+            } => Some(year),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        years,
+        BTreeSet::from([2024, 2025]),
+        "prior ownership must invalidate BOTH old 2025 and new 2024 year subtrees"
+    );
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_work_dropping_trove_work_type_invalidates_old_bucket_or_falls_back_to_full() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("drop-work-type.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let library = init_library(&owner, "drop-work-type").await;
+    let providers = native_test_providers();
+    let ts_2025_ms: i64 = 1_746_500_000_000; // 2025-05-06
+
+    let seed = library
+        .apply(
+            "seed-drop-type".into(),
+            None,
+            vec![
+                // Case A: standalone YearFlat Work with ZERO edges (tests pure `RemoveType`).
+                ItemMutation::Create {
+                    temp_id: "work_gamma".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into(), TAG_TYPE.into()],
+                    title: "Standalone Work Dropping Type".into(),
+                    properties: [
+                        (SOURCE_PROVIDER.into(), "gamma".into()),
+                        (TimeField::Published.property().into(), ts_2025_ms.into()),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                // Case B: CreatorWorks Work linked to a creator (unlink + `RemoveType`).
+                ItemMutation::Create {
+                    temp_id: "creator".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![AUTHOR_TYPE.into()],
+                    title: "Creator Alpha".into(),
+                    properties: ItemProperties::new(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "work_alpha".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into(), TAG_TYPE.into()],
+                    title: "Linked Work Dropping Type".into(),
+                    properties: [(SOURCE_PROVIDER.into(), "alpha".into())].into(),
+                    file: None,
+                },
+                link(
+                    "edge",
+                    ItemRef::Temp("creator".into()),
+                    ItemRef::Temp("work_alpha".into()),
+                    AUTHORED_RELATION,
+                    [(ROLE_PROPERTY.into(), "creator".into())].into(),
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+    let work_gamma = seed.created_items["work_gamma"].clone();
+    let creator_id = seed.created_items["creator"].clone();
+    let work_alpha = seed.created_items["work_alpha"].clone();
+    let alpha_edge = seed.created_edges["edge"].clone();
+
+    let views = library.views_with_providers(&providers).unwrap();
+    let native_id = ViewRef {
+        id: NATIVE_VIEW.into(),
+        version: presets::VIEW_VERSION,
+    };
+    let base_plan = views.open(&native_id).await.unwrap();
+    let v0 = ItemReadVersion::from(&library.state().await.unwrap());
+
+    let old_gamma = owner
+        .storage({
+            let space = library.space();
+            let ver = v0.clone();
+            let plan = base_plan.clone();
+            let ids = vec![work_gamma.clone()];
+            move |store| {
+                Box::pin(async move {
+                    read_native_work_ownership(store, &space, &ver, &plan, &ids)
+                        .await
+                        .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))
+                })
+            }
+        })
+        .await
+        .unwrap()
+        .expect("old gamma ownership must be readable before dropping trove:work");
+
+    // Case A: pure `RemoveType` with ZERO edge mutations (`summary.edge_endpoint_ids` is empty).
+    library
+        .apply(
+            "remove-work-type-pure".into(),
+            None,
+            vec![ItemMutation::RemoveType {
+                item: ItemRef::Id(work_gamma),
+                type_id: WORK_TYPE.into(),
+            }],
+        )
+        .await
+        .unwrap();
+    let v1 = ItemReadVersion::from(&library.state().await.unwrap());
+    let summary_pure = change_summary(&owner, &library, &v0, &v1).await;
+    assert!(
+        summary_pure.edge_endpoint_ids.is_empty(),
+        "Case A must exercise pure RemoveType without edge endpoints"
+    );
+
+    // Without prior ownership: MUST fall back to `Full` (NEVER `Unchanged`!).
+    let pure_without_old = owner
+        .storage({
+            let space = library.space();
+            let ver = v1.clone();
+            let plan = base_plan.clone();
+            let root = base_plan.root.clone();
+            let summary = summary_pure.clone();
+            move |store| {
+                Box::pin(async move {
+                    localize_native_refresh(store, &space, &ver, &plan, &root, &summary, None)
+                        .await
+                        .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))
+                })
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        pure_without_old,
+        NativeRefreshPlan::Full,
+        "pure RemoveType(trove:work) without prior ownership must never return Unchanged"
+    );
+
+    // With prior ownership: invalidates old `gamma/2025` bucket cleanly as `Partial`!
+    let pure_with_old = owner
+        .storage({
+            let space = library.space();
+            let ver = v1.clone();
+            let plan = base_plan.clone();
+            let root = base_plan.root.clone();
+            move |store| {
+                Box::pin(async move {
+                    localize_native_refresh(
+                        store,
+                        &space,
+                        &ver,
+                        &plan,
+                        &root,
+                        &summary_pure,
+                        Some(&old_gamma),
+                    )
+                    .await
+                    .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))
+                })
+            }
+        })
+        .await
+        .unwrap();
+    let NativeRefreshPlan::Partial(p_gamma) = pure_with_old else {
+        panic!(
+            "expected Partial refresh invalidating old gamma/2025 bucket, got {pure_with_old:?}"
+        );
+    };
+    assert_eq!(
+        directory_provider_ids(&p_gamma.dirty_directories),
+        BTreeSet::from(["gamma".to_string()])
+    );
+    assert_eq!(
+        directory_last_values(&p_gamma.dirty_subtrees),
+        vec![GroupValue::Date {
+            key: DateGroupKey::Year { year: 2025 },
+        }]
+    );
+
+    // Case B: CreatorWorks Work unlinks `authored` edge and drops `trove:work`.
+    let old_alpha = owner
+        .storage({
+            let space = library.space();
+            let ver = v1.clone();
+            let plan = base_plan.clone();
+            let ids = vec![work_alpha.clone()];
+            move |store| {
+                Box::pin(async move {
+                    read_native_work_ownership(store, &space, &ver, &plan, &ids)
+                        .await
+                        .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))
+                })
+            }
+        })
+        .await
+        .unwrap()
+        .expect("old alpha ownership must be readable before dropping trove:work");
+
+    library
+        .apply(
+            "remove-work-type-linked".into(),
+            None,
+            vec![
+                ItemMutation::Unlink {
+                    edge_id: alpha_edge,
+                },
+                ItemMutation::RemoveType {
+                    item: ItemRef::Id(work_alpha),
+                    type_id: WORK_TYPE.into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let v2 = ItemReadVersion::from(&library.state().await.unwrap());
+    let summary_linked = change_summary(&owner, &library, &v1, &v2).await;
+
+    let linked_without_old = owner
+        .storage({
+            let space = library.space();
+            let ver = v2.clone();
+            let plan = base_plan.clone();
+            let root = base_plan.root.clone();
+            let summary = summary_linked.clone();
+            move |store| {
+                Box::pin(async move {
+                    localize_native_refresh(store, &space, &ver, &plan, &root, &summary, None)
+                        .await
+                        .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))
+                })
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        linked_without_old,
+        NativeRefreshPlan::Full,
+        "dropping trove:work on a linked creator work without prior ownership must fall back to Full"
+    );
+
+    let linked_with_old = owner
+        .storage({
+            let space = library.space();
+            let ver = v2;
+            let plan = base_plan.clone();
+            let root = base_plan.root.clone();
+            move |store| {
+                Box::pin(async move {
+                    localize_native_refresh(
+                        store,
+                        &space,
+                        &ver,
+                        &plan,
+                        &root,
+                        &summary_linked,
+                        Some(&old_alpha),
+                    )
+                    .await
+                    .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))
+                })
+            }
+        })
+        .await
+        .unwrap();
+    let NativeRefreshPlan::Partial(p_alpha) = linked_with_old else {
+        panic!(
+            "expected Partial refresh invalidating old alpha/creator bucket, got {linked_with_old:?}"
+        );
+    };
+    assert_eq!(
+        directory_provider_ids(&p_alpha.dirty_directories),
+        BTreeSet::from(["alpha".to_string()])
+    );
+    assert_eq!(
+        directory_last_values(&p_alpha.dirty_subtrees),
+        vec![GroupValue::Item { id: creator_id }]
+    );
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn canonical_provider_order_matches_digests_branch_listing_and_cursors_across_ab_and_ba() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!(
+        "sqlite:{}",
+        temp.path().join("canonical-providers.db").display()
+    );
+    let owner = Owner::open(&db).await.unwrap();
+    let library = init_library(&owner, "canonical-providers").await;
+
+    let alpha = provider_spec("alpha", "Alpha", "al", NativeViewLayout::CreatorWorks, true);
+    let beta = provider_spec("beta", "Beta", "bt", NativeViewLayout::YearFlat, true);
+
+    let views_ab = library
+        .views_with_providers(&[alpha.clone(), beta.clone()])
+        .unwrap();
+    let views_ba = library
+        .views_with_providers(&[beta.clone(), alpha.clone()])
+        .unwrap();
+
+    // Both `native` and `date-type` must produce identical definitions, digests,
+    // branch listing orders, and continuation cursors regardless of `[A, B]` vs `[B, A]`!
+    let native_id = ViewRef {
+        id: NATIVE_VIEW.into(),
+        version: presets::VIEW_VERSION,
+    };
+    let plan_ab = views_ab.open(&native_id).await.unwrap();
+    let plan_ba = views_ba.open(&native_id).await.unwrap();
+    assert_eq!(plan_ab.definition, plan_ba.definition);
+    assert_eq!(plan_ab.generation.plan, plan_ba.generation.plan);
+    assert_eq!(
+        plan_ab.derived_plan_digest(1, &plan_ab.root).unwrap(),
+        plan_ba.derived_plan_digest(1, &plan_ba.root).unwrap()
+    );
+
+    let date_id = ViewRef {
+        id: DATE_TYPE_VIEW.into(),
+        version: presets::DATE_TYPE_VIEW_VERSION,
+    };
+    let date_ab = views_ab.open(&date_id).await.unwrap();
+    let date_ba = views_ba.open(&date_id).await.unwrap();
+    assert_eq!(date_ab.definition, date_ba.definition);
+    assert_eq!(date_ab.generation.plan, date_ba.generation.plan);
+    assert_eq!(
+        date_ab.derived_plan_digest(1, &date_ab.root).unwrap(),
+        date_ba.derived_plan_digest(1, &date_ba.root).unwrap()
+    );
+
+    // Page `native` root with `limit = 1` across both views: assert identical order AND cursors!
+    let mut names_ab = Vec::new();
+    let mut cursors_ab = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = views_ab
+            .page(ViewPageRequest {
+                view: native_id.clone(),
+                directory: plan_ab.root.clone(),
+                generation: Some(plan_ab.generation.clone()),
+                after: after.clone(),
+                limit: 1,
+            })
+            .await
+            .unwrap();
+        names_ab.extend(page.entries.into_iter().map(|e| e.name));
+        cursors_ab.push(page.through.clone());
+        if !page.has_more {
+            break;
+        }
+        after = page.through;
+    }
+
+    let mut names_ba = Vec::new();
+    let mut cursors_ba = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = views_ba
+            .page(ViewPageRequest {
+                view: native_id.clone(),
+                directory: plan_ba.root.clone(),
+                generation: Some(plan_ba.generation.clone()),
+                after: after.clone(),
+                limit: 1,
+            })
+            .await
+            .unwrap();
+        names_ba.extend(page.entries.into_iter().map(|e| e.name));
+        cursors_ba.push(page.through.clone());
+        if !page.has_more {
+            break;
+        }
+        after = page.through;
+    }
+
+    assert_eq!(names_ab, vec!["Alpha", "Beta", "local"]);
+    assert_eq!(names_ab, names_ba);
+    assert_eq!(cursors_ab, cursors_ba);
+
+    // A manually mutated non-canonical branch tree `[Beta, Alpha, local]` MUST produce a
+    // distinct plan digest so one digest can never identify two different branch orders!
+    let mut non_canonical_def = plan_ab.definition.clone();
+    if let Operation::Branch {
+        branches: root_b, ..
+    } = &mut non_canonical_def.tree.operation
+        && let Operation::Branch {
+            branches: prov_b, ..
+        } = &mut root_b[0].next.operation
+    {
+        prov_b.swap(0, 1);
+    }
+    let state = library.state().await.unwrap();
+    let non_canonical_plan =
+        ViewPlan::new(non_canonical_def, &presets::registry().unwrap(), &state).unwrap();
+    assert_ne!(
+        non_canonical_plan.generation.plan, plan_ab.generation.plan,
+        "different branch listing order must never share a plan digest"
+    );
+    assert_ne!(
+        non_canonical_plan
+            .derived_plan_digest(1, &non_canonical_plan.root)
+            .unwrap(),
+        plan_ab.derived_plan_digest(1, &plan_ab.root).unwrap()
+    );
 
     drop(library);
     owner.close().await.unwrap();
