@@ -9,8 +9,9 @@ use trove_core::library::{
     },
     views::{
         DateGroupKey, GroupValue, ImportDayPartitions, LocationTreeSpec, NativePartitionedRefresh,
-        NativeRefreshPlan, ObjectsRefreshPlan, Operation, PartitionedViewRefresh, SourceTree,
-        ViewFootprint, ViewLookupRequest, localize_native_refresh, localize_objects_refresh,
+        NativeRefreshPlan, ObjectsChangeCandidates, ObjectsRefreshPlan, Operation,
+        PartitionedViewRefresh, SourceTree, ViewFootprint, ViewLookupRequest,
+        localize_native_refresh, localize_objects_refresh, localize_objects_refresh_candidates,
         read::HYDRATION_PATHS,
     },
 };
@@ -339,9 +340,14 @@ impl Namespace {
     }
 
     /// Page through `[from, target.version]` for an incoming-relation union
-    /// File view (`_objects`), delegating to `localize_objects_refresh` so
-    /// regular `representation` edge add/remove updates localize to target
-    /// `File`s instead of triggering `DerivedRefresh::Full`.
+    /// File view (`_objects`), accumulating `ObjectsChangeCandidates` across
+    /// every summary page in the window before running a single visibility
+    /// proof (`localize_objects_refresh_candidates`) at `target.version`.
+    ///
+    /// Merging across all summary pages preserves exact window-wide
+    /// `added_in_edge_counts`, so an untyped `File` that gains its first
+    /// `representation` in page 1 and a second `representation` in page 2 is
+    /// never misclassified as `Unchanged`.
     async fn objects_changes(
         &self,
         plan: &ViewPlan,
@@ -350,28 +356,50 @@ impl Namespace {
         snapshot: Option<&ItemReadSnapshot>,
         mut from: ItemReadVersion,
     ) -> CatalogResult<Option<PartitionedRefresh>> {
-        let mut any_local = false;
+        let mut merged = ObjectsChangeCandidates::default();
         while from != target.version {
             let candidate = plan.clone();
             let boundary = root.clone();
             let input = target.clone();
-            let Some((through, changed)) = self
+            let Some((through, page_candidates)) = self
                 .read_refresh(snapshot, move |store| {
                     Box::pin(async move {
-                        objects_page(store, &input, &from, &candidate, &boundary).await
+                        objects_page_candidates(store, &input, &from, &candidate, &boundary).await
                     })
                 })
                 .await?
             else {
                 return Ok(None);
             };
+            if !merged.merge(page_candidates) || merged.overflowed {
+                return Ok(None);
+            }
             from = through;
-            any_local |= changed;
         }
-        if any_local {
-            Ok(Some((vec![root.clone()], Vec::new(), None)))
-        } else {
-            Ok(Some((Vec::new(), Vec::new(), None)))
+        let candidate = plan.clone();
+        let boundary = root.clone();
+        let input = target.clone();
+        let refresh = self
+            .read_refresh(snapshot, move |store| {
+                Box::pin(async move {
+                    localize_objects_refresh_candidates(
+                        store,
+                        &input.space,
+                        &input.version,
+                        &candidate,
+                        &boundary,
+                        &merged,
+                    )
+                    .await
+                })
+            })
+            .await?;
+        match refresh {
+            ObjectsRefreshPlan::Unchanged { .. } => Ok(Some((Vec::new(), Vec::new(), None))),
+            ObjectsRefreshPlan::LocalTargets { .. } => {
+                Ok(Some((vec![root.clone()], Vec::new(), None)))
+            }
+            ObjectsRefreshPlan::Full => Ok(None),
         }
     }
 
@@ -407,13 +435,13 @@ impl Namespace {
     }
 }
 
-async fn objects_page(
+async fn objects_page_candidates(
     store: &Store,
     target: &DerivedInputVersion,
     from: &ItemReadVersion,
     plan: &ViewPlan,
     root: &DirectoryKey,
-) -> ItemResult<Option<(ItemReadVersion, bool)>> {
+) -> ItemResult<Option<(ItemReadVersion, ObjectsChangeCandidates)>> {
     let Some(page) = store
         .item_change_summary_page_through(
             &target.space,
@@ -428,20 +456,10 @@ async fn objects_page(
     if page.through == *from {
         return Ok(None);
     }
-    match localize_objects_refresh(
-        store,
-        &target.space,
-        &target.version,
-        plan,
-        root,
-        &page.summary,
-    )
-    .await?
-    {
-        ObjectsRefreshPlan::Unchanged { .. } => Ok(Some((page.through, false))),
-        ObjectsRefreshPlan::LocalTargets { .. } => Ok(Some((page.through, true))),
-        ObjectsRefreshPlan::Full => Ok(None),
-    }
+    let Some(candidates) = plan.objects_change_candidates(root, &page.summary) else {
+        return Ok(None);
+    };
+    Ok(Some((page.through, candidates)))
 }
 
 fn predicate_is_owner_local(predicate: &ItemPredicate) -> bool {

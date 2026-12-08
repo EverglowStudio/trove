@@ -1954,3 +1954,375 @@ async fn location_tree_with_related_author_exists_predicate_invalidates_on_autho
     drop(ns);
     owner.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn objects_view_multi_page_first_links_merges_candidates_before_visibility_proof() {
+    use trove_core::library::{
+        ItemEdgePredicate,
+        catalog::{ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, FILE_TYPE},
+    };
+    use weft_core::items::ItemReadVersion;
+
+    let dir = tempfile::tempdir().unwrap();
+    let owner = Owner::open(&format!(
+        "sqlite:{}",
+        dir.path().join("objects-multi-page.db").display()
+    ))
+    .await
+    .unwrap();
+    let lib = Library::local(owner.clone(), "objects-multi-page");
+    let mut open_schema = SchemaSet::new("fixture:objects:multi-page:v1");
+    open_schema.property(
+        trove_core::library::catalog::facts::TimeField::Published.property(),
+        ItemSchemaValueType::Integer,
+        ItemSchemaCardinality::One,
+        true,
+    );
+    open_schema.property(
+        trove_core::library::catalog::facts::TimeField::Published.civil_property(),
+        ItemSchemaValueType::Integer,
+        ItemSchemaCardinality::One,
+        true,
+    );
+    apply(&lib, open_schema.mutations().unwrap()).await;
+
+    let file_item =
+        |temp: &str, types: &[&str], hex_prefix: &str, size: u64| ItemMutation::Create {
+            temp_id: temp.into(),
+            title: format!("{temp}.bin"),
+            kind: ItemContentKind::File,
+            types: types.iter().map(|t| (*t).into()).collect(),
+            properties: Default::default(),
+            file: Some(ItemFile {
+                hash: format!("{hex_prefix:0<64}"),
+                size,
+                media_type: "application/octet-stream".into(),
+            }),
+        };
+    let link_id = |parent_temp: &str, child_id: &str| ItemMutation::Link {
+        temp_id: uuid::Uuid::now_v7().to_string(),
+        parent: ItemRef::Temp(parent_temp.into()),
+        child: ItemRef::Id(child_id.into()),
+        relation: ARTIFACT_FILE_RELATION.into(),
+        types: vec![],
+        name: String::new(),
+        order: ItemOrderTarget::End,
+        properties: Default::default(),
+    };
+
+    // Seed:
+    // - `typed_seed`: visible via `trove:file`
+    // - `prelinked_file`: untyped File already visible via `art_0`
+    // - `hidden_file`: untyped File with ZERO incoming `representation` edges (invisible at v0)
+    let seeded = apply(
+        &lib,
+        vec![
+            file_item("typed_seed", &[FILE_TYPE], "aa01", 100),
+            item("art_0", &[ARTIFACT_TYPE]),
+            file_item("prelinked_file", &[], "bb01", 200),
+            link("art_0", "prelinked_file", ARTIFACT_FILE_RELATION),
+            file_item("hidden_file", &[], "cc01", 300),
+        ],
+    )
+    .await;
+    let hidden_file_id = seeded["hidden_file"].clone();
+    let prelinked_file_id = seeded["prelinked_file"].clone();
+
+    let query = QueryRef {
+        id: "trove:objects:files".into(),
+        version: 1,
+    };
+    let objects_predicate = ItemPredicate::Or {
+        predicates: vec![
+            ItemPredicate::from(ItemFilter {
+                types: vec![FILE_TYPE.into()],
+                properties: Vec::new(),
+            }),
+            ItemPredicate::Exists {
+                relation: ARTIFACT_FILE_RELATION.into(),
+                direction: ItemRelationDirection::Incoming,
+                edge_predicate: ItemEdgePredicate::default(),
+                target_predicate: Box::new(ItemPredicate::default()),
+            },
+        ],
+    };
+    let registry = QueryRegistry::new(vec![QuerySpec {
+        identity: query.clone(),
+        scope: ItemQueryScope::All,
+        predicate: objects_predicate.into(),
+        result_unit: ResultUnit::Work,
+    }])
+    .unwrap();
+    let def = ViewDefinition {
+        identity: ViewRef {
+            id: "trove:objects".into(),
+            version: 1,
+        },
+        query,
+        unit: DateUnitSelector::Identity,
+        dates: DatePolicy {
+            fields: vec![presets::field(
+                trove_core::library::catalog::facts::TimeField::Published,
+                DateSourceSelector::Unit,
+            )],
+            reduce: DateSourceReduce::Earliest,
+            group_tz: DateTimeZone::Fixed { seconds: 0 },
+        },
+        minimum_date: None,
+        order: vec![],
+        providers: vec![],
+        tree: Node {
+            id: "objects:root".into(),
+            operation: Operation::Members {
+                name: name(NameToken::FileHash),
+                open: MemberOpen::File,
+            },
+        },
+    };
+    async fn materialize_expected(
+        lib: &Library,
+        registry: &QueryRegistry,
+        def: &ViewDefinition,
+    ) -> Vec<String> {
+        let views = Views::new(lib, registry.clone(), vec![def.clone()]).unwrap();
+        let plan = views.open(&def.identity).await.unwrap();
+        let entries = views
+            .materialize_directory(&def.identity, &plan.root, &plan.generation, 1024)
+            .await
+            .unwrap();
+        entries.into_iter().map(|entry| entry.name).collect()
+    }
+    async fn list_via_namespace(ns: &Namespace, b: &DerivedBinding) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut after = String::new();
+        loop {
+            let page = ns.page(b, &b.plan.root, &after, 64).await.unwrap();
+            names.extend(page.entries.into_iter().map(|entry| entry.name));
+            if !page.has_more {
+                break;
+            }
+            after = page.through;
+        }
+        names
+    }
+    async fn count_summary_pages(
+        owner: &Owner,
+        space: weft_core::items::ItemSpaceKey,
+        from: ItemReadVersion,
+        target: ItemReadVersion,
+    ) -> usize {
+        owner
+            .storage(move |store| {
+                Box::pin(async move {
+                    let mut cursor = from;
+                    let mut pages = 0usize;
+                    while cursor != target {
+                        let page = store
+                            .item_change_summary_page_through(
+                                &space,
+                                &cursor,
+                                &target,
+                                target.change_head,
+                            )
+                            .await
+                            .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))?
+                            .expect("expected summary page");
+                        assert_ne!(page.through, cursor);
+                        cursor = page.through;
+                        pages += 1;
+                    }
+                    Ok(pages)
+                })
+            })
+            .await
+            .unwrap()
+    }
+
+    let plan = Views::new(&lib, registry.clone(), vec![def.clone()])
+        .unwrap()
+        .open(&def.identity)
+        .await
+        .unwrap();
+    let ns = Namespace::new(owner.clone());
+    let initial_input = input(&lib).await;
+    let prepared = ns
+        .prepare(&saved_plan(&plan, &plan.root).unwrap(), &initial_input)
+        .await
+        .unwrap();
+    let mut binding = DerivedBinding {
+        input: initial_input.clone(),
+        plan: prepared,
+        generation_id: uuid::Uuid::now_v7().to_string(),
+    };
+    let initial_visible = list_via_namespace(&ns, &binding).await;
+    assert_eq!(initial_visible.len(), 2);
+    assert_eq!(
+        initial_visible,
+        materialize_expected(&lib, &registry, &def).await
+    );
+
+    // 1. Multi-page first-links window:
+    // - Commit A (summary page 1): Artifact A links `representation` to `hidden_file`.
+    // - 9 small padding commits (32 items each, keeping each commit well below the 16 KiB
+    //   per-commit summary byte cap while pushing the window past MAX_CHANGE_SUMMARY_IDS = 256).
+    // - Commit B (summary page 2+): Artifact B links `representation` to `hidden_file`.
+    // With per-page evaluation at v2, each page saw `added == 1 < live == 2` and wrongly returned `Unchanged`!
+    // Merged across all pages, `added == 2 == live == 2` -> MUST return `Partial` and expose `hidden_file`!
+    apply(
+        &lib,
+        vec![
+            item("art_a", &[ARTIFACT_TYPE]),
+            link_id("art_a", &hidden_file_id),
+        ],
+    )
+    .await;
+    for batch in 0..9u32 {
+        let mut pad = Vec::with_capacity(32);
+        for i in 0..32u32 {
+            pad.push(item(&format!("pad_p1_{batch}_{i}"), &[]));
+        }
+        apply(&lib, pad).await;
+    }
+    apply(
+        &lib,
+        vec![
+            item("art_b", &[ARTIFACT_TYPE]),
+            link_id("art_b", &hidden_file_id),
+        ],
+    )
+    .await;
+
+    let after_first_links = input(&lib).await;
+    let pages = count_summary_pages(
+        &owner,
+        lib.space(),
+        binding.input.version.clone(),
+        after_first_links.version.clone(),
+    )
+    .await;
+    assert!(
+        pages >= 2,
+        "window must span >= 2 summary pages to exercise multi-page merging, got {pages}"
+    );
+
+    let refresh = step(&ns, &lib, &mut binding).await;
+    match refresh {
+        DerivedRefresh::Partial {
+            dirty_directories,
+            dirty_subtrees,
+            root_append,
+            ..
+        } => {
+            assert_eq!(
+                dirty_directories,
+                BTreeSet::from([binding.plan.root.key.clone()])
+            );
+            assert!(dirty_subtrees.is_empty());
+            assert!(root_append.is_none());
+        }
+        other => panic!(
+            "multi-page first links for invisible untyped File must return Partial (not Unchanged/Full), got {other:?}"
+        ),
+    }
+    binding.generation_id = uuid::Uuid::now_v7().to_string();
+    let visible_after_first_links = list_via_namespace(&ns, &binding).await;
+    assert_eq!(
+        visible_after_first_links,
+        materialize_expected(&lib, &registry, &def).await
+    );
+    assert_eq!(visible_after_first_links.len(), 3);
+    assert!(
+        visible_after_first_links
+            .iter()
+            .any(|name| name.starts_with("cc01")),
+        "hidden_file must become visible after multi-page first links: {visible_after_first_links:?}"
+    );
+
+    // 2. Multi-page additional links to an ALREADY-visible untyped File (`prelinked_file`,
+    // which already has `art_0` from v0) across >= 2 summary pages -> merged `added == 2 < live == 3`
+    // -> MUST stay `Unchanged`!
+    apply(
+        &lib,
+        vec![
+            item("art_c", &[ARTIFACT_TYPE]),
+            link_id("art_c", &prelinked_file_id),
+        ],
+    )
+    .await;
+    for batch in 0..9u32 {
+        let mut pad = Vec::with_capacity(32);
+        for i in 0..32u32 {
+            pad.push(item(&format!("pad_p2_{batch}_{i}"), &[]));
+        }
+        apply(&lib, pad).await;
+    }
+    apply(
+        &lib,
+        vec![
+            item("art_d", &[ARTIFACT_TYPE]),
+            link_id("art_d", &prelinked_file_id),
+        ],
+    )
+    .await;
+
+    let after_extra_links = input(&lib).await;
+    let extra_pages = count_summary_pages(
+        &owner,
+        lib.space(),
+        binding.input.version.clone(),
+        after_extra_links.version.clone(),
+    )
+    .await;
+    assert!(
+        extra_pages >= 2,
+        "window must span >= 2 summary pages, got {extra_pages}"
+    );
+    assert!(
+        matches!(
+            step(&ns, &lib, &mut binding).await,
+            DerivedRefresh::Unchanged(_)
+        ),
+        "already-visible untyped File gaining links across multiple summary pages must stay Unchanged"
+    );
+
+    // 3. Multi-page merge cardinality overflow (27 small commits of 10 distinct target
+    // files each -> every single summary page is well below the 16 KiB byte cap and
+    // non-overflowing, while merged 270 > MAX_CHANGE_SUMMARY_IDS) MUST fail closed
+    // cleanly to `DerivedRefresh::Full`.
+    for batch_idx in 0..27u32 {
+        let mut mutations = Vec::new();
+        for i in 0..10u32 {
+            let f_temp = format!("ov_file_{batch_idx}_{i}");
+            let a_temp = format!("ov_art_{batch_idx}_{i}");
+            mutations.push(item(&a_temp, &[ARTIFACT_TYPE]));
+            mutations.push(file_item(
+                &f_temp,
+                &[],
+                &format!("dd{batch_idx:02x}{i:04x}"),
+                u64::from(batch_idx * 1000 + i + 1),
+            ));
+            mutations.push(link(&a_temp, &f_temp, ARTIFACT_FILE_RELATION));
+        }
+        apply(&lib, mutations).await;
+    }
+    let after_overflow = input(&lib).await;
+    let overflow_pages = count_summary_pages(
+        &owner,
+        lib.space(),
+        binding.input.version.clone(),
+        after_overflow.version.clone(),
+    )
+    .await;
+    assert!(
+        overflow_pages >= 2,
+        "window of small commits should span >= 2 non-overflowing summary pages, got {overflow_pages}"
+    );
+    assert!(
+        matches!(step(&ns, &lib, &mut binding).await, DerivedRefresh::Full(_)),
+        "multi-page candidate merge exceeding MAX_CHANGE_SUMMARY_IDS must fail closed to Full"
+    );
+
+    drop(lib);
+    drop(ns);
+    owner.close().await.unwrap();
+}
