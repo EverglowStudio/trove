@@ -159,8 +159,8 @@ pub struct EdgeRow {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct IngestLedgerRow {
+    #[allow(dead_code)]
     pub id: i64,
     pub provider_id: String,
     pub account_scope: String,
@@ -170,6 +170,11 @@ pub struct IngestLedgerRow {
     pub size_bytes: i64,
     pub external_ns: Option<String>,
     pub external_val: Option<String>,
+    pub source_id: Option<String>,
+    pub canonical_id: Option<String>,
+    pub file_id: Option<i64>,
+    pub artifact_id: Option<i64>,
+    pub variant_key: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -315,6 +320,18 @@ fn opt_col_str(
 ) -> Result<Option<String>, BoxError> {
     if present_cols.contains(col) {
         opt_str(row, col)
+    } else {
+        Ok(None)
+    }
+}
+
+fn opt_col_i64(
+    row: &QueryResult,
+    present_cols: &BTreeSet<String>,
+    col: &str,
+) -> Result<Option<i64>, BoxError> {
+    if present_cols.contains(col) {
+        opt_i64(row, col)
     } else {
         Ok(None)
     }
@@ -885,7 +902,9 @@ impl Bundle {
         if !self.has_table("ingest_ledger").await? {
             return Ok(Vec::new());
         }
-        let query = Query::select()
+        let cols = self.table_columns("ingest_ledger").await?;
+        let mut query = Query::select();
+        query
             .columns([
                 Alias::new("id"),
                 Alias::new("provider_id"),
@@ -898,8 +917,18 @@ impl Bundle {
                 Alias::new("external_val"),
             ])
             .from(Alias::new("ingest_ledger"))
-            .order_by(Alias::new("id"), Order::Asc)
-            .to_owned();
+            .order_by(Alias::new("id"), Order::Asc);
+        for optional_col in [
+            "source_id",
+            "canonical_id",
+            "file_id",
+            "artifact_id",
+            "variant_key",
+        ] {
+            if cols.contains(optional_col) {
+                query.column(Alias::new(optional_col));
+            }
+        }
         let rows = self.db.query_all(&query).await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
@@ -913,6 +942,11 @@ impl Bundle {
                 size_bytes: req_i64(&row, "size_bytes")?,
                 external_ns: opt_str(&row, "external_ns")?,
                 external_val: opt_str(&row, "external_val")?,
+                source_id: opt_col_str(&row, &cols, "source_id")?,
+                canonical_id: opt_col_str(&row, &cols, "canonical_id")?,
+                file_id: opt_col_i64(&row, &cols, "file_id")?,
+                artifact_id: opt_col_i64(&row, &cols, "artifact_id")?,
+                variant_key: opt_col_str(&row, &cols, "variant_key")?,
             });
         }
         Ok(out)

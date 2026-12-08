@@ -688,11 +688,13 @@ async fn bench_read_only_and_mutate_live_verify_refresh_hotswap_and_unchanged_in
         target_sqlite: fx.sqlite_path.clone(),
         cas_root: Some(fx.cas_target_dir.clone()),
         space_id: Some("native-import-test".into()),
-        flat_dir: None,
-        nested_dir: None,
+        mount_path: None,
+        wide_flat_dir: None,
+        nested_dirs: Vec::new(),
         search_query: Some("deep_narrative_tail_token".into()),
         mutate_live: false,
         live_batch_size: 8,
+        ext_batch_size: 100,
         lookup_samples: 32,
         json_report: None,
         progress_file: None,
@@ -705,10 +707,20 @@ async fn bench_read_only_and_mutate_live_verify_refresh_hotswap_and_unchanged_in
     assert_eq!(ro.native.file_count, 4);
     assert!(ro.hot_lookup.samples > 0);
     assert!(ro.hot_getattr.samples > 0);
-    assert!(ro.cold_flat_dir.is_some());
+    assert!(ro.catalog_store_p99_ms.is_some());
+    assert!(ro.fskit_p99_ms.is_none());
+    assert!(ro.fskit_hot.is_none());
+    let flat = ro.cold_flat_dir.as_ref().expect("cold_flat_dir present");
+    assert!(!flat.full_path.is_empty());
+    assert!(flat.directory_entry_count.is_some_and(|n| n > 0));
+    assert!(flat.first_page_entries > 0 && flat.first_page_entries <= 128);
     assert!(ro.cold_nested_dir.is_some());
+    assert!(ro.cold_nested_dirs.len() >= 2);
     assert!(ro.search.total_hits >= 1);
     assert!(ro.live_mutations.is_none());
+    assert!(ro.peak_rss_bytes.is_some());
+    assert!(ro.rss_under_1536_mib);
+    assert!(ro.wal_under_512_mib);
 
     let owner = Owner::open_existing(&sqlite_url).await.unwrap();
     let head_after_ro = Library::local(owner.clone(), "native-import-test")
@@ -722,18 +734,25 @@ async fn bench_read_only_and_mutate_live_verify_refresh_hotswap_and_unchanged_in
         "read-only bench must not mutate target SQLite"
     );
 
-    // 2. Live-mutation benchmark mode: Partial refresh on BOTH date-type & native,
-    //    global rule hot-swap with zero CRDT writes, and pure ext/summary/work_body Unchanged.
+    // 2. Live-mutation benchmark mode: Partial refresh on BOTH date-type & native + all 5 scopes,
+    //    single-plugin + global rule hot-switch via complete_derived_rule_switch with zero CRDT writes,
+    //    open old fd continuous read + candidate failure keeping active generation, and genuine 100-item
+    //    pure metadata slow batch hitting Unchanged across all 5 views.
+    let mount_dir = fx._dir.path().join("bench-mock-mount");
+    std::fs::create_dir_all(mount_dir.join("date-type/2026-12-03/video")).unwrap();
+    std::fs::write(mount_dir.join("date-type/2026-12-03/video/a.mp4"), b"1").unwrap();
     let report_path = fx._dir.path().join("bench-live-report.json");
     let live = bench::run(BenchArgs {
         target_sqlite: fx.sqlite_path.clone(),
         cas_root: Some(fx.cas_target_dir.clone()),
         space_id: Some("native-import-test".into()),
-        flat_dir: None,
-        nested_dir: None,
+        mount_path: Some(mount_dir),
+        wide_flat_dir: None,
+        nested_dirs: Vec::new(),
         search_query: Some("Panorama".into()),
         mutate_live: true,
         live_batch_size: 8,
+        ext_batch_size: 100,
         lookup_samples: 32,
         json_report: Some(report_path.clone()),
         progress_file: None,
@@ -741,10 +760,17 @@ async fn bench_read_only_and_mutate_live_verify_refresh_hotswap_and_unchanged_in
     .await
     .unwrap();
     assert!(report_path.is_file());
+    assert!(live.fskit_p99_ms.is_some());
+    assert!(
+        live.fskit_hot
+            .as_ref()
+            .is_some_and(|h| h.stat.samples > 0 && h.readdir.samples > 0)
+    );
     let lm = live.live_mutations.expect("live_mutations present");
     assert_eq!(lm.live_refresh.batch_items, 8);
     assert!(lm.live_refresh.date_type_is_partial);
     assert!(lm.live_refresh.native_is_partial);
+    assert_eq!(lm.live_refresh.observed_scopes.len(), 5);
     assert!(lm.live_refresh.new_entry_visible_in_date_type);
     assert!(lm.live_refresh.new_entry_visible_in_native);
     assert!(lm.rule_hot_swap.zero_crdt_writes);
@@ -752,11 +778,23 @@ async fn bench_read_only_and_mutate_live_verify_refresh_hotswap_and_unchanged_in
         lm.rule_hot_swap.change_head_before,
         lm.rule_hot_swap.change_head_after
     );
+    assert!(lm.rule_hot_swap.single_plugin_digest_changed);
+    assert!(lm.rule_hot_swap.single_plugin_cow_reused);
+    assert!(lm.rule_hot_swap.single_plugin_new_label_visible);
+    assert!(lm.rule_hot_swap.single_plugin_old_label_absent);
+    assert!(lm.rule_hot_swap.candidate_failure_preserves_active_ok);
     assert!(lm.rule_hot_swap.digest_changed);
     assert!(lm.rule_hot_swap.new_name_visible);
     assert!(lm.rule_hot_swap.old_name_absent);
+    assert!(lm.rule_hot_swap.old_entry_attr_ok);
+    assert!(lm.rule_hot_swap.old_fd_measured);
+    assert!(lm.rule_hot_swap.old_fd_continuous_read_ok);
+    assert_eq!(lm.ext_enrichment.batch_items, 100);
+    assert_eq!(lm.ext_enrichment.observed_scopes.len(), 5);
+    assert_eq!(lm.ext_enrichment.unchanged_views, 5);
     assert!(lm.ext_enrichment.date_type_unchanged);
     assert!(lm.ext_enrichment.native_unchanged);
+    assert!(live.peak_retiring_generations >= 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1660,6 +1698,7 @@ fn scale_gate_fast_passes_under_15s_with_sql_explain_and_refresh_decisions() {
             let report = scale_gate::run_fast(ScaleGateFastArgs {
                 seed: 2026_1207,
                 enforce_objects_local: false,
+                enforce_w3_refresh: false,
                 json_report: Some(report_path.clone()),
                 progress_file: Some(progress_path.clone()),
             })
@@ -1680,9 +1719,32 @@ fn scale_gate_fast_passes_under_15s_with_sql_explain_and_refresh_decisions() {
             );
             assert!(report.fixture_build_ms > 0.0);
             assert!(report.gate_exec_ms > 0.0);
-            assert_eq!(report.sql_explain_checks.len(), 10);
+            assert_eq!(report.sql_explain_checks.len(), 13);
             assert!(report.sql_explain_checks.iter().all(|c| c.passed));
             assert!(!report.observed_objects_scope.is_empty());
+            assert!(!report.observed_imported_file_scope.is_empty());
+            assert!(
+                report
+                    .refresh_decision_checks
+                    .iter()
+                    .any(|c| c.name == "write1_imported_file_non_local_unchanged"
+                        && c.expected_scope == "Unchanged")
+            );
+            assert!(
+                report
+                    .refresh_decision_checks
+                    .iter()
+                    .any(|c| c.name == "f6b101c2_native_provider_branches_independent" && c.passed)
+            );
+            assert!(
+                report
+                    .refresh_decision_checks
+                    .iter()
+                    .any(|c| c.name == "f6b101c2_date_type_group_mtime_monotonic" && c.passed)
+            );
+            assert!(report.refresh_decision_checks.iter().any(|c| {
+                c.name == "f6b101c2_native_creator_group_mtime_updated_sibling_stable" && c.passed
+            }));
             assert!(report_path.is_file());
             assert!(progress_path.is_file());
         })
@@ -1711,7 +1773,7 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
             let verdict_offline_path = fx._dir.path().join("gate_verdict_offline.json");
             let progress_path = fx._dir.path().join("gate-full-progress.json");
 
-            // 1. Offline run WITHOUT `--mount-point`: `mount_hot_lookup_p99_ms` MUST be reported
+            // 1. Offline run WITHOUT `--mount-path`: `mount_hot_lookup_p99_ms` MUST be reported
             //    as unmeasured (value=None, passed=false) while CatalogStore diagnostics are recorded
             //    separately, and `gate_verdict.json` MUST still be written!
             let offline = scale_gate::run_full(ScaleGateFullArgs {
@@ -1719,8 +1781,8 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
                 output: verdict_offline_path.clone(),
                 cas_root: Some(fx.cas_target_dir.clone()),
                 space_id: None, // auto-discovered strictly from baseline snapshot
-                mount_point: None,
-                flat_dir: None,
+                mount_path: None,
+                wide_flat_dir: None,
                 nested_dirs: Vec::new(),
                 live_batch_size: 2,
                 ext_batch_size: 100,
@@ -1735,8 +1797,12 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
             assert!(verdict_offline_path.is_file());
             assert!(progress_path.is_file());
             assert!(offline.all_required_present);
+            assert!(offline.catalog_store_p99_ms.is_some());
             assert!(offline.catalog_hot_lookup_p99_ms.is_some());
             assert!(offline.catalog_hot_getattr_p99_ms.is_some());
+            assert!(offline.fskit_p99_ms.is_none());
+            assert!(offline.fskit_hot.is_none());
+            assert!(offline.peak_rss_bytes.is_some());
             assert!(offline.peak_rss_mib.is_some());
             assert!(!offline.passed);
             assert_eq!(
@@ -1764,7 +1830,7 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
             assert!(nested_metric.samples >= 2);
             assert!(!nested_metric.measurement_point.contains("<root>"));
 
-            // 2. Run WITH a real readable `--mount-point` directory + `--cas-root`: ALL 7 metrics pass.
+            // 2. Run WITH a real readable `--mount-path` directory + `--cas-root`: ALL 7 metrics pass.
             let mount_dir = fx._dir.path().join("mock-mount-tree");
             std::fs::create_dir_all(mount_dir.join("date-type/2026-12-03/video")).unwrap();
             std::fs::write(mount_dir.join("date-type/2026-12-03/video/a.mp4"), b"1").unwrap();
@@ -1777,8 +1843,8 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
                 output: verdict_path.clone(),
                 cas_root: Some(fx.cas_target_dir.clone()),
                 space_id: None,
-                mount_point: Some(mount_dir.clone()),
-                flat_dir: None,
+                mount_path: Some(mount_dir.clone()),
+                wide_flat_dir: None,
                 nested_dirs: Vec::new(),
                 live_batch_size: 2,
                 ext_batch_size: 100,
@@ -1806,9 +1872,44 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
             assert_eq!(verdict.run_id, "test-run-001");
             assert_eq!(verdict.baseline_workspace_id, "native-import-test");
             assert!(verdict.all_required_present);
+            assert!(verdict.fskit_p99_ms.is_some());
+            assert!(
+                verdict
+                    .fskit_hot
+                    .as_ref()
+                    .is_some_and(|h| h.stat.samples > 0 && h.readdir.samples > 0)
+            );
+            assert!(
+                verdict
+                    .cold_flat_dir
+                    .as_ref()
+                    .is_some_and(|d| !d.full_path.is_empty() && d.directory_entry_count.is_some())
+            );
+            assert!(verdict.cold_nested_dirs.len() >= 2);
+            assert_eq!(verdict.observed_live_refresh_scopes.len(), 5);
+            assert_eq!(verdict.observed_ext_enrichment_scopes.len(), 5);
+            let slow_batch = verdict
+                .pure_metadata_batch
+                .as_ref()
+                .expect("pure_metadata_batch present");
+            assert_eq!(slow_batch.batch_items, 100);
+            assert_eq!(slow_batch.unchanged_views, 5);
+            let switch = verdict
+                .rule_hot_switch
+                .as_ref()
+                .expect("rule_hot_switch present");
+            assert!(switch.zero_crdt_writes);
+            assert!(switch.single_plugin_digest_changed);
+            assert!(switch.single_plugin_cow_reused);
+            assert!(switch.single_plugin_new_label_visible);
+            assert!(switch.single_plugin_old_label_absent);
+            assert!(switch.old_fd_continuous_read_ok);
+            assert!(switch.candidate_failure_preserves_active_ok);
+            assert!(verdict.peak_rss_bytes.is_some());
+            assert!(verdict.peak_retiring_generations >= 1);
             assert!(
                 verdict.passed,
-                "expected scale-gate full with --mount-point and --cas-root to pass, failed={:?}, metrics={:#?}",
+                "expected scale-gate full with --mount-path and --cas-root to pass, failed={:?}, metrics={:#?}",
                 verdict.failed_metrics, verdict.metrics
             );
             for required_view in REQUIRED_FIVE_VIEWS {
@@ -1838,8 +1939,8 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
                 output: verdict_nocas_path.clone(),
                 cas_root: None,
                 space_id: None,
-                mount_point: Some(mount_dir),
-                flat_dir: None,
+                mount_path: Some(mount_dir),
+                wide_flat_dir: None,
                 nested_dirs: Vec::new(),
                 live_batch_size: 2,
                 ext_batch_size: 100,
@@ -1885,6 +1986,14 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
                     run_id: "r1".into(),
                 })
                 .collect();
+            let sample_details = scale_gate::GateVerdictDetails {
+                catalog_store_p99_ms: Some(0.2),
+                catalog_hot_lookup_p99_ms: Some(0.2),
+                catalog_hot_getattr_p99_ms: Some(0.2),
+                peak_rss_bytes: Some(100 * 1024 * 1024),
+                peak_wal_bytes: 1024 * 1024,
+                ..Default::default()
+            };
 
             // Missing one metric fails.
             let missing_one = scale_gate::evaluate_gate_verdict(
@@ -1895,13 +2004,9 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
                 Vec::new(),
                 BTreeMap::new(),
                 BTreeMap::new(),
-                Some(0.2),
-                Some(0.2),
+                sample_details.clone(),
                 passing_metrics[..6].to_vec(),
                 &BTreeMap::new(),
-                Some(100.0),
-                1.0,
-                0,
                 10.0,
             );
             assert!(!missing_one.all_required_present);
@@ -1919,13 +2024,9 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
                 Vec::new(),
                 BTreeMap::new(),
                 BTreeMap::new(),
-                Some(0.2),
-                Some(0.2),
+                sample_details,
                 breached.clone(),
                 &BTreeMap::new(),
-                Some(100.0),
-                1.0,
-                0,
                 10.0,
             );
             assert!(unwaived.all_required_present);
@@ -1943,13 +2044,16 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
                 Vec::new(),
                 BTreeMap::new(),
                 BTreeMap::new(),
-                Some(0.2),
-                Some(0.2),
+                scale_gate::GateVerdictDetails {
+                    catalog_store_p99_ms: Some(0.2),
+                    catalog_hot_lookup_p99_ms: Some(0.2),
+                    catalog_hot_getattr_p99_ms: Some(0.2),
+                    peak_rss_bytes: None,
+                    peak_wal_bytes: 1024 * 1024,
+                    ..Default::default()
+                },
                 breached,
                 &waives,
-                None,
-                1.0,
-                0,
                 10.0,
             );
             assert!(waived.passed);
@@ -5931,4 +6035,987 @@ async fn creator_identity_canonicalization_merges_with_live_publish_and_enforces
         "historical handle alias must be preserved onto pre-existing live Author: {merged_aliases:?}"
     );
     owner.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn version_pins_import_funnel_accounting_idempotency_and_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle_path = dir.path().join("vp-funnel.sqlite3");
+    let cas_source = dir.path().join("cas-source");
+    let cas_target = dir.path().join("cas-target");
+    std::fs::create_dir_all(&cas_source).unwrap();
+
+    let bytes_a = b"account-a-verified-media-payload-0001".to_vec();
+    let bytes_b = b"account-b-verified-media-payload-0002".to_vec();
+    let bytes_missing = b"not-present-in-cas-payload-0003".to_vec();
+    let (hash_a, _) = write_cas_blob(&cas_source, &bytes_a);
+    let (hash_b, _) = write_cas_blob(&cas_source, &bytes_b);
+    let hash_missing = blake3::hash(&bytes_missing).to_hex().to_string();
+    let hash_wrong = blake3::hash(b"stale-conflicting-hash-payload")
+        .to_hex()
+        .to_string();
+
+    let db = Database::connect(importer::sqlite_rwc_url(&bundle_path).unwrap())
+        .await
+        .unwrap();
+    create_bundle_schema(&db).await.unwrap();
+
+    // Two distinct accounts (acct-a, acct-b) sharing the SAME provider & media external_val.
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO authors (id, source_provider, external_ns, external_val, title) VALUES \
+         (1, 'provider-a', 'provider-a:acct-a', 'creator-a', 'Creator A'), \
+         (2, 'provider-a', 'provider-a:acct-b', 'creator-b', 'Creator B')",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO works (id, source_provider, external_ns, external_val, title, published_ms) VALUES \
+         (1, 'provider-a', 'provider-a:acct-a', 'work-1', 'Work A1', 1796270400000), \
+         (2, 'provider-a', 'provider-a:acct-b', 'work-1', 'Work B1', 1796270400000), \
+         (3, 'provider-a', 'provider-a:acct-a', 'work-2', 'Work A Missing CAS', 1796270400000)",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO edges (id, relation, from_table, from_id, to_table, to_id, role) VALUES \
+         (1, 'trove:authored', 'authors', 1, 'works', 1, 'creator'), \
+         (2, 'trove:authored', 'authors', 2, 'works', 2, 'creator'), \
+         (3, 'trove:authored', 'authors', 1, 'works', 3, 'creator')",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO artifacts (id, work_id, source_provider, external_ns, external_val, title, media_kind, media_mime, original_name, first_import_ms, latest_import_ms) VALUES \
+         (1, 1, 'provider-a', 'provider-a:acct-a', 'shared-media-1', 'a1.mp4', 'video', 'video/mp4', 'a1.mp4', 1796270400000, 1796270400000), \
+         (2, 2, 'provider-a', 'provider-a:acct-b', 'shared-media-1', 'b1.mp4', 'video', 'video/mp4', 'b1.mp4', 1796270400000, 1796270400000), \
+         (3, 3, 'provider-a', 'provider-a:acct-a', 'missing-cas-media', 'm1.mp4', 'video', 'video/mp4', 'm1.mp4', 1796270400000, 1796270400000)",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT INTO files (id, artifact_id, variant_key, is_preferred, media_role, size_bytes, blake3_hex) VALUES \
+         (1, 1, 'original', 1, 'primary', ?, ?), \
+         (2, 2, 'original', 1, 'primary', ?, ?), \
+         (3, 3, 'original', 1, 'primary', ?, ?)",
+        vec![
+            (bytes_a.len() as i64).into(),
+            hash_a.clone().into(),
+            (bytes_b.len() as i64).into(),
+            hash_b.clone().into(),
+            (bytes_missing.len() as i64).into(),
+            hash_missing.clone().into(),
+        ],
+    ))
+    .await
+    .unwrap();
+
+    // 8 ingest_ledger rows exercising every funnel bucket:
+    //  1. Ready + inserted under acct-a
+    //  2. Ready + inserted under acct-b (isolated scope despite same external_val & target_key)
+    //  3. Empty version_pin -> input only (not pinned)
+    //  4. Unknown external_val -> pinned only (not mappable)
+    //  5. Missing CAS blob -> mappable only (not ready, never inserted)
+    //  6. Wrong hash against acct-a's Ready File -> mappable + ready + conflict
+    //  7. Distinct target_key aliasing acct-a's already-bound File -> mappable + ready + conflict
+    //  8. Exact duplicate of row 1 -> mappable + ready + already_present
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT INTO ingest_ledger (id, provider_id, account_scope, target_key, version_pin, blake3_hex, size_bytes, external_ns, external_val) VALUES \
+         (1, 'provider-a', 'acct-a', 'media:clip-1', 'pin-a-v1', ?, ?, 'provider-a:acct-a', 'shared-media-1'), \
+         (2, 'provider-a', 'acct-b', 'media:clip-1', 'pin-b-v1', ?, ?, 'provider-a:acct-b', 'shared-media-1'), \
+         (3, 'provider-a', 'acct-a', 'media:unpinned', '', ?, ?, 'provider-a:acct-a', 'shared-media-1'), \
+         (4, 'provider-a', 'acct-a', 'media:orphan', 'pin-orphan', ?, ?, 'provider-a:acct-a', 'nonexistent-media'), \
+         (5, 'provider-a', 'acct-a', 'media:nocas', 'pin-nocas', ?, ?, 'provider-a:acct-a', 'missing-cas-media'), \
+         (6, 'provider-a', 'acct-a', 'media:clip-1', 'pin-a-v1', ?, ?, 'provider-a:acct-a', 'shared-media-1'), \
+         (7, 'provider-a', 'acct-a', 'media:clip-1-alias', 'pin-a-alias', ?, ?, 'provider-a:acct-a', 'shared-media-1'), \
+         (8, 'provider-a', 'acct-a', 'media:clip-1', 'pin-a-v1', ?, ?, 'provider-a:acct-a', 'shared-media-1')",
+        vec![
+            hash_a.clone().into(),
+            (bytes_a.len() as i64).into(),
+            hash_b.clone().into(),
+            (bytes_b.len() as i64).into(),
+            hash_a.clone().into(),
+            (bytes_a.len() as i64).into(),
+            hash_a.clone().into(),
+            (bytes_a.len() as i64).into(),
+            hash_missing.into(),
+            (bytes_missing.len() as i64).into(),
+            hash_wrong.into(),
+            (bytes_a.len() as i64).into(),
+            hash_a.clone().into(),
+            (bytes_a.len() as i64).into(),
+            hash_a.into(),
+            (bytes_a.len() as i64).into(),
+        ],
+    ))
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+
+    // Run 1: Without `--cas-target-root` -> NEVER registers unverified pins!
+    let nocas_db = dir.path().join("target-nocas.sqlite");
+    let report_nocas = importer::run(ImportArgs {
+        bundle: bundle_path.clone(),
+        target: TargetArgs {
+            target_sqlite: Some(nocas_db),
+            target_postgres: None,
+        },
+        cas_target_root: None,
+        cas_source_roots: Vec::new(),
+        register_ready: false,
+        batch_size: 16,
+        checkpoint_every: 0,
+        save_views: false,
+        views_only: false,
+        space_id: Some("vp-funnel-nocas".into()),
+        profile_name: None,
+        state_db: Some(PathBuf::from(":memory:")),
+        creator_aliases: None,
+        require_canonical_creators: false,
+        skip_search_rebuild: true,
+        json_report: None,
+        progress_file: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(report_nocas.version_pin_input, 8);
+    assert_eq!(report_nocas.version_pin_pinned, 7);
+    assert_eq!(report_nocas.version_pin_mappable, 6);
+    assert_eq!(report_nocas.version_pin_ready, 0);
+    assert_eq!(report_nocas.version_pin_inserted, 0);
+    assert_eq!(report_nocas.version_pin_already_present, 0);
+    assert_eq!(report_nocas.version_pin_conflicts, 0);
+
+    // Run 2: With `--cas-target-root` + `--register-ready` -> exact funnel accounting.
+    let target_db = dir.path().join("target-ready.sqlite");
+    let state_db = dir.path().join("state-ready.sqlite");
+    let report = importer::run(ImportArgs {
+        bundle: bundle_path.clone(),
+        target: TargetArgs {
+            target_sqlite: Some(target_db.clone()),
+            target_postgres: None,
+        },
+        cas_target_root: Some(cas_target.clone()),
+        cas_source_roots: vec![cas_source.clone()],
+        register_ready: true,
+        batch_size: 16,
+        checkpoint_every: 0,
+        save_views: false,
+        views_only: false,
+        space_id: Some("vp-funnel-ready".into()),
+        profile_name: None,
+        state_db: Some(state_db.clone()),
+        creator_aliases: None,
+        require_canonical_creators: false,
+        skip_search_rebuild: true,
+        json_report: None,
+        progress_file: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.version_pin_input, 8);
+    assert_eq!(report.version_pin_pinned, 7);
+    assert_eq!(report.version_pin_mappable, 6);
+    assert_eq!(report.version_pin_ready, 5);
+    assert_eq!(report.version_pin_inserted, 2);
+    assert_eq!(report.version_pin_already_present, 1);
+    assert_eq!(report.version_pin_conflicts, 2);
+
+    // Run 3: Idempotent re-run on same DB -> 0 new inserts, 3 already_present, 2 conflicts.
+    let replay = importer::run(ImportArgs {
+        bundle: bundle_path,
+        target: TargetArgs {
+            target_sqlite: Some(target_db),
+            target_postgres: None,
+        },
+        cas_target_root: Some(cas_target),
+        cas_source_roots: vec![cas_source],
+        register_ready: true,
+        batch_size: 16,
+        checkpoint_every: 0,
+        save_views: false,
+        views_only: false,
+        space_id: Some("vp-funnel-ready".into()),
+        profile_name: None,
+        state_db: Some(state_db),
+        creator_aliases: None,
+        require_canonical_creators: false,
+        skip_search_rebuild: true,
+        json_report: None,
+        progress_file: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(replay.version_pin_input, 8);
+    assert_eq!(replay.version_pin_pinned, 7);
+    assert_eq!(replay.version_pin_mappable, 6);
+    assert_eq!(replay.version_pin_ready, 5);
+    assert_eq!(replay.version_pin_inserted, 0);
+    assert_eq!(replay.version_pin_already_present, 3);
+    assert_eq!(replay.version_pin_conflicts, 2);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn version_pins_e2e_real_ingest_subscription_all_four_scenarios() {
+    use std::{
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use trove_core::library::{
+        ItemFilter, ItemQuery,
+        catalog::{ExternalId, FILE_TYPE, PUBLIC_IDENTITY_TYPE},
+    };
+    use weft_core::{files::FileStore, managed_files::ManagedFiles};
+    use weft_ingest::{
+        Config as IngestConfig, IncrementalDiscovery, IngestRuntime, JobKey, JobState, SubmitJob,
+        jobs::PublicationEffect,
+    };
+    use weft_plugin_host::{Endpoint, Host, Registration};
+    use weft_plugin_sdk::{
+        Call, CancellationToken, ConnectError, DiscoverRequest, DiscoveryFrame, DiscoveryStream,
+        Manifest, PROTOCOL_VERSION, Plugin, PluginStream, ReadFrame, ReadRequest, Server, Target,
+    };
+    use weft_storage::{
+        Store,
+        items::{ItemSpaceKey, LocalFileFact, LocalFileStatus},
+    };
+
+    #[derive(Clone)]
+    struct MockTargetNode {
+        target: Target,
+        children: Vec<String>,
+        payload: Vec<u8>,
+    }
+
+    #[derive(Default)]
+    struct MockProviderState {
+        nodes: BTreeMap<String, MockTargetNode>,
+    }
+
+    struct CountingMockPlugin {
+        state: Arc<Mutex<MockProviderState>>,
+        describe_calls: Arc<AtomicUsize>,
+        discover_calls: Arc<AtomicUsize>,
+        read_calls: Arc<AtomicUsize>,
+    }
+
+    impl Plugin for CountingMockPlugin {
+        fn manifest(&self) -> Manifest {
+            Manifest {
+                protocol_version: PROTOCOL_VERSION,
+                plugin_id: "trove.provider-a".into(),
+                artifact: "v1".into(),
+                capabilities: vec!["discover".into(), "read".into()],
+                incremental_discovery: true,
+                ..Default::default()
+            }
+        }
+
+        async fn discover_stream(
+            &self,
+            call: Call,
+            request: DiscoverRequest,
+        ) -> Result<DiscoveryStream, ConnectError> {
+            let (entry, targets) = if request.describe_only {
+                self.describe_calls.fetch_add(1, Ordering::SeqCst);
+                let state = self.state.lock().unwrap();
+                let entry = state
+                    .nodes
+                    .get(&request.target)
+                    .map(|n| n.target.clone())
+                    .ok_or_else(|| ConnectError::not_found("target not found"))?;
+                (entry, Vec::new())
+            } else {
+                self.discover_calls.fetch_add(1, Ordering::SeqCst);
+                let state = self.state.lock().unwrap();
+                let node = state
+                    .nodes
+                    .get(&request.target)
+                    .ok_or_else(|| ConnectError::not_found("root not found"))?;
+                let children = if node.target.directory {
+                    node.children
+                        .iter()
+                        .map(|id| state.nodes[id].target.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (node.target.clone(), children)
+            };
+            let frame = DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                entry: Some(entry).into(),
+                targets,
+                r#final: true,
+                sequence: 1,
+                ..Default::default()
+            };
+            Ok(Box::pin(futures::stream::iter(vec![Ok(frame)])))
+        }
+
+        async fn read(
+            &self,
+            call: Call,
+            request: ReadRequest,
+        ) -> Result<PluginStream, ConnectError> {
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            let payload = {
+                let state = self.state.lock().unwrap();
+                state
+                    .nodes
+                    .get(&request.target.id)
+                    .map(|n| n.payload.clone())
+                    .ok_or_else(|| ConnectError::not_found("file not found"))?
+            };
+            let offset = request.offset as usize;
+            let end = request
+                .length
+                .map(|len| (offset + len as usize).min(payload.len()))
+                .unwrap_or(payload.len());
+            let slice = payload[offset..end].to_vec();
+            let mut frames = Vec::new();
+            let mut seq = 1;
+            if !slice.is_empty() {
+                frames.push(Ok(ReadFrame {
+                    invocation: Some(call.invocation.clone()).into(),
+                    sequence: seq,
+                    offset: request.offset,
+                    data: slice.clone(),
+                    ..Default::default()
+                }));
+                seq += 1;
+            }
+            frames.push(Ok(ReadFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: seq,
+                offset: request.offset + slice.len() as u64,
+                complete: true,
+                ..Default::default()
+            }));
+            Ok(Box::pin(futures::stream::iter(frames)))
+        }
+    }
+
+    fn dir_target(id: &str, name: &str, version: &str) -> Target {
+        Target {
+            id: id.into(),
+            display_name: name.into(),
+            version: version.into(),
+            directory: true,
+            ..Default::default()
+        }
+    }
+
+    fn file_target(id: &str, name: &str, version: &str, size: u64) -> Target {
+        Target {
+            id: id.into(),
+            display_name: name.into(),
+            version: version.into(),
+            directory: false,
+            size: Some(size),
+            public_metadata: br#"{"media":"sample"}"#.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    // Use `/tmp` so Unix socket path length always stays well under macOS SUN_LEN (104 bytes).
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let bundle_path = dir.path().join("vp-e2e.sqlite3");
+    let target_db = dir.path().join("target.sqlite");
+    let cas_source = dir.path().join("cas-source");
+    let cas_target = dir.path().join("cas-target");
+    std::fs::create_dir_all(&cas_source).unwrap();
+
+    let clip1_v1 = b"historical-cas-verified-clip-1-v1-bytes".to_vec();
+    let clip1_v2 = b"updated-remote-clip-1-v2-bytes-downloaded".to_vec();
+    let clip_unready_bytes = b"clip-whose-ready-fact-will-be-cleared".to_vec();
+    let clip_nocas_bytes = b"clip-missing-from-cas-at-import-time".to_vec();
+
+    let (clip1_v1_hash, _) = write_cas_blob(&cas_source, &clip1_v1);
+    let (clip_unready_hash, _) = write_cas_blob(&cas_source, &clip_unready_bytes);
+    let clip_nocas_hash = blake3::hash(&clip_nocas_bytes).to_hex().to_string();
+
+    let db = Database::connect(importer::sqlite_rwc_url(&bundle_path).unwrap())
+        .await
+        .unwrap();
+    create_bundle_schema(&db).await.unwrap();
+
+    // Seed Account A (creator-a) with 3 works/artifacts/files and Account B (creator-b) with 0 pins.
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO authors (id, source_provider, external_ns, external_val, title) VALUES \
+         (1, 'provider-a', 'provider-a:acct-a', 'creator-a', 'Creator A'), \
+         (2, 'provider-a', 'provider-a:acct-b', 'creator-b', 'Creator B')",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO works (id, source_provider, external_ns, external_val, title, published_ms) VALUES \
+         (1, 'provider-a', 'provider-a:acct-a', 'w-clip1', 'Clip 1', 1796270400000), \
+         (2, 'provider-a', 'provider-a:acct-a', 'w-unready', 'Clip Unready', 1796270400000), \
+         (3, 'provider-a', 'provider-a:acct-a', 'w-nocas', 'Clip No CAS', 1796270400000)",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO edges (id, relation, from_table, from_id, to_table, to_id, role) VALUES \
+         (1, 'trove:authored', 'authors', 1, 'works', 1, 'creator'), \
+         (2, 'trove:authored', 'authors', 1, 'works', 2, 'creator'), \
+         (3, 'trove:authored', 'authors', 1, 'works', 3, 'creator')",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO artifacts (id, work_id, source_provider, external_ns, external_val, title, media_kind, media_mime, original_name, first_import_ms, latest_import_ms) VALUES \
+         (1, 1, 'provider-a', 'provider-a:acct-a', 'art-clip1', 'clip1.mp4', 'video', 'video/mp4', 'clip1.mp4', 1796270400000, 1796270400000), \
+         (2, 2, 'provider-a', 'provider-a:acct-a', 'art-unready', 'unready.mp4', 'video', 'video/mp4', 'unready.mp4', 1796270400000, 1796270400000), \
+         (3, 3, 'provider-a', 'provider-a:acct-a', 'art-nocas', 'nocas.mp4', 'video', 'video/mp4', 'nocas.mp4', 1796270400000, 1796270400000)",
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT INTO files (id, artifact_id, variant_key, is_preferred, media_role, size_bytes, blake3_hex) VALUES \
+         (1, 1, 'original', 1, 'primary', ?, ?), \
+         (2, 2, 'original', 1, 'primary', ?, ?), \
+         (3, 3, 'original', 1, 'primary', ?, ?)",
+        vec![
+            (clip1_v1.len() as i64).into(),
+            clip1_v1_hash.clone().into(),
+            (clip_unready_bytes.len() as i64).into(),
+            clip_unready_hash.clone().into(),
+            (clip_nocas_bytes.len() as i64).into(),
+            clip_nocas_hash.clone().into(),
+        ],
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT INTO ingest_ledger (id, provider_id, account_scope, target_key, version_pin, blake3_hex, size_bytes, external_ns, external_val) VALUES \
+         (1, 'provider-a', 'acct-a', 'media:clip-1', 'pin-v1', ?, ?, 'provider-a:acct-a', 'art-clip1'), \
+         (2, 'provider-a', 'acct-a', 'media:clip-unready', 'pin-u1', ?, ?, 'provider-a:acct-a', 'art-unready'), \
+         (3, 'provider-a', 'acct-a', 'media:clip-nocas', 'pin-nocas', ?, ?, 'provider-a:acct-a', 'art-nocas')",
+        vec![
+            clip1_v1_hash.clone().into(),
+            (clip1_v1.len() as i64).into(),
+            clip_unready_hash.clone().into(),
+            (clip_unready_bytes.len() as i64).into(),
+            clip_nocas_hash.into(),
+            (clip_nocas_bytes.len() as i64).into(),
+        ],
+    ))
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+
+    // Run real `native_import` registering verified offline version pins into `weft-ingest`.
+    let space_name = "vp-e2e";
+    let import_report = importer::run(ImportArgs {
+        bundle: bundle_path,
+        target: TargetArgs {
+            target_sqlite: Some(target_db.clone()),
+            target_postgres: None,
+        },
+        cas_target_root: Some(cas_target.clone()),
+        cas_source_roots: vec![cas_source],
+        register_ready: true,
+        batch_size: 16,
+        checkpoint_every: 0,
+        save_views: false,
+        views_only: false,
+        space_id: Some(space_name.into()),
+        profile_name: None,
+        state_db: Some(PathBuf::from(":memory:")),
+        creator_aliases: None,
+        require_canonical_creators: false,
+        skip_search_rebuild: true,
+        json_report: None,
+        progress_file: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(import_report.version_pin_input, 3);
+    assert_eq!(import_report.version_pin_pinned, 3);
+    assert_eq!(import_report.version_pin_mappable, 3);
+    assert_eq!(import_report.version_pin_ready, 2);
+    assert_eq!(import_report.version_pin_inserted, 2);
+    assert_eq!(import_report.version_pin_already_present, 0);
+    assert_eq!(import_report.version_pin_conflicts, 0);
+
+    // Look up imported Author A/B UUIDs and File UUIDs from the imported Trove library.
+    let target_url = importer::sqlite_rwc_url(&target_db).unwrap();
+    let (author_a_uuid, author_b_uuid, file_clip1_uuid, file_unready_uuid) = {
+        let owner = Owner::open_existing(&target_url).await.unwrap();
+        let library = Library::local(owner.clone(), space_name);
+        let catalog = library.catalog();
+        let author_a_ext = trove_core::library::catalog::identity::scoped_author_external_id(
+            "trove.provider-a",
+            &trove_core::library::catalog::identity::AccountScope::account("acct-a").unwrap(),
+            &ExternalId {
+                namespace: "provider-a".into(),
+                value: "creator-a".into(),
+            },
+        )
+        .unwrap();
+        let author_b_ext = trove_core::library::catalog::identity::scoped_author_external_id(
+            "trove.provider-a",
+            &trove_core::library::catalog::identity::AccountScope::account("acct-b").unwrap(),
+            &ExternalId {
+                namespace: "provider-a".into(),
+                value: "creator-b".into(),
+            },
+        )
+        .unwrap();
+        let author_a = catalog
+            .lookup(
+                Some(PUBLIC_IDENTITY_TYPE.into()),
+                author_a_ext,
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap()
+            .entries[0]
+            .item
+            .id
+            .clone();
+        let author_b = catalog
+            .lookup(
+                Some(PUBLIC_IDENTITY_TYPE.into()),
+                author_b_ext,
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap()
+            .entries[0]
+            .item
+            .id
+            .clone();
+        let files_page = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::All,
+                    predicate: ItemFilter {
+                        types: vec![FILE_TYPE.into()],
+                        properties: Vec::new(),
+                    }
+                    .into(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                32,
+            )
+            .await
+            .unwrap();
+        let file_clip1 = files_page
+            .entries
+            .iter()
+            .find(|e| {
+                e.item
+                    .file
+                    .as_ref()
+                    .is_some_and(|f| f.hash == clip1_v1_hash)
+            })
+            .expect("clip1 File item")
+            .item
+            .id
+            .clone();
+        let file_unready = files_page
+            .entries
+            .iter()
+            .find(|e| {
+                e.item
+                    .file
+                    .as_ref()
+                    .is_some_and(|f| f.hash == clip_unready_hash)
+            })
+            .expect("unready File item")
+            .item
+            .id
+            .clone();
+        owner.close().await.unwrap();
+        (author_a, author_b, file_clip1, file_unready)
+    };
+
+    // Spin up a REAL `weft-ingest::IngestRuntime` + `FileStore` + mock `Plugin` over Unix socket.
+    let store = Arc::new(Store::open_existing(&target_url).await.unwrap());
+    let node_id = store.identity().await.unwrap();
+    let space = ItemSpaceKey {
+        app_id: "trove".into(),
+        workspace_id: space_name.into(),
+    };
+    let scope_a = super::version_pins::management_publication_scope(
+        &author_a_uuid,
+        "trove.provider-a",
+        space_name,
+        &node_id,
+    )
+    .unwrap();
+    let scope_b = super::version_pins::management_publication_scope(
+        &author_b_uuid,
+        "trove.provider-a",
+        space_name,
+        &node_id,
+    )
+    .unwrap();
+    assert_ne!(scope_a, scope_b);
+
+    let cas = FileStore::open(&cas_target).unwrap();
+    let managed_files = Arc::new(ManagedFiles::new(cas.clone()));
+    let provider_state = Arc::new(Mutex::new(MockProviderState::default()));
+    let describe_calls = Arc::new(AtomicUsize::new(0));
+    let discover_calls = Arc::new(AtomicUsize::new(0));
+    let read_calls = Arc::new(AtomicUsize::new(0));
+
+    let sock_path = dir.path().join("mock-provider.sock");
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let server_stop = CancellationToken::new();
+    let stop_clone = server_stop.clone();
+    let plugin_impl = CountingMockPlugin {
+        state: provider_state.clone(),
+        describe_calls: describe_calls.clone(),
+        discover_calls: discover_calls.clone(),
+        read_calls: read_calls.clone(),
+    };
+    let server_task = tokio::spawn(async move {
+        Server::new(plugin_impl)
+            .unwrap()
+            .serve(listener, stop_clone)
+            .await
+            .unwrap();
+    });
+
+    let wait = Duration::from_secs(15);
+    let host = Host::new();
+    let plugin_handle = host
+        .register(Registration {
+            plugin_id: "trove.provider-a".into(),
+            artifact: "v1".into(),
+            endpoint: Endpoint::DevelopmentSocket(sock_path),
+            startup_timeout: wait,
+            shutdown_timeout: wait,
+        })
+        .await
+        .unwrap();
+    let runtime = IngestRuntime::open(
+        store.clone(),
+        managed_files.clone(),
+        dir.path().join("staging"),
+        IngestConfig {
+            lease_ms: 10_000,
+            call_timeout: wait,
+            max_staging_bytes: 16 * 1024 * 1024,
+            provider_capacity: Default::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let jobs = runtime.jobs();
+
+    let submit_job = |pub_scope: &str, root: &str| SubmitJob {
+        key: JobKey {
+            namespace: "trove".into(),
+            command_id: uuid::Uuid::now_v7().to_string(),
+        },
+        publication_scope: pub_scope.to_owned(),
+        target_node: node_id.clone(),
+        plugin_id: "trove.provider-a".into(),
+        artifact: "v1".into(),
+        space: space.clone(),
+        parent_item_id: None,
+        source: root.to_owned(),
+        incremental: Some(IncrementalDiscovery::Initial),
+        expected_root: None,
+        name: root.to_owned(),
+        max_file_bytes: 4 * 1024 * 1024,
+    };
+
+    // Scenario 1: Matching version pin -> discovery runs, ZERO media downloads, CAS reader matches exact bytes.
+    {
+        let mut st = provider_state.lock().unwrap();
+        st.nodes.insert(
+            "sub-a".into(),
+            MockTargetNode {
+                target: dir_target("sub-a", "Creator A Feed", "feed-v1"),
+                children: vec!["media:clip-1".into()],
+                payload: Vec::new(),
+            },
+        );
+        st.nodes.insert(
+            "media:clip-1".into(),
+            MockTargetNode {
+                target: file_target("media:clip-1", "clip1.mp4", "pin-v1", clip1_v1.len() as u64),
+                children: Vec::new(),
+                payload: clip1_v1.clone(),
+            },
+        );
+    }
+    let req1 = submit_job(&scope_a, "sub-a");
+    runtime.submit(req1.clone()).await.unwrap();
+    let snap1 = tokio::time::timeout(
+        wait,
+        runtime
+            .start(&req1.key, plugin_handle.clone(), Vec::new())
+            .await
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(snap1.state, JobState::Completed);
+    assert!(
+        describe_calls.load(Ordering::SeqCst) >= 1,
+        "describe request must be counted separately"
+    );
+    assert_eq!(
+        discover_calls.load(Ordering::SeqCst),
+        1,
+        "discovery request must be counted separately"
+    );
+    assert_eq!(
+        read_calls.load(Ordering::SeqCst),
+        0,
+        "matching verified version pin must execute ZERO media downloads"
+    );
+    let (_, transfer_hit) = jobs.query_with_transfer(&req1.key).await.unwrap();
+    assert_eq!(transfer_hit.bytes_done_total, 0);
+    let proj1 = jobs.pending_projections(&req1.key, "", 16).await.unwrap();
+    assert_eq!(proj1.len(), 1);
+    let rec1 = proj1[0].publication.as_ref().unwrap();
+    assert_eq!(rec1.effect, PublicationEffect::Unchanged);
+    assert_eq!(rec1.object.item_id, file_clip1_uuid);
+    assert_eq!(rec1.object.source_version, "pin-v1");
+    let reused_hash = rec1.object.file.as_ref().unwrap().hash.clone();
+    let mut reader1 = cas.open_reader(&reused_hash).unwrap();
+    let read_back1 = reader1.read_at(0, clip1_v1.len() as u64).unwrap();
+    assert_eq!(read_back1.as_ref(), clip1_v1.as_slice());
+    jobs.mark_projected(&req1.key, &proj1[0].key).await.unwrap();
+    jobs.compact_completed(&req1.key).await.unwrap();
+
+    // Scenario 2: Changed version pin -> triggers REAL media download & updates CAS bytes.
+    {
+        let mut st = provider_state.lock().unwrap();
+        st.nodes.insert(
+            "media:clip-1".into(),
+            MockTargetNode {
+                target: file_target("media:clip-1", "clip1.mp4", "pin-v2", clip1_v2.len() as u64),
+                children: Vec::new(),
+                payload: clip1_v2.clone(),
+            },
+        );
+    }
+    let req2 = submit_job(&scope_a, "sub-a");
+    runtime.submit(req2.clone()).await.unwrap();
+    let snap2 = tokio::time::timeout(
+        wait,
+        runtime
+            .start(&req2.key, plugin_handle.clone(), Vec::new())
+            .await
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(snap2.state, JobState::Completed);
+    assert_eq!(discover_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        read_calls.load(Ordering::SeqCst),
+        1,
+        "changed version pin must trigger real media download"
+    );
+    let proj2 = jobs.pending_projections(&req2.key, "", 16).await.unwrap();
+    assert_eq!(proj2.len(), 1);
+    let rec2 = proj2[0].publication.as_ref().unwrap();
+    assert_eq!(rec2.effect, PublicationEffect::Updated);
+    assert_eq!(rec2.object.item_id, file_clip1_uuid);
+    assert_eq!(rec2.object.revision, 2);
+    assert_eq!(rec2.object.source_version, "pin-v2");
+    let v2_hash = rec2.object.file.as_ref().unwrap().hash.clone();
+    let mut reader2 = cas.open_reader(&v2_hash).unwrap();
+    let read_back2 = reader2.read_at(0, clip1_v2.len() as u64).unwrap();
+    assert_eq!(read_back2.as_ref(), clip1_v2.as_slice());
+    jobs.mark_projected(&req2.key, &proj2[0].key).await.unwrap();
+    jobs.compact_completed(&req2.key).await.unwrap();
+
+    // Scenario 3a: Missing `Ready` status (post-import Ready cleared to Missing) -> refuses skip & downloads!
+    store
+        .item_record_file_fact(
+            &space,
+            &file_unready_uuid,
+            &LocalFileFact {
+                hash: clip_unready_hash,
+                size: clip_unready_bytes.len() as u64,
+                status: LocalFileStatus::Missing,
+                verified_bytes: 0,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    {
+        let mut st = provider_state.lock().unwrap();
+        st.nodes.get_mut("sub-a").unwrap().children = vec!["media:clip-unready".into()];
+        st.nodes.insert(
+            "media:clip-unready".into(),
+            MockTargetNode {
+                target: file_target(
+                    "media:clip-unready",
+                    "unready.mp4",
+                    "pin-u1",
+                    clip_unready_bytes.len() as u64,
+                ),
+                children: Vec::new(),
+                payload: clip_unready_bytes.clone(),
+            },
+        );
+    }
+    let req3a = submit_job(&scope_a, "sub-a");
+    runtime.submit(req3a.clone()).await.unwrap();
+    let snap3a = tokio::time::timeout(
+        wait,
+        runtime
+            .start(&req3a.key, plugin_handle.clone(), Vec::new())
+            .await
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(snap3a.state, JobState::Completed);
+    assert_eq!(
+        read_calls.load(Ordering::SeqCst),
+        2,
+        "missing Ready status after registration must trigger real media download"
+    );
+    let proj3a = jobs.pending_projections(&req3a.key, "", 16).await.unwrap();
+    assert_eq!(proj3a.len(), 1);
+    jobs.mark_projected(&req3a.key, &proj3a[0].key)
+        .await
+        .unwrap();
+    jobs.compact_completed(&req3a.key).await.unwrap();
+
+    // Scenario 3b: Missing CAS/Ready at import time -> never pinned, triggers real media download!
+    {
+        let mut st = provider_state.lock().unwrap();
+        st.nodes.get_mut("sub-a").unwrap().children = vec!["media:clip-nocas".into()];
+        st.nodes.insert(
+            "media:clip-nocas".into(),
+            MockTargetNode {
+                target: file_target(
+                    "media:clip-nocas",
+                    "nocas.mp4",
+                    "pin-nocas",
+                    clip_nocas_bytes.len() as u64,
+                ),
+                children: Vec::new(),
+                payload: clip_nocas_bytes.clone(),
+            },
+        );
+    }
+    let req3b = submit_job(&scope_a, "sub-a");
+    runtime.submit(req3b.clone()).await.unwrap();
+    let snap3b = tokio::time::timeout(
+        wait,
+        runtime
+            .start(&req3b.key, plugin_handle.clone(), Vec::new())
+            .await
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(snap3b.state, JobState::Completed);
+    assert_eq!(
+        read_calls.load(Ordering::SeqCst),
+        3,
+        "unready item missing CAS at import must trigger real media download"
+    );
+    let proj3b = jobs.pending_projections(&req3b.key, "", 16).await.unwrap();
+    assert_eq!(proj3b.len(), 1);
+    jobs.mark_projected(&req3b.key, &proj3b[0].key)
+        .await
+        .unwrap();
+    jobs.compact_completed(&req3b.key).await.unwrap();
+
+    // Scenario 4: Cross-account isolation — Account B requests the EXACT same `media:clip-1` + `pin-v2`
+    // that is ALREADY Ready under Account A; Account B must NEVER reuse Account A's version pin!
+    {
+        let mut st = provider_state.lock().unwrap();
+        st.nodes.insert(
+            "sub-b".into(),
+            MockTargetNode {
+                target: dir_target("sub-b", "Creator B Feed", "feed-b-v1"),
+                children: vec!["media:clip-1".into()],
+                payload: Vec::new(),
+            },
+        );
+    }
+    let req4 = submit_job(&scope_b, "sub-b");
+    runtime.submit(req4.clone()).await.unwrap();
+    let snap4 = tokio::time::timeout(
+        wait,
+        runtime
+            .start(&req4.key, plugin_handle.clone(), Vec::new())
+            .await
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(snap4.state, JobState::Completed);
+    assert_eq!(
+        read_calls.load(Ordering::SeqCst),
+        4,
+        "Account B must NEVER reuse Account A's version pin"
+    );
+    let proj4 = jobs.pending_projections(&req4.key, "", 16).await.unwrap();
+    assert_eq!(proj4.len(), 1);
+    let rec4 = proj4[0].publication.as_ref().unwrap();
+    assert_eq!(rec4.effect, PublicationEffect::Created);
+    assert_ne!(
+        rec4.object.item_id, file_clip1_uuid,
+        "Account B must materialize its own isolated File item"
+    );
+    assert_eq!(rec4.object.reference.publication_scope, scope_b);
+    jobs.mark_projected(&req4.key, &proj4[0].key).await.unwrap();
+    jobs.compact_completed(&req4.key).await.unwrap();
+
+    // Verify full `weft-ingest` offline integrity check passes after all 4 scenarios!
+    weft_ingest::offline::check(store.connection(), Some(&node_id))
+        .await
+        .expect("weft-ingest offline integrity check must pass");
+
+    runtime.close().await.unwrap();
+    host.close().await.unwrap();
+    server_stop.cancel();
+    server_task.await.unwrap();
+    managed_files.close().await.unwrap();
+    drop(runtime);
+    drop(managed_files);
+    drop(plugin_handle);
+    Arc::try_unwrap(store)
+        .ok()
+        .expect("store drained")
+        .close()
+        .await
+        .unwrap();
 }

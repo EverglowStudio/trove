@@ -1,6 +1,6 @@
 //! Low-cardinality atomic progress heartbeat emitter, OS CLOCK_MONOTONIC timing,
 //! strict allowlist cursor sanitization, output path collision guards, and background liveness ticking.
-use super::{bundle::BoxError, importer::sample_rss_kib};
+use super::{bundle::BoxError, importer::sample_rss_kib, snapshot::sea_select_to_rusqlite};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -220,6 +220,33 @@ pub fn sqlite_wal_bytes(db_path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// Best-effort read-only probe counting `weft_mount_derived` rows currently in `phase = 'retiring'`.
+/// Returns `None` if the database or table does not exist yet or is momentarily busy.
+pub fn sqlite_retiring_generations(db_path: &Path) -> Option<usize> {
+    use sea_orm::sea_query::{Alias, Expr, ExprTrait, Query};
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(20));
+    let query = Query::select()
+        .expr(Expr::cust("COUNT(*)"))
+        .from(Alias::new("weft_mount_derived"))
+        .and_where(Expr::col(Alias::new("phase")).eq("retiring"))
+        .to_owned();
+    let (sql, params) = sea_select_to_rusqlite(&query).ok()?;
+    let refs: Vec<&dyn rusqlite::ToSql> =
+        params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+    let count: i64 = conn
+        .query_row(&sql, refs.as_slice(), |row| row.get(0))
+        .ok()?;
+    usize::try_from(count).ok()
+}
+
 fn is_sensitive_word(word: &str) -> bool {
     let lower = word.to_ascii_lowercase();
     const SENSITIVE_SUBSTRINGS: &[&str] = &[
@@ -403,13 +430,15 @@ struct EmitterState {
     #[cfg(any(target_os = "macos", test))]
     peak_wal_bytes: Option<u64>,
     #[cfg(any(target_os = "macos", test))]
+    peak_retiring_generations: usize,
+    #[cfg(any(target_os = "macos", test))]
     rss_samples: usize,
     #[cfg(test)]
     emitted_count: u64,
 }
 
 impl EmitterState {
-    fn record_samples(&mut self, rss: Option<u64>, wal: Option<u64>) {
+    fn record_samples(&mut self, rss: Option<u64>, wal: Option<u64>, retiring: Option<usize>) {
         if let Some(r) = rss {
             #[cfg(any(target_os = "macos", test))]
             {
@@ -421,8 +450,12 @@ impl EmitterState {
         if let Some(w) = wal {
             self.peak_wal_bytes = Some(self.peak_wal_bytes.map_or(w, |prev| prev.max(w)));
         }
+        #[cfg(any(target_os = "macos", test))]
+        if let Some(ret) = retiring {
+            self.peak_retiring_generations = self.peak_retiring_generations.max(ret);
+        }
         #[cfg(not(any(target_os = "macos", test)))]
-        let _ = wal;
+        let _ = (wal, retiring);
     }
 }
 
@@ -481,6 +514,8 @@ impl ProgressEmitter {
                 #[cfg(any(target_os = "macos", test))]
                 peak_wal_bytes: None,
                 #[cfg(any(target_os = "macos", test))]
+                peak_retiring_generations: 0,
+                #[cfg(any(target_os = "macos", test))]
                 rss_samples: 0,
                 #[cfg(test)]
                 emitted_count: 0,
@@ -496,13 +531,21 @@ impl ProgressEmitter {
         }
     }
 
-    /// Sample RSS and WAL without forcing a progress file write.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn record_retiring_generations(&self, count: usize) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.peak_retiring_generations = guard.peak_retiring_generations.max(count);
+        }
+    }
+
+    /// Sample RSS, WAL, and retiring generations without forcing a progress file write.
     pub fn sample_resources(&self) {
         let wal_db = self.inner.lock().ok().and_then(|g| g.wal_watch_db.clone());
         let rss = sample_rss_kib();
         let wal = wal_db.as_deref().map(sqlite_wal_bytes);
+        let retiring = wal_db.as_deref().and_then(sqlite_retiring_generations);
         if let Ok(mut guard) = self.inner.lock() {
-            guard.record_samples(rss, wal);
+            guard.record_samples(rss, wal, retiring);
         }
     }
 
@@ -554,12 +597,13 @@ impl ProgressEmitter {
         let wal_db = self.inner.lock().ok().and_then(|g| g.wal_watch_db.clone());
         let rss_kib = sample_rss_kib();
         let wal_bytes = wal_db.as_deref().map(sqlite_wal_bytes);
+        let retiring = wal_db.as_deref().and_then(sqlite_retiring_generations);
 
         let (path, snapshot) = {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
             };
-            guard.record_samples(rss_kib, wal_bytes);
+            guard.record_samples(rss_kib, wal_bytes, retiring);
             let monotonic_ms = monotonic_clock_ms().max(guard.last_monotonic_ms);
             guard.last_monotonic_ms = monotonic_ms;
             guard.last_emitted_at = Some(Instant::now());
@@ -651,6 +695,7 @@ impl ProgressEmitter {
         let wal_db = self.inner.lock().ok().and_then(|g| g.wal_watch_db.clone());
         let rss_kib = sample_rss_kib();
         let wal_bytes = wal_db.as_deref().map(sqlite_wal_bytes);
+        let retiring = wal_db.as_deref().and_then(sqlite_retiring_generations);
 
         let (path, snapshot) = {
             let Ok(mut guard) = self.inner.lock() else {
@@ -680,7 +725,7 @@ impl ProgressEmitter {
             } else {
                 (items_done, pages_done, clean_cursor)
             };
-            guard.record_samples(rss_kib, wal_bytes);
+            guard.record_samples(rss_kib, wal_bytes, retiring);
             let monotonic_ms = monotonic_clock_ms().max(guard.last_monotonic_ms);
             guard.last_monotonic_ms = monotonic_ms;
             guard.last_emitted_at = Some(Instant::now());
@@ -721,8 +766,21 @@ impl ProgressEmitter {
     }
 
     #[cfg(any(target_os = "macos", test))]
+    pub fn peak_rss_bytes(&self) -> Option<u64> {
+        self.peak_rss_kib().map(|kib| kib.saturating_mul(1024))
+    }
+
+    #[cfg(any(target_os = "macos", test))]
     pub fn peak_wal_bytes(&self) -> Option<u64> {
         self.inner.lock().ok().and_then(|g| g.peak_wal_bytes)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn peak_retiring_generations(&self) -> usize {
+        self.inner
+            .lock()
+            .ok()
+            .map_or(0, |g| g.peak_retiring_generations)
     }
 
     #[cfg(any(target_os = "macos", test))]

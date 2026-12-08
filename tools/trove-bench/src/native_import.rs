@@ -22,6 +22,8 @@ mod scale_gate;
 mod snapshot;
 #[path = "native_import/state.rs"]
 mod state;
+#[path = "native_import/version_pins.rs"]
+mod version_pins;
 #[path = "native_import/views.rs"]
 mod views;
 

@@ -4257,7 +4257,6 @@ name = "trove-bench"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "bytes",
  "clap",
  "futures",
  "nix",
@@ -4268,13 +4267,9 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
  "trove-core",
  "trove-host",
  "trove-management",
- "unicode-normalization",
  "url",
  "uuid",
  "web-time",
@@ -4286,6 +4281,7 @@ dependencies = [
  "weft-mount-bridge",
  "weft-mount-catalog",
  "weft-plugin-host",
+ "weft-plugin-sdk",
  "weft-storage",
 ]
 

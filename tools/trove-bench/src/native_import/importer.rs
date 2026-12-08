@@ -10,6 +10,7 @@ use super::{
     },
     snapshot::is_valid_cas_hash,
     state::{ImportState, ResumeFingerprint, TRANSFORM_VERSION},
+    version_pins::{build_scope_context, register_offline_version_pins},
     views::{SavedDailyView, save_daily_views},
 };
 use clap::{ArgAction, Args};
@@ -205,6 +206,7 @@ pub struct PhaseTimingsMs {
     pub source_locations_ms: f64,
     pub edges_ms: f64,
     pub cas_and_ready_ms: f64,
+    pub version_pins_ms: f64,
     pub views_ms: f64,
     pub search_rebuild_ms: f64,
     pub total_ms: f64,
@@ -221,6 +223,13 @@ pub struct ImportReport {
     pub unmapped_creators: Vec<UnmappedCreator>,
     pub unclassified_relations: Vec<UnclassifiedRelation>,
     pub cas: CasStats,
+    pub version_pin_input: usize,
+    pub version_pin_pinned: usize,
+    pub version_pin_mappable: usize,
+    pub version_pin_ready: usize,
+    pub version_pin_inserted: usize,
+    pub version_pin_already_present: usize,
+    pub version_pin_conflicts: usize,
     pub views: Vec<SavedDailyView>,
     pub timings: PhaseTimingsMs,
     pub peak_rss_kib: Option<u64>,
@@ -2169,6 +2178,10 @@ fn prepare_file_and_representation(
     validate_public_properties(&file_props)?;
 
     // Keep `trove:file` item type tag on File items; NEVER emit Work -> File relation edges.
+    // Match `weft-ingest`'s platform `ItemFile.media_type` ("application/octet-stream") so
+    // offline version-pinned Files stay byte-for-byte compatible with same-version re-downloads
+    // when local Ready state is cleared (Trove semantic MIME lives in `MediaFacts.mime` on the
+    // Artifact and `trove:represents` edge).
     let create_file = ItemMutation::Create {
         temp_id: file_temp,
         kind: ItemContentKind::File,
@@ -2178,7 +2191,7 @@ fn prepare_file_and_representation(
         file: Some(ItemFile {
             hash: blake3_hex.clone(),
             size,
-            media_type: media_mime.clone(),
+            media_type: "application/octet-stream".into(),
         }),
     };
 
@@ -2750,6 +2763,13 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
             unmapped_creators: Vec::new(),
             unclassified_relations: Vec::new(),
             cas: CasStats::default(),
+            version_pin_input: 0,
+            version_pin_pinned: 0,
+            version_pin_mappable: 0,
+            version_pin_ready: 0,
+            version_pin_inserted: 0,
+            version_pin_already_present: 0,
+            version_pin_conflicts: 0,
             views,
             timings,
             peak_rss_kib: progress.peak_rss_kib().or_else(sample_rss_kib),
@@ -3054,15 +3074,18 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     .await?;
     timings.edges_ms = elapsed_ms(phase_start);
 
-    // Optional ingest_ledger audit count.
-    counts.ingest_ledger_rows = bundle.ingest_ledger().await?.len();
+    // Read ingest_ledger rows before closing bundle; verified registration runs
+    // after CAS Ready facts commit and Owner closes cleanly.
+    let ledger_rows = bundle.ingest_ledger().await?;
+    counts.ingest_ledger_rows = ledger_rows.len();
 
     // CAS adoption and Ready registration.
     let cas_start = Instant::now();
+    let target_space = library.space();
     let cas = if let Some(cas_target) = args.cas_target_root.as_deref() {
         Box::pin(adopt_and_register_cas(
             &owner,
-            &library.space(),
+            &target_space,
             cas_target,
             &args.cas_source_roots,
             args.register_ready,
@@ -3105,19 +3128,58 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     }
     timings.search_rebuild_ms = elapsed_ms(search_start);
 
+    let resolved_artifact_scopes: BTreeMap<i64, (String, String, AccountScope)> =
+        resolved_artifacts
+            .iter()
+            .map(|(&aid, resolved)| {
+                (
+                    aid,
+                    (
+                        resolved.binding.slug.clone(),
+                        resolved.binding.publication_provider.clone(),
+                        resolved.scope.clone(),
+                    ),
+                )
+            })
+            .collect();
+    let pin_scope_ctx = build_scope_context(
+        &files,
+        &artifact_by_id,
+        &resolved_artifact_scopes,
+        &edges,
+        &locations,
+        &author_scopes,
+        &state,
+    );
+
     apply.record_rss();
     let batches_applied = apply.batches_applied;
     let items_applied = apply.items_applied;
     let wal_checkpoints = apply.wal_checkpoints;
-    let peak_rss_kib = match (apply.peak_rss_kib, progress.peak_rss_kib()) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
-    };
+    let apply_peak_rss = apply.peak_rss_kib;
     apply.close().await;
 
     state.close().await?;
     bundle.close().await?;
     owner.close().await?;
+
+    // Verified offline version-pin ledger registration into `weft-ingest`.
+    let pins_start = Instant::now();
+    let version_pins = Box::pin(register_offline_version_pins(
+        &target_url,
+        &target_space,
+        args.cas_target_root.as_deref(),
+        &ledger_rows,
+        &pin_scope_ctx,
+        &progress,
+    ))
+    .await?;
+    timings.version_pins_ms = elapsed_ms(pins_start);
+
+    let peak_rss_kib = match (apply_peak_rss, progress.peak_rss_kib()) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
 
     drop(_liveness);
     progress.emit_transition(
@@ -3139,6 +3201,13 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
         unmapped_creators,
         unclassified_relations,
         cas,
+        version_pin_input: version_pins.input,
+        version_pin_pinned: version_pins.pinned,
+        version_pin_mappable: version_pins.mappable,
+        version_pin_ready: version_pins.ready,
+        version_pin_inserted: version_pins.inserted,
+        version_pin_already_present: version_pins.already_present,
+        version_pin_conflicts: version_pins.conflicts,
         views,
         timings,
         peak_rss_kib,

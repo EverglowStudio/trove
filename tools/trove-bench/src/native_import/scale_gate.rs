@@ -7,10 +7,14 @@
 //!   written atomically to `gate_verdict.json`.
 use super::{
     bench::{
-        build_live_batch_for_provider, build_live_batch_mutations, compile_into_catalog,
-        current_binding, current_uid_gid, elapsed_ms, find_file_in_subtree,
+        ColdListReport, ExtEnrichmentBench, FskitHotStats, RSS_BUDGET_BYTES, RuleHotSwapBench,
+        WAL_BUDGET_BYTES, apply_any_refresh_timed, build_live_batch_for_provider,
+        build_live_batch_mutations, cold_first_page_directory, compile_into_catalog,
+        count_retiring_generations, current_uid_gid, elapsed_ms, find_file_in_subtree,
         find_live_entry_in_native, install_generation, list_all_children, load_all_five_views,
-        parse_view_path, summarize_latencies, walk_materialized_tree,
+        measure_fskit_hot_stats, parse_ext_batch_size, parse_view_path, plan_refresh_only,
+        run_pure_metadata_slow_batch, run_rule_hot_switch_suite, scope_label, summarize_latencies,
+        walk_materialized_tree,
     },
     bundle::BoxError,
     importer::{sample_rss_kib, sqlite_rwc_url},
@@ -32,7 +36,6 @@ use sea_orm::sea_query::{Alias, Expr, ExprTrait, Order, Query};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -47,19 +50,16 @@ use trove_core::library::{
         PUBLIC_IDENTITY_TYPE, ROLE_PROPERTY, Record, SOURCE_LOCATION_TYPE, SOURCE_PROPERTY,
         WORK_ARTIFACT_RELATION, WORK_TYPE,
         facts::{
-            EXT_PROPERTY, FactOrigin, Facts, IS_PREFERRED, MediaFacts, MediaKind, MediaRole,
-            PresentationFacts, RATING100, SOURCE_DIR_COMPONENTS, SOURCE_KEY, SOURCE_PARENT_DIR,
-            SOURCE_PROVIDER, SOURCE_REL_PATH, SOURCE_ROOT_ID, SUMMARY_PROPERTY, SourceFacts,
-            TimeFact, TimeField, TimeInput, TimePrecision, TimeValue, VARIANT_KEY, ZoneOrigin,
-            fact_properties,
+            EXT_PROPERTY, FactOrigin, Facts, IS_PREFERRED, MEDIA_KIND, MediaFacts, MediaKind,
+            MediaRole, PresentationFacts, RATING100, SOURCE_DIR_COMPONENTS, SOURCE_KEY,
+            SOURCE_PARENT_DIR, SOURCE_PROVIDER, SOURCE_REL_PATH, SOURCE_ROOT_ID, SUMMARY_PROPERTY,
+            SourceFacts, TimeFact, TimeField, TimeInput, TimePrecision, TimeValue, VARIANT_KEY,
+            ZoneOrigin, fact_properties,
         },
         normalize::{source_directory_components, source_parent_dir},
         record_mutation, work_body_mutation,
     },
-    views::{
-        DateSourceLabel, NativeViewLayout, ProviderViewSpec, ViewCompiler, ViewLookupRequest,
-        ViewPageRequest, ViewPlan, ViewTarget, read::ViewReadState,
-    },
+    views::{NativeViewLayout, Operation, ProviderViewSpec, ViewPlan, read::ViewReadState},
 };
 use trove_host::mount::{
     CacheLimits, WritebackLimits,
@@ -68,21 +68,24 @@ use trove_host::mount::{
 use web_time::Instant;
 use weft_core::{
     client::Client,
-    files::FileStore,
     items::{
-        DIRECTORY_TYPE, DateCountMode, EditItemBody, ItemBodyKey, ItemSelection,
-        ItemSelectionCountRequest, ItemSelectionExplainRequest, ItemSelectionScope, ItemSpaceKey,
+        DIRECTORY_TYPE, DateCountMode, DateGroupKey, DateMemberFilter, DateQuery, DateRelationStep,
+        DateSourceSelector, DateUnitSelector, EditItemBody, ItemBodyKey, ItemGroupRequest,
+        ItemGroupSelector, ItemPredicate, ItemRelationDirection, ItemSelection,
+        ItemSelectionCountRequest, ItemSelectionExplainRequest, ItemSelectionMemberRequest,
+        ItemSelectionScope, ItemSpaceKey,
     },
     service::Owner,
 };
 use weft_file_host::mount::MountOptions;
 use weft_mount_bridge::FileSystemType;
-use weft_mount_catalog::{
-    CatalogError, CatalogStore, DerivedBinding, DerivedInputVersion, DerivedMount,
-    DerivedNamespace, DerivedPhase, DerivedRefresh, DerivedReuse, Entry, EntryKind, MountConfig,
-    OccurrenceId,
-};
+use weft_mount_catalog::{CatalogStore, DerivedMount, EntryKind, MountConfig, OccurrenceId};
 use weft_storage::Store;
+
+/// Default enforcement toggle for W3 refresh localization assertions (`imported-file` Unchanged
+/// on non-`local` batches and `_objects` non-Full). Flip to `true` in a 1-line commit right after
+/// `trove-core` + `trove-host` W3 localization lands.
+pub const DEFAULT_ENFORCE_W3_REFRESH: bool = false;
 
 pub const REQUIRED_FIVE_VIEWS: [&str; 5] =
     ["date-type", "native", "rated", "imported-file", "_objects"];
@@ -116,9 +119,13 @@ pub struct ScaleGateFastArgs {
     /// Deterministic PRNG seed for the skewed synthetic fixture.
     #[arg(long, default_value_t = 2026_1207)]
     pub seed: u64,
-    /// Enforce non-Full refresh scope on `_objects` for ordinary writes (defaults to false).
+    /// Enforce non-Full refresh scope on `_objects` (and `imported-file` Unchanged on non-`local` writes).
     #[arg(long)]
     pub enforce_objects_local: bool,
+    /// Enforce W3 refresh localization assertions (`imported-file` Unchanged on non-`local` writes
+    /// and `_objects` non-Full). Defaults to `DEFAULT_ENFORCE_W3_REFRESH`.
+    #[arg(long)]
+    pub enforce_w3_refresh: bool,
     /// Optional output path for the structured JSON report.
     #[arg(long, value_name = "PATH")]
     pub json_report: Option<PathBuf>,
@@ -141,22 +148,23 @@ pub struct ScaleGateFullArgs {
     /// Target workspace ID (auto-discovered from baseline snapshot when omitted).
     #[arg(long, value_name = "ID")]
     pub space_id: Option<String>,
-    /// Optional mounted FSKit volume directory used to measure live mount lookup/getattr P99.
+    /// Optional mounted FSKit volume directory used to measure live mount `stat`/`readdir` P99.
     /// When omitted, `mount_hot_lookup_p99_ms` is reported as unmeasured (failed unless waived)
     /// while offline `CatalogStore` diagnostics are recorded separately.
-    #[arg(long, value_name = "DIR")]
-    pub mount_point: Option<PathBuf>,
-    /// Explicit flat directory path to cold-list (e.g. `date-type/2026-11-07/video`).
-    #[arg(long, value_name = "PATH")]
-    pub flat_dir: Option<String>,
-    /// Repeatable explicit nested directory paths for cold first-page timing (at least 2 required
-    /// for §6.6 compliance, e.g. `date-type/2026-09-01/other` and `native/<provider>/<creator>`).
+    #[arg(long = "mount-path", alias = "mount-point", value_name = "DIR")]
+    pub mount_path: Option<PathBuf>,
+    /// Explicit wide flat directory path for cold first-page timing (auto-detects
+    /// `date-type/2026-11-07/video` when present, falling back to widest flat dir).
+    #[arg(long = "wide-flat-dir", alias = "flat-dir", value_name = "PATH")]
+    pub wide_flat_dir: Option<String>,
+    /// Repeatable explicit nested directory paths for cold first-page (`limit=128`) timing
+    /// (at least 2 required for §6.6 compliance, e.g. `date-type/2026-09-01/other` and `native/<provider>/<creator>`).
     #[arg(long = "nested-dir", value_name = "PATH", action = ArgAction::Append)]
     pub nested_dirs: Vec<String>,
     /// Synthetic batch size for live incremental refresh (1..=180).
     #[arg(long, default_value_t = 12, value_parser = parse_live_batch_size)]
     pub live_batch_size: usize,
-    /// Target work batch size for pure metadata ext/summary enrichment (1..=100).
+    /// Target work batch size for pure metadata ext/summary enrichment (1..=100, default 100).
     #[arg(long, default_value_t = 100, value_parser = parse_ext_batch_size)]
     pub ext_batch_size: usize,
     /// Number of hot lookup/getattr samples distributed across all 5 views.
@@ -179,15 +187,6 @@ fn parse_live_batch_size(raw: &str) -> Result<usize, String> {
         Ok(n)
     } else {
         Err("live_batch_size must be in 1..=180".into())
-    }
-}
-
-fn parse_ext_batch_size(raw: &str) -> Result<usize, String> {
-    let n: usize = raw.parse().map_err(|_| "expected integer 1..=100")?;
-    if (1..=100).contains(&n) {
-        Ok(n)
-    } else {
-        Err("ext_batch_size must be in 1..=100".into())
     }
 }
 
@@ -250,7 +249,9 @@ pub struct ScaleGateFastReport {
     pub gate_exec_ms: f64,
     pub total_ms: f64,
     pub enforce_objects_local: bool,
+    pub enforce_w3_refresh: bool,
     pub observed_objects_scope: String,
+    pub observed_imported_file_scope: String,
     pub sql_explain_checks: Vec<SqlExplainCheck>,
     pub refresh_decision_checks: Vec<RefreshDecisionCheck>,
     pub passed: bool,
@@ -280,6 +281,22 @@ pub struct GateMetricVerdict {
     pub run_id: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct GateVerdictDetails {
+    pub catalog_store_p99_ms: Option<f64>,
+    pub catalog_hot_lookup_p99_ms: Option<f64>,
+    pub catalog_hot_getattr_p99_ms: Option<f64>,
+    pub fskit_p99_ms: Option<f64>,
+    pub fskit_hot: Option<FskitHotStats>,
+    pub cold_flat_dir: Option<ColdListReport>,
+    pub cold_nested_dirs: Vec<ColdListReport>,
+    pub pure_metadata_batch: Option<ExtEnrichmentBench>,
+    pub rule_hot_switch: Option<RuleHotSwapBench>,
+    pub peak_rss_bytes: Option<u64>,
+    pub peak_wal_bytes: u64,
+    pub peak_retiring_generations: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GateVerdictReport {
     pub schema_version: u32,
@@ -293,11 +310,21 @@ pub struct GateVerdictReport {
     pub view_reports: Vec<ViewMaterializeSummary>,
     pub observed_live_refresh_scopes: BTreeMap<String, String>,
     pub observed_ext_enrichment_scopes: BTreeMap<String, String>,
+    pub catalog_store_p99_ms: Option<f64>,
     pub catalog_hot_lookup_p99_ms: Option<f64>,
     pub catalog_hot_getattr_p99_ms: Option<f64>,
+    pub fskit_p99_ms: Option<f64>,
+    pub fskit_hot: Option<FskitHotStats>,
+    pub cold_flat_dir: Option<ColdListReport>,
+    pub cold_nested_dirs: Vec<ColdListReport>,
+    pub pure_metadata_batch: Option<ExtEnrichmentBench>,
+    pub rule_hot_switch: Option<RuleHotSwapBench>,
     pub metrics: Vec<GateMetricVerdict>,
+    pub peak_rss_bytes: Option<u64>,
     pub peak_rss_mib: Option<f64>,
+    pub peak_wal_bytes: u64,
     pub peak_wal_mib: f64,
+    pub peak_retiring_generations: usize,
     pub max_retiring_generations: usize,
     pub all_required_present: bool,
     pub passed: bool,
@@ -326,14 +353,6 @@ impl SplitMix64 {
 
     fn next_usize(&mut self, bound: usize) -> usize {
         (self.next_u64() as usize) % bound.max(1)
-    }
-}
-
-fn scope_label(decision: &DerivedRefresh) -> &'static str {
-    match decision {
-        DerivedRefresh::Unchanged(_) => "Unchanged",
-        DerivedRefresh::Partial { .. } => "Partial",
-        DerivedRefresh::Full(_) => "Full",
     }
 }
 
@@ -385,6 +404,63 @@ pub(super) fn detect_forbidden_plan_patterns(
     hits
 }
 
+/// Strict plan check for multi-CTE `Store::item_selection_explain` queries:
+/// allows `SCAN` only on materialized/co-routine CTEs and their known tiny in-memory SQL
+/// aliases (`p`, `r`, `pp`, `u`, `du`, `d`, `gp`, `gc`, `g`, `missing_unit`, `known`, `(subquery-*)`),
+/// while rejecting any full scan of physical `weft_*` tables or table aliases (`i`, `re`, `rt`, `ft`, `fp`, `dt`, `v`, `seek_*`, `w_*`, `candidate`).
+fn detect_forbidden_cte_selection_patterns(plan_lines: &[String]) -> Vec<String> {
+    const ALLOWED_CTE_ALIASES: &[&str] = &[
+        "P",
+        "R",
+        "PP",
+        "U",
+        "DU",
+        "D",
+        "GP",
+        "GC",
+        "G",
+        "MISSING_UNIT",
+        "KNOWN",
+    ];
+    let mut materialized_ctes = BTreeSet::new();
+    for line in plan_lines {
+        let upper = line.trim().to_ascii_uppercase();
+        if let Some(rest) = upper
+            .strip_prefix("MATERIALIZE ")
+            .or_else(|| upper.strip_prefix("CO-ROUTINE "))
+            && let Some(name) = rest.split_whitespace().next()
+        {
+            materialized_ctes.insert(name.trim_matches('"').to_owned());
+        }
+    }
+
+    let mut hits = Vec::new();
+    for line in plan_lines {
+        let upper = line.trim().to_ascii_uppercase();
+        if upper.contains("USE TEMP B-TREE")
+            && upper != "USE TEMP B-TREE FOR ORDER BY"
+            && upper != "USE TEMP B-TREE FOR DISTINCT"
+        {
+            hits.push(format!("unexpected_temp_btree: {line}"));
+        }
+        let normalized = upper.trim_start_matches(['|', '`', '-', ' ', '\t']).trim();
+        if let Some(rest) = normalized.strip_prefix("SCAN ") {
+            let mut words = rest.split_whitespace();
+            let first = words.next().unwrap_or("");
+            let second = words.next().unwrap_or("");
+            let is_constant_row = first == "CONSTANT" && second == "ROW";
+            let is_subquery = first == "SUBQUERY" || first.starts_with("(SUBQUERY-");
+            let target = if first == "TABLE" { second } else { first }.trim_matches('"');
+            let is_materialized_cte = !target.is_empty() && materialized_ctes.contains(target);
+            let is_known_cte_alias = ALLOWED_CTE_ALIASES.contains(&target);
+            if !is_constant_row && !is_subquery && !is_materialized_cte && !is_known_cte_alias {
+                hits.push(format!("unexpected_full_scan: {line}"));
+            }
+        }
+    }
+    hits
+}
+
 /// Pure deterministic §6.6 gate verdict evaluator (tested directly for missing metrics,
 /// threshold failures, and explicit waivers).
 #[allow(clippy::too_many_arguments)]
@@ -396,13 +472,9 @@ pub(super) fn evaluate_gate_verdict(
     view_reports: Vec<ViewMaterializeSummary>,
     observed_live_refresh_scopes: BTreeMap<String, String>,
     observed_ext_enrichment_scopes: BTreeMap<String, String>,
-    catalog_hot_lookup_p99_ms: Option<f64>,
-    catalog_hot_getattr_p99_ms: Option<f64>,
+    details: GateVerdictDetails,
     mut metrics: Vec<GateMetricVerdict>,
     waives: &BTreeMap<String, String>,
-    peak_rss_mib: Option<f64>,
-    peak_wal_mib: f64,
-    max_retiring_generations: usize,
     total_ms: f64,
 ) -> GateVerdictReport {
     for metric in &mut metrics {
@@ -438,9 +510,13 @@ pub(super) fn evaluate_gate_verdict(
         }
     }
 
+    let peak_rss_mib = details
+        .peak_rss_bytes
+        .map(|bytes| bytes as f64 / (1024.0 * 1024.0));
+    let peak_wal_mib = details.peak_wal_bytes as f64 / (1024.0 * 1024.0);
     let passed = all_required_present && failed_metrics.is_empty();
     GateVerdictReport {
-        schema_version: 1,
+        schema_version: 2,
         run_id,
         baseline_workspace_id: baseline.workspace_id.clone(),
         baseline_epoch: baseline.epoch.clone(),
@@ -451,12 +527,22 @@ pub(super) fn evaluate_gate_verdict(
         view_reports,
         observed_live_refresh_scopes,
         observed_ext_enrichment_scopes,
-        catalog_hot_lookup_p99_ms,
-        catalog_hot_getattr_p99_ms,
+        catalog_store_p99_ms: details.catalog_store_p99_ms,
+        catalog_hot_lookup_p99_ms: details.catalog_hot_lookup_p99_ms,
+        catalog_hot_getattr_p99_ms: details.catalog_hot_getattr_p99_ms,
+        fskit_p99_ms: details.fskit_p99_ms,
+        fskit_hot: details.fskit_hot,
+        cold_flat_dir: details.cold_flat_dir,
+        cold_nested_dirs: details.cold_nested_dirs,
+        pure_metadata_batch: details.pure_metadata_batch,
+        rule_hot_switch: details.rule_hot_switch,
         metrics,
+        peak_rss_bytes: details.peak_rss_bytes,
         peak_rss_mib,
+        peak_wal_bytes: details.peak_wal_bytes,
         peak_wal_mib,
-        max_retiring_generations,
+        peak_retiring_generations: details.peak_retiring_generations,
+        max_retiring_generations: details.peak_retiring_generations,
         all_required_present,
         passed,
         failed_metrics,
@@ -960,6 +1046,7 @@ struct FastExplainContext<'a> {
     sample_child_inode: i64,
     sample_child_name: &'a str,
     sample_ext_key: &'a str,
+    date_type_plan: &'a ViewPlan,
 }
 
 async fn run_fast_sql_explain_checks(
@@ -1255,6 +1342,143 @@ async fn run_fast_sql_explain_checks(
         forbidden_hits: sel_hits,
     });
 
+    // 11–13. Commit `f6b101c2` calendar/date-type & native creator-group query plan checks via
+    // production `Store::item_selection_explain`.
+    let date_query = DateQuery {
+        query: ctx.date_type_plan.matching.query.clone(),
+        unit: DateUnitSelector::Identity,
+        fields: ctx.date_type_plan.definition.dates.fields.clone(),
+        reduce: ctx.date_type_plan.definition.dates.reduce,
+        constraints: Vec::new(),
+        group_tz: ctx.date_type_plan.definition.dates.group_tz.clone(),
+        generation: ctx.date_type_plan.generation.plan.clone(),
+    };
+    let hot_day_filter = DateMemberFilter::Group {
+        key: DateGroupKey::Day {
+            year: 2026,
+            month: 12,
+            day: 3,
+        },
+    };
+    let dated_scope = ItemSelectionScope {
+        selection: ItemSelection::Dated {
+            selection: date_query,
+            filter: hot_day_filter,
+        },
+        groups: Vec::new(),
+        unit_predicate: ItemPredicate::default(),
+        generation: ctx.date_type_plan.generation.plan.clone(),
+    };
+
+    let f6b_selection_specs: [(&str, ItemSelectionExplainRequest, &[&str]); 3] = [
+        (
+            "item_selection_date_type_day_members",
+            ItemSelectionExplainRequest::Members {
+                request: ItemSelectionMemberRequest {
+                    scope: dated_scope.clone(),
+                    order: Vec::new(),
+                    after: String::new(),
+                    limit: 64,
+                },
+            },
+            &[
+                "weft_item_eav_date_order",
+                "weft_item_parents",
+                "weft_item_visible",
+            ],
+        ),
+        (
+            "item_selection_date_type_media_kind_groups",
+            ItemSelectionExplainRequest::Groups {
+                request: ItemGroupRequest {
+                    scope: dated_scope,
+                    selector: ItemGroupSelector::Property {
+                        source: DateSourceSelector::Unit,
+                        path: vec![MEDIA_KIND.into()],
+                    },
+                    direction: ItemSortDirection::Asc,
+                    after: String::new(),
+                    limit: 64,
+                },
+            },
+            &[
+                "weft_item_eav_date_order",
+                "weft_item_eav_int_address",
+                "weft_item_visible",
+            ],
+        ),
+        (
+            "item_selection_native_creator_groups",
+            ItemSelectionExplainRequest::Groups {
+                request: ItemGroupRequest {
+                    scope: ItemSelectionScope {
+                        selection: ItemSelection::Query {
+                            query: ItemQuery {
+                                scope: ItemQueryScope::All,
+                                predicate: ItemFilter {
+                                    types: vec![WORK_TYPE.into()],
+                                    properties: vec![ItemPropertyFilter {
+                                        path: vec![SOURCE_PROVIDER.into()],
+                                        operator: ItemPropertyOperator::Eq,
+                                        value: ItemScalar::String("provider-a".into()),
+                                    }],
+                                }
+                                .into(),
+                                order: Vec::new(),
+                            },
+                        },
+                        groups: Vec::new(),
+                        unit_predicate: ItemPredicate::default(),
+                        generation: "scale-gate-fast".into(),
+                    },
+                    selector: ItemGroupSelector::Target {
+                        steps: vec![DateRelationStep {
+                            relation: AUTHORED_RELATION.into(),
+                            direction: ItemRelationDirection::Incoming,
+                            edge_predicate: ItemFilter {
+                                types: Vec::new(),
+                                properties: vec![ItemPropertyFilter {
+                                    path: vec![ROLE_PROPERTY.into()],
+                                    operator: ItemPropertyOperator::Eq,
+                                    value: ItemScalar::String("creator".into()),
+                                }],
+                            }
+                            .into(),
+                            target_predicate: ItemPredicate::default(),
+                        }],
+                    },
+                    direction: ItemSortDirection::Asc,
+                    after: String::new(),
+                    limit: 64,
+                },
+            },
+            &[
+                "SEARCH candidate USING PRIMARY KEY",
+                "weft_item_parents",
+                "weft_item_visible",
+            ],
+        ),
+    ];
+
+    for (name, req, required_markers) in f6b_selection_specs {
+        let plan_lines = ctx.store.item_selection_explain(ctx.space, &req).await?;
+        let mut forbidden_hits = detect_forbidden_cte_selection_patterns(&plan_lines);
+        for marker in required_markers {
+            if !plan_lines.iter().any(|line| line.contains(marker)) {
+                forbidden_hits.push(format!(
+                    "missing expected indexed access {marker:?} in f6b101c2 selection explain plan: {plan_lines:?}"
+                ));
+            }
+        }
+        checks.push(SqlExplainCheck {
+            name: name.to_owned(),
+            passed: forbidden_hits.is_empty(),
+            required_index: Some(required_markers.join("+")),
+            plan_lines,
+            forbidden_hits,
+        });
+    }
+
     Ok(checks)
 }
 
@@ -1290,32 +1514,6 @@ fn current_gen_ordinal(db_path: &Path, mount_id: &str, boundary_id: &str) -> Res
     Ok(current_gen_seq_and_ordinal(db_path, mount_id, boundary_id)?.1)
 }
 
-async fn plan_refresh_only(
-    library: &Library,
-    catalog: &CatalogStore,
-    namespace: &Namespace,
-    mount_id: &str,
-    space: &ItemSpaceKey,
-    boundary_id: &str,
-    req: &DerivedMount,
-) -> Result<(DerivedRefresh, DerivedBinding), BoxError> {
-    let prev = current_binding(catalog, mount_id, boundary_id).await?;
-    let snap = namespace.pin(&req.plan, space).await?;
-    let decision = match snap.as_ref() {
-        Some(pinned) => Box::pin(pinned.reader.plan_refresh(&prev, &pinned.input)).await?,
-        None => {
-            let state = library.state().await?;
-            let target = DerivedInputVersion {
-                space: space.clone(),
-                version: (&state).into(),
-            };
-            Box::pin(namespace.plan_refresh(&prev, &target)).await?
-        }
-    };
-    drop(snap);
-    Ok((decision, prev))
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn apply_any_refresh(
     library: &Library,
@@ -1325,70 +1523,20 @@ async fn apply_any_refresh(
     space: &ItemSpaceKey,
     boundary_id: &str,
     req: &DerivedMount,
-    prev_root: Entry,
-) -> Result<(String, Option<usize>, Entry), BoxError> {
-    let prev = current_binding(catalog, mount_id, boundary_id).await?;
-    let snap = namespace.pin(&req.plan, space).await?;
-    let decision = match snap.as_ref() {
-        Some(pinned) => Box::pin(pinned.reader.plan_refresh(&prev, &pinned.input)).await?,
-        None => {
-            let state = library.state().await?;
-            let target = DerivedInputVersion {
-                space: space.clone(),
-                version: (&state).into(),
-            };
-            Box::pin(namespace.plan_refresh(&prev, &target)).await?
-        }
-    };
-    let label = scope_label(&decision).to_owned();
-    let (dirty_subtrees_len, next_root) = match decision {
-        DerivedRefresh::Unchanged(_) => (Some(0), prev_root),
-        DerivedRefresh::Partial {
-            plan,
-            dirty_directories,
-            dirty_subtrees,
-            root_append,
-        } => {
-            let n = dirty_subtrees.len();
-            let candidate = catalog
-                .begin_derived_using(mount_id, req, snap.as_ref())
-                .await?;
-            let next = Box::pin(catalog.complete_derived_using(
-                mount_id,
-                &candidate.binding,
-                &plan,
-                Some(DerivedReuse {
-                    previous: &prev,
-                    dirty_directories: &dirty_directories,
-                    dirty_subtrees: &dirty_subtrees,
-                    root_append: root_append.as_ref(),
-                }),
-                snap.as_ref(),
-            ))
-            .await?;
-            let installed =
-                Box::pin(install_generation(catalog, next, Some(prev_root.stamp()))).await?;
-            (Some(n), installed)
-        }
-        DerivedRefresh::Full(plan) => {
-            let candidate = catalog
-                .begin_derived_using(mount_id, req, snap.as_ref())
-                .await?;
-            let next = Box::pin(catalog.complete_derived_using(
-                mount_id,
-                &candidate.binding,
-                &plan,
-                None,
-                snap.as_ref(),
-            ))
-            .await?;
-            let installed =
-                Box::pin(install_generation(catalog, next, Some(prev_root.stamp()))).await?;
-            (None, installed)
-        }
-    };
-    drop(snap);
-    Ok((label, dirty_subtrees_len, next_root))
+    prev_root: weft_mount_catalog::Entry,
+) -> Result<(String, Option<usize>, weft_mount_catalog::Entry), BoxError> {
+    let (scope, _, _, dirty, next_root) = Box::pin(apply_any_refresh_timed(
+        library,
+        catalog,
+        namespace,
+        mount_id,
+        space,
+        boundary_id,
+        req,
+        prev_root,
+    ))
+    .await?;
+    Ok((scope, dirty, next_root))
 }
 
 pub async fn run(args: ScaleGateArgs) -> Result<serde_json::Value, BoxError> {
@@ -1589,14 +1737,104 @@ pub async fn run_fast(args: ScaleGateFastArgs) -> Result<ScaleGateFastReport, Bo
         sample_child_inode,
         sample_child_name: &sample_child_name,
         sample_ext_key: &sample_ext_key,
+        date_type_plan: &views.date_type,
     })
     .await?;
 
-    // Group (b): Rust production write-entry refresh-decision assertions.
+    // Group (b): Rust production write-entry refresh-decision & `f6b101c2` assertions.
     progress.emit_transition("refresh_decisions", None, 0, 0, Some("new_media_write"));
     let mut refresh_decision_checks = Vec::new();
+    let enforce_w3 =
+        DEFAULT_ENFORCE_W3_REFRESH || args.enforce_w3_refresh || args.enforce_objects_local;
 
-    // Write 1: Insert a new media Work+Artifact+File+Authored on new day 2026-12-06 under creator-hot.
+    // `f6b101c2` invariant: every registered provider branch + `local` in `native` is marked `independent: true`.
+    let (native_branch_total, native_branch_independent) =
+        match &views.native.definition.tree.operation {
+            Operation::Branch { branches, .. } => {
+                if let Some(reg) = branches.iter().find(|b| b.id == "registered")
+                    && let Operation::Branch {
+                        branches: provider_branches,
+                        ..
+                    } = &reg.next.operation
+                {
+                    let total = provider_branches.len();
+                    let indep = provider_branches.iter().filter(|b| b.independent).count();
+                    (total, indep)
+                } else {
+                    (0, 0)
+                }
+            }
+            _ => (0, 0),
+        };
+    let nv_ord_init = current_gen_ordinal(&db_path, &mount_id, &native_boundary)?;
+    refresh_decision_checks.push(RefreshDecisionCheck {
+        name: "f6b101c2_native_provider_branches_independent".into(),
+        view: "native".into(),
+        observed_scope: format!("{native_branch_independent}/{native_branch_total}"),
+        expected_scope: format!("{native_branch_total}/{native_branch_total}"),
+        dirty_subtrees: None,
+        generation_before: nv_ord_init,
+        generation_after: nv_ord_init,
+        exact_new_leaf_verified: None,
+        enforced: true,
+        passed: native_branch_total >= 3 && native_branch_independent == native_branch_total,
+        detail: "all disjoint provider branches + local in native preset must set independent=true"
+            .into(),
+    });
+
+    // Capture pre-Write-1 group mtimes & untouched sibling subtree identity for `f6b101c2`
+    // batched unit-prefix group mtime + independent provider branch CoW reuse verification.
+    let prov_a_before = catalog
+        .lookup(&mount_id, native_root.occurrence_id, "Provider A")
+        .await?;
+    let prov_a_creators_before =
+        list_all_children(&catalog, &mount_id, prov_a_before.occurrence_id).await?;
+    let creator_hot_before = prov_a_creators_before
+        .iter()
+        .find(|e| e.name == "creator-hot")
+        .ok_or("missing creator-hot in Provider A before Write 1")?;
+    let creator_hot_mtime_before = catalog
+        .attributes_native(
+            &mount_id,
+            creator_hot_before.occurrence_id,
+            creator_hot_before.native_incarnation,
+        )
+        .await?
+        .attributes
+        .modify_time_ns;
+    let cold_creator_before = prov_a_creators_before
+        .iter()
+        .find(|e| e.kind == EntryKind::Directory && e.name != "creator-hot")
+        .ok_or("missing untouched cold sibling creator in Provider A before Write 1")?;
+    let cold_creator_name = cold_creator_before.name.clone();
+    let cold_creator_mtime_before = catalog
+        .attributes_native(
+            &mount_id,
+            cold_creator_before.occurrence_id,
+            cold_creator_before.native_incarnation,
+        )
+        .await?
+        .attributes
+        .modify_time_ns;
+    let prov_b_before = catalog
+        .lookup(&mount_id, native_root.occurrence_id, "Provider B")
+        .await?;
+    let prov_b_child_before = list_all_children(&catalog, &mount_id, prov_b_before.occurrence_id)
+        .await?
+        .into_iter()
+        .find(|e| e.kind == EntryKind::Directory)
+        .ok_or("missing child directory under Provider B before Write 1")?;
+    let prov_b_child_mtime_before = catalog
+        .attributes_native(
+            &mount_id,
+            prov_b_child_before.occurrence_id,
+            prov_b_child_before.native_incarnation,
+        )
+        .await?
+        .attributes
+        .modify_time_ns;
+
+    // Write 1: Insert a new non-`local` media Work+Artifact+File+Authored on new day 2026-12-06 under creator-hot.
     let new_day = "2026-12-06";
     // 2026-12-06T02:30:00Z = 1_796_524_200_000 ms => UTC+8 2026-12-06 10:30
     let new_import_ms: i64 = 1_796_524_200_000;
@@ -1636,21 +1874,49 @@ pub async fn run_fast(args: ScaleGateFastArgs) -> Result<ScaleGateFastReport, Bo
     ))
     .await?;
     let dt_ord_after = current_gen_ordinal(&db_path, &mount_id, &date_boundary)?;
-    let dt_leaf_ok = match catalog
+    let (dt_leaf_ok, dt_mtime_monotonic) = match catalog
         .lookup(&mount_id, date_root.occurrence_id, new_day)
         .await
     {
-        Ok(day_dir) => match catalog
-            .lookup(&mount_id, day_dir.occurrence_id, "video")
-            .await
-        {
-            Ok(vid_dir) => list_all_children(&catalog, &mount_id, vid_dir.occurrence_id)
+        Ok(day_dir) => {
+            let new_day_mtime = catalog
+                .attributes_native(&mount_id, day_dir.occurrence_id, day_dir.native_incarnation)
                 .await?
-                .iter()
-                .any(|e| e.kind == EntryKind::File && e.canonical_item_id == new_file_id),
-            Err(_) => false,
-        },
-        Err(_) => false,
+                .attributes
+                .modify_time_ns;
+            let older_day_mtime = match catalog
+                .lookup(&mount_id, date_root.occurrence_id, "2026-12-03")
+                .await
+            {
+                Ok(old_dir) => Some(
+                    catalog
+                        .attributes_native(
+                            &mount_id,
+                            old_dir.occurrence_id,
+                            old_dir.native_incarnation,
+                        )
+                        .await?
+                        .attributes
+                        .modify_time_ns,
+                ),
+                Err(_) => None,
+            };
+            let leaf_ok = match catalog
+                .lookup(&mount_id, day_dir.occurrence_id, "video")
+                .await
+            {
+                Ok(vid_dir) => list_all_children(&catalog, &mount_id, vid_dir.occurrence_id)
+                    .await?
+                    .iter()
+                    .any(|e| e.kind == EntryKind::File && e.canonical_item_id == new_file_id),
+                Err(_) => false,
+            };
+            (
+                leaf_ok,
+                older_day_mtime.is_some_and(|old| new_day_mtime > old),
+            )
+        }
+        Err(_) => (false, false),
     };
     refresh_decision_checks.push(RefreshDecisionCheck {
         name: "write1_date_type_partial_new_leaf".into(),
@@ -1668,8 +1934,24 @@ pub async fn run_fast(args: ScaleGateFastArgs) -> Result<ScaleGateFastReport, Bo
             && dt_leaf_ok,
         detail: format!("dirty_subtrees={dt_dirty:?}, new_day={new_day}"),
     });
+    refresh_decision_checks.push(RefreshDecisionCheck {
+        name: "f6b101c2_date_type_group_mtime_monotonic".into(),
+        view: "date-type".into(),
+        observed_scope: dt_scope,
+        expected_scope: "Partial".into(),
+        dirty_subtrees: dt_dirty,
+        generation_before: dt_ord_before,
+        generation_after: dt_ord_after,
+        exact_new_leaf_verified: Some(dt_mtime_monotonic),
+        enforced: true,
+        passed: dt_mtime_monotonic,
+        detail:
+            "2026-12-06 directory modify_time_ns must exceed 2026-12-03 after incremental refresh"
+                .into(),
+    });
 
-    // 1b. `native`: must be Partial with exact 1 dirty subtree, ordinal advanced, exact new leaf under creator-hot.
+    // 1b. `native`: must be Partial with exact 1 dirty subtree, ordinal advanced, exact new leaf under creator-hot,
+    // creator-hot mtime advanced while untouched sibling Provider B mtime remains stable.
     let nv_ord_before = current_gen_ordinal(&db_path, &mount_id, &native_boundary)?;
     let (nv_scope, nv_dirty, native_root) = Box::pin(apply_any_refresh(
         &library,
@@ -1683,27 +1965,84 @@ pub async fn run_fast(args: ScaleGateFastArgs) -> Result<ScaleGateFastReport, Bo
     ))
     .await?;
     let nv_ord_after = current_gen_ordinal(&db_path, &mount_id, &native_boundary)?;
-    let nv_leaf_ok = match catalog
+    let (nv_leaf_ok, creator_mtime_advanced, cold_creator_mtime_stable) = match catalog
         .lookup(&mount_id, native_root.occurrence_id, "Provider A")
         .await
     {
-        Ok(prov_dir) => match catalog
-            .lookup(&mount_id, prov_dir.occurrence_id, "creator-hot")
-            .await
-        {
-            Ok(creator_dir) => find_file_in_subtree(
-                &catalog,
-                &mount_id,
-                creator_dir.occurrence_id,
-                &new_file_id,
-                2,
-            )
-            .await?
-            .is_some(),
-            Err(_) => false,
-        },
-        Err(_) => false,
+        Ok(prov_dir) => {
+            let cold_stable = match catalog
+                .lookup(&mount_id, prov_dir.occurrence_id, &cold_creator_name)
+                .await
+            {
+                Ok(cold_dir) => {
+                    let mtime_after = catalog
+                        .attributes_native(
+                            &mount_id,
+                            cold_dir.occurrence_id,
+                            cold_dir.native_incarnation,
+                        )
+                        .await?
+                        .attributes
+                        .modify_time_ns;
+                    mtime_after == cold_creator_mtime_before
+                }
+                Err(_) => false,
+            };
+            match catalog
+                .lookup(&mount_id, prov_dir.occurrence_id, "creator-hot")
+                .await
+            {
+                Ok(creator_dir) => {
+                    let creator_mtime_after = catalog
+                        .attributes_native(
+                            &mount_id,
+                            creator_dir.occurrence_id,
+                            creator_dir.native_incarnation,
+                        )
+                        .await?
+                        .attributes
+                        .modify_time_ns;
+                    let leaf_ok = find_file_in_subtree(
+                        &catalog,
+                        &mount_id,
+                        creator_dir.occurrence_id,
+                        &new_file_id,
+                        2,
+                    )
+                    .await?
+                    .is_some();
+                    (
+                        leaf_ok,
+                        creator_mtime_after > creator_hot_mtime_before,
+                        cold_stable,
+                    )
+                }
+                Err(_) => (false, false, cold_stable),
+            }
+        }
+        Err(_) => (false, false, false),
     };
+    let prov_b_after = catalog
+        .lookup(&mount_id, native_root.occurrence_id, "Provider B")
+        .await?;
+    let prov_b_child_after = catalog
+        .lookup(
+            &mount_id,
+            prov_b_after.occurrence_id,
+            &prov_b_child_before.name,
+        )
+        .await?;
+    let prov_b_child_mtime_after = catalog
+        .attributes_native(
+            &mount_id,
+            prov_b_child_after.occurrence_id,
+            prov_b_child_after.native_incarnation,
+        )
+        .await?
+        .attributes
+        .modify_time_ns;
+    let sibling_subtree_reused = prov_b_child_after.file_id == prov_b_child_before.file_id
+        && prov_b_child_mtime_after == prov_b_child_mtime_before;
     refresh_decision_checks.push(RefreshDecisionCheck {
         name: "write1_native_partial_new_leaf".into(),
         view: "native".into(),
@@ -1719,6 +2058,23 @@ pub async fn run_fast(args: ScaleGateFastArgs) -> Result<ScaleGateFastReport, Bo
             && nv_ord_after > nv_ord_before
             && nv_leaf_ok,
         detail: format!("dirty_subtrees={nv_dirty:?}, creator=creator-hot"),
+    });
+    refresh_decision_checks.push(RefreshDecisionCheck {
+        name: "f6b101c2_native_creator_group_mtime_updated_sibling_stable".into(),
+        view: "native".into(),
+        observed_scope: nv_scope,
+        expected_scope: "Partial".into(),
+        dirty_subtrees: nv_dirty,
+        generation_before: nv_ord_before,
+        generation_after: nv_ord_after,
+        exact_new_leaf_verified: Some(
+            creator_mtime_advanced && cold_creator_mtime_stable && sibling_subtree_reused,
+        ),
+        enforced: true,
+        passed: creator_mtime_advanced && cold_creator_mtime_stable && sibling_subtree_reused,
+        detail: format!(
+            "creator_hot_mtime_advanced={creator_mtime_advanced}, cold_creator_mtime_stable={cold_creator_mtime_stable}, provider_b_subtree_cow_reused={sibling_subtree_reused}"
+        ),
     });
 
     // 1c. `rated`: observe new-work write scope and advance to post-Write-1 baseline so Write 2
@@ -1754,7 +2110,7 @@ pub async fn run_fast(args: ScaleGateFastArgs) -> Result<ScaleGateFastReport, Bo
         detail: "unrated work must remain absent from rated view after Write 1".into(),
     });
 
-    // 1d. `imported-file`: observe scope for visibility (W3 R4 eliminates Full fallback).
+    // 1d. `imported-file`: must return `Scope::Unchanged` on non-`local` batches once W3 merges.
     let imp_ord_before = current_gen_ordinal(&db_path, &mount_id, &imported_boundary)?;
     let (imp_dec, _) = plan_refresh_only(
         &library,
@@ -1766,22 +2122,34 @@ pub async fn run_fast(args: ScaleGateFastArgs) -> Result<ScaleGateFastReport, Bo
         &imported_req,
     )
     .await?;
-    let imp_scope = scope_label(&imp_dec).to_owned();
+    let observed_imported_file_scope = scope_label(&imp_dec).to_owned();
+    eprintln!(
+        "[scale-gate fast] imported-file refresh decision on non-local media write: {observed_imported_file_scope} (enforce_w3_refresh={enforce_w3})"
+    );
+    let imported_is_unchanged = observed_imported_file_scope == "Unchanged";
     refresh_decision_checks.push(RefreshDecisionCheck {
-        name: "write1_imported_file_observed".into(),
+        name: "write1_imported_file_non_local_unchanged".into(),
         view: "imported-file".into(),
-        observed_scope: imp_scope.clone(),
-        expected_scope: "Unchanged|Partial".into(),
+        observed_scope: observed_imported_file_scope.clone(),
+        expected_scope: "Unchanged".into(),
         dirty_subtrees: None,
         generation_before: imp_ord_before,
         generation_after: imp_ord_before,
         exact_new_leaf_verified: None,
-        enforced: false,
-        passed: imp_scope != "Full",
-        detail: "diagnostic observation (non-enforced until W3 imported-file localization)".into(),
+        enforced: enforce_w3,
+        passed: imported_is_unchanged || !enforce_w3,
+        detail: if enforce_w3 {
+            format!(
+                "enforced non-local imported-file Unchanged check; observed={observed_imported_file_scope}"
+            )
+        } else {
+            format!(
+                "observed={observed_imported_file_scope} (pass --enforce-w3-refresh or flip DEFAULT_ENFORCE_W3_REFRESH once W3 merges)"
+            )
+        },
     });
 
-    // 1e. `_objects`: observe scope clearly; enforce non-Full only when `--enforce-objects-local` is set.
+    // 1e. `_objects`: observe scope clearly; enforce non-Full when `--enforce-w3-refresh` or `--enforce-objects-local` is set.
     let obj_ord_before = current_gen_ordinal(&db_path, &mount_id, &objects_boundary)?;
     let (obj_dec, _) = plan_refresh_only(
         &library,
@@ -1795,8 +2163,7 @@ pub async fn run_fast(args: ScaleGateFastArgs) -> Result<ScaleGateFastReport, Bo
     .await?;
     let observed_objects_scope = scope_label(&obj_dec).to_owned();
     eprintln!(
-        "[scale-gate fast] _objects refresh decision on new media write: {observed_objects_scope} (enforce_objects_local={})",
-        args.enforce_objects_local
+        "[scale-gate fast] _objects refresh decision on new media write: {observed_objects_scope} (enforce_w3_refresh={enforce_w3})"
     );
     let objects_is_non_full = observed_objects_scope != "Full";
     refresh_decision_checks.push(RefreshDecisionCheck {
@@ -1808,13 +2175,13 @@ pub async fn run_fast(args: ScaleGateFastArgs) -> Result<ScaleGateFastReport, Bo
         generation_before: obj_ord_before,
         generation_after: obj_ord_before,
         exact_new_leaf_verified: None,
-        enforced: args.enforce_objects_local,
-        passed: objects_is_non_full || !args.enforce_objects_local,
-        detail: if args.enforce_objects_local {
+        enforced: enforce_w3,
+        passed: objects_is_non_full || !enforce_w3,
+        detail: if enforce_w3 {
             format!("enforced non-Full check; observed={observed_objects_scope}")
         } else {
             format!(
-                "observed={observed_objects_scope} (pass --enforce-objects-local once W3 lands)"
+                "observed={observed_objects_scope} (pass --enforce-w3-refresh or --enforce-objects-local once W3 merges)"
             )
         },
     });
@@ -2045,13 +2412,15 @@ pub async fn run_fast(args: ScaleGateFastArgs) -> Result<ScaleGateFastReport, Bo
     );
 
     let report = ScaleGateFastReport {
-        schema_version: 1,
+        schema_version: 2,
         seed: args.seed,
         fixture_build_ms,
         gate_exec_ms,
         total_ms,
         enforce_objects_local: args.enforce_objects_local,
+        enforce_w3_refresh: enforce_w3,
         observed_objects_scope,
+        observed_imported_file_scope,
         sql_explain_checks,
         refresh_decision_checks,
         passed,
@@ -2065,224 +2434,6 @@ pub async fn run_fast(args: ScaleGateFastArgs) -> Result<ScaleGateFastReport, Bo
     Ok(report)
 }
 
-async fn cold_materialize_flat_dir(
-    sqlite_url: &str,
-    space_id: &str,
-    selected_plan: &ViewPlan,
-    components: &[String],
-) -> Result<(usize, f64), BoxError> {
-    let owner = Owner::open_existing(sqlite_url).await?;
-    let library = Library::local(owner.clone(), space_id);
-    let state = library.state().await?;
-    let read_state = ViewReadState {
-        space: library.space(),
-        version: (&state).into(),
-    };
-    let plan = ViewPlan::from_compiled(
-        selected_plan.definition.clone(),
-        selected_plan.matching.clone(),
-        &read_state,
-    )?;
-    let compiler = ViewCompiler::new(owner.clone(), library.space(), (&state).into());
-    let views = compiler.views(&plan)?;
-    let mut dir = plan.root.clone();
-    for name in components {
-        let res = views
-            .lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory: dir,
-                generation: plan.generation.clone(),
-                name: name.clone(),
-            })
-            .await?;
-        let Some(entry) = res.entry else {
-            owner.close().await?;
-            return Err(format!("cold flat path component {name:?} not found").into());
-        };
-        let ViewTarget::Directory { key } = entry.target else {
-            owner.close().await?;
-            return Err(format!("cold flat path component {name:?} is not a directory").into());
-        };
-        dir = key;
-    }
-    let start = Instant::now();
-    let entries = views
-        .materialize_directory(&plan.definition.identity, &dir, &plan.generation, 1_000_000)
-        .await?;
-    let ms = elapsed_ms(start);
-    owner.close().await?;
-    Ok((entries.len(), ms))
-}
-
-async fn cold_first_page_nested_dir(
-    sqlite_url: &str,
-    space_id: &str,
-    selected_plan: &ViewPlan,
-    components: &[String],
-) -> Result<(usize, f64), BoxError> {
-    let owner = Owner::open_existing(sqlite_url).await?;
-    let library = Library::local(owner.clone(), space_id);
-    let state = library.state().await?;
-    let read_state = ViewReadState {
-        space: library.space(),
-        version: (&state).into(),
-    };
-    let plan = ViewPlan::from_compiled(
-        selected_plan.definition.clone(),
-        selected_plan.matching.clone(),
-        &read_state,
-    )?;
-    let compiler = ViewCompiler::new(owner.clone(), library.space(), (&state).into());
-    let views = compiler.views(&plan)?;
-    let mut dir = plan.root.clone();
-    for name in components {
-        let res = views
-            .lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory: dir,
-                generation: plan.generation.clone(),
-                name: name.clone(),
-            })
-            .await?;
-        let Some(entry) = res.entry else {
-            owner.close().await?;
-            return Err(format!("cold nested path component {name:?} not found").into());
-        };
-        let ViewTarget::Directory { key } = entry.target else {
-            owner.close().await?;
-            return Err(format!("cold nested path component {name:?} is not a directory").into());
-        };
-        dir = key;
-    }
-    let start = Instant::now();
-    let page = views
-        .page(ViewPageRequest {
-            view: plan.definition.identity.clone(),
-            directory: dir,
-            generation: Some(plan.generation.clone()),
-            after: String::new(),
-            limit: 128,
-        })
-        .await?;
-    let ms = elapsed_ms(start);
-    owner.close().await?;
-    Ok((page.entries.len(), ms))
-}
-
-fn measure_mount_point_hot_lookup(
-    mount_point: &Path,
-    max_samples: usize,
-) -> Result<super::bench::LatencyStats, BoxError> {
-    let meta = fs::metadata(mount_point)
-        .map_err(|err| format!("--mount-point is missing or inaccessible: {err}"))?;
-    if !meta.is_dir() {
-        return Err("--mount-point must be a readable directory".into());
-    }
-    let mut paths = Vec::with_capacity(max_samples);
-    let mut stack: Vec<(PathBuf, usize)> = vec![(mount_point.to_path_buf(), 0)];
-    while let Some((dir, depth)) = stack.pop() {
-        if paths.len() >= max_samples {
-            break;
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            paths.push(p.clone());
-            if paths.len() >= max_samples {
-                break;
-            }
-            if depth < 4 && fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
-                stack.push((p, depth + 1));
-            }
-        }
-    }
-    if paths.is_empty() {
-        return Ok(summarize_latencies(Vec::new()));
-    }
-    // Warm metadata once through the mounted filesystem interface, then measure hot lookup/lstat P99.
-    for p in &paths {
-        let _ = fs::symlink_metadata(p)?;
-    }
-    let mut samples_ms = Vec::with_capacity(paths.len());
-    for p in &paths {
-        let t = Instant::now();
-        let _ = fs::symlink_metadata(p)?;
-        samples_ms.push(elapsed_ms(t));
-    }
-    Ok(summarize_latencies(samples_ms))
-}
-
-async fn find_swapped_entry_with_cas_reader(
-    catalog: &CatalogStore,
-    mount_id: &str,
-    dt_root: OccurrenceId,
-    cas_dir: &Path,
-    max_entries_to_probe: usize,
-) -> Result<Option<(Entry, weft_core::files::FileReader, u64)>, BoxError> {
-    let mut candidates = Vec::new();
-    let mut stack = vec![dt_root];
-    let mut visited = 0usize;
-    while let Some(dir_id) = stack.pop() {
-        if visited >= max_entries_to_probe || candidates.len() >= 64 {
-            break;
-        }
-        let children = list_all_children(catalog, mount_id, dir_id).await?;
-        for child in children {
-            visited += 1;
-            if child.kind == EntryKind::File {
-                if let Some(hash) = child
-                    .file
-                    .as_ref()
-                    .map(|f| f.hash.clone())
-                    .filter(|h| super::snapshot::is_valid_cas_hash(h))
-                {
-                    candidates.push((child, hash));
-                    if candidates.len() >= 64 {
-                        break;
-                    }
-                }
-            } else if child.kind == EntryKind::Directory {
-                stack.push(child.occurrence_id);
-            }
-            if visited >= max_entries_to_probe {
-                break;
-            }
-        }
-    }
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-    let cas_dir_owned = cas_dir.to_path_buf();
-    let opened = tokio::task::spawn_blocking(
-        move || -> Option<(Entry, weft_core::files::FileReader, u64)> {
-            let fs = FileStore::open(&cas_dir_owned).ok()?;
-            for (entry, hash) in candidates {
-                if let Ok(reader) = fs.open_reader(&hash) {
-                    let size = reader.manifest().size;
-                    return Some((entry, reader, size));
-                }
-            }
-            None
-        },
-    )
-    .await
-    .map_err(|err| format!("CAS reader probe join error: {err}"))?;
-    Ok(opened)
-}
-
-async fn count_retiring_generations(
-    catalog: &CatalogStore,
-    mount_id: &str,
-) -> Result<usize, BoxError> {
-    let rows = catalog.derived_generations(mount_id).await?;
-    Ok(rows
-        .into_iter()
-        .filter(|r| r.phase == DerivedPhase::Retiring)
-        .count())
-}
-
 pub async fn run_full(args: ScaleGateFullArgs) -> Result<GateVerdictReport, BoxError> {
     Box::pin(run_full_inner(args)).await
 }
@@ -2291,14 +2442,14 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
     let total_start = Instant::now();
     let waives = parse_waives(&args.waives)?;
 
-    // Reject output path collisions with `--db` (+ sidecars), `--cas-root`, `--mount-point`, or each other BEFORE writing.
+    // Reject output path collisions with `--db` (+ sidecars), `--cas-root`, `--mount-path`, or each other BEFORE writing.
     let outputs = collect_optional_outputs(&[
         ("--output", Some(args.output.as_path())),
         ("--progress-file", args.progress_file.as_deref()),
     ]);
     let protected_dirs = collect_optional_paths(&[
         ("--cas-root", args.cas_root.as_deref()),
-        ("--mount-point", args.mount_point.as_deref()),
+        ("--mount-path", args.mount_path.as_deref()),
     ]);
     validate_output_paths_disjoint(&outputs, &[("--db", args.db.as_path())], &protected_dirs)?;
 
@@ -2307,7 +2458,7 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
         .clone()
         .unwrap_or_else(|| format!("scale-gate-{}", uuid::Uuid::now_v7()));
     let progress = ProgressEmitter::new(args.progress_file.clone(), None);
-    // Continuously sample RSS & WAL at 100ms intervals and keep heartbeats alive during long blocking phases.
+    // Continuously sample RSS, WAL, and retiring generations at 100ms intervals across the ENTIRE benchmark.
     let _liveness =
         progress.start_liveness_heartbeat(Duration::from_millis(100), Duration::from_secs(2));
 
@@ -2374,10 +2525,12 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
     let mut date_widest_flat: Option<(Vec<String>, usize)> = None;
     let mut native_widest_flat: Option<(Vec<String>, usize)> = None;
     let mut native_widest_nested: Option<(Vec<String>, usize)> = None;
+    let mut native_second_nested: Option<(Vec<String>, usize)> = None;
     let mut date_widest_nested: Option<(Vec<String>, usize)> = None;
+    let mut date_second_nested: Option<(Vec<String>, usize)> = None;
     let mut imported_widest_nested: Option<(Vec<String>, usize)> = None;
-    let mut date_has_nov07_video = false;
-    let mut date_has_sep01_other = false;
+    let mut date_nov07_video_entries: Option<usize> = None;
+    let mut date_sep01_other_entries: Option<usize> = None;
     let mut date_walk_file_hashes: Vec<String> = Vec::new();
 
     for (view_name, plan, check_date_mtimes) in view_defs {
@@ -2408,32 +2561,16 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
         progress.sample_resources();
 
         if view_name == "date-type" {
-            if let Ok(day_dir) = catalog
-                .lookup(&mount_id, root_entry.occurrence_id, "2026-11-07")
-                .await
-                && catalog
-                    .lookup(&mount_id, day_dir.occurrence_id, "video")
-                    .await
-                    .is_ok()
-            {
-                date_has_nov07_video = true;
-            }
-            if let Ok(day_dir) = catalog
-                .lookup(&mount_id, root_entry.occurrence_id, "2026-09-01")
-                .await
-                && catalog
-                    .lookup(&mount_id, day_dir.occurrence_id, "other")
-                    .await
-                    .is_ok()
-            {
-                date_has_sep01_other = true;
-            }
+            date_nov07_video_entries = walked.nov07_video_entries;
+            date_sep01_other_entries = walked.sep01_other_entries;
             date_widest_flat = walked.widest_flat_dir;
             date_widest_nested = walked.widest_nested_dir;
+            date_second_nested = walked.second_widest_nested_dir;
             date_walk_file_hashes = walked.file_hashes;
         } else if view_name == "native" {
             native_widest_flat = walked.widest_flat_dir;
             native_widest_nested = walked.widest_nested_dir;
+            native_second_nested = walked.second_widest_nested_dir;
         } else if view_name == "imported-file" {
             imported_widest_nested = walked.widest_nested_dir;
         }
@@ -2496,29 +2633,44 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
     let getattr_stats = summarize_latencies(getattr_ms);
     let catalog_hot_lookup_p99_ms = (!sample_pairs.is_empty()).then_some(lookup_stats.p99_ms);
     let catalog_hot_getattr_p99_ms = (!warmed_entries.is_empty()).then_some(getattr_stats.p99_ms);
+    let catalog_store_p99_ms =
+        (!sample_pairs.is_empty()).then_some(lookup_stats.p99_ms.max(getattr_stats.p99_ms));
 
-    // Measure actual mount/FSKit lookup/getattr P99 strictly via `--mount-point` when supplied;
+    // Metric 1: Measure live FSKit filesystem `stat`/`readdir` P99 strictly via `--mount-path` when supplied;
     // otherwise report `unmeasured` (failed unless explicitly waived) and NEVER substitute CatalogStore timing.
-    let (mount_hot_value, mount_hot_samples, mount_hot_passed, mount_hot_desc) = if let Some(mp) =
-        args.mount_point.as_ref()
-    {
+    let fskit_hot = if let Some(mp) = args.mount_path.as_ref() {
         let mp_clone = mp.clone();
         let limit = args.lookup_samples;
-        let stats =
-            tokio::task::spawn_blocking(move || measure_mount_point_hot_lookup(&mp_clone, limit))
-                .await
-                .map_err(|err| format!("mount lookup worker join error: {err}"))??;
-        if stats.samples > 0 {
+        let stats = tokio::task::spawn_blocking(move || measure_fskit_hot_stats(&mp_clone, limit))
+            .await
+            .map_err(|err| format!("mount lookup worker join error: {err}"))??;
+        Some(stats)
+    } else {
+        None
+    };
+    let fskit_p99_ms = fskit_hot
+        .as_ref()
+        .filter(|s| s.stat.samples > 0)
+        .map(|s| s.fskit_p99_ms);
+    let (mount_hot_value, mount_hot_samples, mount_hot_passed, mount_hot_desc) = if let Some(
+        stats,
+    ) =
+        fskit_hot.as_ref()
+    {
+        if stats.stat.samples > 0 {
             (
-                Some(stats.p99_ms),
-                stats.samples,
-                stats.p99_ms < 1.0,
+                Some(stats.fskit_p99_ms),
+                stats.stat.samples,
+                stats.fskit_p99_ms < 1.0,
                 format!(
-                    "Live mount-point lstat/lookup P99={:.3}ms (p50={:.3}ms, max={:.3}ms, n={}); offline CatalogStore lookup_p99={:.3}ms getattr_p99={:.3}ms",
-                    stats.p99_ms,
-                    stats.p50_ms,
-                    stats.max_ms,
-                    stats.samples,
+                    "Live FSKit mount stat/lookup P99={:.3}ms (p50={:.3}ms, max={:.3}ms, n={}), readdir_p99={:.3}ms (n={}); offline CatalogStore catalog_store_p99={:.3}ms (lookup_p99={:.3}ms, getattr_p99={:.3}ms)",
+                    stats.fskit_stat_p99_ms,
+                    stats.stat.p50_ms,
+                    stats.stat.max_ms,
+                    stats.stat.samples,
+                    stats.fskit_readdir_p99_ms,
+                    stats.readdir.samples,
+                    catalog_store_p99_ms.unwrap_or(0.0),
                     lookup_stats.p99_ms,
                     getattr_stats.p99_ms,
                 ),
@@ -2528,7 +2680,7 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
                 None,
                 0,
                 false,
-                "unmeasured: --mount-point yielded 0 readable entries".to_owned(),
+                "unmeasured: --mount-path yielded 0 readable entries".to_owned(),
             )
         }
     } else {
@@ -2537,65 +2689,94 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
             0,
             false,
             format!(
-                "unmeasured: --mount-point not provided (offline CatalogStore diagnostics: lookup_p99={:.3}ms, getattr_p99={:.3}ms; pass --mount-point <DIR> or --waive mount_hot_lookup_p99_ms=<reason>)",
-                lookup_stats.p99_ms, getattr_stats.p99_ms
+                "unmeasured: --mount-path not provided (offline CatalogStore diagnostics: catalog_store_p99={:.3}ms, lookup_p99={:.3}ms, getattr_p99={:.3}ms; pass --mount-path <DIR> or --waive mount_hot_lookup_p99_ms=<reason>)",
+                catalog_store_p99_ms.unwrap_or(0.0),
+                lookup_stats.p99_ms,
+                getattr_stats.p99_ms
             ),
         )
     };
 
-    let mut max_retiring_generations = count_retiring_generations(&catalog, &mount_id).await?;
+    progress.record_retiring_generations(count_retiring_generations(&catalog, &mount_id).await?);
 
     drop(catalog);
     drop(namespace);
     scratch_store.close().await?;
     owner.close().await?;
 
-    // Phase 2: Cold widest flat directory on a fresh baseline copy, strictly binding the selected view's compiled plan.
-    let flat_target: Option<(String, Vec<String>)> =
-        if let Some(explicit) = args.flat_dir.as_deref() {
-            Some(parse_view_path(explicit, "date-type"))
-        } else if date_has_nov07_video {
+    // Metric 2: Specified wide flat directory cold first-page (`limit=128`) on a fresh baseline copy.
+    // Auto-detects `date-type/2026-11-07/video` when present, falling back to widest flat dir while
+    // recording the exact directory path and entry count in the verdict.
+    let flat_target: Option<(String, Vec<String>, bool, Option<usize>)> =
+        if let Some(explicit) = args.wide_flat_dir.as_deref() {
+            let (view, path) = parse_view_path(explicit, "date-type");
+            let known = if view == "date-type"
+                && path.len() == 2
+                && path[0] == "2026-11-07"
+                && path[1] == "video"
+            {
+                date_nov07_video_entries
+            } else {
+                None
+            };
+            Some((view, path, false, known))
+        } else if let Some(count) = date_nov07_video_entries {
             Some((
                 "date-type".to_owned(),
                 vec!["2026-11-07".into(), "video".into()],
+                true,
+                Some(count),
             ))
-        } else if let Some((path, _)) = date_widest_flat {
-            Some(("date-type".to_owned(), path))
+        } else if let Some((path, count)) = date_widest_flat {
+            Some(("date-type".to_owned(), path, true, Some(count)))
         } else {
-            native_widest_flat.map(|(path, _)| ("native".to_owned(), path))
+            native_widest_flat.map(|(path, count)| ("native".to_owned(), path, true, Some(count)))
         };
 
-    let (cold_flat_ms, cold_flat_desc) = if let Some((view, path)) = flat_target {
+    let (cold_flat_report, cold_flat_ms, cold_flat_desc) = if let Some((
+        view,
+        path,
+        auto_detected,
+        known_count,
+    )) = flat_target
+    {
         let selected_plan = five_views.plan_for_view(&view)?;
-        progress.emit_transition("cold_flat_dir", Some(&view), 0, 0, Some("listing"));
+        progress.emit_transition("cold_flat_dir", Some(&view), 0, 0, Some("first_page"));
         let cold_db = baseline.derive_copy("scale-gate-cold-flat")?;
         progress.set_wal_watch_db(Some(cold_db.clone()));
         let cold_url = sqlite_rwc_url(&cold_db)?;
-        let (entries, ms) = Box::pin(cold_materialize_flat_dir(
+        let report = Box::pin(cold_first_page_directory(
             &cold_url,
             &space_id,
+            "flat",
+            &view,
             selected_plan,
             &path,
+            auto_detected,
+            known_count,
         ))
         .await?;
         progress.sample_resources();
-        (
-            Some(ms),
-            format!(
-                "cold materialize_directory on {view}/{} ({entries} entries)",
-                path.join("/")
-            ),
-        )
+        let ms = report.cold_first_page_ms;
+        let total_entries = report
+            .directory_entry_count
+            .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+        let desc = format!(
+            "cold first-page ViewPageRequest(limit=128) on {} (auto_detected={auto_detected}, first_page_entries={}, total_entries={total_entries}, has_more={})",
+            report.full_path, report.first_page_entries, report.has_more,
+        );
+        (Some(report), Some(ms), desc)
     } else {
         (
+            None,
             None,
             "missing: no flat directory discovered in baseline".to_owned(),
         )
     };
 
-    // Phase 3: Cold widest nested directories FIRST PAGE (< 500 ms §6.6 contract) across BOTH
-    // required nested workloads on fresh baseline copies — NEVER fall back to `<root>`!
-    let mut nested_targets: Vec<(String, Vec<String>)> = Vec::new();
+    // Metric 3: Two specified nested directories cold first-page (`limit=128`, < 500 ms §6.6 contract)
+    // on fresh baseline copies — NEVER fall back to `<root>` and NEVER full recursive listing!
+    let mut nested_targets: Vec<(String, Vec<String>, bool, Option<usize>)> = Vec::new();
     if !args.nested_dirs.is_empty() {
         for raw in &args.nested_dirs {
             let (view, path) = parse_view_path(raw, "native");
@@ -2605,45 +2786,68 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
                 )
                 .into());
             }
-            let target = (view, path);
-            if !nested_targets.contains(&target) {
-                nested_targets.push(target);
+            if !nested_targets
+                .iter()
+                .any(|(v, p, _, _)| v == &view && p == &path)
+            {
+                nested_targets.push((view, path, false, None));
             }
         }
     } else {
-        if date_has_sep01_other {
+        if let Some(count) = date_sep01_other_entries {
             nested_targets.push((
                 "date-type".to_owned(),
                 vec!["2026-09-01".into(), "other".into()],
+                true,
+                Some(count),
             ));
-        } else if let Some((path, _)) = date_widest_nested
+        } else if let Some((path, count)) = date_widest_nested
             && !path.is_empty()
         {
-            nested_targets.push(("date-type".to_owned(), path));
+            nested_targets.push(("date-type".to_owned(), path, true, Some(count)));
         }
-        if let Some((path, _)) = native_widest_nested
+        if let Some((path, count)) = native_widest_nested
             && !path.is_empty()
+            && !nested_targets
+                .iter()
+                .any(|(v, p, _, _)| v == "native" && p == &path)
         {
-            let candidate = ("native".to_owned(), path);
-            if !nested_targets.contains(&candidate) {
-                nested_targets.push(candidate);
-            }
+            nested_targets.push(("native".to_owned(), path, true, Some(count)));
         }
         if nested_targets.len() < 2
-            && let Some((path, _)) = imported_widest_nested
+            && let Some((path, count)) = imported_widest_nested
             && !path.is_empty()
+            && !nested_targets
+                .iter()
+                .any(|(v, p, _, _)| v == "imported-file" && p == &path)
         {
-            let candidate = ("imported-file".to_owned(), path);
-            if !nested_targets.contains(&candidate) {
-                nested_targets.push(candidate);
-            }
+            nested_targets.push(("imported-file".to_owned(), path, true, Some(count)));
+        }
+        if nested_targets.len() < 2
+            && let Some((path, count)) = date_second_nested
+            && !path.is_empty()
+            && !nested_targets
+                .iter()
+                .any(|(v, p, _, _)| v == "date-type" && p == &path)
+        {
+            nested_targets.push(("date-type".to_owned(), path, true, Some(count)));
+        }
+        if nested_targets.len() < 2
+            && let Some((path, count)) = native_second_nested
+            && !path.is_empty()
+            && !nested_targets
+                .iter()
+                .any(|(v, p, _, _)| v == "native" && p == &path)
+        {
+            nested_targets.push(("native".to_owned(), path, true, Some(count)));
         }
     }
 
+    let mut cold_nested_reports = Vec::with_capacity(nested_targets.len());
     let (cold_nested_ms, cold_nested_samples, cold_nested_desc) = if nested_targets.len() >= 2 {
         let mut worst_ms = 0.0_f64;
         let mut details = Vec::with_capacity(nested_targets.len());
-        for (idx, (view, path)) in nested_targets.iter().enumerate() {
+        for (idx, (view, path, auto_detected, known_count)) in nested_targets.iter().enumerate() {
             let selected_plan = five_views.plan_for_view(view)?;
             progress.emit_transition(
                 "cold_nested_dir",
@@ -2655,33 +2859,43 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
             let cold_db = baseline.derive_copy(&format!("scale-gate-cold-nested-{idx}"))?;
             progress.set_wal_watch_db(Some(cold_db.clone()));
             let cold_url = sqlite_rwc_url(&cold_db)?;
-            let (page_entries, ms) = Box::pin(cold_first_page_nested_dir(
+            let report = Box::pin(cold_first_page_directory(
                 &cold_url,
                 &space_id,
+                "nested",
+                view,
                 selected_plan,
                 path,
+                *auto_detected,
+                *known_count,
             ))
             .await?;
             progress.sample_resources();
-            worst_ms = worst_ms.max(ms);
+            worst_ms = worst_ms.max(report.cold_first_page_ms);
             details.push(format!(
-                "{view}/{}={ms:.2}ms ({page_entries} entries)",
-                path.join("/")
+                "{}={:.2}ms (first_page={}, total={})",
+                report.full_path,
+                report.cold_first_page_ms,
+                report.first_page_entries,
+                report
+                    .directory_entry_count
+                    .map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
             ));
+            cold_nested_reports.push(report);
         }
         (
             Some(worst_ms),
-            nested_targets.len(),
+            cold_nested_reports.len(),
             format!(
-                "cold first-page ViewPageRequest(limit=128) worst-case across {} nested workloads: {}",
-                nested_targets.len(),
+                "cold first-page ViewPageRequest(limit=128) worst-case across {} nested directories: {}",
+                cold_nested_reports.len(),
                 details.join("; ")
             ),
         )
     } else {
         let found_desc: Vec<String> = nested_targets
             .iter()
-            .map(|(v, p)| format!("{v}/{}", p.join("/")))
+            .map(|(v, p, _, _)| format!("{v}/{}", p.join("/")))
             .collect();
         (
             None,
@@ -3020,322 +3234,211 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
     let mut observed_live_refresh_scopes = BTreeMap::new();
     observed_live_refresh_scopes.insert("date-type".into(), dt_scope.clone());
     observed_live_refresh_scopes.insert("native".into(), nv_scope.clone());
-    for (vname, b_id, req, root_e) in [
-        ("rated", &rt_boundary, &rt_req, rt_root),
-        ("imported-file", &imp_boundary, &imp_req, imp_root),
-        ("_objects", &obj_boundary, &obj_req, obj_root),
-    ] {
-        let (sc, _, _next_root) = Box::pin(apply_any_refresh(
-            &live_library,
-            &live_catalog,
-            &live_ns,
-            &live_mount_id,
-            &live_space,
-            b_id,
-            req,
-            root_e,
-        ))
-        .await?;
-        observed_live_refresh_scopes.insert(vname.into(), sc);
-    }
+    let (rt_scope, _, rt_root) = Box::pin(apply_any_refresh(
+        &live_library,
+        &live_catalog,
+        &live_ns,
+        &live_mount_id,
+        &live_space,
+        &rt_boundary,
+        &rt_req,
+        rt_root,
+    ))
+    .await?;
+    observed_live_refresh_scopes.insert("rated".into(), rt_scope);
+    let (imp_scope, _, imp_root) = Box::pin(apply_any_refresh(
+        &live_library,
+        &live_catalog,
+        &live_ns,
+        &live_mount_id,
+        &live_space,
+        &imp_boundary,
+        &imp_req,
+        imp_root,
+    ))
+    .await?;
+    observed_live_refresh_scopes.insert("imported-file".into(), imp_scope);
+    let (obj_scope, _, obj_root) = Box::pin(apply_any_refresh(
+        &live_library,
+        &live_catalog,
+        &live_ns,
+        &live_mount_id,
+        &live_space,
+        &obj_boundary,
+        &obj_req,
+        obj_root,
+    ))
+    .await?;
+    observed_live_refresh_scopes.insert("_objects".into(), obj_scope);
 
     progress.sample_resources();
-    max_retiring_generations = max_retiring_generations
-        .max(count_retiring_generations(&live_catalog, &live_mount_id).await?);
+    progress.record_retiring_generations(
+        count_retiring_generations(&live_catalog, &live_mount_id).await?,
+    );
 
-    // 4b. Zero-CRDT-write rule hot-swap with an actual pre-swap mounted entry & held CAS FileReader
-    // on the `date-type` generation being swapped. Never marks `old_fd_ok = true` when unmeasured!
-    progress.emit_transition("rule_hot_swap", Some("date-type"), 0, 0, Some("swapping"));
-    let (hot_swap_value, hot_swap_ok, hot_swap_desc, dt_req_for_ext) = if let Some(pre_swap_entry) =
-        first_live_date_entry
-    {
-        let old_name = pre_swap_entry.name.clone();
-
-        // Hold an actual pre-swap FileReader opened on a real file entry in `dt_root` (the swapped generation).
-        let held_swapped_fd = if let Some(cas_dir) = private_cas.as_deref() {
-            find_swapped_entry_with_cas_reader(
+    // Metric 6: Rule hot-switch (`single_plugin_ms` + `global_rename_ms`) via
+    // `CatalogStore::complete_derived_rule_switch` with zero CRDT writes, verifying open old fd
+    // continuous read AND candidate failure keeping old active generation intact.
+    progress.emit_transition("rule_hot_switch", Some("native"), 0, 0, Some("switching"));
+    let (
+        rule_hot_switch_report,
+        hot_swap_value,
+        hot_swap_ok,
+        hot_swap_desc,
+        dt_req_for_ext,
+        nv_req_for_ext,
+        dt_root,
+        nv_root,
+    ) = if let Some(pre_swap_entry) = first_live_date_entry {
+        let (switch_bench, swapped_dt_req, swapped_nv_req, next_dt_root, next_nv_root) =
+            Box::pin(run_rule_hot_switch_suite(
+                &live_owner,
+                &live_library,
                 &live_catalog,
+                &live_ns,
                 &live_mount_id,
-                dt_root.occurrence_id,
-                cas_dir,
-                512,
-            )
-            .await?
-        } else {
-            None
-        };
-
-        let change_head_before = live_library.state().await?.change_head;
-        let swap_start = Instant::now();
-        let mut swapped_providers = live_providers.clone();
-        for spec in &mut swapped_providers {
-            if spec.id == live_provider_id {
-                spec.short_code = Some("hotswap".into());
-                spec.date_source_label = Some(DateSourceLabel {
-                    code: Some("hotswap".into()),
-                    separator: Some(".".into()),
-                    max_chars: 18,
-                });
-            }
-        }
-        let state_now = live_library.state().await?;
-        let (swapped_def, swapped_match) = date_type_program(&swapped_providers)?;
-        let swapped_plan = ViewPlan::from_compiled(
-            swapped_def,
-            swapped_match,
-            &ViewReadState {
-                space: live_space.clone(),
-                version: (&state_now).into(),
-            },
-        )?;
-        let encoded_v2 = saved_plan(&swapped_plan, &swapped_plan.root)?;
-        let digest_changed = encoded_v2.digest != dt_req.plan.digest;
-        let swapped_req = DerivedMount {
-            boundary_id: dt_boundary.clone(),
-            parent: OccurrenceId::ROOT,
-            name: "date-type".into(),
-            plan: encoded_v2,
-        };
-        let applied_before = live_catalog
-            .applied_lookup(&live_mount_id, OccurrenceId::ROOT, "date-type")
-            .await?
-            .ok_or("missing applied date-type entry before rule hot-swap")?;
-        let swapped_root = Box::pin(install_generation(
-            &live_catalog,
-            Box::pin(live_mount.prepare_derived(swapped_req.clone())).await?,
-            Some(applied_before.stamp()),
-        ))
-        .await?;
-        let hot_swap_ms = elapsed_ms(swap_start);
-        let change_head_after = live_library.state().await?.change_head;
-        let zero_crdt_writes = change_head_after == change_head_before;
-
-        let swapped_day = live_catalog
-            .lookup(&live_mount_id, swapped_root.occurrence_id, live_day)
+                &live_space,
+                &live_providers,
+                &live_provider_id,
+                live_day,
+                &live_file_id,
+                &dt_boundary,
+                &nv_boundary,
+                &dt_req,
+                &nv_req,
+                &dt_root,
+                &nv_root,
+                &pre_swap_entry,
+                private_cas.as_deref(),
+                &progress,
+            ))
             .await?;
-        let swapped_video = live_catalog
-            .lookup(&live_mount_id, swapped_day.occurrence_id, "video")
-            .await?;
-        let swapped_children =
-            list_all_children(&live_catalog, &live_mount_id, swapped_video.occurrence_id).await?;
-        let new_name = swapped_children
-            .iter()
-            .find(|e| e.kind == EntryKind::File && e.canonical_item_id == live_file_id)
-            .map(|e| e.name.clone())
-            .unwrap_or_default();
-        let new_name_visible =
-            !new_name.is_empty() && new_name != old_name && new_name.starts_with("hotswap.");
-        let old_name_absent = matches!(
-            live_catalog
-                .lookup(&live_mount_id, swapped_video.occurrence_id, &old_name)
-                .await,
-            Err(CatalogError::NotFound)
-        );
 
-        // Verify retiring catalog entry attributes + real held FileReader read on the swapped generation.
-        let old_entry_ok = live_catalog
-            .attributes_native(
-                &live_mount_id,
-                pre_swap_entry.occurrence_id,
-                pre_swap_entry.native_incarnation,
+        let ok = switch_bench.zero_crdt_writes
+            && switch_bench.single_plugin_digest_changed
+            && switch_bench.single_plugin_new_label_visible
+            && switch_bench.single_plugin_old_label_absent
+            && switch_bench.digest_changed
+            && switch_bench.new_name_visible
+            && switch_bench.old_name_absent
+            && switch_bench.old_entry_attr_ok
+            && switch_bench.old_fd_measured
+            && switch_bench.old_fd_continuous_read_ok
+            && switch_bench.candidate_failure_preserves_active_ok
+            && switch_bench.hot_swap_ms < 20_000.0;
+        let fd_note = if switch_bench.old_fd_measured {
+            format!(
+                "old_fd_continuous_read_ok={}",
+                switch_bench.old_fd_continuous_read_ok
             )
-            .await
-            .is_ok();
-        let (old_fd_measured, old_fd_ok) = match held_swapped_fd {
-            Some((held_entry, mut reader, size)) => {
-                let held_attr_ok = live_catalog
-                    .attributes_native(
-                        &live_mount_id,
-                        held_entry.occurrence_id,
-                        held_entry.native_incarnation,
-                    )
-                    .await
-                    .is_ok();
-                let read_ok = tokio::task::spawn_blocking(move || {
-                    let read_len = std::cmp::min(size, 4096);
-                    if read_len == 0 {
-                        return true;
-                    }
-                    reader
-                        .read_at(0, read_len)
-                        .is_ok_and(|bytes| bytes.len() as u64 == read_len)
-                })
-                .await
-                .unwrap_or(false);
-                (true, held_attr_ok && read_ok)
-            }
-            None => (false, false),
-        };
-        let ok = zero_crdt_writes
-            && digest_changed
-            && new_name_visible
-            && old_name_absent
-            && old_entry_ok
-            && old_fd_measured
-            && old_fd_ok
-            && hot_swap_ms < 20_000.0;
-        let fd_note = if old_fd_measured {
-            format!("old_fd_ok={old_fd_ok}")
         } else {
             "old_fd=unmeasured (pass --cas-root with readable objects for swapped date-type entries or --waive rule_hot_swap_ms=<reason>)".to_owned()
         };
         let desc = format!(
-            "publish_derived date-type rule hot-swap (zero_crdt_writes={zero_crdt_writes}, digest_changed={digest_changed}, new_visible={new_name_visible}, old_absent={old_name_absent}, old_entry_ok={old_entry_ok}, {fd_note})"
+            "complete_derived_rule_switch: single_plugin={:.2}ms (cow_reused={}, visible={}, old_absent={}), global_rename={:.2}ms (visible={}, old_absent={}), zero_crdt_writes={}, candidate_failure_preserves_active_ok={}, {fd_note}",
+            switch_bench.single_plugin_ms,
+            switch_bench.single_plugin_cow_reused,
+            switch_bench.single_plugin_new_label_visible,
+            switch_bench.single_plugin_old_label_absent,
+            switch_bench.global_rename_ms,
+            switch_bench.new_name_visible,
+            switch_bench.old_name_absent,
+            switch_bench.zero_crdt_writes,
+            switch_bench.candidate_failure_preserves_active_ok,
         );
-        (Some(hot_swap_ms), ok, desc, swapped_req)
+        let value = switch_bench.hot_swap_ms;
+        (
+            Some(switch_bench),
+            Some(value),
+            ok,
+            desc,
+            swapped_dt_req,
+            swapped_nv_req,
+            next_dt_root,
+            next_nv_root,
+        )
     } else {
         (
-                None,
-                false,
-                "unmeasured: skipped rule hot-swap because live batch file leaf was not visible in date-type".to_owned(),
-                dt_req,
-            )
-    };
-    progress.sample_resources();
-    max_retiring_generations = max_retiring_generations
-        .max(count_retiring_generations(&live_catalog, &live_mount_id).await?);
-
-    // 4c. Background slow-batch pure metadata enrichment (up to 100 works/batch) -> 100% Unchanged across all 5 views.
-    progress.emit_transition("ext_enrichment", None, 0, 0, Some("collecting_works"));
-    let mut target_work_ids = vec![live_work_id.clone()];
-    let mut seen_works: BTreeSet<String> = target_work_ids.iter().cloned().collect();
-    if target_work_ids.len() < args.ext_batch_size {
-        let works_page = live_library
-            .query(
-                ItemQuery {
-                    scope: ItemQueryScope::All,
-                    predicate: ItemFilter {
-                        types: vec![WORK_TYPE.into()],
-                        properties: Vec::new(),
-                    }
-                    .into(),
-                    order: Vec::new(),
-                },
-                String::new(),
-                args.ext_batch_size.min(128) as u32,
-            )
-            .await?;
-        for entry in works_page.entries {
-            if target_work_ids.len() >= args.ext_batch_size {
-                break;
-            }
-            if seen_works.insert(entry.item.id.clone()) {
-                target_work_ids.push(entry.item.id);
-            }
-        }
-    }
-    let ext_batch_count = target_work_ids.len();
-
-    let mut ext_muts = Vec::with_capacity(ext_batch_count * 2 + 2);
-    for (i, wid) in target_work_ids.iter().enumerate() {
-        ext_muts.push(ItemMutation::SetProperty {
-            item: ItemRef::Id(wid.clone()),
-            key: EXT_PROPERTY.into(),
-            value: Some(serde_json::json!({ "sg_enriched": true, "seq": i })),
-        });
-        ext_muts.push(ItemMutation::SetProperty {
-            item: ItemRef::Id(wid.clone()),
-            key: SUMMARY_PROPERTY.into(),
-            value: Some(format!("Slow-batch pure metadata summary #{i}").into()),
-        });
-    }
-    for (chunk_idx, chunk) in ext_muts.chunks(180).enumerate() {
-        live_library
-            .apply(
-                format!("sg-ext-chunk-{chunk_idx}:{}", uuid::Uuid::now_v7()),
-                None,
-                chunk.to_vec(),
-            )
-            .await?;
-    }
-    let ext_body_receipt = live_library
-        .apply(
-            format!("sg-ext-body:{}", uuid::Uuid::now_v7()),
             None,
-            vec![
-                work_body_mutation(
-                    "sg-ext-body".into(),
-                    "Scale Gate Body".into(),
-                    Some("plain"),
-                )?,
-                ItemMutation::Link {
-                    temp_id: "sg-ext-has-body".into(),
-                    parent: ItemRef::Id(live_work_id),
-                    child: ItemRef::Temp("sg-ext-body".into()),
-                    relation: HAS_BODY_RELATION.into(),
-                    types: Vec::new(),
-                    name: String::new(),
-                    properties: ItemProperties::new(),
-                    order: ItemOrderTarget::End,
-                },
-            ],
+            None,
+            false,
+            "unmeasured: skipped rule hot-switch because live batch file leaf was not visible in date-type".to_owned(),
+            dt_req,
+            nv_req,
+            dt_root,
+            nv_root,
         )
-        .await?;
-    let body_key = ItemBodyKey {
-        space: live_space.clone(),
-        item_id: ext_body_receipt.created_items["sg-ext-body"].clone(),
     };
-    let cur_body = live_client.item_body_get(body_key.clone()).await?;
-    live_client
-        .item_body_edit(EditItemBody {
-            key: body_key,
-            command_id: format!("sg-ext-body-edit:{}", uuid::Uuid::now_v7()),
-            expected_version: Some(cur_body.state.applied_version),
-            text: "Scale gate slow-batch narrative body outside view footprint. ".repeat(80),
-        })
-        .await?;
-
-    let mut observed_ext_enrichment_scopes = BTreeMap::new();
-    let mut unchanged_views = 0usize;
-    for (vname, b_id, req) in [
-        ("date-type", &dt_boundary, &dt_req_for_ext),
-        ("native", &nv_boundary, &nv_req),
-        ("rated", &rt_boundary, &rt_req),
-        ("imported-file", &imp_boundary, &imp_req),
-        ("_objects", &obj_boundary, &obj_req),
-    ] {
-        let (dec, _) = plan_refresh_only(
-            &live_library,
-            &live_catalog,
-            &live_ns,
-            &live_mount_id,
-            &live_space,
-            b_id,
-            req,
-        )
-        .await?;
-        let label = scope_label(&dec).to_owned();
-        if label == "Unchanged" {
-            unchanged_views += 1;
-        }
-        observed_ext_enrichment_scopes.insert(vname.into(), label);
-    }
-    let ext_unchanged_ratio = unchanged_views as f64 / 5.0;
     progress.sample_resources();
-    max_retiring_generations = max_retiring_generations
-        .max(count_retiring_generations(&live_catalog, &live_mount_id).await?);
+    progress.record_retiring_generations(
+        count_retiring_generations(&live_catalog, &live_mount_id).await?,
+    );
+
+    // Metric 5: Pure-metadata slow batch (genuine `ext_batch_size` works/batch, default 100)
+    // -> 100% Unchanged across all 5 views.
+    progress.emit_transition(
+        "ext_enrichment",
+        None,
+        args.ext_batch_size as u64,
+        0,
+        Some("applying_slow_batch"),
+    );
+    let pure_metadata_batch = Box::pin(run_pure_metadata_slow_batch(
+        &live_library,
+        &live_client,
+        &live_catalog,
+        &live_ns,
+        &live_mount_id,
+        &live_space,
+        &live_provider_id,
+        live_work_id,
+        args.ext_batch_size,
+        [
+            ("date-type", &dt_boundary, &dt_req_for_ext, dt_root),
+            ("native", &nv_boundary, &nv_req_for_ext, nv_root),
+            ("rated", &rt_boundary, &rt_req, rt_root),
+            ("imported-file", &imp_boundary, &imp_req, imp_root),
+            ("_objects", &obj_boundary, &obj_req, obj_root),
+        ],
+        &progress,
+    ))
+    .await?;
+    let observed_ext_enrichment_scopes = pure_metadata_batch.observed_scopes.clone();
+    let ext_unchanged_ratio = pure_metadata_batch.unchanged_ratio;
+    let ext_batch_count = pure_metadata_batch.batch_items;
+    let ext_unchanged_views = pure_metadata_batch.unchanged_views;
+    let ext_batch_ok = ext_unchanged_views == 5 && ext_batch_count == args.ext_batch_size;
+    progress.sample_resources();
+    progress.record_retiring_generations(
+        count_retiring_generations(&live_catalog, &live_mount_id).await?,
+    );
 
     drop(live_catalog);
     live_mount.close().await?;
     file_host.close().await?;
 
-    // Stop continuous background sampler cleanly before computing final peak metrics.
+    // Stop continuous background sampler cleanly before computing final Metric 7 peak resources.
     drop(_liveness);
 
     // Never turn a failed RSS probe into a bogus passing `0 MiB` peak.
     let peak_rss_kib = progress.peak_rss_kib().or_else(sample_rss_kib);
-    let peak_rss_mib = peak_rss_kib.map(|kib| kib as f64 / 1024.0);
-    let peak_wal_mib = progress.peak_wal_bytes().unwrap_or(0) as f64 / (1024.0 * 1024.0);
+    let peak_rss_bytes = progress
+        .peak_rss_bytes()
+        .or_else(|| peak_rss_kib.map(|kib| kib.saturating_mul(1024)));
+    let peak_rss_mib = peak_rss_bytes.map(|bytes| bytes as f64 / (1024.0 * 1024.0));
+    let peak_wal_bytes = progress.peak_wal_bytes().unwrap_or(0);
+    let peak_wal_mib = peak_wal_bytes as f64 / (1024.0 * 1024.0);
+    let peak_retiring_generations = progress.peak_retiring_generations();
     let rss_samples_count = progress.rss_samples();
-    let steady_resources_ok = peak_rss_mib.is_some_and(|mib| mib < 1536.0)
-        && peak_wal_mib < 512.0
-        && max_retiring_generations < 64;
-    let steady_desc = match peak_rss_mib {
-        Some(mib) => format!(
-            "Continuous 100ms-sampled peak RSS={mib:.2}MiB (<1536MiB, samples={rss_samples_count}), peak WAL={peak_wal_mib:.2}MiB (<512MiB), max_retiring_generations={max_retiring_generations} (<64)"
+    let steady_resources_ok = peak_rss_bytes.is_some_and(|b| b < RSS_BUDGET_BYTES)
+        && peak_wal_bytes < WAL_BUDGET_BYTES
+        && peak_retiring_generations < 64;
+    let steady_desc = match (peak_rss_bytes, peak_rss_mib) {
+        (Some(bytes), Some(mib)) => format!(
+            "Continuous 100ms-sampled peak RSS={mib:.2}MiB ({bytes} B < 1.5 GiB, samples={rss_samples_count}), peak WAL={peak_wal_mib:.2}MiB ({peak_wal_bytes} B < 512 MiB), peak_retiring_generations={peak_retiring_generations} (<64)"
         ),
-        None => format!(
-            "unmeasured: RSS sampling failed (samples=0); peak WAL={peak_wal_mib:.2}MiB, max_retiring_generations={max_retiring_generations}"
+        _ => format!(
+            "unmeasured: RSS sampling failed (samples=0); peak WAL={peak_wal_mib:.2}MiB ({peak_wal_bytes} B), peak_retiring_generations={peak_retiring_generations}"
         ),
     };
 
@@ -3384,7 +3487,7 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
             unit: "ms".into(),
             samples: args.live_batch_size,
             measurement_point: format!(
-                "Post-commit {}-item live batch refresh -> exact new file leaf visible in both views: total={live_refresh_ms:.2}ms (commit_apply={commit_apply_ms:.2}ms, date-type={dt_elapsed_ms:.2}ms scope={dt_scope} visible={new_in_dt}, native={nv_elapsed_ms:.2}ms scope={nv_scope} visible={new_in_nv})",
+                "Post-commit {}-item live batch refresh -> exact new file leaf visible in both views: total={live_refresh_ms:.2}ms (commit_apply={commit_apply_ms:.2}ms, date-type={dt_elapsed_ms:.2}ms scope={dt_scope} visible={new_in_dt}, native={nv_elapsed_ms:.2}ms scope={nv_scope} visible={new_in_nv}, all_5_scopes={observed_live_refresh_scopes:?})",
                 args.live_batch_size,
             ),
             passed: live_refresh_ok,
@@ -3397,7 +3500,11 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
             threshold: 20_000.0,
             comparator: "<".into(),
             unit: "ms".into(),
-            samples: usize::from(hot_swap_value.is_some()),
+            samples: if rule_hot_switch_report.is_some() {
+                2
+            } else {
+                0
+            },
             measurement_point: hot_swap_desc,
             passed: hot_swap_ok,
             waived_exception: None,
@@ -3411,9 +3518,12 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
             unit: "ratio".into(),
             samples: ext_batch_count * 5,
             measurement_point: format!(
-                "Pure ext/summary/work_body enrichment ({ext_batch_count} works/batch) hitting Unchanged across {unchanged_views}/5 views"
+                "Pure ext/summary/work_body slow batch ({ext_batch_count} works/batch, apply={:.2}ms, per_item={:.3}ms, plan_total={:.2}ms) hitting Unchanged across {ext_unchanged_views}/5 views",
+                pure_metadata_batch.apply_ms,
+                pure_metadata_batch.per_item_ms,
+                pure_metadata_batch.plan_total_ms,
             ),
-            passed: unchanged_views == 5,
+            passed: ext_batch_ok,
             waived_exception: None,
             run_id: run_id.clone(),
         },
@@ -3440,13 +3550,22 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
         view_reports,
         observed_live_refresh_scopes,
         observed_ext_enrichment_scopes,
-        catalog_hot_lookup_p99_ms,
-        catalog_hot_getattr_p99_ms,
+        GateVerdictDetails {
+            catalog_store_p99_ms,
+            catalog_hot_lookup_p99_ms,
+            catalog_hot_getattr_p99_ms,
+            fskit_p99_ms,
+            fskit_hot,
+            cold_flat_dir: cold_flat_report,
+            cold_nested_dirs: cold_nested_reports,
+            pure_metadata_batch: Some(pure_metadata_batch),
+            rule_hot_switch: rule_hot_switch_report,
+            peak_rss_bytes,
+            peak_wal_bytes,
+            peak_retiring_generations,
+        },
         metrics,
         &waives,
-        peak_rss_mib,
-        peak_wal_mib,
-        max_retiring_generations,
         total_ms,
     );
 

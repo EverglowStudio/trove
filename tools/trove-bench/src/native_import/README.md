@@ -160,6 +160,7 @@ CREATE TABLE ingest_ledger (
 - `work_bodies.content_kind`: Validated against `trove_core::library::catalog::facts::ALLOWED_BODY_FORMATS` (`plain`, `markdown`, `html`, `bbcode`, `richtext`, `json`; empty defaults to `plain`).
 - `files`: Strictly one `trove:file` item (`ItemContentKind::File`) per `(member_external_id, variant_key)` claimed by `FileIdentity`, linked strictly via `Work -> has_artifact -> Artifact -> representation -> File` (zero `Work -> File` relation edges).
 - `edges.relation`: Normalizes `trove:authored_by` -> `trove:authored`, `trove:in_collection`, `trove:tagged`, and typed directed `trove:related_work` / `trove:related_artifact` requiring `trove:relation_kind`. Legacy `trove:related_to` edges are classified deterministically by source evidence, with unclassifiable items recorded in `ImportReport.unclassified_relations`; unknown or retired (`trove:file`) relations fail closed.
+- `ingest_ledger`: Registers verified historical offline version pins into `weft-ingest` via `JobStore::register_offline_version_pins_verified` using the exact `trove-management` publication scope (`trove:<source_id>:<provider>:<workspace>:<node>`), requiring a verified CAS manifest, `LocalFileStatus::Ready`, and an alive `ItemContentKind::File`. `ImportReport` records the full funnel (`version_pin_input`, `version_pin_pinned`, `version_pin_mappable`, `version_pin_ready`, `version_pin_inserted`, `version_pin_already_present`, `version_pin_conflicts`).
 - Sidecar state (`--state-db`): Bound strictly to `(bundle_sha256, transform_version, target_epoch, space_id)` (with any `--creator-aliases` digest folded into `transform_version`) and persisted only after target claims commit so resuming with a different `--batch-size` preserves byte-identical Item and Edge UUIDs.
 
 ## Clustered Shard-Locality Write Order
@@ -215,26 +216,32 @@ native_import bench \
   --search-query "example" \
   --progress-file ./bench-progress.json
 
-# Run full live-mutation benchmarks (incremental refresh, rule hot-swap, ext Unchanged)
+# Run full live-mutation benchmarks (incremental refresh, 100-item pure-metadata batch,
+# rule hot-switch, continuous RSS/WAL/retiring-generation peaks)
 native_import bench \
   --target-sqlite ./library.sqlite \
   --mutate-live \
+  --mount-path /Volumes/Trove \
+  --wide-flat-dir date-type/2026-11-07/video \
+  --ext-batch-size 100 \
   --json-report ./bench-report.json \
   --progress-file ./bench-progress.json
 
 # Fast local scale gate (deterministic skewed synthetic SQLite + ANALYZE, SQL EXPLAIN + Rust refresh decisions)
+# Pass --enforce-w3-refresh to require non-local imported-file Unchanged enforcement once host/core refresh updates land
 native_import scale-gate fast \
   --seed 20261207 \
   --json-report ./scale-gate-fast.json \
   --progress-file ./scale-gate-fast-progress.json
 
 # Full real-library 5-view scale gate emitting structured §6.6 gate_verdict.json
-# (pass --mount-point <DIR> to measure live FSKit lookup/getattr P99, or --waive mount_hot_lookup_p99_ms=<reason> for offline snapshots)
+# (pass --mount-path <DIR> to measure live FSKit stat/readdir P99, or --waive mount_hot_lookup_p99_ms=<reason> for offline snapshots)
 native_import scale-gate full \
   --db ./library.sqlite \
   --output ./gate_verdict.json \
   --cas-root ./cas \
-  --mount-point /Volumes/Trove \
+  --mount-path /Volumes/Trove \
+  --wide-flat-dir date-type/2026-11-07/video \
   --progress-file ./scale-gate-full-progress.json
 
 # Strictly read-only preflight accounting (source objects, existing manifests, bytes to generate, Ready denominator, search budget)
