@@ -791,7 +791,11 @@ async fn bench_read_only_and_mutate_live_verify_refresh_hotswap_and_unchanged_in
     assert!(lm.rule_hot_swap.old_fd_continuous_read_ok);
     assert_eq!(lm.ext_enrichment.batch_items, 100);
     assert_eq!(lm.ext_enrichment.observed_scopes.len(), 5);
-    assert_eq!(lm.ext_enrichment.unchanged_views, 5);
+    assert_eq!(
+        lm.ext_enrichment.unchanged_views, 5,
+        "observed_scopes={:?}",
+        lm.ext_enrichment.observed_scopes
+    );
     assert!(lm.ext_enrichment.date_type_unchanged);
     assert!(lm.ext_enrichment.native_unchanged);
     assert!(live.peak_retiring_generations >= 1);

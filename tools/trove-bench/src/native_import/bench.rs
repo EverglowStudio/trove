@@ -1805,22 +1805,31 @@ pub(super) async fn apply_any_refresh_timed(
     let prev = current_binding(catalog, mount_id, boundary_id).await?;
     let plan_start = Instant::now();
     let snap = namespace.pin(&req.plan, space).await?;
-    let decision = match snap.as_ref() {
-        Some(pinned) => Box::pin(pinned.reader.plan_refresh(&prev, &pinned.input)).await?,
+    let (target, decision) = match snap.as_ref() {
+        Some(pinned) => (
+            pinned.input.clone(),
+            Box::pin(pinned.reader.plan_refresh(&prev, &pinned.input)).await?,
+        ),
         None => {
             let state = library.state().await?;
             let target = DerivedInputVersion {
                 space: space.clone(),
                 version: (&state).into(),
             };
-            Box::pin(namespace.plan_refresh(&prev, &target)).await?
+            let decision = Box::pin(namespace.plan_refresh(&prev, &target)).await?;
+            (target, decision)
         }
     };
     let plan_ms = elapsed_ms(plan_start);
     let label = scope_label(&decision).to_owned();
     let refresh_start = Instant::now();
     let (dirty_subtrees_len, next_root) = match decision {
-        DerivedRefresh::Unchanged(_) => (Some(0), prev_root),
+        DerivedRefresh::Unchanged(plan) => {
+            catalog
+                .advance_derived_unchanged(mount_id, &prev, &target, &plan)
+                .await?;
+            (Some(0), prev_root)
+        }
         DerivedRefresh::Partial {
             plan,
             dirty_directories,
