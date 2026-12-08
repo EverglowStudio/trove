@@ -7,10 +7,14 @@ use unicode_normalization::{UnicodeNormalization, is_nfc};
 const MAX_IDENTICAL_BASE_COLLISIONS: usize = 65_536;
 
 /// Deterministic collision ordering key for `date-type` siblings:
-/// `(first_import_ms ASC, artifact_id ASC, variant_key ASC, identity ASC)`.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// `(timestamp_ns ASC, artifact_id ASC, variant_key ASC, identity ASC)`.
+///
+/// Unifies regular items (`entry.mtime_ns` in nanoseconds) and representations
+/// (`first_import_ms * 1_000_000` in nanoseconds) onto a single lossless
+/// nanosecond timeline so mixed directories compare chronologically.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) struct DateCollisionKey {
-    pub first_import_ms: i64,
+    pub timestamp_ns: i128,
     pub artifact_id: String,
     pub variant_key: String,
     pub identity: String,
@@ -20,7 +24,7 @@ impl DateCollisionKey {
     pub(super) fn for_entry(entry: &ViewEntry) -> Result<Self, ConnectError> {
         let identity = identity_key(entry)?;
         Ok(Self {
-            first_import_ms: entry.mtime_ns.unwrap_or(i64::MAX),
+            timestamp_ns: entry.mtime_ns.map(i128::from).unwrap_or(i128::MAX),
             artifact_id: String::new(),
             variant_key: String::new(),
             identity,
@@ -33,8 +37,12 @@ impl DateCollisionKey {
         artifact_id: String,
         variant_key: Option<String>,
     ) -> Result<Self, ConnectError> {
+        let timestamp_ns = first_import_ms
+            .map(|ms| i128::from(ms) * 1_000_000)
+            .or_else(|| entry.mtime_ns.map(i128::from))
+            .unwrap_or(i128::MAX);
         Ok(Self {
-            first_import_ms: first_import_ms.unwrap_or(i64::MAX),
+            timestamp_ns,
             artifact_id,
             variant_key: variant_key.unwrap_or_else(|| DEFAULT_VARIANT_KEY.to_owned()),
             identity: identity_key(entry)?,
@@ -42,6 +50,7 @@ impl DateCollisionKey {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct ExecutedEntry {
     pub entry: ViewEntry,
     pub collision_key: Option<DateCollisionKey>,
@@ -178,7 +187,7 @@ pub(super) fn assign_materialized(entries: &mut [ExecutedEntry]) -> Result<(), C
 /// Split an extension only for files with a clean ASCII alphanumeric extension,
 /// never splitting `[yy-mm-dd HH.MM]` timestamps or `{code}.{scope}` prefixes
 /// on directories or extensionless files.
-fn split_date_extension(base: &str, is_dir: bool) -> (&str, &str) {
+pub(super) fn split_date_extension(base: &str, is_dir: bool) -> (&str, &str) {
     if is_dir {
         return (base, "");
     }
@@ -188,16 +197,32 @@ fn split_date_extension(base: &str, is_dir: bool) -> (&str, &str) {
     }
 }
 
-fn numbered(base: &str, number: u32, is_dir: bool) -> Result<String, ConnectError> {
+/// Append a collision disambiguation suffix ` (N)` before the file extension
+/// while keeping the final NFC UTF-8 component strictly within
+/// `DATE_FINAL_NAME_BUDGET_BYTES` (255 bytes). Bases within the 245-byte
+/// `DATE_LEAF_BUDGET_BYTES` preserve their full stem for suffixes up to 10 bytes
+/// (` (2)` -> 249B through ` (9999999)` -> 255B); longer suffixes trim the stem
+/// on a UTF-8 scalar boundary and guarantee a non-empty NFC result <= 255 bytes.
+pub(super) fn numbered(base: &str, number: u32, is_dir: bool) -> Result<String, ConnectError> {
     let (stem, extension) = split_date_extension(base, is_dir);
     let suffix = format!(" ({number})");
-    let budget = 255usize
+    let budget = date_layout::DATE_FINAL_NAME_BUDGET_BYTES
         .checked_sub(extension.len() + suffix.len())
         .ok_or_else(name_capacity)?;
-    Ok(format!(
-        "{}{suffix}{extension}",
-        &stem[..stem.floor_char_boundary(budget)]
-    ))
+    let prefix_end = stem.floor_char_boundary(budget);
+    if prefix_end == 0 {
+        return Err(name_capacity());
+    }
+    let candidate = format!("{}{suffix}{extension}", &stem[..prefix_end]);
+    let candidate = if is_nfc(&candidate) {
+        candidate
+    } else {
+        candidate.nfc().collect()
+    };
+    if candidate.len() > date_layout::DATE_FINAL_NAME_BUDGET_BYTES {
+        return Err(name_capacity());
+    }
+    Ok(candidate)
 }
 
 /// Extract `{code}` from `{code}.{scope} ...` when the prefix unambiguously
@@ -247,7 +272,7 @@ fn extract_code_prefix<'a>(
 
 /// If `name` carries a canonical collision ordinal ` (N)` (`N >= 2`) immediately
 /// before its extension, return `(stem_prefix, extension, N)`.
-fn strip_collision_ordinal(name: &str, is_dir: bool) -> Option<(&str, &str, u32)> {
+pub(super) fn strip_collision_ordinal(name: &str, is_dir: bool) -> Option<(&str, &str, u32)> {
     let (stem, extension) = split_date_extension(name, is_dir);
     let inner = stem.strip_suffix(')')?;
     let (prefix, digits) = inner.rsplit_once(" (")?;
@@ -262,7 +287,7 @@ fn strip_collision_ordinal(name: &str, is_dir: bool) -> Option<(&str, &str, u32)
     (number >= 2).then_some((prefix, extension, number))
 }
 
-fn normalized_literal(item: &ExecutedEntry) -> String {
+pub(super) fn normalized_literal(item: &ExecutedEntry) -> String {
     if item.escaped {
         unescape_to_literal(&item.entry.name)
     } else {
@@ -1087,5 +1112,136 @@ mod tests {
         assert!(second_page.has_more);
         assert_eq!(second_page.entries.len(), 5);
         assert_eq!(second_page.entries[0].name, "lc.alice Unique Entry 00005");
+    }
+
+    #[test]
+    fn date_name_budget_locks_245b_nfc_base_and_255b_disambiguated_limit() {
+        use unicode_normalization::UnicodeNormalization;
+
+        assert_eq!(date_layout::DATE_LEAF_BUDGET_BYTES, 245);
+        assert_eq!(date_layout::DATE_FINAL_NAME_BUDGET_BYTES, 255);
+        assert_eq!(date_layout::DATE_DISAMBIGUATION_RESERVE_BYTES, 10);
+
+        // Exact 245B ASCII base + ` (2)` fits within 249B <= 255B without trimming.
+        let base_245 = format!("{}.jpg", "a".repeat(241));
+        assert_eq!(base_245.len(), 245);
+        let n2 = numbered(&base_245, 2, false).unwrap();
+        assert_eq!(n2.len(), 249);
+        assert!(n2.ends_with(" (2).jpg"));
+
+        // 7-digit ordinal ` (9999999)` is 10B -> exact 255B ceiling without trimming.
+        let n_max_reserve = numbered(&base_245, 9_999_999, false).unwrap();
+        assert_eq!(n_max_reserve.len(), 255);
+        assert!(n_max_reserve.ends_with(" (9999999).jpg"));
+
+        // 8-digit ordinal ` (10000000)` is 11B -> trims 1 byte from stem so final <= 255B.
+        let n_over_reserve = numbered(&base_245, 10_000_000, false).unwrap();
+        assert_eq!(n_over_reserve.len(), 255);
+        assert!(n_over_reserve.ends_with(" (10000000).jpg"));
+
+        // Multi-byte UTF-8 CJK (3B/char) + emoji (4B/char) base near 245B trims cleanly on
+        // scalar boundaries and preserves valid NFC within 255B.
+        let cjk_base = format!("{}🎨.webp", "画".repeat(78));
+        assert!(cjk_base.len() <= 245);
+        let cjk_num = numbered(&cjk_base, 12_345_678, false).unwrap();
+        assert!(cjk_num.len() <= date_layout::DATE_FINAL_NAME_BUDGET_BYTES);
+        assert_eq!(cjk_num, cjk_num.nfc().collect::<String>());
+        assert!(cjk_num.ends_with(" (12345678).webp"));
+
+        // NFD combining sequence normalizes to NFC before budgeting (never splits combining mark).
+        let nfd_base = format!("{}.png", "e\u{0301}".repeat(120));
+        let nfd_num = numbered(&nfd_base, 2, false).unwrap();
+        assert!(nfd_num.len() <= date_layout::DATE_FINAL_NAME_BUDGET_BYTES);
+        assert_eq!(nfd_num, nfd_num.nfc().collect::<String>());
+        assert!(nfd_num.ends_with(" (2).png"));
+    }
+
+    #[test]
+    fn mixed_regular_mtime_ns_and_variant_first_import_ms_share_unified_nanosecond_sort() {
+        let make_entry = |id: &str, mtime_ns: Option<i64>| ViewEntry {
+            identity: EntryIdentity::Item {
+                unit: ResultUnit::Work,
+                id: id.into(),
+            },
+            target: ViewTarget::File {
+                item: crate::library::ItemSummary {
+                    id: id.into(),
+                    kind: crate::library::ItemContentKind::File,
+                    types: vec!["trove:file".into()],
+                    title: "photo.jpg".into(),
+                    file: Some(crate::library::ItemFile {
+                        hash: format!("{id:0>64}"),
+                        size: 128,
+                        media_type: "image/jpeg".into(),
+                    }),
+                    alive: true,
+                },
+            },
+            name: "photo.jpg".into(),
+            field_used: None,
+            date_family: None,
+            mtime_ns,
+        };
+
+        let regular_none = make_entry("w-none", None);
+        let regular_early = make_entry("w-early", Some(1_700_000_000_000_000_000));
+        let variant_mid = make_entry("w-variant", Some(9_000_000_000_000_000_000));
+        let regular_late_sub_ms = make_entry("w-late", Some(1_700_000_001_000_000_500));
+        let variant_none_fallback = make_entry("w-fallback", Some(1_700_000_000_500_000_000));
+
+        let mut items = vec![
+            ExecutedEntry::plain(regular_late_sub_ms, false),
+            ExecutedEntry {
+                collision_key: Some(
+                    DateCollisionKey::for_representation(
+                        &variant_mid,
+                        Some(1_700_000_001_000),
+                        "art-mid".into(),
+                        Some("orig".into()),
+                    )
+                    .unwrap(),
+                ),
+                entry: variant_mid,
+                escaped: false,
+            },
+            ExecutedEntry::plain(regular_early, false),
+            ExecutedEntry {
+                collision_key: Some(
+                    DateCollisionKey::for_representation(
+                        &variant_none_fallback,
+                        None,
+                        "art-fb".into(),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+                entry: variant_none_fallback,
+                escaped: false,
+            },
+            ExecutedEntry::plain(regular_none, false),
+        ];
+
+        assign_materialized(&mut items).unwrap();
+
+        let by_id: BTreeMap<String, String> = items
+            .into_iter()
+            .map(|item| {
+                let EntryIdentity::Item { id, .. } = item.entry.identity else {
+                    panic!("expected item identity");
+                };
+                (id, item.entry.name)
+            })
+            .collect();
+
+        // Exact unified nanosecond order (undated items sort last at `i128::MAX`):
+        // 1_700_000_000.0s (w-early) < 1_700_000_000.5s (w-fallback via mtime_ns)
+        // < 1_700_000_001.0s (w-variant via first_import_ms * 1_000_000)
+        // < 1_700_000_001.0000005s (w-late via mtime_ns)
+        // < i128::MAX (w-none missing timestamp)
+        assert_eq!(by_id["w-early"], "photo.jpg");
+        assert_eq!(by_id["w-fallback"], "photo (2).jpg");
+        assert_eq!(by_id["w-variant"], "photo (3).jpg");
+        assert_eq!(by_id["w-late"], "photo (4).jpg");
+        assert_eq!(by_id["w-none"], "photo (5).jpg");
     }
 }

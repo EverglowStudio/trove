@@ -15,9 +15,16 @@ use weft_core::ConnectError;
 
 pub const GROUP_TZ: &str = "Asia/Shanghai";
 pub(crate) const UTC_PLUS_8_SECS: i64 = 8 * 3600;
-/// Maximum UTF-8 byte budget for a dynamic `date-type` leaf or work folder name
-/// before collision numbering (` (999)`), keeping every final name <= 255 bytes.
+/// Maximum UTF-8 byte budget for an NFC base `date-type` leaf or work folder name
+/// before disambiguation suffix allocation.
 pub const DATE_LEAF_BUDGET_BYTES: usize = readable_names::BASE_BYTES;
+/// Maximum final UTF-8 NFC byte budget for any `date-type` directory component
+/// after appending a disambiguation suffix (` (2)` .. ` (9999999)`).
+pub const DATE_FINAL_NAME_BUDGET_BYTES: usize = 255;
+/// Reserved UTF-8 byte headroom for disambiguation suffixes (`255 - 245 = 10` bytes,
+/// fitting ` (2)` at 249B through ` (9999999)` at 255B without truncating a 245B base).
+pub const DATE_DISAMBIGUATION_RESERVE_BYTES: usize =
+    DATE_FINAL_NAME_BUDGET_BYTES - DATE_LEAF_BUDGET_BYTES;
 /// Soft UTF-8 byte budget for `{scope}` inside `{code}.{scope}`.
 pub const DATE_SCOPE_MAX_BYTES: usize = 48;
 
@@ -50,6 +57,29 @@ pub(super) fn retained_import_day(properties: &ItemProperties) -> Option<super::
         }
     }
     Some(super::DateGroupKey::Unknown)
+}
+
+/// Extract the UTC+8 calendar year group key for a single `TimeField` from
+/// hydrated properties, returning `None` when the field is absent or invalid.
+pub(super) fn year_key_from_property(
+    properties: &ItemProperties,
+    field: TimeField,
+) -> Option<super::DateGroupKey> {
+    if let Some(value) = properties.get(field.property()) {
+        let ms = value.as_i64()?;
+        let date = utc_plus_8_date_from_ms(ms)?;
+        return Some(super::DateGroupKey::Year {
+            year: i16::try_from(date.year()).ok()?,
+        });
+    }
+    if let Some(value) = properties.get(field.civil_property()) {
+        let days = value.as_i64()?;
+        let date = civil_date(days)?;
+        return Some(super::DateGroupKey::Year {
+            year: i16::try_from(date.year()).ok()?,
+        });
+    }
+    None
 }
 
 /// Resolve the UTC+8 calendar day mtime (nanoseconds since Unix epoch) of one

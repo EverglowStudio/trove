@@ -263,6 +263,34 @@ fn work_id(entry: &ViewEntry) -> &str {
     }
 }
 
+fn expected_plan_digest(definition: &ViewDefinition, matching: &CompiledQuery) -> String {
+    let mut stripped = definition.clone();
+    stripped.providers.clear();
+    let definition_bytes = serde_json::to_vec(&("inline", &stripped, matching)).unwrap();
+    let renderer_version = trove_core::library::views::renderer_version_tag();
+    let mut hasher = blake3::Hasher::new_derive_key("weft.mount.derived.plan-digest.v1");
+    hasher.update(&1u32.to_be_bytes());
+    let root = b"trove:plan";
+    hasher.update(&(root.len() as u64).to_be_bytes());
+    hasher.update(root);
+    hasher.update(&(definition_bytes.len() as u64).to_be_bytes());
+    hasher.update(&definition_bytes);
+    hasher.update(&(renderer_version.len() as u64).to_be_bytes());
+    hasher.update(renderer_version.as_bytes());
+    let mut sorted = definition.providers.clone();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    hasher.update(&(sorted.len() as u64).to_be_bytes());
+    for spec in &sorted {
+        let id = format!("provider:{}", spec.id);
+        let bytes = serde_json::to_vec(spec).unwrap();
+        hasher.update(&(id.len() as u64).to_be_bytes());
+        hasher.update(id.as_bytes());
+        hasher.update(&(bytes.len() as u64).to_be_bytes());
+        hasher.update(&bytes);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
 #[test]
 fn compiled_plan_keeps_exact_validation_and_hash_without_capturing_old_head() {
     let definition = definition("fixture:published");
@@ -280,9 +308,7 @@ fn compiled_plan_keeps_exact_validation_and_hash_without_capturing_old_head() {
     let first = ViewPlan::from_compiled(definition.clone(), matching.clone(), &state).unwrap();
     assert_eq!(
         first.generation.plan,
-        blake3::hash(&serde_json::to_vec(&(RENDERER_VERSION, &definition, &matching)).unwrap())
-            .to_hex()
-            .to_string()
+        expected_plan_digest(&definition, &matching)
     );
     let next = ViewPlan::from_compiled(
         definition.clone(),

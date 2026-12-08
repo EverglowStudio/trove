@@ -1,12 +1,63 @@
 use super::*;
-use crate::library::{ItemPredicate, ItemQuery, ItemQueryScope, ItemSpaceState};
-use std::collections::BTreeSet;
+use crate::library::{
+    ItemPredicate, ItemPropertyFilter, ItemPropertyOperator, ItemPropertyState, ItemQuery,
+    ItemQueryScope, ItemScalar, ItemSpaceState,
+    catalog::{
+        CONFIRMED_PROPERTY, EXTERNAL_ID_PROPERTY, RELATION_KIND_PROPERTY, ROLE_PROPERTY,
+        SOURCE_PROPERTY,
+        facts::{
+            BODY_FORMAT_PROPERTY, DISPLAY_UNIT_REF, DURATION_MS, HEIGHT, IS_PAID, IS_PREFERRED,
+            MEDIA_KIND, MEDIA_MIME, MEDIA_ROLE, PAGE_ORDINAL, PROVIDER_TAG_KEY, PROVIDER_TAG_REF,
+            RATING100, SOURCE_HOST, SOURCE_KEY, SOURCE_PARENT_DIR, SOURCE_PROVIDER,
+            SOURCE_REL_PATH, SOURCE_ROOT_ID, SOURCE_URL, SUMMARY_PROPERTY, TAG_SCOPE_REF,
+            TimeField, USER_NOTE_PROPERTY, VARIANT_KEY, VISIBILITY, WIDTH,
+        },
+    },
+};
+use std::collections::{BTreeMap, BTreeSet};
 use weft_core::ConnectError;
 
 /// Semantic version of the view renderer and dynamic naming rules.
-/// Included in `ViewPlan::compiled_hash` so renderer upgrades trigger a clean
-/// `publish_derived` generation swap without mutating CRDT items.
+/// Included in `ViewPlan::compiled_hash` and `PlanDigestInputs` so renderer
+/// upgrades trigger a clean `publish_derived` generation swap without mutating
+/// CRDT items.
 pub const RENDERER_VERSION: u32 = 2;
+
+const PLAN_DIGEST_CONTEXT: &str = "weft.mount.derived.plan-digest.v1";
+const PLAN_INTERNAL_FORMAT: u32 = 1;
+const PLAN_INTERNAL_ROOT: &[u8] = b"trove:plan";
+const MAX_RUNTIME_COMPONENTS: usize = 256;
+const MAX_RUNTIME_COMPONENT_ID_BYTES: usize = 256;
+const MAX_DERIVED_KEY_BYTES: usize = 16 * 1024;
+const MAX_DERIVED_PLAN_BYTES: usize = 4 * 1024 * 1024;
+
+/// Frozen, canonical digest inputs for one compiled `ViewPlan`.
+///
+/// Feeding these fields into `weft_mount_catalog::compute_derived_plan_digest`
+/// (or calling `ViewPlan::derived_plan_digest`) produces an identical,
+/// provider-order-independent 64-hex-char blake3 digest across peers on reopen,
+/// binding template, user overrides, runtime plugin manifest rules, and
+/// `RENDERER_VERSION` with zero CRDT writes when runtime manifests update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanDigestInputs {
+    pub definition_bytes: Vec<u8>,
+    pub renderer_version: String,
+    pub runtime_components: Vec<(String, Vec<u8>)>,
+}
+
+impl PlanDigestInputs {
+    pub fn component_refs(&self) -> Vec<(&str, &[u8])> {
+        self.runtime_components
+            .iter()
+            .map(|(id, bytes)| (id.as_str(), bytes.as_slice()))
+            .collect()
+    }
+}
+
+/// Format the canonical renderer version token bound into derived plan digests.
+pub fn renderer_version_tag() -> String {
+    format!("trove-views-v{RENDERER_VERSION}")
+}
 
 /// The UI and expected-directory producer consume this same immutable plan.
 /// It owns no pool, watch task, filesystem entry, or unbounded result cache.
@@ -118,12 +169,35 @@ impl ViewPlan {
         Ok(())
     }
 
-    /// Shared validation/hash for live and saved plans. The hash
-    /// covers only the exact program, independently of its input version.
-    pub(crate) fn compiled_hash(
+    /// Freeze this plan's template, user overrides, expanded matching query,
+    /// `RENDERER_VERSION`, and order-independent runtime plugin manifest rules
+    /// into canonical inputs compatible with
+    /// `weft_mount_catalog::compute_derived_plan_digest`.
+    pub fn digest_inputs(&self) -> Result<PlanDigestInputs, ConnectError> {
+        Self::digest_inputs_for(&self.definition, &self.matching)
+    }
+
+    /// Compute the deterministic 64-hex-char `DerivedPlan::digest` matching
+    /// `weft_mount_catalog::compute_derived_plan_digest(format, root, ...)`
+    /// byte-for-byte across peers without requiring CRDT writes on manifest updates.
+    pub fn derived_plan_digest(
+        &self,
+        format: u32,
+        root: &DirectoryKey,
+    ) -> Result<String, ConnectError> {
+        self.node(root)?;
+        let root_key = serde_json::to_vec(root).map_err(|_| invalid("directory key encoding"))?;
+        if root_key.is_empty() || root_key.len() > MAX_DERIVED_KEY_BYTES {
+            return Err(invalid("directory key exceeds derived digest budget"));
+        }
+        let inputs = self.digest_inputs()?;
+        compute_derived_plan_digest_raw(format, &root_key, &inputs)
+    }
+
+    pub(crate) fn digest_inputs_for(
         definition: &ViewDefinition,
         matching: &CompiledQuery,
-    ) -> Result<String, ConnectError> {
+    ) -> Result<PlanDigestInputs, ConnectError> {
         validate(definition)?;
         matching.validate()?;
         // Validate the actual scope/predicate with Weft's static query rules.
@@ -168,14 +242,59 @@ impl ViewPlan {
         {
             return Err(invalid("invalid compiled query references"));
         }
-        let mut canonical = definition.clone();
-        canonical.providers.sort_by(|a, b| a.id.cmp(&b.id));
-        let encoded = serde_json::to_vec(&(RENDERER_VERSION, &canonical, matching))
-            .map_err(|_| invalid("view encoding"))?;
-        if encoded.len() > 4 * 1024 * 1024 {
+
+        // Freeze template + persisted user overrides independently of runtime
+        // plugin load order, and emit every active provider rule as an
+        // order-independent runtime component.
+        let definition_bytes = if let Some(preset_kind) = detect_preset_kind(definition) {
+            serde_json::to_vec(&(
+                "preset",
+                preset_kind,
+                &definition.identity,
+                &definition.query,
+                &definition.unit,
+                &definition.dates,
+                &definition.minimum_date,
+                &definition.order,
+                matching,
+            ))
+            .map_err(|_| invalid("view encoding"))?
+        } else {
+            let mut stripped = definition.clone();
+            stripped.providers.clear();
+            serde_json::to_vec(&("inline", &stripped, matching))
+                .map_err(|_| invalid("view encoding"))?
+        };
+        if definition_bytes.len() > MAX_DERIVED_PLAN_BYTES {
             return Err(invalid("view exceeds 4 MiB"));
         }
-        Ok(blake3::hash(&encoded).to_hex().to_string())
+
+        let mut sorted_providers = definition.providers.clone();
+        sorted_providers.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut runtime_components = Vec::with_capacity(sorted_providers.len());
+        for spec in &sorted_providers {
+            let id = format!("provider:{}", spec.id);
+            let bytes = serde_json::to_vec(spec).map_err(|_| invalid("provider rule encoding"))?;
+            runtime_components.push((id, bytes));
+        }
+
+        Ok(PlanDigestInputs {
+            definition_bytes,
+            renderer_version: renderer_version_tag(),
+            runtime_components,
+        })
+    }
+
+    /// Shared validation/hash for live and saved plans. The hash
+    /// covers the exact template, user overrides, runtime plugin manifest
+    /// rules, and `RENDERER_VERSION` independently of input version or plugin
+    /// load order.
+    pub(crate) fn compiled_hash(
+        definition: &ViewDefinition,
+        matching: &CompiledQuery,
+    ) -> Result<String, ConnectError> {
+        let inputs = Self::digest_inputs_for(definition, matching)?;
+        compute_derived_plan_digest_raw(PLAN_INTERNAL_FORMAT, PLAN_INTERNAL_ROOT, &inputs)
     }
 
     pub fn node<'a>(&'a self, directory: &DirectoryKey) -> Result<&'a Node, ConnectError> {
@@ -374,7 +493,10 @@ fn validate_node(
         ));
     }
     match &node.operation {
-        Operation::Branch { branches, .. } => {
+        Operation::Branch {
+            branches,
+            directories,
+        } => {
             let mut branch_ids = BTreeSet::new();
             if branches.is_empty() || branches.len() > presets::MAX_MANIFEST_PROVIDERS + 1 {
                 return Err(invalid("branch budget exceeded"));
@@ -393,6 +515,7 @@ fn validate_node(
                 }
                 validate_node(&branch.next, depth + 1, ids)?;
             }
+            validate_independent_branches(branches, *directories)?;
         }
         Operation::Group { key, next, .. } | Operation::OptionalLevel { key, next } => {
             match key {
@@ -654,4 +777,788 @@ pub(crate) fn page_limit(after: &str, limit: u32) -> Result<(), ConnectError> {
         return Err(invalid("view page budget exceeded"));
     }
     Ok(())
+}
+
+pub(crate) fn detect_preset_kind(definition: &ViewDefinition) -> Option<saved::SavedPresetKind> {
+    let mut sorted_providers = definition.providers.clone();
+    sorted_providers.sort_by(|a, b| a.id.cmp(&b.id));
+    let sorted_differs = sorted_providers != definition.providers;
+
+    if definition.tree == presets::native_with_providers(&definition.providers).tree
+        || (sorted_differs
+            && definition.tree == presets::native_with_providers(&sorted_providers).tree)
+    {
+        return Some(saved::SavedPresetKind::Native);
+    }
+    if definition.tree == presets::date_type_with_providers(&definition.providers).tree
+        || (sorted_differs
+            && definition.tree == presets::date_type_with_providers(&sorted_providers).tree)
+    {
+        return Some(saved::SavedPresetKind::DateType);
+    }
+    None
+}
+
+fn compute_derived_plan_digest_raw(
+    format: u32,
+    root_key: &[u8],
+    inputs: &PlanDigestInputs,
+) -> Result<String, ConnectError> {
+    if format == 0
+        || root_key.is_empty()
+        || root_key.len() > MAX_DERIVED_KEY_BYTES
+        || inputs.definition_bytes.is_empty()
+        || inputs.definition_bytes.len() > MAX_DERIVED_PLAN_BYTES
+    {
+        return Err(invalid("invalid derived plan digest inputs"));
+    }
+    if inputs.renderer_version.is_empty()
+        || inputs.renderer_version.len() > MAX_RUNTIME_COMPONENT_ID_BYTES
+        || inputs.renderer_version.contains('\0')
+    {
+        return Err(invalid("invalid derived plan renderer version"));
+    }
+    if inputs.runtime_components.len() > MAX_RUNTIME_COMPONENTS {
+        return Err(invalid("derived plan runtime component budget exceeded"));
+    }
+    let mut canonical = BTreeMap::<&str, &[u8]>::new();
+    for (id, bytes) in &inputs.runtime_components {
+        if id.is_empty() || id.len() > MAX_RUNTIME_COMPONENT_ID_BYTES || id.contains('\0') {
+            return Err(invalid("invalid derived plan runtime component id"));
+        }
+        if bytes.len() > MAX_DERIVED_PLAN_BYTES {
+            return Err(invalid("derived plan runtime component exceeds 4 MiB"));
+        }
+        if let Some(existing) = canonical.insert(id.as_str(), bytes.as_slice())
+            && existing != bytes.as_slice()
+        {
+            return Err(invalid("conflicting derived plan runtime component"));
+        }
+    }
+
+    let mut hasher = blake3::Hasher::new_derive_key(PLAN_DIGEST_CONTEXT);
+    hasher.update(&format.to_be_bytes());
+    hasher.update(&(root_key.len() as u64).to_be_bytes());
+    hasher.update(root_key);
+    hasher.update(&(inputs.definition_bytes.len() as u64).to_be_bytes());
+    hasher.update(&inputs.definition_bytes);
+    hasher.update(&(inputs.renderer_version.len() as u64).to_be_bytes());
+    hasher.update(inputs.renderer_version.as_bytes());
+    hasher.update(&(canonical.len() as u64).to_be_bytes());
+    for (id, bytes) in canonical {
+        hasher.update(&(id.len() as u64).to_be_bytes());
+        hasher.update(id.as_bytes());
+        hasher.update(&(bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+const MAX_DISJOINT_DEPTH: usize = 16;
+
+/// Enforce that every `Branch` with `independent: true` is provably mutually
+/// exclusive with every earlier sibling branch, preventing duplicate/overlapping
+/// directory entries when prior-branch negations are omitted at execution time.
+fn validate_independent_branches(
+    branches: &[Branch],
+    directories: bool,
+) -> Result<(), ConnectError> {
+    let effective: Vec<ItemPredicate> = branches
+        .iter()
+        .map(|branch| effective_branch_predicate(branch, 0))
+        .collect();
+    for (index, branch) in branches.iter().enumerate() {
+        if !branch.independent || index == 0 {
+            continue;
+        }
+        for prior_index in 0..index {
+            let disjoint = predicates_disjoint(&effective[prior_index], &effective[index], 0)
+                || (!directories && branch_artifact_disjoint(&branches[prior_index], branch));
+            if !disjoint {
+                return Err(invalid(
+                    "independent branch must be provably mutually exclusive with prior branches",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_trivially_true(predicate: &ItemPredicate) -> bool {
+    match predicate {
+        ItemPredicate::And { predicates } => predicates.is_empty(),
+        ItemPredicate::Filter { filter } => filter.types.is_empty() && filter.properties.is_empty(),
+        _ => false,
+    }
+}
+
+fn is_trivially_false(predicate: &ItemPredicate) -> bool {
+    matches!(predicate, ItemPredicate::Or { predicates } if predicates.is_empty())
+}
+
+fn effective_branch_predicate(branch: &Branch, depth: usize) -> ItemPredicate {
+    if depth >= MAX_DISJOINT_DEPTH {
+        return branch.predicate.clone();
+    }
+    if let Operation::Branch { branches, .. } = &branch.next.operation
+        && !branches.is_empty()
+    {
+        let child_union = predicate_or(
+            branches
+                .iter()
+                .map(|child| effective_branch_predicate(child, depth + 1))
+                .collect(),
+        );
+        if is_trivially_true(&branch.predicate) {
+            return child_union;
+        }
+        return predicate_and(branch.predicate.clone(), child_union);
+    }
+    branch.predicate.clone()
+}
+
+fn is_single_valued_property(key: &str) -> bool {
+    matches!(
+        key,
+        EXTERNAL_ID_PROPERTY
+            | SOURCE_PROPERTY
+            | CONFIRMED_PROPERTY
+            | ROLE_PROPERTY
+            | RELATION_KIND_PROPERTY
+            | TAG_SCOPE_REF
+            | PROVIDER_TAG_REF
+            | PROVIDER_TAG_KEY
+            | SOURCE_PROVIDER
+            | SOURCE_KEY
+            | SOURCE_URL
+            | SOURCE_HOST
+            | SOURCE_ROOT_ID
+            | SOURCE_PARENT_DIR
+            | SOURCE_REL_PATH
+            | MEDIA_KIND
+            | MEDIA_MIME
+            | MEDIA_ROLE
+            | DISPLAY_UNIT_REF
+            | PAGE_ORDINAL
+            | WIDTH
+            | HEIGHT
+            | DURATION_MS
+            | RATING100
+            | VARIANT_KEY
+            | IS_PREFERRED
+            | IS_PAID
+            | VISIBILITY
+            | SUMMARY_PROPERTY
+            | BODY_FORMAT_PROPERTY
+            | USER_NOTE_PROPERTY
+    ) || TimeField::ALL
+        .iter()
+        .any(|field| key == field.property() || key == field.civil_property())
+}
+
+fn scalars_provably_distinct(left: &ItemScalar, right: &ItemScalar) -> bool {
+    match (left, right) {
+        (ItemScalar::Null, ItemScalar::Null) => false,
+        (ItemScalar::Null, _) | (_, ItemScalar::Null) => true,
+        (ItemScalar::Bool(a), ItemScalar::Bool(b)) => a != b,
+        (ItemScalar::String(a), ItemScalar::String(b)) => a != b,
+        (ItemScalar::Integer(a), ItemScalar::Integer(b)) => a != b,
+        (ItemScalar::Unsigned(a), ItemScalar::Unsigned(b)) => a != b,
+        (ItemScalar::Integer(a), ItemScalar::Unsigned(b))
+        | (ItemScalar::Unsigned(b), ItemScalar::Integer(a)) => i128::from(*a) != i128::from(*b),
+        (ItemScalar::Float(a), ItemScalar::Float(b)) => !a.is_nan() && !b.is_nan() && a != b,
+        // Conservative across Float vs Integer/Unsigned to avoid precision traps.
+        (ItemScalar::Float(_), ItemScalar::Integer(_) | ItemScalar::Unsigned(_))
+        | (ItemScalar::Integer(_) | ItemScalar::Unsigned(_), ItemScalar::Float(_)) => false,
+        // Distinct non-numeric scalar domains (e.g. Bool vs String, String vs Integer).
+        _ => true,
+    }
+}
+
+#[derive(Default)]
+struct ConjunctFacts<'a> {
+    single_eq: Vec<(&'a str, &'a ItemScalar)>,
+    present_keys: BTreeSet<&'a str>,
+    missing_keys: BTreeSet<&'a str>,
+    negated: Vec<&'a ItemPredicate>,
+    or_terms: Vec<&'a [ItemPredicate]>,
+}
+
+fn collect_conjunct_facts<'a>(
+    predicate: &'a ItemPredicate,
+    facts: &mut ConjunctFacts<'a>,
+    depth: usize,
+) {
+    if depth >= MAX_DISJOINT_DEPTH {
+        return;
+    }
+    match predicate {
+        ItemPredicate::And { predicates } => {
+            for child in predicates {
+                collect_conjunct_facts(child, facts, depth + 1);
+            }
+        }
+        ItemPredicate::Or { predicates } => {
+            facts.or_terms.push(predicates.as_slice());
+        }
+        ItemPredicate::Not { predicate } => {
+            facts.negated.push(predicate.as_ref());
+        }
+        ItemPredicate::Filter { filter } => {
+            for prop in &filter.properties {
+                if let Some(root) = prop.path.first() {
+                    facts.present_keys.insert(root.as_str());
+                }
+                if prop.path.len() == 1
+                    && prop.operator == ItemPropertyOperator::Eq
+                    && is_single_valued_property(&prop.path[0])
+                {
+                    facts.single_eq.push((prop.path[0].as_str(), &prop.value));
+                }
+            }
+        }
+        ItemPredicate::PropertyState { property, state } => match state {
+            ItemPropertyState::Present => {
+                facts.present_keys.insert(property.as_str());
+            }
+            ItemPropertyState::Missing => {
+                facts.missing_keys.insert(property.as_str());
+            }
+        },
+        _ => {}
+    }
+}
+
+fn predicates_disjoint(left: &ItemPredicate, right: &ItemPredicate, depth: usize) -> bool {
+    if depth >= MAX_DISJOINT_DEPTH {
+        return false;
+    }
+    if is_trivially_false(left) || is_trivially_false(right) {
+        return true;
+    }
+
+    let mut left_facts = ConjunctFacts::default();
+    let mut right_facts = ConjunctFacts::default();
+    collect_conjunct_facts(left, &mut left_facts, 0);
+    collect_conjunct_facts(right, &mut right_facts, 0);
+
+    // Proof 1a: distinct `Eq` scalar values on a known single-valued property.
+    for (lk, lv) in &left_facts.single_eq {
+        for (rk, rv) in &right_facts.single_eq {
+            if lk == rk && scalars_provably_distinct(lv, rv) {
+                return true;
+            }
+        }
+    }
+
+    // Proof 1b: property required present vs required missing.
+    if left_facts
+        .present_keys
+        .iter()
+        .any(|k| right_facts.missing_keys.contains(k))
+        || right_facts
+            .present_keys
+            .iter()
+            .any(|k| left_facts.missing_keys.contains(k))
+    {
+        return true;
+    }
+
+    // Proof 2: syntactic negation (`Not(Q)` on one side, premise implies `Q` on the other).
+    if left_facts
+        .negated
+        .iter()
+        .any(|q| predicate_implies(right, q, depth + 1))
+        || right_facts
+            .negated
+            .iter()
+            .any(|q| predicate_implies(left, q, depth + 1))
+    {
+        return true;
+    }
+
+    // Distribute over `Or`: `Or(a_1, ..., a_m)` is disjoint from `right` iff every `a_k` is.
+    for terms in &left_facts.or_terms {
+        if terms
+            .iter()
+            .all(|term| predicates_disjoint(term, right, depth + 1))
+        {
+            return true;
+        }
+    }
+    for terms in &right_facts.or_terms {
+        if terms
+            .iter()
+            .all(|term| predicates_disjoint(left, term, depth + 1))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn predicate_implies(premise: &ItemPredicate, conclusion: &ItemPredicate, depth: usize) -> bool {
+    if depth >= MAX_DISJOINT_DEPTH {
+        return false;
+    }
+    if premise == conclusion || is_trivially_true(conclusion) || is_trivially_false(premise) {
+        return true;
+    }
+    if let ItemPredicate::Or { predicates } = premise {
+        return predicates
+            .iter()
+            .all(|sub| predicate_implies(sub, conclusion, depth + 1));
+    }
+    if let ItemPredicate::And { predicates } = conclusion {
+        return predicates
+            .iter()
+            .all(|sub| predicate_implies(premise, sub, depth + 1));
+    }
+    if let ItemPredicate::And { predicates } = premise
+        && predicates
+            .iter()
+            .any(|sub| predicate_implies(sub, conclusion, depth + 1))
+    {
+        return true;
+    }
+    if let ItemPredicate::Or { predicates } = conclusion
+        && predicates
+            .iter()
+            .any(|sub| predicate_implies(premise, sub, depth + 1))
+    {
+        return true;
+    }
+    if let (ItemPredicate::Filter { filter: pf }, ItemPredicate::Filter { filter: cf }) =
+        (premise, conclusion)
+    {
+        let types_ok = cf.types.iter().all(|ty| pf.types.contains(ty));
+        let props_ok = cf
+            .properties
+            .iter()
+            .all(|prop| pf.properties.contains(prop));
+        return types_ok && props_ok;
+    }
+    if let (
+        ItemPredicate::Filter { filter: pf },
+        ItemPredicate::PropertyState {
+            property,
+            state: ItemPropertyState::Present,
+        },
+    ) = (premise, conclusion)
+    {
+        return pf
+            .properties
+            .iter()
+            .any(|prop: &ItemPropertyFilter| prop.path.first().is_some_and(|k| k == property));
+    }
+    false
+}
+
+/// Proof 3 (for inline `directories: false` branches like `source_tree_node`):
+/// `LocationTree` emits only artifacts matching its terminal location step,
+/// while a sibling `Members { Directory { ExpandWork { artifact_predicate } } }`
+/// emits only artifacts satisfying `Not(Exists(location_step))`.
+fn branch_artifact_disjoint(prior: &Branch, current: &Branch) -> bool {
+    let check_pair = |loc_branch: &Branch, work_branch: &Branch| -> bool {
+        let Operation::LocationTree { tree, .. } = &loc_branch.next.operation else {
+            return false;
+        };
+        let Some(location_step) = tree.location.last() else {
+            return false;
+        };
+        let Operation::Members {
+            open: MemberOpen::Directory { next },
+            ..
+        } = &work_branch.next.operation
+        else {
+            return false;
+        };
+        let Operation::ExpandWork { policy, .. } = &next.operation else {
+            return false;
+        };
+        let Some(ItemPredicate::Not { predicate }) = &policy.artifact_predicate else {
+            return false;
+        };
+        let ItemPredicate::Exists {
+            relation,
+            direction,
+            edge_predicate,
+            target_predicate,
+        } = predicate.as_ref()
+        else {
+            return false;
+        };
+        *relation == location_step.relation
+            && *direction == location_step.direction
+            && *edge_predicate == location_step.edge_predicate
+            && **target_predicate == location_step.target_predicate
+    };
+    check_pair(prior, current) || check_pair(current, prior)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::{
+        ItemEdgePredicate, ItemFilter, ItemRelationDirection,
+        catalog::{
+            ARTIFACT_TYPE, LOCATED_AT_RELATION, WORK_ARTIFACT_RELATION, WORK_TYPE,
+            facts::ALIASES_PROPERTY,
+        },
+    };
+    use weft_core::ErrorCode;
+
+    fn test_provider(
+        id: &str,
+        label: &str,
+        short_code: &str,
+        layout: NativeViewLayout,
+        date_creator_split_at: Option<u32>,
+    ) -> ProviderViewSpec {
+        ProviderViewSpec {
+            id: id.into(),
+            label: label.into(),
+            short_code: Some(short_code.into()),
+            layout,
+            creator_role: None,
+            group_as_work_in_date_type: false,
+            date_keep_videos_flat: false,
+            date_source_label: None,
+            date_creator_split_at,
+        }
+    }
+
+    fn branch_view(directories: bool, branches: Vec<Branch>) -> ViewDefinition {
+        let mut def = presets::native();
+        def.identity.id = "fixture:branch".into();
+        def.tree = Node {
+            id: "root".into(),
+            operation: Operation::Branch {
+                branches,
+                directories,
+            },
+        };
+        def
+    }
+
+    fn leaf_branch(id: &str, predicate: ItemPredicate, independent: bool) -> Branch {
+        Branch {
+            id: id.into(),
+            label: id.into(),
+            predicate,
+            date_sources: Vec::new(),
+            independent,
+            next: Node {
+                id: format!("leaf:{id}"),
+                operation: Operation::Members {
+                    name: names::NameTemplate {
+                        tokens: vec![names::NameToken::Title],
+                        separator: String::new(),
+                    },
+                    open: MemberOpen::File,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn independent_branch_validation_accepts_all_valid_disjoint_proofs_and_presets() {
+        let providers = vec![
+            test_provider(
+                "alpha",
+                "Alpha",
+                "al",
+                NativeViewLayout::CreatorWorks,
+                Some(25),
+            ),
+            test_provider("beta", "Beta", "bt", NativeViewLayout::SourceTree, Some(30)),
+        ];
+        validate(&presets::native_with_providers(&providers)).unwrap();
+        validate(&presets::date_type_with_providers(&providers)).unwrap();
+        validate(&presets::native()).unwrap();
+        validate(&presets::date_type()).unwrap();
+
+        // Proof 1a: distinct `Eq` values on known single-valued property.
+        let distinct_eq = branch_view(
+            true,
+            vec![
+                leaf_branch("a", presets::property(SOURCE_PROVIDER, "alpha"), true),
+                leaf_branch("b", presets::property(SOURCE_PROVIDER, "beta"), true),
+                leaf_branch(
+                    "missing",
+                    ItemPredicate::PropertyState {
+                        property: SOURCE_PROVIDER.into(),
+                        state: ItemPropertyState::Missing,
+                    },
+                    true,
+                ),
+            ],
+        );
+        validate(&distinct_eq).unwrap();
+
+        // Proof 2: syntactic negation `Not(P)` against prior `P`.
+        let negated = branch_view(
+            false,
+            vec![
+                leaf_branch("video", presets::property(MEDIA_KIND, "video"), false),
+                leaf_branch(
+                    "non-video",
+                    ItemPredicate::Not {
+                        predicate: Box::new(presets::property(MEDIA_KIND, "video")),
+                    },
+                    true,
+                ),
+            ],
+        );
+        validate(&negated).unwrap();
+    }
+
+    #[test]
+    fn independent_branch_validation_rejects_overlaps_and_misconfigurations() {
+        // 1. Duplicate scalar `Eq` value on single-valued property.
+        let dup_eq = branch_view(
+            true,
+            vec![
+                leaf_branch("a1", presets::property(SOURCE_PROVIDER, "alpha"), true),
+                leaf_branch("a2", presets::property(SOURCE_PROVIDER, "alpha"), true),
+            ],
+        );
+        assert_eq!(
+            validate(&dup_eq).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+
+        // 2. Catch-all default predicate at index > 0 with `independent: true`.
+        let catch_all = branch_view(
+            false,
+            vec![
+                leaf_branch("a", presets::property(SOURCE_PROVIDER, "alpha"), false),
+                leaf_branch("rest", ItemPredicate::default(), true),
+            ],
+        );
+        assert_eq!(
+            validate(&catch_all).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+
+        // 3. Multi-valued item type tags cannot prove disjointness (items can carry multiple types).
+        let multi_types = branch_view(
+            true,
+            vec![
+                leaf_branch(
+                    "w",
+                    ItemFilter {
+                        types: vec![WORK_TYPE.into()],
+                        properties: Vec::new(),
+                    }
+                    .into(),
+                    true,
+                ),
+                leaf_branch(
+                    "a",
+                    ItemFilter {
+                        types: vec![ARTIFACT_TYPE.into()],
+                        properties: Vec::new(),
+                    }
+                    .into(),
+                    true,
+                ),
+            ],
+        );
+        assert_eq!(
+            validate(&multi_types).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+
+        // 4. Known multi-valued (`Cardinality::Many`) property `trove:aliases`.
+        let many_prop = branch_view(
+            true,
+            vec![
+                leaf_branch("a", presets::property(ALIASES_PROPERTY, "one"), true),
+                leaf_branch("b", presets::property(ALIASES_PROPERTY, "two"), true),
+            ],
+        );
+        assert_eq!(
+            validate(&many_prop).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+
+        // 5. Unknown/unregistered property cannot be assumed single-valued.
+        let unknown_prop = branch_view(
+            true,
+            vec![
+                leaf_branch("a", presets::property("custom:multi", "one"), true),
+                leaf_branch("b", presets::property("custom:multi", "two"), true),
+            ],
+        );
+        assert_eq!(
+            validate(&unknown_prop).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+
+        // 6. Overlapping `Or` disjuncts.
+        let overlap_or = branch_view(
+            false,
+            vec![
+                leaf_branch(
+                    "ab",
+                    predicate_or(vec![
+                        presets::property(SOURCE_PROVIDER, "alpha"),
+                        presets::property(SOURCE_PROVIDER, "beta"),
+                    ]),
+                    true,
+                ),
+                leaf_branch("b", presets::property(SOURCE_PROVIDER, "beta"), true),
+            ],
+        );
+        assert_eq!(
+            validate(&overlap_or).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+
+        // 7. Overlapping `Exists` predicates without negation.
+        let exists = |rel: &str| ItemPredicate::Exists {
+            relation: rel.into(),
+            direction: ItemRelationDirection::Outgoing,
+            edge_predicate: ItemEdgePredicate::default(),
+            target_predicate: Box::new(ItemPredicate::default()),
+        };
+        let overlap_exists = branch_view(
+            false,
+            vec![
+                leaf_branch("e1", exists(WORK_ARTIFACT_RELATION), false),
+                leaf_branch("e2", exists(LOCATED_AT_RELATION), true),
+            ],
+        );
+        assert_eq!(
+            validate(&overlap_exists).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+
+        // 8a. `directories: true` on `LocationTree` + `ExpandWork` must fail even with `artifact_predicate`.
+        let mut bad_dirs_source_tree = presets::native();
+        {
+            let Operation::Branch {
+                branches: root_b, ..
+            } = &mut bad_dirs_source_tree.tree.operation
+            else {
+                panic!("expected native root branch");
+            };
+            let Operation::Branch {
+                branches: prov_b, ..
+            } = &mut root_b[0].next.operation
+            else {
+                panic!("expected provider branch");
+            };
+            let local_branch = prov_b.iter_mut().find(|b| b.id == "local").unwrap();
+            let Operation::Branch {
+                directories: st_dirs,
+                ..
+            } = &mut local_branch.next.operation
+            else {
+                panic!("expected local source_tree branch");
+            };
+            *st_dirs = true;
+        }
+        assert_eq!(
+            validate(&bad_dirs_source_tree).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+
+        // 8b. Clearing `artifact_predicate` on `works` arm must fail!
+        let mut bad_source_tree = presets::native();
+        {
+            let Operation::Branch {
+                branches: root_b, ..
+            } = &mut bad_source_tree.tree.operation
+            else {
+                panic!("expected native root branch");
+            };
+            let Operation::Branch {
+                branches: prov_b, ..
+            } = &mut root_b[0].next.operation
+            else {
+                panic!("expected provider branch");
+            };
+            let local_branch = prov_b.iter_mut().find(|b| b.id == "local").unwrap();
+            let Operation::Branch { branches: st_b, .. } = &mut local_branch.next.operation else {
+                panic!("expected local source_tree branch");
+            };
+            let Operation::Members {
+                open: MemberOpen::Directory { next },
+                ..
+            } = &mut st_b[1].next.operation
+            else {
+                panic!("expected works members directory");
+            };
+            let Operation::ExpandWork { policy, .. } = &mut next.operation else {
+                panic!("expected ExpandWork");
+            };
+            policy.artifact_predicate = None;
+        }
+        assert_eq!(
+            validate(&bad_source_tree).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn derived_plan_digest_matches_weft_mount_catalog_framing_and_is_provider_order_independent() {
+        let p_a = test_provider("alpha", "Alpha", "al", NativeViewLayout::CreatorWorks, None);
+        let p_b = test_provider("beta", "Beta", "bt", NativeViewLayout::YearFlat, None);
+        let registry = presets::registry().unwrap();
+        let state = read::ViewReadState {
+            space: crate::library::ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: "digest-check".into(),
+            },
+            version: weft_core::items::ItemReadVersion {
+                epoch: "00000000-0000-0000-0000-000000000001".into(),
+                change_head: 1,
+            },
+        };
+
+        let def_ab = presets::native_with_providers(&[p_a.clone(), p_b.clone()]);
+        let def_ba = presets::native_with_providers(&[p_b, p_a]);
+        let matching = registry.compile(&def_ab.query).unwrap();
+
+        let plan_ab = ViewPlan::from_compiled(def_ab, matching.clone(), &state).unwrap();
+        let plan_ba = ViewPlan::from_compiled(def_ba, matching, &state).unwrap();
+
+        assert_eq!(plan_ab.generation.plan, plan_ba.generation.plan);
+        assert_eq!(
+            plan_ab.derived_plan_digest(1, &plan_ab.root).unwrap(),
+            plan_ba.derived_plan_digest(1, &plan_ba.root).unwrap()
+        );
+
+        // Verify exact byte-for-byte framing against `weft.mount.derived.plan-digest.v1`.
+        let inputs = plan_ab.digest_inputs().unwrap();
+        assert_eq!(inputs.renderer_version, renderer_version_tag());
+        assert_eq!(inputs.runtime_components.len(), 2);
+        assert_eq!(inputs.runtime_components[0].0, "provider:alpha");
+        assert_eq!(inputs.runtime_components[1].0, "provider:beta");
+
+        let root_key = serde_json::to_vec(&plan_ab.root).unwrap();
+        let mut hasher = blake3::Hasher::new_derive_key("weft.mount.derived.plan-digest.v1");
+        hasher.update(&1u32.to_be_bytes());
+        hasher.update(&(root_key.len() as u64).to_be_bytes());
+        hasher.update(&root_key);
+        hasher.update(&(inputs.definition_bytes.len() as u64).to_be_bytes());
+        hasher.update(&inputs.definition_bytes);
+        hasher.update(&(inputs.renderer_version.len() as u64).to_be_bytes());
+        hasher.update(inputs.renderer_version.as_bytes());
+        hasher.update(&(inputs.runtime_components.len() as u64).to_be_bytes());
+        for (id, bytes) in inputs.component_refs() {
+            hasher.update(&(id.len() as u64).to_be_bytes());
+            hasher.update(id.as_bytes());
+            hasher.update(&(bytes.len() as u64).to_be_bytes());
+            hasher.update(bytes);
+        }
+        let expected_hex = hasher.finalize().to_hex().to_string();
+        assert_eq!(
+            plan_ab.derived_plan_digest(1, &plan_ab.root).unwrap(),
+            expected_hex
+        );
+    }
 }

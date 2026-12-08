@@ -4,6 +4,7 @@ mod codec;
 pub mod published_works;
 mod schema;
 
+pub use codec::SavedPresetKind;
 pub use schema::schema;
 
 use super::{read::ViewReadState, *};
@@ -30,6 +31,44 @@ pub struct SavedView {
     pub definition: ViewDefinition,
     pub matching: CompiledQuery,
     pub enabled: bool,
+}
+
+impl SavedView {
+    /// Identify whether this saved view uses a built-in provider-driven preset
+    /// template (`native` or `date_type`). Inline views return `None`.
+    pub fn preset_kind(&self) -> Option<SavedPresetKind> {
+        plan::detect_preset_kind(&self.definition)
+    }
+
+    /// Re-expand a saved preset view against the current runtime plugin
+    /// manifest specs in canonical provider-id order while preserving persisted
+    /// user overrides (`identity`, `query`, `dates`, `minimum_date`, `order`,
+    /// `matching`). Inline views are returned unchanged. Performs zero CRDT
+    /// writes.
+    pub fn with_runtime_providers(
+        &self,
+        runtime_providers: &[ProviderViewSpec],
+    ) -> Result<Self, ConnectError> {
+        let definition = codec::apply_runtime_providers(&self.definition, runtime_providers)?;
+        ViewPlan::compiled_hash(&definition, &self.matching)?;
+        Ok(Self {
+            item_id: self.item_id.clone(),
+            definition,
+            matching: self.matching.clone(),
+            enabled: self.enabled,
+        })
+    }
+
+    /// Compile this saved view against runtime plugin manifest specs and one
+    /// local read version with zero CRDT writes.
+    pub fn compile_with_runtime_providers(
+        &self,
+        runtime_providers: &[ProviderViewSpec],
+        state: &ViewReadState,
+    ) -> Result<ViewPlan, ConnectError> {
+        let resolved = self.with_runtime_providers(runtime_providers)?;
+        ViewPlan::from_compiled(resolved.definition, resolved.matching, state)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -126,6 +165,20 @@ impl<'a> SavedViews<'a> {
             return Err(ConnectError::not_found("saved view was removed"));
         }
         codec::decode(item)
+    }
+
+    /// Decode a saved view using live runtime plugin manifests for preset views
+    /// while leaving inline views untouched and performing zero CRDT writes.
+    pub async fn get_with_runtime_providers(
+        &self,
+        item_id: String,
+        runtime_providers: &[ProviderViewSpec],
+    ) -> Result<SavedView, ConnectError> {
+        let item = self.item(item_id).await?;
+        if !item.summary.alive {
+            return Err(ConnectError::not_found("saved view was removed"));
+        }
+        codec::decode_with_runtime_providers(item, Some(runtime_providers))
     }
 
     /// At most 128 complete, validated records. Restart live keyset pagination
@@ -227,6 +280,30 @@ impl<'a> SavedViews<'a> {
         Ok(plan)
     }
 
+    /// Read the saved program, hot-switch preset provider rules to the live
+    /// runtime plugin manifests in canonical provider-id order, and bind to the
+    /// current local read version with zero CRDT writes.
+    pub async fn open_with_runtime_providers(
+        &self,
+        item_id: String,
+        runtime_providers: &[ProviderViewSpec],
+    ) -> Result<ViewPlan, ConnectError> {
+        let state = self.library.state().await?;
+        let saved = self
+            .get_with_runtime_providers(item_id, runtime_providers)
+            .await?;
+        let plan = ViewPlan::from_compiled(
+            saved.definition,
+            saved.matching,
+            &ViewReadState {
+                space: state.key.clone(),
+                version: (&state).into(),
+            },
+        )?;
+        plan.check_generation(&self.library.state().await?)?;
+        Ok(plan)
+    }
+
     pub async fn page(
         &self,
         item_id: String,
@@ -238,12 +315,35 @@ impl<'a> SavedViews<'a> {
         Box::pin(views.page(request)).await
     }
 
+    pub async fn page_with_runtime_providers(
+        &self,
+        item_id: String,
+        runtime_providers: &[ProviderViewSpec],
+        request: ViewPageRequest,
+    ) -> Result<ViewPage, ConnectError> {
+        plan::page_limit(&request.after, request.limit)?;
+        let plan = Box::pin(self.open_with_runtime_providers(item_id, runtime_providers)).await?;
+        let views = Views::from_saved(self.library, plan)?;
+        Box::pin(views.page(request)).await
+    }
+
     pub async fn lookup(
         &self,
         item_id: String,
         request: ViewLookupRequest,
     ) -> Result<ViewLookup, ConnectError> {
         let plan = Box::pin(self.open(item_id)).await?;
+        let views = Views::from_saved(self.library, plan)?;
+        Box::pin(views.lookup(request)).await
+    }
+
+    pub async fn lookup_with_runtime_providers(
+        &self,
+        item_id: String,
+        runtime_providers: &[ProviderViewSpec],
+        request: ViewLookupRequest,
+    ) -> Result<ViewLookup, ConnectError> {
+        let plan = Box::pin(self.open_with_runtime_providers(item_id, runtime_providers)).await?;
         let views = Views::from_saved(self.library, plan)?;
         Box::pin(views.lookup(request)).await
     }

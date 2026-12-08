@@ -8,7 +8,14 @@ pub mod date_layout;
 mod executor;
 mod file_names;
 mod footprint;
-pub use footprint::ViewFootprint;
+pub use footprint::{
+    NativePartitionedRefresh, NativeRefreshPlan, NativeWorkOwnership, ObjectsChangeCandidates,
+    ObjectsRefreshPlan, ObjectsViewSpec, ViewFootprint,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use footprint::{
+    localize_native_refresh, localize_objects_refresh, read_native_work_ownership,
+};
 mod lower;
 pub mod names;
 mod plan;
@@ -21,14 +28,17 @@ mod types;
 #[cfg(not(target_arch = "wasm32"))]
 pub use compiler::{ViewCompiler, ViewReadSnapshot};
 
-pub use executor::{ImportDayPartitions, PartitionedViewRefresh, Views, validate_components};
-pub use plan::{RENDERER_VERSION, ViewPlan, split_group};
+pub use executor::{
+    DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES, ImportDayPartitions, MaterializeBudget,
+    MaterializeStats, MaterializedDirectory, PartitionedViewRefresh, Views, validate_components,
+};
+pub use plan::{PlanDigestInputs, RENDERER_VERSION, ViewPlan, renderer_version_tag, split_group};
 pub use presets::{
     DateSourceLabel, NativeViewLayout, ProviderDiagnosticRule, ProviderManifestMetadata,
     ProviderSubscriptionCapabilities, ProviderViewSpec, SubscriptionTargetCapabilities,
 };
 pub use query::{CompiledQuery, Match, OccurrenceMatch, QueryRef, QueryRegistry, QuerySpec};
-pub use saved::{SavedView, SavedViewList, SavedViews};
+pub use saved::{SavedPresetKind, SavedView, SavedViewList, SavedViews};
 pub use types::*;
 
 impl super::Library {

@@ -1,0 +1,1142 @@
+//! Creator and top-group refresh partitioning for `native` views.
+//!
+//! Unions previous-generation ownership (caller-supplied or proven from
+//! retained storage assertions) with the new snapshot so incremental updates
+//! re-list affected `provider` ancestors (`dirty_directories`, refreshing
+//! creator `mtime_ns`, same-name sibling disambiguation, and empty buckets)
+//! while recompiling only affected `creator` / `top_group` subtrees
+//! (`dirty_subtrees`). Safely falls back to `NativeRefreshPlan::Full` whenever
+//! old ownership is unprovable.
+use super::*;
+use crate::library::catalog::{
+    ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION, COLLECTION_TYPE,
+    IN_COLLECTION_RELATION, LOCATED_AT_RELATION, ROLE_PROPERTY, SOURCE_LOCATION_TYPE,
+    WORK_ARTIFACT_RELATION, WORK_TYPE,
+    facts::{SOURCE_PROVIDER, SOURCE_REL_PATH, TimeField},
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(not(target_arch = "wasm32"))]
+use weft_core::items::{
+    ItemChangeSummary, ItemError, ItemReadVersion, ItemResult, ItemSpaceKey,
+    MAX_CHANGE_SUMMARY_IDS, MAX_ITEM_PAGE,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use weft_storage::{
+    Store,
+    items::publication::{publication_edges_from, publication_edges_to, publication_item},
+    sea_orm::DatabaseTransaction,
+};
+
+/// Ownership coordinates of one `Work` inside a `native` view generation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeWorkOwnership {
+    pub work_id: String,
+    /// `trove:source_provider` scalar (`None` selects the `unknown` provider bucket).
+    pub provider: Option<String>,
+    /// Incoming `trove:authored` creator item IDs for the provider's effective creator role.
+    pub creator_ids: BTreeSet<String>,
+    /// Incoming `trove:in_collection` collection item IDs (used by `ChannelDateFlat`).
+    pub collection_ids: BTreeSet<String>,
+    /// Top-level directory names from `trove:source_location` (`trove:source_rel_path`)
+    /// for `SourceTree` / `local` layouts. `None` marks a direct file under the provider root.
+    pub location_top_dirs: BTreeSet<Option<String>>,
+    /// True when the work has at least one unlocated artifact or zero artifacts
+    /// (participating in the `SourceTree` `"works"` arm).
+    pub has_unlocated_or_empty: bool,
+    /// True when the work currently has (or previously had) zero creators for the
+    /// provider's creator role, so it also participates in the `OptionalLevel`
+    /// `GroupValue::Missing` direct-under-provider arm.
+    pub include_unowned: bool,
+    /// Effective calendar year group key for `YearFlat` layouts.
+    pub year: Option<DateGroupKey>,
+    /// When true, the top-group inside `provider` could not be narrowed locally
+    /// while `provider` itself is proven, so the entire `provider` subtree is
+    /// marked dirty without disturbing other providers.
+    pub provider_subtree_fallback: bool,
+}
+
+/// Scoped incremental refresh targets for a `native` view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativePartitionedRefresh {
+    pub direction: crate::library::ItemSortDirection,
+    /// Affected provider-level entries directly under the `native` boundary root.
+    pub root_entries: Vec<ViewEntry>,
+    /// Ancestor directories to re-list without recompiling untouched child
+    /// subtrees (always includes the boundary root and each affected `provider_dir`).
+    pub dirty_directories: Vec<DirectoryKey>,
+    /// Affected `creator`, `collection`, `year`, `location` top-group, or `work`
+    /// subtrees to recompile recursively.
+    pub dirty_subtrees: Vec<DirectoryKey>,
+}
+
+/// Result of `native` incremental refresh localization.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NativeRefreshPlan {
+    Unchanged,
+    Partial(NativePartitionedRefresh),
+    /// Old ownership could not be proven (or summary overflowed / definitions
+    /// changed); caller must fall back to full recompilation.
+    Full,
+}
+
+impl ViewPlan {
+    /// Union previous-generation and new-snapshot `Work` ownership to produce
+    /// exact ancestor `dirty_directories` (always covering `root` and every
+    /// affected `provider_dir`) and scoped `dirty_subtrees` (`creator` /
+    /// `top_group` / `work`).
+    pub fn native_partitions_from_ownership(
+        &self,
+        old_ownership: &[NativeWorkOwnership],
+        new_ownership: &[NativeWorkOwnership],
+    ) -> Option<NativePartitionedRefresh> {
+        if !self.has_partitioned_native(&self.root) {
+            return None;
+        }
+        let root_node = &self.definition.tree;
+        let Operation::Branch {
+            branches: root_arms,
+            directories: false,
+        } = &root_node.operation
+        else {
+            return None;
+        };
+        let registered_arm = root_arms.iter().find(|b| b.id == "registered")?;
+        let unregistered_arm = root_arms.iter().find(|b| b.id == "unregistered")?;
+        let Operation::Branch {
+            branches: provider_branches,
+            directories: true,
+        } = &registered_arm.next.operation
+        else {
+            return None;
+        };
+        let Operation::Group {
+            direction,
+            next: unknown_next,
+            ..
+        } = &unregistered_arm.next.operation
+        else {
+            return None;
+        };
+
+        let reg_parent = plan::child_key(
+            &self.root,
+            root_node,
+            GroupValue::Branch {
+                id: registered_arm.id.clone(),
+            },
+            &registered_arm.next,
+        );
+        let unreg_parent = plan::child_key(
+            &self.root,
+            root_node,
+            GroupValue::Branch {
+                id: unregistered_arm.id.clone(),
+            },
+            &unregistered_arm.next,
+        );
+
+        let mut root_entries = BTreeMap::<(String, String), ViewEntry>::new();
+        let mut dirty_directories = BTreeMap::<String, DirectoryKey>::new();
+        let mut dirty_subtrees = BTreeMap::<String, DirectoryKey>::new();
+
+        let insert_dir =
+            |map: &mut BTreeMap<String, DirectoryKey>, key: DirectoryKey| -> Option<()> {
+                let encoded = serde_json::to_string(&key).ok()?;
+                map.entry(encoded).or_insert(key);
+                Some(())
+            };
+
+        insert_dir(&mut dirty_directories, self.root.clone())?;
+
+        for owner in old_ownership.iter().chain(new_ownership.iter()) {
+            if let Some(provider_id) = owner.provider.as_deref()
+                && let Some(branch) = provider_branches.iter().find(|b| b.id == provider_id)
+            {
+                let label = readable_names::component(&branch.label).ok()?;
+                let provider_dir = plan::child_key(
+                    &reg_parent,
+                    &registered_arm.next,
+                    GroupValue::Branch {
+                        id: branch.id.clone(),
+                    },
+                    &branch.next,
+                );
+                let dir_id = serde_json::to_string(&provider_dir).ok()?;
+                root_entries
+                    .entry((label.clone(), dir_id))
+                    .or_insert_with(|| ViewEntry {
+                        identity: EntryIdentity::Directory {
+                            key: provider_dir.clone(),
+                        },
+                        target: ViewTarget::Directory {
+                            key: provider_dir.clone(),
+                        },
+                        name: label,
+                        field_used: None,
+                        date_family: None,
+                        mtime_ns: None,
+                    });
+                insert_dir(&mut dirty_directories, provider_dir.clone())?;
+
+                if owner.provider_subtree_fallback {
+                    insert_dir(&mut dirty_subtrees, provider_dir)?;
+                    continue;
+                }
+
+                mark_registered_provider_subtrees(
+                    &provider_dir,
+                    &branch.next,
+                    owner,
+                    &mut dirty_subtrees,
+                )?;
+            } else {
+                let (value, label) = match owner.provider.as_deref() {
+                    Some(id) => (
+                        GroupValue::Scalar {
+                            value: crate::library::ItemScalar::String(id.to_owned()),
+                        },
+                        readable_names::component(id).ok()?,
+                    ),
+                    None => (GroupValue::Missing, "unknown".to_owned()),
+                };
+                let provider_dir =
+                    plan::child_key(&unreg_parent, &unregistered_arm.next, value, unknown_next);
+                let dir_id = serde_json::to_string(&provider_dir).ok()?;
+                root_entries
+                    .entry((label.clone(), dir_id))
+                    .or_insert_with(|| ViewEntry {
+                        identity: EntryIdentity::Directory {
+                            key: provider_dir.clone(),
+                        },
+                        target: ViewTarget::Directory {
+                            key: provider_dir.clone(),
+                        },
+                        name: label,
+                        field_used: None,
+                        date_family: None,
+                        mtime_ns: None,
+                    });
+                insert_dir(&mut dirty_directories, provider_dir.clone())?;
+
+                if owner.provider_subtree_fallback || owner.work_id.is_empty() {
+                    insert_dir(&mut dirty_subtrees, provider_dir)?;
+                } else if let Operation::Members {
+                    open: MemberOpen::Directory { next: files_node },
+                    ..
+                } = &unknown_next.operation
+                {
+                    let work_dir = plan::child_key(
+                        &provider_dir,
+                        unknown_next,
+                        GroupValue::Item {
+                            id: owner.work_id.clone(),
+                        },
+                        files_node,
+                    );
+                    insert_dir(&mut dirty_subtrees, work_dir)?;
+                } else {
+                    insert_dir(&mut dirty_subtrees, provider_dir)?;
+                }
+            }
+        }
+
+        Some(NativePartitionedRefresh {
+            direction: *direction,
+            root_entries: root_entries.into_values().collect(),
+            dirty_directories: dirty_directories.into_values().collect(),
+            dirty_subtrees: dirty_subtrees.into_values().collect(),
+        })
+    }
+}
+
+fn mark_registered_provider_subtrees(
+    provider_dir: &DirectoryKey,
+    provider_node: &Node,
+    owner: &NativeWorkOwnership,
+    dirty_subtrees: &mut BTreeMap<String, DirectoryKey>,
+) -> Option<()> {
+    let mut push_subtree = |key: DirectoryKey| -> Option<()> {
+        let encoded = serde_json::to_string(&key).ok()?;
+        dirty_subtrees.entry(encoded).or_insert(key);
+        Some(())
+    };
+
+    match &provider_node.operation {
+        // CreatorWorks, CreatorMediaHybrid, CreatorFlat
+        Operation::OptionalLevel { next: opt_next, .. } => {
+            for creator_id in &owner.creator_ids {
+                let creator_dir = plan::child_key(
+                    provider_dir,
+                    provider_node,
+                    GroupValue::Item {
+                        id: creator_id.clone(),
+                    },
+                    opt_next,
+                );
+                push_subtree(creator_dir)?;
+            }
+            if (owner.creator_ids.is_empty() || owner.include_unowned) && !owner.work_id.is_empty()
+            {
+                let missing_virtual =
+                    plan::child_key(provider_dir, provider_node, GroupValue::Missing, opt_next);
+                match &opt_next.operation {
+                    Operation::Members {
+                        open: MemberOpen::Directory { next: files_node },
+                        ..
+                    } => {
+                        let work_dir = plan::child_key(
+                            &missing_virtual,
+                            opt_next,
+                            GroupValue::Item {
+                                id: owner.work_id.clone(),
+                            },
+                            files_node,
+                        );
+                        push_subtree(work_dir)?;
+                    }
+                    Operation::Branch {
+                        branches: hybrid_arms,
+                        directories: false,
+                    } => {
+                        for arm in hybrid_arms {
+                            if let Operation::Members {
+                                open: MemberOpen::Directory { next: files_node },
+                                ..
+                            } = &arm.next.operation
+                            {
+                                let arm_virtual = plan::child_key(
+                                    &missing_virtual,
+                                    opt_next,
+                                    GroupValue::Branch { id: arm.id.clone() },
+                                    &arm.next,
+                                );
+                                let work_dir = plan::child_key(
+                                    &arm_virtual,
+                                    &arm.next,
+                                    GroupValue::Item {
+                                        id: owner.work_id.clone(),
+                                    },
+                                    files_node,
+                                );
+                                push_subtree(work_dir)?;
+                            }
+                        }
+                    }
+                    // CreatorFlat renders unowned files directly under `provider_dir`
+                    // (which is already marked in `dirty_directories`).
+                    Operation::ExpandWork { .. } => {}
+                    _ => push_subtree(provider_dir.clone())?,
+                }
+            }
+        }
+        // ChannelDateFlat or SourceTree
+        Operation::Branch {
+            branches,
+            directories: false,
+        } => {
+            if let (Some(col_arm), Some(cr_arm)) = (
+                branches.iter().find(|b| b.id == "collections"),
+                branches.iter().find(|b| b.id == "creators"),
+            ) {
+                if !owner.collection_ids.is_empty() {
+                    if let Operation::Group { next: col_days, .. } = &col_arm.next.operation {
+                        let col_parent = plan::child_key(
+                            provider_dir,
+                            provider_node,
+                            GroupValue::Branch {
+                                id: col_arm.id.clone(),
+                            },
+                            &col_arm.next,
+                        );
+                        for col_id in &owner.collection_ids {
+                            let col_dir = plan::child_key(
+                                &col_parent,
+                                &col_arm.next,
+                                GroupValue::Item { id: col_id.clone() },
+                                col_days,
+                            );
+                            push_subtree(col_dir)?;
+                        }
+                    } else {
+                        push_subtree(provider_dir.clone())?;
+                    }
+                }
+                if owner.collection_ids.is_empty() || !owner.creator_ids.is_empty() {
+                    // When a work leaves its last collection it moves into creators (and vice versa).
+                    if let Operation::OptionalLevel { next: cr_days, .. } = &cr_arm.next.operation {
+                        if !owner.creator_ids.is_empty() {
+                            let cr_parent = plan::child_key(
+                                provider_dir,
+                                provider_node,
+                                GroupValue::Branch {
+                                    id: cr_arm.id.clone(),
+                                },
+                                &cr_arm.next,
+                            );
+                            for creator_id in &owner.creator_ids {
+                                let cr_dir = plan::child_key(
+                                    &cr_parent,
+                                    &cr_arm.next,
+                                    GroupValue::Item {
+                                        id: creator_id.clone(),
+                                    },
+                                    cr_days,
+                                );
+                                push_subtree(cr_dir)?;
+                            }
+                        } else if owner.collection_ids.is_empty() {
+                            push_subtree(provider_dir.clone())?;
+                        }
+                    } else {
+                        push_subtree(provider_dir.clone())?;
+                    }
+                }
+            } else if let (Some(loc_arm), Some(works_arm)) = (
+                branches.iter().find(|b| b.id == "locations"),
+                branches.iter().find(|b| b.id == "works"),
+            ) {
+                if !owner.location_top_dirs.is_empty() {
+                    let loc_parent = plan::child_key(
+                        provider_dir,
+                        provider_node,
+                        GroupValue::Branch {
+                            id: loc_arm.id.clone(),
+                        },
+                        &loc_arm.next,
+                    );
+                    for top_dir in owner.location_top_dirs.iter().flatten() {
+                        let dir_key = plan::child_key(
+                            &loc_parent,
+                            &loc_arm.next,
+                            GroupValue::LocationPath {
+                                root_id: None,
+                                components: vec![top_dir.clone()],
+                            },
+                            &loc_arm.next,
+                        );
+                        push_subtree(dir_key)?;
+                    }
+                }
+                if owner.has_unlocated_or_empty && !owner.work_id.is_empty() {
+                    if let Operation::Members {
+                        open: MemberOpen::Directory { next: files_node },
+                        ..
+                    } = &works_arm.next.operation
+                    {
+                        let works_parent = plan::child_key(
+                            provider_dir,
+                            provider_node,
+                            GroupValue::Branch {
+                                id: works_arm.id.clone(),
+                            },
+                            &works_arm.next,
+                        );
+                        let work_dir = plan::child_key(
+                            &works_parent,
+                            &works_arm.next,
+                            GroupValue::Item {
+                                id: owner.work_id.clone(),
+                            },
+                            files_node,
+                        );
+                        push_subtree(work_dir)?;
+                    } else {
+                        push_subtree(provider_dir.clone())?;
+                    }
+                }
+            } else {
+                push_subtree(provider_dir.clone())?;
+            }
+        }
+        // YearFlat
+        Operation::Group {
+            key:
+                Grouping::Calendar {
+                    granularity: DateGranularity::Year,
+                },
+            next: files_node,
+            ..
+        } => {
+            if let Some(year_key) = owner.year {
+                let year_dir = plan::child_key(
+                    provider_dir,
+                    provider_node,
+                    GroupValue::Date { key: year_key },
+                    files_node,
+                );
+                push_subtree(year_dir)?;
+            } else {
+                push_subtree(provider_dir.clone())?;
+            }
+        }
+        // FlatWorks
+        Operation::Members {
+            open: MemberOpen::Directory { next: files_node },
+            ..
+        } => {
+            if !owner.work_id.is_empty() {
+                let work_dir = plan::child_key(
+                    provider_dir,
+                    provider_node,
+                    GroupValue::Item {
+                        id: owner.work_id.clone(),
+                    },
+                    files_node,
+                );
+                push_subtree(work_dir)?;
+            } else {
+                push_subtree(provider_dir.clone())?;
+            }
+        }
+        _ => push_subtree(provider_dir.clone())?,
+    }
+    Some(())
+}
+
+/// Extract the top-level directory component from a normalized relative source path
+/// (`None` when the file sits directly at the root with a single component).
+pub(crate) fn top_location_component(rel_path: &str) -> Option<String> {
+    let trimmed = rel_path.trim().trim_start_matches('/');
+    let (first, rest) = trimmed.split_once('/')?;
+    if first.is_empty() || rest.is_empty() || matches!(first, "." | "..") {
+        return None;
+    }
+    Some(first.to_owned())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn provider_layout(plan: &ViewPlan, provider: Option<&str>) -> Option<presets::NativeViewLayout> {
+    match provider {
+        Some("local") => Some(presets::NativeViewLayout::SourceTree),
+        Some(id) => plan
+            .definition
+            .providers
+            .iter()
+            .find(|spec| spec.id == id)
+            .map(|spec| spec.layout),
+        None => None,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn date_property_changed(summary: &ItemChangeSummary) -> bool {
+    [
+        TimeField::Published,
+        TimeField::ContentCreated,
+        TimeField::FirstImport,
+        TimeField::FilesystemBirth,
+        TimeField::FilesystemMtime,
+    ]
+    .iter()
+    .any(|field| {
+        summary.properties.contains(field.property())
+            || summary.properties.contains(field.civil_property())
+    })
+}
+
+/// Read the current `NativeWorkOwnership` of a set of `Work` IDs at a pinned
+/// snapshot version.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn read_native_work_ownership(
+    store: &Store,
+    space: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    plan: &ViewPlan,
+    work_ids: &[String],
+) -> ItemResult<Option<Vec<NativeWorkOwnership>>> {
+    let tx = store.item_query_snapshot().await?;
+    let opts = OwnershipReadOptions::default();
+    let result = read_works_ownership_in_tx(&tx, space, version, plan, work_ids, &opts).await;
+    tx.rollback().await?;
+    result
+}
+
+/// Localize a `native` view refresh from one `ItemChangeSummary` at the exact
+/// pinned `version`, unioning optional caller-provided `old_ownership` with
+/// retained and current ownership. Falls back to `NativeRefreshPlan::Full` ONLY
+/// when old ownership cannot be proven or summary bounds overflow.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn localize_native_refresh(
+    store: &Store,
+    space: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    plan: &ViewPlan,
+    root: &DirectoryKey,
+    summary: &ItemChangeSummary,
+    old_ownership: Option<&[NativeWorkOwnership]>,
+) -> ItemResult<NativeRefreshPlan> {
+    if !plan.has_partitioned_native(root) {
+        return Ok(NativeRefreshPlan::Full);
+    }
+    if summary.definitions_changed
+        || summary.items_overflow
+        || summary.edges_overflow
+        || summary.sets_overflow
+    {
+        return Ok(NativeRefreshPlan::Full);
+    }
+
+    // Fast path: pure metadata writes outside the view's footprint (e.g.
+    // `trove:ext`, `trove:summary`, `trove:user_note`, `trove:rating100`)
+    // never affect `native`.
+    let Ok(footprint) = ViewFootprint::of(plan, root) else {
+        return Ok(NativeRefreshPlan::Full);
+    };
+    let touches_footprint = !summary.relations.is_disjoint(&footprint.relations)
+        || !summary.membership_item_ids.is_empty()
+        || !summary.title_item_ids.is_empty()
+        || (footprint.reads_files && summary.files_changed)
+        || !summary.properties.is_disjoint(&footprint.properties);
+    if !touches_footprint && old_ownership.is_none_or(|o| o.is_empty()) {
+        return Ok(NativeRefreshPlan::Unchanged);
+    }
+
+    // Editing `trove:source_provider` on an existing item overwrites the old
+    // provider scalar via LWW; without caller-provided `old_ownership`, the old
+    // provider bucket is unprovable and must safely fall back to Full.
+    let existing_touched: BTreeSet<String> = summary
+        .touched_item_ids
+        .difference(&summary.created_item_ids)
+        .cloned()
+        .collect();
+    if summary.properties.contains(SOURCE_PROVIDER)
+        && !existing_touched.is_empty()
+        && old_ownership.is_none()
+    {
+        return Ok(NativeRefreshPlan::Full);
+    }
+
+    let tx = store.item_query_snapshot().await?;
+    let result = localize_native_in_tx(&tx, space, version, plan, summary, old_ownership).await;
+    tx.rollback().await?;
+    result
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn localize_native_in_tx(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    plan: &ViewPlan,
+    summary: &ItemChangeSummary,
+    old_ownership: Option<&[NativeWorkOwnership]>,
+) -> ItemResult<NativeRefreshPlan> {
+    let state = Store::item_state_in_transaction(tx, space).await?;
+    if ItemReadVersion::from(&state) != *version {
+        return Err(ItemError::StaleVersion);
+    }
+
+    let mut candidate_works = BTreeSet::<String>::new();
+    let mut candidate_artifacts = BTreeSet::<String>::new();
+    let mut candidate_authors = BTreeSet::<String>::new();
+    let mut candidate_collections = BTreeSet::<String>::new();
+    let mut candidate_locations = BTreeSet::<String>::new();
+    let mut candidate_files = BTreeSet::<String>::new();
+
+    if let Some(old) = old_ownership {
+        for item in old {
+            if !item.work_id.is_empty() {
+                candidate_works.insert(item.work_id.clone());
+            }
+        }
+    }
+
+    // Inspect all touched items and edge endpoints to resolve every affected Work.
+    let mut inspect_ids = summary.touched_item_ids.clone();
+    inspect_ids.extend(summary.edge_endpoint_ids.iter().cloned());
+    inspect_ids.extend(summary.file_item_ids.iter().cloned());
+    if inspect_ids.len() > MAX_CHANGE_SUMMARY_IDS {
+        return Ok(NativeRefreshPlan::Full);
+    }
+
+    for id in inspect_ids {
+        let Some(item) = publication_item(tx, space, &id).await? else {
+            return Ok(NativeRefreshPlan::Full);
+        };
+        let types = &item.summary.types;
+        if types.iter().any(|t| t == WORK_TYPE) {
+            candidate_works.insert(id.clone());
+        }
+        if types.iter().any(|t| t == ARTIFACT_TYPE) {
+            candidate_artifacts.insert(id.clone());
+        }
+        if types.iter().any(|t| t == AUTHOR_TYPE) {
+            candidate_authors.insert(id.clone());
+        }
+        if types.iter().any(|t| t == COLLECTION_TYPE) {
+            candidate_collections.insert(id.clone());
+        }
+        if types.iter().any(|t| t == SOURCE_LOCATION_TYPE) {
+            candidate_locations.insert(id.clone());
+        }
+        if item.summary.kind == weft_core::items::ItemContentKind::File {
+            candidate_files.insert(id);
+        }
+    }
+
+    let mut edges_read = 0usize;
+    // File -> Artifact (incoming representation)
+    for file_id in candidate_files {
+        let Some(parents) =
+            collect_edge_parents(tx, space, &file_id, ARTIFACT_FILE_RELATION, &mut edges_read)
+                .await?
+        else {
+            return Ok(NativeRefreshPlan::Full);
+        };
+        candidate_artifacts.extend(parents);
+    }
+    // SourceLocation -> Artifact (incoming located_at)
+    for loc_id in candidate_locations {
+        let Some(parents) =
+            collect_edge_parents(tx, space, &loc_id, LOCATED_AT_RELATION, &mut edges_read).await?
+        else {
+            return Ok(NativeRefreshPlan::Full);
+        };
+        candidate_artifacts.extend(parents);
+    }
+    // Artifact -> Work (incoming work_artifact)
+    for art_id in candidate_artifacts {
+        let Some(parents) =
+            collect_edge_parents(tx, space, &art_id, WORK_ARTIFACT_RELATION, &mut edges_read)
+                .await?
+        else {
+            return Ok(NativeRefreshPlan::Full);
+        };
+        candidate_works.extend(parents);
+    }
+    // Author -> Work (outgoing authored; covers creator rename!)
+    for author_id in candidate_authors {
+        let Some(children) =
+            collect_edge_children(tx, space, &author_id, AUTHORED_RELATION, &mut edges_read)
+                .await?
+        else {
+            return Ok(NativeRefreshPlan::Full);
+        };
+        candidate_works.extend(children);
+    }
+    // Collection -> Work (outgoing in_collection; covers collection rename!)
+    for col_id in candidate_collections {
+        let Some(children) =
+            collect_edge_children(tx, space, &col_id, IN_COLLECTION_RELATION, &mut edges_read)
+                .await?
+        else {
+            return Ok(NativeRefreshPlan::Full);
+        };
+        candidate_works.extend(children);
+    }
+
+    if candidate_works.len() > MAX_CHANGE_SUMMARY_IDS {
+        return Ok(NativeRefreshPlan::Full);
+    }
+    if candidate_works.is_empty() && old_ownership.is_none_or(|o| o.is_empty()) {
+        return Ok(NativeRefreshPlan::Unchanged);
+    }
+
+    let existing_rel_path_edited = summary.properties.contains(SOURCE_REL_PATH)
+        && !summary
+            .touched_item_ids
+            .is_subset(&summary.created_item_ids)
+        && old_ownership.is_none();
+    let existing_date_edited = date_property_changed(summary)
+        && !summary
+            .touched_item_ids
+            .is_subset(&summary.created_item_ids)
+        && old_ownership.is_none();
+    let include_all_authored_roles = (summary.existing_edges_changed
+        && summary.relations.contains(AUTHORED_RELATION))
+        || summary.properties.contains(ROLE_PROPERTY);
+
+    let opts = OwnershipReadOptions {
+        include_retained_edges: true,
+        include_all_authored_roles,
+        fallback_source_tree_top_group: existing_rel_path_edited,
+        fallback_year_flat_top_group: existing_date_edited,
+    };
+
+    let work_vec: Vec<String> = candidate_works.into_iter().collect();
+    let Some(new_ownership) =
+        read_works_ownership_in_tx(tx, space, version, plan, &work_vec, &opts).await?
+    else {
+        return Ok(NativeRefreshPlan::Full);
+    };
+
+    let old_slice = old_ownership.unwrap_or(&[]);
+    let Some(partitions) = plan.native_partitions_from_ownership(old_slice, &new_ownership) else {
+        return Ok(NativeRefreshPlan::Full);
+    };
+    if partitions.root_entries.is_empty() {
+        return Ok(NativeRefreshPlan::Unchanged);
+    }
+    Ok(NativeRefreshPlan::Partial(partitions))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct OwnershipReadOptions {
+    include_retained_edges: bool,
+    include_all_authored_roles: bool,
+    fallback_source_tree_top_group: bool,
+    fallback_year_flat_top_group: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn read_works_ownership_in_tx(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    plan: &ViewPlan,
+    work_ids: &[String],
+    opts: &OwnershipReadOptions,
+) -> ItemResult<Option<Vec<NativeWorkOwnership>>> {
+    let state = Store::item_state_in_transaction(tx, space).await?;
+    if ItemReadVersion::from(&state) != *version {
+        return Err(ItemError::StaleVersion);
+    }
+    let mut out = Vec::with_capacity(work_ids.len());
+    let mut edges_read = 0usize;
+
+    for work_id in work_ids {
+        let Some(item) = publication_item(tx, space, work_id).await? else {
+            return Ok(None);
+        };
+        if !item.summary.types.iter().any(|ty| ty == WORK_TYPE) {
+            continue;
+        }
+        let provider = match item.properties.get(SOURCE_PROVIDER) {
+            Some(serde_json::Value::String(value)) => Some(value.clone()),
+            Some(_) => return Ok(None),
+            None => None,
+        };
+        let layout = provider_layout(plan, provider.as_deref());
+        let role = presets::creator_role_for(provider.as_deref(), &plan.definition.providers);
+
+        let mut owner = NativeWorkOwnership {
+            work_id: work_id.clone(),
+            provider: provider.clone(),
+            ..Default::default()
+        };
+
+        match layout {
+            Some(
+                presets::NativeViewLayout::CreatorWorks
+                | presets::NativeViewLayout::CreatorMediaHybrid
+                | presets::NativeViewLayout::CreatorFlat,
+            ) => {
+                let Some(edges) =
+                    collect_incoming_edges(tx, space, work_id, AUTHORED_RELATION, &mut edges_read)
+                        .await?
+                else {
+                    return Ok(None);
+                };
+                let mut has_live_creator = false;
+                for edge in edges {
+                    let edge_role = edge
+                        .properties
+                        .get(ROLE_PROPERTY)
+                        .and_then(serde_json::Value::as_str);
+                    let role_matches = edge_role == Some(role);
+                    if !role_matches && !opts.include_all_authored_roles {
+                        continue;
+                    }
+                    let live = edge.alive && edge.visible;
+                    if live && role_matches {
+                        has_live_creator = true;
+                    }
+                    if opts.include_retained_edges || live {
+                        owner.creator_ids.insert(edge.parent);
+                    }
+                }
+                if !has_live_creator && item.summary.alive {
+                    owner.include_unowned = true;
+                }
+            }
+            Some(presets::NativeViewLayout::ChannelDateFlat) => {
+                let Some(col_edges) = collect_incoming_edges(
+                    tx,
+                    space,
+                    work_id,
+                    IN_COLLECTION_RELATION,
+                    &mut edges_read,
+                )
+                .await?
+                else {
+                    return Ok(None);
+                };
+                for edge in col_edges {
+                    if !opts.include_retained_edges && (!edge.alive || !edge.visible) {
+                        continue;
+                    }
+                    owner.collection_ids.insert(edge.parent);
+                }
+                let Some(cr_edges) =
+                    collect_incoming_edges(tx, space, work_id, AUTHORED_RELATION, &mut edges_read)
+                        .await?
+                else {
+                    return Ok(None);
+                };
+                let mut has_live_creator = false;
+                for edge in cr_edges {
+                    let edge_role = edge
+                        .properties
+                        .get(ROLE_PROPERTY)
+                        .and_then(serde_json::Value::as_str);
+                    let role_matches = edge_role == Some(role);
+                    if !role_matches && !opts.include_all_authored_roles {
+                        continue;
+                    }
+                    let live = edge.alive && edge.visible;
+                    if live && role_matches {
+                        has_live_creator = true;
+                    }
+                    if opts.include_retained_edges || live {
+                        owner.creator_ids.insert(edge.parent);
+                    }
+                }
+                if !has_live_creator && item.summary.alive {
+                    owner.include_unowned = true;
+                }
+            }
+            Some(presets::NativeViewLayout::SourceTree) => {
+                if opts.fallback_source_tree_top_group {
+                    owner.provider_subtree_fallback = true;
+                } else {
+                    let Some(art_edges) = collect_outgoing_edges(
+                        tx,
+                        space,
+                        work_id,
+                        WORK_ARTIFACT_RELATION,
+                        &mut edges_read,
+                    )
+                    .await?
+                    else {
+                        return Ok(None);
+                    };
+                    if art_edges.is_empty() {
+                        owner.has_unlocated_or_empty = true;
+                    }
+                    for art_edge in art_edges {
+                        if !opts.include_retained_edges && (!art_edge.alive || !art_edge.visible) {
+                            continue;
+                        }
+                        let Some(loc_edges) = collect_outgoing_edges(
+                            tx,
+                            space,
+                            &art_edge.child,
+                            LOCATED_AT_RELATION,
+                            &mut edges_read,
+                        )
+                        .await?
+                        else {
+                            return Ok(None);
+                        };
+                        let mut any_live_loc = false;
+                        for loc_edge in loc_edges {
+                            if !opts.include_retained_edges
+                                && (!loc_edge.alive || !loc_edge.visible)
+                            {
+                                continue;
+                            }
+                            if loc_edge.alive && loc_edge.visible {
+                                any_live_loc = true;
+                            }
+                            let Some(loc_item) =
+                                publication_item(tx, space, &loc_edge.child).await?
+                            else {
+                                owner.provider_subtree_fallback = true;
+                                break;
+                            };
+                            if let Some(rel_path) = loc_item
+                                .properties
+                                .get(SOURCE_REL_PATH)
+                                .and_then(serde_json::Value::as_str)
+                            {
+                                owner
+                                    .location_top_dirs
+                                    .insert(top_location_component(rel_path));
+                            } else {
+                                owner.provider_subtree_fallback = true;
+                            }
+                        }
+                        if !any_live_loc {
+                            owner.has_unlocated_or_empty = true;
+                        }
+                    }
+                }
+            }
+            Some(presets::NativeViewLayout::YearFlat) => {
+                if opts.fallback_year_flat_top_group {
+                    owner.provider_subtree_fallback = true;
+                } else {
+                    owner.year = resolve_native_year_key(tx, space, &item, &mut edges_read).await?;
+                    if owner.year.is_none() {
+                        owner.provider_subtree_fallback = true;
+                    }
+                }
+            }
+            Some(presets::NativeViewLayout::FlatWorks) | None => {}
+        }
+
+        out.push(owner);
+    }
+
+    Ok(Some(out))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn resolve_native_year_key(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    work: &crate::library::Item,
+    edges_read: &mut usize,
+) -> ItemResult<Option<DateGroupKey>> {
+    // Follow `presets::native_dates()`: Published > ContentCreated (on Work),
+    // then FirstImport > FilesystemBirth > FilesystemMtime (earliest across Artifacts).
+    for field in [TimeField::Published, TimeField::ContentCreated] {
+        if let Some(year) = date_layout::year_key_from_property(&work.properties, field) {
+            return Ok(Some(year));
+        }
+    }
+    let Some(art_edges) = collect_outgoing_edges(
+        tx,
+        space,
+        &work.summary.id,
+        WORK_ARTIFACT_RELATION,
+        edges_read,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let mut art_props = Vec::new();
+    for edge in art_edges {
+        if let Some(art) = publication_item(tx, space, &edge.child).await? {
+            art_props.push(art.properties);
+        }
+    }
+    for field in [
+        TimeField::FirstImport,
+        TimeField::FilesystemBirth,
+        TimeField::FilesystemMtime,
+    ] {
+        let mut earliest: Option<DateGroupKey> = None;
+        for props in &art_props {
+            if let Some(year) = date_layout::year_key_from_property(props, field) {
+                earliest = Some(match earliest {
+                    None => year,
+                    Some(prev) => min_year_key(prev, year),
+                });
+            }
+        }
+        if earliest.is_some() {
+            return Ok(earliest);
+        }
+    }
+    Ok(Some(DateGroupKey::Unknown))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn min_year_key(a: DateGroupKey, b: DateGroupKey) -> DateGroupKey {
+    match (a, b) {
+        (DateGroupKey::Year { year: ya }, DateGroupKey::Year { year: yb }) => {
+            DateGroupKey::Year { year: ya.min(yb) }
+        }
+        (y @ DateGroupKey::Year { .. }, DateGroupKey::Unknown)
+        | (DateGroupKey::Unknown, y @ DateGroupKey::Year { .. }) => y,
+        _ => a,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn collect_incoming_edges(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    child: &str,
+    relation: &str,
+    edges_read: &mut usize,
+) -> ItemResult<Option<Vec<crate::library::ItemEdge>>> {
+    let mut out = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let remaining = (MAX_CHANGE_SUMMARY_IDS + 1).saturating_sub(*edges_read);
+        if remaining == 0 {
+            return Ok(None);
+        }
+        let limit = MAX_ITEM_PAGE.min(remaining as u32);
+        let page =
+            publication_edges_to(tx, space, child, relation, after.as_deref(), limit).await?;
+        *edges_read += page.len();
+        if *edges_read > MAX_CHANGE_SUMMARY_IDS {
+            return Ok(None);
+        }
+        let more = page.len() == limit as usize;
+        after = page.last().map(|e| e.id.clone());
+        out.extend(page);
+        if !more {
+            break;
+        }
+    }
+    Ok(Some(out))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn collect_outgoing_edges(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    parent: &str,
+    relation: &str,
+    edges_read: &mut usize,
+) -> ItemResult<Option<Vec<crate::library::ItemEdge>>> {
+    let mut out = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let remaining = (MAX_CHANGE_SUMMARY_IDS + 1).saturating_sub(*edges_read);
+        if remaining == 0 {
+            return Ok(None);
+        }
+        let limit = MAX_ITEM_PAGE.min(remaining as u32);
+        let page =
+            publication_edges_from(tx, space, parent, relation, after.as_deref(), limit).await?;
+        *edges_read += page.len();
+        if *edges_read > MAX_CHANGE_SUMMARY_IDS {
+            return Ok(None);
+        }
+        let more = page.len() == limit as usize;
+        after = page.last().map(|e| e.id.clone());
+        out.extend(page);
+        if !more {
+            break;
+        }
+    }
+    Ok(Some(out))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn collect_edge_parents(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    child: &str,
+    relation: &str,
+    edges_read: &mut usize,
+) -> ItemResult<Option<Vec<String>>> {
+    Ok(
+        collect_incoming_edges(tx, space, child, relation, edges_read)
+            .await?
+            .map(|edges| edges.into_iter().map(|e| e.parent).collect()),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn collect_edge_children(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    parent: &str,
+    relation: &str,
+    edges_read: &mut usize,
+) -> ItemResult<Option<Vec<String>>> {
+    Ok(
+        collect_outgoing_edges(tx, space, parent, relation, edges_read)
+            .await?
+            .map(|edges| edges.into_iter().map(|e| e.child).collect()),
+    )
+}

@@ -7,6 +7,16 @@ use super::{
 use std::collections::BTreeSet;
 use weft_core::{ConnectError, items::*};
 
+mod native;
+mod objects;
+
+pub use native::{NativePartitionedRefresh, NativeRefreshPlan, NativeWorkOwnership};
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::{localize_native_refresh, read_native_work_ownership};
+#[cfg(not(target_arch = "wasm32"))]
+pub use objects::localize_objects_refresh;
+pub use objects::{ObjectsChangeCandidates, ObjectsRefreshPlan, ObjectsViewSpec};
+
 #[derive(Debug, Default)]
 pub struct ViewFootprint {
     pub reads_all_items: bool,
@@ -19,6 +29,9 @@ pub struct ViewFootprint {
     pub reads_files: bool,
     pub has_adaptive: bool,
     pub source_tree: Option<SourceTree>,
+    /// Flat incoming-relation union `File` view (such as `_objects`) eligible
+    /// for target-File-level local refresh instead of `Scope::Full`.
+    pub objects_view: Option<ObjectsViewSpec>,
     /// A Ref property can point at an owner without any incident Edge.
     pub indirect_owners: bool,
     pub related_titles: bool,
@@ -27,7 +40,10 @@ pub struct ViewFootprint {
 impl ViewFootprint {
     pub fn of(plan: &ViewPlan, root: &DirectoryKey) -> Result<Self, ConnectError> {
         plan.node(root)?;
-        let mut f = Self::default();
+        let mut f = Self {
+            objects_view: plan.objects_view_spec(root),
+            ..Self::default()
+        };
         let query = &plan.matching.query;
         let narrowed_scope = f.scope(&query.scope);
         f.reads_all_items = !f.predicate(&query.predicate) && !narrowed_scope;

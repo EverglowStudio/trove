@@ -4,7 +4,7 @@ use weft_core::items::MAX_ITEM_PROPERTIES_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum SavedPresetKind {
+pub enum SavedPresetKind {
     Native,
     DateType,
 }
@@ -88,7 +88,40 @@ pub(super) fn check_size(properties: &ItemProperties) -> Result<(), ConnectError
     Ok(())
 }
 
+pub(super) fn apply_runtime_providers(
+    definition: &ViewDefinition,
+    runtime_providers: &[ProviderViewSpec],
+) -> Result<ViewDefinition, ConnectError> {
+    presets::validate_provider_specs(runtime_providers)?;
+    let Some(preset_kind) = plan::detect_preset_kind(definition) else {
+        return Ok(definition.clone());
+    };
+    let mut canonical = runtime_providers.to_vec();
+    canonical.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut rebuilt = match preset_kind {
+        SavedPresetKind::Native => presets::native_with_providers(&canonical),
+        SavedPresetKind::DateType => presets::date_type_with_providers(&canonical),
+    };
+    rebuilt.identity = definition.identity.clone();
+    rebuilt.query = definition.query.clone();
+    rebuilt.unit = definition.unit.clone();
+    rebuilt.dates = definition.dates.clone();
+    rebuilt.minimum_date = definition.minimum_date.clone();
+    rebuilt.order = definition.order.clone();
+    Ok(rebuilt)
+}
+
 pub(super) fn decode(item: Item) -> Result<SavedView, ConnectError> {
+    decode_with_runtime_providers(item, None)
+}
+
+pub(super) fn decode_with_runtime_providers(
+    item: Item,
+    runtime_providers: Option<&[ProviderViewSpec]>,
+) -> Result<SavedView, ConnectError> {
+    if let Some(providers) = runtime_providers {
+        presets::validate_provider_specs(providers)?;
+    }
     check_size(&item.properties)?;
     let value = item
         .properties
@@ -102,22 +135,36 @@ pub(super) fn decode(item: Item) -> Result<SavedView, ConnectError> {
         return Err(plan::invalid("unknown or incomplete saved view program"));
     }
     let (definition, matching) = match program {
-        Program::Inline(inline) => (inline.definition, inline.matching),
+        Program::Inline(inline) => {
+            let definition = if let Some(providers) = runtime_providers {
+                apply_runtime_providers(&inline.definition, providers)?
+            } else {
+                inline.definition
+            };
+            (definition, inline.matching)
+        }
         Program::Preset(preset) => {
             presets::validate_provider_specs(&preset.providers)?;
-            let (expected_version, definition) = match preset.preset {
-                SavedPresetKind::Native => (
-                    presets::VIEW_VERSION,
-                    presets::native_with_providers(&preset.providers),
-                ),
-                SavedPresetKind::DateType => (
-                    presets::DATE_TYPE_VIEW_VERSION,
-                    presets::date_type_with_providers(&preset.providers),
-                ),
+            let expected_version = match preset.preset {
+                SavedPresetKind::Native => presets::VIEW_VERSION,
+                SavedPresetKind::DateType => presets::DATE_TYPE_VIEW_VERSION,
             };
             if preset.version != expected_version {
                 return Err(plan::invalid("unsupported saved view preset version"));
             }
+            let effective_providers = if let Some(providers) = runtime_providers {
+                let mut canonical = providers.to_vec();
+                canonical.sort_by(|a, b| a.id.cmp(&b.id));
+                canonical
+            } else {
+                preset.providers
+            };
+            let definition = match preset.preset {
+                SavedPresetKind::Native => presets::native_with_providers(&effective_providers),
+                SavedPresetKind::DateType => {
+                    presets::date_type_with_providers(&effective_providers)
+                }
+            };
             (definition, preset.matching)
         }
     };

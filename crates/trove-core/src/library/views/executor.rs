@@ -7,6 +7,12 @@ use weft_core::ConnectError;
 
 mod batched_names;
 mod date_names;
+mod materialize;
+
+pub use materialize::{
+    DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES, MaterializeBudget, MaterializeStats,
+    MaterializedDirectory,
+};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -528,21 +534,41 @@ impl<'a, R: ViewRead> Views<'a, R> {
         Ok((node, selection))
     }
 
-    /// Compile one complete immutable directory in display order. All siblings
-    /// are present, so duplicate ordinals use their rendered labels directly.
-    pub async fn materialize_directory(
+    /// Compile one complete immutable directory in two bounded phases under a
+    /// fixed input generation:
+    /// - Phase 1 streams backend pages into a memory-bounded buffer (spilling
+    ///   full entries and external candidate sort runs to anonymous temp files
+    ///   when exceeding `budget.max_memory_bytes`), globally reserving literal
+    ///   names and computing deterministic collision ordinals across all pages.
+    /// - Phase 2 returns a `MaterializedDirectory` handle that streams final
+    ///   disambiguated named pages (`read_page`) and serves O(log N) point
+    ///   lookups (`lookup_name`) in deterministic order.
+    pub async fn materialize_directory_bounded(
         &self,
         view: &ViewRef,
         directory: &DirectoryKey,
         generation: &ViewGeneration,
-        max_entries: u32,
-    ) -> Result<Vec<ViewEntry>, ConnectError> {
+        budget: MaterializeBudget,
+    ) -> Result<MaterializedDirectory, ConnectError> {
         let plan = self.open(view).await?;
         if generation != &plan.generation {
             return Err(plan::stale());
         }
         let (node, selection) = self.resolve_layout(&plan, directory).await?;
-        let mut executed = Vec::new();
+        let mode = if matches!(
+            &node.operation,
+            Operation::Group {
+                key: Grouping::Calendar { .. },
+                ..
+            }
+        ) {
+            materialize::NamingMode::Calendar
+        } else if date_names::enabled(&plan) {
+            materialize::NamingMode::DateNames
+        } else {
+            materialize::NamingMode::ReadableNames
+        };
+        let mut builder = materialize::DirectoryMaterializer::new(mode, budget);
         let mut after = String::new();
         loop {
             let (page, through, has_more) = self
@@ -555,12 +581,12 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     128,
                 )
                 .await?;
-            if page.len() > 128 || page.len() > max_entries as usize - executed.len() {
+            if page.len() > 128 {
                 return Err(ConnectError::resource_exhausted(
                     "materialized directory entry limit",
                 ));
             }
-            executed.extend(page);
+            builder.push_page(page)?;
             if !has_more {
                 break;
             }
@@ -569,32 +595,31 @@ impl<'a, R: ViewRead> Views<'a, R> {
             }
             after = through;
         }
-        let entries = if date_names::enabled(&plan) {
-            if !matches!(
-                &node.operation,
-                Operation::Group {
-                    key: Grouping::Calendar { .. },
-                    ..
-                }
-            ) {
-                date_names::assign_materialized(&mut executed)?;
-            }
-            executed.into_iter().map(|item| item.entry).collect()
-        } else {
-            let mut entries: Vec<ViewEntry> = executed.into_iter().map(|item| item.entry).collect();
-            if !matches!(
-                &node.operation,
-                Operation::Group {
-                    key: Grouping::Calendar { .. },
-                    ..
-                }
-            ) {
-                assign_materialized_names(&mut entries)?;
-            }
-            entries
-        };
+        let materialized = builder.finish(plan.generation.clone())?;
         self.check_read_state(&plan).await?;
-        Ok(entries)
+        Ok(materialized)
+    }
+
+    /// Compile one complete immutable directory in display order. All siblings
+    /// are present, so duplicate ordinals use their rendered labels directly.
+    pub async fn materialize_directory(
+        &self,
+        view: &ViewRef,
+        directory: &DirectoryKey,
+        generation: &ViewGeneration,
+        max_entries: u32,
+    ) -> Result<Vec<ViewEntry>, ConnectError> {
+        self.materialize_directory_bounded(
+            view,
+            directory,
+            generation,
+            MaterializeBudget {
+                max_entries,
+                ..Default::default()
+            },
+        )
+        .await?
+        .into_vec()
     }
 
     pub async fn page(&self, request: ViewPageRequest) -> Result<ViewPage, ConnectError> {
@@ -3034,6 +3059,10 @@ fn number_entries(entries: Vec<ViewEntry>, base: &str) -> Result<Vec<ViewEntry>,
 
 fn identity_key(entry: &ViewEntry) -> Result<String, ConnectError> {
     serde_json::to_string(&entry.identity).map_err(|_| plan::invalid("entry identity encoding"))
+}
+
+pub(super) fn assign_materialized_names_pub(entries: &mut [ViewEntry]) -> Result<(), ConnectError> {
+    assign_materialized_names(entries)
 }
 
 fn assign_materialized_names(entries: &mut [ViewEntry]) -> Result<(), ConnectError> {
