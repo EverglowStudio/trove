@@ -30,8 +30,16 @@ impl ManagementStore {
         let space = library.space();
         // A delete or restore that commits after these reads changes this graph version.
         let version = library.state().await.map_err(catalog)?.applied_version;
-        let work_key = public.work_external_id().key().map_err(catalog)?;
-        let scope = AccountScope::from_optional(file.account_scope).map_err(catalog)?;
+        let requested_scope = AccountScope::from_optional(file.account_scope).map_err(catalog)?;
+        let scope = public
+            .effective_account_scope(provider, &requested_scope)
+            .map_err(catalog)?;
+        let mut file = file;
+        file.account_scope = scope.as_str();
+        let work_key = public
+            .work_external_id_scoped(provider, &scope)
+            .and_then(|id| id.key())
+            .map_err(catalog)?;
         let member = public
             .member_external_id_scoped(provider, &scope)
             .and_then(|id| id.key())
@@ -60,6 +68,7 @@ impl ManagementStore {
             .filter(entry::Column::Workspace.eq(&space.workspace_id))
             .filter(entry::Column::SourceWorkKey.eq(work_key))
             .filter(entry::Column::State.is_in([RECOVERABLE, EXPIRED]))
+            .order_by_asc(entry::Column::TrashId)
             .one(&self.connection)
             .await?;
         let Some(row) = retained else {
@@ -146,7 +155,9 @@ impl ManagementStore {
         };
         library
             .catalog()
-            .finalize_publication_body(
+            .finalize_publication_body_scoped(
+                provider,
+                file.account_scope,
                 public,
                 Some(&work_id),
                 created_work_body.as_deref(),
@@ -170,11 +181,20 @@ impl ManagementStore {
     ) -> Result<String> {
         let space = library.space();
         let version = library.state().await.map_err(catalog)?.applied_version;
-        let work_key = public.work_external_id().key().map_err(catalog)?;
+        let requested_scope = AccountScope::from_optional(account_scope).map_err(catalog)?;
+        let scope = public
+            .effective_account_scope(provider, &requested_scope)
+            .map_err(catalog)?;
+        let account_scope = scope.as_str();
+        let work_key = public
+            .work_external_id_scoped(provider, &scope)
+            .and_then(|id| id.key())
+            .map_err(catalog)?;
         let retained = entry::Entity::find()
             .filter(entry::Column::Workspace.eq(&space.workspace_id))
             .filter(entry::Column::SourceWorkKey.eq(work_key))
             .filter(entry::Column::State.is_in([RECOVERABLE, EXPIRED]))
+            .order_by_asc(entry::Column::TrashId)
             .one(&self.connection)
             .await?;
         let Some(row) = retained else {
@@ -243,7 +263,9 @@ impl ManagementStore {
         self.notify_storage_changed().await?;
         library
             .catalog()
-            .finalize_publication_body(
+            .finalize_publication_body_scoped(
+                provider,
+                account_scope,
                 public,
                 Some(&work_id),
                 applied

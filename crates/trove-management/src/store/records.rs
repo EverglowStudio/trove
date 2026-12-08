@@ -10,6 +10,8 @@ use super::{
 use serde::{Deserialize, Serialize};
 use trove_core::library::catalog::{
     SubscriptionFilters, SubscriptionInitialWindow, canonical_rfc3339_utc,
+    identity::{self, LocalMemberIdentity, LocalPromotionEvidence},
+    projection::LocalTargetMetadata,
 };
 
 pub const KIND_SUBSCRIPTION_RUNTIME_EXT: &str = "subscription-runtime-ext";
@@ -18,11 +20,14 @@ pub const KIND_INVENTORY_AUTO_CANCEL: &str = "inventory-auto-cancel";
 pub(crate) const KIND_INVENTORY_AUTO_CANCEL_CMD: &str = "inventory-auto-cancel-cmd";
 pub(crate) const KIND_INVENTORY_PENDING_EFFECT: &str = "inventory-pending-effect";
 pub(crate) const KIND_ACCOUNT_IDENTITY_STATE: &str = "account-identity-state";
+pub const KIND_LOCAL_MEMBER_IDENTITY: &str = "local-member-identity";
+pub const KIND_SUBSCRIPTION_PROJECTION_QUARANTINE: &str = "subscription-projection-quarantine";
 
 const MAX_EXT_RECORD_BYTES: usize = 64 * 1024;
 const EXT_VERSION: u32 = 1;
 const MAX_RETAINED_RUN_PROOFS: usize = 16;
 const MAX_COMPLETED_TARGETS: usize = 512;
+const MAX_QUARANTINED_TARGETS: usize = 512;
 const MAX_COMPLETED_TARGETS_EXT_BYTES: usize = 48 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +70,90 @@ pub struct LastRunExecutionProof {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct QuarantinedTarget {
+    pub version: String,
+    pub error_code: i32,
+    pub diagnostic_label: String,
+    pub command_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedLocalMember {
+    pub version: u32,
+    pub workspace_id: String,
+    pub provider_id: String,
+    pub slot_key: String,
+    pub metadata: LocalTargetMetadata,
+}
+
+impl PersistedLocalMember {
+    pub fn validate(&self) -> Result<()> {
+        if self.version != EXT_VERSION {
+            return Err(Error::Schema);
+        }
+        text(&self.workspace_id, 256)?;
+        text(&self.provider_id, 128)?;
+        if !identity::is_local_provider(&self.provider_id) {
+            return Err(Error::Schema);
+        }
+        text(&self.slot_key, 2048)?;
+        self.metadata
+            .local_member
+            .external_id()
+            .map_err(|_| Error::Schema)?;
+        if let Some(work_ext) = &self.metadata.work_external_id {
+            work_ext.key().map_err(|_| Error::Schema)?;
+            identity::validate_authorized_namespace(
+                identity::LOCAL_PUBLICATION_PROVIDER,
+                &identity::AccountScope::Shared,
+                &work_ext.namespace,
+            )
+            .map_err(|_| Error::Schema)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionProjectionQuarantine {
+    pub version: u32,
+    pub workspace_id: String,
+    pub provider_id: String,
+    pub command_id: String,
+    pub target_key: String,
+    pub source_id: String,
+    pub source_version: String,
+    pub error_code: i32,
+    pub diagnostic_label: String,
+    pub quarantined_at_ms: i64,
+}
+
+impl SubscriptionProjectionQuarantine {
+    pub fn validate(&self) -> Result<()> {
+        if self.version != EXT_VERSION {
+            return Err(Error::Schema);
+        }
+        text(&self.workspace_id, 256)?;
+        text(&self.provider_id, 128)?;
+        uuid(&self.command_id)?;
+        text(&self.target_key, 256)?;
+        if self.source_id.is_empty()
+            || self.source_id.len() > 4096
+            || self.source_id.contains('\0')
+            || self.source_version.len() > 4096
+            || self.source_version.contains('\0')
+        {
+            return Err(Error::Schema);
+        }
+        text(&self.diagnostic_label, 256)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SubscriptionRuntimeExt {
     pub version: u32,
     pub subscription_item_id: String,
@@ -95,6 +184,12 @@ pub struct SubscriptionRuntimeExt {
     /// or committed filter rebind.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub completed_targets: std::collections::BTreeMap<String, String>,
+    /// Targets quarantined due to a terminal per-target projection failure
+    /// (`source_id -> QuarantinedTarget`). Prevents endless re-processing loops on the
+    /// same broken `(source_id, source_version)` while allowing genuine newer versions
+    /// of the same target to project cleanly.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub quarantined_targets: std::collections::BTreeMap<String, QuarantinedTarget>,
 }
 
 impl SubscriptionRuntimeExt {
@@ -114,6 +209,7 @@ impl SubscriptionRuntimeExt {
             last_run_proof: None,
             retained_run_proofs: std::collections::BTreeMap::new(),
             completed_targets: std::collections::BTreeMap::new(),
+            quarantined_targets: std::collections::BTreeMap::new(),
         }
     }
 
@@ -180,6 +276,21 @@ impl SubscriptionRuntimeExt {
                 return Err(Error::Schema);
             }
         }
+        if self.quarantined_targets.len() > MAX_QUARANTINED_TARGETS {
+            return Err(Error::Schema);
+        }
+        for (target_id, quarantined) in &self.quarantined_targets {
+            if target_id.is_empty()
+                || target_id.len() > 4096
+                || target_id.contains('\0')
+                || quarantined.version.len() > 4096
+                || quarantined.version.contains('\0')
+            {
+                return Err(Error::Schema);
+            }
+            text(&quarantined.diagnostic_label, 256)?;
+            uuid(&quarantined.command_id)?;
+        }
         Ok(())
     }
 
@@ -211,6 +322,43 @@ impl SubscriptionRuntimeExt {
                 Ok(bytes) if bytes.len() <= MAX_COMPLETED_TARGETS_EXT_BYTES => break,
                 _ => {
                     self.completed_targets.pop_last();
+                }
+            }
+        }
+    }
+
+    /// Merge terminally failed targets into the bounded `quarantined_targets` map,
+    /// guaranteeing serialized record size stays safely below `MAX_EXT_RECORD_BYTES`.
+    pub(crate) fn record_quarantined_targets(
+        &mut self,
+        quarantined: &std::collections::BTreeMap<String, QuarantinedTarget>,
+    ) {
+        for (target_id, entry) in quarantined {
+            if target_id.is_empty()
+                || target_id.len() > 4096
+                || target_id.contains('\0')
+                || entry.version.len() > 4096
+                || entry.version.contains('\0')
+                || text(&entry.diagnostic_label, 256).is_err()
+                || uuid(&entry.command_id).is_err()
+            {
+                continue;
+            }
+            if !self.quarantined_targets.contains_key(target_id)
+                && self.quarantined_targets.len() >= MAX_QUARANTINED_TARGETS
+            {
+                self.quarantined_targets.pop_first();
+            }
+            self.quarantined_targets
+                .insert(target_id.clone(), entry.clone());
+        }
+        while !self.quarantined_targets.is_empty() {
+            match serde_json::to_vec(self) {
+                Ok(bytes) if bytes.len() <= MAX_COMPLETED_TARGETS_EXT_BYTES => break,
+                _ => {
+                    if self.completed_targets.pop_last().is_none() {
+                        self.quarantined_targets.pop_first();
+                    }
                 }
             }
         }
@@ -680,6 +828,8 @@ pub(crate) fn is_internal_kind(kind: &str) -> bool {
             | KIND_INVENTORY_AUTO_CANCEL_CMD
             | KIND_INVENTORY_PENDING_EFFECT
             | KIND_ACCOUNT_IDENTITY_STATE
+            | KIND_LOCAL_MEMBER_IDENTITY
+            | KIND_SUBSCRIPTION_PROJECTION_QUARANTINE
     )
 }
 
@@ -1356,7 +1506,256 @@ pub(crate) async fn has_any_subscription_ext_proof_for_account_in(
     Ok(false)
 }
 
+pub(crate) fn local_member_slot_remote_key(slot_key: &str) -> String {
+    let encoded = serde_json::to_vec(&("local-member-identity.v1", slot_key))
+        .expect("local member remote key");
+    blake3::hash(&encoded).to_hex().to_string()
+}
+
+pub(crate) fn subscription_projection_quarantine_remote_key(
+    command_id: &str,
+    target_key: &str,
+) -> String {
+    let encoded = serde_json::to_vec(&(
+        "subscription-projection-quarantine.v1",
+        command_id,
+        target_key,
+    ))
+    .expect("projection quarantine remote key");
+    blake3::hash(&encoded).to_hex().to_string()
+}
+
+pub(crate) async fn read_local_member_metadata_in(
+    db: &impl ConnectionTrait,
+    workspace_id: &str,
+    provider_id: &str,
+    slot_key: &str,
+) -> Result<Option<PersistedLocalMember>> {
+    let remote_key = local_member_slot_remote_key(slot_key);
+    let value: Option<PersistedLocalMember> = read_ext_in(
+        db,
+        KIND_LOCAL_MEMBER_IDENTITY,
+        workspace_id,
+        provider_id,
+        &remote_key,
+    )
+    .await?;
+    if let Some(entry) = &value {
+        entry.validate()?;
+        if entry.workspace_id != workspace_id
+            || entry.provider_id != provider_id
+            || entry.slot_key != slot_key
+        {
+            return Err(Error::Schema);
+        }
+    }
+    Ok(value)
+}
+
+pub(crate) async fn upsert_local_member_metadata_in(
+    tx: &DatabaseTransaction,
+    entry: &PersistedLocalMember,
+) -> Result<()> {
+    entry.validate()?;
+    let remote_key = local_member_slot_remote_key(&entry.slot_key);
+    upsert_ext_in(
+        tx,
+        KIND_LOCAL_MEMBER_IDENTITY,
+        &entry.workspace_id,
+        &entry.provider_id,
+        &remote_key,
+        entry,
+    )
+    .await
+}
+
+pub(crate) async fn upsert_projection_quarantine_in(
+    tx: &DatabaseTransaction,
+    record: &SubscriptionProjectionQuarantine,
+) -> Result<()> {
+    record.validate()?;
+    let remote_key =
+        subscription_projection_quarantine_remote_key(&record.command_id, &record.target_key);
+    upsert_ext_in(
+        tx,
+        KIND_SUBSCRIPTION_PROJECTION_QUARANTINE,
+        &record.workspace_id,
+        &record.provider_id,
+        &remote_key,
+        record,
+    )
+    .await
+}
+
+pub(crate) async fn list_projection_quarantines_for_command_in(
+    db: &impl ConnectionTrait,
+    workspace_id: &str,
+    provider_id: &str,
+    command_id: &str,
+) -> Result<Vec<SubscriptionProjectionQuarantine>> {
+    let rows = rows::Entity::find()
+        .filter(rows::Column::Kind.eq(KIND_SUBSCRIPTION_PROJECTION_QUARANTINE))
+        .filter(rows::Column::Workspace.eq(workspace_id))
+        .filter(rows::Column::Provider.eq(provider_id))
+        .order_by_asc(rows::Column::Id)
+        .all(db)
+        .await?;
+    let mut out = Vec::new();
+    for row in rows {
+        let entry: SubscriptionProjectionQuarantine = decode_ext(&row.payload)?;
+        entry.validate()?;
+        if entry.command_id == command_id {
+            out.push(entry);
+        }
+    }
+    Ok(out)
+}
+
 impl ManagementStore {
+    /// Resolve an already persisted `LocalTargetMetadata` (`local-member:<uuid>`) for
+    /// `(workspace_id, provider_id, slot_key)`, or atomically mint and persist a new UUIDv7
+    /// identity before publication so subsequent renames/re-imports share the exact same
+    /// Artifact and deletion suppression key.
+    pub async fn resolve_or_persist_local_member_metadata(
+        &self,
+        workspace_id: &str,
+        provider_id: &str,
+        slot_key: &str,
+        evidence: LocalPromotionEvidence,
+    ) -> Result<LocalTargetMetadata> {
+        text(workspace_id, 256)?;
+        text(provider_id, 128)?;
+        if !identity::is_local_provider(provider_id) {
+            return Err(Error::Invalid(
+                "local member identity requires a local provider",
+            ));
+        }
+        text(slot_key, 2048)?;
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            if let Some(existing) =
+                read_local_member_metadata_in(&tx, workspace_id, provider_id, slot_key).await?
+            {
+                return Ok(existing.metadata);
+            }
+            let local_member = LocalMemberIdentity::new_v7(evidence)
+                .map_err(|_| Error::Invalid("invalid local member promotion evidence"))?;
+            let metadata = LocalTargetMetadata::new(local_member)
+                .map_err(|_| Error::Invalid("invalid local member metadata"))?;
+            let entry = PersistedLocalMember {
+                version: EXT_VERSION,
+                workspace_id: workspace_id.into(),
+                provider_id: provider_id.into(),
+                slot_key: slot_key.into(),
+                metadata: metadata.clone(),
+            };
+            upsert_local_member_metadata_in(&tx, &entry).await?;
+            Ok(metadata)
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    /// Persist an explicit `LocalTargetMetadata` under `(workspace_id, provider_id, slot_key)`,
+    /// succeeding idempotently if the same `member_uuid` is already bound and rejecting a
+    /// conflicting UUID with `Error::Conflict`.
+    pub async fn persist_local_member_metadata(
+        &self,
+        workspace_id: &str,
+        provider_id: &str,
+        slot_key: &str,
+        metadata: &LocalTargetMetadata,
+    ) -> Result<LocalTargetMetadata> {
+        text(workspace_id, 256)?;
+        text(provider_id, 128)?;
+        if !identity::is_local_provider(provider_id) {
+            return Err(Error::Invalid(
+                "local member identity requires a local provider",
+            ));
+        }
+        text(slot_key, 2048)?;
+        let entry = PersistedLocalMember {
+            version: EXT_VERSION,
+            workspace_id: workspace_id.into(),
+            provider_id: provider_id.into(),
+            slot_key: slot_key.into(),
+            metadata: metadata.clone(),
+        };
+        entry
+            .validate()
+            .map_err(|_| Error::Invalid("invalid local member metadata"))?;
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            if let Some(existing) =
+                read_local_member_metadata_in(&tx, workspace_id, provider_id, slot_key).await?
+            {
+                if existing.metadata.local_member.member_uuid != metadata.local_member.member_uuid {
+                    return Err(Error::Conflict);
+                }
+                return Ok(existing.metadata);
+            }
+            upsert_local_member_metadata_in(&tx, &entry).await?;
+            Ok(entry.metadata)
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub async fn read_local_member_metadata(
+        &self,
+        workspace_id: &str,
+        provider_id: &str,
+        slot_key: &str,
+    ) -> Result<Option<LocalTargetMetadata>> {
+        text(workspace_id, 256)?;
+        text(provider_id, 128)?;
+        if !identity::is_local_provider(provider_id) {
+            return Err(Error::Invalid(
+                "local member identity requires a local provider",
+            ));
+        }
+        text(slot_key, 2048)?;
+        Ok(
+            read_local_member_metadata_in(&self.connection, workspace_id, provider_id, slot_key)
+                .await?
+                .map(|entry| entry.metadata),
+        )
+    }
+
+    pub(crate) async fn record_projection_quarantine(
+        &self,
+        record: &SubscriptionProjectionQuarantine,
+    ) -> Result<()> {
+        record.validate()?;
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            upsert_projection_quarantine_in(&tx, record).await
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub async fn list_projection_quarantines_for_command(
+        &self,
+        workspace_id: &str,
+        provider_id: &str,
+        command_id: &str,
+    ) -> Result<Vec<SubscriptionProjectionQuarantine>> {
+        text(workspace_id, 256)?;
+        text(provider_id, 128)?;
+        uuid(command_id)?;
+        list_projection_quarantines_for_command_in(
+            &self.connection,
+            workspace_id,
+            provider_id,
+            command_id,
+        )
+        .await
+    }
+
     /// Persist a reserved auto-cancel schedule entry (Schema v17 zero-DDL helper for W3-A).
     pub async fn upsert_inventory_auto_cancel(
         &self,
@@ -1536,6 +1935,33 @@ pub(super) async fn validate_offline_row(
             if !row.workspace.is_empty()
                 || !row.provider.is_empty()
                 || state.account_id != row.remote_key
+            {
+                return Err(Error::Schema);
+            }
+            Ok(())
+        }
+        KIND_LOCAL_MEMBER_IDENTITY => {
+            let entry: PersistedLocalMember = decode_ext(&row.payload)?;
+            entry.validate()?;
+            let expected_remote = local_member_slot_remote_key(&entry.slot_key);
+            if entry.workspace_id != row.workspace
+                || entry.provider_id != row.provider
+                || expected_remote != row.remote_key
+            {
+                return Err(Error::Schema);
+            }
+            Ok(())
+        }
+        KIND_SUBSCRIPTION_PROJECTION_QUARANTINE => {
+            let record: SubscriptionProjectionQuarantine = decode_ext(&row.payload)?;
+            record.validate()?;
+            let expected_remote = subscription_projection_quarantine_remote_key(
+                &record.command_id,
+                &record.target_key,
+            );
+            if record.workspace_id != row.workspace
+                || record.provider_id != row.provider
+                || expected_remote != row.remote_key
             {
                 return Err(Error::Schema);
             }

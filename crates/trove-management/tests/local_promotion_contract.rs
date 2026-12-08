@@ -324,7 +324,7 @@ fn canonical_metadata(
     media_value: &str,
     title: &str,
     filename: &str,
-) -> PublicationMetadata {
+) -> (Vec<u8>, PublicationMetadata) {
     let bytes = serde_json::to_vec(&json!({
         "work": {
             "external_id": { "namespace": provider, "value": work_value },
@@ -338,7 +338,8 @@ fn canonical_metadata(
         }
     }))
     .unwrap();
-    PublicationMetadata::parse(&bytes).unwrap()
+    let parsed = PublicationMetadata::parse(&bytes).unwrap();
+    (bytes, parsed)
 }
 
 async fn children(
@@ -499,7 +500,7 @@ async fn promote_local_member_branch1_blocks_deleted_resurrection() {
     let deleted_file = fixture
         .import_file(temp.path(), "deleted.mp4", b"previously-deleted-video")
         .await;
-    let deleted_meta = canonical_metadata(
+    let (deleted_meta_bytes, deleted_meta) = canonical_metadata(
         PROVIDER,
         "alpha:post:deleted",
         "alpha:media:deleted",
@@ -542,8 +543,9 @@ async fn promote_local_member_branch1_blocks_deleted_resurrection() {
             workspace_id: WORKSPACE,
             source_artifact_id: &local_shell.artifact_id,
             provider: PROVIDER,
-            metadata: &deleted_meta,
+            metadata_json: &deleted_meta_bytes,
             view: Some(&view),
+            account_scope: None,
         })
         .await
         .unwrap();
@@ -597,7 +599,7 @@ async fn promote_local_member_branch2_creates_canonical_preserves_curation_and_i
         Some(("preview", &preview)),
     )
     .await;
-    let meta = canonical_metadata(
+    let (meta_bytes, meta) = canonical_metadata(
         PROVIDER,
         "alpha:post:fresh",
         "alpha:media:fresh",
@@ -610,8 +612,9 @@ async fn promote_local_member_branch2_creates_canonical_preserves_curation_and_i
             workspace_id: WORKSPACE,
             source_artifact_id: &local.artifact_id,
             provider: PROVIDER,
-            metadata: &meta,
+            metadata_json: &meta_bytes,
             view: Some(&view),
+            account_scope: None,
         })
         .await
         .unwrap();
@@ -680,8 +683,9 @@ async fn promote_local_member_branch2_creates_canonical_preserves_curation_and_i
             workspace_id: WORKSPACE,
             source_artifact_id: &local.artifact_id,
             provider: PROVIDER,
-            metadata: &meta,
+            metadata_json: &meta_bytes,
             view: Some(&view),
+            account_scope: None,
         })
         .await
         .unwrap();
@@ -738,8 +742,9 @@ async fn promote_local_member_branch2_creates_canonical_preserves_curation_and_i
             workspace_id: WORKSPACE,
             source_artifact_id: &local.artifact_id,
             provider: PROVIDER,
-            metadata: &meta,
+            metadata_json: &meta_bytes,
             view: Some(&view),
+            account_scope: None,
         })
         .await
         .unwrap();
@@ -755,7 +760,7 @@ async fn promote_local_member_branch2_creates_canonical_preserves_curation_and_i
         &scope,
         TrashTarget {
             work_id,
-            artifact_id,
+            artifact_id: artifact_id.clone(),
             binding_id: preview_entry.edge.unwrap().id,
             file_id: preview_entry.item.id,
             file: &preview,
@@ -763,14 +768,51 @@ async fn promote_local_member_branch2_creates_canonical_preserves_curation_and_i
         },
     )
     .await;
-    let suppressed = fixture
+    // Replaying the already-completed historical promotion receipt does NOT resurrect the trashed target.
+    let ver_after_trash = library.state().await.unwrap().applied_version;
+    let replayed = fixture
         .management
         .promote_local_member(LocalPromotion {
             workspace_id: WORKSPACE,
             source_artifact_id: &local.artifact_id,
             provider: PROVIDER,
-            metadata: &meta,
+            metadata_json: &meta_bytes,
             view: Some(&view),
+            account_scope: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        replayed,
+        PromotionOutcome::MergedIntoExisting { .. }
+    ));
+    assert_eq!(
+        library.state().await.unwrap().applied_version,
+        ver_after_trash
+    );
+    assert!(!library.get(artifact_id).await.unwrap().summary.alive);
+
+    // Promoting a fresh local shell to this whole-member deleted identity hits Branch 1 suppression.
+    let fresh_local = seed_local_shell(
+        &library,
+        "SecondAttempt",
+        "organized/fresh-again.mp4",
+        "original",
+        &orig,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let suppressed = fixture
+        .management
+        .promote_local_member(LocalPromotion {
+            workspace_id: WORKSPACE,
+            source_artifact_id: &fresh_local.artifact_id,
+            provider: PROVIDER,
+            metadata_json: &meta_bytes,
+            view: Some(&view),
+            account_scope: None,
         })
         .await
         .unwrap();
@@ -802,7 +844,7 @@ async fn promote_local_member_branch3_merges_dedups_variants_and_aborts_on_confl
     let sub_clashing = fixture
         .import_file(temp.path(), "sub-clash.mp4", b"different-corrupt-bytes")
         .await;
-    let sub_meta = canonical_metadata(
+    let (sub_meta_bytes, sub_meta) = canonical_metadata(
         PROVIDER,
         "alpha:post:sub",
         "alpha:media:sub",
@@ -830,8 +872,9 @@ async fn promote_local_member_branch3_merges_dedups_variants_and_aborts_on_confl
             workspace_id: WORKSPACE,
             source_artifact_id: &local_dup.artifact_id,
             provider: PROVIDER,
-            metadata: &sub_meta,
+            metadata_json: &sub_meta_bytes,
             view: Some(&view),
+            account_scope: None,
         })
         .await
         .unwrap();
@@ -896,8 +939,9 @@ async fn promote_local_member_branch3_merges_dedups_variants_and_aborts_on_confl
             workspace_id: WORKSPACE,
             source_artifact_id: &local_dup.artifact_id,
             provider: PROVIDER,
-            metadata: &sub_meta,
+            metadata_json: &sub_meta_bytes,
             view: Some(&view),
+            account_scope: None,
         })
         .await
         .unwrap();
@@ -937,8 +981,9 @@ async fn promote_local_member_branch3_merges_dedups_variants_and_aborts_on_confl
             workspace_id: WORKSPACE,
             source_artifact_id: &local_4k.artifact_id,
             provider: PROVIDER,
-            metadata: &sub_meta,
+            metadata_json: &sub_meta_bytes,
             view: Some(&view),
+            account_scope: None,
         })
         .await
         .unwrap();
@@ -995,8 +1040,9 @@ async fn promote_local_member_branch3_merges_dedups_variants_and_aborts_on_confl
             workspace_id: WORKSPACE,
             source_artifact_id: &local_clash.artifact_id,
             provider: PROVIDER,
-            metadata: &sub_meta,
+            metadata_json: &sub_meta_bytes,
             view: Some(&view),
+            account_scope: None,
         })
         .await
         .unwrap();
@@ -1030,7 +1076,7 @@ async fn promote_local_member_rejects_unrecorded_trashed_source_even_when_target
     let shared_file = fixture
         .import_file(temp.path(), "same.mp4", b"same-bytes-independent")
         .await;
-    let meta = canonical_metadata(
+    let (meta_bytes, meta) = canonical_metadata(
         PROVIDER,
         "alpha:post:indep",
         "alpha:media:indep",
@@ -1086,8 +1132,9 @@ async fn promote_local_member_rejects_unrecorded_trashed_source_even_when_target
             workspace_id: WORKSPACE,
             source_artifact_id: &local.artifact_id,
             provider: PROVIDER,
-            metadata: &meta,
+            metadata_json: &meta_bytes,
             view: Some(&view),
+            account_scope: None,
         })
         .await;
     assert!(matches!(result, Err(Error::Conflict)));
@@ -1144,7 +1191,7 @@ async fn promote_local_member_blocks_retirement_when_source_has_retained_deleted
     )
     .await;
 
-    let meta1 = canonical_metadata(
+    let (meta1_bytes, _) = canonical_metadata(
         PROVIDER,
         "alpha:post:guard1",
         "alpha:media:guard1",
@@ -1158,8 +1205,9 @@ async fn promote_local_member_blocks_retirement_when_source_has_retained_deleted
             workspace_id: WORKSPACE,
             source_artifact_id: &local.artifact_id,
             provider: PROVIDER,
-            metadata: &meta1,
+            metadata_json: &meta1_bytes,
             view: Some(&view),
+            account_scope: None,
         })
         .await
         .unwrap();
@@ -1267,7 +1315,7 @@ async fn promote_local_member_blocks_retirement_when_source_has_retained_deleted
 
     // With `block_work_retirement: true`, promoting the live sibling artifact succeeds
     // while keeping the local parent Work alive so the trashed sibling remains restorable.
-    let meta2 = canonical_metadata(
+    let (meta2_bytes, _) = canonical_metadata(
         PROVIDER,
         "alpha:post:guard2",
         "alpha:media:guard2",
@@ -1280,8 +1328,9 @@ async fn promote_local_member_blocks_retirement_when_source_has_retained_deleted
             workspace_id: WORKSPACE,
             source_artifact_id: &sib_shell.artifact_id,
             provider: PROVIDER,
-            metadata: &meta2,
+            metadata_json: &meta2_bytes,
             view: Some(&view),
+            account_scope: None,
         })
         .await
         .unwrap();
@@ -1341,7 +1390,7 @@ async fn promote_local_member_reuses_retained_canonical_work_uuid_from_recently_
     let page1_file = fixture
         .import_file(temp.path(), "page1.mp4", b"page-1-deleted-bytes")
         .await;
-    let page1_meta = canonical_metadata(
+    let (_, page1_meta) = canonical_metadata(
         PROVIDER,
         "alpha:post:multi",
         "alpha:media:page1",
@@ -1414,7 +1463,7 @@ async fn promote_local_member_reuses_retained_canonical_work_uuid_from_recently_
         None,
     )
     .await;
-    let page2_meta = canonical_metadata(
+    let (page2_meta_bytes, _) = canonical_metadata(
         PROVIDER,
         "alpha:post:multi",
         "alpha:media:page2",
@@ -1427,8 +1476,9 @@ async fn promote_local_member_reuses_retained_canonical_work_uuid_from_recently_
             workspace_id: WORKSPACE,
             source_artifact_id: &local_p2.artifact_id,
             provider: PROVIDER,
-            metadata: &page2_meta,
+            metadata_json: &page2_meta_bytes,
             view: Some(&view),
+            account_scope: None,
         })
         .await
         .unwrap();

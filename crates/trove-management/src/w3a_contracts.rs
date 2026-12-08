@@ -1271,35 +1271,6 @@ impl VirtualHost {
         }
     }
 
-    async fn wait_for_run_projecting(&self, item_id: &str, command_id: &str) -> SubscriptionRun {
-        let wake = self.management.store.inventory_wake.clone();
-        loop {
-            let notified = wake.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let hist = self
-                .management
-                .list_subscription_runs(SubscriptionHistoryRequest {
-                    key: Some(SubscriptionKey {
-                        workspace_id: SPACE.into(),
-                        item_id: item_id.into(),
-                        ..Default::default()
-                    })
-                    .into(),
-                    limit: 20,
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
-            if let Some(run) = hist.runs.into_iter().find(|r| r.command_id == command_id)
-                && (run.state == "projecting" || run.finished_at_ms.is_some())
-            {
-                return run;
-            }
-            notified.await;
-        }
-    }
-
     async fn wait_for_run_finished(&self, item_id: &str, command_id: &str) -> SubscriptionRun {
         let wake = self.management.store.inventory_wake.clone();
         loop {
@@ -3049,7 +3020,9 @@ async fn run_settlement_gates_for_effect(effect: p::CancellationEffect, clock: V
         assert_ne!(cmd, bf_run.command_id, "must not reuse backfill command");
         host.wait_for_run_finished(item_id, &cmd).await;
     }
-    // creator/pending-proj enters "projecting" (pending Catalog projection retry) and MUST NOT settle!
+    // creator/pending-proj quarantines its terminal invalid-metadata failure so the
+    // subscription run settles with failed=1 and all_expected_published_and_projected=false,
+    // which MUST still block auto-cancel (Alerted, 0 external cancels).
     let proj_cmd = res_after_t1
         .iter()
         .find(|r| r.target_key == "creator/pending-proj")
@@ -3058,12 +3031,23 @@ async fn run_settlement_gates_for_effect(effect: p::CancellationEffect, clock: V
         .last()
         .unwrap()
         .clone();
-    let proj_run = host.wait_for_run_projecting(&proj_item, &proj_cmd).await;
-    assert_eq!(proj_run.state, "projecting", "proj_run={proj_run:?}");
+    let proj_run = host.wait_for_run_finished(&proj_item, &proj_cmd).await;
+    assert_eq!(proj_run.state, "completed", "proj_run={proj_run:?}");
+    assert_eq!(proj_run.failed, 1, "proj_run={proj_run:?}");
+    let proj_ext = host
+        .management
+        .store
+        .read_subscription_ext(SPACE, PROVIDER, &proj_item)
+        .await
+        .unwrap()
+        .expect("proj_item subscription ext");
+    let proj_proof = proj_ext.last_run_proof.expect("proj_item last_run_proof");
+    assert!(!proj_proof.succeeded);
+    assert!(!proj_proof.all_expected_published_and_projected);
 
     // Tick 2:
     // - creator/unseen: retry_keys still has "unseen-key-1" with no progress -> Alerted("no_progress"), 0 cancels!
-    // - creator/pending-proj: pending Catalog projection retry -> stays Pulling (InFlight), 0 cancels!
+    // - creator/pending-proj: quarantined terminal projection failure -> Alerted, 0 cancels!
     // - creator/old-and-backfill: fresh normal T-2h pull settled -> cancels ONCE -> Completed!
     // - creator/batch-retry: batch 1 fulfilled subset of >16 KiB retry queue -> NeedsNextRetryBatch ->
     //   triggers batch 2 (still 0 cancels for batch-retry yet!)
@@ -3087,8 +3071,8 @@ async fn run_settlement_gates_for_effect(effect: p::CancellationEffect, clock: V
         .unwrap();
     assert_eq!(
         proj_res.state,
-        AutoCancelState::Pulling,
-        "pending Catalog projection retry must keep reservation Pulling with 0 cancels"
+        AutoCancelState::Alerted,
+        "quarantined terminal projection failure must alert reservation with 0 cancels"
     );
 
     let old_res = res_after_t2
@@ -4121,6 +4105,8 @@ async fn run_single_send_and_restart_for_effect(
         .expect("new billing cycle must receive an independent reservation");
     assert_eq!(c2_res.state, AutoCancelState::Scheduled);
 
+    host.defer_periodic_checks(acc, COLLECTION_MEMBERSHIPS, cycle2 + 86_400_000)
+        .await;
     clock.advance_to(cycle2 - AUTO_CANCEL_LEAD_MS).await;
     host.management
         .run_auto_cancel_tick(Some(acc))

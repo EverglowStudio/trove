@@ -469,6 +469,7 @@ impl ManagementStore {
                 pending.catalog_committed = true;
                 pending.target_revision = committed_revision;
                 ext.completed_targets.clear();
+                ext.quarantined_targets.clear();
                 records::upsert_subscription_ext_in(&tx, &ext).await?;
             }
             Ok(())
@@ -1493,10 +1494,12 @@ impl ManagementStore {
                 Some(now.saturating_add(i64::from(item.subscription.config.interval_secs) * 1000))
             };
             let skip: BTreeSet<String> = unpack(&state.skip_keys)?;
+            let quarantined_targets = outcome.files.quarantined;
             let failed = outcome
                 .files
                 .failed
                 .len()
+                .saturating_add(quarantined_targets.len())
                 .max(usize::from(outcome.error.is_some()));
             let raw_failed = outcome.files.failed;
             let published_targets = outcome.files.published;
@@ -1608,11 +1611,21 @@ impl ManagementStore {
                 }
                 ext.last_run_proof = Some(proof);
                 if ordinary {
-                    if run_succeeded {
+                    for published_key in published_targets.keys() {
+                        ext.quarantined_targets.remove(published_key);
+                    }
+                    if !quarantined_targets.is_empty() {
+                        for quarantined_key in quarantined_targets.keys() {
+                            ext.completed_targets.remove(quarantined_key);
+                        }
+                        ext.record_quarantined_targets(&quarantined_targets);
+                    }
+                    if run_succeeded || (completed && raw_failed.is_empty()) {
                         ext.completed_targets.clear();
                     } else {
                         for failed_key in &raw_failed {
                             ext.completed_targets.remove(failed_key);
+                            ext.quarantined_targets.remove(failed_key);
                         }
                         ext.record_completed_targets(&published_targets);
                     }
@@ -1625,6 +1638,7 @@ impl ManagementStore {
                 }) {
                     ext.pending_filter_rebind = None;
                     ext.completed_targets.clear();
+                    ext.quarantined_targets.clear();
                 }
             }
             records::upsert_subscription_ext_in(&tx, &ext).await?;
@@ -1678,6 +1692,7 @@ pub(crate) struct FileSettlement {
     pub failed: BTreeSet<String>,
     pub fulfilled: BTreeSet<String>,
     pub published: BTreeMap<String, String>,
+    pub quarantined: BTreeMap<String, records::QuarantinedTarget>,
     pub all_expected_published_and_projected: bool,
 }
 

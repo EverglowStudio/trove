@@ -281,13 +281,14 @@ impl Management {
                         let job = if let Some(mut publications) = publications {
                             let library =
                                 processing_store.library(&submission.space.workspace_id)?;
-                            let result = publications
-                                .observe(progress, running, &library, jobs, submission)
-                                .await;
-                            let projection = publications
-                                .drain(&library, jobs, submission)
-                                .await
-                                .map_err(ProjectionFailure::into_error);
+                            let result = Box::pin(
+                                publications.observe(progress, running, &library, jobs, submission),
+                            )
+                            .await;
+                            let projection =
+                                Box::pin(publications.drain(&library, jobs, submission))
+                                    .await
+                                    .map_err(ProjectionFailure::into_error);
                             Error::combine(result, projection)?;
                             let (record, transfer) =
                                 jobs.query_with_transfer(&submission.key).await?;

@@ -661,12 +661,16 @@ async fn local_date_view_excludes_observed_companions_and_preserves_attachment_b
         };
         let artifact = library.get(member.item.id.clone()).await.unwrap();
         assert_eq!(artifact.properties[MEDIA_ROLE], role);
-        let member_key =
-            PublicationMetadata::file_member_external_id("weft.local-import", &mapping.remote_id)
-                .unwrap()
-                .key()
-                .unwrap();
-        assert_eq!(artifact.properties[EXTERNAL_ID_PROPERTY], member_key);
+        let member_key = artifact.properties[EXTERNAL_ID_PROPERTY]
+            .as_str()
+            .expect("artifact external_id");
+        assert!(
+            matches!(
+                trove_core::library::catalog::identity::parse_member_key_class(member_key),
+                Some(trove_core::library::catalog::identity::MemberIdentityClass::Local { .. })
+            ),
+            "local import artifact must use canonical local-member:<uuid>, got {member_key}"
+        );
         let file = item.summary.file.unwrap();
         let ready = h.files.ready_path(&file.hash).await.unwrap();
         assert_eq!(fs::read(ready).unwrap(), bytes);

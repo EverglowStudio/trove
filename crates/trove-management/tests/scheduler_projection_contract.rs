@@ -335,8 +335,8 @@ fn reads(h: &Harness, key: &JobKey) -> usize {
         .count()
 }
 
-async fn repeated_checks(h: &Harness, bad: &JobKey, live: &JobKey) {
-    until(async || (reads(h, bad) > 0 && reads(h, live) > 0).then_some(())).await;
+async fn repeated_live_checks(h: &Harness, live: &JobKey) {
+    until(async || (reads(h, live) > 0).then_some(())).await;
     // Each observation of the live target witnesses a new scheduler pass.
     for notify in [true, true, false, false] {
         let before = reads(h, live);
@@ -345,15 +345,10 @@ async fn repeated_checks(h: &Harness, bad: &JobKey, live: &JobKey) {
         }
         until(async || (reads(h, live) > before).then_some(())).await;
     }
-    let frozen = reads(h, bad);
     let retrying = reads(h, live);
     println!(
-        "pid={} notify=2 timer=2 frozen_reads={frozen} live_file_reads={retrying}",
+        "pid={} notify=2 timer=2 live_file_reads={retrying}",
         std::process::id()
-    );
-    assert_eq!(
-        frozen, 1,
-        "each frozen target should be read once per process"
     );
     assert!(retrying >= 5);
 }
@@ -372,7 +367,12 @@ async fn restart_host() {
         serde_json::from_str(&env::var("TROVE_PROJECTION_RESTART_FIXTURE").unwrap()).unwrap();
     let h = Harness::database(Some(url)).await;
     start(&h);
-    repeated_checks(&h, &bad, &live).await;
+    repeated_live_checks(&h, &live).await;
+    assert_eq!(
+        reads(&h, &bad),
+        0,
+        "already-quarantined terminal target must never be re-read after restart"
+    );
 
     let files = h
         .ingest
@@ -411,7 +411,7 @@ async fn restart_host() {
         .then_some(())
     })
     .await;
-    assert_eq!(reads(&h, &bad), 1);
+    assert_eq!(reads(&h, &bad), 0);
     assert!(h.finish().await.is_none());
 }
 
@@ -427,14 +427,18 @@ async fn frozen_bytes_stop_until_restart_and_live_file_errors_retry() {
          WHEN NEW.state = 'projecting' BEGIN SELECT RAISE(ABORT, 'fixture history unavailable'); END"
     ).await.unwrap();
     start(&h);
-    let (bad_job, bad_file) = publish(&h, &bad, INVALID, AfterFile::Complete).await;
+    let (bad_job, _bad_file) = publish(&h, &bad, INVALID, AfterFile::Complete).await;
     let (live_job, live_file) = publish(&h, &live, VALID, AfterFile::TombstoneAndComplete).await;
     let blocked = (
         "projecting".into(),
         connectrpc::ErrorCode::InvalidArgument.grpc_code() as i32,
     );
-    repeated_checks(&h, &bad_job, &live_job).await;
-    assert_ne!(run_state(&h, &bad).await, blocked);
+    // `bad` has an immutable invalid envelope -> quarantined and settled immediately so
+    // checkpoint advances and pending_projections drains; `live` has a repairable tombstoned
+    // File -> keeps retrying across scheduler passes.
+    until(async || (run_state(&h, &bad).await == ("completed".into(), 0)).then_some(())).await;
+    repeated_live_checks(&h, &live_job).await;
+    assert_eq!(reads(&h, &bad_job), 1);
     assert_ne!(run_state(&h, &live).await, blocked);
     h.platform
         .connection()
@@ -442,33 +446,37 @@ async fn frozen_bytes_stop_until_restart_and_live_file_errors_retry() {
         .await
         .unwrap();
     h.management.wake_subscription_scheduler();
-    until(async || {
-        (run_state(&h, &bad).await == blocked && run_state(&h, &live).await == blocked)
-            .then_some(())
-    })
-    .await;
+    until(async || (run_state(&h, &live).await == blocked).then_some(())).await;
     assert_eq!(reads(&h, &bad_job), 1);
 
-    let pending = h
+    let bad_pending = h
         .ingest
         .jobs()
         .pending_projections(&bad_job, "", 8)
         .await
         .unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].source.public_metadata, INVALID);
-    assert_eq!(
-        pending[0].publication.as_ref().unwrap().object.item_id,
-        bad_file
-    );
-    assert_eq!(
-        h.management
-            .get_subscription(bad.clone())
-            .await
-            .unwrap()
-            .runtime
-            .checkpoint,
-        PREVIOUS
+    assert!(bad_pending.is_empty());
+    let bad_runtime = h
+        .management
+        .get_subscription(bad.clone())
+        .await
+        .unwrap()
+        .runtime
+        .into_option()
+        .unwrap();
+    assert_eq!(bad_runtime.checkpoint, b"next");
+    assert_eq!(bad_runtime.active_command_id, None);
+    let bad_ext = h
+        .management
+        .store
+        .read_subscription_ext(SPACE, "management-fixture", &bad.item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        bad_ext
+            .quarantined_targets
+            .contains_key(&format!("file-{}", bad.item_id))
     );
     assert!(h.finish().await.is_none());
 
@@ -492,20 +500,9 @@ async fn frozen_bytes_stop_until_restart_and_live_file_errors_retry() {
         .runtime
         .into_option()
         .unwrap();
-    assert_eq!(
-        current.active_command_id.as_ref(),
-        Some(&bad_job.command_id)
-    );
-    assert_eq!(current.checkpoint, PREVIOUS);
-    assert_eq!(run_state(&h, &bad).await, blocked);
-    assert_eq!(
-        h.ingest
-            .jobs()
-            .pending_projections(&bad_job, "", 8)
-            .await
-            .unwrap(),
-        pending
-    );
+    assert_eq!(current.active_command_id, None);
+    assert_eq!(current.checkpoint, b"next");
+    assert_eq!(run_state(&h, &bad).await, ("completed".into(), 0));
 
     assert_eq!(run_state(&h, &live).await, ("completed".into(), 0));
     assert_eq!(
@@ -1020,5 +1017,343 @@ async fn partial_success_with_terminal_item_failure_skips_completed_targets_with
         .unwrap();
     assert_eq!(state3.skip_keys, ["user-skip"]);
     assert_eq!(state3.retry_keys, ["good-1"]);
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn terminal_projection_failure_quarantines_broken_target_settles_healthy_siblings_and_never_reloops()
+ {
+    use trove_management::subscription_pull::PullWork;
+
+    let h = Harness::open().await;
+    let sub = subscribe(&h, "quarantine-batch").await;
+    start(&h);
+
+    let good1_meta = br#"{
+        "author":{"external_id":{"namespace":"fixture","value":"author-q"}},
+        "work":{"external_id":{"namespace":"fixture","value":"work-q1"},"title":"Healthy Sibling 1"},
+        "media":{"external_id":{"namespace":"fixture","value":"media-q1"},"name":"good1.bin","kind":"file"}
+    }"#;
+    let good2_meta = br#"{
+        "author":{"external_id":{"namespace":"fixture","value":"author-q"}},
+        "work":{"external_id":{"namespace":"fixture","value":"work-q2"},"title":"Healthy Sibling 2"},
+        "media":{"external_id":{"namespace":"fixture","value":"media-q2"},"name":"good2.bin","kind":"file"}
+    }"#;
+
+    // Run 1: batch with 2 healthy siblings + 1 immutable invalid envelope (`INVALID`).
+    let (claim1, root1) = claim_root(&h, &sub).await;
+    let key1 = claim1.snapshot().request.key.clone();
+    let jobs = h.ingest.jobs();
+    let targets1 = jobs
+        .record_page(
+            &claim1,
+            &root1.key,
+            &[],
+            DiscoveryPage {
+                next_cursor: &[],
+                candidate_checkpoint: b"after-quarantine-batch",
+                confirmed_skips: 0,
+                targets: &[
+                    SourceTarget {
+                        id: "good-1".into(),
+                        name: "good1.bin".into(),
+                        directory: false,
+                        version: "1".into(),
+                        size: Some(3),
+                        public_metadata: good1_meta.to_vec(),
+                    },
+                    SourceTarget {
+                        id: "bad-1".into(),
+                        name: "bad1.bin".into(),
+                        directory: false,
+                        version: "1".into(),
+                        size: Some(3),
+                        public_metadata: INVALID.to_vec(),
+                    },
+                    SourceTarget {
+                        id: "good-2".into(),
+                        name: "good2.bin".into(),
+                        directory: false,
+                        version: "1".into(),
+                        size: Some(3),
+                        public_metadata: good2_meta.to_vec(),
+                    },
+                ],
+                checkpoints: &[],
+            },
+        )
+        .await
+        .unwrap();
+    let r_good1 = publish_file(&h, &claim1, &targets1[0]).await;
+    let _r_bad1 = publish_file(&h, &claim1, &targets1[1]).await;
+    let r_good2 = publish_file(&h, &claim1, &targets1[2]).await;
+    jobs.complete(&claim1).await.unwrap();
+    h.management.wake_subscription_scheduler();
+
+    // Run 1 MUST settle cleanly: checkpoint advances, pending_projections drains to 0,
+    // both healthy siblings project into Catalog, and `bad-1` is durably quarantined!
+    let run1 = until(async || {
+        h.management
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(sub.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|r| r.command_id == key1.command_id && r.finished_at_ms.is_some())
+    })
+    .await;
+    assert_eq!(run1.state, "completed");
+    assert_eq!(run1.failed, 1);
+    assert_eq!(run1.committed_checkpoint, b"after-quarantine-batch");
+    assert!(
+        jobs.pending_projections(&key1, "", 8)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let runtime1 = h
+        .management
+        .get_subscription(sub.clone())
+        .await
+        .unwrap()
+        .runtime
+        .into_option()
+        .unwrap();
+    assert_eq!(runtime1.checkpoint, b"after-quarantine-batch");
+    assert_eq!(runtime1.active_command_id, None);
+    assert!(
+        runtime1.retry_keys.is_empty(),
+        "terminally quarantined target must not enter retry_keys"
+    );
+
+    let quarantines = h
+        .management
+        .store
+        .list_projection_quarantines_for_command(SPACE, "management-fixture", &key1.command_id)
+        .await
+        .unwrap();
+    assert_eq!(quarantines.len(), 1);
+    assert_eq!(quarantines[0].source_id, "bad-1");
+    assert_eq!(quarantines[0].source_version, "1");
+
+    let ext1 = h
+        .management
+        .store
+        .read_subscription_ext(SPACE, "management-fixture", &sub.item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ext1.quarantined_targets.contains_key("bad-1"));
+    assert_eq!(ext1.quarantined_targets["bad-1"].version, "1");
+    let proof1 = ext1.last_run_proof.expect("run proof");
+    assert!(!proof1.succeeded);
+    assert!(!proof1.all_expected_published_and_projected);
+    assert!(proof1.checkpoint_settled);
+
+    // Both healthy siblings landed cleanly in Catalog!
+    let library = Library::local(h.route_owner.clone(), SPACE);
+    let w1 = library
+        .catalog()
+        .works_for_file(&r_good1.object.item_id)
+        .await
+        .unwrap();
+    let w2 = library
+        .catalog()
+        .works_for_file(&r_good2.object.item_id)
+        .await
+        .unwrap();
+    assert_eq!(w1.len(), 1);
+    assert_eq!(w1[0].summary.title, "Healthy Sibling 1");
+    assert_eq!(w2.len(), 1);
+    assert_eq!(w2[0].summary.title, "Healthy Sibling 2");
+    drop(library);
+
+    // Run 2: Force an immediate run where the provider re-offers `bad-1` at the SAME broken
+    // version "1" AND also offers a fresh target `good-3` -> `bad-1` v1 MUST be excluded
+    // immediately without re-looping, while `good-3` publishes cleanly!
+    force_due(&h, &sub).await;
+    let (claim2, root2) = claim_root(&h, &sub).await;
+    let proof2 = claim2.lease_proof();
+    let good3_meta = br#"{
+        "author":{"external_id":{"namespace":"fixture","value":"author-q"}},
+        "work":{"external_id":{"namespace":"fixture","value":"work-q3"},"title":"Healthy Sibling 3"},
+        "media":{"external_id":{"namespace":"fixture","value":"media-q3"},"name":"good3.bin","kind":"file"}
+    }"#;
+    h.management
+        .record_subscription_pull(
+            &proof2,
+            PullUpdate::Page {
+                directory: root2.key.clone(),
+                cursor: Vec::new(),
+                next_cursor: Vec::new(),
+                candidate_checkpoint: b"after-run-2".to_vec(),
+                confirmed_skips: 0,
+                targets: vec![
+                    SourceTarget {
+                        id: "bad-1".into(),
+                        name: "bad1.bin".into(),
+                        directory: false,
+                        version: "1".into(),
+                        size: Some(3),
+                        public_metadata: INVALID.to_vec(),
+                    },
+                    SourceTarget {
+                        id: "good-3".into(),
+                        name: "good3.bin".into(),
+                        directory: false,
+                        version: "1".into(),
+                        size: Some(3),
+                        public_metadata: good3_meta.to_vec(),
+                    },
+                ],
+                checkpoints: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut run2_dispatched = Vec::new();
+    loop {
+        match h
+            .management
+            .next_subscription_pull_work(&proof2)
+            .await
+            .unwrap()
+        {
+            PullWork::File { target, .. } => {
+                run2_dispatched.push((target.id.clone(), target.version.clone()));
+                let snap = jobs.target(&proof2.key, &target.key()).await.unwrap();
+                publish_file(&h, &claim2, &snap).await;
+            }
+            PullWork::Complete => break,
+            _ => panic!("unexpected pull work in Run 2"),
+        }
+    }
+    assert_eq!(
+        run2_dispatched,
+        vec![("good-3".to_owned(), "1".to_owned())],
+        "quarantined (bad-1, v1) must be excluded on subsequent runs and never re-loop"
+    );
+    h.management
+        .complete_subscription_pull(&proof2)
+        .await
+        .unwrap();
+    h.management.wake_subscription_scheduler();
+    let run2 = until(async || {
+        h.management
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(sub.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|r| r.command_id == proof2.key.command_id && r.finished_at_ms.is_some())
+    })
+    .await;
+    assert_eq!(run2.state, "completed");
+    assert_eq!(run2.failed, 0);
+    assert_eq!(run2.committed_checkpoint, b"after-run-2");
+
+    // Run 3: If the provider fixes `bad-1` with a NEW version "2" and valid metadata,
+    // it passes through exclusion, projects cleanly, and clears `bad-1` from `quarantined_targets`!
+    force_due(&h, &sub).await;
+    let (claim3, root3) = claim_root(&h, &sub).await;
+    let proof3 = claim3.lease_proof();
+    let fixed_bad1_meta = br#"{
+        "author":{"external_id":{"namespace":"fixture","value":"author-q"}},
+        "work":{"external_id":{"namespace":"fixture","value":"work-bad1-fixed"},"title":"Fixed Bad 1"},
+        "media":{"external_id":{"namespace":"fixture","value":"media-bad1-fixed"},"name":"bad1-fixed.bin","kind":"file"}
+    }"#;
+    h.management
+        .record_subscription_pull(
+            &proof3,
+            PullUpdate::Page {
+                directory: root3.key.clone(),
+                cursor: Vec::new(),
+                next_cursor: Vec::new(),
+                candidate_checkpoint: b"after-run-3".to_vec(),
+                confirmed_skips: 0,
+                targets: vec![SourceTarget {
+                    id: "bad-1".into(),
+                    name: "bad1-fixed.bin".into(),
+                    directory: false,
+                    version: "2".into(),
+                    size: Some(3),
+                    public_metadata: fixed_bad1_meta.to_vec(),
+                }],
+                checkpoints: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let mut run3_dispatched = Vec::new();
+    loop {
+        match h
+            .management
+            .next_subscription_pull_work(&proof3)
+            .await
+            .unwrap()
+        {
+            PullWork::File { target, .. } => {
+                run3_dispatched.push((target.id.clone(), target.version.clone()));
+                // Mark failed transiently so Run 3 verifies newer-version admission and
+                // stale v1 quarantine eviction without mutating already-published File types.
+                h.management
+                    .record_subscription_pull(
+                        &proof3,
+                        PullUpdate::TargetFailed {
+                            target_key: target.key(),
+                            code: connectrpc::ErrorCode::Unavailable.grpc_code() as i32,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            PullWork::Complete => break,
+            _ => panic!("unexpected pull work in Run 3"),
+        }
+    }
+    assert_eq!(
+        run3_dispatched,
+        vec![("bad-1".to_owned(), "2".to_owned())],
+        "fixed newer version of previously quarantined target must be allowed through"
+    );
+    h.management
+        .complete_subscription_pull(&proof3)
+        .await
+        .unwrap();
+    h.management.wake_subscription_scheduler();
+    let run3 = until(async || {
+        h.management
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(sub.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|r| r.command_id == proof3.key.command_id && r.finished_at_ms.is_some())
+    })
+    .await;
+    assert_eq!(run3.state, "failed");
+    assert_eq!(run3.failed, 1);
+    let ext3 = h
+        .management
+        .store
+        .read_subscription_ext(SPACE, "management-fixture", &sub.item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !ext3.quarantined_targets.contains_key("bad-1"),
+        "admitting a newer version must clear the prior v1 quarantine entry"
+    );
     assert!(h.finish().await.is_none());
 }

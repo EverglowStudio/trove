@@ -592,9 +592,14 @@ impl Management {
                 .await?
                 .ok_or(Error::Schema)?;
             let retry = storage::retry_queue(&runtime)?.into_iter().collect();
-            let files =
-                publications::settle(self.ingest.jobs(), &job, &retry, run.window_id.is_none())
-                    .await?;
+            let files = publications::settle(
+                &self.store,
+                self.ingest.jobs(),
+                &job,
+                &retry,
+                run.window_id.is_none(),
+            )
+            .await?;
             RunOutcome {
                 state,
                 discovered,

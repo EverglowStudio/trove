@@ -344,8 +344,14 @@ impl ManagementStore {
                     )
                     .ok()
                     .and_then(|(provider, public)| {
+                        let scope = public
+                            .effective_account_scope(
+                                provider,
+                                &trove_core::library::catalog::identity::AccountScope::Shared,
+                            )
+                            .ok()?;
                         public
-                            .member_external_id(provider)
+                            .member_external_id_scoped(provider, &scope)
                             .and_then(|id| id.key())
                             .ok()
                     })

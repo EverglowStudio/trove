@@ -430,11 +430,22 @@ impl Plugin for LocalProvider {
         request: DiscoverRequest,
     ) -> Result<DiscoveryStream, ConnectError> {
         let bytes = local_file(&request.context, &request.target).await;
+        let local_meta = trove_core::library::catalog::projection::LocalTargetMetadata::new(
+            trove_core::library::catalog::identity::LocalMemberIdentity::new_v7(
+                trove_core::library::catalog::identity::LocalPromotionEvidence::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+        let mut entry = target(&request.target, bytes.len());
+        entry.public_metadata = local_meta;
         Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
             invocation: Some(call.invocation).into(),
             sequence: 1,
             r#final: true,
-            entry: Some(target(&request.target, bytes.len())).into(),
+            entry: Some(entry).into(),
             ..Default::default()
         })])))
     }

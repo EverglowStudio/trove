@@ -36,31 +36,6 @@ pub(crate) struct LogicalFileOwner {
     pub variant_key: String,
 }
 
-#[derive(serde::Deserialize)]
-struct MediaVariantProbe {
-    #[serde(default)]
-    media: Option<MediaVariantField>,
-}
-
-#[derive(serde::Deserialize)]
-struct MediaVariantField {
-    #[serde(default)]
-    variant_key: Option<String>,
-}
-
-/// Extract the normalized representation `variant_key` from raw public metadata bytes.
-pub(crate) fn target_variant_key(public_metadata: &[u8]) -> String {
-    if public_metadata.is_empty() {
-        return DEFAULT_VARIANT_KEY.to_owned();
-    }
-    serde_json::from_slice::<MediaVariantProbe>(public_metadata)
-        .ok()
-        .and_then(|probe| probe.media)
-        .and_then(|media| media.variant_key)
-        .filter(|key| !key.is_empty())
-        .unwrap_or_else(|| DEFAULT_VARIANT_KEY.to_owned())
-}
-
 pub(crate) fn edge_variant_key(edge: &ItemEdge) -> &str {
     edge.properties
         .get(VARIANT_KEY)

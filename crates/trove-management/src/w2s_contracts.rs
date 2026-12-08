@@ -3238,6 +3238,7 @@ async fn initial_window_edit_recovery_on_replay_and_direct_admission() {
         last_run_proof: None,
         retained_run_proofs: BTreeMap::new(),
         completed_targets: BTreeMap::new(),
+        quarantined_targets: BTreeMap::new(),
     };
 
     // 3a. Replaying the exact update_subscription command clears the stale head_only ext!

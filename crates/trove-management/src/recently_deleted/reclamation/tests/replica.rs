@@ -959,7 +959,7 @@ async fn promoted_file_is_reclaimed_on_authority_and_replica_via_durable_promoti
             ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, ExternalId, FILE_TYPE, Record,
             WORK_ARTIFACT_RELATION, WORK_TYPE,
             facts::{IS_PREFERRED, MEDIA_KIND, MEDIA_ROLE, SOURCE_PROVIDER, VARIANT_KEY},
-            projection::{PromotionOutcome, PublicationMetadata},
+            projection::PromotionOutcome,
             record_mutation,
         },
         views::{DirectoryKey, presets::DATE_TYPE_VIEW},
@@ -1102,15 +1102,15 @@ async fn promoted_file_is_reclaimed_on_authority_and_replica_via_durable_promoti
         "media": { "external_id": { "namespace": "trove.alpha", "value": "media:reclaim" }, "name": "promoted.mp4", "kind": "video" }
     }))
     .unwrap();
-    let meta = PublicationMetadata::parse(&meta_bytes).unwrap();
     let outcome = server
         .management
         .promote_local_member(LocalPromotion {
             workspace_id: WORKSPACE,
             source_artifact_id: &local_art,
             provider: "trove.alpha",
-            metadata: &meta,
+            metadata_json: &meta_bytes,
             view: None,
+            account_scope: None,
         })
         .await
         .unwrap();

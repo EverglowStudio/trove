@@ -352,12 +352,16 @@ impl<'a> Graph<'a> {
         .await?
         {
             if let Some(old_key) = transferred.old_source_member_key.as_deref() {
+                let source_variant = transferred
+                    .source_variant_key
+                    .as_deref()
+                    .unwrap_or(transferred.variant_key.as_str());
                 identities.extend(
                     ManagementStore::source_identities_for_member_in_transaction(
                         self.tx,
                         &self.space.workspace_id,
                         old_key,
-                        Some(&transferred.variant_key),
+                        Some(source_variant),
                     )
                     .await?,
                 );

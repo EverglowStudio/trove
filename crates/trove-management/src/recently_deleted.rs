@@ -323,58 +323,109 @@ fn subscription_member_key(
     source: &weft_ingest::jobs::SourceTarget,
 ) -> weft_ingest::jobs::JobResult<Option<String>> {
     use trove_core::library::catalog::{
-        facts::DEFAULT_VARIANT_KEY, projection::PublicationMetadata,
+        facts::DEFAULT_VARIANT_KEY,
+        identity::{self, AccountScope},
+        projection::{LocalTargetMetadata, PublicationMetadata},
     };
     let target_key = source.key();
-    let (work_key, member_key, variant_key) =
-        if source.public_metadata.is_empty() || request.plugin_id == "weft.local-import" {
-            let dummy = ItemFile {
-                hash: String::new(),
-                size: 0,
-                media_type: String::new(),
-            };
-            let meta = PublicationMetadata::from_file(
-                &request.plugin_id,
-                &source.id,
-                &source.name,
-                &dummy,
-                None,
-            );
-            let work_key = meta
-                .work_external_id()
-                .key()
+    let (work_key, member_key, variant_key) = if identity::is_local_provider(&request.plugin_id) {
+        let Ok(local_target) = LocalTargetMetadata::parse(&source.public_metadata) else {
+            // Local imports require persisted LocalTargetMetadata (`local-member:<uuid>`);
+            // never fall back to path-derived SingleFileTarget identities.
+            return ownership::encode_unparsed_target_identity(&target_key)
+                .map(Some)
+                .map_err(|_| weft_ingest::jobs::JobError::Schema);
+        };
+        let dummy = ItemFile {
+            hash: String::new(),
+            size: 0,
+            media_type: String::new(),
+        };
+        let meta =
+            PublicationMetadata::from_local_target(&local_target, &source.name, &dummy, None)
                 .map_err(|_| weft_ingest::jobs::JobError::Schema)?;
-            let member_key = meta
-                .member_external_id(&request.plugin_id)
-                .and_then(|id| id.key())
-                .map_err(|_| weft_ingest::jobs::JobError::Schema)?;
-            (work_key, member_key, DEFAULT_VARIANT_KEY.to_owned())
-        } else {
-            match PublicationMetadata::parse(&source.public_metadata) {
-                Ok(meta) => {
-                    if !meta.has_media() {
-                        // Zero-media work targets have no File/Artifact member identity.
+        let work_key = meta
+            .work_external_id_scoped(&request.plugin_id, &AccountScope::Shared)
+            .and_then(|id| id.key())
+            .map_err(|_| weft_ingest::jobs::JobError::Schema)?;
+        let member_key = meta
+            .member_external_id_scoped(&request.plugin_id, &AccountScope::Shared)
+            .and_then(|id| id.key())
+            .map_err(|_| weft_ingest::jobs::JobError::Schema)?;
+        (work_key, member_key, DEFAULT_VARIANT_KEY.to_owned())
+    } else if source.public_metadata.is_empty() {
+        let dummy = ItemFile {
+            hash: String::new(),
+            size: 0,
+            media_type: String::new(),
+        };
+        let meta = PublicationMetadata::from_file(
+            &request.plugin_id,
+            &source.id,
+            &source.name,
+            &dummy,
+            None,
+        );
+        let work_key = meta
+            .work_external_id_scoped(&request.plugin_id, &AccountScope::Shared)
+            .and_then(|id| id.key())
+            .map_err(|_| weft_ingest::jobs::JobError::Schema)?;
+        let member_key = meta
+            .member_external_id_scoped(&request.plugin_id, &AccountScope::Shared)
+            .and_then(|id| id.key())
+            .map_err(|_| weft_ingest::jobs::JobError::Schema)?;
+        (work_key, member_key, DEFAULT_VARIANT_KEY.to_owned())
+    } else {
+        match PublicationMetadata::parse(&source.public_metadata) {
+            Ok(meta) => {
+                let Ok(effective_scope) =
+                    meta.effective_account_scope(&request.plugin_id, &AccountScope::Shared)
+                else {
+                    return ownership::encode_unparsed_target_identity(&target_key)
+                        .map(Some)
+                        .map_err(|_| weft_ingest::jobs::JobError::Schema);
+                };
+                if !meta.has_media() {
+                    // Valid zero-media work targets have no File/Artifact member identity.
+                    // Namespace-invalid zero-media envelopes route through Unparsed so
+                    // quarantined targets remain excluded on subsequent runs.
+                    if meta
+                        .validate_namespaces(&request.plugin_id, &effective_scope)
+                        .is_ok()
+                    {
                         return Ok(None);
                     }
-                    let work_key = meta
-                        .work_external_id()
-                        .key()
-                        .map_err(|_| weft_ingest::jobs::JobError::Schema)?;
-                    let member_key = meta
-                        .member_external_id(&request.plugin_id)
-                        .and_then(|id| id.key())
-                        .map_err(|_| weft_ingest::jobs::JobError::Schema)?;
-                    let variant_key = ownership::target_variant_key(&source.public_metadata);
-                    (work_key, member_key, variant_key)
-                }
-                // Invalid envelopes still guard already-bound publication slots before `SetFile`.
-                Err(_) => {
                     return ownership::encode_unparsed_target_identity(&target_key)
                         .map(Some)
                         .map_err(|_| weft_ingest::jobs::JobError::Schema);
                 }
+                let Ok(work_key) = meta
+                    .work_external_id_scoped(&request.plugin_id, &effective_scope)
+                    .and_then(|id| id.key())
+                else {
+                    return ownership::encode_unparsed_target_identity(&target_key)
+                        .map(Some)
+                        .map_err(|_| weft_ingest::jobs::JobError::Schema);
+                };
+                let Ok(member_key) = meta
+                    .member_external_id_scoped(&request.plugin_id, &effective_scope)
+                    .and_then(|id| id.key())
+                else {
+                    return ownership::encode_unparsed_target_identity(&target_key)
+                        .map(Some)
+                        .map_err(|_| weft_ingest::jobs::JobError::Schema);
+                };
+                let variant_key = meta.variant_key().to_owned();
+                (work_key, member_key, variant_key)
             }
-        };
+            // Invalid envelopes still guard already-bound publication slots before `SetFile`.
+            Err(_) => {
+                return ownership::encode_unparsed_target_identity(&target_key)
+                    .map(Some)
+                    .map_err(|_| weft_ingest::jobs::JobError::Schema);
+            }
+        }
+    };
     ownership::encode_target_identity(&work_key, &member_key, &variant_key, &target_key)
         .map(Some)
         .map_err(|_| weft_ingest::jobs::JobError::Schema)
@@ -400,11 +451,17 @@ fn subscription_member_excluded<'a>(
                 let reference = weft_ingest::jobs::PublicationRef {
                     namespace: request.key.namespace.clone(),
                     publication_scope: request.publication_scope.clone(),
-                    target_key,
+                    target_key: target_key.clone(),
                 };
                 ManagementStore::ensure_unparsed_slot_unbound_in_transaction(tx, &reference)
                     .await
                     .map_err(map_exclusion_error)?;
+                if request.incremental.is_some()
+                    && subscription_completed_target_in_transaction(tx, request, &target_key)
+                        .await?
+                {
+                    return Ok(true);
+                }
                 Ok(false)
             }
             ownership::ParsedTargetIdentity::Owned {
@@ -493,7 +550,7 @@ async fn subscription_completed_target_in_transaction(
     else {
         return Ok(false);
     };
-    if ext.completed_targets.is_empty() {
+    if ext.completed_targets.is_empty() && ext.quarantined_targets.is_empty() {
         return Ok(false);
     }
     let target =
@@ -502,10 +559,15 @@ async fn subscription_completed_target_in_transaction(
             Err(weft_ingest::jobs::JobError::NotFound) => return Ok(false),
             Err(error) => return Err(error),
         };
-    Ok(ext
+    let completed = ext
         .completed_targets
         .get(&target.source.id)
-        .is_some_and(|recorded| recorded == &target.source.version))
+        .is_some_and(|recorded| recorded == &target.source.version);
+    let quarantined = ext
+        .quarantined_targets
+        .get(&target.source.id)
+        .is_some_and(|recorded| recorded.version == target.source.version);
+    Ok(completed || quarantined)
 }
 
 impl ManagementStore {

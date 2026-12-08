@@ -2,16 +2,18 @@ use super::{ProjectionFailure, Result, storage, store};
 use crate::{
     Error, JobProgressStream,
     external::DelegatedPublicationOwner,
-    recently_deleted::ownership::{LogicalFileOwner, target_variant_key},
+    recently_deleted::ownership::LogicalFileOwner,
+    store::records::{QuarantinedTarget, SubscriptionProjectionQuarantine},
 };
 use std::{collections::BTreeMap, collections::BTreeSet, time::Duration};
 use trove_core::library::{
     ItemFile, Library,
     catalog::{
         ExternalId,
+        facts::DEFAULT_VARIANT_KEY,
         identity::{self, AccountScope},
         normalize::normalize_mime,
-        projection::{PublicationMetadata, PublishedFile},
+        projection::{LocalTargetMetadata, PublicationMetadata, PublishedFile},
     },
     views::ProviderViewSpec,
 };
@@ -19,6 +21,39 @@ use weft_ingest::jobs::{
     JobRecord, JobSnapshot, JobState, JobStore, SourceTarget, SubmitJob, TargetCheckpoint,
     TargetSnapshot,
 };
+
+/// Strictly classify projection errors into terminal/permanent per-target defects
+/// (quarantined per target on subscription runs so healthy siblings and checkpoints
+/// settle cleanly) versus transient/repairable errors (storage/IO/lock/CAS conflicts
+/// or temporarily tombstoned live `trove:file` items, which remain retryable).
+pub(crate) fn is_terminal_projection_error(error: &Error) -> bool {
+    match error {
+        Error::Invalid(_) | Error::Conflict | Error::Schema | Error::NotFound => true,
+        Error::Catalog(connect) => match connect.code {
+            connectrpc::ErrorCode::InvalidArgument => !connect
+                .message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("publication requires a live File item")),
+            connectrpc::ErrorCode::FailedPrecondition
+            | connectrpc::ErrorCode::PermissionDenied
+            | connectrpc::ErrorCode::Unauthenticated
+            | connectrpc::ErrorCode::NotFound
+            | connectrpc::ErrorCode::AlreadyExists
+            | connectrpc::ErrorCode::OutOfRange
+            | connectrpc::ErrorCode::Unimplemented
+            | connectrpc::ErrorCode::DataLoss => true,
+            connectrpc::ErrorCode::Aborted
+            | connectrpc::ErrorCode::Unavailable
+            | connectrpc::ErrorCode::DeadlineExceeded
+            | connectrpc::ErrorCode::ResourceExhausted
+            | connectrpc::ErrorCode::Canceled
+            | connectrpc::ErrorCode::Internal
+            | connectrpc::ErrorCode::Unknown
+            | _ => false,
+        },
+        _ => false,
+    }
+}
 
 pub(in crate::runtime) struct Publications {
     management: crate::ManagementStore,
@@ -90,7 +125,7 @@ impl Publications {
             // projections + `mark_projected` are idempotent.
             tokio::select! { biased;
                 result = &mut complete => return result,
-                outcome = self.drain(library, jobs, request) => {
+                outcome = Box::pin(self.drain(library, jobs, request)) => {
                     retry = matches!(outcome, Err(ProjectionFailure::Retry(_)));
                 }
             }
@@ -137,11 +172,10 @@ impl Publications {
                     continue;
                 }
                 tracing::trace!(target:"trove_management::runtime::scheduler",job_id=%key.command_id,target_key=%after,"checking pending publication");
-                if self
-                    .project_target_to_catalog(
-                        library, &catalog, jobs, request, &target, &mut retry,
-                    )
-                    .await?
+                if Box::pin(self.project_target_to_catalog(
+                    library, &catalog, jobs, request, &target, &mut retry,
+                ))
+                .await?
                     && let Err(error) = jobs.mark_projected(key, &after).await
                 {
                     retry.get_or_insert_with(|| error.into());
@@ -160,6 +194,59 @@ impl Publications {
         Ok(())
     }
 
+    async fn handle_target_failure(
+        &mut self,
+        request: &SubmitJob,
+        target: &TargetSnapshot,
+        error: Error,
+        retry: &mut Option<Error>,
+        force_terminal: bool,
+    ) -> std::result::Result<bool, ProjectionFailure> {
+        let terminal = force_terminal || is_terminal_projection_error(&error);
+        if request.incremental.is_some() && terminal {
+            let (event, label) = crate::error::Failure::record_for(
+                error.clone(),
+                "subscription_projection_quarantine",
+                None,
+            );
+            let record = SubscriptionProjectionQuarantine {
+                version: 1,
+                workspace_id: request.space.workspace_id.clone(),
+                provider_id: request.plugin_id.clone(),
+                command_id: request.key.command_id.clone(),
+                target_key: target.key.clone(),
+                source_id: target.source.id.clone(),
+                source_version: target.source.version.clone(),
+                error_code: error.code().grpc_code() as i32,
+                diagnostic_label: label.clone(),
+                quarantined_at_ms: self.management.now_ms(),
+            };
+            if let Err(persist_error) = self.management.record_projection_quarantine(&record).await
+            {
+                retry.get_or_insert(persist_error);
+                return Ok(false);
+            }
+            tracing::warn!(
+                target: "trove::management",
+                job_id = %request.key.command_id,
+                provider_id = %request.plugin_id,
+                target_key = %target.key,
+                source_id = %target.source.id,
+                error_id = %event.id,
+                error_code = error.code().grpc_code(),
+                diagnostic_label = %label,
+                "quarantined terminal subscription target projection failure"
+            );
+            return Ok(true);
+        }
+        if force_terminal {
+            self.invalid.insert(target.key.clone(), error);
+        } else {
+            retry.get_or_insert(error);
+        }
+        Ok(false)
+    }
+
     async fn project_target_to_catalog(
         &mut self,
         library: &Library,
@@ -169,7 +256,6 @@ impl Publications {
         target: &TargetSnapshot,
         retry: &mut Option<Error>,
     ) -> std::result::Result<bool, ProjectionFailure> {
-        let target_key = &target.key;
         let receipt = target.publication.as_ref();
         let file = receipt.and_then(|receipt| receipt.object.file.as_ref());
 
@@ -183,28 +269,47 @@ impl Publications {
             ) {
                 Ok(resolved) => resolved,
                 Err(error) => {
-                    self.invalid.insert(target_key.clone(), error);
-                    return Ok(false);
+                    return self
+                        .handle_target_failure(request, target, error, retry, true)
+                        .await;
                 }
             };
+            let effective_scope =
+                match public.effective_account_scope(effective_provider, &AccountScope::Shared) {
+                    Ok(scope) => scope,
+                    Err(error) => {
+                        return self
+                            .handle_target_failure(
+                                request,
+                                target,
+                                super::super::subscriptions::catalog_error(error),
+                                retry,
+                                true,
+                            )
+                            .await;
+                    }
+                };
             let result = if request.incremental.is_some() {
-                self.management
-                    .project_subscribed_work(
-                        &self.platform,
-                        library,
-                        effective_provider,
-                        self.view.as_ref(),
-                        None,
-                        &public,
-                    )
-                    .await
-                    .map(|_| ())
+                Box::pin(self.management.project_subscribed_work(
+                    &self.platform,
+                    library,
+                    effective_provider,
+                    self.view.as_ref(),
+                    effective_scope.as_str(),
+                    &public,
+                ))
+                .await
+                .map(|_| ())
             } else {
-                catalog
-                    .project_work_metadata(effective_provider, self.view.as_ref(), None, &public)
-                    .await
-                    .map(|_| ())
-                    .map_err(super::super::subscriptions::catalog_error)
+                Box::pin(catalog.project_work_metadata(
+                    effective_provider,
+                    self.view.as_ref(),
+                    effective_scope.as_str(),
+                    &public,
+                ))
+                .await
+                .map(|_| ())
+                .map_err(super::super::subscriptions::catalog_error)
             };
             if let Err(error) = result {
                 let superseded = if let Some(receipt) = receipt {
@@ -220,8 +325,9 @@ impl Publications {
                     false
                 };
                 if !superseded {
-                    retry.get_or_insert(error);
-                    return Ok(false);
+                    return self
+                        .handle_target_failure(request, target, error, retry, false)
+                        .await;
                 }
             }
             return Ok(true);
@@ -236,11 +342,12 @@ impl Publications {
         ) {
             Ok(resolved) => resolved,
             Err(error) => {
-                self.invalid.insert(target_key.clone(), error);
-                return Ok(false);
+                return self
+                    .handle_target_failure(request, target, error, retry, true)
+                    .await;
             }
         };
-        let public = if effective_provider == "weft.local-import" {
+        let public = if identity::is_local_provider(effective_provider) {
             match resolve_local_import_location(
                 &target.source,
                 self.local_root_scope.as_deref(),
@@ -250,39 +357,65 @@ impl Publications {
                     match public.with_source_location(root_id.as_deref(), &rel_path) {
                         Ok(enriched) => enriched,
                         Err(error) => {
-                            self.invalid.insert(
-                                target_key.clone(),
-                                super::super::subscriptions::catalog_error(error),
-                            );
-                            return Ok(false);
+                            return self
+                                .handle_target_failure(
+                                    request,
+                                    target,
+                                    super::super::subscriptions::catalog_error(error),
+                                    retry,
+                                    true,
+                                )
+                                .await;
                         }
                     }
                 }
                 Ok(None) => public,
                 Err(error) => {
-                    self.invalid.insert(target_key.clone(), error);
-                    return Ok(false);
+                    return self
+                        .handle_target_failure(request, target, error, retry, true)
+                        .await;
                 }
             }
         } else {
             public
         };
+        let effective_scope =
+            match public.effective_account_scope(effective_provider, &AccountScope::Shared) {
+                Ok(scope) => scope,
+                Err(error) => {
+                    return self
+                        .handle_target_failure(
+                            request,
+                            target,
+                            super::super::subscriptions::catalog_error(error),
+                            retry,
+                            true,
+                        )
+                        .await;
+                }
+            };
         let (work_key, member_key) = match (
-            public.work_external_id().key(),
             public
-                .member_external_id(effective_provider)
+                .work_external_id_scoped(effective_provider, &effective_scope)
+                .and_then(|id| id.key()),
+            public
+                .member_external_id_scoped(effective_provider, &effective_scope)
                 .and_then(|id| id.key()),
         ) {
             (Ok(work_key), Ok(member_key)) => (work_key, member_key),
             (Err(error), _) | (_, Err(error)) => {
-                self.invalid.insert(
-                    target_key.clone(),
-                    super::super::subscriptions::catalog_error(error),
-                );
-                return Ok(false);
+                return self
+                    .handle_target_failure(
+                        request,
+                        target,
+                        super::super::subscriptions::catalog_error(error),
+                        retry,
+                        true,
+                    )
+                    .await;
             }
         };
-        let variant_key = target_variant_key(&target.source.public_metadata);
+        let variant_key = public.variant_key().to_owned();
         let logical_owner = LogicalFileOwner {
             source_provider: effective_provider.to_owned(),
             work_key,
@@ -299,12 +432,10 @@ impl Publications {
             )
             .await
         {
-            if matches!(error, Error::Conflict) {
-                self.invalid.insert(target_key.clone(), error);
-            } else {
-                retry.get_or_insert(error);
-            }
-            return Ok(false);
+            let force_terminal = matches!(error, Error::Conflict);
+            return self
+                .handle_target_failure(request, target, error, retry, force_terminal)
+                .await;
         }
         let published = PublishedFile {
             item_id: &receipt.object.item_id,
@@ -316,23 +447,21 @@ impl Publications {
                 None
             },
             view: self.view.as_ref(),
-            ..PublishedFile::default()
+            account_scope: effective_scope.as_str(),
         };
         let result = if request.incremental.is_some() {
-            self.management
-                .project_subscribed_member(
-                    &self.platform,
-                    library,
-                    effective_provider,
-                    published,
-                    &public,
-                    &variant_key,
-                    None,
-                )
-                .await
+            Box::pin(self.management.project_subscribed_member(
+                &self.platform,
+                library,
+                effective_provider,
+                published,
+                &public,
+                &variant_key,
+                None,
+            ))
+            .await
         } else {
-            catalog
-                .project_metadata(effective_provider, published, &public)
+            Box::pin(catalog.project_metadata(effective_provider, published, &public))
                 .await
                 .map_err(super::super::subscriptions::catalog_error)
         };
@@ -346,8 +475,9 @@ impl Publications {
                             && current.revision > receipt.object.revision
                     });
             if !superseded {
-                retry.get_or_insert(error);
-                return Ok(false);
+                return self
+                    .handle_target_failure(request, target, error, retry, false)
+                    .await;
             }
         }
         Ok(true)
@@ -355,6 +485,7 @@ impl Publications {
 }
 
 pub(super) async fn settle(
+    management: &crate::ManagementStore,
     jobs: &JobStore,
     job: &JobSnapshot,
     retry: &BTreeSet<String>,
@@ -366,8 +497,18 @@ pub(super) async fn settle(
         result.checkpoint = job.candidate_checkpoint.clone();
     }
     let key = &job.request.key;
+    let quarantines: BTreeMap<String, SubscriptionProjectionQuarantine> = management
+        .list_projection_quarantines_for_command(
+            &job.request.space.workspace_id,
+            &job.request.plugin_id,
+            &key.command_id,
+        )
+        .await?
+        .into_iter()
+        .map(|entry| (entry.target_key.clone(), entry))
+        .collect();
     let pending_empty = completed && jobs.pending_projections(key, "", 1).await?.is_empty();
-    let mut all_expected_published_and_projected = pending_empty;
+    let mut all_expected_published_and_projected = pending_empty && quarantines.is_empty();
     // A cursor only resumes discovery. Only the provider's root boundary can cover a hole.
     let root_file_parent = if !completed
         && ordinary
@@ -397,6 +538,22 @@ pub(super) async fn settle(
                 continue;
             }
             covered &= target.parent_item_id == root_file_parent;
+            if let Some(quarantine) = quarantines.get(&after) {
+                all_expected_published_and_projected = false;
+                result.quarantined.insert(
+                    target.source.id.clone(),
+                    QuarantinedTarget {
+                        version: quarantine.source_version.clone(),
+                        error_code: quarantine.error_code,
+                        diagnostic_label: quarantine.diagnostic_label.clone(),
+                        command_id: quarantine.command_id.clone(),
+                    },
+                );
+                if retry.contains(&target.source.id) {
+                    result.fulfilled.insert(target.source.id);
+                }
+                continue;
+            }
             let projected_target = target.projected
                 && (target.publication.is_some() || is_zero_media_source(&target.source));
             if target.excluded || projected_target {
@@ -498,7 +655,7 @@ fn validate_public_metadata_namespaces(
     public: &PublicationMetadata,
     effective_provider: &str,
     delegated_owner: Option<&DelegatedPublicationOwner>,
-) -> Result<()> {
+) -> Result<AccountScope> {
     // Validate ALL authors (`author` or multi-author `authors`), `work`, optional `media`,
     // and account scope consistency via the authoritative Catalog validator.
     let scope = public
@@ -507,19 +664,24 @@ fn validate_public_metadata_namespaces(
     public
         .validate_namespaces(effective_provider, &scope)
         .map_err(super::super::subscriptions::catalog_error)?;
+    let scoped_work = public
+        .work_external_id_scoped(effective_provider, &scope)
+        .map_err(super::super::subscriptions::catalog_error)?;
+    let scoped_authors = public
+        .author_external_ids_scoped(effective_provider, &scope)
+        .map_err(super::super::subscriptions::catalog_error)?;
 
     if let Some(owner) = delegated_owner {
         let probe: DelegatedMediaProbe = serde_json::from_slice(public_metadata)
             .map_err(|_| Error::Invalid("invalid public publication metadata"))?;
-        for author in public.author_external_ids() {
+        for author in &scoped_authors {
             if !delegated_namespace_matches_owner(&author.namespace, &owner.provider) {
                 return Err(Error::Invalid(
                     "delegated publication namespace is not authorized for verified owner",
                 ));
             }
         }
-        if !delegated_namespace_matches_owner(&public.work_external_id().namespace, &owner.provider)
-        {
+        if !delegated_namespace_matches_owner(&scoped_work.namespace, &owner.provider) {
             return Err(Error::Invalid(
                 "delegated publication namespace is not authorized for verified owner",
             ));
@@ -532,7 +694,7 @@ fn validate_public_metadata_namespaces(
             ));
         }
         if let Some(expected_work_key) = owner.source_key.as_deref()
-            && public.work_external_id().value != expected_work_key
+            && scoped_work.value != expected_work_key
         {
             return Err(Error::Invalid(
                 "delegated publication work identity does not match verified selection owner",
@@ -551,7 +713,7 @@ fn validate_public_metadata_namespaces(
             }
         }
     }
-    Ok(())
+    Ok(scope)
 }
 
 pub(crate) fn resolve_zero_media_publication<'a>(
@@ -566,7 +728,7 @@ pub(crate) fn resolve_zero_media_publication<'a>(
         }
         None => request_plugin_id,
     };
-    if effective_provider == "weft.local-import" {
+    if identity::is_local_provider(effective_provider) {
         return Err(Error::Invalid(
             "local-import target requires published file bytes",
         ));
@@ -680,6 +842,19 @@ pub(crate) fn resolve_target_publication<'a>(
         }
         None => request_plugin_id,
     };
+    if identity::is_local_provider(effective_provider) {
+        // Local import targets strictly require persisted LocalTargetMetadata (`local-member:<uuid>`).
+        let metadata = PublicationMetadata::from_target(
+            effective_provider,
+            &source.id,
+            &source.name,
+            file,
+            local_collection,
+            &source.public_metadata,
+        )
+        .map_err(super::super::subscriptions::catalog_error)?;
+        return Ok((effective_provider, metadata));
+    }
     if source.public_metadata.is_empty() {
         if let Some(owner) = delegated_owner
             && let Some(work_key) = owner.source_key.as_deref()
@@ -710,19 +885,17 @@ pub(crate) fn resolve_target_publication<'a>(
         &source.public_metadata,
     )
     .map_err(super::super::subscriptions::catalog_error)?;
-    if effective_provider != "weft.local-import" {
-        if !metadata.has_media() {
-            return Err(Error::Invalid(
-                "media publication requires media metadata envelope",
-            ));
-        }
-        validate_public_metadata_namespaces(
-            &source.public_metadata,
-            &metadata,
-            effective_provider,
-            delegated_owner,
-        )?;
+    if !metadata.has_media() {
+        return Err(Error::Invalid(
+            "media publication requires media metadata envelope",
+        ));
     }
+    validate_public_metadata_namespaces(
+        &source.public_metadata,
+        &metadata,
+        effective_provider,
+        delegated_owner,
+    )?;
     Ok((effective_provider, metadata))
 }
 
@@ -741,10 +914,36 @@ pub(crate) fn resolve_target_owner(
         }
         None => request_plugin_id,
     };
-    if effective_provider != "weft.local-import" && !source.public_metadata.is_empty() {
+    if identity::is_local_provider(effective_provider) {
+        let local_target = LocalTargetMetadata::parse(&source.public_metadata)
+            .map_err(super::super::subscriptions::catalog_error)?;
+        let placeholder = ItemFile {
+            hash: String::new(),
+            size: source.size.unwrap_or(0),
+            media_type: String::new(),
+        };
+        let public =
+            PublicationMetadata::from_local_target(&local_target, &source.name, &placeholder, None)
+                .map_err(super::super::subscriptions::catalog_error)?;
+        let work_key = public
+            .work_external_id_scoped(effective_provider, &AccountScope::Shared)
+            .and_then(|id| id.key())
+            .map_err(super::super::subscriptions::catalog_error)?;
+        let member_key = public
+            .member_external_id_scoped(effective_provider, &AccountScope::Shared)
+            .and_then(|id| id.key())
+            .map_err(super::super::subscriptions::catalog_error)?;
+        return Ok(Some(LogicalFileOwner {
+            source_provider: effective_provider.to_owned(),
+            work_key,
+            member_key,
+            variant_key: DEFAULT_VARIANT_KEY.to_owned(),
+        }));
+    }
+    if !source.public_metadata.is_empty() {
         let public = PublicationMetadata::parse(&source.public_metadata)
             .map_err(super::super::subscriptions::catalog_error)?;
-        validate_public_metadata_namespaces(
+        let scope = validate_public_metadata_namespaces(
             &source.public_metadata,
             &public,
             effective_provider,
@@ -754,14 +953,14 @@ pub(crate) fn resolve_target_owner(
             return Ok(None);
         }
         let work_key = public
-            .work_external_id()
-            .key()
-            .map_err(super::super::subscriptions::catalog_error)?;
-        let member_key = public
-            .member_external_id(effective_provider)
+            .work_external_id_scoped(effective_provider, &scope)
             .and_then(|id| id.key())
             .map_err(super::super::subscriptions::catalog_error)?;
-        let variant_key = target_variant_key(&source.public_metadata);
+        let member_key = public
+            .member_external_id_scoped(effective_provider, &scope)
+            .and_then(|id| id.key())
+            .map_err(super::super::subscriptions::catalog_error)?;
+        let variant_key = public.variant_key().to_owned();
         return Ok(Some(LogicalFileOwner {
             source_provider: effective_provider.to_owned(),
             work_key,
@@ -781,15 +980,18 @@ pub(crate) fn resolve_target_owner(
         &placeholder,
         None,
     )?;
-    let work_key = public
-        .work_external_id()
-        .key()
+    let scope = public
+        .effective_account_scope(effective_provider, &AccountScope::Shared)
         .map_err(super::super::subscriptions::catalog_error)?;
-    let member_key = public
-        .member_external_id(effective_provider)
+    let work_key = public
+        .work_external_id_scoped(effective_provider, &scope)
         .and_then(|id| id.key())
         .map_err(super::super::subscriptions::catalog_error)?;
-    let variant_key = target_variant_key(&source.public_metadata);
+    let member_key = public
+        .member_external_id_scoped(effective_provider, &scope)
+        .and_then(|id| id.key())
+        .map_err(super::super::subscriptions::catalog_error)?;
+    let variant_key = public.variant_key().to_owned();
     Ok(Some(LogicalFileOwner {
         source_provider: effective_provider.to_owned(),
         work_key,
@@ -2114,12 +2316,27 @@ mod tests {
         let root_target_id = format!("local:v1:{root_scope}:");
         let nested_target_id = format!("local:v1:{root_scope}:{}", encode_hex(b"sub/clip.mp4"));
 
+        let local_target_bytes =
+            trove_core::library::catalog::projection::LocalTargetMetadata::new(
+                trove_core::library::catalog::identity::LocalMemberIdentity::new_v7(
+                    trove_core::library::catalog::identity::LocalPromotionEvidence {
+                        original_name: Some("clip.mp4".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+
         let submit_local = |root_id: String, child_id: String, child_name: &str| {
             let platform = platform.clone();
             let jobs = &jobs;
             let space = space.clone();
             let item_file = item_file.clone();
             let child_name = child_name.to_owned();
+            let local_target_bytes = local_target_bytes.clone();
             async move {
                 let req = SubmitJob {
                     key: JobKey {
@@ -2174,7 +2391,7 @@ mod tests {
                                 version: "v1".into(),
                                 size: Some(item_file.size),
                                 directory: false,
-                                public_metadata: Vec::new(),
+                                public_metadata: local_target_bytes,
                             }],
                             ..Default::default()
                         },
@@ -3034,6 +3251,388 @@ mod tests {
         );
 
         drop((pub_consumer, library, jobs, store));
+        files.close().await.unwrap();
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_import_persisted_local_member_survives_rename_and_trash_blocks_reimport_after_rename()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite:{}",
+            dir.path().join("local-member-rename.db").display()
+        );
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = crate::ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let files = ManagedFiles::new(FileStore::open(dir.path().join("cas")).unwrap());
+        let jobs = JobStore::new(&platform);
+        let workspace = "local-rename-ws";
+        let space = ItemSpaceKey {
+            app_id: "trove".into(),
+            workspace_id: workspace.into(),
+        };
+        let library = Library::local(owner.clone(), workspace);
+        library.catalog().initialize().await.unwrap();
+        let scope = TrashScope::library_owner(workspace).unwrap();
+
+        let src_path = dir.path().join("before-rename.mp4");
+        std::fs::write(&src_path, b"local-rename-stable-bytes").unwrap();
+        let manifest = files.import_file(&src_path).await.unwrap();
+        let item_file = ItemFile {
+            hash: manifest.hash,
+            size: manifest.size,
+            media_type: "video/mp4".into(),
+        };
+
+        // 1. Missing persisted LocalTargetMetadata fails closed for all local providers.
+        let unpersisted_source = SourceTarget {
+            id: "local:v1:deadbeef:6f6c642e6d7034".into(),
+            name: "old.mp4".into(),
+            version: "v1".into(),
+            size: Some(item_file.size),
+            directory: false,
+            public_metadata: Vec::new(),
+        };
+        assert!(resolve_target_owner("weft.local-import", None, &unpersisted_source).is_err());
+        assert!(
+            resolve_target_publication(
+                "weft.local-import",
+                None,
+                &unpersisted_source,
+                &item_file,
+                None
+            )
+            .is_err()
+        );
+
+        // 2. Persist a stable LocalTargetMetadata UUID before publication.
+        let persisted_v1 = store
+            .resolve_or_persist_local_member_metadata(
+                workspace,
+                "weft.local-import",
+                "local-slot:dev1:ino99",
+                identity::LocalPromotionEvidence {
+                    original_name: Some("old.mp4".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let persisted_bytes = persisted_v1.to_bytes().unwrap();
+        let expected_member_key = persisted_v1
+            .local_member
+            .external_id()
+            .unwrap()
+            .key()
+            .unwrap();
+
+        let root_scope = blake3::hash(b"rename-root-v1").to_hex().to_string();
+        let root_id = format!("local:v1:{root_scope}:");
+        let old_target_id = format!("local:v1:{root_scope}:{}", encode_hex(b"inbox/old.mp4"));
+        let renamed_target_id = format!(
+            "local:v1:{root_scope}:{}",
+            encode_hex(b"archive/renamed.mp4")
+        );
+        let third_target_id = format!(
+            "local:v1:{root_scope}:{}",
+            encode_hex(b"moved/third-name.mp4")
+        );
+
+        let publish_local =
+            |target_id: String, name: String, meta_bytes: Vec<u8>, pub_scope: String| {
+                let platform = platform.clone();
+                let jobs = &jobs;
+                let space = space.clone();
+                let item_file = item_file.clone();
+                let root_id = root_id.clone();
+                async move {
+                    let req = SubmitJob {
+                        key: JobKey {
+                            namespace: "trove".into(),
+                            command_id: id(),
+                        },
+                        publication_scope: pub_scope,
+                        target_node: platform.identity().await.unwrap(),
+                        plugin_id: "weft.local-import".into(),
+                        artifact: "v1".into(),
+                        space,
+                        parent_item_id: None,
+                        source: root_id.clone(),
+                        incremental: Some(IncrementalDiscovery::Initial),
+                        expected_root: None,
+                        name: "local-root".into(),
+                        max_file_bytes: 1024 * 1024,
+                    };
+                    jobs.submit(req.clone()).await.unwrap();
+                    let claim = jobs
+                        .claim(&req.key, &req.target_node, "w", 60_000)
+                        .await
+                        .unwrap()
+                        .with_target_exclusion(SUBSCRIBED_MEMBER_EXCLUSION);
+                    let root = jobs
+                        .record_root(
+                            &claim,
+                            SourceTarget {
+                                id: root_id,
+                                name: "local-root".into(),
+                                version: "v1".into(),
+                                size: None,
+                                directory: true,
+                                public_metadata: Vec::new(),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    jobs.pin_publication(&claim, &root.key).await.unwrap();
+                    jobs.prepare(&claim, &root.key, None).await.unwrap();
+                    publish_job_target(&platform, &claim, &root.key)
+                        .await
+                        .unwrap();
+                    let target = &jobs
+                        .record_page(
+                            &claim,
+                            &root.key,
+                            &[],
+                            DiscoveryPage {
+                                targets: &[SourceTarget {
+                                    id: target_id,
+                                    name,
+                                    version: "v1".into(),
+                                    size: Some(item_file.size),
+                                    directory: false,
+                                    public_metadata: meta_bytes,
+                                }],
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap()[0];
+                    if jobs.exclude_if_needed(&claim, target).await.unwrap() {
+                        jobs.complete(&claim).await.unwrap();
+                        return (req, None);
+                    }
+                    let stage = format!("{}.part", id());
+                    jobs.pin_publication(&claim, &target.key).await.unwrap();
+                    jobs.start_staging(&claim, &target.key, &stage)
+                        .await
+                        .unwrap();
+                    jobs.progress(&claim, &target.key, &stage, item_file.size)
+                        .await
+                        .unwrap();
+                    jobs.prepare(&claim, &target.key, Some(item_file.clone()))
+                        .await
+                        .unwrap();
+                    jobs.sealed(&claim, &target.key, &item_file.hash, item_file.size)
+                        .await
+                        .unwrap();
+                    let receipt = publish_job_target(&platform, &claim, &target.key)
+                        .await
+                        .unwrap();
+                    jobs.complete(&claim).await.unwrap();
+                    (req, Some(receipt))
+                }
+            };
+
+        // 3. Initial import under `inbox/old.mp4`.
+        let (req1, receipt1) = publish_local(
+            old_target_id,
+            "old.mp4".into(),
+            persisted_bytes.clone(),
+            "local-rename-scope-1".into(),
+        )
+        .await;
+        let file1_id = receipt1.unwrap().object.item_id;
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &req1)
+            .await
+            .unwrap();
+        let art1_entry = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Parents {
+                        child: file1_id.clone(),
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                2,
+            )
+            .await
+            .unwrap()
+            .entries
+            .pop()
+            .unwrap();
+        let art1_id = art1_entry.item.id.clone();
+        let binding1_id = art1_entry.edge.unwrap().id;
+        let work1_id = library.catalog().works_for_file(&file1_id).await.unwrap()[0]
+            .summary
+            .id
+            .clone();
+        assert_eq!(
+            library.get(art1_id.clone()).await.unwrap().properties
+                [trove_core::library::catalog::EXTERNAL_ID_PROPERTY],
+            expected_member_key
+        );
+
+        // 4. Rename & re-import resolving the SAME persisted local slot -> exact same UUID,
+        //    Artifact, Work, and deletion suppression key!
+        let persisted_v2 = store
+            .resolve_or_persist_local_member_metadata(
+                workspace,
+                "weft.local-import",
+                "local-slot:dev1:ino99",
+                identity::LocalPromotionEvidence {
+                    original_name: Some("renamed.mp4".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            persisted_v2.local_member.member_uuid,
+            persisted_v1.local_member.member_uuid
+        );
+        let (req2, receipt2) = publish_local(
+            renamed_target_id,
+            "renamed.mp4".into(),
+            persisted_v2.to_bytes().unwrap(),
+            "local-rename-scope-2".into(),
+        )
+        .await;
+        let _file2_id = receipt2.unwrap().object.item_id;
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &req2)
+            .await
+            .unwrap();
+        let looked_up = library
+            .catalog()
+            .lookup(
+                Some(trove_core::library::catalog::ARTIFACT_TYPE.into()),
+                persisted_v2.local_member.external_id().unwrap(),
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            looked_up.entries.len(),
+            1,
+            "renaming and re-importing a local file must converge onto a single Artifact"
+        );
+        assert_eq!(
+            looked_up.entries[0].item.id, art1_id,
+            "renamed local file with persisted LocalMemberIdentity must resolve the exact same Artifact"
+        );
+        assert_eq!(
+            library.get(art1_id.clone()).await.unwrap().summary.title,
+            "renamed.mp4"
+        );
+        let work_parents = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Parents {
+                        child: art1_id.clone(),
+                        relation: trove_core::library::catalog::WORK_ARTIFACT_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(work_parents.entries.len(), 1);
+        assert_eq!(work_parents.entries[0].item.id, work1_id);
+        let locs = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: art1_id.clone(),
+                        relation: LOCATED_AT_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                8,
+            )
+            .await
+            .unwrap();
+        assert!(
+            locs.entries
+                .iter()
+                .any(|entry| entry.item.title == "renamed.mp4"),
+            "renamed path must be recorded as a SourceLocation on the exact same Artifact"
+        );
+
+        // 5. Trash the local member -> re-importing EVEN AFTER ANOTHER RENAME is blocked cleanly!
+        store
+            .delete_member(
+                &platform,
+                &scope,
+                TrashMemberRequest {
+                    workspace_id: workspace.into(),
+                    command_id: id(),
+                    member: Some(TrashMember {
+                        work_id: work1_id,
+                        artifact_id: art1_id,
+                        binding_id: binding1_id,
+                        file_id: file1_id,
+                        file: Some(PublicationFile {
+                            hash: item_file.hash.clone(),
+                            size: item_file.size,
+                            media_type: item_file.media_type.clone(),
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    origin: Some(TrashOrigin {
+                        view_version: 1,
+                        name: "renamed.mp4".into(),
+                        parent_json: serde_json::to_vec(&DirectoryKey {
+                            library: space.clone(),
+                            view: DATE_TYPE_VIEW.into(),
+                            node: "fixture".into(),
+                            groups: Vec::new(),
+                        })
+                        .unwrap(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                },
+                || Ok(1_796_330_000_000_i64),
+            )
+            .await
+            .unwrap();
+
+        let (_req3, receipt3) = publish_local(
+            third_target_id,
+            "third-name.mp4".into(),
+            persisted_v2.to_bytes().unwrap(),
+            "local-rename-scope-3".into(),
+        )
+        .await;
+        assert!(
+            receipt3.is_none(),
+            "trashing a local member must block re-import even after rename, got {receipt3:?}"
+        );
+
+        drop((library, jobs, store));
         files.close().await.unwrap();
         owner.close().await.unwrap();
         Arc::try_unwrap(platform)

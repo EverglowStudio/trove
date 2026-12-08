@@ -7,21 +7,36 @@
 //! mismatched active deletion suppression blocks cutover fail-closed.
 
 use super::{
-    EXPIRED, RECOVERABLE, RETENTION_MS, TrashScope, decode_entry, directory, schema::entry,
-    validate_origin,
+    EXPIRED, RECOVERABLE, RETENTION_MS, TrashScope, decode_entry, directory, item_error,
+    ownership::edge_variant_key, schema::entry, validate_origin,
 };
 use crate::{
-    Error, ManagementStore, Result,
+    Error, Management, ManagementStore, Result,
     api::{
         MemberTrashReceipt, PublicationFile, RecentlyDeletedEntry, RecentlyDeletedKey, TrashMember,
         TrashOrigin,
     },
     store::{self, encode},
 };
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
-use trove_core::library::catalog::identity::{self, MemberIdentityClass};
+use std::collections::{BTreeMap, BTreeSet};
+use trove_core::library::{
+    Item, ItemContentKind, ItemEdge, ItemMutation, ItemRef, ItemSpaceKey,
+    catalog::{
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, EXTERNAL_ID_PROPERTY, ExternalId,
+        WORK_ARTIFACT_RELATION, WORK_TYPE,
+        facts::MEDIA_ROLE,
+        identity::{self, MemberIdentityClass},
+    },
+};
+use weft_storage::{
+    Store,
+    items::publication::{
+        publication_edge, publication_edges_from, publication_edges_to, publication_item,
+        publication_state,
+    },
+};
 
 pub const SUPPRESSION_EXPORT_FORMAT_VERSION: u32 = 1;
 
@@ -298,6 +313,10 @@ pub struct SuppressionReplayReport {
     pub workspace_id: String,
     pub replayed_count: usize,
     pub already_present_count: usize,
+    #[serde(default)]
+    pub hidden_bindings_count: usize,
+    #[serde(default)]
+    pub mapped_references_count: usize,
 }
 
 /// Single discrepancy detected during fail-closed suppression verification.
@@ -322,6 +341,21 @@ pub enum SuppressionMismatch {
         trash_id: String,
         source_member_key: String,
         scope: SuppressionScope,
+    },
+    /// A replayed suppression row points to stale/unmapped source UUIDs or
+    /// non-existent/mismatched destination catalog graph items.
+    UnresolvedGraphReference {
+        trash_id: String,
+        reason: String,
+    },
+    /// A suppressed member or variant is still live and visible in the
+    /// destination catalog graph (hard cutover block).
+    LiveSuppressedVisibility {
+        trash_id: String,
+        source_member_key: String,
+        artifact_id: String,
+        binding_id: String,
+        variant_key: String,
     },
 }
 
@@ -539,6 +573,213 @@ fn build_row_model(item: &ActiveDeletionSuppression) -> Result<entry::ActiveMode
     })
 }
 
+fn catalog_error(error: connectrpc::ConnectError) -> Error {
+    Error::Catalog(std::sync::Arc::new(error))
+}
+
+fn parse_external_id_key(raw: &str) -> Result<ExternalId> {
+    let (namespace, value): (String, String) =
+        serde_json::from_str(raw).map_err(|_| Error::Invalid("invalid external_id key"))?;
+    let ext = ExternalId { namespace, value };
+    let canonical = ext
+        .key()
+        .map_err(|_| Error::Invalid("invalid external_id key"))?;
+    if canonical != raw {
+        return Err(Error::Invalid("non-canonical external_id key"));
+    }
+    Ok(ext)
+}
+
+fn counts_as_member(artifact: &Item, binding: &ItemEdge) -> bool {
+    matches!(
+        binding
+            .properties
+            .get(MEDIA_ROLE)
+            .or_else(|| artifact.properties.get(MEDIA_ROLE))
+            .and_then(serde_json::Value::as_str),
+        Some("primary" | "cover" | "attachment" | "ugoira")
+    )
+}
+
+fn binding_matches_scope(scope: &SuppressionScope, binding: &ItemEdge) -> bool {
+    match scope {
+        SuppressionScope::WholeMember => true,
+        SuppressionScope::Variant { variant_key } => edge_variant_key(binding) == variant_key,
+    }
+}
+
+async fn edges_from_in(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    parent: &str,
+    relation: &str,
+) -> Result<Vec<ItemEdge>> {
+    let mut edges: Vec<ItemEdge> = Vec::new();
+    loop {
+        let after = edges.last().map(|edge| edge.id.as_str());
+        let mut page = publication_edges_from(tx, space, parent, relation, after, store::MAX_PAGE)
+            .await
+            .map_err(item_error)?;
+        let full = page.len() == store::MAX_PAGE as usize;
+        edges.append(&mut page);
+        if !full {
+            return Ok(edges);
+        }
+    }
+}
+
+async fn edges_to_in(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    child: &str,
+    relation: &str,
+) -> Result<Vec<ItemEdge>> {
+    let mut edges: Vec<ItemEdge> = Vec::new();
+    loop {
+        let after = edges.last().map(|edge| edge.id.as_str());
+        let mut page = publication_edges_to(tx, space, child, relation, after, store::MAX_PAGE)
+            .await
+            .map_err(item_error)?;
+        let full = page.len() == store::MAX_PAGE as usize;
+        edges.append(&mut page);
+        if !full {
+            return Ok(edges);
+        }
+    }
+}
+
+async fn resolve_unique_parent_work(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    artifact_id: &str,
+    expected_work_key: Option<&str>,
+    live_work_hint: Option<&str>,
+) -> Result<Item> {
+    let edges = edges_to_in(tx, space, artifact_id, WORK_ARTIFACT_RELATION).await?;
+    let mut matched: Option<Item> = None;
+    for edge in edges {
+        if !edge.alive {
+            continue;
+        }
+        let Some(work) = publication_item(tx, space, &edge.parent)
+            .await
+            .map_err(item_error)?
+        else {
+            continue;
+        };
+        if !work.summary.types.iter().any(|ty| ty == WORK_TYPE) {
+            continue;
+        }
+        if let Some(expected_wk) = expected_work_key
+            && work
+                .properties
+                .get(EXTERNAL_ID_PROPERTY)
+                .and_then(serde_json::Value::as_str)
+                != Some(expected_wk)
+        {
+            continue;
+        }
+        if matched.is_some() {
+            return Err(Error::Conflict);
+        }
+        matched = Some(work);
+    }
+    let work = matched.ok_or(Error::Conflict)?;
+    if let Some(hint) = live_work_hint
+        && work.summary.id != hint
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(work)
+}
+
+async fn compute_hide_mutations(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    work: &Item,
+    artifact: &Item,
+    primary_binding_id: Option<&str>,
+    extra_binding_ids: &[String],
+    trash_id: &str,
+) -> Result<Vec<ItemMutation>> {
+    let mut hiding: BTreeSet<&str> = BTreeSet::new();
+    let mut mutations = Vec::new();
+    if let Some(binding_id) = primary_binding_id {
+        hiding.insert(binding_id);
+        mutations.push(ItemMutation::SetManagedEdgeHidden {
+            edge_id: binding_id.to_owned(),
+            tag: trash_id.to_owned(),
+            hidden: true,
+        });
+    }
+    let extra_tag = format!("trove:suppression-replay:{trash_id}");
+    for binding_id in extra_binding_ids {
+        if hiding.insert(binding_id.as_str()) {
+            mutations.push(ItemMutation::SetManagedEdgeHidden {
+                edge_id: binding_id.clone(),
+                tag: extra_tag.clone(),
+                hidden: true,
+            });
+        }
+    }
+    if hiding.is_empty() {
+        return Ok(mutations);
+    }
+    let mut artifact_has_sibling = false;
+    let mut work_has_sibling = false;
+    for edge in edges_from_in(tx, space, &work.summary.id, WORK_ARTIFACT_RELATION).await? {
+        if !edge.visible {
+            continue;
+        }
+        let Some(sib_artifact) = publication_item(tx, space, &edge.child)
+            .await
+            .map_err(item_error)?
+        else {
+            continue;
+        };
+        for binding in edges_from_in(tx, space, &edge.child, ARTIFACT_FILE_RELATION).await? {
+            if !binding.visible || hiding.contains(binding.id.as_str()) {
+                continue;
+            }
+            if counts_as_member(&sib_artifact, &binding) {
+                work_has_sibling = true;
+                if edge.child == artifact.summary.id {
+                    artifact_has_sibling = true;
+                }
+            }
+        }
+    }
+    if !artifact_has_sibling && artifact.summary.alive {
+        mutations.push(ItemMutation::SetManagedItemHidden {
+            item: ItemRef::Id(artifact.summary.id.clone()),
+            tag: artifact.summary.id.clone(),
+            hidden: true,
+        });
+    }
+    if !work_has_sibling && work.summary.alive {
+        mutations.push(ItemMutation::SetManagedItemHidden {
+            item: ItemRef::Id(work.summary.id.clone()),
+            tag: work.summary.id.clone(),
+            hidden: true,
+        });
+    }
+    Ok(mutations)
+}
+
+impl Management {
+    /// Idempotently replay a validated, complete suppression export into this library,
+    /// mapping canonical identities against the destination catalog graph and hiding
+    /// any matching live visible bindings atomically.
+    pub async fn replay_deletion_suppressions(
+        &self,
+        export: &DeletionSuppressionExport,
+    ) -> Result<SuppressionReplayReport> {
+        self.store
+            .replay_deletion_suppressions(&self.platform, export)
+            .await
+    }
+}
+
 impl ManagementStore {
     /// Export every active deletion suppression (`RECOVERABLE` and `EXPIRED`) for `workspace_id`.
     ///
@@ -575,67 +816,475 @@ impl ManagementStore {
         Ok(export)
     }
 
-    /// Idempotently replay a validated, complete suppression export into this store.
+    /// Idempotently replay a validated, complete suppression export into this destination
+    /// library by resolving each suppression's canonical identity (`source_member_key`,
+    /// `source_work_key`, `scope`) against the destination catalog graph, mapping references
+    /// to destination UUIDs (never blindly copying stale source UUIDs), and atomically
+    /// hiding any matching live visible bindings in the destination graph.
     ///
-    /// Fails closed if the export has invalid integrity, any `unmapped_entries`, or
-    /// any existing `trash_id` row with conflicting metadata.
+    /// Fails closed if the export has invalid integrity, any `unmapped_entries`, an
+    /// unmappable `Recoverable` entry, ambiguous destination entities, or conflicting
+    /// existing `trash_id` metadata.
     pub async fn replay_deletion_suppressions(
         &self,
+        platform: &Store,
         export: &DeletionSuppressionExport,
     ) -> Result<SuppressionReplayReport> {
         export.validate()?;
         if !export.is_complete() {
             return Err(Error::Conflict);
         }
-        let tx = self.begin().await?;
-        let result = async {
-            let mut replayed_count = 0usize;
-            let mut already_present_count = 0usize;
-            let mut touched_recoverable_scopes: BTreeSet<(String, String)> = BTreeSet::new();
+        let library = self.library(&export.workspace_id)?;
+        let catalog = library.catalog();
+        let space = library.space();
 
-            for item in &export.entries {
+        let mut replayed_count = 0usize;
+        let mut already_present_count = 0usize;
+        let mut hidden_bindings_count = 0usize;
+        let mut mapped_references_count = 0usize;
+        let mut mapped_works: BTreeMap<String, String> = BTreeMap::new();
+        let mut mapped_artifacts: BTreeMap<String, String> = BTreeMap::new();
+
+        for item in &export.entries {
+            let member_ext = parse_external_id_key(&item.source_member_key)?;
+            let work_ext_opt = item
+                .source_work_key
+                .as_deref()
+                .map(parse_external_id_key)
+                .transpose()?;
+
+            // Perform Catalog lookups before opening any SQLite write transaction.
+            let live_artifacts = catalog
+                .lookup(
+                    Some(ARTIFACT_TYPE.into()),
+                    member_ext.clone(),
+                    String::new(),
+                    2,
+                )
+                .await
+                .map_err(catalog_error)?;
+            if live_artifacts.entries.len() > 1 {
+                return Err(Error::Conflict);
+            }
+            let live_artifact_id = live_artifacts.entries.first().map(|e| e.item.id.clone());
+
+            let live_work_id = if let Some(work_ext) = &work_ext_opt {
+                let live_works = catalog
+                    .lookup(Some(WORK_TYPE.into()), work_ext.clone(), String::new(), 2)
+                    .await
+                    .map_err(catalog_error)?;
+                if live_works.entries.len() > 1 {
+                    return Err(Error::Conflict);
+                }
+                live_works.entries.first().map(|e| e.item.id.clone())
+            } else {
+                None
+            };
+
+            let tx = self.begin().await?;
+            let step_result = async {
                 if let Some(existing) = entry::Entity::find_by_id(&item.trash_id).one(&tx).await? {
                     let existing_exported = export_row(&existing).map_err(|_| Error::Conflict)?;
-                    if &existing_exported != item {
+                    let mut diffs = Vec::new();
+                    compare_canonical_suppressions(item, &existing_exported, &mut diffs);
+                    if !diffs.is_empty() {
                         return Err(Error::Conflict);
                     }
-                    already_present_count += 1;
-                    continue;
+                    // Fail closed if the existing destination row still points at unmapped
+                    // source UUIDs or leaves any suppressed variant visible.
+                    verify_row_graph_references_in(
+                        &tx,
+                        &space,
+                        item,
+                        &existing_exported,
+                        live_work_id.as_deref(),
+                    )
+                    .await
+                    .map_err(|_| Error::Conflict)?;
+                    if let Some(art_id) = live_artifact_id.as_deref() {
+                        let visible_violations =
+                            find_live_suppressed_bindings_in(&tx, &space, art_id, &item.scope)
+                                .await?;
+                        if !visible_violations.is_empty() {
+                            return Err(Error::Conflict);
+                        }
+                    }
+                    let known_work = existing_exported
+                        .source_work_key
+                        .clone()
+                        .map(|wk| (wk, existing_exported.member.work_id.clone()));
+                    let known_art =
+                        if publication_item(&tx, &space, &existing_exported.member.artifact_id)
+                            .await
+                            .map_err(item_error)?
+                            .is_some()
+                        {
+                            Some((
+                                item.source_member_key.clone(),
+                                existing_exported.member.artifact_id.clone(),
+                            ))
+                        } else {
+                            None
+                        };
+                    return Ok((false, 0, false, known_work, known_art, None));
                 }
-                let active = build_row_model(item)?;
+
+                // Resolve destination Artifact ID (live lookup -> batch cache -> existing row).
+                let mut dest_artifact_id = live_artifact_id.clone();
+                if dest_artifact_id.is_none() {
+                    if let Some(cached) = mapped_artifacts.get(&item.source_member_key) {
+                        dest_artifact_id = Some(cached.clone());
+                    } else if let Some(prev) = entry::Entity::find()
+                        .filter(entry::Column::Workspace.eq(&item.workspace_id))
+                        .filter(entry::Column::SourceMemberKey.eq(&item.source_member_key))
+                        .filter(entry::Column::State.is_in([RECOVERABLE, EXPIRED]))
+                        .order_by_asc(entry::Column::TrashId)
+                        .one(&tx)
+                        .await?
+                        && let Ok(decoded) = decode_entry(&prev)
+                        && let Some(member) = decoded.member.into_option()
+                        && let Some(art) = publication_item(&tx, &space, &member.artifact_id)
+                            .await
+                            .map_err(item_error)?
+                        && art.summary.types.iter().any(|ty| ty == ARTIFACT_TYPE)
+                        && art
+                            .properties
+                            .get(EXTERNAL_ID_PROPERTY)
+                            .and_then(serde_json::Value::as_str)
+                            == Some(item.source_member_key.as_str())
+                    {
+                        dest_artifact_id = Some(member.artifact_id);
+                    }
+                }
+
+                // Resolve destination Work ID (live lookup -> batch cache -> existing row).
+                let mut dest_work_hint = live_work_id.clone();
+                if dest_work_hint.is_none()
+                    && let Some(wk) = item.source_work_key.as_deref()
+                {
+                    if let Some(cached) = mapped_works.get(wk) {
+                        dest_work_hint = Some(cached.clone());
+                    } else if let Some(prev) = entry::Entity::find()
+                        .filter(entry::Column::Workspace.eq(&item.workspace_id))
+                        .filter(entry::Column::SourceWorkKey.eq(wk))
+                        .filter(entry::Column::State.is_in([RECOVERABLE, EXPIRED]))
+                        .order_by_asc(entry::Column::TrashId)
+                        .one(&tx)
+                        .await?
+                        && let Ok(decoded) = decode_entry(&prev)
+                        && let Some(member) = decoded.member.into_option()
+                        && let Some(work) = publication_item(&tx, &space, &member.work_id)
+                            .await
+                            .map_err(item_error)?
+                        && work.summary.types.iter().any(|ty| ty == WORK_TYPE)
+                        && work
+                            .properties
+                            .get(EXTERNAL_ID_PROPERTY)
+                            .and_then(serde_json::Value::as_str)
+                            == Some(wk)
+                    {
+                        dest_work_hint = Some(member.work_id);
+                    }
+                }
+
+                let mut mapped_item = item.clone();
+                let mut hidden_count = 0usize;
+                let mut mapped_ref = false;
+                let mut committed_changes = None;
+                let mut recorded_work = None;
+                let mut recorded_art = None;
+
+                match item.state {
+                    DeletionSuppressionState::Recoverable => {
+                        let art_id = dest_artifact_id.ok_or(Error::Conflict)?;
+                        let artifact = publication_item(&tx, &space, &art_id)
+                            .await
+                            .map_err(item_error)?
+                            .ok_or(Error::Conflict)?;
+                        if !artifact.summary.types.iter().any(|ty| ty == ARTIFACT_TYPE)
+                            || artifact
+                                .properties
+                                .get(EXTERNAL_ID_PROPERTY)
+                                .and_then(serde_json::Value::as_str)
+                                != Some(item.source_member_key.as_str())
+                        {
+                            return Err(Error::Conflict);
+                        }
+                        let work = resolve_unique_parent_work(
+                            &tx,
+                            &space,
+                            &art_id,
+                            item.source_work_key.as_deref(),
+                            dest_work_hint.as_deref(),
+                        )
+                        .await?;
+
+                        let rep_edges =
+                            edges_from_in(&tx, &space, &art_id, ARTIFACT_FILE_RELATION).await?;
+                        let mut primary_binding: Option<(ItemEdge, Item)> = None;
+                        let mut extra_visible_to_hide: Vec<String> = Vec::new();
+                        for edge in rep_edges {
+                            let is_primary_variant =
+                                edge_variant_key(&edge) == item.deleted_variant_key;
+                            if is_primary_variant {
+                                let Some(file_item) = publication_item(&tx, &space, &edge.child)
+                                    .await
+                                    .map_err(item_error)?
+                                else {
+                                    continue;
+                                };
+                                let file_matches = file_item.summary.alive
+                                    && file_item.summary.kind == ItemContentKind::File
+                                    && file_item.summary.file.as_ref().is_some_and(|f| {
+                                        f.hash == item.member.file_hash
+                                            && f.size == item.member.file_size
+                                            && f.media_type == item.member.file_media_type
+                                    });
+                                if file_matches && counts_as_member(&artifact, &edge) {
+                                    if primary_binding.is_some() {
+                                        return Err(Error::Conflict);
+                                    }
+                                    primary_binding = Some((edge, file_item));
+                                    continue;
+                                }
+                            }
+                            if edge.visible && binding_matches_scope(&item.scope, &edge) {
+                                extra_visible_to_hide.push(edge.id);
+                            }
+                        }
+                        let (dest_binding, dest_file) = primary_binding.ok_or(Error::Conflict)?;
+                        let primary_to_hide =
+                            dest_binding.visible.then_some(dest_binding.id.as_str());
+                        if !dest_binding.visible && dest_binding.alive {
+                            // Edge is alive but invisible only because parent was hidden without
+                            // tagging this binding; still tag-hide the binding under `trash_id` so
+                            // `restore_member` sees `!binding.alive` and can restore cleanly.
+                            return Err(Error::Conflict);
+                        }
+                        let mutations = compute_hide_mutations(
+                            &tx,
+                            &space,
+                            &work,
+                            &artifact,
+                            primary_to_hide,
+                            &extra_visible_to_hide,
+                            &item.trash_id,
+                        )
+                        .await?;
+                        if !mutations.is_empty() {
+                            hidden_count = usize::from(primary_to_hide.is_some())
+                                + extra_visible_to_hide.len();
+                            let state = publication_state(&tx, &space).await.map_err(item_error)?;
+                            let cmd = format!("trove:suppression-replay:{}", item.trash_id);
+                            let (applied, committed) = platform
+                                .item_mutate_for_publish(
+                                    &tx,
+                                    &space,
+                                    &cmd,
+                                    &state.applied_version,
+                                    &mutations,
+                                )
+                                .await
+                                .map_err(item_error)?;
+                            if !applied.receipt.applied || !applied.receipt.durable {
+                                return Err(Error::Schema);
+                            }
+                            committed_changes = Some(committed);
+                        }
+                        mapped_item.member.work_id = work.summary.id.clone();
+                        mapped_item.member.artifact_id = artifact.summary.id.clone();
+                        mapped_item.member.binding_id = dest_binding.id;
+                        mapped_item.member.file_id = dest_file.summary.id;
+                        mapped_ref = true;
+                        if let Some(wk) = &mapped_item.source_work_key {
+                            recorded_work = Some((wk.clone(), work.summary.id));
+                        }
+                        recorded_art = Some((item.source_member_key.clone(), artifact.summary.id));
+                    }
+                    DeletionSuppressionState::Expired => {
+                        if let Some(art_id) = dest_artifact_id {
+                            let artifact = publication_item(&tx, &space, &art_id)
+                                .await
+                                .map_err(item_error)?
+                                .ok_or(Error::Conflict)?;
+                            if !artifact.summary.types.iter().any(|ty| ty == ARTIFACT_TYPE)
+                                || artifact
+                                    .properties
+                                    .get(EXTERNAL_ID_PROPERTY)
+                                    .and_then(serde_json::Value::as_str)
+                                    != Some(item.source_member_key.as_str())
+                            {
+                                return Err(Error::Conflict);
+                            }
+                            let work = resolve_unique_parent_work(
+                                &tx,
+                                &space,
+                                &art_id,
+                                item.source_work_key.as_deref(),
+                                dest_work_hint.as_deref(),
+                            )
+                            .await?;
+                            let rep_edges =
+                                edges_from_in(&tx, &space, &art_id, ARTIFACT_FILE_RELATION).await?;
+                            let mut visible_to_hide: Vec<ItemEdge> = Vec::new();
+                            for edge in rep_edges {
+                                if edge.visible && binding_matches_scope(&item.scope, &edge) {
+                                    visible_to_hide.push(edge);
+                                }
+                            }
+                            if !visible_to_hide.is_empty() {
+                                let primary_edge = visible_to_hide
+                                    .iter()
+                                    .find(|e| edge_variant_key(e) == item.deleted_variant_key)
+                                    .unwrap_or(&visible_to_hide[0])
+                                    .clone();
+                                let extra_ids: Vec<String> = visible_to_hide
+                                    .iter()
+                                    .filter(|e| e.id != primary_edge.id)
+                                    .map(|e| e.id.clone())
+                                    .collect();
+                                let mutations = compute_hide_mutations(
+                                    &tx,
+                                    &space,
+                                    &work,
+                                    &artifact,
+                                    Some(&primary_edge.id),
+                                    &extra_ids,
+                                    &item.trash_id,
+                                )
+                                .await?;
+                                if !mutations.is_empty() {
+                                    hidden_count = visible_to_hide.len();
+                                    let state =
+                                        publication_state(&tx, &space).await.map_err(item_error)?;
+                                    let cmd = format!("trove:suppression-replay:{}", item.trash_id);
+                                    let (applied, committed) = platform
+                                        .item_mutate_for_publish(
+                                            &tx,
+                                            &space,
+                                            &cmd,
+                                            &state.applied_version,
+                                            &mutations,
+                                        )
+                                        .await
+                                        .map_err(item_error)?;
+                                    if !applied.receipt.applied || !applied.receipt.durable {
+                                        return Err(Error::Schema);
+                                    }
+                                    committed_changes = Some(committed);
+                                }
+                                mapped_item.member.binding_id = primary_edge.id;
+                                mapped_item.member.file_id = primary_edge.child;
+                            }
+                            mapped_item.member.work_id = work.summary.id.clone();
+                            mapped_item.member.artifact_id = artifact.summary.id.clone();
+                            mapped_ref = true;
+                            if let Some(wk) = &mapped_item.source_work_key {
+                                recorded_work = Some((wk.clone(), work.summary.id));
+                            }
+                            recorded_art =
+                                Some((item.source_member_key.clone(), artifact.summary.id));
+                        } else if let Some(work_id) = dest_work_hint {
+                            // Destination rebuilt library has the Work (via sibling artifacts)
+                            // without re-importing this expired-deleted Artifact. Map `work_id`
+                            // to the real destination Work UUID so sibling publication reuses it.
+                            let work = publication_item(&tx, &space, &work_id)
+                                .await
+                                .map_err(item_error)?
+                                .ok_or(Error::Conflict)?;
+                            if !work.summary.types.iter().any(|ty| ty == WORK_TYPE)
+                                || item.source_work_key.as_deref().is_some_and(|wk| {
+                                    work.properties
+                                        .get(EXTERNAL_ID_PROPERTY)
+                                        .and_then(serde_json::Value::as_str)
+                                        != Some(wk)
+                                })
+                            {
+                                return Err(Error::Conflict);
+                            }
+                            mapped_item.member.work_id = work.summary.id.clone();
+                            mapped_ref = true;
+                            if let Some(wk) = &mapped_item.source_work_key {
+                                recorded_work = Some((wk.clone(), work.summary.id));
+                            }
+                        } else {
+                            // Neither the expired Artifact nor its Work exists in the rebuilt
+                            // destination library. Clear `source_work_key` so stale source
+                            // `work_id` is never dereferenced by sibling publication while
+                            // `source_member_key` / `source_variant_key` remain active forever.
+                            mapped_item.source_work_key = None;
+                        }
+                    }
+                }
+
+                let active = build_row_model(&mapped_item)?;
                 entry::Entity::insert(active)
                     .exec_without_returning(&tx)
                     .await?;
-                replayed_count += 1;
-                if item.state == DeletionSuppressionState::Recoverable {
-                    touched_recoverable_scopes
-                        .insert((item.workspace_id.clone(), item.operator.clone()));
+                if mapped_item.state == DeletionSuppressionState::Recoverable {
+                    directory::changed(&tx, &mapped_item.workspace_id, &mapped_item.operator)
+                        .await?;
                 }
+                Ok((
+                    true,
+                    hidden_count,
+                    mapped_ref,
+                    recorded_work,
+                    recorded_art,
+                    committed_changes,
+                ))
             }
-            for (workspace, operator) in touched_recoverable_scopes {
-                directory::changed(&tx, &workspace, &operator).await?;
+            .await;
+
+            let (replayed, hidden, mapped_ref, recorded_work, recorded_art, committed) =
+                store::finish(tx, step_result).await?;
+            if let Some(committed) = committed {
+                platform.publish_committed_items(&space, committed);
             }
-            Ok(SuppressionReplayReport {
-                workspace_id: export.workspace_id.clone(),
-                replayed_count,
-                already_present_count,
-            })
+            if replayed {
+                replayed_count += 1;
+                hidden_bindings_count += hidden;
+                if mapped_ref {
+                    mapped_references_count += 1;
+                }
+            } else {
+                already_present_count += 1;
+            }
+            if let Some((wk, work_id)) = recorded_work {
+                mapped_works.insert(wk, work_id);
+            }
+            if let Some((mk, art_id)) = recorded_art {
+                mapped_artifacts.insert(mk, art_id);
+            }
         }
-        .await;
-        let report = store::finish(tx, result).await?;
-        if report.replayed_count > 0 {
+
+        if replayed_count > 0 {
             self.notify_storage_changed().await?;
         }
-        Ok(report)
+        Ok(SuppressionReplayReport {
+            workspace_id: export.workspace_id.clone(),
+            replayed_count,
+            already_present_count,
+            hidden_bindings_count,
+            mapped_references_count,
+        })
     }
 
-    /// Fail-closed verification that 100% of active deletion suppressions in `expected`
-    /// are durably stored with exact metadata AND actively enforced by live exclusion probes.
+    /// Fail-closed verification that 100% of active deletion suppressions in `expected`:
+    /// (a) exist with valid canonical suppression metadata AND resolvable destination
+    ///     catalog graph references (for restore and sibling publication — never stale
+    ///     unmapped source UUIDs),
+    /// (b) pass live exclusion probes, AND
+    /// (c) have ZERO matching suppressed variants still live/visible in the destination
+    ///     catalog graph.
     pub async fn verify_deletion_suppressions(
         &self,
         expected: &DeletionSuppressionExport,
     ) -> Result<SuppressionVerificationReport> {
         expected.validate()?;
+        let library = self.library(&expected.workspace_id)?;
+        let catalog = library.catalog();
+        let space = library.space();
         let mut mismatches = Vec::new();
         let mut verified_count = 0usize;
         let expected_ids: BTreeSet<&str> = expected
@@ -666,10 +1315,102 @@ impl ManagementStore {
                 }
             };
             let before_len = mismatches.len();
-            compare_suppressions(exp, &actual, &mut mismatches);
-            if mismatches.len() != before_len {
-                continue;
+            compare_canonical_suppressions(exp, &actual, &mut mismatches);
+
+            // Check live catalog lookups for destination Work & Artifact before reading storage.
+            let member_ext = parse_external_id_key(&exp.source_member_key)?;
+            let live_artifacts = catalog
+                .lookup(
+                    Some(ARTIFACT_TYPE.into()),
+                    member_ext.clone(),
+                    String::new(),
+                    16,
+                )
+                .await
+                .map_err(catalog_error)?;
+            let live_work_id = if let Some(wk) = exp.source_work_key.as_deref() {
+                let work_ext = parse_external_id_key(wk)?;
+                let live_works = catalog
+                    .lookup(Some(WORK_TYPE.into()), work_ext, String::new(), 2)
+                    .await
+                    .map_err(catalog_error)?;
+                if live_works.entries.len() > 1 {
+                    mismatches.push(SuppressionMismatch::UnresolvedGraphReference {
+                        trash_id: exp.trash_id.clone(),
+                        reason: "ambiguous live destination works for source_work_key".into(),
+                    });
+                    None
+                } else {
+                    live_works.entries.first().map(|e| e.item.id.clone())
+                }
+            } else {
+                None
+            };
+
+            // (a) Verify destination graph references resolve cleanly (no stale source UUIDs)
+            // and (b) verify ZERO suppressed variants remain live/visible in the destination graph.
+            struct VerificationGraphCheck {
+                ref_verdict: std::result::Result<(), String>,
+                live_violations: Vec<(String, String, String)>,
             }
+            let tx = self.begin().await?;
+            let graph_check: Result<VerificationGraphCheck> = async {
+                let ref_verdict = verify_row_graph_references_in(
+                    &tx,
+                    &space,
+                    exp,
+                    &actual,
+                    live_work_id.as_deref(),
+                )
+                .await;
+                let mut checked_artifacts: BTreeSet<String> = live_artifacts
+                    .entries
+                    .into_iter()
+                    .map(|entry| entry.item.id)
+                    .collect();
+                if publication_item(&tx, &space, &actual.member.artifact_id)
+                    .await
+                    .map_err(item_error)?
+                    .is_some()
+                {
+                    checked_artifacts.insert(actual.member.artifact_id.clone());
+                }
+                let mut live_violations = Vec::new();
+                for artifact_id in checked_artifacts {
+                    for (binding_id, variant_key) in
+                        find_live_suppressed_bindings_in(&tx, &space, &artifact_id, &exp.scope)
+                            .await?
+                    {
+                        live_violations.push((artifact_id.clone(), binding_id, variant_key));
+                    }
+                }
+                Ok(VerificationGraphCheck {
+                    ref_verdict,
+                    live_violations,
+                })
+            }
+            .await;
+            let VerificationGraphCheck {
+                ref_verdict,
+                live_violations,
+            } = store::finish(tx, graph_check).await?;
+            if let Err(reason) = ref_verdict {
+                mismatches.push(SuppressionMismatch::UnresolvedGraphReference {
+                    trash_id: exp.trash_id.clone(),
+                    reason,
+                });
+            }
+            for (artifact_id, binding_id, variant_key) in live_violations {
+                mismatches.push(SuppressionMismatch::LiveSuppressedVisibility {
+                    trash_id: exp.trash_id.clone(),
+                    source_member_key: exp.source_member_key.clone(),
+                    artifact_id,
+                    binding_id,
+                    variant_key,
+                });
+            }
+
+            // (c) Verify live exclusion probes enforce this suppression.
             let probe_ok = match &exp.scope {
                 SuppressionScope::WholeMember => {
                     Self::recently_deleted_excludes_publication_in_transaction(
@@ -702,9 +1443,11 @@ impl ManagementStore {
                     source_member_key: exp.source_member_key.clone(),
                     scope: exp.scope.clone(),
                 });
-                continue;
             }
-            verified_count += 1;
+
+            if mismatches.len() == before_len {
+                verified_count += 1;
+            }
         }
 
         let active_rows = entry::Entity::find()
@@ -730,7 +1473,161 @@ impl ManagementStore {
     }
 }
 
-fn compare_suppressions(
+async fn find_live_suppressed_bindings_in(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    artifact_id: &str,
+    scope: &SuppressionScope,
+) -> Result<Vec<(String, String)>> {
+    let mut violations = Vec::new();
+    for edge in edges_from_in(tx, space, artifact_id, ARTIFACT_FILE_RELATION).await? {
+        if edge.visible && binding_matches_scope(scope, &edge) {
+            violations.push((edge.id.clone(), edge_variant_key(&edge).to_owned()));
+        }
+    }
+    Ok(violations)
+}
+
+async fn verify_row_graph_references_in(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    expected: &ActiveDeletionSuppression,
+    actual: &ActiveDeletionSuppression,
+    live_work_id: Option<&str>,
+) -> std::result::Result<(), String> {
+    match expected.state {
+        DeletionSuppressionState::Recoverable => {
+            let work = publication_item(tx, space, &actual.member.work_id)
+                .await
+                .map_err(|e| format!("failed to read destination work: {e:?}"))?
+                .ok_or_else(|| {
+                    format!(
+                        "recoverable work_id '{}' does not exist in destination graph",
+                        actual.member.work_id
+                    )
+                })?;
+            if !work.summary.types.iter().any(|ty| ty == WORK_TYPE) {
+                return Err("destination work_id is not a trove:work item".into());
+            }
+            if let Some(wk) = expected.source_work_key.as_deref()
+                && work
+                    .properties
+                    .get(EXTERNAL_ID_PROPERTY)
+                    .and_then(serde_json::Value::as_str)
+                    != Some(wk)
+            {
+                return Err(
+                    "destination work_id external_id does not match source_work_key".into(),
+                );
+            }
+            let artifact = publication_item(tx, space, &actual.member.artifact_id)
+                .await
+                .map_err(|e| format!("failed to read destination artifact: {e:?}"))?
+                .ok_or_else(|| {
+                    format!(
+                        "recoverable artifact_id '{}' does not exist in destination graph",
+                        actual.member.artifact_id
+                    )
+                })?;
+            if !artifact.summary.types.iter().any(|ty| ty == ARTIFACT_TYPE)
+                || artifact
+                    .properties
+                    .get(EXTERNAL_ID_PROPERTY)
+                    .and_then(serde_json::Value::as_str)
+                    != Some(expected.source_member_key.as_str())
+            {
+                return Err(
+                    "destination artifact_id does not match canonical source_member_key".into(),
+                );
+            }
+            let file_item = publication_item(tx, space, &actual.member.file_id)
+                .await
+                .map_err(|e| format!("failed to read destination file: {e:?}"))?
+                .ok_or_else(|| {
+                    format!(
+                        "recoverable file_id '{}' does not exist in destination graph",
+                        actual.member.file_id
+                    )
+                })?;
+            let file_matches = file_item.summary.alive
+                && file_item.summary.kind == ItemContentKind::File
+                && file_item.summary.file.as_ref().is_some_and(|f| {
+                    f.hash == expected.member.file_hash
+                        && f.size == expected.member.file_size
+                        && f.media_type == expected.member.file_media_type
+                });
+            if !file_matches {
+                return Err(
+                    "destination file_id is not a live File matching exported hash/size/media_type"
+                        .into(),
+                );
+            }
+            let binding = publication_edge(tx, space, &actual.member.binding_id)
+                .await
+                .map_err(|e| format!("failed to read destination binding: {e:?}"))?
+                .ok_or_else(|| {
+                    format!(
+                        "recoverable binding_id '{}' does not exist in destination graph",
+                        actual.member.binding_id
+                    )
+                })?;
+            if binding.relation != ARTIFACT_FILE_RELATION
+                || binding.parent != actual.member.artifact_id
+                || binding.child != actual.member.file_id
+                || binding.alive
+                || edge_variant_key(&binding) != expected.deleted_variant_key
+                || !counts_as_member(&artifact, &binding)
+            {
+                return Err(
+                    "destination binding_id is not a hidden representation matching this suppression"
+                        .into(),
+                );
+            }
+            let owns = edges_from_in(tx, space, &actual.member.work_id, WORK_ARTIFACT_RELATION)
+                .await
+                .map_err(|e| format!("failed to read work->artifact edges: {e:?}"))?
+                .iter()
+                .any(|edge| edge.alive && edge.child == actual.member.artifact_id);
+            if !owns {
+                return Err("destination work_id does not own destination artifact_id".into());
+            }
+            Ok(())
+        }
+        DeletionSuppressionState::Expired => {
+            if let Some(wk) = actual.source_work_key.as_deref() {
+                let work = publication_item(tx, space, &actual.member.work_id)
+                    .await
+                    .map_err(|e| format!("failed to read destination work: {e:?}"))?
+                    .ok_or_else(|| {
+                        format!(
+                            "expired suppression retains source_work_key but work_id '{}' does not exist in destination graph",
+                            actual.member.work_id
+                        )
+                    })?;
+                if !work.summary.types.iter().any(|ty| ty == WORK_TYPE)
+                    || work
+                        .properties
+                        .get(EXTERNAL_ID_PROPERTY)
+                        .and_then(serde_json::Value::as_str)
+                        != Some(wk)
+                {
+                    return Err(
+                        "expired suppression work_id does not match destination source_work_key"
+                            .into(),
+                    );
+                }
+            } else if expected.source_work_key.is_some() && live_work_id.is_some() {
+                return Err(
+                    "expired suppression cleared source_work_key even though a live destination Work exists"
+                        .into(),
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn compare_canonical_suppressions(
     exp: &ActiveDeletionSuppression,
     act: &ActiveDeletionSuppression,
     mismatches: &mut Vec<SuppressionMismatch>,
@@ -792,15 +1689,27 @@ fn compare_suppressions(
         exp.deleted_variant_key.clone(),
         act.deleted_variant_key.clone(),
     );
+    if exp.state == DeletionSuppressionState::Recoverable || act.source_work_key.is_some() {
+        check(
+            "source_work_key",
+            format!("{:?}", exp.source_work_key),
+            format!("{:?}", act.source_work_key),
+        );
+    }
     check(
-        "source_work_key",
-        format!("{:?}", exp.source_work_key),
-        format!("{:?}", act.source_work_key),
+        "member.file_hash",
+        exp.member.file_hash.clone(),
+        act.member.file_hash.clone(),
     );
     check(
-        "member",
-        format!("{:?}", exp.member),
-        format!("{:?}", act.member),
+        "member.file_size",
+        exp.member.file_size.to_string(),
+        act.member.file_size.to_string(),
+    );
+    check(
+        "member.file_media_type",
+        exp.member.file_media_type.clone(),
+        act.member.file_media_type.clone(),
     );
     check(
         "origin",
@@ -1024,7 +1933,15 @@ mod tests {
             .delete_member(
                 &src_platform,
                 &scope,
-                trash_request(workspace, w1, a1, b1, f1, file1, "1080.jpg"),
+                trash_request(
+                    workspace,
+                    w1.clone(),
+                    a1.clone(),
+                    b1.clone(),
+                    f1.clone(),
+                    file1,
+                    "1080.jpg",
+                ),
                 || Ok(t0),
             )
             .await
@@ -1089,7 +2006,15 @@ mod tests {
             .delete_member(
                 &src_platform,
                 &scope,
-                trash_request(workspace, w3, a3, b3, f3, file3, "local.jpg"),
+                trash_request(
+                    workspace,
+                    w3.clone(),
+                    a3.clone(),
+                    b3.clone(),
+                    f3.clone(),
+                    file3,
+                    "local.jpg",
+                ),
                 || Ok(t0 + 100),
             )
             .await
@@ -1177,17 +2102,98 @@ mod tests {
         tampered.entries[0].expires_at_ms += 1;
         assert!(matches!(tampered.validate(), Err(Error::Invalid(_))));
 
-        // Replay onto a fresh candidate store -> verify 100% cutover-safe, then test idempotency.
-        let (dst_owner, _dst_platform, dst_store) = open_store(dir.path(), "candidate.db").await;
+        // Replaying Recoverable entries into an empty destination library MUST fail closed
+        // because destination catalog graph references cannot be mapped.
+        let (dst_owner, dst_platform, dst_store) = open_store(dir.path(), "candidate.db").await;
+        let dst_lib = Library::local(dst_owner.clone(), workspace);
+        dst_lib.catalog().initialize().await.unwrap();
+        assert!(matches!(
+            dst_store
+                .replay_deletion_suppressions(&dst_platform, &decoded)
+                .await,
+            Err(Error::Conflict)
+        ));
+
+        // Rebuild destination library exposing the recoverable members under BRAND-NEW UUIDs
+        // (leaving the expired SingleFileTarget un-imported in candidate.db).
+        let (dst_w1_orig, dst_a1_orig, _, _, _) = create_and_project_file(
+            dir.path(),
+            &files,
+            &dst_lib,
+            "trove.alpha",
+            b"plat-orig",
+            "orig.jpg",
+            &plat_v1,
+        )
+        .await;
+        let (dst_w1, dst_a1, dst_b1, dst_f1, _) = create_and_project_file(
+            dir.path(),
+            &files,
+            &dst_lib,
+            "trove.alpha",
+            b"plat-1080",
+            "1080.jpg",
+            &plat_v2,
+        )
+        .await;
+        assert_eq!(dst_w1, dst_w1_orig);
+        assert_eq!(dst_a1, dst_a1_orig);
+        assert_ne!(dst_w1, w1);
+        assert_ne!(dst_a1, a1);
+        assert_ne!(dst_b1, b1);
+        assert_ne!(dst_f1, f1);
+        let (dst_w3, dst_a3, dst_b3, dst_f3, _) = create_and_project_file(
+            dir.path(),
+            &files,
+            &dst_lib,
+            "weft.local-import",
+            b"local-bytes",
+            "local.jpg",
+            &local_meta,
+        )
+        .await;
+        assert_ne!(dst_w3, w3);
+        assert_ne!(dst_a3, a3);
+        assert_ne!(dst_b3, b3);
+        assert_ne!(dst_f3, f3);
+
+        // Replay onto the rebuilt candidate store -> maps to destination UUIDs, hides live
+        // exposed suppressed bindings, and verifies 100% cutover-safe!
         let report = dst_store
-            .replay_deletion_suppressions(&decoded)
+            .replay_deletion_suppressions(&dst_platform, &decoded)
             .await
             .unwrap();
         assert_eq!(report.replayed_count, 3);
         assert_eq!(report.already_present_count, 0);
+        assert_eq!(report.hidden_bindings_count, 2);
+        assert_eq!(report.mapped_references_count, 2);
+
+        // Live visibility check: suppressed "1080p" & local member are hidden while sibling "original" stays live.
+        let dst_plat_reps = dst_lib
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: dst_a1.clone(),
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                8,
+            )
+            .await
+            .unwrap();
+        assert_eq!(dst_plat_reps.entries.len(), 1);
+        assert_eq!(
+            dst_plat_reps.entries[0].edge.as_ref().unwrap().properties["trove:variant_key"],
+            "original"
+        );
+        assert!(!dst_lib.get(dst_a3.clone()).await.unwrap().summary.alive);
+        assert!(!dst_lib.get(dst_w3.clone()).await.unwrap().summary.alive);
 
         let replay_again = dst_store
-            .replay_deletion_suppressions(&decoded)
+            .replay_deletion_suppressions(&dst_platform, &decoded)
             .await
             .unwrap();
         assert_eq!(replay_again.replayed_count, 0);
@@ -1197,7 +2203,10 @@ mod tests {
             .verify_deletion_suppressions(&decoded)
             .await
             .unwrap();
-        assert!(verdict.is_cutover_safe());
+        assert!(
+            verdict.is_cutover_safe(),
+            "unexpected mismatches: {verdict:?}"
+        );
         assert_eq!(verdict.verified_count, 3);
         assert!(verdict.extra_active_trash_ids.is_empty());
         verdict.require_cutover_safe().unwrap();
@@ -1276,7 +2285,9 @@ mod tests {
         assert_eq!(incomplete.unmapped_entries.len(), 1);
         assert_eq!(incomplete.unmapped_entries[0].trash_id, unmapped_trash_id);
         assert!(matches!(
-            dst_store.replay_deletion_suppressions(&incomplete).await,
+            dst_store
+                .replay_deletion_suppressions(&dst_platform, &incomplete)
+                .await,
             Err(Error::Conflict)
         ));
         let blocked_verdict = dst_store
@@ -1289,7 +2300,223 @@ mod tests {
             Err(Error::Conflict)
         ));
 
-        drop((src_lib, src_store, dst_store));
+        drop((src_lib, dst_lib, src_store, dst_store));
+        files.close().await.unwrap();
+        src_owner.close().await.unwrap();
+        dst_owner.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn suppression_replay_maps_new_uuids_hides_live_exposure_and_verify_blocks_stale_or_live()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = "rebuild-remap-ws";
+        let scope = TrashScope::library_owner(workspace).unwrap();
+        let files = ManagedFiles::new(FileStore::open(dir.path().join("cas")).unwrap());
+        let (src_owner, src_platform, src_store) = open_store(dir.path(), "src-remap.db").await;
+        let src_lib = Library::local(src_owner.clone(), workspace);
+        src_lib.catalog().initialize().await.unwrap();
+
+        let p1_meta = PublicationMetadata::parse(
+            &serde_json::to_vec(&serde_json::json!({
+                "work": { "external_id": { "namespace": "trove.alpha", "value": "work:remap" }, "title": "Remapped Work" },
+                "media": { "external_id": { "namespace": "trove.alpha", "value": "m:p1" }, "name": "p1.jpg", "kind": "image", "variant_key": "4k" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (src_w, src_a, src_b, src_f, file1) = create_and_project_file(
+            dir.path(),
+            &files,
+            &src_lib,
+            "trove.alpha",
+            b"remap-4k-bytes",
+            "p1.jpg",
+            &p1_meta,
+        )
+        .await;
+        let t0 = 1_780_600_000_000i64;
+        let trash_receipt = src_store
+            .delete_member(
+                &src_platform,
+                &scope,
+                trash_request(
+                    workspace,
+                    src_w,
+                    src_a,
+                    src_b,
+                    src_f,
+                    file1.clone(),
+                    "p1.jpg",
+                ),
+                || Ok(t0),
+            )
+            .await
+            .unwrap();
+        let export = src_store
+            .export_active_deletion_suppressions(workspace)
+            .await
+            .unwrap();
+        assert_eq!(export.entries.len(), 1);
+
+        // Destination rebuilt library exposes the SAME suppressed member under BRAND-NEW UUIDs!
+        let (dst_owner, dst_platform, dst_store) = open_store(dir.path(), "dst-remap.db").await;
+        let dst_lib = Library::local(dst_owner.clone(), workspace);
+        dst_lib.catalog().initialize().await.unwrap();
+        let (dst_w, dst_a, dst_b, dst_f, _) = create_and_project_file(
+            dir.path(),
+            &files,
+            &dst_lib,
+            "trove.alpha",
+            b"remap-4k-bytes",
+            "p1.jpg",
+            &p1_meta,
+        )
+        .await;
+
+        // 1. If a stale unmapped row (old source UUIDs) is inserted without hiding the live
+        //    destination binding, `verify_deletion_suppressions` MUST report BOTH
+        //    `UnresolvedGraphReference` AND `LiveSuppressedVisibility`!
+        let stale_model = build_row_model(&export.entries[0]).unwrap();
+        entry::Entity::insert(stale_model)
+            .exec_without_returning(&dst_store.connection)
+            .await
+            .unwrap();
+        let stale_verdict = dst_store
+            .verify_deletion_suppressions(&export)
+            .await
+            .unwrap();
+        assert!(!stale_verdict.is_cutover_safe());
+        assert!(
+            stale_verdict
+                .mismatches
+                .iter()
+                .any(|m| matches!(m, SuppressionMismatch::UnresolvedGraphReference { .. }))
+        );
+        assert!(stale_verdict.mismatches.iter().any(|m| matches!(
+            m,
+            SuppressionMismatch::LiveSuppressedVisibility {
+                artifact_id,
+                binding_id,
+                variant_key,
+                ..
+            } if artifact_id == &dst_a && binding_id == &dst_b && variant_key == "4k"
+        )));
+
+        // Remove the raw stale row and perform real destination-aware replay.
+        entry::Entity::delete_by_id(export.entries[0].trash_id.clone())
+            .exec(&dst_store.connection)
+            .await
+            .unwrap();
+        let replay = dst_store
+            .replay_deletion_suppressions(&dst_platform, &export)
+            .await
+            .unwrap();
+        assert_eq!(replay.replayed_count, 1);
+        assert_eq!(replay.hidden_bindings_count, 1);
+        assert_eq!(replay.mapped_references_count, 1);
+
+        // 2. Destination references now resolve to dst_w/dst_a/dst_b/dst_f and live visibility is suppressed!
+        assert!(!dst_lib.get(dst_a.clone()).await.unwrap().summary.alive);
+        assert!(!dst_lib.get(dst_w.clone()).await.unwrap().summary.alive);
+        let stored_row = entry::Entity::find_by_id(export.entries[0].trash_id.clone())
+            .one(&dst_store.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        let stored_member = decode_entry(&stored_row)
+            .unwrap()
+            .member
+            .into_option()
+            .unwrap();
+        assert_eq!(stored_member.work_id, dst_w);
+        assert_eq!(stored_member.artifact_id, dst_a);
+        assert_eq!(stored_member.binding_id, dst_b);
+        assert_eq!(stored_member.file_id, dst_f);
+
+        let clean_verdict = dst_store
+            .verify_deletion_suppressions(&export)
+            .await
+            .unwrap();
+        assert!(
+            clean_verdict.is_cutover_safe(),
+            "expected cutover-safe after destination replay, got {clean_verdict:?}"
+        );
+
+        // 3. Sibling publication (`m:p2`) on the SAME Work succeeds cleanly via `project_subscribed_member`,
+        //    reusing destination `dst_w` without crashing with NotFound, while keeping `dst_a` hidden!
+        let p2_meta = PublicationMetadata::parse(
+            &serde_json::to_vec(&serde_json::json!({
+                "work": { "external_id": { "namespace": "trove.alpha", "value": "work:remap" }, "title": "Remapped Work" },
+                "media": { "external_id": { "namespace": "trove.alpha", "value": "m:p2" }, "name": "p2.jpg", "kind": "image" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let p2_path = dir.path().join("p2.jpg");
+        std::fs::write(&p2_path, b"sibling-p2-bytes").unwrap();
+        let p2_man = files.import_file(&p2_path).await.unwrap();
+        let p2_file = ItemFile {
+            hash: p2_man.hash,
+            size: p2_man.size,
+            media_type: "image/jpeg".into(),
+        };
+        let p2_file_id = dst_lib
+            .apply(
+                id(),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: "f".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![],
+                    title: "p2.jpg".into(),
+                    properties: Default::default(),
+                    file: Some(p2_file.clone()),
+                }],
+            )
+            .await
+            .unwrap()
+            .created_items["f"]
+            .clone();
+        dst_store
+            .project_subscribed_member(
+                &dst_platform,
+                &dst_lib,
+                "trove.alpha",
+                PublishedFile {
+                    item_id: &p2_file_id,
+                    file: Some(&p2_file),
+                    first_published_at_ms: Some(t0 + 1_000),
+                    ..Default::default()
+                },
+                &p2_meta,
+                "original",
+                None,
+            )
+            .await
+            .unwrap();
+        let works_for_p2 = dst_lib.catalog().works_for_file(&p2_file_id).await.unwrap();
+        assert_eq!(works_for_p2.len(), 1);
+        assert_eq!(works_for_p2[0].summary.id, dst_w);
+        assert!(!dst_lib.get(dst_a.clone()).await.unwrap().summary.alive);
+
+        // 4. `restore_member` works directly against the mapped destination UUIDs!
+        dst_store
+            .restore_member(
+                &dst_platform,
+                &scope,
+                crate::api::RestoreMemberRequest {
+                    command_id: id(),
+                    key: trash_receipt.key,
+                    ..Default::default()
+                },
+                || Ok(t0 + 2_000),
+            )
+            .await
+            .unwrap();
+        assert!(dst_lib.get(dst_a).await.unwrap().summary.alive);
+
+        drop((src_lib, dst_lib, src_store, dst_store));
         files.close().await.unwrap();
         src_owner.close().await.unwrap();
         dst_owner.close().await.unwrap();

@@ -78,8 +78,10 @@ pub use store::ManagementStore;
 pub use store::records::{
     ActiveRunCredentialProof, AutoCancelState, AutoCancelTermsSummary, InventoryAssociationMeta,
     InventoryAssociationOwnership, InventoryAutoCancelReservation, KIND_INVENTORY_ASSOCIATION_META,
-    KIND_INVENTORY_AUTO_CANCEL, KIND_SUBSCRIPTION_RUNTIME_EXT, LastRunExecutionProof,
-    PendingFilterRebind, SubscriptionRuntimeExt,
+    KIND_INVENTORY_AUTO_CANCEL, KIND_LOCAL_MEMBER_IDENTITY,
+    KIND_SUBSCRIPTION_PROJECTION_QUARANTINE, KIND_SUBSCRIPTION_RUNTIME_EXT, LastRunExecutionProof,
+    PendingFilterRebind, PersistedLocalMember, QuarantinedTarget, SubscriptionProjectionQuarantine,
+    SubscriptionRuntimeExt,
 };
 #[cfg(unix)]
 pub use store::subscriptions::{PullSubscriptionAssignment, SubscriptionDigestRow};
