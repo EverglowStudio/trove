@@ -209,6 +209,27 @@ fn copy_file_private_0600(src_path: &Path, dest_path: &Path) -> Result<(), BoxEr
     if dest_path.exists() {
         fs::remove_file(dest_path)?;
     }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt as MacMetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let can_clone = fs::symlink_metadata(src_path)
+            .is_ok_and(|meta| meta.is_file() && meta.st_flags() == 0);
+        if can_clone
+            && let Ok(status) = Command::new("/bin/cp")
+                .arg("-c")
+                .arg("--")
+                .arg(src_path)
+                .arg(dest_path)
+                .status()
+            && status.success()
+            && fs::set_permissions(dest_path, fs::Permissions::from_mode(0o600)).is_ok()
+        {
+            return Ok(());
+        }
+        let _ = fs::remove_file(dest_path);
+    }
     let mut src = File::open(src_path)?;
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -243,7 +264,6 @@ fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Remove a SQLite database file and its `-wal` / `-shm` sidecars if present.
-#[cfg(any(target_os = "macos", test))]
 pub fn remove_sqlite_and_sidecars(db_path: &Path) -> Result<(), BoxError> {
     for suffix in ["", "-wal", "-shm"] {
         let p = sidecar_path(db_path, suffix);

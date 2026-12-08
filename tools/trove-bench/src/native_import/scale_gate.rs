@@ -24,7 +24,7 @@ use super::{
     },
     snapshot::{
         BaselineSnapshot, BaselineWorkspace, create_private_tempdir, open_sqlite_readonly,
-        prepare_private_cas_copy, sea_select_to_rusqlite,
+        prepare_private_cas_copy, remove_sqlite_and_sidecars, sea_select_to_rusqlite,
     },
     views::{
         date_type_program, imported_file_program, native_program, objects_program, rated_program,
@@ -2813,6 +2813,8 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
     drop(namespace);
     scratch_store.close().await?;
     owner.close().await?;
+    progress.set_wal_watch_db(None);
+    let _ = remove_sqlite_and_sidecars(&catalog_db);
 
     // Metric 2: Specified wide flat directory cold first-page (`limit=128`) on a fresh baseline copy.
     // Auto-detects `date-type/2026-11-07/video` when present, falling back to widest flat dir while
@@ -2867,6 +2869,8 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
         ))
         .await?;
         progress.sample_resources();
+        progress.set_wal_watch_db(None);
+        let _ = remove_sqlite_and_sidecars(&cold_db);
         let ms = report.cold_first_page_ms;
         let total_entries = report
             .directory_entry_count
@@ -2981,6 +2985,8 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
             ))
             .await?;
             progress.sample_resources();
+            progress.set_wal_watch_db(None);
+            let _ = remove_sqlite_and_sidecars(&cold_db);
             worst_ms = worst_ms.max(report.cold_first_page_ms);
             details.push(format!(
                 "{}={:.2}ms (first_page={}, total={})",
@@ -3058,6 +3064,9 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
     Box::pin(bootstrap.close()).await?;
     let live_db_path = host_root.join("library.sqlite");
     baseline.derive_copy_to(&live_db_path)?;
+    let baseline_workspace = baseline.workspace.clone();
+    let baseline_snapshot_ms = baseline.meta.snapshot_ms;
+    drop(baseline);
     progress.set_wal_watch_db(Some(live_db_path.clone()));
     {
         use weft_storage::sea_orm::TransactionTrait;
@@ -3654,8 +3663,8 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
     let total_ms = elapsed_ms(total_start);
     let verdict = evaluate_gate_verdict(
         run_id,
-        &baseline.workspace,
-        baseline.meta.snapshot_ms,
+        &baseline_workspace,
+        baseline_snapshot_ms,
         views_covered,
         view_reports,
         observed_live_refresh_scopes,
