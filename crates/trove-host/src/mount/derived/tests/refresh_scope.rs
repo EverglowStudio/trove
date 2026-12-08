@@ -1330,3 +1330,415 @@ async fn imported_file_location_tree_skips_non_local_batches_including_multi_com
     drop(ns);
     owner.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn objects_view_localizes_representation_edges_and_matches_full_rebuild() {
+    use trove_core::library::{
+        ItemEdgePredicate,
+        catalog::{
+            ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, FILE_TYPE, WORK_ARTIFACT_RELATION, WORK_TYPE,
+            facts::RATING100,
+        },
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let owner = Owner::open(&format!(
+        "sqlite:{}",
+        dir.path().join("objects-refresh.db").display()
+    ))
+    .await
+    .unwrap();
+    let lib = Library::local(owner.clone(), "objects-refresh");
+    // Install an open property index without restricting `trove:representation`
+    // target types so this test covers both untyped online `File` items (`types = []`)
+    // and `trove:file`-typed items.
+    let mut open_schema = SchemaSet::new("fixture:objects:refresh:v1");
+    open_schema.property(
+        trove_core::library::catalog::facts::TimeField::Published.property(),
+        ItemSchemaValueType::Integer,
+        ItemSchemaCardinality::One,
+        true,
+    );
+    open_schema.property(
+        trove_core::library::catalog::facts::TimeField::Published.civil_property(),
+        ItemSchemaValueType::Integer,
+        ItemSchemaCardinality::One,
+        true,
+    );
+    open_schema.property(
+        RATING100,
+        ItemSchemaValueType::Integer,
+        ItemSchemaCardinality::One,
+        true,
+    );
+    apply(&lib, open_schema.mutations().unwrap()).await;
+
+    let file_item =
+        |temp: &str, types: &[&str], hex_prefix: &str, size: u64| ItemMutation::Create {
+            temp_id: temp.into(),
+            title: format!("{temp}.bin"),
+            kind: ItemContentKind::File,
+            types: types.iter().map(|t| (*t).into()).collect(),
+            properties: Default::default(),
+            file: Some(ItemFile {
+                hash: format!("{hex_prefix:0<64}"),
+                size,
+                media_type: "application/octet-stream".into(),
+            }),
+        };
+
+    // Seed one `trove:file`-typed file linked via representation and one standalone `trove:file`.
+    let seeded = apply(
+        &lib,
+        vec![
+            item("seed_work", &[WORK_TYPE]),
+            item("seed_art", &[ARTIFACT_TYPE]),
+            file_item("typed_linked_file", &[FILE_TYPE], "aa01", 100),
+            file_item("typed_only_file", &[FILE_TYPE], "aa02", 200),
+            link("seed_work", "seed_art", WORK_ARTIFACT_RELATION),
+            ItemMutation::Link {
+                temp_id: "typed_rep_edge".into(),
+                parent: ItemRef::Temp("seed_art".into()),
+                child: ItemRef::Temp("typed_linked_file".into()),
+                relation: ARTIFACT_FILE_RELATION.into(),
+                types: vec![],
+                name: String::new(),
+                order: ItemOrderTarget::End,
+                properties: Default::default(),
+            },
+        ],
+    )
+    .await;
+    let typed_rep_edge_id = lib
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Children {
+                    parent: seeded["seed_art"].clone(),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                },
+                predicate: ItemPredicate::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            4,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .edge
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+
+    let query = QueryRef {
+        id: "trove:objects:files".into(),
+        version: 1,
+    };
+    let objects_predicate = ItemPredicate::Or {
+        predicates: vec![
+            ItemPredicate::from(ItemFilter {
+                types: vec![FILE_TYPE.into()],
+                properties: Vec::new(),
+            }),
+            ItemPredicate::Exists {
+                relation: ARTIFACT_FILE_RELATION.into(),
+                direction: ItemRelationDirection::Incoming,
+                edge_predicate: ItemEdgePredicate::default(),
+                target_predicate: Box::new(ItemPredicate::default()),
+            },
+        ],
+    };
+    let registry = QueryRegistry::new(vec![QuerySpec {
+        identity: query.clone(),
+        scope: ItemQueryScope::All,
+        predicate: objects_predicate.into(),
+        result_unit: ResultUnit::Work,
+    }])
+    .unwrap();
+    let def = ViewDefinition {
+        identity: ViewRef {
+            id: "trove:objects".into(),
+            version: 1,
+        },
+        query,
+        unit: DateUnitSelector::Identity,
+        dates: DatePolicy {
+            fields: vec![presets::field(
+                trove_core::library::catalog::facts::TimeField::Published,
+                DateSourceSelector::Unit,
+            )],
+            reduce: DateSourceReduce::Earliest,
+            group_tz: DateTimeZone::Fixed { seconds: 0 },
+        },
+        minimum_date: None,
+        order: vec![],
+        providers: vec![],
+        tree: Node {
+            id: "objects:root".into(),
+            operation: Operation::Members {
+                name: name(NameToken::FileHash),
+                open: MemberOpen::File,
+            },
+        },
+    };
+    async fn materialize_expected(
+        lib: &Library,
+        registry: &QueryRegistry,
+        def: &ViewDefinition,
+    ) -> Vec<String> {
+        let views = Views::new(lib, registry.clone(), vec![def.clone()]).unwrap();
+        let plan = views.open(&def.identity).await.unwrap();
+        let entries = views
+            .materialize_directory(&def.identity, &plan.root, &plan.generation, 1024)
+            .await
+            .unwrap();
+        entries.into_iter().map(|entry| entry.name).collect()
+    }
+    async fn list_via_namespace(ns: &Namespace, b: &DerivedBinding) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut after = String::new();
+        loop {
+            let page = ns.page(b, &b.plan.root, &after, 32).await.unwrap();
+            names.extend(page.entries.into_iter().map(|entry| entry.name));
+            if !page.has_more {
+                break;
+            }
+            after = page.through;
+        }
+        names
+    }
+
+    let plan = Views::new(&lib, registry.clone(), vec![def.clone()])
+        .unwrap()
+        .open(&def.identity)
+        .await
+        .unwrap();
+    assert!(plan.objects_view_spec(&plan.root).is_some());
+    let ns = Namespace::new(owner.clone());
+    let initial_input = input(&lib).await;
+    let prepared = ns
+        .prepare(&saved_plan(&plan, &plan.root).unwrap(), &initial_input)
+        .await
+        .unwrap();
+    let mut binding = DerivedBinding {
+        input: initial_input,
+        plan: prepared,
+        generation_id: uuid::Uuid::now_v7().to_string(),
+    };
+    assert_eq!(
+        list_via_namespace(&ns, &binding).await,
+        materialize_expected(&lib, &registry, &def).await
+    );
+
+    // 1. Regular online publish adding `Work -> Artifact -> representation -> untyped File`
+    // MUST return Partial (NOT Full!) and match full rebuild 100%.
+    let online = apply(
+        &lib,
+        vec![
+            item("online_work", &[WORK_TYPE]),
+            item("online_art_1", &[ARTIFACT_TYPE]),
+            file_item("online_untyped_file", &[], "bb01", 300),
+            link("online_work", "online_art_1", WORK_ARTIFACT_RELATION),
+            link(
+                "online_art_1",
+                "online_untyped_file",
+                ARTIFACT_FILE_RELATION,
+            ),
+        ],
+    )
+    .await;
+    let refresh = step(&ns, &lib, &mut binding).await;
+    match refresh {
+        DerivedRefresh::Partial {
+            dirty_directories,
+            dirty_subtrees,
+            root_append,
+            ..
+        } => {
+            assert_eq!(
+                dirty_directories,
+                BTreeSet::from([binding.plan.root.key.clone()])
+            );
+            assert!(dirty_subtrees.is_empty());
+            assert!(root_append.is_none());
+        }
+        other => panic!("expected Partial for regular online publish on _objects, got {other:?}"),
+    }
+    binding.generation_id = uuid::Uuid::now_v7().to_string();
+    let visible_after_publish = list_via_namespace(&ns, &binding).await;
+    assert_eq!(
+        visible_after_publish,
+        materialize_expected(&lib, &registry, &def).await
+    );
+    assert_eq!(visible_after_publish.len(), 3);
+
+    // 2. Adding a SECOND `representation` edge to the already-visible untyped File -> Unchanged.
+    let second = apply(
+        &lib,
+        vec![
+            item("online_art_2", &[ARTIFACT_TYPE]),
+            ItemMutation::Link {
+                temp_id: uuid::Uuid::now_v7().to_string(),
+                parent: ItemRef::Id(online["online_work"].clone()),
+                child: ItemRef::Temp("online_art_2".into()),
+                relation: WORK_ARTIFACT_RELATION.into(),
+                types: vec![],
+                name: String::new(),
+                order: ItemOrderTarget::End,
+                properties: Default::default(),
+            },
+            ItemMutation::Link {
+                temp_id: uuid::Uuid::now_v7().to_string(),
+                parent: ItemRef::Temp("online_art_2".into()),
+                child: ItemRef::Id(online["online_untyped_file"].clone()),
+                relation: ARTIFACT_FILE_RELATION.into(),
+                types: vec![],
+                name: String::new(),
+                order: ItemOrderTarget::End,
+                properties: Default::default(),
+            },
+        ],
+    )
+    .await;
+    assert!(matches!(
+        step(&ns, &lib, &mut binding).await,
+        DerivedRefresh::Unchanged(_)
+    ));
+
+    // 3. Unrelated Work edit (title + rating) -> Unchanged.
+    apply(
+        &lib,
+        vec![
+            ItemMutation::SetTitle {
+                item: ItemRef::Id(online["online_work"].clone()),
+                title: "Edited Title".into(),
+            },
+            ItemMutation::SetProperty {
+                item: ItemRef::Id(online["online_work"].clone()),
+                key: RATING100.into(),
+                value: Some(json!(90)),
+            },
+        ],
+    )
+    .await;
+    assert!(matches!(
+        step(&ns, &lib, &mut binding).await,
+        DerivedRefresh::Unchanged(_)
+    ));
+
+    // 4. Removing ONE of two incoming `representation` edges from untyped File -> Unchanged.
+    let art2_edge_id = lib
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Children {
+                    parent: second["online_art_2"].clone(),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                },
+                predicate: ItemPredicate::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            4,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .edge
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+    apply(
+        &lib,
+        vec![ItemMutation::Unlink {
+            edge_id: art2_edge_id,
+        }],
+    )
+    .await;
+    assert!(matches!(
+        step(&ns, &lib, &mut binding).await,
+        DerivedRefresh::Unchanged(_)
+    ));
+
+    // 5. Removing the LAST incoming `representation` edge from untyped File -> Partial (NOT Full!),
+    // removing it from visible entries with exact full-rebuild parity.
+    let art1_edge_id = lib
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Children {
+                    parent: online["online_art_1"].clone(),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                },
+                predicate: ItemPredicate::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            4,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .edge
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+    apply(
+        &lib,
+        vec![ItemMutation::Unlink {
+            edge_id: art1_edge_id,
+        }],
+    )
+    .await;
+    assert!(matches!(
+        step(&ns, &lib, &mut binding).await,
+        DerivedRefresh::Partial { .. }
+    ));
+    binding.generation_id = uuid::Uuid::now_v7().to_string();
+    let visible_after_unlink = list_via_namespace(&ns, &binding).await;
+    assert_eq!(
+        visible_after_unlink,
+        materialize_expected(&lib, &registry, &def).await
+    );
+    assert_eq!(visible_after_unlink.len(), 2);
+
+    // 6. Removing the LAST incoming `representation` edge from a `trove:file`-typed File ->
+    // rechecks `trove:file` and stays Unchanged!
+    apply(
+        &lib,
+        vec![ItemMutation::Unlink {
+            edge_id: typed_rep_edge_id,
+        }],
+    )
+    .await;
+    assert!(matches!(
+        step(&ns, &lib, &mut binding).await,
+        DerivedRefresh::Unchanged(_)
+    ));
+    assert_eq!(
+        list_via_namespace(&ns, &binding).await,
+        materialize_expected(&lib, &registry, &def).await
+    );
+
+    // 7. Single-batch summary overflow (>256 items) safely falls back to Full.
+    let overflow: Vec<_> = (0..260u32)
+        .map(|i| ItemMutation::Create {
+            temp_id: format!("ov-{i}"),
+            title: format!("ov-{i}"),
+            kind: ItemContentKind::Metadata,
+            types: vec![],
+            properties: Default::default(),
+            file: None,
+        })
+        .collect();
+    apply(&lib, overflow).await;
+    assert!(matches!(
+        step(&ns, &lib, &mut binding).await,
+        DerivedRefresh::Full(_)
+    ));
+
+    drop(lib);
+    drop(ns);
+    owner.close().await.unwrap();
+}

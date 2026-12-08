@@ -11,8 +11,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 use trove_core::library::views::{
-    DirectoryKey, EntryIdentity, ProviderViewSpec, RENDERER_VERSION, ViewCompiler, ViewEntry,
-    ViewGeneration, ViewPlan, ViewReadSnapshot, ViewTarget, presets::DATE_TYPE_VIEW,
+    DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES, DirectoryKey, EntryIdentity, MaterializeBudget,
+    MaterializedDirectory, ProviderViewSpec, ViewCompiler, ViewEntry, ViewGeneration, ViewPlan,
+    ViewReadSnapshot, ViewTarget, presets::DATE_TYPE_VIEW,
 };
 use weft_core::{ConnectError, ErrorCode, service::Owner};
 use weft_mount_catalog::{
@@ -46,7 +47,7 @@ const MAX_CACHED_ENTRIES: usize = 250_000;
 const MAX_CACHED_ENTRIES: usize = 256;
 /// Hard in-memory byte cap for cached pending directory materializations so
 /// wide directories across concurrent views cannot blow host RSS.
-pub const MAX_PENDING_PAGE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_PENDING_PAGE_BYTES: usize = DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES;
 const MAX_CURSOR_BYTES: usize = 4096;
 const SPILL_BLOCK_ENTRIES: usize = 128;
 const SPILL_IO_BUFFER_BYTES: usize = 16 * 1024;
@@ -342,7 +343,7 @@ fn cached_directory_bytes(
 
 #[allow(clippy::too_many_arguments)]
 fn materialize_for_cache(
-    raw: Vec<ViewEntry>,
+    materialized: MaterializedDirectory,
     key: &DirectoryKey,
     offset: usize,
     end: usize,
@@ -354,31 +355,48 @@ fn materialize_for_cache(
     let overhead = cached_directory_overhead(&generation_id, &version, &directory);
     let mut in_memory = Vec::new();
     let mut in_memory_bytes = overhead;
-    let mut spill: Option<SpillWriter> = None;
+    let mut spill: Option<SpillWriter> = if materialized.stats().entries_spilled {
+        Some(SpillWriter::new()?)
+    } else {
+        None
+    };
     let mut page_entries = Vec::with_capacity(end.saturating_sub(offset));
 
-    for (index, value) in raw.into_iter().enumerate() {
-        let item = entry(value, key)?;
-        if index >= offset && index < end {
-            page_entries.push(item.clone());
+    let total = materialized.len();
+    let mut cursor = 0usize;
+    while cursor < total {
+        let chunk = materialized
+            .read_page(cursor, SPILL_BLOCK_ENTRIES)
+            .map_err(catalog_error)?;
+        if chunk.is_empty() {
+            return Err(CatalogError::Conflict);
         }
-        if let Some(writer) = &mut spill {
-            writer.push(&item)?;
-        } else {
-            let next_bytes = in_memory_bytes.saturating_add(derived_entry_bytes(&item));
-            if next_bytes > max_bytes {
-                let mut writer = SpillWriter::new()?;
-                for existing in in_memory.drain(..) {
-                    writer.push(&existing)?;
-                }
-                in_memory = Vec::new();
+        let chunk_len = chunk.len();
+        for (rel, value) in chunk.into_iter().enumerate() {
+            let index = cursor + rel;
+            let item = entry(value, key)?;
+            if index >= offset && index < end {
+                page_entries.push(item.clone());
+            }
+            if let Some(writer) = &mut spill {
                 writer.push(&item)?;
-                spill = Some(writer);
             } else {
-                in_memory_bytes = next_bytes;
-                in_memory.push(item);
+                let next_bytes = in_memory_bytes.saturating_add(derived_entry_bytes(&item));
+                if next_bytes > max_bytes {
+                    let mut writer = SpillWriter::new()?;
+                    for existing in in_memory.drain(..) {
+                        writer.push(&existing)?;
+                    }
+                    in_memory = Vec::new();
+                    writer.push(&item)?;
+                    spill = Some(writer);
+                } else {
+                    in_memory_bytes = next_bytes;
+                    in_memory.push(item);
+                }
             }
         }
+        cursor += chunk_len;
     }
 
     let cached = match spill {
@@ -844,36 +862,47 @@ impl Namespace {
             None => {
                 #[cfg(test)]
                 self.materializations.fetch_add(1, Ordering::Relaxed);
-                let raw = Box::pin(views.materialize_directory(
+                let max_bytes = cache()?.max_bytes;
+                let materialized = Box::pin(views.materialize_directory_bounded(
                     &plan.definition.identity,
                     &key,
                     &plan.generation,
-                    MAX_DIRECTORY_ENTRIES,
+                    MaterializeBudget::new(MAX_DIRECTORY_ENTRIES, max_bytes),
                 ))
                 .await
                 .map_err(catalog_error)?;
-                let total = raw.len();
+                let total = materialized.len();
                 if offset > total {
                     return Err(CatalogError::Invalid);
                 }
                 let end = (offset + limit as usize).min(total);
                 if end == total {
-                    let page_entries = raw
-                        .into_iter()
-                        .skip(offset)
-                        .take(end - offset)
-                        .map(|value| entry(value, &key))
-                        .collect::<CatalogResult<Vec<_>>>()?;
+                    let spilled = materialized.stats().entries_spilled;
+                    let key_clone = key.clone();
+                    let read_slice = move || -> CatalogResult<Vec<DerivedEntry>> {
+                        let raw = materialized
+                            .read_page(offset, end - offset)
+                            .map_err(catalog_error)?;
+                        raw.into_iter()
+                            .map(|value| entry(value, &key_clone))
+                            .collect()
+                    };
+                    let page_entries = if spilled {
+                        tokio::task::spawn_blocking(read_slice)
+                            .await
+                            .map_err(|_| CatalogError::Conflict)??
+                    } else {
+                        read_slice()?
+                    };
                     (page_entries, total, None)
                 } else {
-                    let max_bytes = cache()?.max_bytes;
                     let generation_id = binding.generation_id.clone();
                     let version = plan.generation.clone();
                     let directory_clone = directory.clone();
                     let key_clone = key.clone();
                     let (page_entries, cached_dir) = tokio::task::spawn_blocking(move || {
                         materialize_for_cache(
-                            raw,
+                            materialized,
                             &key_clone,
                             offset,
                             end,
@@ -933,31 +962,20 @@ impl Namespace {
 }
 
 /// Compute the peer-identical, input-version-independent `DerivedPlan::digest`
-/// binding format, boundary root, resolved definition hash, renderer version,
-/// and the order-independent set of runtime `ProviderViewSpec` rules.
+/// directly from `ViewPlan::digest_inputs()` so `trove-core` and `trove-host`
+/// produce byte-identical digests across peers.
 pub fn compute_view_plan_digest(plan: &ViewPlan, root: &DirectoryKey) -> CatalogResult<String> {
+    plan.node(root).map_err(catalog_error)?;
     let root_dir = DerivedDirectory {
         key: encode(root, MAX_DERIVED_KEY_BYTES)?,
     };
-    let renderer_version = format!("trove-views-v{RENDERER_VERSION}");
-    let serialized_providers: Vec<(String, Vec<u8>)> = plan
-        .definition
-        .providers
-        .iter()
-        .map(|spec| {
-            let bytes = serde_json::to_vec(spec).map_err(|_| CatalogError::Invalid)?;
-            Ok((spec.id.clone(), bytes))
-        })
-        .collect::<CatalogResult<_>>()?;
-    let components: Vec<(&str, &[u8])> = serialized_providers
-        .iter()
-        .map(|(id, bytes)| (id.as_str(), bytes.as_slice()))
-        .collect();
+    let inputs = plan.digest_inputs().map_err(catalog_error)?;
+    let components = inputs.component_refs();
     compute_derived_plan_digest(
         FORMAT,
         &root_dir,
-        plan.generation.plan.as_bytes(),
-        &renderer_version,
+        &inputs.definition_bytes,
+        &inputs.renderer_version,
         &components,
     )
 }

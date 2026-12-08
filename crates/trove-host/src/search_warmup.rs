@@ -1,7 +1,7 @@
 //! Automatic `trove:work_body` selection policy, non-blocking background search
-//! index warmup, and watermark readiness inspection.
+//! index warmup, and readiness inspection backed by `trove-core`'s
+//! `Catalog::{search_readiness, step_search_warmup, warm_search}` APIs.
 use crate::{Completion, Error, Result};
-use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},
@@ -10,31 +10,22 @@ use std::{
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::instrument::WithSubscriber;
-use trove_core::library::{
-    Library,
-    catalog::{WORK_BODY_TYPE, search::SearchRequest},
-};
+use trove_core::library::{Library, catalog::WORK_BODY_TYPE};
 use weft_core::{
     ConnectError, ErrorCode,
-    items::{
-        BodySelectionPolicy, ItemBodyChangeCursor, ItemPredicate, ItemQueryScope, ItemSpaceKey,
-    },
+    items::{BodySelectionPolicy, ItemSpaceKey},
     service::Owner,
 };
-use weft_storage::{
-    Store,
-    sea_orm::{
-        ConnectionTrait, DbBackend,
-        sea_query::{Alias, Expr, ExprTrait, Func, Query},
-    },
+use weft_storage::sea_orm::{
+    ConnectionTrait,
+    sea_query::{Alias, Expr, ExprTrait, Order, Query},
 };
 
-/// Fast alphanumeric probe with digits (no fuzzy expansion, no literal prefix scan)
-/// used strictly to trigger `trove-core`'s bounded incremental search index catch-up.
-const WARMUP_PROBE_TEXT: &str = "zxq9k7m2p4v8";
+pub use trove_core::library::catalog::search::{SearchReadiness, SearchWarmupStep};
+
 const SYNC_PENDING_RECHECK: Duration = Duration::from_millis(500);
 const ERROR_BACKOFF: Duration = Duration::from_secs(2);
-const WATERMARK_TABLE: &str = "trove_search_watermark";
+const MAX_STEP_RESTARTS: usize = 3;
 
 /// Automatic body selection policy for Trove libraries: replicate every alive
 /// `trove:work_body` document and unselect deleted/stale tombstones.
@@ -51,42 +42,6 @@ pub struct SearchWarmupSnapshot {
     pub last_error: Option<String>,
 }
 
-/// Durable watermark row persisted by `trove-core` in `trove_search_watermark`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SearchWatermarkState {
-    pub epoch: String,
-    pub change_head: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body_epoch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body_position: Option<u64>,
-    pub ready: bool,
-}
-
-impl SearchWatermarkState {
-    /// True when the search index is complete (`building_after IS NULL`) and has
-    /// caught up to both the graph `(epoch, change_head)` and `body_cursor`.
-    pub fn covers(
-        &self,
-        graph_epoch: &str,
-        graph_change_head: u64,
-        body_cursor: &ItemBodyChangeCursor,
-    ) -> bool {
-        if !self.ready {
-            return false;
-        }
-        if graph_epoch.is_empty() {
-            return true;
-        }
-        self.epoch == graph_epoch
-            && self.change_head == graph_change_head
-            && self.body_epoch.as_deref() == Some(body_cursor.epoch.as_str())
-            && self
-                .body_position
-                .is_some_and(|position| position >= body_cursor.position)
-    }
-}
-
 /// Discover all `"trove"` workspaces present in `weft_item_space` with non-zero journal head.
 pub async fn discover_trove_workspaces(owner: &Owner) -> Result<Vec<String>> {
     owner
@@ -97,10 +52,7 @@ pub async fn discover_trove_workspaces(owner: &Owner) -> Result<Vec<String>> {
                     .from(Alias::new("weft_item_space"))
                     .and_where(Expr::col(Alias::new("app_id")).eq("trove"))
                     .and_where(Expr::col(Alias::new("head")).gt(0i64))
-                    .order_by(
-                        Alias::new("workspace_id"),
-                        weft_storage::sea_orm::sea_query::Order::Asc,
-                    )
+                    .order_by(Alias::new("workspace_id"), Order::Asc)
                     .to_owned();
                 let rows = store
                     .connection()
@@ -121,158 +73,34 @@ pub async fn discover_trove_workspaces(owner: &Owner) -> Result<Vec<String>> {
         .map_err(Error::from)
 }
 
-async fn watermark_table_exists(store: &Store) -> std::result::Result<bool, ConnectError> {
-    let conn = store.connection();
-    let query = match conn.get_database_backend() {
-        DbBackend::Sqlite => Query::select()
-            .expr(1)
-            .from(Alias::new("sqlite_schema"))
-            .and_where(Expr::col(Alias::new("type")).eq("table"))
-            .and_where(Expr::col(Alias::new("name")).eq(WATERMARK_TABLE))
-            .limit(1)
-            .to_owned(),
-        DbBackend::Postgres => Query::select()
-            .expr(1)
-            .from((Alias::new("information_schema"), Alias::new("tables")))
-            .and_where(
-                Expr::col(Alias::new("table_schema")).eq(Func::cust(Alias::new("current_schema"))),
-            )
-            .and_where(Expr::col(Alias::new("table_name")).eq(WATERMARK_TABLE))
-            .limit(1)
-            .to_owned(),
-        _ => return Ok(false),
-    };
-    Ok(conn
-        .query_one(&query)
-        .await
-        .map_err(|error| Owner::storage_error(weft_storage::StoreError::from(error)))?
-        .is_some())
-}
-
-/// Inspect the persisted `trove_search_watermark` row for one workspace without
-/// creating tables or triggering a rebuild.
-pub async fn inspect_search_watermark(
-    owner: &Owner,
-    workspace_id: &str,
-) -> Result<Option<SearchWatermarkState>> {
-    let workspace = workspace_id.to_owned();
-    owner
-        .storage(move |store| {
-            Box::pin(async move {
-                if !watermark_table_exists(store).await? {
-                    return Ok(None);
-                }
-                let query = Query::select()
-                    .columns([
-                        Alias::new("epoch"),
-                        Alias::new("change_head"),
-                        Alias::new("body_epoch"),
-                        Alias::new("body_position"),
-                        Alias::new("building_after"),
-                    ])
-                    .from(Alias::new(WATERMARK_TABLE))
-                    .and_where(Expr::col(Alias::new("workspace")).eq(&workspace))
-                    .to_owned();
-                let Some(row) = store
-                    .connection()
-                    .query_one(&query)
-                    .await
-                    .map_err(|error| Owner::storage_error(weft_storage::StoreError::from(error)))?
-                else {
-                    return Ok(None);
-                };
-                let epoch: String = row
-                    .try_get("", "epoch")
-                    .map_err(|error| Owner::storage_error(weft_storage::StoreError::from(error)))?;
-                let change_head: i64 = row
-                    .try_get("", "change_head")
-                    .map_err(|error| Owner::storage_error(weft_storage::StoreError::from(error)))?;
-                let body_epoch: Option<String> = row
-                    .try_get("", "body_epoch")
-                    .map_err(|error| Owner::storage_error(weft_storage::StoreError::from(error)))?;
-                let body_position: Option<i64> = row
-                    .try_get("", "body_position")
-                    .map_err(|error| Owner::storage_error(weft_storage::StoreError::from(error)))?;
-                let building_after: Option<String> = row
-                    .try_get("", "building_after")
-                    .map_err(|error| Owner::storage_error(weft_storage::StoreError::from(error)))?;
-                let change_head = u64::try_from(change_head).map_err(|_| {
-                    ConnectError::internal("invalid negative search watermark change_head")
-                })?;
-                let body_position = body_position
-                    .map(|pos| {
-                        u64::try_from(pos).map_err(|_| {
-                            ConnectError::internal(
-                                "invalid negative search watermark body_position",
-                            )
-                        })
-                    })
-                    .transpose()?;
-                Ok(Some(SearchWatermarkState {
-                    epoch,
-                    change_head,
-                    body_epoch,
-                    body_position,
-                    ready: building_after.is_none(),
-                }))
-            })
-        })
+/// Inspect graph watermark, `trove:work_body` sync readiness/cursor, and local
+/// search index watermark for one Trove workspace without creating tables or
+/// triggering rebuild work.
+pub async fn search_readiness(owner: &Arc<Owner>, workspace_id: &str) -> Result<SearchReadiness> {
+    Library::local(owner.clone(), workspace_id)
+        .catalog()
+        .search_readiness()
         .await
         .map_err(Error::from)
 }
 
-/// Catch up the local derived search index for one Trove workspace and return its
-/// resulting watermark state. Returns immediately if already caught up.
-pub async fn catch_up_workspace(
-    owner: &Arc<Owner>,
-    workspace_id: &str,
-) -> Result<SearchWatermarkState> {
-    let space = ItemSpaceKey {
-        app_id: "trove".into(),
-        workspace_id: workspace_id.to_owned(),
-    };
-    let state = owner.item_state(space.clone()).await?;
-    let body_readiness = owner
-        .item_body_sync_readiness(space.clone(), Some(vec![WORK_BODY_TYPE.into()]))
-        .await?;
-    if state.epoch.is_empty() {
-        return Ok(SearchWatermarkState {
-            epoch: String::new(),
-            change_head: 0,
-            body_epoch: None,
-            body_position: None,
-            ready: true,
-        });
-    }
-    if let Some(existing) = inspect_search_watermark(owner, workspace_id).await?
-        && existing.covers(
-            &state.epoch,
-            state.change_head,
-            &body_readiness.body_change_cursor,
-        )
-    {
-        return Ok(existing);
-    }
-
+/// Catch up the local derived search index (including newly-ready `trove:work_body`
+/// documents) for one Trove workspace using bounded yielding steps and return
+/// its resulting `SearchReadiness`. Returns immediately if already caught up.
+pub async fn catch_up_workspace(owner: &Arc<Owner>, workspace_id: &str) -> Result<SearchReadiness> {
     let library = Library::local(owner.clone(), workspace_id);
-    let _page = library
-        .catalog()
-        .search(SearchRequest {
-            text: WARMUP_PROBE_TEXT.into(),
-            scope: ItemQueryScope::All,
-            predicate: ItemPredicate::default(),
-            after: String::new(),
-            limit: 1,
-        })
-        .await?;
-
-    inspect_search_watermark(owner, workspace_id)
-        .await?
-        .ok_or(Error::Invalid("search watermark missing after catch-up"))
+    let catalog = library.catalog();
+    let readiness = catalog.search_readiness().await?;
+    if readiness.index_caught_up {
+        return Ok(readiness);
+    }
+    let _ = catalog.warm_search().await?;
+    catalog.search_readiness().await.map_err(Error::from)
 }
 
 /// Non-blocking resident background worker that keeps `trove_search_*` warm for all
-/// active Trove workspaces so cold foreground searches never block for minutes.
+/// active Trove workspaces (including incrementally indexing newly-ready
+/// `trove:work_body` documents) so cold foreground searches never block.
 pub(crate) struct SearchWarmupWorker {
     stop: CancellationToken,
     wake: Arc<Notify>,
@@ -339,6 +167,107 @@ impl SearchWarmupWorker {
     }
 }
 
+enum StepOutcome {
+    CaughtUp,
+    Deferred,
+    Closed,
+    Error(ConnectError),
+}
+
+async fn step_workspace_until_caught_up(
+    owner: &Arc<Owner>,
+    workspace_id: &str,
+    stop: &CancellationToken,
+    owner_lifetime: &weft_core::CancellationToken,
+) -> StepOutcome {
+    let space = ItemSpaceKey {
+        app_id: "trove".into(),
+        workspace_id: workspace_id.to_owned(),
+    };
+    let library = Library::local(owner.clone(), workspace_id);
+    let catalog = library.catalog();
+
+    let readiness = tokio::select! {
+        biased;
+        _ = stop.cancelled() => return StepOutcome::Closed,
+        _ = owner_lifetime.cancelled() => return StepOutcome::Closed,
+        res = catalog.search_readiness() => res,
+    };
+    let readiness = match readiness {
+        Ok(readiness) => readiness,
+        Err(error) => {
+            return if is_closed_connect_error(&error) {
+                StepOutcome::Closed
+            } else {
+                StepOutcome::Error(error)
+            };
+        }
+    };
+
+    // Yield SQLite writer priority while graph or body replication still has pending batches.
+    if readiness.graph_pending > 0 || readiness.body_sync.pending_bodies > 0 {
+        return StepOutcome::Deferred;
+    }
+    if readiness.graph_version.epoch.is_empty() || readiness.index_caught_up {
+        return StepOutcome::CaughtUp;
+    }
+
+    let mut restarts = 0usize;
+    let mut previous_incarnation: Option<String> = None;
+    loop {
+        if stop.is_cancelled() || owner_lifetime.is_cancelled() {
+            return StepOutcome::Closed;
+        }
+        let state = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return StepOutcome::Closed,
+            _ = owner_lifetime.cancelled() => return StepOutcome::Closed,
+            res = owner.item_state(space.clone()) => res,
+        };
+        match state {
+            Ok(state) if state.pending > 0 => return StepOutcome::Deferred,
+            Ok(_) => {}
+            Err(error) => {
+                return if is_closed_connect_error(&error) {
+                    StepOutcome::Closed
+                } else {
+                    StepOutcome::Error(error)
+                };
+            }
+        }
+
+        let step = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return StepOutcome::Closed,
+            _ = owner_lifetime.cancelled() => return StepOutcome::Closed,
+            res = catalog.step_search_warmup() => res,
+        };
+        match step {
+            Ok(step) if step.ready => return StepOutcome::CaughtUp,
+            Ok(step) => {
+                if previous_incarnation
+                    .as_deref()
+                    .is_some_and(|id| id != step.incarnation)
+                {
+                    restarts += 1;
+                    if restarts >= MAX_STEP_RESTARTS {
+                        return StepOutcome::Deferred;
+                    }
+                }
+                previous_incarnation = Some(step.incarnation);
+                tokio::task::yield_now().await;
+            }
+            Err(error) => {
+                return if is_closed_connect_error(&error) {
+                    StepOutcome::Closed
+                } else {
+                    StepOutcome::Error(error)
+                };
+            }
+        }
+    }
+}
+
 async fn run_warmup_loop(
     owner: Arc<Owner>,
     stop: CancellationToken,
@@ -394,69 +323,32 @@ async fn run_warmup_loop(
 
         let mut deferred_for_sync = false;
         let mut had_error = false;
+        let mut closed = false;
         let mut warmed_this_pass = BTreeSet::new();
 
         for workspace_id in workspaces {
             if stop.is_cancelled() || owner_lifetime.is_cancelled() {
+                closed = true;
                 break;
             }
-            let space = ItemSpaceKey {
-                app_id: "trove".into(),
-                workspace_id: workspace_id.clone(),
-            };
-            let state = match tokio::select! {
-                biased;
-                _ = stop.cancelled() => break,
-                _ = owner_lifetime.cancelled() => break,
-                res = owner.item_state(space.clone()) => res,
-            } {
-                Ok(state) => state,
-                Err(error) => {
-                    if stop.is_cancelled()
-                        || owner_lifetime.is_cancelled()
-                        || error.code == ErrorCode::FailedPrecondition
-                        || error.code == ErrorCode::Unavailable
-                    {
-                        break;
-                    }
-                    had_error = true;
-                    continue;
-                }
-            };
-
-            // Yield SQLite writer priority while remote sync still has pending batches.
-            if state.pending > 0 {
-                deferred_for_sync = true;
-                continue;
-            }
-            if state.head == 0 && state.item_count == 0 {
-                continue;
-            }
-
-            let res = tokio::select! {
-                biased;
-                _ = stop.cancelled() => break,
-                _ = owner_lifetime.cancelled() => break,
-                res = catch_up_workspace(&owner, &workspace_id) => res,
-            };
-            match res {
-                Ok(wm) if wm.ready => {
+            match step_workspace_until_caught_up(&owner, &workspace_id, &stop, &owner_lifetime)
+                .await
+            {
+                StepOutcome::CaughtUp => {
                     warmed_this_pass.insert(workspace_id);
                 }
-                Ok(_) => {
+                StepOutcome::Deferred => {
                     deferred_for_sync = true;
                 }
-                Err(error) => {
-                    if stop.is_cancelled()
-                        || owner_lifetime.is_cancelled()
-                        || is_closed_error(&error)
-                    {
-                        break;
-                    }
+                StepOutcome::Closed => {
+                    closed = true;
+                    break;
+                }
+                StepOutcome::Error(error) => {
                     had_error = true;
                     tracing::debug!(
                         target: "trove::search",
-                        operation = "warmup_catch_up",
+                        operation = "warmup_step",
                         workspace = %workspace_id,
                         error = %error,
                         "background search warmup step deferred"
@@ -468,7 +360,7 @@ async fn run_warmup_loop(
             }
         }
 
-        if stop.is_cancelled() || owner_lifetime.is_cancelled() {
+        if closed || stop.is_cancelled() || owner_lifetime.is_cancelled() {
             break;
         }
         status_tx.send_modify(|snap| {
@@ -518,13 +410,13 @@ async fn wait_next(
     }
 }
 
-fn is_closed_error(error: &Error) -> bool {
+fn is_closed_connect_error(connect: &ConnectError) -> bool {
     matches!(
-        error,
-        Error::Core(connect)
-            if matches!(
-                connect.code,
-                ErrorCode::FailedPrecondition | ErrorCode::Unavailable | ErrorCode::Canceled
-            )
+        connect.code,
+        ErrorCode::FailedPrecondition | ErrorCode::Unavailable | ErrorCode::Canceled
     )
+}
+
+fn is_closed_error(error: &Error) -> bool {
+    matches!(error, Error::Core(connect) if is_closed_connect_error(connect))
 }

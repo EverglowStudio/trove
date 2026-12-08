@@ -424,13 +424,17 @@ fn decode_dirty_providers(dirty_subtrees: &BTreeSet<Vec<u8>>) -> BTreeSet<String
         .iter()
         .map(|raw| {
             let key: DirectoryKey = decode(raw, MAX_DERIVED_KEY_BYTES).unwrap();
-            match &key.groups.last().unwrap().value {
+            assert!(
+                key.groups.len() >= 3,
+                "expected creator/top-group/work-scoped native dirty subtree (>=3 groups), got {key:?}"
+            );
+            match &key.groups[1].value {
                 GroupValue::Branch { id } => id.clone(),
                 GroupValue::Scalar {
                     value: trove_core::library::ItemScalar::String(id),
                 } => id.clone(),
                 GroupValue::Missing => "unknown".into(),
-                other => panic!("unexpected native partition key: {other:?}"),
+                other => panic!("unexpected native partition provider key: {other:?}"),
             }
         })
         .collect()
@@ -464,7 +468,12 @@ async fn complete_partial_native(
     );
     let expected: BTreeSet<String> = expected_providers.iter().map(|s| (*s).to_owned()).collect();
     assert_eq!(decode_dirty_providers(&dirty_subtrees), expected);
-    assert_eq!(dirty_directories.len(), 1 + expected.len());
+    assert!(dirty_subtrees.is_subset(&dirty_directories));
+    // Boundary root + affected provider ancestors + affected creator/top-group subtrees.
+    assert_eq!(
+        dirty_directories.len(),
+        1 + expected.len() + dirty_subtrees.len()
+    );
 
     let candidate = catalog
         .begin_derived_using(mount_id, request, Some(snapshot))
@@ -567,6 +576,17 @@ async fn lookup_path(catalog: &CatalogStore, mount: &str, root: &Entry, path: &s
     current
 }
 
+async fn first_child(catalog: &CatalogStore, mount: &str, dir: &Entry) -> Entry {
+    catalog
+        .page(mount, dir.occurrence_id, "", 4)
+        .await
+        .unwrap()
+        .entries
+        .into_iter()
+        .next()
+        .expect("expected at least one child inside CoW-shared creator directory")
+}
+
 struct NativeHarness {
     _tmp: tempfile::TempDir,
     host: Arc<crate::TroveHost>,
@@ -612,6 +632,22 @@ impl NativeHarness {
             "solo.mp4",
             "video",
             b"alpha-video-1",
+            JULY_01,
+        ))
+        .await;
+        Box::pin(publish_work_media(
+            &library,
+            &owner,
+            &scratch,
+            "alpha",
+            "creator-a2",
+            "Creator A2",
+            "alpha-sibling-w1",
+            "Sibling Clip",
+            "alpha-sibling-m1",
+            "sibling.mp4",
+            "video",
+            b"alpha-sibling-video",
             JULY_01,
         ))
         .await;
@@ -731,9 +767,14 @@ async fn exercise_native_additive_and_enrichment() {
     let owner = h.host.files().owner();
 
     // Verify semantic mtime_ns propagated to native provider directories and capture
-    // CoW-shared control subtree identity inside `Beta/Creator B`.
+    // CoW-shared control subtrees: sibling provider `Beta/Creator B` AND sibling
+    // creator `Alpha/Creator A2` (plus its child entry) inside the SAME provider `Alpha`!
     let beta_creator_initial =
         lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
+    let alpha_sibling_initial =
+        lookup_path(&h.catalog, &h.mount_id, &h.root, "Alpha/Creator A2").await;
+    let alpha_sibling_child_initial =
+        first_child(&h.catalog, &h.mount_id, &alpha_sibling_initial).await;
     let gamma_initial = lookup_path(&h.catalog, &h.mount_id, &h.root, "gamma").await;
     let gamma_attrs = h
         .catalog
@@ -817,13 +858,33 @@ async fn exercise_native_additive_and_enrichment() {
         &["alpha", "local"],
     ))
     .await;
-    // Untouched `Beta` subtree was CoW-shared (child keeps exact file_id & native_incarnation).
+    // Untouched sibling provider `Beta/Creator B` AND untouched sibling creator
+    // `Alpha/Creator A2` (same provider `Alpha`!) were both CoW-shared in O(1).
     let beta_creator_after_add =
         lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
     assert_eq!(beta_creator_after_add.file_id, beta_creator_initial.file_id);
     assert_eq!(
         beta_creator_after_add.native_incarnation,
         beta_creator_initial.native_incarnation
+    );
+    let alpha_sibling_after_add =
+        lookup_path(&h.catalog, &h.mount_id, &h.root, "Alpha/Creator A2").await;
+    assert_eq!(
+        alpha_sibling_after_add.file_id,
+        alpha_sibling_initial.file_id
+    );
+    // `Alpha` was re-listed, while `Alpha/Creator A2`'s entire child slab was
+    // CoW-shared in O(1), preserving the exact file_id & native_incarnation
+    // of every entry inside `Alpha/Creator A2/` without recompiling it!
+    let alpha_sibling_child_after_add =
+        first_child(&h.catalog, &h.mount_id, &alpha_sibling_after_add).await;
+    assert_eq!(
+        alpha_sibling_child_after_add.file_id,
+        alpha_sibling_child_initial.file_id
+    );
+    assert_eq!(
+        alpha_sibling_child_after_add.native_incarnation,
+        alpha_sibling_child_initial.native_incarnation
     );
     h.root = Box::pin(assert_matches_full(
         &h.catalog,
@@ -1296,7 +1357,8 @@ async fn exercise_native_full_fallbacks() {
     ))
     .await;
 
-    // Fallback 1: Editing `trove:source_provider` moves a Work across partitions (`alpha` -> `beta`).
+    // Fallback 1: Editing `trove:source_provider` moves a Work across partitions (`alpha` -> `beta`)
+    // without prior ownership -> old provider is unprovable and MUST fall back to Full.
     library
         .apply(
             id(),
@@ -1314,7 +1376,10 @@ async fn exercise_native_full_fallbacks() {
     ))
     .await;
 
-    // Fallback 2: Renaming an Author (`AUTHOR_TYPE`) can affect multiple providers.
+    // Creator rename (`SetTitle` on Author) stays partitioned to the affected
+    // creator subtree (`beta` ancestor + creator subtree) while CoW-sharing
+    // sibling creators under the same provider!
+    let compile_floor_ns = now_ns();
     let authors = library
         .query(
             ItemQuery {
@@ -1331,24 +1396,64 @@ async fn exercise_native_full_fallbacks() {
         )
         .await
         .unwrap();
-    let author_id = authors.entries[0].item.id.clone();
+    let author_a = authors
+        .entries
+        .iter()
+        .find(|e| e.item.title == "Creator A")
+        .expect("Creator A author")
+        .item
+        .id
+        .clone();
+    let beta_creator_b_before = lookup_path(&catalog, mount_id, &root, "Beta/Creator B").await;
+    let beta_creator_b_child_before = first_child(&catalog, mount_id, &beta_creator_b_before).await;
     library
         .apply(
             id(),
             None,
             vec![ItemMutation::SetTitle {
-                item: ItemRef::Id(author_id),
-                title: "Creator Renamed".into(),
+                item: ItemRef::Id(author_a),
+                title: "Creator A Renamed".into(),
             }],
         )
         .await
         .unwrap();
-    root = Box::pin(assert_native_full_fallback(
-        &namespace, &catalog, mount_id, &space, &request, root,
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    root = Box::pin(complete_partial_native(
+        &catalog,
+        mount_id,
+        &request,
+        &snapshot,
+        root,
+        &["beta"],
     ))
     .await;
+    let beta_creator_b_after = lookup_path(&catalog, mount_id, &root, "Beta/Creator B").await;
+    assert_eq!(beta_creator_b_after.file_id, beta_creator_b_before.file_id);
+    let beta_creator_b_child_after = first_child(&catalog, mount_id, &beta_creator_b_after).await;
+    assert_eq!(
+        beta_creator_b_child_after.file_id,
+        beta_creator_b_child_before.file_id
+    );
+    assert_eq!(
+        beta_creator_b_child_after.native_incarnation,
+        beta_creator_b_child_before.native_incarnation
+    );
+    root = Box::pin(assert_matches_full(
+        &catalog,
+        mount_id,
+        &request,
+        &snapshot,
+        root,
+        compile_floor_ns,
+    ))
+    .await;
+    drop(snapshot);
 
-    // Fallback 3: Hard-deleting an existing Work forces full recompilation.
+    // Hard-deleting the last Work of `Creator B` stays partitioned to `beta` / `Creator B`,
+    // cleanly removing the now-empty creator bucket while CoW-sharing `Creator A Renamed`!
+    let creator_a_before_del =
+        lookup_path(&catalog, mount_id, &root, "Beta/Creator A Renamed").await;
+    let creator_a_child_before_del = first_child(&catalog, mount_id, &creator_a_before_del).await;
     library
         .apply(
             id(),
@@ -1359,12 +1464,53 @@ async fn exercise_native_full_fallbacks() {
         )
         .await
         .unwrap();
-    root = Box::pin(assert_native_full_fallback(
-        &namespace, &catalog, mount_id, &space, &request, root,
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    root = Box::pin(complete_partial_native(
+        &catalog,
+        mount_id,
+        &request,
+        &snapshot,
+        root,
+        &["beta"],
     ))
     .await;
+    let creator_a_after_del =
+        lookup_path(&catalog, mount_id, &root, "Beta/Creator A Renamed").await;
+    assert_eq!(creator_a_after_del.file_id, creator_a_before_del.file_id);
+    let creator_a_child_after_del = first_child(&catalog, mount_id, &creator_a_after_del).await;
+    assert_eq!(
+        creator_a_child_after_del.file_id,
+        creator_a_child_before_del.file_id
+    );
+    assert_eq!(
+        creator_a_child_after_del.native_incarnation,
+        creator_a_child_before_del.native_incarnation
+    );
+    assert!(
+        catalog
+            .lookup(
+                mount_id,
+                lookup_path(&catalog, mount_id, &root, "Beta")
+                    .await
+                    .occurrence_id,
+                "Creator B"
+            )
+            .await
+            .is_err(),
+        "empty creator bucket must be removed after deleting its last work"
+    );
+    root = Box::pin(assert_matches_full(
+        &catalog,
+        mount_id,
+        &request,
+        &snapshot,
+        root,
+        compile_floor_ns,
+    ))
+    .await;
+    drop(snapshot);
 
-    // Fallback 4: Single-batch ItemChangeSummary overflow (> 256 items) forces Full.
+    // Fallback 2: Single-batch ItemChangeSummary overflow (> 256 items) forces Full.
     let overflow: Vec<_> = (0..260)
         .map(|i| ItemMutation::Create {
             temp_id: format!("bulk-{i}"),

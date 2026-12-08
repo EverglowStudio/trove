@@ -13,7 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use tokio_util::sync::CancellationToken;
 use trove_core::library::{
     ItemScalar,
-    views::{GroupBinding, GroupValue, Operation, ProviderViewSpec, presets, read::ViewReadState},
+    views::{
+        GroupBinding, GroupValue, Operation, ProviderViewSpec, SavedView, read::ViewReadState,
+    },
 };
 use weft_file_host::{FileHost, mount::MountHost};
 use weft_mount_catalog::{
@@ -48,41 +50,30 @@ pub(crate) fn merge_runtime_providers(
     merged.into_values().collect()
 }
 
-/// Rebuild a `ViewPlan` with the given runtime `ProviderViewSpec` slice without
-/// mutating any CRDT item or advancing `change_head`.
+/// Rebuild a `ViewPlan` against runtime plugin manifest specs via
+/// `SavedView::compile_with_runtime_providers` with zero CRDT writes.
+/// Preset views re-expand in canonical provider-id order while preserving user
+/// overrides; inline views remain untouched.
 pub fn with_runtime_providers(
     plan: &ViewPlan,
     providers: &[ProviderViewSpec],
 ) -> CatalogResult<ViewPlan> {
-    let mut canonical: BTreeMap<String, ProviderViewSpec> = BTreeMap::new();
-    for spec in providers {
-        canonical.insert(spec.id.clone(), spec.clone());
-    }
-    let canonical: Vec<ProviderViewSpec> = canonical.into_values().collect();
-
-    let definition =
-        if plan.definition == presets::native_with_providers(&plan.definition.providers) {
-            presets::native_with_providers(&canonical)
-        } else if plan.definition == presets::date_type_with_providers(&plan.definition.providers) {
-            presets::date_type_with_providers(&canonical)
-        } else {
-            let mut updated = plan.definition.clone();
-            updated.providers = canonical;
-            updated
-        };
-
-    ViewPlan::from_compiled(
-        definition,
-        plan.matching.clone(),
-        &ViewReadState {
-            space: plan.root.library.clone(),
-            version: ItemReadVersion {
-                epoch: plan.generation.epoch.clone(),
-                change_head: plan.generation.change_head,
-            },
+    let saved = SavedView {
+        item_id: String::new(),
+        definition: plan.definition.clone(),
+        matching: plan.matching.clone(),
+        enabled: true,
+    };
+    let state = ViewReadState {
+        space: plan.root.library.clone(),
+        version: ItemReadVersion {
+            epoch: plan.generation.epoch.clone(),
+            change_head: plan.generation.change_head,
         },
-    )
-    .map_err(catalog_error)
+    };
+    saved
+        .compile_with_runtime_providers(providers, &state)
+        .map_err(catalog_error)
 }
 
 pub(crate) struct RuleSwitchReuse {

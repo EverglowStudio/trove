@@ -23,7 +23,9 @@ pub use nofile::{
     DEFAULT_NOFILE_TARGET, NofileLimit, compute_nofile_target, ensure_default_nofile_soft_limit,
     raise_nofile_soft_limit,
 };
-pub use search_warmup::{SearchWarmupSnapshot, SearchWatermarkState, work_body_selection_policy};
+pub use search_warmup::{
+    SearchReadiness, SearchWarmupSnapshot, SearchWarmupStep, work_body_selection_policy,
+};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},

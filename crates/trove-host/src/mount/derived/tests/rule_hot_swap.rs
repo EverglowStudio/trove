@@ -705,11 +705,26 @@ async fn exercise_runtime_manifest_rule_hot_switch() {
     let native_plan_v1 =
         with_runtime_providers(&saved.open(native_view_id).await.unwrap(), &runtime_v1).unwrap();
 
-    // Digest determinism: peer-identical across provider ordering and change_head advances.
+    // Digest determinism: byte-identical between `trove-host` and `trove-core`
+    // (`ViewPlan::derived_plan_digest`), peer-identical across provider ordering
+    // and change_head advances, and invariant for inline views.
     let digest_a = compute_view_plan_digest(&date_plan_v1, &date_plan_v1.root).unwrap();
     let digest_b =
         compute_view_plan_digest(&date_plan_v1_reordered, &date_plan_v1_reordered.root).unwrap();
     assert_eq!(digest_a, digest_b);
+    assert_eq!(
+        digest_a,
+        date_plan_v1
+            .derived_plan_digest(FORMAT, &date_plan_v1.root)
+            .unwrap(),
+        "trove-host and trove-core must produce byte-identical derived plan digests"
+    );
+    assert_eq!(
+        compute_view_plan_digest(&native_plan_v1, &native_plan_v1.root).unwrap(),
+        native_plan_v1
+            .derived_plan_digest(FORMAT, &native_plan_v1.root)
+            .unwrap(),
+    );
     let rebound_higher_head = date_plan_v1
         .with_input_version(
             &date_plan_v1.root.library,

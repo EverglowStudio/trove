@@ -2201,7 +2201,7 @@ async fn open_host_runs_non_blocking_background_search_warmup_and_auto_selects_w
     let body_text = format!("{} {warmup_token}", "background warmup filler ".repeat(160));
     let body_key = ItemBodyKey {
         space: space(),
-        item_id: body_id,
+        item_id: body_id.clone(),
     };
     let body_initial = seeded
         .files()
@@ -2213,7 +2213,7 @@ async fn open_host_runs_non_blocking_background_search_warmup_and_auto_selects_w
         .files()
         .owner()
         .item_body_edit(EditItemBody {
-            key: body_key,
+            key: body_key.clone(),
             command_id: uuid_id(),
             expected_version: Some(body_initial.state.applied_version),
             text: body_text,
@@ -2231,6 +2231,7 @@ async fn open_host_runs_non_blocking_background_search_warmup_and_auto_selects_w
     let mut warmup_rx = reopened
         .search_warmup_status()
         .expect("TroveHost::open must start background search warmup");
+    let mut first_cycle = 0u64;
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             {
@@ -2241,6 +2242,7 @@ async fn open_host_runs_non_blocking_background_search_warmup_and_auto_selects_w
                         "warmup error: {:?}",
                         snap.last_error
                     );
+                    first_cycle = snap.cycles_completed;
                     break;
                 }
             }
@@ -2250,30 +2252,26 @@ async fn open_host_runs_non_blocking_background_search_warmup_and_auto_selects_w
     .await
     .expect("background search warmup should finish promptly");
 
-    // Verify search watermark now covers current head & body cursor, and token is immediately searchable.
+    // Verify search_readiness covers current head & body cursor and search_if_ready
+    // serves the hit immediately without blocking.
     let state = reopened.files().owner().item_state(space()).await.unwrap();
-    let readiness = reopened
-        .files()
-        .owner()
-        .item_body_sync_readiness(space(), Some(vec![WORK_BODY_TYPE.into()]))
-        .await
-        .unwrap();
-    let watermark = trove_host::search_warmup::inspect_search_watermark(
-        reopened.files().owner().as_ref(),
-        WORKSPACE,
-    )
-    .await
-    .unwrap()
-    .expect("search watermark must be populated by background warmup");
-    assert!(watermark.covers(
-        &state.epoch,
-        state.change_head,
-        &readiness.body_change_cursor
-    ));
+    let search_state =
+        trove_host::search_warmup::search_readiness(&reopened.files().owner(), WORKSPACE)
+            .await
+            .unwrap();
+    assert!(search_state.is_fully_ready());
+    assert!(search_state.index_caught_up);
+    assert_eq!(search_state.graph_version.epoch, state.epoch);
+    assert_eq!(search_state.graph_version.change_head, state.change_head);
+    let incarnation_before = search_state
+        .search_incarnation
+        .clone()
+        .expect("warmed search index must report incarnation");
 
-    let page = Library::local(reopened.files().owner(), WORKSPACE)
+    let library = Library::local(reopened.files().owner(), WORKSPACE);
+    let page = library
         .catalog()
-        .search(SearchRequest {
+        .search_if_ready(SearchRequest {
             text: warmup_token.into(),
             scope: ItemQueryScope::All,
             predicate: ItemPredicate::default(),
@@ -2281,8 +2279,73 @@ async fn open_host_runs_non_blocking_background_search_warmup_and_auto_selects_w
             limit: 16,
         })
         .await
-        .unwrap();
+        .unwrap()
+        .expect("warmed index must serve search_if_ready immediately");
     assert!(page.hits.iter().any(|hit| hit.item_id == work_id));
+
+    // Edit the work_body text (advancing body_cursor without graph head change)
+    // and verify background warmup incrementally indexes the new body token
+    // while keeping the exact same search incarnation (zero full rebuild).
+    let updated_token = "incbodywarmup9981marker";
+    let body_current = reopened
+        .files()
+        .owner()
+        .item_body_get(body_key.clone())
+        .await
+        .unwrap();
+    reopened
+        .files()
+        .owner()
+        .item_body_edit(EditItemBody {
+            key: body_key,
+            command_id: uuid_id(),
+            expected_version: Some(body_current.state.applied_version),
+            text: format!("{} {updated_token}", "incremental body update ".repeat(80)),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            {
+                let snap = warmup_rx.borrow_and_update();
+                if snap.cycles_completed > first_cycle {
+                    assert!(
+                        snap.last_error.is_none(),
+                        "incremental warmup error: {:?}",
+                        snap.last_error
+                    );
+                    break;
+                }
+            }
+            warmup_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("background warmup should incrementally catch up after work_body edit");
+
+    let search_after =
+        trove_host::search_warmup::search_readiness(&reopened.files().owner(), WORKSPACE)
+            .await
+            .unwrap();
+    assert!(search_after.is_fully_ready());
+    assert_eq!(
+        search_after.search_incarnation.as_deref(),
+        Some(incarnation_before.as_str()),
+        "incremental work_body warmup must preserve search incarnation without full rebuild"
+    );
+    let updated_page = library
+        .catalog()
+        .search_if_ready(SearchRequest {
+            text: updated_token.into(),
+            scope: ItemQueryScope::All,
+            predicate: ItemPredicate::default(),
+            after: String::new(),
+            limit: 16,
+        })
+        .await
+        .unwrap()
+        .expect("incrementally warmed work_body token must be immediately searchable");
+    assert!(updated_page.hits.iter().any(|hit| hit.item_id == work_id));
 
     reopened.close().await.unwrap();
 }

@@ -238,20 +238,36 @@ pub(super) async fn publish(
                 },
             })?;
         }
-        let saved_plan_raw = library
+        let saved_item = library.saved_views().get(selection.item_id.clone()).await?;
+        let merged_providers = if runtime_providers.is_empty() {
+            saved_item.definition.providers
+        } else {
+            let mut merged: std::collections::BTreeMap<String, _> = saved_item
+                .definition
+                .providers
+                .into_iter()
+                .map(|spec| (spec.id.clone(), spec))
+                .collect();
+            for spec in &runtime_providers {
+                merged.insert(spec.id.clone(), spec.clone());
+            }
+            merged.into_values().collect()
+        };
+        let plan = library
             .saved_views()
-            .open(selection.item_id.clone())
+            .open_with_runtime_providers(selection.item_id.clone(), &merged_providers)
             .await?;
-        let mut directory = saved_plan_raw.root.clone();
+        let mut directory = plan.root.clone();
         for name in &selection.path {
             let result = library
                 .saved_views()
-                .lookup(
+                .lookup_with_runtime_providers(
                     selection.item_id.clone(),
+                    &merged_providers,
                     ViewLookupRequest {
-                        view: saved_plan_raw.definition.identity.clone(),
+                        view: plan.definition.identity.clone(),
                         directory,
-                        generation: saved_plan_raw.generation.clone(),
+                        generation: plan.generation.clone(),
                         name: name.clone(),
                     },
                 )
@@ -264,28 +280,6 @@ pub(super) async fn publish(
             };
             directory = key;
         }
-        // Overlay runtime plugin manifests without writing anything to CRDT.
-        let plan = if runtime_providers.is_empty() {
-            saved_plan_raw
-        } else {
-            let mut merged: std::collections::BTreeMap<String, _> = saved_plan_raw
-                .definition
-                .providers
-                .iter()
-                .map(|spec| (spec.id.clone(), spec.clone()))
-                .collect();
-            for spec in &runtime_providers {
-                merged.insert(spec.id.clone(), spec.clone());
-            }
-            let merged_vec: Vec<_> = merged.into_values().collect();
-            let candidate = derived::with_runtime_providers(&saved_plan_raw, &merged_vec)
-                .map_err(weft_file_host::Error::from)?;
-            if candidate.node(&directory).is_ok() {
-                candidate
-            } else {
-                saved_plan_raw
-            }
-        };
         let encoded =
             derived::saved_plan(&plan, &directory).map_err(weft_file_host::Error::from)?;
         let boundary_id = host

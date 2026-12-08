@@ -450,3 +450,119 @@ async fn wide_directory_exceeding_byte_budget_spills_and_materializes_exactly_on
     drop(library);
     owner.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn bounded_streaming_spill_preserves_late_page_global_naming_parity() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("spill-parity.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let library = Library::local(owner.clone(), "spill-parity");
+    library.catalog().initialize().await.unwrap();
+
+    // Seed >256 colliding & non-colliding File items where duplicate titles
+    // span early and late backend pages.
+    let mut mutations = Vec::new();
+    for i in 0..3usize {
+        mutations.push(ItemMutation::Create {
+            temp_id: format!("early-dup-{i}"),
+            title: "shared.jpg".into(),
+            kind: ItemContentKind::File,
+            types: vec![presets::FILE_RELATION.into()],
+            properties: Default::default(),
+            file: Some(ItemFile {
+                hash: format!("{:064x}", 1_000 + i),
+                size: 10,
+                media_type: "image/jpeg".into(),
+            }),
+        });
+    }
+    for i in 0..220usize {
+        mutations.push(ItemMutation::Create {
+            temp_id: format!("pad-{i:04}"),
+            title: format!("padding-{i:04}-entry.jpg"),
+            kind: ItemContentKind::File,
+            types: vec![presets::FILE_RELATION.into()],
+            properties: Default::default(),
+            file: Some(ItemFile {
+                hash: format!("{:064x}", 2_000 + i),
+                size: 10,
+                media_type: "image/jpeg".into(),
+            }),
+        });
+    }
+    // Late-page entries colliding with early-page `shared.jpg`!
+    for i in 0..3usize {
+        mutations.push(ItemMutation::Create {
+            temp_id: format!("late-dup-{i}"),
+            title: "shared.jpg".into(),
+            kind: ItemContentKind::File,
+            types: vec![presets::FILE_RELATION.into()],
+            properties: Default::default(),
+            file: Some(ItemFile {
+                hash: format!("{:064x}", 3_000 + i),
+                size: 10,
+                media_type: "image/jpeg".into(),
+            }),
+        });
+    }
+    for chunk in mutations.chunks(64) {
+        library
+            .apply(uuid::Uuid::now_v7().to_string(), None, chunk.to_vec())
+            .await
+            .unwrap();
+    }
+
+    let files_pred = ItemPredicate::from(ItemFilter {
+        types: vec![presets::FILE_RELATION.into()],
+        properties: Vec::new(),
+    });
+
+    // Reference unspilled enumeration (64 MiB default budget).
+    let reference_ns = Namespace::new(owner.clone());
+    let ref_bound = binding(&library, &reference_ns, files_pred.clone()).await;
+    let mut expected = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = reference_ns
+            .page(&ref_bound, &ref_bound.plan.root, &after, 64)
+            .await
+            .unwrap();
+        expected.extend(page.entries.into_iter().map(|e| e.name));
+        if !page.has_more {
+            break;
+        }
+        after = page.through;
+    }
+
+    // Tight 2 KiB budget forcing `trove-core::Views::materialize_directory_bounded`
+    // AND `PendingPages` to spill both Phase 1 entries and external sort runs.
+    let spilled_ns = Namespace::new(owner.clone());
+    *spilled_ns.pending_pages.lock().unwrap() = PendingPages::with_limits(16, 256, 2048);
+    let spill_bound = binding(&library, &spilled_ns, files_pred).await;
+    let mut actual = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = spilled_ns
+            .page(&spill_bound, &spill_bound.plan.root, &after, 64)
+            .await
+            .unwrap();
+        assert_eq!(spilled_ns.materialization_count(), 1);
+        actual.extend(page.entries.into_iter().map(|e| e.name));
+        if !page.has_more {
+            break;
+        }
+        after = page.through;
+    }
+
+    assert_eq!(actual, expected);
+    assert_eq!(actual.len(), 226);
+    assert!(
+        actual.iter().filter(|n| n.starts_with("shared")).count() == 6,
+        "all 6 colliding shared.jpg entries must be disambiguated deterministically"
+    );
+
+    drop(spilled_ns);
+    drop(reference_ns);
+    drop(library);
+    owner.close().await.unwrap();
+}

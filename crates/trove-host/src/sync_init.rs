@@ -1120,7 +1120,7 @@ pub async fn run_sync_init(
         })?;
     }
     let search_started = Instant::now();
-    let search_watermark = match await_bounded(
+    let search_state = match await_bounded(
         host,
         &cancel,
         deadline,
@@ -1130,7 +1130,7 @@ pub async fn run_sync_init(
     )
     .await
     {
-        Ok(watermark) => watermark,
+        Ok(state) => state,
         Err(error) => {
             emit_failed(
                 progress,
@@ -1142,11 +1142,11 @@ pub async fn run_sync_init(
             return Err(error);
         }
     };
-    let search_ready = search_watermark.covers(
-        &final_local.epoch,
-        final_local.change_head,
-        &final_body_readiness.body_change_cursor,
-    );
+    let search_ready = search_state.is_fully_ready()
+        && search_state.graph_version.epoch == final_local.epoch
+        && search_state.graph_version.change_head >= final_local.change_head
+        && search_state.body_cursor.epoch == final_body_readiness.body_change_cursor.epoch
+        && search_state.body_cursor.position >= final_body_readiness.body_change_cursor.position;
     if !search_ready {
         emit_failed(
             progress,
@@ -1159,11 +1159,21 @@ pub async fn run_sync_init(
             "search index readiness check failed",
         )));
     }
+    let (search_epoch, search_change_head) = match &search_state.search_version {
+        Some(version) => (version.epoch.clone(), version.change_head),
+        None => (
+            search_state.graph_version.epoch.clone(),
+            search_state.graph_version.change_head,
+        ),
+    };
     let search_readiness = SearchReadinessReport {
         ready: true,
-        epoch: search_watermark.epoch,
-        change_head: search_watermark.change_head,
-        body_position: search_watermark.body_position,
+        epoch: search_epoch,
+        change_head: search_change_head,
+        body_position: search_state
+            .search_body_cursor
+            .as_ref()
+            .map(|cursor| cursor.position),
         elapsed_ms: u64::try_from(search_started.elapsed().as_millis()).unwrap_or(u64::MAX),
     };
 
