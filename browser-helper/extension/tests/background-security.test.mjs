@@ -485,3 +485,223 @@ test("background records external_operation_uncertain in unconfirmedOps, persist
   });
   assert.equal(snapAfterGet.unconfirmed.length, 0);
 });
+
+test("background installs extension-only declarative Referer preview rules, gates bridge connection confirmation & reconnect, runs SPA observation queries, and bounds viewModeBySite", async (t) => {
+  const prevChrome = globalThis.chrome;
+  const listeners = {
+    onInstalled: [],
+    onStartup: [],
+    onAlarm: [],
+    onMessage: [],
+    onMessageExternal: [],
+    permissionsAdded: [],
+    tabsUpdated: [],
+    webRequestHeaders: [],
+    portMessage: [],
+    portDisconnect: []
+  };
+  let connectCount = 0;
+  let activeSessionRules = [];
+  const dnrCalls = [];
+  const badgeUpdates = [];
+  const tabMessages = [];
+  const storage = { nativeBrowserId: "01941234-5678-7abc-8def-0123456789ab" };
+  const sessionStorage = {};
+  const extId = "b".repeat(32);
+
+  registerSiteAdapter({
+    id: "gallery-spa",
+    provider: "trove.gallery-spa",
+    matchesUrl: (u) => u.hostname === "gallery.example",
+    previewHeaderRules: [
+      {
+        id: "gallery-cdn-ref",
+        urlFilter: "||cdn.gallery.example/",
+        resourceTypes: ["image", "media"],
+        referer: "https://gallery.example/"
+      }
+    ],
+    passiveObserver: {
+      id: "gallery-spa-obs",
+      matches: ["https://gallery.example/*"],
+      messageType: "gallery_obs_v1"
+    }
+  });
+
+  globalThis.chrome = {
+    runtime: {
+      id: extId,
+      getManifest: () => ({ manifest_version: 3, name: "Trove", version: "0.6.19" }),
+      getURL: (p) => `chrome-extension://${extId}/${p}`,
+      reload: () => {},
+      connectNative: () => {
+        connectCount += 1;
+        return {
+          onMessage: { addListener: (fn) => listeners.portMessage.push(fn) },
+          onDisconnect: { addListener: (fn) => listeners.portDisconnect.push(fn) },
+          postMessage: () => {},
+          disconnect: () => {}
+        };
+      },
+      onInstalled: { addListener: (fn) => listeners.onInstalled.push(fn) },
+      onStartup: { addListener: (fn) => listeners.onStartup.push(fn) },
+      onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
+      onMessageExternal: { addListener: (fn) => listeners.onMessageExternal.push(fn) },
+      sendMessage: () => Promise.resolve()
+    },
+    management: {
+      getSelf: async () => ({ id: extId, installType: "development" })
+    },
+    permissions: {
+      contains: async () => true,
+      onAdded: { addListener: (fn) => listeners.permissionsAdded.push(fn) }
+    },
+    declarativeNetRequest: {
+      getSessionRules: async () => activeSessionRules,
+      updateSessionRules: async (update) => {
+        dnrCalls.push(update);
+        const removeSet = new Set(update.removeRuleIds ?? []);
+        activeSessionRules = [
+          ...activeSessionRules.filter((r) => !removeSet.has(r.id)),
+          ...(update.addRules ?? [])
+        ];
+      }
+    },
+    tabs: {
+      onUpdated: { addListener: (fn) => listeners.tabsUpdated.push(fn) },
+      onRemoved: { addListener: () => {} },
+      sendMessage: async (tabId, msg, opts) => {
+        tabMessages.push({ tabId, msg, opts });
+        if (msg?.type === "query_passive_observation") {
+          return {
+            ok: true,
+            messageType: "gallery_obs_v1",
+            observations: [
+              {
+                work_id: "gallery:work:77",
+                assets: [
+                  { asset_id: "p0", url: "https://cdn.gallery.example/p0.jpg", kind: "image" },
+                  { asset_id: "p1", url: "https://cdn.gallery.example/p1.jpg", kind: "image" }
+                ]
+              }
+            ]
+          };
+        }
+        return null;
+      }
+    },
+    storage: {
+      local: {
+        setAccessLevel: async () => {},
+        get: async (k) => ({ [k]: storage[k] }),
+        set: async (obj) => { Object.assign(storage, obj); }
+      },
+      session: {
+        get: async (k) => ({ [k]: sessionStorage[k] }),
+        set: async (obj) => { Object.assign(sessionStorage, obj); }
+      }
+    },
+    alarms: {
+      create: async () => {},
+      onAlarm: { addListener: (fn) => listeners.onAlarm.push(fn) }
+    },
+    action: {
+      setBadgeText: async (args) => { badgeUpdates.push(args); },
+      setBadgeBackgroundColor: async () => {}
+    }
+  };
+  t.after(() => {
+    globalThis.chrome = prevChrome;
+    resetSiteAdapters();
+  });
+
+  await import(`../background.js?sec=${++seq}`);
+  await new Promise((r) => setTimeout(r, 20));
+
+  const popupSender = { id: extId, url: `chrome-extension://${extId}/popup.html` };
+  const contentSender = { id: extId, tab: { id: 15, url: "https://gallery.example/work/77" }, frameId: 0 };
+  const dispatchMessage = (msg, sender = popupSender) => new Promise((resolve) => {
+    let responded = false;
+    const isAsync = listeners.onMessage[0](msg, sender, (reply) => {
+      responded = true;
+      resolve({ handled: true, reply });
+    });
+    if (!isAsync && !responded) resolve({ handled: false, reply: undefined });
+  });
+
+  // 1) Declarative preview Referer rule installed strictly scoped to extension initiatorDomains & Referer only!
+  assert.equal(activeSessionRules.length, 1);
+  assert.equal(activeSessionRules[0].id, 10001);
+  assert.deepEqual(activeSessionRules[0].condition.initiatorDomains, [extId]);
+  assert.deepEqual(activeSessionRules[0].condition.resourceTypes, ["image", "media"]);
+  assert.equal(activeSessionRules[0].condition.urlFilter, "||cdn.gallery.example/");
+  assert.deepEqual(activeSessionRules[0].action, {
+    type: "modifyHeaders",
+    requestHeaders: [{ header: "Referer", operation: "set", value: "https://gallery.example/" }]
+  });
+
+  // 2) Before first native frame, bridge_snapshot MUST report connected: false, connecting: true!
+  const beforeConfirm = await dispatchMessage({ type: "bridge_snapshot" });
+  assert.equal(beforeConfirm.reply.connected, false);
+  assert.equal(beforeConfirm.reply.connecting, true);
+
+  // First valid native bridge_state flips connected: true, connecting: false!
+  listeners.portMessage[0]({
+    version: 1,
+    type: "bridge_state",
+    state: { host_connected: true, nodes: [], preferences: {}, jobs: [] }
+  });
+  const afterConfirm = await dispatchMessage({ type: "bridge_snapshot" });
+  assert.equal(afterConfirm.reply.connected, true);
+  assert.equal(afterConfirm.reply.connecting, false);
+
+  // Disconnect -> connected: false, connecting: false; content script blocked from bridge_reconnect & query_tab_observations!
+  listeners.portDisconnect[0]();
+  await new Promise((r) => setTimeout(r, 10));
+  const afterDisconnect = await dispatchMessage({ type: "bridge_snapshot" });
+  assert.equal(afterDisconnect.reply.connected, false);
+  assert.equal(afterDisconnect.reply.connecting, false);
+  assert.equal((await dispatchMessage({ type: "bridge_reconnect" }, contentSender)).handled, false);
+  assert.equal((await dispatchMessage({ type: "query_tab_observations", tabId: 15, url: "https://gallery.example/work/77" }, contentSender)).handled, false);
+
+  // Trusted popup calling bridge_reconnect immediately triggers connectNative without waiting 30s!
+  const countBeforeReconnect = connectCount;
+  const recRes = await dispatchMessage({ type: "bridge_reconnect" });
+  assert.equal(recRes.reply.ok, true);
+  assert.equal(connectCount, countBeforeReconnect + 1);
+  assert.equal(recRes.reply.connected, false);
+  assert.equal(recRes.reply.connecting, true);
+
+  // 3) permissions.onAdded attaches webRequest lazily and re-syncs preview DNR rules!
+  globalThis.chrome.webRequest = {
+    onHeadersReceived: { addListener: (fn) => listeners.webRequestHeaders.push(fn) }
+  };
+  const dnrCountBefore = dnrCalls.length;
+  listeners.permissionsAdded[0]();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(listeners.webRequestHeaders.length, 1);
+  assert.ok(dnrCalls.length > dnrCountBefore);
+
+  // 4) SPA URL change triggers tabs.sendMessage(query_passive_observation, { frameId: 0 }) and updates badge live!
+  listeners.tabsUpdated[0](15, { url: "https://gallery.example/work/77" }, { url: "https://gallery.example/work/77" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(tabMessages.some((m) => m.tabId === 15 && m.msg.type === "query_passive_observation" && m.opts?.frameId === 0));
+  assert.ok(badgeUpdates.some((b) => b.tabId === 15 && b.text === "2"));
+  const sniffAfterSpa = await dispatchMessage({ type: "tab_sniff_state", tabId: 15, url: "https://gallery.example/work/77" });
+  assert.equal(sniffAfterSpa.reply.observations.length, 1);
+  assert.equal(sniffAfterSpa.reply.observations[0].snapshot.work_id, "gallery:work:77");
+
+  // 5) ui_prefs_set persists bounded viewModeBySite <= 128 entries and rejects invalid values!
+  const bulkModes = Object.fromEntries(
+    Array.from({ length: 140 }, (_, i) => [`site-${i}.example`, i % 2 === 0 ? "grid" : "list"])
+  );
+  bulkModes["invalid mode"] = "grid";
+  bulkModes["bad.example"] = "carousel";
+  const prefsRes = await dispatchMessage({ type: "ui_prefs_set", prefs: { viewModeBySite: bulkModes } });
+  const savedKeys = Object.keys(prefsRes.reply.viewModeBySite);
+  assert.equal(savedKeys.length, 128);
+  assert.equal(prefsRes.reply.viewModeBySite["invalid mode"], undefined);
+  assert.equal(prefsRes.reply.viewModeBySite["bad.example"], undefined);
+  assert.equal(prefsRes.reply.viewModeBySite["site-139.example"], "list");
+  assert.equal(prefsRes.reply.viewModeBySite["site-0.example"], undefined);
+});

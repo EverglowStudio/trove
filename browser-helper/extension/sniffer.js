@@ -8,7 +8,11 @@ export const MAX_DEEP_SEARCH_INPUT_BYTES = 2 * 1024 * 1024;
 export const MAX_DEEP_SEARCH_CANDIDATES = 128;
 const MAX_TAB_ITEMS = 128;
 const MAX_TAB_OBSERVATIONS = 32;
+const MAX_OBSERVED_ASSET_VARIANTS = 16;
 const MAX_HLS_VARIANTS = 64;
+const MAX_PERSISTED_TABS = 24;
+const MAX_PERSISTED_BYTES = 1024 * 1024;
+export const SNIFFER_SESSION_KEY = "troveSnifferStateV1";
 const ALLOWED_ASSET_KINDS = new Set(["image", "video", "audio", "file"]);
 
 /**
@@ -100,9 +104,11 @@ export function sanitizePassiveObservation(raw) {
     const canonicalId = cleanSingleLine(raw.author.canonical_id, 256);
     const displayName = cleanSingleLine(raw.author.display_name, 256);
     const handle = cleanSingleLine(raw.author.handle, 128);
+    const profileUrl = safeHttpUrl(raw.author.profile_url);
     if (canonicalId) author.canonical_id = canonicalId;
     if (displayName) author.display_name = displayName;
     if (handle) author.handle = handle;
+    if (profileUrl) author.profile_url = profileUrl;
     if (Object.keys(author).length) out.author = author;
   }
 
@@ -124,12 +130,44 @@ export function sanitizePassiveObservation(raw) {
       if (displayName) asset.display_name = displayName;
       const mimeType = cleanSingleLine(entry.mime_type, 128);
       if (mimeType) asset.mime_type = mimeType;
+      const posterUrl = safeHttpUrl(entry.poster_url);
+      if (posterUrl) asset.poster_url = posterUrl;
+      const thumbnailUrl = safeHttpUrl(entry.thumbnail_url);
+      if (thumbnailUrl) asset.thumbnail_url = thumbnailUrl;
       if (Number.isSafeInteger(entry.width) && entry.width > 0) asset.width = entry.width;
       if (Number.isSafeInteger(entry.height) && entry.height > 0) asset.height = entry.height;
       if (Number.isSafeInteger(entry.duration_ms) && entry.duration_ms > 0) asset.duration_ms = entry.duration_ms;
       if (Number.isSafeInteger(entry.bitrate_bps) && entry.bitrate_bps > 0) asset.bitrate_bps = entry.bitrate_bps;
       if (Number.isSafeInteger(entry.size_bytes) && entry.size_bytes > 0) asset.size_bytes = entry.size_bytes;
       if (Number.isSafeInteger(entry.order_index) && entry.order_index >= 0) asset.order_index = entry.order_index;
+      if (Array.isArray(entry.variants) && entry.variants.length) {
+        const variants = [];
+        const seenVariantIds = new Set();
+        for (const rawVariant of entry.variants) {
+          if (!rawVariant || typeof rawVariant !== "object" || Array.isArray(rawVariant)) continue;
+          const vId = cleanSingleLine(rawVariant.id, 128);
+          const vUrl = safeHttpUrl(rawVariant.url);
+          const vLabel = rawVariant.label === undefined
+            ? vId
+            : cleanSingleLine(rawVariant.label, 64);
+          if (!vId || !vLabel || !vUrl || seenVariantIds.has(vId)) continue;
+          seenVariantIds.add(vId);
+          const variant = { id: vId, label: vLabel, url: vUrl };
+          if (Number.isSafeInteger(rawVariant.width) && rawVariant.width > 0) variant.width = rawVariant.width;
+          if (Number.isSafeInteger(rawVariant.height) && rawVariant.height > 0) variant.height = rawVariant.height;
+          if (Number.isSafeInteger(rawVariant.bitrate_bps) && rawVariant.bitrate_bps > 0) {
+            variant.bitrate_bps = rawVariant.bitrate_bps;
+          }
+          if (Number.isSafeInteger(rawVariant.size_bytes) && rawVariant.size_bytes > 0) {
+            variant.size_bytes = rawVariant.size_bytes;
+          }
+          const vMime = cleanSingleLine(rawVariant.mime_type, 128);
+          if (vMime) variant.mime_type = vMime;
+          variants.push(variant);
+          if (variants.length >= MAX_OBSERVED_ASSET_VARIANTS) break;
+        }
+        if (variants.length) asset.variants = variants;
+      }
       assets.push(asset);
       if (assets.length >= 128) break;
     }
@@ -220,8 +258,13 @@ export function deduplicateMediaItems(items, { minImageDimension = DEFAULT_MIN_I
       if (!existing.durationMs && item.durationMs) existing.durationMs = item.durationMs;
       if (!existing.bitrateBps && item.bitrateBps) existing.bitrateBps = item.bitrateBps;
       if (!existing.sizeBytes && item.sizeBytes) existing.sizeBytes = item.sizeBytes;
+      if (!existing.estimatedSizeBytes && item.estimatedSizeBytes) existing.estimatedSizeBytes = item.estimatedSizeBytes;
+      if (!existing.segmentCount && item.segmentCount) existing.segmentCount = item.segmentCount;
       if (!existing.mimeType && item.mimeType) existing.mimeType = item.mimeType;
       if (!existing.previewUrl && item.previewUrl) existing.previewUrl = item.previewUrl;
+      if (!existing.posterUrl && item.posterUrl) existing.posterUrl = item.posterUrl;
+      if (!existing.thumbnailUrl && item.thumbnailUrl) existing.thumbnailUrl = item.thumbnailUrl;
+      if (!existing.thumbnailSprite && item.thumbnailSprite) existing.thumbnailSprite = item.thumbnailSprite;
       if (!existing.sourceKey && item.sourceKey) existing.sourceKey = item.sourceKey;
       if (!existing.mediaExternalId && item.mediaExternalId) existing.mediaExternalId = item.mediaExternalId;
       if (!existing.media_external_id && item.media_external_id) existing.media_external_id = item.media_external_id;
@@ -286,11 +329,25 @@ export class MediaSniffer {
   #tabs = new Map();
   #observations = new Map();
   #tabDocs = new Map();
+  #tabTouchedAt = new Map();
   #minImageDimension = DEFAULT_MIN_IMAGE_DIMENSION;
   #api;
+  #onSpaUrlChange;
+  #onTabComplete;
+  #persistDebounceMs;
+  #persistTimer = null;
+  #hydrationPromise = null;
+  #hydrated = false;
+  #webRequestInstalled = false;
+  #tabRemovedInstalled = false;
+  #tabUpdatedInstalled = false;
+  #webNavInstalled = false;
 
-  constructor(api) {
+  constructor(api, { onSpaUrlChange = null, onTabComplete = null, persistDebounceMs = 150 } = {}) {
     this.#api = api;
+    this.#onSpaUrlChange = typeof onSpaUrlChange === "function" ? onSpaUrlChange : null;
+    this.#onTabComplete = typeof onTabComplete === "function" ? onTabComplete : null;
+    this.#persistDebounceMs = Number.isFinite(persistDebounceMs) && persistDebounceMs >= 0 ? persistDebounceMs : 150;
   }
 
   setMinImageDimension(value) {
@@ -303,30 +360,57 @@ export class MediaSniffer {
     return this.#minImageDimension;
   }
 
+  get isHydrated() {
+    return this.#hydrated;
+  }
+
   install() {
-    if (this.#api?.webRequest?.onHeadersReceived?.addListener) {
+    if (!this.#webRequestInstalled && this.#api?.webRequest?.onHeadersReceived?.addListener) {
+      this.#webRequestInstalled = true;
       this.#api.webRequest.onHeadersReceived.addListener(
         (details) => { this.onHeadersReceived(details); },
         { urls: ["http://*/*", "https://*/*"] },
         ["responseHeaders"]
       );
     }
-    if (this.#api?.tabs?.onRemoved?.addListener) {
+    if (!this.#tabRemovedInstalled && this.#api?.tabs?.onRemoved?.addListener) {
+      this.#tabRemovedInstalled = true;
       this.#api.tabs.onRemoved.addListener((tabId) => { this.clearTab(tabId); });
     }
-    if (this.#api?.tabs?.onUpdated?.addListener) {
+    if (!this.#tabUpdatedInstalled && this.#api?.tabs?.onUpdated?.addListener) {
+      this.#tabUpdatedInstalled = true;
       this.#api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         const nextUrl = normalizeDocUrl(changeInfo?.url ?? tab?.url);
         const current = this.#tabDocs.get(tabId);
-        // Clear on ANY reload (`status === "loading"` even for same URL) OR any URL/SPA change.
-        if (changeInfo?.status === "loading"
-            || (typeof changeInfo?.url === "string" && nextUrl !== current?.url)) {
+        // Full document load or reload (`status === "loading"`) always resets tab state.
+        if (changeInfo?.status === "loading") {
           this.clearTab(tabId);
           this.#tabDocs.set(tabId, { url: nextUrl, documentId: null });
+          return;
+        }
+        // SPA URL change while document stays alive: prune entries from prior URLs,
+        // retain any entries already recorded for `nextUrl`, keep `documentId`, and notify callback.
+        if (typeof changeInfo?.url === "string" && nextUrl !== current?.url) {
+          this.#pruneTabForSpaUrl(tabId, nextUrl, current?.documentId ?? null);
+          if (this.#onSpaUrlChange && nextUrl) {
+            try { this.#onSpaUrlChange(tabId, nextUrl, tab); } catch { /* Isolate callback errors. */ }
+          }
+          return;
+        }
+        if (changeInfo?.status === "complete" && nextUrl) {
+          if (!current) {
+            this.#tabDocs.set(tabId, { url: nextUrl, documentId: null });
+          } else if (!current.url) {
+            current.url = nextUrl;
+          }
+          if (this.#onTabComplete) {
+            try { this.#onTabComplete(tabId, nextUrl, tab); } catch { /* Isolate callback errors. */ }
+          }
         }
       });
     }
-    if (this.#api?.webNavigation?.onCommitted?.addListener) {
+    if (!this.#webNavInstalled && this.#api?.webNavigation?.onCommitted?.addListener) {
+      this.#webNavInstalled = true;
       this.#api.webNavigation.onCommitted.addListener((details) => {
         if (details && Number.isSafeInteger(details.tabId) && details.frameId === 0) {
           this.clearTab(details.tabId);
@@ -337,6 +421,139 @@ export class MediaSniffer {
         }
       });
     }
+  }
+
+  #pruneTabForSpaUrl(tabId, nextUrl, documentId) {
+    const existingMedia = this.#tabs.get(tabId);
+    if (existingMedia) {
+      const keptMedia = nextUrl ? existingMedia.filter((item) => item.pageUrl === nextUrl) : [];
+      if (keptMedia.length) this.#tabs.set(tabId, keptMedia);
+      else this.#tabs.delete(tabId);
+    }
+    const existingObs = this.#observations.get(tabId);
+    if (existingObs) {
+      const keptObs = nextUrl ? existingObs.filter((entry) => entry.pageUrl === nextUrl) : [];
+      if (keptObs.length) this.#observations.set(tabId, keptObs);
+      else this.#observations.delete(tabId);
+    }
+    this.#tabDocs.set(tabId, { url: nextUrl, documentId });
+    this.#tabTouchedAt.set(tabId, Date.now());
+    this.syncBadge(tabId);
+    this.#schedulePersist();
+  }
+
+  #schedulePersist() {
+    if (typeof this.#api?.storage?.session?.set !== "function") return;
+    if (this.#persistTimer !== null) return;
+    if (this.#persistDebounceMs === 0) {
+      void this.flushPersistence();
+      return;
+    }
+    this.#persistTimer = setTimeout(() => {
+      this.#persistTimer = null;
+      void this.flushPersistence();
+    }, this.#persistDebounceMs);
+  }
+
+  async flushPersistence() {
+    if (this.#persistTimer !== null) {
+      clearTimeout(this.#persistTimer);
+      this.#persistTimer = null;
+    }
+    if (typeof this.#api?.storage?.session?.set !== "function") return;
+    const allTabIds = new Set([
+      ...this.#tabs.keys(),
+      ...this.#observations.keys()
+    ]);
+    const sortedTabIds = [...allTabIds]
+      .sort((a, b) => (this.#tabTouchedAt.get(b) ?? 0) - (this.#tabTouchedAt.get(a) ?? 0))
+      .slice(0, MAX_PERSISTED_TABS);
+
+    const entries = [];
+    for (const tabId of sortedTabIds) {
+      const media = (this.#tabs.get(tabId) ?? []).slice(0, MAX_TAB_ITEMS);
+      const observations = (this.#observations.get(tabId) ?? []).slice(-MAX_TAB_OBSERVATIONS);
+      if (!media.length && !observations.length) continue;
+      entries.push({
+        tabId,
+        doc: this.#tabDocs.get(tabId) ?? null,
+        touchedAt: this.#tabTouchedAt.get(tabId) ?? Date.now(),
+        media,
+        observations
+      });
+    }
+
+    const encoder = new TextEncoder();
+    while (entries.length > 0) {
+      const payload = { version: 1, tabs: entries };
+      if (encoder.encode(JSON.stringify(payload)).byteLength <= MAX_PERSISTED_BYTES) {
+        try {
+          await this.#api.storage.session.set({ [SNIFFER_SESSION_KEY]: payload });
+        } catch { /* Best-effort MV3 session persistence. */ }
+        return;
+      }
+      entries.pop();
+    }
+    try {
+      await this.#api.storage.session.set({ [SNIFFER_SESSION_KEY]: { version: 1, tabs: [] } });
+    } catch { /* Best-effort MV3 session persistence. */ }
+  }
+
+  hydrate() {
+    if (this.#hydrationPromise) return this.#hydrationPromise;
+    this.#hydrationPromise = (async () => {
+      if (typeof this.#api?.storage?.session?.get !== "function") {
+        this.#hydrated = true;
+        return;
+      }
+      try {
+        const stored = await this.#api.storage.session.get(SNIFFER_SESSION_KEY);
+        const payload = stored?.[SNIFFER_SESSION_KEY];
+        if (!payload || payload.version !== 1 || !Array.isArray(payload.tabs)) return;
+        for (const entry of payload.tabs.slice(0, MAX_PERSISTED_TABS)) {
+          if (!entry || !Number.isSafeInteger(entry.tabId) || entry.tabId < 0) continue;
+          const tabId = entry.tabId;
+          // Do not overwrite tabs that already received live events before hydration finished.
+          if (this.#tabs.has(tabId) || this.#observations.has(tabId) || this.#tabDocs.has(tabId)) continue;
+          if (entry.doc && typeof entry.doc === "object") {
+            this.#tabDocs.set(tabId, {
+              url: normalizeDocUrl(entry.doc.url),
+              documentId: typeof entry.doc.documentId === "string" ? entry.doc.documentId : null
+            });
+          }
+          if (Array.isArray(entry.media) && entry.media.length) {
+            const restoredMedia = deduplicateMediaItems(entry.media.slice(0, MAX_TAB_ITEMS), { minImageDimension: 0 });
+            if (restoredMedia.length) this.#tabs.set(tabId, restoredMedia);
+          }
+          if (Array.isArray(entry.observations) && entry.observations.length) {
+            const restoredObs = [];
+            let totalBytes = 0;
+            for (const rawObs of entry.observations.slice(-MAX_TAB_OBSERVATIONS)) {
+              if (!rawObs || typeof rawObs.adapterId !== "string") continue;
+              const sanitized = sanitizePassiveObservation(rawObs.snapshot);
+              if (!sanitized) continue;
+              if (restoredObs.length > 0 && totalBytes + sanitized.byteSize > MAX_TAB_OBSERVATION_BYTES) continue;
+              totalBytes += sanitized.byteSize;
+              restoredObs.push({
+                adapterId: rawObs.adapterId,
+                snapshot: sanitized.snapshot,
+                byteSize: sanitized.byteSize,
+                documentId: typeof rawObs.documentId === "string" ? rawObs.documentId : null,
+                pageUrl: normalizeDocUrl(rawObs.pageUrl),
+                observedAtMs: Number.isFinite(rawObs.observedAtMs) ? rawObs.observedAtMs : Date.now()
+              });
+            }
+            if (restoredObs.length) this.#observations.set(tabId, restoredObs);
+          }
+          this.#tabTouchedAt.set(tabId, Number.isFinite(entry.touchedAt) ? entry.touchedAt : Date.now());
+          this.syncBadge(tabId);
+        }
+      } catch { /* Ignore unavailable session storage. */ }
+      finally {
+        this.#hydrated = true;
+      }
+    })();
+    return this.#hydrationPromise;
   }
 
   onHeadersReceived(details) {
@@ -373,7 +590,9 @@ export class MediaSniffer {
     if (list.length >= MAX_TAB_ITEMS && !list.some((existing) => existing.url === item.url)) return;
     const merged = deduplicateMediaItems([...list, item], { minImageDimension: this.#minImageDimension });
     this.#tabs.set(details.tabId, merged);
+    this.#tabTouchedAt.set(details.tabId, Date.now());
     this.syncBadge(details.tabId);
+    this.#schedulePersist();
   }
 
   recordObservation(tabId, adapterId, rawSnapshot, context = {}) {
@@ -401,21 +620,36 @@ export class MediaSniffer {
       ring = [];
       this.#observations.set(tabId, ring);
     }
-    ring.push({
-      adapterId,
-      snapshot: sanitized.snapshot,
-      byteSize: sanitized.byteSize,
-      documentId: obsDocId ?? this.#tabDocs.get(tabId)?.documentId ?? null,
-      pageUrl: obsUrl ?? this.#tabDocs.get(tabId)?.url ?? null,
-      observedAtMs: Date.now()
-    });
+    const effectiveDocId = obsDocId ?? this.#tabDocs.get(tabId)?.documentId ?? null;
+    const effectivePageUrl = obsUrl ?? this.#tabDocs.get(tabId)?.url ?? null;
+    const serializedKey = JSON.stringify(sanitized.snapshot);
+    const existingDup = ring.find((entry) => (
+      entry.adapterId === adapterId
+      && entry.pageUrl === effectivePageUrl
+      && entry.documentId === effectiveDocId
+      && JSON.stringify(entry.snapshot) === serializedKey
+    ));
+    if (existingDup) {
+      existingDup.observedAtMs = Date.now();
+    } else {
+      ring.push({
+        adapterId,
+        snapshot: sanitized.snapshot,
+        byteSize: sanitized.byteSize,
+        documentId: effectiveDocId,
+        pageUrl: effectivePageUrl,
+        observedAtMs: Date.now()
+      });
+    }
     // Enforce both per-tab count cap and strict per-tab 512 KiB byte cap.
     let totalBytes = ring.reduce((sum, entry) => sum + entry.byteSize, 0);
     while (ring.length > MAX_TAB_OBSERVATIONS || (ring.length > 1 && totalBytes > MAX_TAB_OBSERVATION_BYTES)) {
       const removed = ring.shift();
       totalBytes -= removed?.byteSize ?? 0;
     }
+    this.#tabTouchedAt.set(tabId, Date.now());
     this.syncBadge(tabId, "site");
+    this.#schedulePersist();
     return true;
   }
 
@@ -455,10 +689,13 @@ export class MediaSniffer {
   }
 
   clearTab(tabId) {
+    const hadData = this.#tabs.has(tabId) || this.#observations.has(tabId);
     this.#tabs.delete(tabId);
     this.#observations.delete(tabId);
     this.#tabDocs.delete(tabId);
+    this.#tabTouchedAt.delete(tabId);
     updateTabBadge(this.#api, tabId, 0, "neutral");
+    if (hadData) this.#schedulePersist();
   }
 }
 

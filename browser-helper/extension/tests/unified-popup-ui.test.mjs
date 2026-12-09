@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { initUnifiedUi, evaluateClientSubscriptionEligibility } from "../popup-ui.js";
+import { initUnifiedUi, evaluateClientSubscriptionEligibility, computeEstimatedSizeBytes } from "../popup-ui.js";
 import { registerSiteAdapter, resetSiteAdapters } from "../adapters/registry.js";
 
 class FakeElement {
@@ -13,11 +13,16 @@ class FakeElement {
   className = "";
   src = "";
   alt = "";
+  poster = "";
+  videoWidth = 0;
+  videoHeight = 0;
+  duration = NaN;
   type = "";
   controls = false;
   muted = false;
   preload = "";
   selected = false;
+  style = {};
   dataset = {};
   attrs = new Map();
   children = [];
@@ -160,12 +165,21 @@ function sampleBridgeState() {
   };
 }
 
-test("manifest declares sidePanel with popup.html and keeps single-GUI constraints", async () => {
+test("manifest declares sidePanel with popup.html, declarativeNetRequestWithHostAccess, keeps single-GUI constraints, and popup.css enforces layout invariants", async () => {
   const manifest = JSON.parse(await readFile(new URL("../manifest.json", import.meta.url), "utf8"));
   assert.ok(manifest.permissions.includes("sidePanel"));
+  assert.ok(manifest.permissions.includes("declarativeNetRequestWithHostAccess"));
   assert.deepEqual(manifest.side_panel, { default_path: "popup.html" });
   assert.equal(manifest.options_page, undefined);
   assert.equal(manifest.options_ui, undefined);
+
+  const css = await readFile(new URL("../popup.css", import.meta.url), "utf8");
+  assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
+  assert.match(css, /body\s*\{[^}]*width:\s*580px/);
+  assert.match(css, /\.media-card\s*\{[^}]*flex-shrink:\s*0/);
+  assert.match(css, /\.author-controls\s*>\s*\*\s*\{\s*min-width:\s*0;\s*\}/);
+  assert.match(css, /\.inline-field\s+select,\s*\.inline-field\s+input\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;/);
+  assert.match(css, /grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(124px,\s*1fr\)\)/);
 });
 
 test("evaluateClientSubscriptionEligibility enforces remote-only, provider route_ready, enabled account, and ambiguity rules", () => {
@@ -1731,4 +1745,510 @@ test("generic browser partial selection preserves original 1-based page ordinals
   assert.equal(submitted.length, 2);
   assert.deepEqual(submitted[1].media.map((m) => m.url), ["https://cdn.gallery.example/c.jpg"]);
   assert.deepEqual(submitted[1].selected_asset_ids, ["#ordinal=3"]);
+});
+
+test("truthful bridge state shows 桥接未连接 when disconnected (triggering immediate reconnect) vs 等待节点同步… only when confirmed connected", async (t) => {
+  t.after(() => resetSiteAdapters());
+  resetSiteAdapters();
+
+  // Case 1: Disconnected -> shows "桥接未连接" and sends `bridge_reconnect`.
+  {
+    const { elements, doc } = await createDomFromPopupHtml();
+    let reconnectCalls = 0;
+    const fakeApi = {
+      tabs: { async query() { return [{ id: 1, windowId: 1, url: "https://gallery.example/a", title: "A" }]; } },
+      scripting: { async executeScript() { return []; } },
+      runtime: {
+        async sendMessage(msg) {
+          if (msg.type === "bridge_snapshot") {
+            return { connected: false, connecting: false, state: { host_connected: false, nodes: [], preferences: {}, jobs: [] }, prefs: {} };
+          }
+          if (msg.type === "bridge_reconnect") {
+            reconnectCalls += 1;
+            return { ok: true, connected: false, connecting: false };
+          }
+          if (msg.type === "tab_sniff_state") return { media: [], observations: [] };
+          return {};
+        }
+      }
+    };
+    const controller = initUnifiedUi({ doc, api: fakeApi, win: { location: { search: "" } } });
+    await controller.ready;
+    assert.equal(reconnectCalls, 1);
+    assert.equal(elements.get("ui-capture-node").children[0].textContent, "桥接未连接");
+  }
+
+  // Case 2: Confirmed connected but waiting for host/node sync -> shows "等待节点同步…".
+  {
+    const { elements, doc } = await createDomFromPopupHtml();
+    const fakeApi = {
+      tabs: { async query() { return [{ id: 2, windowId: 1, url: "https://gallery.example/b", title: "B" }]; } },
+      scripting: { async executeScript() { return []; } },
+      runtime: {
+        async sendMessage(msg) {
+          if (msg.type === "bridge_snapshot") {
+            return { connected: true, connecting: false, state: { host_connected: false, nodes: [], preferences: {}, jobs: [] }, prefs: {} };
+          }
+          if (msg.type === "bridge_rpc" && msg.action.kind === "get_bridge_state") {
+            return { result: { type: "bridge_state", state: { host_connected: false, nodes: [], preferences: {}, jobs: [] } } };
+          }
+          if (msg.type === "tab_sniff_state") return { media: [], observations: [] };
+          return {};
+        }
+      }
+    };
+    const controller = initUnifiedUi({ doc, api: fakeApi, win: { location: { search: "" } } });
+    await controller.ready;
+    assert.equal(elements.get("ui-capture-node").children[0].textContent, "等待节点同步…");
+  }
+});
+
+test("work-page author bar runs extractCapture first, deduplicates remote node selector, defaults collapsed with clickable candidate_tags, and expands on author pages", async (t) => {
+  t.after(() => resetSiteAdapters());
+  resetSiteAdapters();
+
+  const callOrder = [];
+  registerSiteAdapter({
+    id: "gallery-author",
+    provider: "trove.site-alpha",
+    matchesUrl: (u) => u.hostname === "gallery.example",
+    extractCapture({ url }) {
+      callOrder.push("extractCapture");
+      if (url.pathname.startsWith("/creator/")) {
+        return {
+          provider: "site-alpha",
+          viewKind: "author_profile",
+          routeModeLabel: "作者页",
+          items: []
+        };
+      }
+      return {
+        provider: "site-alpha",
+        viewKind: "work_detail",
+        routeModeLabel: "作品页",
+        workExternalId: "gallery:work:88",
+        items: []
+      };
+    },
+    resolveAuthor(url, context) {
+      callOrder.push("resolveAuthor");
+      assert.ok(context.descriptor, "descriptor must be passed to resolveAuthor after extractCapture");
+      if (url.pathname.startsWith("/creator/")) {
+        return {
+          canonical_creator_id: "creator:12",
+          display_name: "Author Twelve",
+          handle: "author_12",
+          supports_tags: true,
+          prefill_tags: []
+        };
+      }
+      return {
+        canonical_creator_id: "creator:12",
+        display_name: "Author Twelve",
+        handle: "author_12",
+        supports_tags: true,
+        compactByDefault: true,
+        candidate_tags: ["landscape", "night"]
+      };
+    }
+  });
+
+  // Work page with 1 remote node -> collapsed single-line strip + hidden redundant node select + clickable candidate_tags!
+  const stateOneRemote = sampleBridgeState();
+  const { elements, doc } = await createDomFromPopupHtml();
+  let activeUrl = "https://gallery.example/work/88";
+  const fakeApi = {
+    tabs: { async query() { return [{ id: 10, windowId: 1, url: activeUrl, title: "Work 88" }]; } },
+    scripting: { async executeScript() { return []; } },
+    runtime: {
+      async sendMessage(msg) {
+        if (msg.type === "bridge_snapshot") return { connected: true, state: stateOneRemote, prefs: { minImageDimension: 200 } };
+        if (msg.type === "tab_sniff_state") return { media: [], observations: [] };
+        if (msg.type === "bridge_rpc") {
+          if (msg.action.kind === "get_bridge_state") return { result: { type: "bridge_state", state: stateOneRemote } };
+          if (msg.action.kind === "query_subscription") {
+            return {
+              result: {
+                type: "subscription_status",
+                eligibility: evaluateClientSubscriptionEligibility(stateOneRemote.nodes, msg.action.target_node_id, msg.action.provider),
+                subscription: { status: "not_subscribed", include_tags: [] }
+              }
+            };
+          }
+        }
+        return {};
+      }
+    }
+  };
+
+  const controller = initUnifiedUi({ doc, api: fakeApi, win: { location: { search: "" } } });
+  await controller.ready;
+  assert.deepEqual(callOrder.slice(0, 2), ["extractCapture", "resolveAuthor"]);
+  assert.equal(controller.getState().authorBarExpanded, false);
+  assert.equal(elements.get("author-sub-bar").hidden, false);
+  assert.equal(elements.get("author-sub-body").hidden, true);
+  assert.equal(elements.get("author-sub-toggle").textContent, "+ 订阅 ▾");
+  // Single remote node hides the redundant selector field while keeping <select> value synced!
+  assert.equal(elements.get("author-sub-node-field").hidden, true);
+  assert.equal(elements.get("author-sub-node").value, "nas-remote-1");
+  assert.equal(elements.get("author-sub-node-hint").hidden, false);
+
+  // Clicking toggle expands author controls & exposes clickable candidate_tags chips.
+  await elements.get("author-sub-toggle").emit("click");
+  assert.equal(controller.getState().authorBarExpanded, true);
+  assert.equal(elements.get("author-sub-body").hidden, false);
+  const candBtns = elements.get("author-sub-candidate-tags").findAll((el) => el.dataset.candidateTag);
+  assert.equal(candBtns.length, 2);
+  await candBtns[0].emit("click");
+  assert.deepEqual(controller.getState().authorTags, ["landscape"]);
+  await elements.get("author-sub-candidate-tags").findAll((el) => el.dataset.candidateTag === "landscape")[0].emit("click");
+  assert.deepEqual(controller.getState().authorTags, []);
+
+  // Author profile page defaults expanded, and with 2 remote nodes shows `#author-sub-node-field`!
+  stateOneRemote.nodes.push({
+    ...stateOneRemote.nodes[1],
+    node_id: "nas-remote-2",
+    label: "Studio NAS"
+  });
+  activeUrl = "https://gallery.example/creator/12";
+  await controller.scanCurrentPage();
+  assert.equal(controller.getState().authorBarExpanded, true);
+  assert.equal(elements.get("author-sub-body").hidden, false);
+  assert.equal(elements.get("author-sub-node-field").hidden, false);
+  assert.equal(elements.get("author-sub-node-hint").hidden, true);
+});
+
+test("List/Grid dual view with per-site persistence, Shift/Cmd multi-select, inline grid detail, and quick footer actions", async (t) => {
+  t.after(() => resetSiteAdapters());
+  resetSiteAdapters();
+
+  const { elements, doc } = await createDomFromPopupHtml();
+  const state = sampleBridgeState();
+  const savedPrefs = { minImageDimension: 200, autoCollapseOnSubmit: false, viewModeBySite: {} };
+  const activeTab = { id: 60, windowId: 2, url: "https://gallery.example/album/5", title: "Five Images" };
+
+  const makeImages = () => Array.from({ length: 5 }, (_, i) => ({
+    id: `img-${i + 1}`,
+    url: `https://cdn.gallery.example/p${i + 1}.jpg`,
+    previewUrl: `https://cdn.gallery.example/p${i + 1}.jpg`,
+    displayName: `p00${i + 1}.jpg`,
+    kind: "image",
+    mimeType: "image/jpeg",
+    width: 1200,
+    height: 1600,
+    sourceKind: "dom",
+    sourceKey: `sk-${i + 1}`
+  }));
+
+  const fakeApi = {
+    tabs: { async query() { return [activeTab]; } },
+    scripting: {
+      async executeScript({ func }) {
+        if (func.name === "extractGenericPageSnapshot") {
+          return [{
+            documentId: "doc-grid-5",
+            result: {
+              url: activeTab.url,
+              title: activeTab.title,
+              user_agent: "TroveUA/1",
+              page_metadata: { title: activeTab.title },
+              items: makeImages()
+            }
+          }];
+        }
+        return [{ documentId: "doc-grid-5", result: activeTab.url }];
+      }
+    },
+    runtime: {
+      async sendMessage(msg) {
+        if (msg.type === "bridge_snapshot") return { connected: true, state, prefs: structuredClone(savedPrefs) };
+        if (msg.type === "ui_prefs_set") {
+          if (msg.prefs?.viewModeBySite) {
+            savedPrefs.viewModeBySite = { ...savedPrefs.viewModeBySite, ...msg.prefs.viewModeBySite };
+          }
+          return structuredClone(savedPrefs);
+        }
+        if (msg.type === "tab_sniff_state") return { media: [], observations: [] };
+        if (msg.type === "bridge_rpc") {
+          if (msg.action.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+          if (msg.action.kind === "check_catalog_dedup") {
+            return {
+              result: {
+                type: "catalog_dedup",
+                dedup: { target_node_id: msg.action.target_node_id, provider: msg.action.provider, existing_work_ids: [], existing_media_ids: ["sk-1"] }
+              }
+            };
+          }
+        }
+        return {};
+      }
+    }
+  };
+
+  const controller = initUnifiedUi({ doc, api: fakeApi, win: { location: { search: "" } } });
+  await controller.ready;
+
+  // 1) >= 4 images defaults automatically to Grid view!
+  assert.equal(controller.getState().currentViewMode, "grid");
+  const listEl = elements.get("capture-items-list");
+  assert.ok(listEl.className.includes("is-grid"));
+  const tiles = listEl.findAll((el) => el.className.includes("media-tile"));
+  assert.equal(tiles.length, 5);
+  assert.equal(listEl.findAll((el) => el.tagName === "INPUT" && el.type === "checkbox").length, 0, "grid tiles use check badges, not raw checkboxes");
+
+  // Dedup auto-deselected sk-1 (img-1), so `仅选未入库` button is visible!
+  assert.deepEqual(controller.getState().selectedIds, ["img-2", "img-3", "img-4", "img-5"]);
+  assert.equal(elements.get("ui-select-unarchived").hidden, false);
+
+  // 2) Footer quick actions: 反选 -> selects ONLY img-1; then 仅选未入库 -> selects img-2..img-5!
+  await elements.get("ui-invert-selection").emit("click");
+  assert.deepEqual(controller.getState().selectedIds, ["img-1"]);
+  await elements.get("ui-select-unarchived").emit("click");
+  assert.deepEqual(controller.getState().selectedIds, ["img-2", "img-3", "img-4", "img-5"]);
+
+  // 3) Shift + click contiguous range selection in Grid view!
+  await elements.get("ui-toggle-all").emit("click"); // select all 5
+  await elements.get("ui-toggle-all").emit("click"); // clear all -> 0 selected
+  assert.deepEqual(controller.getState().selectedIds, []);
+  const gridTiles = () => elements.get("capture-items-list").findAll((el) => el.className.includes("media-tile"));
+  await gridTiles()[1].emit("click"); // anchor = 1 -> selects img-2
+  await gridTiles()[3].emit("click", { shiftKey: true }); // Shift+click 3 -> selects img-2, img-3, img-4!
+  assert.deepEqual(controller.getState().selectedIds, ["img-2", "img-3", "img-4"]);
+  // Cmd/Ctrl + click toggles a single tile without clearing others.
+  await gridTiles()[2].emit("click", { metaKey: true });
+  assert.deepEqual(controller.getState().selectedIds, ["img-2", "img-4"]);
+
+  // 4) Grid info button opens inline detail panel right below grid without breaking grid!
+  const infoBtns = elements.get("capture-items-list").findAll((el) => el.className === "grid-info-btn");
+  await infoBtns[0].emit("click", { stopPropagation() {} });
+  assert.equal(elements.get("capture-grid-detail").hidden, false);
+  assert.equal(controller.getState().gridDetailItemId, "img-1");
+
+  // 5) Toggle to List view -> persists in `viewModeBySite["gallery.example"] = "list"` and Shift+click works in List view too!
+  await elements.get("ui-view-list").emit("click");
+  assert.equal(controller.getState().currentViewMode, "list");
+  assert.equal(savedPrefs.viewModeBySite["gallery.example"], "list");
+  assert.equal(elements.get("capture-grid-detail").hidden, true);
+
+  // List view Shift+click range deselect on checkboxes.
+  await elements.get("ui-toggle-all").emit("click"); // select all 5
+  const listCheckboxes = () => elements.get("capture-items-list").findAll((el) => el.tagName === "INPUT" && el.type === "checkbox");
+  listCheckboxes()[0].checked = false;
+  await listCheckboxes()[0].emit("change"); // anchor = 0, unselected img-1
+  listCheckboxes()[2].checked = false;
+  await listCheckboxes()[2].emit("change", { shiftKey: true }); // Shift+uncheck 2 -> deselects 0, 1, 2!
+  assert.deepEqual(controller.getState().selectedIds, ["img-4", "img-5"]);
+
+  // Re-scanning honors persisted per-site override `"list"` even though there are 5 images!
+  await controller.scanCurrentPage();
+  assert.equal(controller.getState().currentViewMode, "list");
+});
+
+test("Cat Catch media experience: generic HLS selection & auto-probe cap (<= 6), sprite thumbnails, video poster & loadedmetadata backfill, MSE activeVideos enrichment, and SPA query on open", async (t) => {
+  t.after(() => resetSiteAdapters());
+  resetSiteAdapters();
+
+  assert.equal(computeEstimatedSizeBytes({ durationMs: 60_000, bitrateBps: 4_000_000 }), 30_000_000);
+  assert.equal(computeEstimatedSizeBytes({ sizeBytes: 1234, durationMs: 60_000, bitrateBps: 4_000_000 }), null);
+
+  // Part A: Generic page with 7 HLS streams + 1 direct video + 1 sprite video + MSE activeVideos!
+  const { elements, doc } = await createDomFromPopupHtml();
+  const state = sampleBridgeState();
+  const probedUrls = [];
+  const submitted = [];
+  const activeTab = { id: 77, windowId: 3, url: "https://video.example/watch/1", title: "Video Hub" };
+
+  const fakeApi = {
+    tabs: { async query() { return [activeTab]; } },
+    scripting: {
+      async executeScript({ func }) {
+        if (func.name === "extractGenericPageSnapshot") {
+          return [{
+            documentId: "doc-vid-1",
+            result: {
+              url: activeTab.url,
+              title: activeTab.title,
+              user_agent: "TroveUA/1",
+              page_metadata: { title: activeTab.title },
+              activeVideos: [
+                { posterUrl: "https://cdn.video.example/mse-poster.jpg", width: 1920, height: 1080, durationMs: 90_000, playing: true }
+              ],
+              items: [
+                {
+                  id: "direct-v1",
+                  url: "https://cdn.video.example/clip.mp4",
+                  previewUrl: "https://cdn.video.example/clip.mp4",
+                  posterUrl: "https://cdn.video.example/clip-poster.jpg",
+                  displayName: "clip.mp4",
+                  kind: "video",
+                  mimeType: "video/mp4",
+                  bitrateBps: 2_000_000,
+                  sourceKind: "direct_file"
+                },
+                {
+                  id: "sprite-v2",
+                  url: "https://cdn.video.example/clip2.mp4",
+                  previewUrl: "https://cdn.video.example/clip2.mp4",
+                  thumbnailSprite: { url: "https://cdn.video.example/sheet.jpg", x: 320, y: 180, width: 160, height: 90 },
+                  displayName: "clip2.mp4",
+                  kind: "video",
+                  mimeType: "video/mp4",
+                  sourceKind: "direct_file"
+                }
+              ]
+            }
+          }];
+        }
+        return [{ documentId: "doc-vid-1", result: activeTab.url }];
+      }
+    },
+    runtime: {
+      async sendMessage(msg) {
+        if (msg.type === "bridge_snapshot") return { connected: true, state, prefs: { minImageDimension: 200 } };
+        if (msg.type === "tab_sniff_state") {
+          return {
+            media: Array.from({ length: 7 }, (_, i) => ({
+              id: `hls-${i + 1}`,
+              url: `https://cdn.video.example/stream-${i + 1}/master.m3u8`,
+              displayName: `stream-${i + 1}.m3u8`,
+              kind: "video",
+              mimeType: "application/vnd.apple.mpegurl",
+              sourceKind: "hls_manifest"
+            })),
+            observations: []
+          };
+        }
+        if (msg.type === "probe_hls_playlist") {
+          probedUrls.push(msg.url);
+          return {
+            ok: true,
+            playlist: {
+              type: "master",
+              variants: [
+                { id: "v1080", label: "1080p", url: msg.url.replace("master.m3u8", "1080p.m3u8"), width: 1920, height: 1080, bitrate_bps: 4_000_000 }
+              ],
+              totalDurationSec: 30,
+              durationMs: 30_000,
+              segmentCount: 5,
+              bandwidthBps: 4_000_000,
+              estimatedSizeBytes: 15_000_000
+            }
+          };
+        }
+        if (msg.type === "bridge_rpc") {
+          if (msg.action.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+          if (msg.action.kind === "submit_capture") {
+            submitted.push(msg.action.capture);
+            return { result: { type: "capture_submitted", target_node_id: msg.action.target_node_id, command_id: "cmd-hls", capture_id: msg.action.capture.capture_id } };
+          }
+        }
+        return {};
+      }
+    }
+  };
+
+  const controller = initUnifiedUi({ doc, api: fakeApi, win: { location: { search: "" } } });
+  await controller.ready;
+  await new Promise((r) => setTimeout(r, 15));
+
+  // 1) Auto-probes at most 6 visible HLS streams automatically!
+  assert.equal(probedUrls.length, 6);
+  // 2) Generic HLS items ARE selectable & enabled!
+  const listEl = elements.get("capture-items-list");
+  const checkboxes = listEl.findAll((el) => el.tagName === "INPUT" && el.type === "checkbox");
+  assert.equal(checkboxes.length, 9);
+  assert.ok(checkboxes.every((cb) => cb.disabled === false));
+  assert.equal(controller.getState().selectedIds.length, 9);
+  // 3) MSE activeVideos enriched sniffed HLS stream with posterUrl!
+  const firstHls = controller.getState().currentItems.find((i) => i.id === "hls-1");
+  assert.equal(firstHls.posterUrl, "https://cdn.video.example/mse-poster.jpg");
+  // 4) Sprite thumbnail rendered with CSS background-image & negative background-position!
+  const spriteFrame = listEl.findAll((el) => el.className === "media-sprite-frame")[0];
+  assert.ok(spriteFrame);
+  assert.equal(spriteFrame.style.backgroundImage, 'url("https://cdn.video.example/sheet.jpg")');
+  assert.equal(spriteFrame.style.backgroundPosition, "-320px -180px");
+  // 5) Direct video inline preview has `poster` attribute & `loadedmetadata` backfills width/height/durationMs IN-PLACE!
+  const expandBtns = listEl.findAll((el) => el.className === "expand-btn");
+  await expandBtns[0].emit("click");
+  const videoEl = elements.get("capture-items-list").findAll((el) => el.tagName === "VIDEO")[0];
+  assert.ok(videoEl);
+  assert.equal(videoEl.poster, "https://cdn.video.example/clip-poster.jpg");
+  videoEl.videoWidth = 1920;
+  videoEl.videoHeight = 1080;
+  videoEl.duration = 40;
+  await videoEl.emit("loadedmetadata");
+  const updatedDirect = controller.getState().currentItems[0];
+  assert.equal(updatedDirect.width, 1920);
+  assert.equal(updatedDirect.height, 1080);
+  assert.equal(updatedDirect.durationMs, 40_000);
+  // Video element stayed intact (not destroyed/recreated) and badges updated with resolution + estimated size!
+  assert.equal(elements.get("capture-items-list").findAll((el) => el.tagName === "VIDEO")[0], videoEl);
+  const directBadgesText = elements.get("capture-items-list").children[0].findAll((el) => el.className === "mini-tag").map((el) => el.textContent).join(" ");
+  assert.ok(directBadgesText.includes("1920×1080"));
+  assert.ok(directBadgesText.includes("~9.5 MB"));
+
+  // 6) Expanding HLS video renders poster preview `<img>`!
+  const hlsIdx = controller.getState().currentItems.findIndex((i) => i.id === "hls-1");
+  await elements.get("capture-items-list").findAll((el) => el.className === "expand-btn")[hlsIdx].emit("click");
+  const hlsCard = elements.get("capture-items-list").children[hlsIdx];
+  const hlsPosterImg = hlsCard.findAll((el) => el.tagName === "IMG" && el.className === "inline-preview")[0];
+  assert.ok(hlsPosterImg);
+  assert.equal(hlsPosterImg.src, "https://cdn.video.example/mse-poster.jpg");
+
+  // Part B: SPA passiveObserver adapter queries active tab BEFORE tab_sniff_state on popup open!
+  resetSiteAdapters();
+  const querySteps = [];
+  registerSiteAdapter({
+    id: "spa-video",
+    provider: "trove.spa-video",
+    matchesUrl: (u) => u.hostname === "video.example",
+    passiveObserver: {
+      id: "spa-video-obs",
+      matches: ["https://video.example/*"],
+      messageType: "spa_video_obs"
+    },
+    extractCapture({ observedSnapshots }) {
+      return {
+        provider: "spa-video",
+        viewKind: "work_detail",
+        routeModeLabel: "站点观测",
+        items: (observedSnapshots[0]?.assets ?? []).map((a) => ({
+          id: a.asset_id,
+          url: a.url,
+          posterUrl: a.poster_url,
+          displayName: a.asset_id,
+          kind: a.kind
+        }))
+      };
+    }
+  });
+  const dom2 = await createDomFromPopupHtml();
+  const spaApi = {
+    tabs: {
+      async query() { return [{ id: 80, windowId: 3, url: "https://video.example/spa/2", title: "SPA 2" }]; },
+      async sendMessage(tabId, msg, opts) {
+        querySteps.push(`tabs:${msg.type}:${opts?.frameId}`);
+        return {
+          ok: true,
+          messageType: "spa_video_obs",
+          observations: [{ work_id: "w-spa", assets: [{ asset_id: "spa-a1", kind: "video", url: "https://cdn.video.example/spa.mp4", poster_url: "https://cdn.video.example/spa-p.jpg" }] }]
+        };
+      }
+    },
+    scripting: { async executeScript() { return []; } },
+    runtime: {
+      async sendMessage(msg) {
+        if (msg.type === "query_tab_observations") { querySteps.push("bg:query_tab_observations"); return {}; }
+        if (msg.type === "tab_sniff_state") { querySteps.push("bg:tab_sniff_state"); return { media: [], observations: [] }; }
+        if (msg.type === "bridge_snapshot") return { connected: true, state, prefs: {} };
+        if (msg.type === "bridge_rpc" && msg.action.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+        return {};
+      }
+    }
+  };
+  const cSpa = initUnifiedUi({ doc: dom2.doc, api: spaApi, win: { location: { search: "" } } });
+  await cSpa.ready;
+  assert.deepEqual(querySteps, ["bg:query_tab_observations", "tabs:query_passive_observation:0", "bg:tab_sniff_state"]);
+  assert.equal(cSpa.getState().currentItems.length, 1);
+  assert.equal(cSpa.getState().currentItems[0].posterUrl, "https://cdn.video.example/spa-p.jpg");
 });

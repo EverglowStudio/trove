@@ -6,6 +6,8 @@ const PROVIDER_ID = /^[A-Za-z0-9._-]{1,64}$/;
 const SAFE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const SNAPSHOT_SCHEMA_ID = /^[a-z][a-z0-9_.-]{0,63}$/;
 const TAG_MODES = new Set(["all", "any"]);
+const ALLOWED_VIEW_MODES = new Set(["grid", "list"]);
+const ALLOWED_PREVIEW_RESOURCE_TYPES = new Set(["image", "media", "xmlhttprequest"]);
 const ALLOWED_MEDIA_KINDS = new Set(["image", "video", "audio", "file"]);
 const ALLOWED_OBSERVED_ASSET_KINDS = new Set(["image", "video", "audio", "animation", "document", "other", "file"]);
 const ALLOWED_SOURCE_KINDS = new Set(["api_spec", "direct_file", "hls_manifest", "active_playback", "dom"]);
@@ -15,6 +17,8 @@ const MAX_RELAY_LINKS = 32;
 const MAX_RELAY_REQUESTS = 32;
 const MAX_RELAY_INPUT_JSON_BYTES = 16 * 1024;
 const MAX_OBSERVED_SNAPSHOT_BYTES = 128 * 1024;
+export const MAX_PREVIEW_HEADER_RULES = 32;
+const MAX_PREVIEW_URL_FILTER_CHARS = 256;
 
 const siteAdapters = new Map();
 
@@ -43,6 +47,100 @@ function safeHttpUrl(raw) {
 
 function positiveInt(value) {
   return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+export function sanitizeThumbnailSprite(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const url = safeHttpUrl(raw.url);
+  if (!url) return undefined;
+  const { x, y, width, height } = raw;
+  if (!Number.isFinite(x) || x < 0 || x > 1_000_000) return undefined;
+  if (!Number.isFinite(y) || y < 0 || y > 1_000_000) return undefined;
+  if (!Number.isFinite(width) || width <= 0 || width > 16_384) return undefined;
+  if (!Number.isFinite(height) || height <= 0 || height > 16_384) return undefined;
+  return { url, x, y, width, height };
+}
+
+function sanitizePreviewReferer(raw) {
+  if (typeof raw !== "string" || !raw || /[\u0000-\u0020\u007f-\u009f]/.test(raw)) return null;
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:") return null;
+  if (url.username || url.password || url.search || url.hash) return null;
+  if (url.pathname !== "/") return null;
+  const canonical = `${url.origin}/`;
+  if (raw !== canonical) return null;
+  return canonical;
+}
+
+function sanitizePreviewHeaderRule(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (typeof raw.id !== "string" || !ADAPTER_ID.test(raw.id)) return null;
+  if (typeof raw.urlFilter !== "string"
+      || raw.urlFilter.length === 0
+      || raw.urlFilter.length > MAX_PREVIEW_URL_FILTER_CHARS
+      || /[\s\u0000-\u001f\u007f-\u009f]/.test(raw.urlFilter)) {
+    return null;
+  }
+  if (!Array.isArray(raw.resourceTypes) || raw.resourceTypes.length === 0) return null;
+  const resourceTypes = [];
+  const seenTypes = new Set();
+  for (const rt of raw.resourceTypes) {
+    if (typeof rt !== "string" || !ALLOWED_PREVIEW_RESOURCE_TYPES.has(rt)) return null;
+    if (!seenTypes.has(rt)) {
+      seenTypes.add(rt);
+      resourceTypes.push(rt);
+    }
+  }
+  const referer = sanitizePreviewReferer(raw.referer);
+  if (!referer) return null;
+  return Object.freeze({
+    id: raw.id,
+    urlFilter: raw.urlFilter,
+    resourceTypes: Object.freeze(resourceTypes),
+    referer
+  });
+}
+
+function sanitizeAuthorDescriptor(raw, adapter) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const fallbackProvider = adapter?.provider ?? "browser";
+  const provider = typeof raw.provider === "string" && PROVIDER_ID.test(raw.provider)
+    ? raw.provider : fallbackProvider;
+  const canonicalId = typeof raw.canonical_creator_id === "string" && raw.canonical_creator_id.trim().length > 0
+    ? raw.canonical_creator_id.trim() : null;
+  const displayName = typeof raw.display_name === "string" && raw.display_name.trim().length > 0
+    ? raw.display_name.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim().slice(0, 256)
+    : (typeof raw.handle === "string" && raw.handle.trim() ? raw.handle.trim() : canonicalId ?? provider);
+  const handle = typeof raw.handle === "string" && raw.handle.trim().length > 0
+    ? raw.handle.trim().slice(0, 128) : null;
+  const prefillTags = cleanTagList(raw.prefill_tags);
+  const candidateTags = cleanTagList(raw.candidate_tags ?? raw.candidateTags);
+  const supportsTags = Boolean(raw.supports_tags);
+  const defaultTagMode = TAG_MODES.has(raw.default_tag_mode) ? raw.default_tag_mode : "all";
+  const out = {
+    adapter_id: adapter?.id ?? provider,
+    provider,
+    canonical_creator_id: canonicalId,
+    handle,
+    display_name: displayName,
+    prefill_tags: prefillTags,
+    supports_tags: supportsTags,
+    default_tag_mode: defaultTagMode,
+    needs_refresh_for_id: Boolean(raw.needs_refresh_for_id)
+  };
+  const compactFlag = raw.compactByDefault ?? raw.compact_by_default;
+  if (typeof compactFlag === "boolean") {
+    out.compactByDefault = compactFlag;
+  }
+  if (candidateTags.length > 0) {
+    out.candidate_tags = candidateTags;
+  }
+  return Object.freeze(out);
 }
 
 function cleanTagList(tags) {
@@ -352,6 +450,10 @@ function sanitizeCaptureItem(raw, index) {
   const durationMs = positiveInt(raw.durationMs ?? raw.duration_ms);
   const bitrateBps = defaultVariant?.bitrate_bps ?? positiveInt(raw.bitrateBps ?? raw.bitrate_bps);
   const sizeBytes = defaultVariant?.size_bytes ?? positiveInt(raw.sizeBytes ?? raw.size_bytes);
+  const estimatedSizeBytes = positiveInt(raw.estimatedSizeBytes ?? raw.estimated_size_bytes);
+  const posterUrl = safeHttpUrl(raw.posterUrl ?? raw.poster_url) ?? undefined;
+  const thumbnailUrl = safeHttpUrl(raw.thumbnailUrl ?? raw.thumbnail_url) ?? undefined;
+  const thumbnailSprite = sanitizeThumbnailSprite(raw.thumbnailSprite ?? raw.thumbnail_sprite);
 
   const item = {
     id,
@@ -372,6 +474,10 @@ function sanitizeCaptureItem(raw, index) {
     mediaExternalId,
     media_external_id: mediaExternalId
   };
+  if (estimatedSizeBytes !== undefined) item.estimatedSizeBytes = estimatedSizeBytes;
+  if (posterUrl !== undefined) item.posterUrl = posterUrl;
+  if (thumbnailUrl !== undefined) item.thumbnailUrl = thumbnailUrl;
+  if (thumbnailSprite !== undefined) item.thumbnailSprite = thumbnailSprite;
   if (qualities.length) {
     item.qualities = qualities;
     item.selected_quality_id = defaultVariant.id;
@@ -498,6 +604,14 @@ export function sanitizeCaptureDescriptor(raw, defaults = {}) {
     }
   }
   const relay = sanitizeRelayConfig(raw.relay);
+  const rawViewMode = raw.preferredViewMode ?? raw.preferred_view_mode ?? defaults.preferredViewMode ?? null;
+  const preferredViewMode = ALLOWED_VIEW_MODES.has(rawViewMode) ? rawViewMode : undefined;
+  const author = raw.author
+    ? sanitizeAuthorDescriptor(raw.author, {
+      id: defaults.adapterId ?? provider,
+      provider: defaults.provider ?? provider
+    })
+    : null;
 
   const descriptor = {
     provider,
@@ -511,6 +625,8 @@ export function sanitizeCaptureDescriptor(raw, defaults = {}) {
     observedSnapshot,
     items
   };
+  if (preferredViewMode) descriptor.preferredViewMode = preferredViewMode;
+  if (author) descriptor.author = author;
   if (relay) descriptor.relay = relay;
   if (typeof raw.buildCapture === "function") descriptor.buildCapture = raw.buildCapture;
   return descriptor;
@@ -525,8 +641,10 @@ export function sanitizeCaptureDescriptor(raw, defaults = {}) {
  * - `id`: unique lowercase identifier (`^[a-z0-9][a-z0-9._-]{0,63}$`)
  * - `provider`: Trove plugin provider ID (e.g. `"trove.site-a"`)
  * - `captureProvider?`: Capture envelope provider name (defaults to `provider` without `"trove."`)
+ * - `preferredViewMode?`: `"grid" | "list"`
+ * - `previewHeaderRules?`: Array of `{ id, urlFilter, resourceTypes, referer }` (extension-only preview Referer rules)
  * - `matchesUrl(url: URL): boolean`
- * - `resolveAuthor?(url: URL, context?: { observedAuthor?: object }): AuthorDescriptor | null`
+ * - `resolveAuthor?(url: URL, context?: { observedAuthor?: object, domSnapshot?: object, descriptor?: object }): AuthorDescriptor | null`
  * - `extractCapture?(context: { tabId, url, domSnapshot, observedSnapshots, sniffedMedia }): Promise<CaptureDescriptor | null> | CaptureDescriptor | null`
  * - `passiveObserver?`: `{ id, matches: string[], mainWorldScript?, isolatedBridgeScript?, messageType, normalizeObservation?(payload, tabUrl) }`
  * - `pageAdapter?`: `{ provider, matchesHost, capture, prepare }` (bridged to `page-capture.js`)
@@ -544,6 +662,13 @@ export function registerSiteAdapter(adapter) {
   if (adapter.extractCapture !== undefined && typeof adapter.extractCapture !== "function") {
     throw new Error("Site adapter extractCapture must be a function.");
   }
+  if (adapter.preferredViewMode !== undefined && adapter.preferredViewMode !== null
+      && !ALLOWED_VIEW_MODES.has(adapter.preferredViewMode)) {
+    throw new Error("Site adapter preferredViewMode must be \"grid\" or \"list\".");
+  }
+  if (adapter.previewHeaderRules !== undefined && !Array.isArray(adapter.previewHeaderRules)) {
+    throw new Error("Site adapter previewHeaderRules must be an array.");
+  }
   if (adapter.passiveObserver !== undefined) {
     const obs = adapter.passiveObserver;
     if (!obs || typeof obs !== "object" || typeof obs.id !== "string" || !ADAPTER_ID.test(obs.id)
@@ -556,17 +681,29 @@ export function registerSiteAdapter(adapter) {
   const captureProvider = typeof adapter.captureProvider === "string" && PROVIDER_ID.test(adapter.captureProvider)
     ? adapter.captureProvider
     : adapter.provider.replace(/^trove\./, "");
+  const preferredViewMode = ALLOWED_VIEW_MODES.has(adapter.preferredViewMode)
+    ? adapter.preferredViewMode : null;
+  const previewHeaderRules = Array.isArray(adapter.previewHeaderRules)
+    ? Object.freeze(adapter.previewHeaderRules.map(sanitizePreviewHeaderRule).filter(Boolean))
+    : Object.freeze([]);
   const rawExtract = adapter.extractCapture ?? null;
   const wrappedExtract = rawExtract
     ? async (context) => {
       const raw = await rawExtract(context);
-      return sanitizeCaptureDescriptor(raw, { provider: adapter.provider, captureProvider });
+      return sanitizeCaptureDescriptor(raw, {
+        adapterId: adapter.id,
+        provider: adapter.provider,
+        captureProvider,
+        preferredViewMode
+      });
     }
     : null;
   const normalized = Object.freeze({
     id: adapter.id,
     provider: adapter.provider,
     captureProvider,
+    preferredViewMode,
+    previewHeaderRules,
     matchesUrl: adapter.matchesUrl,
     resolveAuthor: adapter.resolveAuthor ?? null,
     extractCapture: wrappedExtract,
@@ -615,30 +752,7 @@ export function resolveAuthorForUrl(rawUrl, context = {}) {
   try { url = networkUrl(rawUrl); } catch { return null; }
   let raw;
   try { raw = adapter.resolveAuthor(url, context); } catch { return null; }
-  if (!raw || typeof raw !== "object") return null;
-  const provider = typeof raw.provider === "string" && PROVIDER_ID.test(raw.provider)
-    ? raw.provider : adapter.provider;
-  const canonicalId = typeof raw.canonical_creator_id === "string" && raw.canonical_creator_id.trim().length > 0
-    ? raw.canonical_creator_id.trim() : null;
-  const displayName = typeof raw.display_name === "string" && raw.display_name.trim().length > 0
-    ? raw.display_name.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim().slice(0, 256)
-    : (typeof raw.handle === "string" && raw.handle.trim() ? raw.handle.trim() : canonicalId ?? provider);
-  const handle = typeof raw.handle === "string" && raw.handle.trim().length > 0
-    ? raw.handle.trim().slice(0, 128) : null;
-  const prefillTags = cleanTagList(raw.prefill_tags);
-  const supportsTags = Boolean(raw.supports_tags);
-  const defaultTagMode = TAG_MODES.has(raw.default_tag_mode) ? raw.default_tag_mode : "all";
-  return Object.freeze({
-    adapter_id: adapter.id,
-    provider,
-    canonical_creator_id: canonicalId,
-    handle,
-    display_name: displayName,
-    prefill_tags: prefillTags,
-    supports_tags: supportsTags,
-    default_tag_mode: defaultTagMode,
-    needs_refresh_for_id: Boolean(raw.needs_refresh_for_id)
-  });
+  return sanitizeAuthorDescriptor(raw, adapter);
 }
 
 export function collectPassiveObserverConfigs() {
@@ -653,4 +767,29 @@ export function collectPassiveObserverConfigs() {
     }
   }
   return configs;
+}
+
+/**
+ * Collect strictly validated declarative preview `Referer` rules across all
+ * registered site adapters, deduplicated by rule `id` and capped at 32 rules.
+ */
+export function collectPreviewHeaderRules() {
+  const rules = [];
+  const seenIds = new Set();
+  for (const adapter of siteAdapters.values()) {
+    const rawRules = adapter.previewHeaderRules;
+    if (!Array.isArray(rawRules) || !rawRules.length) continue;
+    for (const rawRule of rawRules) {
+      if (rules.length >= MAX_PREVIEW_HEADER_RULES) return rules;
+      const sanitized = sanitizePreviewHeaderRule(rawRule);
+      if (!sanitized || seenIds.has(sanitized.id)) continue;
+      seenIds.add(sanitized.id);
+      rules.push(Object.freeze({
+        adapterId: adapter.id,
+        provider: adapter.provider,
+        ...sanitized
+      }));
+    }
+  }
+  return rules;
 }

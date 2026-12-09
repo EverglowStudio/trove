@@ -252,8 +252,9 @@ export function extractGenericPageSnapshot() {
   const canonicalUrl = normalizeUrl(getMeta(['link[rel="canonical"]', 'meta[property="og:url"]']) || location.href);
   if (canonicalUrl) pageMetadata.canonical_url = canonicalUrl;
 
-  // 2. DOM media scan (images, videos, audio + <source> children)
+  // 2. DOM media scan (images, videos, audio + <source> children + active <video> metadata)
   const items = [];
+  const activeVideos = [];
   const seen = new Set();
   let budget = 0;
   const pushItem = (rawUrl, info) => {
@@ -270,7 +271,7 @@ export function extractGenericPageSnapshot() {
       const seg = new URL(href).pathname.split("/").filter(Boolean).pop();
       return seg ? cleanSingle(decodeURIComponent(seg), 120) : `${info.kind}-${items.length + 1}`;
     })();
-    items.push({
+    const entry = {
       id: `dom-${items.length + 1}`,
       url: href,
       previewUrl: info.kind === "image" || !isHls ? href : undefined,
@@ -283,11 +284,13 @@ export function extractGenericPageSnapshot() {
       sourceKind: isHls ? "hls_manifest" : info.sourceKind,
       sourceKey: null,
       index: items.length
-    });
+    };
+    if (info.posterUrl) entry.posterUrl = info.posterUrl;
+    items.push(entry);
   };
 
   const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT);
-  for (let count = 0; count < 4096 && items.length < 128; count++) {
+  for (let count = 0; count < 4096 && (items.length < 128 || activeVideos.length < 16); count++) {
     const node = walker.nextNode();
     if (!node) break;
     const tag = node.tagName;
@@ -309,11 +312,25 @@ export function extractGenericPageSnapshot() {
       const durationMs = Number.isFinite(node.duration) && node.duration > 0 ? Math.round(node.duration * 1000) : 0;
       const width = tag === "VIDEO" ? (Number(node.videoWidth || node.getAttribute("width")) || 0) : 0;
       const height = tag === "VIDEO" ? (Number(node.videoHeight || node.getAttribute("height")) || 0) : 0;
+      const posterUrl = tag === "VIDEO"
+        ? (normalizeUrl(node.poster || node.getAttribute("poster")) || null)
+        : null;
+      if (tag === "VIDEO" && activeVideos.length < 16
+          && (posterUrl || width > 0 || height > 0 || durationMs > 0 || playing)) {
+        activeVideos.push({
+          posterUrl,
+          width: width > 0 ? width : null,
+          height: height > 0 ? height : null,
+          durationMs: durationMs > 0 ? durationMs : null,
+          playing: Boolean(playing)
+        });
+      }
       const direct = node.currentSrc || node.src;
       if (direct) {
         pushItem(direct, {
           kind,
           displayName: node.getAttribute("title") || node.getAttribute("aria-label") || "",
+          posterUrl: posterUrl || undefined,
           width,
           height,
           durationMs,
@@ -325,6 +342,7 @@ export function extractGenericPageSnapshot() {
           kind,
           displayName: node.getAttribute("title") || source.getAttribute("label") || "",
           mimeType: source.getAttribute("type") || undefined,
+          posterUrl: posterUrl || undefined,
           width,
           height,
           durationMs,
@@ -340,6 +358,7 @@ export function extractGenericPageSnapshot() {
     user_agent: navigator.userAgent,
     page_metadata: pageMetadata,
     media: items.map((item) => ({ url: item.url, display_name: item.displayName })),
-    items
+    items,
+    activeVideos
   };
 }

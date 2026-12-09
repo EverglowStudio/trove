@@ -6,17 +6,32 @@ import {
   DEFAULT_MIN_IMAGE_DIMENSION,
   deduplicateMediaItems,
   desensitizeUrl,
-  extractDeepSearchCandidates
+  extractDeepSearchCandidates,
+  sanitizePassiveObservation
 } from "./sniffer.js";
 import {
   matchSiteAdapter,
   resolveAuthorForUrl,
+  sanitizeThumbnailSprite,
   selectDefaultQuality,
   validateReusableLinkCapture
 } from "./adapters/registry.js";
 import { registerInstalledAdapters } from "./adapters/installed.js";
 
 export { selectDefaultQuality };
+
+export function computeEstimatedSizeBytes(item) {
+  if (!item || typeof item !== "object") return null;
+  if (Number.isFinite(item.sizeBytes) && item.sizeBytes > 0) return null;
+  if (Number.isFinite(item.estimatedSizeBytes) && item.estimatedSizeBytes > 0) {
+    return Math.round(item.estimatedSizeBytes);
+  }
+  if (Number.isFinite(item.durationMs) && item.durationMs > 0
+      && Number.isFinite(item.bitrateBps) && item.bitrateBps > 0) {
+    return Math.round((item.durationMs / 1000) * item.bitrateBps / 8);
+  }
+  return null;
+}
 
 export function applyQualitySelection(item, qualityId = null) {
   if (!item || !Array.isArray(item.qualities) || !item.qualities.length) return item;
@@ -37,6 +52,7 @@ export function applyQualitySelection(item, qualityId = null) {
       height: item.height,
       bitrateBps: item.bitrateBps,
       sizeBytes: item.sizeBytes,
+      estimatedSizeBytes: item.estimatedSizeBytes,
       kind: item.kind
     };
   }
@@ -54,6 +70,12 @@ export function applyQualitySelection(item, qualityId = null) {
   item.height = chosen.height ?? base.height;
   item.bitrateBps = chosen.bitrate_bps ?? base.bitrateBps;
   item.sizeBytes = chosen.size_bytes ?? base.sizeBytes;
+  if (!item.sizeBytes && Number.isFinite(item.durationMs) && item.durationMs > 0
+      && Number.isFinite(item.bitrateBps) && item.bitrateBps > 0) {
+    item.estimatedSizeBytes = Math.round((item.durationMs / 1000) * item.bitrateBps / 8);
+  } else if (base.estimatedSizeBytes !== undefined) {
+    item.estimatedSizeBytes = base.estimatedSizeBytes;
+  }
   if (typeof chosen.format === "string" && chosen.format.includes("/")) {
     item.mimeType = chosen.format;
   } else {
@@ -219,10 +241,14 @@ export function initUnifiedUi({
   let bridgeConnected = false;
   let bridgeState = { host_connected: false, nodes: [], preferences: {}, jobs: [] };
   let unconfirmedOps = [];
-  let uiPrefs = { minImageDimension: DEFAULT_MIN_IMAGE_DIMENSION, autoCollapseOnSubmit: false };
+  let uiPrefs = { minImageDimension: DEFAULT_MIN_IMAGE_DIMENSION, autoCollapseOnSubmit: false, viewModeBySite: {} };
 
   let currentDescriptor = null;
   let currentItems = [];
+  let currentViewMode = "list";
+  let lastAnchorIndex = null;
+  let gridDetailItemId = null;
+  let lastCheckboxClickModifiers = null;
   let selectedIds = new Set();
   let manuallyToggledIds = new Set();
   let autoDeselectedIds = new Set();
@@ -241,6 +267,7 @@ export function initUnifiedUi({
   let authorEligibility = null;
   let authorTags = [];
   let authorTagMode = "all";
+  let authorBarExpanded = true;
   let submitting = false;
 
   function isItemInCatalog(item) {
@@ -322,16 +349,80 @@ export function initUnifiedUi({
     return remote?.node_id ?? "";
   }
 
+  function currentSiteKey() {
+    if (!currentTab?.url) return null;
+    const adapter = matchSiteAdapter(currentTab.url);
+    if (adapter?.id) return adapter.id;
+    try {
+      return new URL(currentTab.url).hostname.toLowerCase() || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveDefaultViewMode() {
+    const siteKey = currentSiteKey();
+    const saved = siteKey ? uiPrefs?.viewModeBySite?.[siteKey] : null;
+    if (saved === "grid" || saved === "list") return saved;
+    const adapter = currentTab?.url ? matchSiteAdapter(currentTab.url) : null;
+    const preferred = currentDescriptor?.preferredViewMode ?? adapter?.preferredViewMode ?? null;
+    if (preferred === "grid" || preferred === "list") return preferred;
+    const imageCount = currentItems.filter((item) => item.kind === "image").length;
+    return imageCount >= 4 && imageCount * 2 >= currentItems.length ? "grid" : "list";
+  }
+
+  function syncViewToggleButtons() {
+    const listBtn = el("ui-view-list");
+    const gridBtn = el("ui-view-grid");
+    if (listBtn) {
+      const active = currentViewMode === "list";
+      listBtn.classList?.toggle?.("is-active", active);
+      listBtn.setAttribute?.("aria-pressed", active ? "true" : "false");
+    }
+    if (gridBtn) {
+      const active = currentViewMode === "grid";
+      gridBtn.classList?.toggle?.("is-active", active);
+      gridBtn.setAttribute?.("aria-pressed", active ? "true" : "false");
+    }
+  }
+
+  async function setViewMode(mode, { persist = true } = {}) {
+    if (mode !== "grid" && mode !== "list") return;
+    currentViewMode = mode;
+    if (mode === "list") gridDetailItemId = null;
+    syncViewToggleButtons();
+    renderCaptureList();
+    if (persist) {
+      const siteKey = currentSiteKey();
+      if (siteKey) {
+        const nextMap = { ...(uiPrefs.viewModeBySite ?? {}), [siteKey]: mode };
+        uiPrefs = { ...uiPrefs, viewModeBySite: nextMap };
+        const updated = await api.runtime.sendMessage({
+          type: "ui_prefs_set",
+          prefs: { viewModeBySite: { [siteKey]: mode } }
+        }).catch(() => null);
+        if (updated && typeof updated === "object") {
+          uiPrefs = { ...uiPrefs, ...updated, viewModeBySite: updated.viewModeBySite ?? nextMap };
+        }
+      }
+    }
+  }
+
   function renderNodeSelectors() {
     const nodes = bridgeState.nodes ?? [];
     const captureSelect = el("ui-capture-node");
     if (captureSelect) {
       const selected = effectiveCaptureNodeId();
       captureSelect.replaceChildren();
-      if (!nodes.length) {
+      if (!bridgeConnected) {
         const opt = doc.createElement("option");
         opt.value = "";
-        opt.textContent = bridgeConnected ? "等待节点同步…" : "桥接未连接";
+        opt.textContent = "桥接未连接";
+        captureSelect.append(opt);
+      } else if (!nodes.length || bridgeState.host_connected === false) {
+        const opt = doc.createElement("option");
+        opt.value = "";
+        opt.textContent = "等待节点同步…";
         captureSelect.append(opt);
       } else {
         for (const node of nodes) {
@@ -422,10 +513,32 @@ export function initUnifiedUi({
       return;
     }
     bar.hidden = false;
+    bar.classList?.toggle?.("is-compact", !authorBarExpanded);
+
+    const bodyEl = el("author-sub-body");
+    if (bodyEl) bodyEl.hidden = !authorBarExpanded;
+
     el("author-sub-name").textContent = authorDescriptor.display_name;
     el("author-sub-handle").textContent = authorDescriptor.handle
       ? `@${authorDescriptor.handle} · ${authorDescriptor.provider}`
       : authorDescriptor.provider;
+
+    const remotes = (bridgeState.nodes ?? []).filter((n) => n.kind === "remote");
+    const nodeField = el("author-sub-node-field");
+    const controlsRow = el("author-sub-controls");
+    const nodeHint = el("author-sub-node-hint");
+    const hideNodePicker = remotes.length <= 1;
+    if (nodeField) nodeField.hidden = hideNodePicker;
+    if (controlsRow) controlsRow.classList?.toggle?.("is-single-control", hideNodePicker);
+    if (nodeHint) {
+      if (remotes.length === 1) {
+        nodeHint.hidden = false;
+        nodeHint.textContent = `订阅远端节点：${remotes[0].online ? "●" : "○"} ${remotes[0].label}`;
+      } else {
+        nodeHint.hidden = true;
+        nodeHint.textContent = "";
+      }
+    }
 
     const chosenRemote = el("author-sub-node")?.value || effectiveSubscriptionNodeId();
     const chosenAccount = el("author-sub-account")?.value || null;
@@ -447,6 +560,14 @@ export function initUnifiedUi({
     } else {
       statusBadge.textContent = "未订阅";
       statusBadge.dataset.tone = "neutral";
+    }
+
+    const toggleBtn = el("author-sub-toggle");
+    if (toggleBtn) {
+      toggleBtn.textContent = authorBarExpanded
+        ? "收起 ▴"
+        : (subState === "not_subscribed" ? "+ 订阅 ▾" : "管理订阅 ▾");
+      toggleBtn.setAttribute?.("aria-expanded", authorBarExpanded ? "true" : "false");
     }
 
     const blockEl = el("author-sub-block");
@@ -488,7 +609,7 @@ export function initUnifiedUi({
       }
     }
 
-    // Tag chips when adapter supports tags.
+    // Tag chips & clickable candidate_tags chips when adapter supports tags.
     const tagsSection = el("author-sub-tags-section");
     if (tagsSection) {
       tagsSection.hidden = !authorDescriptor.supports_tags;
@@ -511,6 +632,41 @@ export function initUnifiedUi({
           chip.append(label, removeBtn);
           container.append(chip);
         }
+
+        const candidateContainer = el("author-sub-candidate-tags");
+        if (candidateContainer) {
+          candidateContainer.replaceChildren();
+          const candidates = Array.isArray(authorDescriptor.candidate_tags)
+            ? authorDescriptor.candidate_tags : [];
+          if (candidates.length > 0) {
+            candidateContainer.hidden = false;
+            const heading = doc.createElement("span");
+            heading.className = "candidate-tags-label";
+            heading.textContent = "作品标签：";
+            candidateContainer.append(heading);
+            for (const tag of candidates) {
+              const btn = doc.createElement("button");
+              btn.type = "button";
+              const isSelected = authorTags.includes(tag);
+              btn.className = isSelected ? "candidate-tag-btn is-selected" : "candidate-tag-btn";
+              btn.dataset.candidateTag = tag;
+              btn.setAttribute?.("aria-pressed", isSelected ? "true" : "false");
+              btn.textContent = isSelected ? `✓ ${tag}` : `+ ${tag}`;
+              btn.addEventListener("click", () => {
+                if (authorTags.includes(tag)) {
+                  authorTags = authorTags.filter((t) => t !== tag);
+                } else if (authorTags.length < 64) {
+                  authorTags = [...authorTags, tag];
+                }
+                renderAuthorBar();
+              });
+              candidateContainer.append(btn);
+            }
+          } else {
+            candidateContainer.hidden = true;
+          }
+        }
+
         const modeSelect = el("author-sub-tag-mode");
         if (modeSelect) modeSelect.value = authorTagMode;
       }
@@ -1684,11 +1840,354 @@ export function initUnifiedUi({
     }
   }
 
+  function formatVideoOverlayText(item) {
+    if (item.durationMs) return `▶ ${formatDuration(item.durationMs)}`;
+    if (isHlsItem(item)) return "▶ HLS";
+    return "▶";
+  }
+
+  function renderMediaThumbnail(container, item, mode = "list") {
+    container.replaceChildren();
+    const sprite = sanitizeThumbnailSprite(item.thumbnailSprite);
+    const imgSrc = item.kind === "image"
+      ? (item.thumbnailUrl || item.previewUrl || item.posterUrl || null)
+      : (item.posterUrl || item.thumbnailUrl || null);
+
+    if (imgSrc) {
+      const img = doc.createElement("img");
+      img.src = imgSrc;
+      img.alt = item.displayName;
+      img.setAttribute?.("loading", "lazy");
+      container.append(img);
+    } else if (sprite) {
+      const frame = doc.createElement("div");
+      frame.className = "media-sprite-frame";
+      frame.dataset.spriteUrl = sprite.url;
+      frame.dataset.spriteX = String(sprite.x);
+      frame.dataset.spriteY = String(sprite.y);
+      frame.dataset.spriteWidth = String(sprite.width);
+      frame.dataset.spriteHeight = String(sprite.height);
+      const targetW = mode === "grid" ? 144 : 56;
+      const targetH = mode === "grid" ? 108 : 44;
+      const scale = Math.max(targetW / sprite.width, targetH / sprite.height);
+      if (frame.style) {
+        const escapedUrl = sprite.url.replace(/[\\"\n\r()]/g, encodeURIComponent);
+        frame.style.width = `${sprite.width}px`;
+        frame.style.height = `${sprite.height}px`;
+        frame.style.backgroundImage = `url("${escapedUrl}")`;
+        frame.style.backgroundPosition = `-${sprite.x}px -${sprite.y}px`;
+        frame.style.backgroundRepeat = "no-repeat";
+        frame.style.transform = `scale(${scale.toFixed(4)})`;
+      }
+      container.append(frame);
+    } else {
+      const label = doc.createElement("span");
+      label.textContent = isHlsItem(item)
+        ? "HLS"
+        : item.kind === "video" ? "VID"
+          : item.kind === "audio" ? "AUD"
+            : item.kind === "image" ? "IMG" : "FILE";
+      container.append(label);
+    }
+
+    if (item.kind === "video" && (imgSrc || sprite)) {
+      const overlay = doc.createElement("span");
+      overlay.className = "video-overlay-badge";
+      overlay.textContent = formatVideoOverlayText(item);
+      container.append(overlay);
+    }
+  }
+
+  function populateListBadges(badgesEl, item) {
+    badgesEl.replaceChildren();
+    const pushBadge = (txt, cls = "mini-tag") => {
+      if (!txt) return;
+      const span = doc.createElement("span");
+      span.className = cls;
+      span.textContent = txt;
+      badgesEl.append(span);
+    };
+    if (item.width && item.height) pushBadge(`${item.width}×${item.height}`);
+    if (item.durationMs) pushBadge(formatDuration(item.durationMs));
+    if (item.bitrateBps) pushBadge(formatBitrate(item.bitrateBps));
+    if (item.mimeType) pushBadge(item.mimeType.split("/")[1] ?? item.mimeType);
+    const estBytes = computeEstimatedSizeBytes(item);
+    if (item.sizeBytes) pushBadge(formatBytes(item.sizeBytes));
+    else if (estBytes) pushBadge(`~${formatBytes(estBytes)}`);
+    pushBadge(SOURCE_KIND_LABELS[item.sourceKind] ?? item.sourceKind);
+    if (item.deepSearch) pushBadge("深度搜索");
+    if (isItemInCatalog(item)) {
+      pushBadge("✓ 已在库", "mini-tag mini-tag-dedup");
+    } else if (isItemRegisteredOnly(item)) {
+      pushBadge("已登记", "mini-tag");
+    }
+  }
+
+  function populateGridBadges(badgesEl, item) {
+    badgesEl.replaceChildren();
+    const pushBadge = (txt, cls = "mini-tag") => {
+      if (!txt) return;
+      const span = doc.createElement("span");
+      span.className = cls;
+      span.textContent = txt;
+      badgesEl.append(span);
+    };
+    if (item.width && item.height) pushBadge(`${item.width}×${item.height}`);
+    else if (item.durationMs) pushBadge(formatDuration(item.durationMs));
+    const estBytes = computeEstimatedSizeBytes(item);
+    if (item.sizeBytes) pushBadge(formatBytes(item.sizeBytes));
+    else if (estBytes) pushBadge(`~${formatBytes(estBytes)}`);
+    if (isItemInCatalog(item)) {
+      pushBadge("✓ 已在库", "mini-tag mini-tag-dedup");
+    } else if (isItemRegisteredOnly(item)) {
+      pushBadge("已登记", "mini-tag");
+    }
+  }
+
+  function populateDetailFacts(dl, item) {
+    dl.replaceChildren();
+    const addFact = (k, v) => {
+      if (!v) return;
+      const dt = doc.createElement("dt");
+      dt.textContent = k;
+      const dd = doc.createElement("dd");
+      dd.textContent = v;
+      dl.append(dt, dd);
+    };
+    const estBytes = computeEstimatedSizeBytes(item);
+    addFact("MIME", item.mimeType || "未知");
+    addFact("分辨率", item.width && item.height ? `${item.width} × ${item.height}` : null);
+    addFact("时长", formatDuration(item.durationMs));
+    addFact("码率", formatBitrate(item.bitrateBps));
+    addFact("大小", item.sizeBytes ? formatBytes(item.sizeBytes) : (estBytes ? `约 ${formatBytes(estBytes)}` : null));
+    addFact("分片数", item.segmentCount ? `${item.segmentCount} 片` : null);
+    addFact("来源", SOURCE_KIND_LABELS[item.sourceKind] ?? item.sourceKind);
+  }
+
+  function createQualityPillsRow(item) {
+    if (!Array.isArray(item.qualities) || !item.qualities.length) return null;
+    const pillsRow = doc.createElement("div");
+    pillsRow.className = "quality-pills";
+    const activeQualityId = item.selected_quality_id ?? item.selectedQualityId
+      ?? selectDefaultQuality(item.qualities)?.id ?? null;
+    for (const variant of item.qualities) {
+      const pill = doc.createElement("button");
+      pill.type = "button";
+      const isSelected = variant.id === activeQualityId;
+      pill.className = isSelected ? "quality-pill is-active" : "quality-pill";
+      pill.textContent = variant.label;
+      pill.dataset.qualityId = variant.id;
+      pill.dataset.itemId = item.id;
+      pill.setAttribute?.("aria-pressed", isSelected ? "true" : "false");
+      pill.addEventListener("click", (event) => {
+        event?.stopPropagation?.();
+        applyQualitySelection(item, variant.id);
+        const probe = hlsProbeStates.get(item.id)?.playlist;
+        if (probe?.totalDurationSec && variant.bitrate_bps && !variant.size_bytes) {
+          item.estimatedSizeBytes = Math.round((probe.totalDurationSec * variant.bitrate_bps) / 8);
+        }
+        renderCaptureList();
+      });
+      pillsRow.append(pill);
+    }
+    return pillsRow;
+  }
+
+  function renderMediaDetailContent(detail, item, { includeQualityPills = false, onMetadataUpdated = null } = {}) {
+    if (includeQualityPills) {
+      const pillsRow = createQualityPillsRow(item);
+      if (pillsRow) detail.append(pillsRow);
+    }
+
+    const dl = doc.createElement("dl");
+    dl.className = "detail-grid";
+    populateDetailFacts(dl, item);
+    detail.append(dl);
+
+    if (isHlsItem(item)) {
+      const probeState = hlsProbeStates.get(item.id);
+      const hlsBox = doc.createElement("div");
+      hlsBox.className = "hls-probe-box";
+      const hlsHead = doc.createElement("div");
+      hlsHead.className = "hls-probe-head";
+      const hlsTitle = doc.createElement("strong");
+      hlsTitle.textContent = "HLS 探针";
+      const probeBtn = doc.createElement("button");
+      probeBtn.type = "button";
+      probeBtn.className = "small-btn";
+      probeBtn.dataset.hlsProbeItemId = item.id;
+      probeBtn.textContent = probeState?.status === "loading" ? "探测中…" : "探测 HLS";
+      probeBtn.disabled = probeState?.status === "loading";
+      probeBtn.addEventListener("click", () => { void probeHlsItem(item); });
+      hlsHead.append(hlsTitle, probeBtn);
+      hlsBox.append(hlsHead);
+
+      const hlsStatus = doc.createElement("span");
+      hlsStatus.className = "detail";
+      if (probeState?.status === "loading") {
+        hlsStatus.textContent = "正在探测 HLS 清单…";
+      } else if (probeState?.status === "error") {
+        hlsStatus.textContent = probeState.error === "permission_required"
+          ? "需要授予该站点访问权限后方可探测 HLS 清单。"
+          : `HLS 探测失败 (${probeState.error})`;
+      } else if (probeState?.status === "ready" && probeState.playlist) {
+        const p = probeState.playlist;
+        const infoParts = [];
+        if (p.variants?.length) {
+          const labels = p.variants.slice(0, 4).map((v) => v.label).filter(Boolean);
+          infoParts.push(
+            probeState.readOnly && labels.length
+              ? `只读探测 ${p.variants.length} 个变体 (${labels.join("/")})`
+              : `${p.variants.length} 个清晰度变体`
+          );
+        }
+        if (item.width && item.height) infoParts.push(`${item.width}×${item.height}`);
+        if (p.bandwidthBps || item.bitrateBps) infoParts.push(formatBitrate(item.bitrateBps || p.bandwidthBps));
+        if (p.durationMs || item.durationMs) infoParts.push(`时长 ${formatDuration(item.durationMs || p.durationMs)}`);
+        if (p.segmentCount || item.segmentCount) infoParts.push(`${item.segmentCount || p.segmentCount} 分片`);
+        const estBytes = computeEstimatedSizeBytes(item) ?? p.estimatedSizeBytes;
+        if (estBytes) infoParts.push(`预估 ${formatBytes(estBytes)}`);
+        hlsStatus.textContent = infoParts.join(" · ") || "HLS 清单已解析";
+      } else {
+        hlsStatus.textContent = "点击探测解析清晰度变体、时长与预估大小。";
+      }
+      hlsBox.append(hlsStatus);
+      detail.append(hlsBox);
+    }
+
+    const safeUrl = desensitizeUrl(item.url);
+    const urlRow = doc.createElement("div");
+    urlRow.className = "url-row";
+    const code = doc.createElement("span");
+    code.className = "url-code";
+    code.textContent = safeUrl;
+    const copyBtn = doc.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "small-btn";
+    copyBtn.textContent = "复制脱敏 URL";
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await clipboard?.writeText?.(safeUrl);
+        copyBtn.textContent = "已复制";
+      } catch {
+        copyBtn.textContent = "复制失败";
+      }
+    });
+    urlRow.append(code, copyBtn);
+    detail.append(urlRow);
+
+    const imagePreviewSrc = item.previewUrl || item.thumbnailUrl || item.posterUrl || null;
+    if (item.kind === "image" && imagePreviewSrc) {
+      const previewImg = doc.createElement("img");
+      previewImg.className = "inline-preview";
+      previewImg.src = imagePreviewSrc;
+      previewImg.alt = item.displayName;
+      detail.append(previewImg);
+    } else if (item.kind === "video" && item.previewUrl && !isHlsItem(item)) {
+      const video = doc.createElement("video");
+      video.className = "inline-preview";
+      video.src = item.previewUrl;
+      const posterSrc = item.posterUrl || item.thumbnailUrl || null;
+      if (posterSrc) video.poster = posterSrc;
+      video.controls = true;
+      video.muted = true;
+      video.preload = "metadata";
+      video.addEventListener("loadedmetadata", () => {
+        let changed = false;
+        if (!item.width && Number.isFinite(video.videoWidth) && video.videoWidth > 0) {
+          item.width = Math.round(video.videoWidth);
+          changed = true;
+        }
+        if (!item.height && Number.isFinite(video.videoHeight) && video.videoHeight > 0) {
+          item.height = Math.round(video.videoHeight);
+          changed = true;
+        }
+        if (!item.durationMs && Number.isFinite(video.duration) && video.duration > 0) {
+          item.durationMs = Math.round(video.duration * 1000);
+          changed = true;
+        }
+        if (changed) {
+          populateDetailFacts(dl, item);
+          onMetadataUpdated?.();
+        }
+      });
+      detail.append(video);
+    } else if (item.kind === "video" && isHlsItem(item)) {
+      const posterSrc = item.posterUrl || item.thumbnailUrl || null;
+      if (posterSrc) {
+        const posterImg = doc.createElement("img");
+        posterImg.className = "inline-preview";
+        posterImg.src = posterSrc;
+        posterImg.alt = item.displayName;
+        detail.append(posterImg);
+      }
+    } else if (item.kind === "audio" && item.previewUrl) {
+      const audio = doc.createElement("audio");
+      audio.className = "inline-preview";
+      audio.src = item.previewUrl;
+      audio.controls = true;
+      audio.preload = "metadata";
+      detail.append(audio);
+    }
+  }
+
+  function applySelectionClick(itemIndex, event = {}, { explicitChecked = null, rerender = true } = {}) {
+    const item = currentItems[itemIndex];
+    if (!item) return;
+    const selectableSet = new Set(selectableItems().map((entry) => entry.id));
+    if (!selectableSet.has(item.id)) return;
+    const targetSelected = typeof explicitChecked === "boolean"
+      ? explicitChecked
+      : !selectedIds.has(item.id);
+    const useRange = Boolean(
+      event?.shiftKey
+      && Number.isInteger(lastAnchorIndex)
+      && lastAnchorIndex >= 0
+      && lastAnchorIndex < currentItems.length
+    );
+    if (useRange) {
+      const start = Math.min(lastAnchorIndex, itemIndex);
+      const end = Math.max(lastAnchorIndex, itemIndex);
+      for (let i = start; i <= end; i++) {
+        const cur = currentItems[i];
+        if (!cur || !selectableSet.has(cur.id)) continue;
+        manuallyToggledIds.add(cur.id);
+        autoDeselectedIds.delete(cur.id);
+        if (targetSelected) selectedIds.add(cur.id);
+        else selectedIds.delete(cur.id);
+      }
+    } else {
+      manuallyToggledIds.add(item.id);
+      autoDeselectedIds.delete(item.id);
+      if (targetSelected) selectedIds.add(item.id);
+      else selectedIds.delete(item.id);
+      lastAnchorIndex = itemIndex;
+    }
+    if (rerender) renderCaptureList();
+    else renderFooter();
+  }
+
+  function autoProbeVisibleHlsItems(limit = 6) {
+    const candidates = currentItems
+      .filter((item) => isHlsItem(item) && !hlsProbeStates.has(item.id))
+      .slice(0, limit);
+    for (const item of candidates) {
+      void probeHlsItem(item);
+    }
+  }
+
   function renderCaptureList() {
     const list = el("capture-items-list");
     const empty = el("capture-empty");
+    const gridDetail = el("capture-grid-detail");
     if (!list) return;
     list.replaceChildren();
+    if (gridDetail) {
+      gridDetail.replaceChildren();
+      gridDetail.hidden = true;
+    }
+
+    syncViewToggleButtons();
 
     const routeBadge = el("ui-route-badge");
     if (routeBadge) {
@@ -1739,38 +2238,138 @@ export function initUnifiedUi({
 
     renderRelayCard();
 
+    list.className = currentViewMode === "grid" ? "media-list is-grid" : "media-list";
+
     if (!currentItems.length) {
       if (empty) empty.hidden = false;
+    } else if (currentViewMode === "grid") {
+      if (empty) empty.hidden = true;
+      let inspectedItem = null;
+      let inspectedBadgesEl = null;
+
+      currentItems.forEach((item, index) => {
+        const isSelected = selectedIds.has(item.id);
+        const isInspected = gridDetailItemId === item.id;
+        if (isInspected) inspectedItem = item;
+
+        const tile = doc.createElement("li");
+        tile.className = [
+          "media-tile",
+          isSelected ? "is-selected" : "",
+          isInspected ? "is-inspected" : ""
+        ].filter(Boolean).join(" ");
+        tile.dataset.itemId = item.id;
+        tile.dataset.itemIndex = String(index);
+        tile.setAttribute?.("aria-selected", isSelected ? "true" : "false");
+
+        const thumb = doc.createElement("div");
+        thumb.className = "grid-thumb";
+        renderMediaThumbnail(thumb, item, "grid");
+
+        const checkBadge = doc.createElement("span");
+        checkBadge.className = "grid-check-badge";
+        checkBadge.textContent = isSelected ? "✓" : "";
+        thumb.append(checkBadge);
+
+        const infoBtn = doc.createElement("button");
+        infoBtn.type = "button";
+        infoBtn.className = "grid-info-btn";
+        infoBtn.dataset.itemId = item.id;
+        infoBtn.textContent = isInspected ? "收起" : "详情";
+        infoBtn.setAttribute?.("aria-expanded", isInspected ? "true" : "false");
+        infoBtn.addEventListener("click", (event) => {
+          event?.stopPropagation?.();
+          const willInspect = gridDetailItemId !== item.id;
+          gridDetailItemId = willInspect ? item.id : null;
+          renderCaptureList();
+          if (willInspect && isHlsItem(item) && !hlsProbeStates.has(item.id)) {
+            void probeHlsItem(item);
+          }
+        });
+        thumb.append(infoBtn);
+
+        const metaBox = doc.createElement("div");
+        metaBox.className = "grid-tile-meta";
+        const name = doc.createElement("span");
+        name.className = "grid-tile-name";
+        name.textContent = item.displayName;
+        const badges = doc.createElement("div");
+        badges.className = "grid-tile-badges";
+        populateGridBadges(badges, item);
+        if (isInspected) inspectedBadgesEl = badges;
+        metaBox.append(name, badges);
+
+        tile.addEventListener("click", (event) => {
+          applySelectionClick(index, event, { rerender: true });
+        });
+
+        tile.append(thumb, metaBox);
+        list.append(tile);
+      });
+
+      if (gridDetail && inspectedItem) {
+        gridDetail.hidden = false;
+        const head = doc.createElement("div");
+        head.className = "grid-detail-head";
+        const title = doc.createElement("strong");
+        title.className = "grid-detail-title";
+        title.textContent = inspectedItem.displayName;
+        const closeBtn = doc.createElement("button");
+        closeBtn.type = "button";
+        closeBtn.className = "small-btn";
+        closeBtn.textContent = "关闭";
+        closeBtn.addEventListener("click", () => {
+          gridDetailItemId = null;
+          renderCaptureList();
+        });
+        head.append(title, closeBtn);
+        gridDetail.append(head);
+        renderMediaDetailContent(gridDetail, inspectedItem, {
+          includeQualityPills: true,
+          onMetadataUpdated: () => {
+            if (inspectedBadgesEl) populateGridBadges(inspectedBadgesEl, inspectedItem);
+          }
+        });
+      }
     } else {
       if (empty) empty.hidden = true;
-      for (const item of currentItems) {
+      currentItems.forEach((item, index) => {
+        const isSelected = selectedIds.has(item.id);
         const li = doc.createElement("li");
-        li.className = "media-card";
+        li.className = isSelected ? "media-card is-selected" : "media-card";
+        li.dataset.itemId = item.id;
+        li.dataset.itemIndex = String(index);
         const row = doc.createElement("div");
         row.className = "media-card-row";
 
         const checkbox = doc.createElement("input");
         checkbox.type = "checkbox";
-        checkbox.checked = selectedIds.has(item.id);
-        checkbox.disabled = item.sourceKind === "hls_manifest" && currentDescriptor?.viewKind === "generic";
-        checkbox.addEventListener("change", () => {
-          manuallyToggledIds.add(item.id);
-          autoDeselectedIds.delete(item.id);
-          if (checkbox.checked) selectedIds.add(item.id);
-          else selectedIds.delete(item.id);
-          renderFooter();
+        checkbox.checked = isSelected;
+        checkbox.dataset.itemId = item.id;
+        checkbox.dataset.itemIndex = String(index);
+        checkbox.addEventListener("click", (event) => {
+          lastCheckboxClickModifiers = {
+            itemId: item.id,
+            shiftKey: Boolean(event?.shiftKey),
+            metaKey: Boolean(event?.metaKey),
+            ctrlKey: Boolean(event?.ctrlKey)
+          };
+        });
+        checkbox.addEventListener("change", (event) => {
+          const mods = lastCheckboxClickModifiers?.itemId === item.id ? lastCheckboxClickModifiers : null;
+          lastCheckboxClickModifiers = null;
+          const shiftKey = Boolean(event?.shiftKey || mods?.shiftKey);
+          if (shiftKey && Number.isInteger(lastAnchorIndex)) {
+            applySelectionClick(index, { shiftKey: true }, { explicitChecked: Boolean(checkbox.checked), rerender: true });
+          } else {
+            applySelectionClick(index, { shiftKey: false }, { explicitChecked: Boolean(checkbox.checked), rerender: false });
+            li.className = selectedIds.has(item.id) ? "media-card is-selected" : "media-card";
+          }
         });
 
         const thumb = doc.createElement("div");
         thumb.className = "media-thumb";
-        if (item.kind === "image" && item.previewUrl) {
-          const img = doc.createElement("img");
-          img.src = item.previewUrl;
-          img.alt = item.displayName;
-          thumb.append(img);
-        } else {
-          thumb.textContent = item.kind === "video" ? "VID" : item.kind === "audio" ? "AUD" : "FILE";
-        }
+        renderMediaThumbnail(thumb, item, "list");
 
         const info = doc.createElement("div");
         info.className = "media-info";
@@ -1779,55 +2378,11 @@ export function initUnifiedUi({
         name.textContent = item.displayName;
         const badges = doc.createElement("div");
         badges.className = "media-badges";
-        const pushBadge = (txt, cls = "mini-tag") => {
-          if (!txt) return;
-          const span = doc.createElement("span");
-          span.className = cls;
-          span.textContent = txt;
-          badges.append(span);
-        };
-        if (item.width && item.height) pushBadge(`${item.width}×${item.height}`);
-        if (item.durationMs) pushBadge(formatDuration(item.durationMs));
-        if (item.mimeType) pushBadge(item.mimeType.split("/")[1] ?? item.mimeType);
-        if (item.sizeBytes) pushBadge(formatBytes(item.sizeBytes));
-        else if (item.estimatedSizeBytes) pushBadge(`~${formatBytes(item.estimatedSizeBytes)}`);
-        pushBadge(SOURCE_KIND_LABELS[item.sourceKind] ?? item.sourceKind);
-        if (item.deepSearch) pushBadge("深度搜索");
-        if (isItemInCatalog(item)) {
-          pushBadge("✓ 已在库", "mini-tag mini-tag-dedup");
-        } else if (isItemRegisteredOnly(item)) {
-          pushBadge("已登记", "mini-tag");
-        }
+        populateListBadges(badges, item);
         info.append(name, badges);
 
-        // Compact clickable Quality Pills directly on each media card
-        if (Array.isArray(item.qualities) && item.qualities.length > 0) {
-          const pillsRow = doc.createElement("div");
-          pillsRow.className = "quality-pills";
-          const activeQualityId = item.selected_quality_id ?? item.selectedQualityId
-            ?? selectDefaultQuality(item.qualities)?.id ?? null;
-          for (const variant of item.qualities) {
-            const pill = doc.createElement("button");
-            pill.type = "button";
-            const isSelected = variant.id === activeQualityId;
-            pill.className = isSelected ? "quality-pill is-active" : "quality-pill";
-            pill.textContent = variant.label;
-            pill.dataset.qualityId = variant.id;
-            pill.dataset.itemId = item.id;
-            pill.setAttribute?.("aria-pressed", isSelected ? "true" : "false");
-            pill.addEventListener("click", (event) => {
-              event?.stopPropagation?.();
-              applyQualitySelection(item, variant.id);
-              const probe = hlsProbeStates.get(item.id)?.playlist;
-              if (probe?.totalDurationSec && variant.bitrate_bps) {
-                item.estimatedSizeBytes = Math.round((probe.totalDurationSec * variant.bitrate_bps) / 8);
-              }
-              renderCaptureList();
-            });
-            pillsRow.append(pill);
-          }
-          info.append(pillsRow);
-        }
+        const pillsRow = createQualityPillsRow(item);
+        if (pillsRow) info.append(pillsRow);
 
         const isExpanded = expandedIds.has(item.id);
         const expandBtn = doc.createElement("button");
@@ -1844,7 +2399,14 @@ export function initUnifiedUi({
             void probeHlsItem(item);
           }
         };
-        info.addEventListener("click", toggleExpand);
+        info.addEventListener("click", (event) => {
+          if (event?.shiftKey || event?.metaKey || event?.ctrlKey) {
+            event.preventDefault?.();
+            applySelectionClick(index, event, { rerender: true });
+            return;
+          }
+          toggleExpand();
+        });
         expandBtn.addEventListener("click", toggleExpand);
 
         row.append(checkbox, thumb, info, expandBtn);
@@ -1855,130 +2417,23 @@ export function initUnifiedUi({
         detail.className = "media-detail";
         detail.hidden = !isExpanded;
         if (isExpanded) {
-          const dl = doc.createElement("dl");
-          dl.className = "detail-grid";
-          const addFact = (k, v) => {
-            if (!v) return;
-            const dt = doc.createElement("dt");
-            dt.textContent = k;
-            const dd = doc.createElement("dd");
-            dd.textContent = v;
-            dl.append(dt, dd);
-          };
-          addFact("MIME", item.mimeType || "未知");
-          addFact("分辨率", item.width && item.height ? `${item.width} × ${item.height}` : null);
-          addFact("时长", formatDuration(item.durationMs));
-          addFact("码率", formatBitrate(item.bitrateBps));
-          addFact("大小", item.sizeBytes ? formatBytes(item.sizeBytes) : (item.estimatedSizeBytes ? `约 ${formatBytes(item.estimatedSizeBytes)}` : null));
-          addFact("分片数", item.segmentCount ? `${item.segmentCount} 片` : null);
-          addFact("来源", SOURCE_KIND_LABELS[item.sourceKind] ?? item.sourceKind);
-          detail.append(dl);
-
-          if (isHlsItem(item)) {
-            const probeState = hlsProbeStates.get(item.id);
-            const hlsBox = doc.createElement("div");
-            hlsBox.className = "hls-probe-box";
-            const hlsHead = doc.createElement("div");
-            hlsHead.className = "hls-probe-head";
-            const hlsTitle = doc.createElement("strong");
-            hlsTitle.textContent = "HLS 探针";
-            const probeBtn = doc.createElement("button");
-            probeBtn.type = "button";
-            probeBtn.className = "small-btn";
-            probeBtn.dataset.hlsProbeItemId = item.id;
-            probeBtn.textContent = probeState?.status === "loading" ? "探测中…" : "探测 HLS";
-            probeBtn.disabled = probeState?.status === "loading";
-            probeBtn.addEventListener("click", () => { void probeHlsItem(item); });
-            hlsHead.append(hlsTitle, probeBtn);
-            hlsBox.append(hlsHead);
-
-            const hlsStatus = doc.createElement("span");
-            hlsStatus.className = "detail";
-            if (probeState?.status === "loading") {
-              hlsStatus.textContent = "正在探测 HLS 清单…";
-            } else if (probeState?.status === "error") {
-              hlsStatus.textContent = probeState.error === "permission_required"
-                ? "需要授予该站点访问权限后方可探测 HLS 清单。"
-                : `HLS 探测失败 (${probeState.error})`;
-            } else if (probeState?.status === "ready" && probeState.playlist) {
-              const p = probeState.playlist;
-              const infoParts = [];
-              if (p.variants?.length) {
-                const labels = p.variants.slice(0, 4).map((v) => v.label).filter(Boolean);
-                infoParts.push(
-                  probeState.readOnly && labels.length
-                    ? `只读探测 ${p.variants.length} 个变体 (${labels.join("/")})`
-                    : `${p.variants.length} 个清晰度变体`
-                );
-              }
-              if (item.width && item.height) infoParts.push(`${item.width}×${item.height}`);
-              if (p.bandwidthBps || item.bitrateBps) infoParts.push(formatBitrate(item.bitrateBps || p.bandwidthBps));
-              if (p.durationMs || item.durationMs) infoParts.push(`时长 ${formatDuration(item.durationMs || p.durationMs)}`);
-              if (p.segmentCount || item.segmentCount) infoParts.push(`${item.segmentCount || p.segmentCount} 分片`);
-              if (p.estimatedSizeBytes || item.estimatedSizeBytes) {
-                infoParts.push(`预估 ${formatBytes(item.estimatedSizeBytes || p.estimatedSizeBytes)}`);
-              }
-              hlsStatus.textContent = infoParts.join(" · ") || "HLS 清单已解析";
-            } else {
-              hlsStatus.textContent = "点击探测解析清晰度变体、时长与预估大小。";
-            }
-            hlsBox.append(hlsStatus);
-            detail.append(hlsBox);
-          }
-
-          const safeUrl = desensitizeUrl(item.url);
-          const urlRow = doc.createElement("div");
-          urlRow.className = "url-row";
-          const code = doc.createElement("span");
-          code.className = "url-code";
-          code.textContent = safeUrl;
-          const copyBtn = doc.createElement("button");
-          copyBtn.type = "button";
-          copyBtn.className = "small-btn";
-          copyBtn.textContent = "复制脱敏 URL";
-          copyBtn.addEventListener("click", async () => {
-            try {
-              await clipboard?.writeText?.(safeUrl);
-              copyBtn.textContent = "已复制";
-            } catch {
-              copyBtn.textContent = "复制失败";
+          renderMediaDetailContent(detail, item, {
+            includeQualityPills: false,
+            onMetadataUpdated: () => {
+              populateListBadges(badges, item);
+              if (item.kind === "video") renderMediaThumbnail(thumb, item, "list");
             }
           });
-          urlRow.append(code, copyBtn);
-          detail.append(urlRow);
-
-          if (item.kind === "image" && item.previewUrl) {
-            const previewImg = doc.createElement("img");
-            previewImg.className = "inline-preview";
-            previewImg.src = item.previewUrl;
-            previewImg.alt = item.displayName;
-            detail.append(previewImg);
-          } else if (item.kind === "video" && item.previewUrl && item.sourceKind !== "hls_manifest") {
-            const video = doc.createElement("video");
-            video.className = "inline-preview";
-            video.src = item.previewUrl;
-            video.controls = true;
-            video.muted = true;
-            video.preload = "metadata";
-            detail.append(video);
-          } else if (item.kind === "audio" && item.previewUrl) {
-            const audio = doc.createElement("audio");
-            audio.className = "inline-preview";
-            audio.src = item.previewUrl;
-            audio.controls = true;
-            audio.preload = "metadata";
-            detail.append(audio);
-          }
         }
         li.append(detail);
         list.append(li);
-      }
+      });
     }
     renderFooter();
   }
 
   function selectableItems() {
-    return currentItems.filter((item) => !(item.sourceKind === "hls_manifest" && currentDescriptor?.viewKind === "generic"));
+    return [...currentItems];
   }
 
   function renderFooter() {
@@ -2000,6 +2455,15 @@ export function initUnifiedUi({
     if (toggleBtn) {
       toggleBtn.textContent = chosenCount > 0 && chosenCount === selectable.length ? "清空" : "全选";
       toggleBtn.disabled = !selectable.length;
+    }
+    const invertBtn = el("ui-invert-selection");
+    if (invertBtn) {
+      invertBtn.disabled = !selectable.length;
+    }
+    const unarchivedBtn = el("ui-select-unarchived");
+    if (unarchivedBtn) {
+      unarchivedBtn.hidden = inCatalogCount === 0;
+      unarchivedBtn.disabled = !selectable.length;
     }
     const importBtn = el("ui-import-selected");
     if (importBtn) {
@@ -2137,20 +2601,32 @@ export function initUnifiedUi({
     try {
       const snap = await api.runtime.sendMessage({ type: "bridge_snapshot" });
       bridgeConnected = Boolean(snap?.connected);
+      let bridgeConnecting = Boolean(snap?.connecting);
       if (snap?.state) bridgeState = snap.state;
       if (Array.isArray(snap?.unconfirmed)) unconfirmedOps = snap.unconfirmed;
       if (snap?.prefs) {
-        uiPrefs = snap.prefs;
+        uiPrefs = {
+          minImageDimension: DEFAULT_MIN_IMAGE_DIMENSION,
+          autoCollapseOnSubmit: false,
+          viewModeBySite: {},
+          ...snap.prefs
+        };
         if (el("pref-min-image")) el("pref-min-image").value = String(uiPrefs.minImageDimension);
         if (el("pref-auto-collapse")) el("pref-auto-collapse").checked = Boolean(uiPrefs.autoCollapseOnSubmit);
       }
-      if (bridgeConnected) {
+      if (!bridgeConnected && !bridgeConnecting) {
+        const rec = await api.runtime.sendMessage({ type: "bridge_reconnect" }).catch(() => null);
+        if (rec?.connected) bridgeConnected = true;
+        if (rec?.connecting) bridgeConnecting = true;
+      }
+      if (bridgeConnected || bridgeConnecting) {
         const rpc = await api.runtime.sendMessage({
           type: "bridge_rpc",
           action: { kind: "get_bridge_state" }
-        });
+        }).catch(() => null);
         if (rpc?.result?.type === "bridge_state" && rpc.result.state) {
           bridgeState = rpc.result.state;
+          bridgeConnected = true;
         }
       }
     } catch {
@@ -2248,9 +2724,7 @@ export function initUnifiedUi({
             }
           } else if (autoDeselectedIds.has(item.id)) {
             autoDeselectedIds.delete(item.id);
-            if (!(item.sourceKind === "hls_manifest" && currentDescriptor?.viewKind === "generic")) {
-              selectedIds.add(item.id);
-            }
+            selectedIds.add(item.id);
           }
         }
       }
@@ -2263,6 +2737,10 @@ export function initUnifiedUi({
     scannedContext = null;
     currentDescriptor = null;
     currentItems = [];
+    currentViewMode = "list";
+    lastAnchorIndex = null;
+    gridDetailItemId = null;
+    lastCheckboxClickModifiers = null;
     selectedIds = new Set();
     manuallyToggledIds = new Set();
     autoDeselectedIds = new Set();
@@ -2276,6 +2754,7 @@ export function initUnifiedUi({
     authorDescriptor = null;
     authorSubscription = null;
     authorEligibility = null;
+    authorBarExpanded = true;
     renderAuthorBar();
     renderCaptureList();
   }
@@ -2352,8 +2831,39 @@ export function initUnifiedUi({
       }
     } finally {
       deepSearching = false;
-      if (scanGeneration === reqGen) renderCaptureList();
+      if (scanGeneration === reqGen) {
+        renderCaptureList();
+        autoProbeVisibleHlsItems(6);
+      }
     }
+  }
+
+  function enrichGenericMediaWithActiveVideos(items, activeVideos) {
+    if (!Array.isArray(activeVideos) || !activeVideos.length) return items;
+    const playingVideos = activeVideos.filter((v) => v?.playing);
+    const primaryVideo = playingVideos.length === 1
+      ? playingVideos[0]
+      : (activeVideos.length === 1 ? activeVideos[0] : playingVideos[0] ?? null);
+    if (!primaryVideo) return items;
+    const videoCount = items.filter((item) => item.kind === "video").length;
+    return items.map((item) => {
+      if (item.kind !== "video") return item;
+      const copy = { ...item };
+      if (!copy.posterUrl && !copy.thumbnailUrl && !copy.thumbnailSprite && primaryVideo.posterUrl) {
+        copy.posterUrl = primaryVideo.posterUrl;
+      }
+      const canAttachPlaybackDims = isHlsItem(copy) || videoCount === 1;
+      if (canAttachPlaybackDims) {
+        if (!copy.width && !copy.height && primaryVideo.width && primaryVideo.height) {
+          copy.width = primaryVideo.width;
+          copy.height = primaryVideo.height;
+        }
+        if (!copy.durationMs && primaryVideo.durationMs) {
+          copy.durationMs = primaryVideo.durationMs;
+        }
+      }
+      return copy;
+    });
   }
 
   async function scanCurrentPage() {
@@ -2367,8 +2877,12 @@ export function initUnifiedUi({
         scannedContext = null;
         currentDescriptor = null;
         currentItems = [];
+        currentViewMode = "list";
+        lastAnchorIndex = null;
+        gridDetailItemId = null;
         selectedIds = new Set();
         authorDescriptor = null;
+        authorBarExpanded = true;
         renderAuthorBar();
         renderCaptureList();
         return;
@@ -2386,6 +2900,38 @@ export function initUnifiedUi({
       } catch { /* Tab may lack host permission yet; fall back to webRequest + observations. */ }
       if (generation !== scanGeneration) return;
 
+      const adapter = matchSiteAdapter(tab.url);
+      const directQueriedSnapshots = [];
+      if (adapter?.passiveObserver) {
+        const queryResp = await api.runtime.sendMessage({
+          type: "query_tab_observations",
+          tabId: tab.id,
+          url: tab.url,
+          documentId
+        }).catch(() => null);
+        if (generation !== scanGeneration) return;
+        // Fallback for unit-test harnesses where `tabs.sendMessage` is mocked directly without background handler.
+        if (!queryResp?.ok && typeof api?.tabs?.sendMessage === "function") {
+          const directReply = await api.tabs.sendMessage(
+            tab.id,
+            { type: "query_passive_observation", url: tab.url },
+            { frameId: 0 }
+          ).catch(() => null);
+          if (generation !== scanGeneration) return;
+          if (directReply?.ok === true
+              && directReply.messageType === adapter.passiveObserver.messageType
+              && Array.isArray(directReply.observations)) {
+            for (const rawPayload of directReply.observations.slice(0, 32)) {
+              const normalized = typeof adapter.passiveObserver.normalizeObservation === "function"
+                ? adapter.passiveObserver.normalizeObservation(rawPayload, tab.url)
+                : rawPayload;
+              const sanitized = normalized ? sanitizePassiveObservation(normalized) : null;
+              if (sanitized?.snapshot) directQueriedSnapshots.push(sanitized.snapshot);
+            }
+          }
+        }
+      }
+
       const sniffState = await api.runtime.sendMessage({
         type: "tab_sniff_state",
         tabId: tab.id,
@@ -2395,13 +2941,11 @@ export function initUnifiedUi({
       }).catch(() => ({ media: [], observations: [] }));
       if (generation !== scanGeneration) return;
 
-      const observedSnapshots = (sniffState?.observations ?? []).map((entry) => entry.snapshot);
-      const observedAuthor = observedSnapshots.find((snap) => snap?.author)?.author;
-      authorDescriptor = resolveAuthorForUrl(tab.url, { observedAuthor });
-      authorTags = [...(authorDescriptor?.prefill_tags ?? [])];
-      authorTagMode = authorDescriptor?.default_tag_mode ?? "all";
+      const observedSnapshots = [
+        ...(sniffState?.observations ?? []).map((entry) => entry.snapshot),
+        ...directQueriedSnapshots
+      ];
 
-      const adapter = matchSiteAdapter(tab.url);
       let descriptor = null;
       if (adapter?.extractCapture) {
         descriptor = await adapter.extractCapture({
@@ -2414,9 +2958,12 @@ export function initUnifiedUi({
       }
       if (generation !== scanGeneration) return;
       if (!descriptor) {
-        const merged = deduplicateMediaItems(
-          [...(domSnapshot?.items ?? []), ...(sniffState?.media ?? [])],
-          { minImageDimension: uiPrefs.minImageDimension }
+        const merged = enrichGenericMediaWithActiveVideos(
+          deduplicateMediaItems(
+            [...(domSnapshot?.items ?? []), ...(sniffState?.media ?? [])],
+            { minImageDimension: uiPrefs.minImageDimension }
+          ),
+          domSnapshot?.activeVideos
         );
         descriptor = {
           provider: "browser",
@@ -2429,6 +2976,20 @@ export function initUnifiedUi({
           items: merged
         };
       }
+
+      const observedAuthor = observedSnapshots.find((snap) => snap?.author)?.author
+        ?? descriptor?.observedSnapshot?.author
+        ?? null;
+      authorDescriptor = resolveAuthorForUrl(tab.url, { observedAuthor, domSnapshot, descriptor })
+        ?? descriptor?.author
+        ?? null;
+      authorTags = [...(authorDescriptor?.prefill_tags ?? [])];
+      authorTagMode = authorDescriptor?.default_tag_mode ?? "all";
+      const shouldCollapseAuthor = Boolean(
+        authorDescriptor?.compactByDefault === true
+        || (authorDescriptor?.compactByDefault !== false && descriptor?.viewKind === "work_detail")
+      );
+      authorBarExpanded = !shouldCollapseAuthor;
 
       scannedContext = {
         tabId: tab.id,
@@ -2444,12 +3005,16 @@ export function initUnifiedUi({
         }
         return copy;
       });
+      currentViewMode = resolveDefaultViewMode();
       // Default all selectable items checked; initial dedup resolution below will
       // automatically deselect items confirmed published in catalog unless manually toggled.
       manuallyToggledIds = new Set();
       autoDeselectedIds = new Set();
       selectedIds = new Set(selectableItems().map((item) => item.id));
       expandedIds = new Set();
+      lastAnchorIndex = null;
+      gridDetailItemId = null;
+      lastCheckboxClickModifiers = null;
       hlsProbeStates = new Map();
       relayRequestStates = new Map();
 
@@ -2467,6 +3032,7 @@ export function initUnifiedUi({
       ]);
       if (generation !== scanGeneration) return;
       renderCaptureList();
+      autoProbeVisibleHlsItems(6);
     } catch {
       renderCaptureList();
     }
@@ -2590,6 +3156,14 @@ export function initUnifiedUi({
     }
   });
 
+  el("author-sub-toggle")?.addEventListener("click", () => {
+    authorBarExpanded = !authorBarExpanded;
+    renderAuthorBar();
+  });
+
+  el("ui-view-list")?.addEventListener("click", async () => { await setViewMode("list"); });
+  el("ui-view-grid")?.addEventListener("click", async () => { await setViewMode("grid"); });
+
   el("ui-deep-search")?.addEventListener("click", async () => { await runDeepSearch(); });
 
   el("ui-rescan-page")?.addEventListener("click", () => { void scanCurrentPage(); });
@@ -2597,8 +3171,38 @@ export function initUnifiedUi({
   el("ui-toggle-all")?.addEventListener("click", () => {
     const selectable = selectableItems();
     const allChecked = selectable.every((item) => selectedIds.has(item.id));
-    for (const item of selectable) manuallyToggledIds.add(item.id);
+    for (const item of selectable) {
+      manuallyToggledIds.add(item.id);
+      autoDeselectedIds.delete(item.id);
+    }
     selectedIds = allChecked ? new Set() : new Set(selectable.map((item) => item.id));
+    lastAnchorIndex = null;
+    renderCaptureList();
+  });
+
+  el("ui-invert-selection")?.addEventListener("click", () => {
+    const selectable = selectableItems();
+    const next = new Set();
+    for (const item of selectable) {
+      manuallyToggledIds.add(item.id);
+      autoDeselectedIds.delete(item.id);
+      if (!selectedIds.has(item.id)) next.add(item.id);
+    }
+    selectedIds = next;
+    lastAnchorIndex = null;
+    renderCaptureList();
+  });
+
+  el("ui-select-unarchived")?.addEventListener("click", () => {
+    const selectable = selectableItems();
+    const next = new Set();
+    for (const item of selectable) {
+      manuallyToggledIds.add(item.id);
+      autoDeselectedIds.delete(item.id);
+      if (!isItemInCatalog(item)) next.add(item.id);
+    }
+    selectedIds = next;
+    lastAnchorIndex = null;
     renderCaptureList();
   });
 
@@ -2861,6 +3465,7 @@ export function initUnifiedUi({
   return {
     ready,
     setActiveTab,
+    setViewMode,
     refreshBridgeState,
     scanCurrentPage,
     runDeepSearch,
@@ -2874,6 +3479,9 @@ export function initUnifiedUi({
       uiPrefs,
       currentDescriptor,
       currentItems,
+      currentViewMode,
+      lastAnchorIndex,
+      gridDetailItemId,
       selectedIds: [...selectedIds],
       expandedIds: [...expandedIds],
       dedupExistingWorkIds: [...dedupExistingWorkIds],
@@ -2883,6 +3491,7 @@ export function initUnifiedUi({
       relayRequestStates: Object.fromEntries(relayRequestStates.entries()),
       hlsProbeStates: Object.fromEntries(hlsProbeStates.entries()),
       authorDescriptor,
+      authorBarExpanded,
       authorTags: [...authorTags],
       authorTagMode
     })

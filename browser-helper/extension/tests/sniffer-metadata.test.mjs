@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { extractPageMetadataFromDocument } from "../page-metadata.js";
+import { extractPageMetadataFromDocument, extractGenericPageSnapshot } from "../page-metadata.js";
 import { collectDeepSearchSources } from "../page-capture.js";
 import {
   desensitizeUrl,
@@ -367,4 +367,243 @@ test("collectDeepSearchSources and extractDeepSearchCandidates enforce 2 MiB byt
     assert.equal(result.length, 0);
     assert.ok(elapsedMs < 500, `expected linear-time scan (<500ms), got ${elapsedMs.toFixed(1)}ms`);
   }
+});
+
+test("sanitizePassiveObservation allowlists poster_url and bounded variants (<= 16) while stripping secrets, and deduplicateMediaItems merges visual fields", () => {
+  const manyVariants = Array.from({ length: 20 }, (_, i) => ({
+    id: `v-${i}`,
+    label: `${360 + i * 20}p`,
+    url: `https://cdn.video.example/stream-${i}.mp4`,
+    width: 1280,
+    height: 720,
+    bitrate_bps: 2_000_000 + i * 100_000,
+    size_bytes: 5_000_000,
+    mime_type: "video/mp4",
+    cookies: "secret-cookie",
+    authorization: "Bearer raw"
+  }));
+  manyVariants.unshift({ id: "bad-js", label: "Bad", url: "javascript:alert(1)" });
+
+  const sanitized = sanitizePassiveObservation({
+    work_id: "video:work:10",
+    assets: [
+      {
+        asset_id: "vid-1",
+        kind: "video",
+        url: "https://cdn.video.example/master.m3u8",
+        poster_url: "https://cdn.video.example/poster.jpg",
+        thumbnail_url: "https://cdn.video.example/thumb.jpg",
+        variants: manyVariants
+      },
+      {
+        asset_id: "vid-bad-poster",
+        kind: "video",
+        url: "https://cdn.video.example/clip2.mp4",
+        poster_url: "data:image/png;base64,AAAA"
+      }
+    ]
+  });
+  assert.ok(sanitized);
+  assert.equal(sanitized.snapshot.assets[0].poster_url, "https://cdn.video.example/poster.jpg");
+  assert.equal(sanitized.snapshot.assets[0].thumbnail_url, "https://cdn.video.example/thumb.jpg");
+  assert.equal(sanitized.snapshot.assets[0].variants.length, 16);
+  assert.equal(sanitized.snapshot.assets[0].variants[0].id, "v-0");
+  assert.equal(sanitized.snapshot.assets[0].variants[0].cookies, undefined);
+  assert.equal(sanitized.snapshot.assets[0].variants[0].authorization, undefined);
+  assert.equal(sanitized.snapshot.assets[1].poster_url, undefined);
+
+  const merged = deduplicateMediaItems([
+    { id: "a", url: "https://cdn.video.example/clip.mp4", kind: "video", displayName: "clip.mp4", sourceKind: "dom" },
+    {
+      id: "b",
+      url: "https://cdn.video.example/clip.mp4",
+      kind: "video",
+      posterUrl: "https://cdn.video.example/poster.jpg",
+      thumbnailUrl: "https://cdn.video.example/thumb.jpg",
+      thumbnailSprite: { url: "https://cdn.video.example/sprite.jpg", x: 0, y: 90, width: 160, height: 90 },
+      estimatedSizeBytes: 8_400_000,
+      sourceKind: "direct_file"
+    }
+  ]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].posterUrl, "https://cdn.video.example/poster.jpg");
+  assert.equal(merged[0].thumbnailUrl, "https://cdn.video.example/thumb.jpg");
+  assert.deepEqual(merged[0].thumbnailSprite, { url: "https://cdn.video.example/sprite.jpg", x: 0, y: 90, width: 160, height: 90 });
+  assert.equal(merged[0].estimatedSizeBytes, 8_400_000);
+});
+
+test("extractGenericPageSnapshot extracts video posterUrl and bounded activeVideos even for blob MSE players", () => {
+  const origDoc = globalThis.document;
+  const origLoc = globalThis.location;
+  const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const origNodeFilter = globalThis.NodeFilter;
+  try {
+    const makeVideoNode = ({ src, poster, videoWidth, videoHeight, duration, paused, readyState }) => ({
+      tagName: "VIDEO",
+      currentSrc: src,
+      src,
+      poster,
+      videoWidth,
+      videoHeight,
+      duration,
+      paused,
+      ended: false,
+      readyState,
+      getAttribute: (k) => (k === "poster" ? poster : null),
+      querySelectorAll: () => []
+    });
+    const nodes = [
+      makeVideoNode({
+        src: "blob:https://video.example/mse-1",
+        poster: "/posters/mse-cover.jpg",
+        videoWidth: 1920,
+        videoHeight: 1080,
+        duration: 125.4,
+        paused: false,
+        readyState: 4
+      }),
+      makeVideoNode({
+        src: "https://cdn.video.example/direct.mp4",
+        poster: "https://cdn.video.example/direct-poster.jpg",
+        videoWidth: 1280,
+        videoHeight: 720,
+        duration: 45,
+        paused: true,
+        readyState: 1
+      }),
+      ...Array.from({ length: 20 }, (_, i) => makeVideoNode({
+        src: `blob:https://video.example/extra-${i}`,
+        poster: `https://cdn.video.example/p-${i}.jpg`,
+        videoWidth: 640,
+        videoHeight: 360,
+        duration: 10,
+        paused: true,
+        readyState: 1
+      }))
+    ];
+    let idx = 0;
+    globalThis.NodeFilter = { SHOW_ELEMENT: 1 };
+    globalThis.location = { href: "https://video.example/watch/99" };
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: { userAgent: "TroveTestUA/1" } });
+    globalThis.document = {
+      baseURI: "https://video.example/watch/99",
+      title: "MSE Video Page",
+      documentElement: {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createTreeWalker: () => ({ nextNode: () => nodes[idx++] ?? null })
+    };
+
+    const snap = extractGenericPageSnapshot();
+    assert.equal(snap.items.length, 1);
+    assert.equal(snap.items[0].url, "https://cdn.video.example/direct.mp4");
+    assert.equal(snap.items[0].posterUrl, "https://cdn.video.example/direct-poster.jpg");
+    assert.equal(snap.activeVideos.length, 16);
+    assert.deepEqual(snap.activeVideos[0], {
+      posterUrl: "https://video.example/posters/mse-cover.jpg",
+      width: 1920,
+      height: 1080,
+      durationMs: 125_400,
+      playing: true
+    });
+    assert.deepEqual(snap.activeVideos[1], {
+      posterUrl: "https://cdn.video.example/direct-poster.jpg",
+      width: 1280,
+      height: 720,
+      durationMs: 45_000,
+      playing: false
+    });
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.location = origLoc;
+    globalThis.NodeFilter = origNodeFilter;
+    if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
+    else delete globalThis.navigator;
+  }
+});
+
+test("MediaSniffer install is idempotent across permission grants, handles SPA URL changes, and persists/hydrates session state", async () => {
+  const sessionStore = {};
+  const badgeUpdates = [];
+  const spaEvents = [];
+  const counts = { headers: 0, removed: 0, updated: 0 };
+  const listeners = {};
+  const fakeApi = {
+    action: {
+      setBadgeText: (args) => { badgeUpdates.push(args); },
+      setBadgeBackgroundColor: () => {}
+    },
+    storage: {
+      session: {
+        async get(key) { return { [key]: sessionStore[key] }; },
+        async set(obj) { Object.assign(sessionStore, obj); }
+      }
+    },
+    tabs: {
+      onRemoved: { addListener: (fn) => { counts.removed += 1; listeners.removed = fn; } },
+      onUpdated: { addListener: (fn) => { counts.updated += 1; listeners.updated = fn; } }
+    }
+  };
+
+  // Start without chrome.webRequest (pre-permission grant), then add webRequest and call install() again!
+  const sniffer = new MediaSniffer(fakeApi, {
+    persistDebounceMs: 0,
+    onSpaUrlChange: (tabId, url) => spaEvents.push({ tabId, url })
+  });
+  sniffer.install();
+  assert.equal(counts.updated, 1);
+  assert.equal(counts.headers, 0);
+
+  fakeApi.webRequest = {
+    onHeadersReceived: { addListener: (fn) => { counts.headers += 1; listeners.headers = fn; } }
+  };
+  sniffer.install();
+  sniffer.install();
+  assert.equal(counts.updated, 1, "tabs.onUpdated must not be registered twice");
+  assert.equal(counts.removed, 1, "tabs.onRemoved must not be registered twice");
+  assert.equal(counts.headers, 1, "webRequest.onHeadersReceived attaches once when permission becomes available");
+
+  // Record initial media + observation for SPA page 1.
+  listeners.headers({
+    tabId: 44,
+    statusCode: 200,
+    documentId: "doc-spa-1",
+    url: "https://cdn.gallery.example/page1.mp4",
+    type: "media",
+    responseHeaders: [{ name: "content-type", value: "video/mp4" }]
+  });
+  sniffer.recordObservation(44, "gallery-demo", {
+    work_id: "w-1",
+    assets: [{ asset_id: "p0", url: "https://cdn.gallery.example/p0.jpg", kind: "image" }]
+  }, { url: "https://gallery.example/work/1", documentId: "doc-spa-1" });
+
+  // SPA URL change fires -> prunes work/1, notifies onSpaUrlChange, keeps documentId alive!
+  listeners.updated(44, { url: "https://gallery.example/work/2" }, { url: "https://gallery.example/work/2" });
+  assert.deepEqual(spaEvents, [{ tabId: 44, url: "https://gallery.example/work/2" }]);
+  assert.equal(sniffer.getObservations(44).length, 0);
+
+  // Immediately re-record observation for work/2 without needing documentId -> inherits preserved documentId "doc-spa-1"!
+  sniffer.recordObservation(44, "gallery-demo", {
+    work_id: "w-2",
+    assets: [
+      { asset_id: "a1", url: "https://cdn.gallery.example/a1.jpg", kind: "image" },
+      { asset_id: "a2", url: "https://cdn.gallery.example/a2.jpg", kind: "image" }
+    ]
+  }, { url: "https://gallery.example/work/2" });
+  await sniffer.flushPersistence();
+
+  // Simulate MV3 Service Worker suspension & restart: fresh MediaSniffer hydrates from chrome.storage.session!
+  const rebootedBadges = [];
+  const rebooted = new MediaSniffer({
+    ...fakeApi,
+    action: {
+      setBadgeText: (args) => { rebootedBadges.push(args); },
+      setBadgeBackgroundColor: () => {}
+    }
+  });
+  await rebooted.hydrate();
+  const restoredObs = rebooted.getObservations(44, { url: "https://gallery.example/work/2", documentId: "doc-spa-1" });
+  assert.equal(restoredObs.length, 1);
+  assert.equal(restoredObs[0].snapshot.work_id, "w-2");
+  assert.ok(rebootedBadges.some((b) => b.tabId === 44 && b.text === "2"));
 });

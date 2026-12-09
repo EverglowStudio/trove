@@ -8,8 +8,10 @@ import {
   matchSiteAdapter,
   resolveAuthorForUrl,
   collectPassiveObserverConfigs,
+  collectPreviewHeaderRules,
   selectDefaultQuality,
   sanitizeCaptureDescriptor,
+  sanitizeThumbnailSprite,
   validateReusableLinkCapture
 } from "../adapters/registry.js";
 import { hasPageAdapter } from "../page-capture.js";
@@ -350,4 +352,151 @@ test("sanitizeCaptureDescriptor preserves item base_source_key independently of 
   assert.equal(itemB.sourceKey, "k-orig");
   applyQualitySelection(itemB, "720p");
   assert.equal(itemB.sourceKey, "k-item");
+});
+
+test("registerSiteAdapter validates preferredViewMode, collectPreviewHeaderRules enforces strict Referer/cap rules, and sanitizeCaptureDescriptor preserves visual & author fields", async (t) => {
+  t.after(() => resetSiteAdapters());
+  resetSiteAdapters();
+
+  assert.throws(() => registerSiteAdapter({
+    id: "bad-view",
+    provider: "trove.bad-view",
+    preferredViewMode: "masonry",
+    matchesUrl: () => true
+  }));
+  assert.throws(() => registerSiteAdapter({
+    id: "bad-rules-type",
+    provider: "trove.bad-rules",
+    previewHeaderRules: "not-an-array",
+    matchesUrl: () => true
+  }));
+
+  const galleryAdapter = registerSiteAdapter({
+    id: "gallery-demo",
+    provider: "trove.gallery-demo",
+    preferredViewMode: "grid",
+    matchesUrl: (u) => u.hostname === "gallery.example",
+    previewHeaderRules: [
+      {
+        id: "gallery-img-ref",
+        urlFilter: "||cdn.gallery.example/",
+        resourceTypes: ["image", "media", "image"],
+        referer: "https://gallery.example/"
+      },
+      // Invalid entries that MUST be rejected fail-closed:
+      { id: "BAD ID", urlFilter: "||cdn.gallery.example/", resourceTypes: ["image"], referer: "https://gallery.example/" },
+      { id: "bad-filter-space", urlFilter: "||cdn.gallery.example/ bad", resourceTypes: ["image"], referer: "https://gallery.example/" },
+      { id: "bad-filter-long", urlFilter: "a".repeat(257), resourceTypes: ["image"], referer: "https://gallery.example/" },
+      { id: "bad-rt", urlFilter: "||cdn.gallery.example/", resourceTypes: ["image", "main_frame"], referer: "https://gallery.example/" },
+      { id: "bad-rt-empty", urlFilter: "||cdn.gallery.example/", resourceTypes: [], referer: "https://gallery.example/" },
+      { id: "bad-ref-http", urlFilter: "||cdn.gallery.example/", resourceTypes: ["image"], referer: "http://gallery.example/" },
+      { id: "bad-ref-noslash", urlFilter: "||cdn.gallery.example/", resourceTypes: ["image"], referer: "https://gallery.example" },
+      { id: "bad-ref-path", urlFilter: "||cdn.gallery.example/", resourceTypes: ["image"], referer: "https://gallery.example/work/" },
+      { id: "bad-ref-query", urlFilter: "||cdn.gallery.example/", resourceTypes: ["image"], referer: "https://gallery.example/?a=1" },
+      { id: "bad-ref-empty-q", urlFilter: "||cdn.gallery.example/", resourceTypes: ["image"], referer: "https://gallery.example/?" },
+      { id: "bad-ref-hash", urlFilter: "||cdn.gallery.example/", resourceTypes: ["image"], referer: "https://gallery.example/#top" },
+      { id: "bad-ref-cred", urlFilter: "||cdn.gallery.example/", resourceTypes: ["image"], referer: "https://u:p@gallery.example/" }
+    ],
+    resolveAuthor(url, context) {
+      return {
+        canonical_creator_id: context.descriptor?.workExternalId ? "gallery:creator:99" : null,
+        display_name: context.observedAuthor?.display_name ?? "Fallback Artist",
+        handle: "artist_99",
+        supports_tags: true,
+        compactByDefault: true,
+        candidate_tags: ["portrait", "portrait", "color\n"]
+      };
+    },
+    extractCapture() {
+      return {
+        provider: "gallery-demo",
+        viewKind: "work_detail",
+        workExternalId: "gallery:work:55",
+        author: {
+          canonical_creator_id: "gallery:creator:55",
+          display_name: "Descriptor Author",
+          compactByDefault: true,
+          candidate_tags: ["ink"]
+        },
+        items: [
+          {
+            id: "v1",
+            url: "https://cdn.gallery.example/clip.mp4",
+            displayName: "clip.mp4",
+            kind: "video",
+            posterUrl: "https://cdn.gallery.example/poster.jpg",
+            thumbnailUrl: "https://cdn.gallery.example/thumb.jpg",
+            thumbnailSprite: { url: "https://cdn.gallery.example/sprite.jpg", x: 160, y: 90, width: 160, height: 90 },
+            estimatedSizeBytes: 2_500_000
+          },
+          {
+            id: "v2",
+            url: "https://cdn.gallery.example/clip2.mp4",
+            displayName: "clip2.mp4",
+            kind: "video",
+            posterUrl: "javascript:alert(1)",
+            thumbnailSprite: { url: "https://cdn.gallery.example/sprite.jpg", x: -1, y: 0, width: 160, height: 90 }
+          }
+        ]
+      };
+    }
+  });
+
+  assert.equal(galleryAdapter.preferredViewMode, "grid");
+  const collected = collectPreviewHeaderRules();
+  assert.equal(collected.length, 1);
+  assert.deepEqual(collected[0], {
+    adapterId: "gallery-demo",
+    provider: "trove.gallery-demo",
+    id: "gallery-img-ref",
+    urlFilter: "||cdn.gallery.example/",
+    resourceTypes: ["image", "media"],
+    referer: "https://gallery.example/"
+  });
+
+  // Cap across adapters at strictly <= 32 rules & deduplicate IDs.
+  const bulkRules = Array.from({ length: 40 }, (_, i) => ({
+    id: i === 0 ? "gallery-img-ref" : `bulk-rule-${i}`,
+    urlFilter: `||cdn-${i}.video.example/`,
+    resourceTypes: ["xmlhttprequest"],
+    referer: "https://video.example/"
+  }));
+  registerSiteAdapter({
+    id: "video-demo",
+    provider: "trove.video-demo",
+    matchesUrl: (u) => u.hostname === "video.example",
+    previewHeaderRules: bulkRules
+  });
+  const cappedRules = collectPreviewHeaderRules();
+  assert.equal(cappedRules.length, 32);
+  assert.equal(cappedRules.filter((r) => r.id === "gallery-img-ref").length, 1);
+
+  const desc = await galleryAdapter.extractCapture({ url: new URL("https://gallery.example/work/55") });
+  assert.equal(desc.preferredViewMode, "grid");
+  assert.equal(desc.items[0].posterUrl, "https://cdn.gallery.example/poster.jpg");
+  assert.equal(desc.items[0].thumbnailUrl, "https://cdn.gallery.example/thumb.jpg");
+  assert.deepEqual(desc.items[0].thumbnailSprite, {
+    url: "https://cdn.gallery.example/sprite.jpg",
+    x: 160,
+    y: 90,
+    width: 160,
+    height: 90
+  });
+  assert.equal(desc.items[0].estimatedSizeBytes, 2_500_000);
+  assert.equal(desc.items[1].posterUrl, undefined);
+  assert.equal(desc.items[1].thumbnailSprite, undefined);
+  assert.equal(desc.author.display_name, "Descriptor Author");
+  assert.equal(desc.author.compactByDefault, true);
+  assert.deepEqual(desc.author.candidate_tags, ["ink"]);
+
+  const resolvedAuthor = resolveAuthorForUrl("https://gallery.example/work/55", {
+    observedAuthor: { display_name: "Observed Artist" },
+    descriptor: desc
+  });
+  assert.equal(resolvedAuthor.canonical_creator_id, "gallery:creator:99");
+  assert.equal(resolvedAuthor.display_name, "Observed Artist");
+  assert.equal(resolvedAuthor.compactByDefault, true);
+  assert.deepEqual(resolvedAuthor.candidate_tags, ["portrait", "color"]);
+
+  assert.equal(sanitizeThumbnailSprite({ url: "https://cdn.gallery.example/s.jpg", x: 0, y: 0, width: 0, height: 90 }), undefined);
 });

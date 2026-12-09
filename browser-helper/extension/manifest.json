@@ -5,7 +5,7 @@
   "version": "0.6.19",
   "minimum_chrome_version": "120",
   "incognito": "not_allowed",
-  "permissions": ["activeTab", "scripting", "storage", "nativeMessaging", "alarms", "sidePanel"],
+  "permissions": ["activeTab", "scripting", "storage", "nativeMessaging", "alarms", "sidePanel", "declarativeNetRequestWithHostAccess"],
   "optional_permissions": ["cookies", "webRequest"],
   "optional_host_permissions": ["http://*/*", "https://*/*"],
   "host_permissions": ["http://127.0.0.1:19281/*"],

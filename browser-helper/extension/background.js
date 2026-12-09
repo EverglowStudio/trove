@@ -11,12 +11,31 @@ import {
   parseHlsPlaylist,
   updateTabBadge
 } from "./sniffer.js";
-import { collectPassiveObserverConfigs, matchSiteAdapter, selectDefaultQuality } from "./adapters/registry.js";
+import {
+  MAX_PREVIEW_HEADER_RULES,
+  collectPassiveObserverConfigs,
+  collectPreviewHeaderRules,
+  matchSiteAdapter,
+  selectDefaultQuality
+} from "./adapters/registry.js";
 import { registerInstalledAdapters } from "./adapters/installed.js";
 
 const RECONNECT = "trove-native-reconnect";
 const UI_PREFS_KEY = "troveUiPrefsV1";
 const UNCONFIRMED_OPS_SESSION_KEY = "troveUnconfirmedOpsV1";
+const PREVIEW_HEADER_RULE_ID_START = 10001;
+const PREVIEW_HEADER_RULE_ID_END = PREVIEW_HEADER_RULE_ID_START + MAX_PREVIEW_HEADER_RULES - 1;
+const MAX_VIEW_MODE_SITES = 128;
+const VIEW_MODES = new Set(["grid", "list"]);
+const SITE_KEY_RE = /^[A-Za-z0-9._:-]{1,255}$/;
+const VALID_NATIVE_SESSION_TYPES = new Set([
+  "probe",
+  "capture",
+  "credentials",
+  "credential_tabs",
+  "watch_credentials",
+  "cancel"
+]);
 const BRIDGE_RPC_TIMEOUT_MS = 30_000;
 const HLS_PROBE_TIMEOUT_MS = 10_000;
 const MAX_HLS_REDIRECT_HOPS = 5;
@@ -49,8 +68,25 @@ const pendingBridgeRpcs = new Map();
 const unconfirmedOps = new Map();
 
 registerInstalledAdapters();
-const sniffer = new MediaSniffer(chrome);
+const sniffer = new MediaSniffer(chrome, {
+  onSpaUrlChange: (tabId, nextUrl) => {
+    if (nextUrl) void queryAndRecordTabObservations(tabId, nextUrl, null);
+  },
+  onTabComplete: (tabId, nextUrl) => {
+    if (nextUrl && sniffer.getObservations(tabId, { url: nextUrl }).length === 0) {
+      void queryAndRecordTabObservations(tabId, nextUrl, null);
+    }
+  }
+});
 sniffer.install();
+
+function isPortOpen(conn = connection) {
+  return Boolean(conn && !conn.closing && !conn.session?.closed);
+}
+
+function isBridgeConnected(conn = connection) {
+  return Boolean(isPortOpen(conn) && (conn.confirmed || bridgeState?.host_connected === true));
+}
 
 /**
  * Only trusted extension UI pages (popup, SidePanel, extension views — never content
@@ -71,10 +107,13 @@ export function isTrustedExtensionPageSender(sender, runtime = chrome.runtime) {
 
 function broadcastBridgeState() {
   if (typeof chrome?.runtime?.sendMessage !== "function") return;
+  const connected = isBridgeConnected();
+  const connecting = isPortOpen() && !connected;
   try {
     void Promise.resolve(chrome.runtime.sendMessage({
       type: "bridge_state_push",
-      connected: Boolean(connection && !connection.closing && !connection.session.closed),
+      connected,
+      connecting,
       state: bridgeState,
       unconfirmed: [...unconfirmedOps.values()]
     })).catch(() => {});
@@ -185,6 +224,78 @@ function unconfirmedResultFromEntry(op) {
     operation_id: op.operation_id,
     command_id: op.command_id
   };
+}
+
+async function queryAndRecordTabObservations(tabId, tabUrl, documentId = null) {
+  if (!Number.isSafeInteger(tabId) || tabId < 0 || typeof tabUrl !== "string") return 0;
+  const adapter = matchSiteAdapter(tabUrl);
+  if (!adapter?.passiveObserver) return 0;
+  if (typeof chrome?.tabs?.sendMessage !== "function") return 0;
+  let reply;
+  try {
+    reply = await chrome.tabs.sendMessage(
+      tabId,
+      { type: "query_passive_observation", url: tabUrl },
+      { frameId: 0 }
+    );
+  } catch {
+    return 0;
+  }
+  if (!reply || reply.ok !== true || reply.messageType !== adapter.passiveObserver.messageType
+      || !Array.isArray(reply.observations)) {
+    return 0;
+  }
+  let recorded = 0;
+  for (const rawPayload of reply.observations.slice(0, 32)) {
+    const normalized = typeof adapter.passiveObserver.normalizeObservation === "function"
+      ? adapter.passiveObserver.normalizeObservation(rawPayload, tabUrl)
+      : rawPayload;
+    if (normalized && sniffer.recordObservation(tabId, adapter.id, normalized, { documentId, url: tabUrl })) {
+      recorded += 1;
+    }
+  }
+  return recorded;
+}
+
+/**
+ * Install strictly scoped, extension-only declarative `Referer` session rules
+ * declared by site adapters. Rules ONLY apply to requests initiated by this
+ * extension (`initiatorDomains: [chrome.runtime.id]`), ONLY set `Referer`, and
+ * never modify `Cookie`, `Authorization`, or normal web page requests.
+ */
+export async function syncPreviewHeaderRules() {
+  if (typeof chrome?.declarativeNetRequest?.updateSessionRules !== "function") return;
+  const extId = chrome?.runtime?.id;
+  if (typeof extId !== "string" || !extId) return;
+  try {
+    const rules = collectPreviewHeaderRules().slice(0, MAX_PREVIEW_HEADER_RULES);
+    const addRules = rules.map((rule, idx) => ({
+      id: PREVIEW_HEADER_RULE_ID_START + idx,
+      priority: 1,
+      action: {
+        type: "modifyHeaders",
+        requestHeaders: [
+          { header: "Referer", operation: "set", value: rule.referer }
+        ]
+      },
+      condition: {
+        urlFilter: rule.urlFilter,
+        initiatorDomains: [extId],
+        resourceTypes: [...rule.resourceTypes]
+      }
+    }));
+    let removeRuleIds;
+    if (typeof chrome.declarativeNetRequest.getSessionRules === "function") {
+      const existing = await chrome.declarativeNetRequest.getSessionRules();
+      removeRuleIds = (Array.isArray(existing) ? existing : [])
+        .map((r) => r?.id)
+        .filter((id) => Number.isSafeInteger(id) && id >= PREVIEW_HEADER_RULE_ID_START && id <= PREVIEW_HEADER_RULE_ID_END);
+      if (!removeRuleIds.length && !addRules.length) return;
+    } else {
+      removeRuleIds = Array.from({ length: MAX_PREVIEW_HEADER_RULES }, (_, idx) => PREVIEW_HEADER_RULE_ID_START + idx);
+    }
+    await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds, addRules });
+  } catch { /* Ignore unavailable DNR session rules. */ }
 }
 
 async function syncPassiveObservers() {
@@ -411,6 +522,17 @@ export async function probeHlsPlaylist(rawUrl, bandwidthBps = null, { allowLoopb
   return { ok: true, playlist };
 }
 
+function sanitizeViewModeBySite(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const entries = [];
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof key !== "string" || !SITE_KEY_RE.test(key)) continue;
+    if (!VIEW_MODES.has(value)) continue;
+    entries.push([key, value]);
+  }
+  return Object.fromEntries(entries.slice(-MAX_VIEW_MODE_SITES));
+}
+
 async function readUiPrefs() {
   try {
     const stored = await chrome.storage.local.get(UI_PREFS_KEY);
@@ -418,20 +540,37 @@ async function readUiPrefs() {
     const minImageDimension = Number.isSafeInteger(prefs?.minImageDimension) && prefs.minImageDimension >= 0 && prefs.minImageDimension <= 4096
       ? prefs.minImageDimension : DEFAULT_MIN_IMAGE_DIMENSION;
     const autoCollapseOnSubmit = Boolean(prefs?.autoCollapseOnSubmit);
+    const viewModeBySite = sanitizeViewModeBySite(prefs?.viewModeBySite);
     sniffer.setMinImageDimension(minImageDimension);
-    return { minImageDimension, autoCollapseOnSubmit };
+    return { minImageDimension, autoCollapseOnSubmit, viewModeBySite };
   } catch {
-    return { minImageDimension: DEFAULT_MIN_IMAGE_DIMENSION, autoCollapseOnSubmit: false };
+    return { minImageDimension: DEFAULT_MIN_IMAGE_DIMENSION, autoCollapseOnSubmit: false, viewModeBySite: {} };
   }
 }
 
 async function writeUiPrefs(next) {
   const current = await readUiPrefs();
+  let viewModeBySite = current.viewModeBySite ?? {};
+  if (next?.viewModeBySite && typeof next.viewModeBySite === "object" && !Array.isArray(next.viewModeBySite)) {
+    const ordered = new Map(Object.entries(viewModeBySite));
+    for (const [key, value] of Object.entries(next.viewModeBySite)) {
+      if (typeof key !== "string" || !SITE_KEY_RE.test(key)) continue;
+      if (!VIEW_MODES.has(value)) continue;
+      ordered.delete(key);
+      ordered.set(key, value);
+    }
+    while (ordered.size > MAX_VIEW_MODE_SITES) {
+      const oldest = ordered.keys().next().value;
+      ordered.delete(oldest);
+    }
+    viewModeBySite = Object.fromEntries(ordered.entries());
+  }
   const merged = {
     minImageDimension: Number.isSafeInteger(next?.minImageDimension) && next.minImageDimension >= 0 && next.minImageDimension <= 4096
       ? next.minImageDimension : current.minImageDimension,
     autoCollapseOnSubmit: typeof next?.autoCollapseOnSubmit === "boolean"
-      ? next.autoCollapseOnSubmit : current.autoCollapseOnSubmit
+      ? next.autoCollapseOnSubmit : current.autoCollapseOnSubmit,
+    viewModeBySite
   };
   sniffer.setMinImageDimension(merged.minImageDimension);
   try {
@@ -475,22 +614,29 @@ async function open() {
     }
     if (!validBrowserId(browserId)) throw new Error("Invalid browser identity");
     const port = chrome.runtime.connectNative(NATIVE_HOST);
-    const current = { port, session: undefined, closing: undefined, status: new CredentialStatusView(browserId) };
+    const current = { port, session: undefined, closing: undefined, confirmed: false, status: new CredentialStatusView(browserId) };
     current.session = new NativeSession(chrome, (frame) => port.postMessage(frame), {
       protocolFailure: () => { void teardown(current, true); }
     });
     connection = current;
     port.onMessage.addListener((frame) => {
       if (current.closing || current.session.closed || connection !== current) return;
-      if (frame?.type === "credential_status") { current.status.accept(frame); return; }
+      if (frame?.type === "credential_status") {
+        current.confirmed = true;
+        current.status.accept(frame);
+        return;
+      }
       if (frame?.type === "bridge_state" && frame.state && typeof frame.state === "object") {
+        current.confirmed = true;
         bridgeState = frame.state;
         broadcastBridgeState();
         return;
       }
       if (frame?.type === "bridge_response" && typeof frame.request_id === "string") {
+        const wasConfirmed = current.confirmed;
+        current.confirmed = true;
         const pending = pendingBridgeRpcs.get(frame.request_id);
-        let stateChanged = false;
+        let stateChanged = !wasConfirmed;
         if (frame.result?.type === "external_operation_uncertain") {
           recordUncertainExternalOpResult(frame.request_id, frame.result);
           stateChanged = true;
@@ -533,6 +679,10 @@ async function open() {
         return;
       }
       void current.session.receive(frame);
+      if (!current.closing && !current.session.closed
+          && frame?.version === 1 && VALID_NATIVE_SESSION_TYPES.has(frame?.type)) {
+        current.confirmed = true;
+      }
     });
     port.onDisconnect.addListener(() => {
       // Consume Chrome's diagnostic without forwarding arbitrary native error text.
@@ -548,11 +698,25 @@ async function open() {
   return opening;
 }
 
-chrome.runtime.onInstalled.addListener(() => { void open(); void syncPassiveObservers(); });
-chrome.runtime.onStartup.addListener(() => { void open(); void syncPassiveObservers(); });
+chrome.runtime.onInstalled.addListener(() => {
+  sniffer.install();
+  void open();
+  void syncPassiveObservers();
+  void syncPreviewHeaderRules();
+});
+chrome.runtime.onStartup.addListener(() => {
+  sniffer.install();
+  void open();
+  void syncPassiveObservers();
+  void syncPreviewHeaderRules();
+});
 chrome.alarms.onAlarm.addListener((alarm) => { if (alarm.name === RECONNECT) void open(); });
 if (chrome.permissions?.onAdded?.addListener) {
-  chrome.permissions.onAdded.addListener(() => { void syncPassiveObservers(); });
+  chrome.permissions.onAdded.addListener(() => {
+    sniffer.install();
+    void syncPassiveObservers();
+    void syncPreviewHeaderRules();
+  });
 }
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
@@ -585,7 +749,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (!isTrustedExtensionPageSender(sender, chrome.runtime)) return false;
 
   if (message?.type === "native_status" && Object.keys(message).length === 1) {
-    respond({ connected: Boolean(connection && !connection.session.closed), busy: Boolean(connection?.session.active),
+    respond({ connected: isPortOpen(), busy: Boolean(connection?.session.active),
       last_failure: connection?.session.lastFailure ?? null, permission_plan: connection?.session.permissionPlan ?? null,
       observation_diagnostics: connection?.session.watch.observationDiagnostics ?? [],
       credential_status: connection?.status.read() ?? { availability: "disconnected", frame: null } });
@@ -593,12 +757,24 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   }
   if (message?.type === "bridge_snapshot" && Object.keys(message).length === 1) {
     void Promise.all([readUiPrefs(), hydrateUnconfirmedOps()]).then(([prefs]) => {
+      const connected = isBridgeConnected();
+      const connecting = isPortOpen() && !connected;
       respond({
-        connected: Boolean(connection && !connection.session.closed),
+        connected,
+        connecting,
         state: bridgeState,
         prefs,
         unconfirmed: [...unconfirmedOps.values()]
       });
+    });
+    return true;
+  }
+  if (message?.type === "bridge_reconnect" && Object.keys(message).length === 1) {
+    const attempt = isPortOpen() ? Promise.resolve() : open();
+    void Promise.resolve(attempt).then(() => {
+      const connected = isBridgeConnected();
+      const connecting = isPortOpen() && !connected;
+      respond({ ok: true, connected, connecting });
     });
     return true;
   }
@@ -635,14 +811,22 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     });
     return true;
   }
+  if (message?.type === "query_tab_observations" && Number.isSafeInteger(message.tabId) && typeof message.url === "string") {
+    void sniffer.hydrate().then(() => queryAndRecordTabObservations(message.tabId, message.url, message.documentId ?? null)).then((recorded) => {
+      respond({ ok: true, recorded });
+    });
+    return true;
+  }
   if (message?.type === "tab_sniff_state" && Number.isSafeInteger(message.tabId)) {
     const expectedDoc = (message.url || message.documentId)
       ? { url: message.url ?? null, documentId: message.documentId ?? null }
       : null;
-    const media = sniffer.getMedia(message.tabId, message.minImageDimension, expectedDoc);
-    const observations = sniffer.getObservations(message.tabId, expectedDoc);
-    respond({ media, observations });
-    return false;
+    void sniffer.hydrate().then(() => {
+      const media = sniffer.getMedia(message.tabId, message.minImageDimension, expectedDoc);
+      const observations = sniffer.getObservations(message.tabId, expectedDoc);
+      respond({ media, observations });
+    });
+    return true;
   }
   if (message?.type === "tab_badge_update" && Number.isSafeInteger(message.tabId)) {
     updateTabBadge(chrome, message.tabId, Number(message.count) || 0, message.tone);
@@ -666,5 +850,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
 
 registerDevReload(chrome);
 void hydrateUnconfirmedOps();
+void sniffer.hydrate();
 void open();
 void syncPassiveObservers();
+void syncPreviewHeaderRules();
