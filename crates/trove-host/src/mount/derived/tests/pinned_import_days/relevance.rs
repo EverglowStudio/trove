@@ -489,7 +489,9 @@ async fn existing_placement_changes() {
 #[tokio::test]
 async fn binding_subscription_to_existing_author_is_unchanged_and_renaming_author_is_partial() {
     use trove_core::library::catalog::{
-        AUTHOR_TYPE, AUTHORED_RELATION, CATALOG_TYPE, EXTERNAL_ID_PROPERTY, PUBLIC_IDENTITY_TYPE,
+        ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION, CATALOG_TYPE, EXTERNAL_ID_PROPERTY,
+        FILE_TYPE, PUBLIC_IDENTITY_TYPE, WORK_TYPE,
+        facts::{IS_PREFERRED, MEDIA_KIND},
     };
 
     let fixture = DateFixture::new().await;
@@ -582,7 +584,7 @@ async fn binding_subscription_to_existing_author_is_unchanged_and_renaming_autho
         .clone();
 
     // Advance the materialized view to include the new author + JULY_02 work.
-    let root = {
+    let mut root = {
         let snapshot = fixture.pin().await;
         let (_, full) = complete_full(catalog, mount, &fixture.request, &snapshot).await;
         generation::install_generation(catalog, full.unwrap(), Some(fixture.root.stamp())).await
@@ -637,8 +639,332 @@ async fn binding_subscription_to_existing_author_is_unchanged_and_renaming_autho
         }
     }
 
-    // 2. Renaming the existing author must localize strictly to its JULY_01 day
-    // via RetainedImportDays instead of rebuilding the whole date-type view.
+    // 1b. Publishing a new Work (on JULY_02 + DAY_MS) while enriching the existing
+    // author's non-title properties in the same commit MUST stay Partial (only JULY_03).
+    let july_03 = JULY_02 + DAY_MS;
+    let extra_file_path = fixture.directory.path().join("july03.mp4");
+    std::fs::write(&extra_file_path, b"july-03-video").unwrap();
+    let extra_manifest = fixture
+        .namespace
+        .owner
+        .files()
+        .unwrap()
+        .import_file(&extra_file_path)
+        .await
+        .unwrap();
+    let staged_file_id = fixture
+        .library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "staged".into(),
+                kind: ItemContentKind::File,
+                types: Vec::new(),
+                title: "july03.mp4".into(),
+                properties: Default::default(),
+                file: Some(ItemFile {
+                    hash: extra_manifest.hash.clone(),
+                    size: extra_manifest.size,
+                    media_type: "video/mp4".into(),
+                }),
+            }],
+        )
+        .await
+        .unwrap()
+        .created_items["staged"]
+        .clone();
+    // Advance the view past the untyped staged file commit.
+    {
+        let snapshot = fixture.pin().await;
+        let previous = current(catalog, mount).await;
+        let refresh = snapshot
+            .reader
+            .plan_refresh(&previous, &snapshot.input)
+            .await
+            .unwrap();
+        if let DerivedRefresh::Unchanged(plan) = refresh {
+            let _ = catalog
+                .advance_derived_unchanged(mount, &previous, &snapshot.input, &plan)
+                .await
+                .unwrap();
+        }
+    }
+    fixture
+        .library
+        .apply(
+            id(),
+            None,
+            vec![
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(author_id.clone()),
+                    key: "trove:aliases".into(),
+                    value: Some(serde_json::json!(["creator-one"])),
+                },
+                ItemMutation::AddType {
+                    item: ItemRef::Id(staged_file_id.clone()),
+                    type_id: CATALOG_TYPE.into(),
+                },
+                ItemMutation::AddType {
+                    item: ItemRef::Id(staged_file_id.clone()),
+                    type_id: FILE_TYPE.into(),
+                },
+                ItemMutation::Create {
+                    temp_id: "w3".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![CATALOG_TYPE.into(), WORK_TYPE.into()],
+                    title: "July 03 Work".into(),
+                    properties: [(SOURCE_PROVIDER.into(), PROVIDER.into())].into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "a3".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                    title: "july03.mp4".into(),
+                    properties: [
+                        (SOURCE_PROVIDER.into(), PROVIDER.into()),
+                        (MEDIA_KIND.into(), "video".into()),
+                        (TimeField::FirstImport.property().into(), july_03.into()),
+                        (TimeField::LatestImport.property().into(), july_03.into()),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "e-auth".into(),
+                    parent: ItemRef::Id(author_id.clone()),
+                    child: ItemRef::Temp("w3".into()),
+                    relation: AUTHORED_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "e-art".into(),
+                    parent: ItemRef::Temp("w3".into()),
+                    child: ItemRef::Temp("a3".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "e-file".into(),
+                    parent: ItemRef::Temp("a3".into()),
+                    child: ItemRef::Id(staged_file_id),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [(IS_PREFERRED.into(), true.into())].into(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    {
+        let snapshot = fixture.pin().await;
+        let previous = current(catalog, mount).await;
+        let refresh = snapshot
+            .reader
+            .plan_refresh(&previous, &snapshot.input)
+            .await
+            .unwrap();
+        let DerivedRefresh::Partial { dirty_subtrees, .. } = &refresh else {
+            panic!(
+                "publishing work alongside existing author enrichment must stay Partial, got {refresh:?}"
+            );
+        };
+        assert_eq!(
+            dirty_subtrees.len(),
+            1,
+            "only the newly published JULY_03 day/branch should be dirty"
+        );
+        // Also confirm native's `only_claimed_files` accepts this exact commit for a
+        // Work-typed native plan (while rejecting an Author-typed custom native plan).
+        let native_def = trove_core::library::views::presets::native_with_providers(&[]);
+        let native_matching = trove_core::library::views::presets::registry()
+            .unwrap()
+            .compile(&native_def.query)
+            .unwrap();
+        let native_plan = trove_core::library::views::ViewPlan::from_compiled(
+            native_def.clone(),
+            native_matching,
+            &trove_core::library::views::read::ViewReadState {
+                space: fixture.library.space(),
+                version: snapshot.input.version.clone(),
+            },
+        )
+        .unwrap();
+        let mut author_native_plan = native_plan.clone();
+        author_native_plan.matching.query.predicate = weft_core::items::ItemPredicate::Filter {
+            filter: ItemFilter {
+                types: vec![AUTHOR_TYPE.into()],
+                ..Default::default()
+            },
+        };
+        let (summary_delta, author_plan_delta) = fixture
+            .namespace
+            .owner
+            .storage({
+                let space = fixture.library.space();
+                let from = previous.input.version.clone();
+                let to = snapshot.input.version.clone();
+                let wp = native_plan.clone();
+                let ap = author_native_plan.clone();
+                move |store| {
+                    Box::pin(async move {
+                        let delta = store.item_change_summary(&space, &from, &to).await.unwrap();
+                        let weft_storage::items::ItemChangeDelta::Summary(s) = delta else {
+                            panic!("expected summary delta");
+                        };
+                        let w_ok = crate::mount::derived::refresh::only_claimed_files_for_test(
+                            store, &space, &to, &wp, &s,
+                        )
+                        .await
+                        .unwrap();
+                        let a_ok = crate::mount::derived::refresh::only_claimed_files_for_test(
+                            store, &space, &to, &ap, &s,
+                        )
+                        .await
+                        .unwrap();
+                        Ok((w_ok, a_ok))
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        assert!(
+            summary_delta,
+            "native only_claimed_files must accept claimed file + unchanged-title pure author enrichment on a Work-typed native view"
+        );
+        assert!(
+            !author_plan_delta,
+            "native only_claimed_files must reject pure author edits when a custom native view selects AUTHOR_TYPE units"
+        );
+        let (_, full) = complete_full(catalog, mount, &fixture.request, &snapshot).await;
+        root = generation::install_generation(catalog, full.unwrap(), Some(root.stamp())).await;
+    }
+
+    // 1b-neg. Re-homing a pre-existing Work by linking an existing pure Author to it
+    // while setting SOURCE_PROVIDER MUST cause `only_claimed_files` to return false.
+    {
+        let prev = current(catalog, mount).await;
+        fixture
+            .library
+            .apply(
+                id(),
+                None,
+                vec![
+                    ItemMutation::SetProperty {
+                        item: ItemRef::Id(author_id.clone()),
+                        key: SOURCE_PROVIDER.into(),
+                        value: Some(serde_json::json!(PROVIDER)),
+                    },
+                    ItemMutation::Link {
+                        temp_id: "rehome".into(),
+                        parent: ItemRef::Id(author_id.clone()),
+                        child: ItemRef::Id(work.item.id.clone()),
+                        relation: AUTHORED_RELATION.into(),
+                        types: Vec::new(),
+                        name: String::new(),
+                        properties: Default::default(),
+                        order: ItemOrderTarget::End,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let snapshot = fixture.pin().await;
+        let native_def = trove_core::library::views::presets::native_with_providers(&[]);
+        let native_matching = trove_core::library::views::presets::registry()
+            .unwrap()
+            .compile(&native_def.query)
+            .unwrap();
+        let native_plan = trove_core::library::views::ViewPlan::from_compiled(
+            native_def,
+            native_matching,
+            &trove_core::library::views::read::ViewReadState {
+                space: fixture.library.space(),
+                version: snapshot.input.version.clone(),
+            },
+        )
+        .unwrap();
+        let accepted = fixture
+            .namespace
+            .owner
+            .storage({
+                let space = fixture.library.space();
+                let from = prev.input.version.clone();
+                let to = snapshot.input.version.clone();
+                move |store| {
+                    Box::pin(async move {
+                        let delta = store.item_change_summary(&space, &from, &to).await.unwrap();
+                        let weft_storage::items::ItemChangeDelta::Summary(s) = delta else {
+                            panic!("expected summary delta");
+                        };
+                        Ok(crate::mount::derived::refresh::only_claimed_files_for_test(
+                            store,
+                            &space,
+                            &to,
+                            &native_plan,
+                            &s,
+                        )
+                        .await
+                        .unwrap())
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        assert!(
+            !accepted,
+            "linking an existing author to a pre-existing work must fail closed in only_claimed_files"
+        );
+        let (_, full) = complete_full(catalog, mount, &fixture.request, &snapshot).await;
+        root = generation::install_generation(catalog, full.unwrap(), Some(root.stamp())).await;
+    }
+
+    // 1c. Metadata-only enrichment on an existing pure Work (e.g. updating published_ms)
+    // without creating items/edges must stay Partial on that Work's import day.
+    fixture
+        .library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::SetProperty {
+                item: ItemRef::Id(work.item.id.clone()),
+                key: TimeField::Published.property().into(),
+                value: Some(serde_json::json!(JULY_01)),
+            }],
+        )
+        .await
+        .unwrap();
+    {
+        let snapshot = fixture.pin().await;
+        let previous = current(catalog, mount).await;
+        let refresh = snapshot
+            .reader
+            .plan_refresh(&previous, &snapshot.input)
+            .await
+            .unwrap();
+        let DerivedRefresh::Partial { dirty_subtrees, .. } = &refresh else {
+            panic!("pure existing work metadata enrichment must stay Partial, got {refresh:?}");
+        };
+        assert_eq!(
+            dirty_subtrees.len(),
+            1,
+            "existing work metadata enrichment must dirty only its JULY_01 day/branch"
+        );
+        let (_, full) = complete_full(catalog, mount, &fixture.request, &snapshot).await;
+        root = generation::install_generation(catalog, full.unwrap(), Some(root.stamp())).await;
+    }
+
+    // 2. Renaming the existing author must localize strictly to its JULY_01 + JULY_03 days
+    // via RetainedImportDays instead of rebuilding the whole date-type view (JULY_02 untouched).
     fixture
         .library
         .apply(
@@ -664,8 +990,8 @@ async fn binding_subscription_to_existing_author_is_unchanged_and_renaming_autho
         };
         assert_eq!(
             dirty_subtrees.len(),
-            1,
-            "author rename must dirty only its single JULY_01 day/branch, not JULY_02"
+            2,
+            "author rename must dirty only its JULY_01 and JULY_03 day/branches, not JULY_02"
         );
     }
 

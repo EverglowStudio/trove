@@ -21,8 +21,17 @@ pub(super) struct MemberChanges {
     members: BTreeSet<String>,
     owners: BTreeSet<String>,
     existing_works: BTreeSet<String>,
+    existing_titled: BTreeSet<String>,
     claimed_files: BTreeSet<String>,
     created_item_ids: BTreeSet<String>,
+    strict_work_children: bool,
+    allow_empty_result: bool,
+}
+
+impl MemberChanges {
+    pub(super) fn allow_empty_result(&self) -> bool {
+        self.allow_empty_result
+    }
 }
 
 pub(super) fn visibility_changes(
@@ -63,8 +72,11 @@ pub(super) fn visibility_changes(
         members,
         owners: touched,
         existing_works: BTreeSet::new(),
+        existing_titled: BTreeSet::new(),
         claimed_files: BTreeSet::new(),
         created_item_ids: BTreeSet::new(),
+        strict_work_children: false,
+        allow_empty_result: false,
     })
 }
 
@@ -112,16 +124,34 @@ pub(super) fn publication_changes(
     if !claimed_files.is_disjoint(&summary.title_item_ids) {
         return None;
     }
-    owners.extend(existing_works.iter().cloned());
-    if (owners.is_empty() && claimed_files.is_empty()) || members.is_empty() {
+    let existing_titled: BTreeSet<_> = existing_works
+        .intersection(&summary.title_item_ids)
+        .cloned()
+        .collect();
+    if members.is_empty() {
+        // Pure metadata enrichment on existing Works (e.g. updating published_ms/date_facts)
+        // without creating items or edges can still be localized to those Works' Artifacts.
+        // Pure author edits (including author renames) bypass this path and flow to author_changes.
+        if !summary.created_item_ids.is_empty()
+            || !summary.added_edges.is_empty()
+            || existing_works.is_empty()
+            || !existing_titled.is_empty()
+            || !summary.touched_types.contains(WORK_TYPE)
+        {
+            return None;
+        }
+    } else if owners.is_empty() && existing_works.is_empty() && claimed_files.is_empty() {
         return None;
     }
     Some(MemberChanges {
         members,
         owners,
         existing_works,
+        existing_titled,
         claimed_files,
         created_item_ids: summary.created_item_ids.clone(),
+        strict_work_children: true,
+        allow_empty_result: true,
     })
 }
 
@@ -150,8 +180,18 @@ async fn read_at(
     if ItemReadVersion::from(&state) != *version {
         return Err(ItemError::StaleVersion);
     }
+    let mut owners = changes.owners;
     for id in &changes.existing_works {
-        if !exclusive_work(tx, space, id).await? {
+        if exclusive_work(tx, space, id).await? {
+            owners.insert(id.clone());
+        } else if !changes.existing_titled.contains(id)
+            && exclusive_pure_author(tx, space, id).await?
+        {
+            // Pure author metadata enrichment (e.g. aliases/source_url) during work
+            // publication with unchanged title and membership cannot affect existing
+            // date-type entries.
+            continue;
+        } else {
             return Ok(None);
         }
     }
@@ -165,7 +205,7 @@ async fn read_at(
         return Ok(None);
     }
     let mut edges_read = 0;
-    for owner in changes.owners {
+    for owner in owners {
         // A Work hidden as its last binding is removed can disappear from all
         // ordinary graph queries. Retained edges prove every potentially
         // affected sibling at the version of the visibility change.
@@ -203,6 +243,8 @@ async fn read_at(
         };
         if item.summary.types.iter().any(|kind| kind == ARTIFACT_TYPE) {
             members.push(item.properties);
+        } else if changes.strict_work_children && item.summary.alive {
+            return Ok(None);
         }
     }
     Ok(Some(members))
@@ -239,17 +281,96 @@ async fn exclusive_work(
     Ok(true)
 }
 
-/// Prove that every pre-existing touched item in `summary` is a previously unbound
-/// `File` claimed by newly created Artifacts in this exact commit, so zero existing
-/// `Work`, `Artifact`, or `SourceLocation` items had their provider/path/date edited.
+/// Prove that an existing item is strictly a live `trove:author` metadata node
+/// without any work/artifact/file/source-location role or non-author structural edges.
+async fn exclusive_pure_author(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    id: &str,
+) -> ItemResult<bool> {
+    let Some(item) = publication_item(tx, space, id).await? else {
+        return Ok(false);
+    };
+    if !item.summary.alive
+        || item.summary.kind != ItemContentKind::Metadata
+        || !item.summary.types.iter().any(|kind| kind == AUTHOR_TYPE)
+        || item.summary.types.iter().any(|kind| {
+            matches!(
+                kind.as_str(),
+                WORK_TYPE | ARTIFACT_TYPE | FILE_TYPE | SOURCE_LOCATION_TYPE
+            )
+        })
+    {
+        return Ok(false);
+    }
+    for relation in [
+        WORK_ARTIFACT_RELATION,
+        ARTIFACT_FILE_RELATION,
+        LOCATED_AT_RELATION,
+        IN_COLLECTION_RELATION,
+    ] {
+        if !publication_edges_from(tx, space, id, relation, None, 1)
+            .await?
+            .is_empty()
+            || !publication_edges_to(tx, space, id, relation, None, 1)
+                .await?
+                .is_empty()
+        {
+            return Ok(false);
+        }
+    }
+    if !publication_edges_to(tx, space, id, AUTHORED_RELATION, None, 1)
+        .await?
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn predicate_requires_type(predicate: &weft_core::items::ItemPredicate, required: &str) -> bool {
+    match predicate {
+        weft_core::items::ItemPredicate::Filter { filter } => {
+            filter.types.len() == 1 && filter.types[0] == required
+        }
+        weft_core::items::ItemPredicate::And { predicates } => predicates
+            .iter()
+            .any(|inner| predicate_requires_type(inner, required)),
+        _ => false,
+    }
+}
+
+/// Prove that every pre-existing touched item in `summary` is either a previously
+/// unbound `File` claimed by newly created Artifacts in this exact commit, or (when
+/// the native query strictly requires `trove:work` and this commit creates items) an
+/// existing pure `trove:author` metadata node whose membership and title did not
+/// change, so zero existing selected units had their provider/path/date edited.
 pub(super) async fn only_claimed_files(
     store: &Store,
     space: &ItemSpaceKey,
     version: &ItemReadVersion,
+    plan: &ViewPlan,
     summary: &ItemChangeSummary,
 ) -> ItemResult<bool> {
     if summary.existing_edges_changed || summary.files_changed {
         return Ok(false);
+    }
+    // Every structural edge added in this commit must only attach newly created
+    // Works/Artifacts/Locations (never re-homing a pre-existing Work into a new
+    // creator/collection/location bucket without caller-provided `old_ownership`).
+    for edge in &summary.added_edges {
+        let safe = match edge.relation.as_str() {
+            AUTHORED_RELATION => summary.created_item_ids.contains(&edge.child),
+            WORK_ARTIFACT_RELATION | IN_COLLECTION_RELATION | LOCATED_AT_RELATION => {
+                summary.created_item_ids.contains(&edge.parent)
+                    && summary.created_item_ids.contains(&edge.child)
+            }
+            ARTIFACT_FILE_RELATION => summary.created_item_ids.contains(&edge.parent),
+            _ => true,
+        };
+        if !safe {
+            return Ok(false);
+        }
     }
     let existing: Vec<String> = summary
         .touched_item_ids
@@ -265,6 +386,8 @@ pub(super) async fn only_claimed_files(
     {
         return Ok(false);
     }
+    let allow_pure_author = !summary.created_item_ids.is_empty()
+        && predicate_requires_type(&plan.matching.query.predicate, WORK_TYPE);
     let tx = store.item_query_snapshot().await?;
     let result = async {
         let state = Store::item_state_in_transaction(&tx, space).await?;
@@ -272,9 +395,16 @@ pub(super) async fn only_claimed_files(
             return Err(ItemError::StaleVersion);
         }
         for id in &existing {
-            if !exclusive_claimed_file(&tx, space, id, &summary.created_item_ids).await? {
-                return Ok(false);
+            if exclusive_claimed_file(&tx, space, id, &summary.created_item_ids).await? {
+                continue;
             }
+            if allow_pure_author
+                && !summary.membership_item_ids.contains(id)
+                && exclusive_pure_author(&tx, space, id).await?
+            {
+                continue;
+            }
+            return Ok(false);
         }
         Ok(true)
     }
@@ -435,40 +565,7 @@ async fn read_author_partitions_at(
     let mut works = BTreeSet::new();
     let mut authored_edges_read = 0usize;
     for author_id in &authors {
-        let Some(item) = publication_item(tx, space, author_id).await? else {
-            return Ok(None);
-        };
-        if !item.summary.alive
-            || item.summary.kind != ItemContentKind::Metadata
-            || !item.summary.types.iter().any(|kind| kind == AUTHOR_TYPE)
-            || item.summary.types.iter().any(|kind| {
-                matches!(
-                    kind.as_str(),
-                    WORK_TYPE | ARTIFACT_TYPE | FILE_TYPE | SOURCE_LOCATION_TYPE
-                )
-            })
-        {
-            return Ok(None);
-        }
-        for relation in [
-            WORK_ARTIFACT_RELATION,
-            ARTIFACT_FILE_RELATION,
-            LOCATED_AT_RELATION,
-        ] {
-            if !publication_edges_from(tx, space, author_id, relation, None, 1)
-                .await?
-                .is_empty()
-                || !publication_edges_to(tx, space, author_id, relation, None, 1)
-                    .await?
-                    .is_empty()
-            {
-                return Ok(None);
-            }
-        }
-        if !publication_edges_to(tx, space, author_id, AUTHORED_RELATION, None, 1)
-            .await?
-            .is_empty()
-        {
+        if !exclusive_pure_author(tx, space, author_id).await? {
             return Ok(None);
         }
         let mut after = None;

@@ -965,12 +965,15 @@ fn scope<'a>(
             if let Some(changes) =
                 retained::visibility_changes(f, s).or_else(|| retained::publication_changes(f, s))
             {
-                let members = retained::read(store, key, version, changes).await?;
-                let partitions = members
-                    .as_deref()
-                    .and_then(|members| plan.retained_import_day_partitions(members))
-                    .filter(|partitions| !partitions.days.is_empty());
-                return Ok(partitions.map_or(Scope::Full, Scope::RetainedImportDays));
+                let allow_empty = changes.allow_empty_result();
+                return Ok(match retained::read(store, key, version, changes).await? {
+                    Some(members) if members.is_empty() && allow_empty => Scope::Unchanged,
+                    Some(members) => plan
+                        .retained_import_day_partitions(&members)
+                        .filter(|partitions| !partitions.days.is_empty())
+                        .map_or(Scope::Full, Scope::RetainedImportDays),
+                    None => Scope::Full,
+                });
             }
             if let Some(authors) = retained::author_changes(f, s) {
                 return Ok(
@@ -987,7 +990,7 @@ fn scope<'a>(
         if plan.has_partitioned_native(root) {
             let claimed_only = s.properties.contains(SOURCE_PROVIDER)
                 && !s.touched_item_ids.is_subset(&s.created_item_ids)
-                && retained::only_claimed_files(store, key, version, s).await?;
+                && retained::only_claimed_files(store, key, version, plan, s).await?;
             let old_ownership = claimed_only.then_some(&[][..]);
             return match localize_native_refresh(store, key, version, plan, root, s, old_ownership)
                 .await?
@@ -1195,4 +1198,15 @@ fn inserted_paths(
         .chain(files.values().flatten().cloned())
         .collect();
     s.created_item_ids.is_subset(&represented).then_some(owners)
+}
+
+#[cfg(test)]
+pub(super) async fn only_claimed_files_for_test(
+    store: &Store,
+    space: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    plan: &ViewPlan,
+    summary: &ItemChangeSummary,
+) -> ItemResult<bool> {
+    retained::only_claimed_files(store, space, version, plan, summary).await
 }
