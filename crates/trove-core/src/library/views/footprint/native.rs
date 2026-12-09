@@ -586,7 +586,10 @@ pub async fn localize_native_refresh(
         return Ok(NativeRefreshPlan::Full);
     };
     let touches_footprint = !summary.relations.is_disjoint(&footprint.relations)
-        || !summary.membership_item_ids.is_empty()
+        || (!summary.membership_item_ids.is_empty()
+            && (summary.lifecycle_membership
+                || !summary.membership_types.is_disjoint(&footprint.types)
+                || !summary.membership_item_ids.is_disjoint(&footprint.item_ids)))
         || !summary.title_item_ids.is_empty()
         || (footprint.reads_files && summary.files_changed)
         || !summary.properties.is_disjoint(&footprint.properties);

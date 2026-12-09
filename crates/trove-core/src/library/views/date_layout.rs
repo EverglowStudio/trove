@@ -35,11 +35,14 @@ const RESERVED_PREFIX: &str = ".weft-publish-";
 /// and returns `DateGroupKey::Unknown` for undated Artifacts so their `unknown-date`
 /// subtree is invalidated when deleted/hidden.
 /// Returns `None` if an existing scalar has an invalid type or range.
-pub(super) fn retained_import_day(properties: &ItemProperties) -> Option<super::DateGroupKey> {
+pub(super) fn retained_import_day(
+    properties: &ItemProperties,
+    tz: &jiff::tz::TimeZone,
+) -> Option<super::DateGroupKey> {
     for field in [TimeField::LatestImport, TimeField::FirstImport] {
         if let Some(value) = properties.get(field.property()) {
             let ms = value.as_i64()?;
-            let date = utc_plus_8_date_from_ms(ms)?;
+            let date = date_from_ms_in_tz(ms, tz)?;
             return Some(super::DateGroupKey::Day {
                 year: i16::try_from(date.year()).ok()?,
                 month: u8::try_from(date.month()).ok()?,
@@ -204,10 +207,6 @@ pub(crate) fn utc_plus_8_datetime_from_ms(utc_ms: i64) -> Option<chrono::NaiveDa
     let utc = DateTime::<Utc>::from_timestamp_millis(utc_ms)?;
     utc.naive_utc()
         .checked_add_signed(chrono::Duration::seconds(UTC_PLUS_8_SECS))
-}
-
-fn utc_plus_8_date_from_ms(utc_ms: i64) -> Option<NaiveDate> {
-    Some(utc_plus_8_datetime_from_ms(utc_ms)?.date())
 }
 
 pub(crate) fn work_template() -> NameTemplate {

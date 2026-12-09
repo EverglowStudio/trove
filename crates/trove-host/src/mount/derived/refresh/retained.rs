@@ -2,13 +2,20 @@
 //! retained Work is updated without moving between partitions.
 use super::*;
 use trove_core::library::catalog::{
-    ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHORED_RELATION, CATALOG_TYPE, FILE_TYPE,
-    IN_COLLECTION_RELATION, LOCATED_AT_RELATION, WORK_ARTIFACT_RELATION, WORK_TYPE,
+    ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION, CATALOG_TYPE, FILE_TYPE,
+    IN_COLLECTION_RELATION, LOCATED_AT_RELATION, SOURCE_LOCATION_TYPE, WORK_ARTIFACT_RELATION,
+    WORK_TYPE,
 };
 use weft_storage::{
     items::publication::{publication_edges_from, publication_edges_to, publication_item},
     sea_orm::DatabaseTransaction,
 };
+
+const MAX_AUTHOR_RETAINED_WORKS: usize = 8_192;
+const MAX_AUTHOR_RETAINED_ARTIFACTS: usize = 16_384;
+
+type BoxedItemFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = ItemResult<T>> + Send + 'a>>;
 
 pub(super) struct MemberChanges {
     members: BTreeSet<String>,
@@ -118,16 +125,19 @@ pub(super) fn publication_changes(
     })
 }
 
-pub(super) async fn read(
-    store: &Store,
-    space: &ItemSpaceKey,
-    version: &ItemReadVersion,
+#[inline(never)]
+pub(super) fn read<'a>(
+    store: &'a Store,
+    space: &'a ItemSpaceKey,
+    version: &'a ItemReadVersion,
     changes: MemberChanges,
-) -> ItemResult<Option<Vec<ItemProperties>>> {
-    let tx = store.item_query_snapshot().await?;
-    let result = read_at(&tx, space, version, changes).await;
-    tx.rollback().await?;
-    result
+) -> BoxedItemFuture<'a, Option<Vec<ItemProperties>>> {
+    Box::pin(async move {
+        let tx = store.item_query_snapshot().await?;
+        let result = read_at(&tx, space, version, changes).await;
+        tx.rollback().await?;
+        result
+    })
 }
 
 async fn read_at(
@@ -346,4 +356,210 @@ async fn exclusive_claimed_file(
         }
     }
     Ok(true)
+}
+
+/// Detect pure edits to existing `trove:author` items (for example, renaming a
+/// creator or pre-v21 subscription bindings whose legacy change summary lacked
+/// `lifecycle_membership: false`) without edge, file, or view-property edits.
+pub(super) fn author_changes(
+    footprint: &ViewFootprint,
+    summary: &ItemChangeSummary,
+) -> Option<BTreeSet<String>> {
+    if summary.existing_edges_changed
+        || !summary.added_edges.is_empty()
+        || !summary.relations.is_empty()
+        || summary.files_changed
+        || !summary.created_item_ids.is_empty()
+        || !summary.untyped_item_ids.is_empty()
+        || !summary.properties.is_disjoint(&footprint.properties)
+        || summary.touched_item_ids.is_empty()
+        || summary.touched_item_ids.len() > MAX_CHANGE_SUMMARY_IDS
+        || !summary
+            .membership_item_ids
+            .is_subset(&summary.touched_item_ids)
+    {
+        return None;
+    }
+    let touches_non_author_role = |types: &BTreeSet<String>| {
+        types.iter().any(|kind| {
+            matches!(
+                kind.as_str(),
+                WORK_TYPE | ARTIFACT_TYPE | FILE_TYPE | SOURCE_LOCATION_TYPE
+            )
+        })
+    };
+    if touches_non_author_role(&summary.touched_types)
+        || touches_non_author_role(&summary.membership_types)
+    {
+        return None;
+    }
+    Some(summary.touched_item_ids.clone())
+}
+
+/// Resolve the exact `date-type` day/branch partitions affected by edits to
+/// existing `trove:author` items. Returns `Ok(None)` (fail-closed to `Full`)
+/// if any touched item is dead, lacks `trove:author`, carries another structural
+/// role/edge, or exceeds bounded traversal caps.
+#[inline(never)]
+pub(super) fn read_author_partitions<'a>(
+    store: &'a Store,
+    space: &'a ItemSpaceKey,
+    version: &'a ItemReadVersion,
+    plan: &'a ViewPlan,
+    authors: BTreeSet<String>,
+) -> BoxedItemFuture<'a, Option<ImportDayPartitions>> {
+    Box::pin(async move {
+        let Some(base) = plan.retained_import_day_partitions(&[]) else {
+            return Ok(None);
+        };
+        let tx = store.item_query_snapshot().await?;
+        let result =
+            read_author_partitions_at(&tx, space, version, plan, base.direction, authors).await;
+        tx.rollback().await?;
+        result
+    })
+}
+
+async fn read_author_partitions_at(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    plan: &ViewPlan,
+    direction: ItemSortDirection,
+    authors: BTreeSet<String>,
+) -> ItemResult<Option<ImportDayPartitions>> {
+    let state = Store::item_state_in_transaction(tx, space).await?;
+    if ItemReadVersion::from(&state) != *version {
+        return Err(ItemError::StaleVersion);
+    }
+    let mut works = BTreeSet::new();
+    let mut authored_edges_read = 0usize;
+    for author_id in &authors {
+        let Some(item) = publication_item(tx, space, author_id).await? else {
+            return Ok(None);
+        };
+        if !item.summary.alive
+            || item.summary.kind != ItemContentKind::Metadata
+            || !item.summary.types.iter().any(|kind| kind == AUTHOR_TYPE)
+            || item.summary.types.iter().any(|kind| {
+                matches!(
+                    kind.as_str(),
+                    WORK_TYPE | ARTIFACT_TYPE | FILE_TYPE | SOURCE_LOCATION_TYPE
+                )
+            })
+        {
+            return Ok(None);
+        }
+        for relation in [
+            WORK_ARTIFACT_RELATION,
+            ARTIFACT_FILE_RELATION,
+            LOCATED_AT_RELATION,
+        ] {
+            if !publication_edges_from(tx, space, author_id, relation, None, 1)
+                .await?
+                .is_empty()
+                || !publication_edges_to(tx, space, author_id, relation, None, 1)
+                    .await?
+                    .is_empty()
+            {
+                return Ok(None);
+            }
+        }
+        if !publication_edges_to(tx, space, author_id, AUTHORED_RELATION, None, 1)
+            .await?
+            .is_empty()
+        {
+            return Ok(None);
+        }
+        let mut after = None;
+        loop {
+            let remaining = MAX_AUTHOR_RETAINED_WORKS + 1 - authored_edges_read;
+            let limit = MAX_ITEM_PAGE.min(remaining as u32);
+            let page = publication_edges_from(
+                tx,
+                space,
+                author_id,
+                AUTHORED_RELATION,
+                after.as_deref(),
+                limit,
+            )
+            .await?;
+            authored_edges_read += page.len();
+            if authored_edges_read > MAX_AUTHOR_RETAINED_WORKS {
+                return Ok(None);
+            }
+            after = page.last().map(|edge| edge.id.clone());
+            let more = page.len() == limit as usize;
+            for edge in page {
+                works.insert(edge.child);
+            }
+            if !more {
+                break;
+            }
+        }
+    }
+
+    let mut artifacts = BTreeSet::new();
+    let mut artifact_edges_read = 0usize;
+    for work_id in &works {
+        let mut after = None;
+        loop {
+            let remaining = MAX_AUTHOR_RETAINED_ARTIFACTS + 1 - artifact_edges_read;
+            let limit = MAX_ITEM_PAGE.min(remaining as u32);
+            let page = publication_edges_from(
+                tx,
+                space,
+                work_id,
+                WORK_ARTIFACT_RELATION,
+                after.as_deref(),
+                limit,
+            )
+            .await?;
+            artifact_edges_read += page.len();
+            if artifact_edges_read > MAX_AUTHOR_RETAINED_ARTIFACTS {
+                return Ok(None);
+            }
+            after = page.last().map(|edge| edge.id.clone());
+            let more = page.len() == limit as usize;
+            for edge in page {
+                artifacts.insert(edge.child);
+            }
+            if !more {
+                break;
+            }
+        }
+    }
+
+    let mut days = BTreeMap::<String, ViewEntry>::new();
+    let mut subtrees = BTreeMap::<Vec<u8>, DirectoryKey>::new();
+    for artifact_id in artifacts {
+        let Some(item) = publication_item(tx, space, &artifact_id).await? else {
+            return Ok(None);
+        };
+        if !item.summary.alive {
+            continue;
+        }
+        if !item.summary.types.iter().any(|kind| kind == ARTIFACT_TYPE) {
+            return Ok(None);
+        }
+        let Some(part) =
+            plan.retained_import_day_partitions(std::slice::from_ref(&item.properties))
+        else {
+            return Ok(None);
+        };
+        for day in part.days {
+            days.entry(day.name.clone()).or_insert(day);
+        }
+        for subtree in part.subtrees {
+            let Ok(encoded) = serde_json::to_vec(&subtree) else {
+                return Ok(None);
+            };
+            subtrees.entry(encoded).or_insert(subtree);
+        }
+    }
+    Ok(Some(ImportDayPartitions {
+        direction,
+        days: days.into_values().collect(),
+        subtrees: subtrees.into_values().collect(),
+    }))
 }

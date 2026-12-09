@@ -485,3 +485,215 @@ async fn existing_placement_changes() {
     assert!(files.contains_key("2026-07-03/video/fixture. later.mp4"));
     fixture.close().await;
 }
+
+#[tokio::test]
+async fn binding_subscription_to_existing_author_is_unchanged_and_renaming_author_is_partial() {
+    use trove_core::library::catalog::{
+        AUTHOR_TYPE, AUTHORED_RELATION, CATALOG_TYPE, EXTERNAL_ID_PROPERTY, PUBLIC_IDENTITY_TYPE,
+    };
+
+    let fixture = DateFixture::new().await;
+    let catalog = &fixture.catalog;
+    let mount = &fixture.config.mount_id;
+
+    // Publish a second work on JULY_02 so we verify author edits stay scoped to JULY_01.
+    fixture.publish_file("second-day.mp4", JULY_02).await;
+
+    // Attach an existing public_identity/author to the JULY_01 work.
+    let bindings = fixture
+        .library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Parents {
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    child: fixture.old_file.clone(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap();
+    let [binding] = bindings.entries.as_slice() else {
+        panic!("expected JULY_01 artifact binding");
+    };
+    let works = fixture
+        .library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Parents {
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    child: binding.item.id.clone(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap();
+    let [work] = works.entries.as_slice() else {
+        panic!("expected JULY_01 work");
+    };
+    let ext = ExternalId {
+        namespace: PROVIDER.into(),
+        value: "creator:existing-1".into(),
+    };
+    let author_id = fixture
+        .library
+        .apply(
+            id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "author".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![
+                        CATALOG_TYPE.into(),
+                        PUBLIC_IDENTITY_TYPE.into(),
+                        AUTHOR_TYPE.into(),
+                    ],
+                    title: "Creator One".into(),
+                    properties: [
+                        (EXTERNAL_ID_PROPERTY.into(), ext.key().unwrap().into()),
+                        (SOURCE_PROVIDER.into(), PROVIDER.into()),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "authored".into(),
+                    parent: ItemRef::Temp("author".into()),
+                    child: ItemRef::Id(work.item.id.clone()),
+                    relation: AUTHORED_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap()
+        .created_items["author"]
+        .clone();
+
+    // Advance the materialized view to include the new author + JULY_02 work.
+    let root = {
+        let snapshot = fixture.pin().await;
+        let (_, full) = complete_full(catalog, mount, &fixture.request, &snapshot).await;
+        generation::install_generation(catalog, full.unwrap(), Some(fixture.root.stamp())).await
+    };
+
+    // 1. Binding a subscription onto the existing author only adds `trove:subscription`
+    // and subscription config properties -> date-type MUST plan Unchanged.
+    let bound = fixture
+        .library
+        .catalog()
+        .ensure_subscription(
+            id(),
+            SubscriptionDraft {
+                kind: SubscriptionKind::PublicIdentity,
+                title: "Creator One".into(),
+                external_id: ext,
+                source_provider: PROVIDER.into(),
+                config: SubscriptionConfig {
+                    enabled: true,
+                    interval_secs: 3600,
+                    filters: Default::default(),
+                    route_policy: Default::default(),
+                    execution_node_id: "fixture-node".into(),
+                    parent_item_id: None,
+                    account_ref: None,
+                    initial_window: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(bound.item_id, author_id);
+    {
+        let snapshot = fixture.pin().await;
+        let previous = current(catalog, mount).await;
+        let refresh = snapshot
+            .reader
+            .plan_refresh(&previous, &snapshot.input)
+            .await
+            .unwrap();
+        assert!(
+            matches!(refresh, DerivedRefresh::Unchanged(_)),
+            "binding subscription onto existing author must stay Unchanged, got {refresh:?}"
+        );
+        if let DerivedRefresh::Unchanged(plan) = refresh {
+            assert!(
+                catalog
+                    .advance_derived_unchanged(mount, &previous, &snapshot.input, &plan)
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+
+    // 2. Renaming the existing author must localize strictly to its JULY_01 day
+    // via RetainedImportDays instead of rebuilding the whole date-type view.
+    fixture
+        .library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::SetTitle {
+                item: ItemRef::Id(author_id.clone()),
+                title: "Creator One Renamed".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    {
+        let snapshot = fixture.pin().await;
+        let previous = current(catalog, mount).await;
+        let refresh = snapshot
+            .reader
+            .plan_refresh(&previous, &snapshot.input)
+            .await
+            .unwrap();
+        let DerivedRefresh::Partial { dirty_subtrees, .. } = &refresh else {
+            panic!("renaming author should plan Partial, got {refresh:?}");
+        };
+        assert_eq!(
+            dirty_subtrees.len(),
+            1,
+            "author rename must dirty only its single JULY_01 day/branch, not JULY_02"
+        );
+    }
+
+    // 3. Deleting the author (alive=false) must still fail closed to Full.
+    fixture
+        .library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(author_id),
+            }],
+        )
+        .await
+        .unwrap();
+    {
+        let snapshot = fixture.pin().await;
+        let previous = current(catalog, mount).await;
+        let refresh = snapshot
+            .reader
+            .plan_refresh(&previous, &snapshot.input)
+            .await
+            .unwrap();
+        assert!(
+            matches!(refresh, DerivedRefresh::Full(_)),
+            "deleting author must fail closed to Full, got {refresh:?}"
+        );
+    }
+    let _ = root;
+    fixture.close().await;
+}

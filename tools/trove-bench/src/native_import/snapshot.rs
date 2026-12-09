@@ -214,8 +214,8 @@ fn copy_file_private_0600(src_path: &Path, dest_path: &Path) -> Result<(), BoxEr
         use std::os::macos::fs::MetadataExt as MacMetadataExt;
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
-        let can_clone = fs::symlink_metadata(src_path)
-            .is_ok_and(|meta| meta.is_file() && meta.st_flags() == 0);
+        let can_clone =
+            fs::symlink_metadata(src_path).is_ok_and(|meta| meta.is_file() && meta.st_flags() == 0);
         if can_clone
             && let Ok(status) = Command::new("/bin/cp")
                 .arg("-c")

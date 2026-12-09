@@ -592,9 +592,14 @@ async fn location_tree_summary_affected(
     let rels_relevant = !s.relations.is_disjoint(&footprint.relations);
     let titles_relevant = footprint.reads_work_titles || footprint.related_titles;
     let files_relevant = footprint.reads_files && s.files_changed;
-    for id in s.membership_item_ids.iter() {
-        if !s.created_item_ids.contains(id) {
-            existing_candidates.insert(id.clone());
+    if s.lifecycle_membership
+        || !s.membership_types.is_disjoint(&footprint.types)
+        || !s.membership_item_ids.is_disjoint(&footprint.item_ids)
+    {
+        for id in s.membership_item_ids.iter() {
+            if !s.created_item_ids.contains(id) {
+                existing_candidates.insert(id.clone());
+            }
         }
     }
     if props_relevant {
@@ -872,118 +877,134 @@ async fn related(
     Ok(false)
 }
 
-async fn scope(
-    store: &Store,
-    key: &ItemSpaceKey,
-    version: &ItemReadVersion,
-    plan: &ViewPlan,
-    root: &DirectoryKey,
-    f: &ViewFootprint,
-    s: &ItemChangeSummary,
-) -> ItemResult<Scope> {
-    if s.definitions_changed
-        || s.sets_overflow
-        || s.items_overflow
-        || s.edges_overflow
-        || f.reads_all_items
-        || f.indirect_owners
-    {
-        return Ok(Scope::Full);
-    }
-    let owner_touched =
-        !s.touched_types.is_disjoint(&f.types) || !s.touched_item_ids.is_disjoint(&f.item_ids);
-    let edge_changed = !s.relations.is_disjoint(&f.relations);
-    let membership = !s.membership_types.is_disjoint(&f.types)
-        || !s.membership_item_ids.is_disjoint(&f.item_ids);
-    let mut affected = edge_changed;
-    if !affected && membership {
-        // A source tree cannot contain any occurrence for an anchor without
-        // an incident traversal. Edge removals are already covered above.
-        affected = f.source_tree.is_none()
-            || incident(store, key, version, &s.membership_item_ids, &f.relations).await?;
-    }
-    if !affected && !s.properties.is_disjoint(&f.properties) {
-        affected = owner_touched
-            || incident(store, key, version, &s.touched_item_ids, &f.relations).await?;
-    }
-    if !affected && !s.membership_item_ids.is_empty() {
-        affected = incident(store, key, version, &s.membership_item_ids, &f.relations).await?;
-    }
-    if !affected && !s.title_item_ids.is_empty() {
-        affected = f.reads_work_titles
-            && (!s.title_types.is_disjoint(&f.types) || !s.title_item_ids.is_disjoint(&f.item_ids));
-        if !affected && (f.related_titles || f.reads_work_titles) {
-            affected = incident(store, key, version, &s.title_item_ids, &f.relations).await?;
-        }
-        if !affected && f.reads_namespace_titles {
-            let names = f
-                .source_tree
-                .as_ref()
-                .map(|src| BTreeSet::from([src.namespace_relation.clone()]));
-            affected = incident(
-                store,
-                key,
-                version,
-                &s.title_item_ids,
-                names.as_ref().unwrap_or(&f.relations),
-            )
-            .await?;
-        }
-    }
-    if !affected && f.reads_files && s.files_changed {
-        affected =
-            owner_touched || incident(store, key, version, &s.file_item_ids, &f.relations).await?;
-    }
-    if !affected {
-        return Ok(Scope::Unchanged);
-    }
-    if f.objects_view.is_some() {
-        return match localize_objects_refresh(store, key, version, plan, root, s).await? {
-            ObjectsRefreshPlan::Unchanged { .. } => Ok(Scope::Unchanged),
-            ObjectsRefreshPlan::LocalTargets { .. } => Ok(Scope::Directories(vec![root.clone()])),
-            ObjectsRefreshPlan::Full => Ok(Scope::Full),
-        };
-    }
-    if plan.has_partitioned_import_days(root) {
-        if let Some(artifacts) = added_date_artifacts(f, s) {
-            return Ok(if artifacts.is_empty() {
-                Scope::Unchanged
-            } else {
-                Scope::ImportDays(artifacts)
-            });
-        }
-        if let Some(changes) =
-            retained::visibility_changes(f, s).or_else(|| retained::publication_changes(f, s))
+#[inline(never)]
+fn scope<'a>(
+    store: &'a Store,
+    key: &'a ItemSpaceKey,
+    version: &'a ItemReadVersion,
+    plan: &'a ViewPlan,
+    root: &'a DirectoryKey,
+    f: &'a ViewFootprint,
+    s: &'a ItemChangeSummary,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ItemResult<Scope>> + Send + 'a>> {
+    Box::pin(async move {
+        if s.definitions_changed
+            || s.sets_overflow
+            || s.items_overflow
+            || s.edges_overflow
+            || f.reads_all_items
+            || f.indirect_owners
         {
-            let members = retained::read(store, key, version, changes).await?;
-            let partitions = members
-                .as_deref()
-                .and_then(|members| plan.retained_import_day_partitions(members))
-                .filter(|partitions| !partitions.days.is_empty());
-            return Ok(partitions.map_or(Scope::Full, Scope::RetainedImportDays));
+            return Ok(Scope::Full);
         }
-    }
-    if plan.has_partitioned_native(root) {
-        let claimed_only = s.properties.contains(SOURCE_PROVIDER)
-            && !s.touched_item_ids.is_subset(&s.created_item_ids)
-            && retained::only_claimed_files(store, key, version, s).await?;
-        let old_ownership = claimed_only.then_some(&[][..]);
-        return match localize_native_refresh(store, key, version, plan, root, s, old_ownership)
-            .await?
-        {
-            NativeRefreshPlan::Unchanged => Ok(Scope::Unchanged),
-            NativeRefreshPlan::Partial(partitions) => Ok(Scope::NativePartitioned(partitions)),
-            NativeRefreshPlan::Full => Ok(Scope::Full),
-        };
-    }
-    if f.has_adaptive || !plan.has_local_anchors() {
-        return Ok(Scope::Full);
-    }
+        let owner_touched =
+            !s.touched_types.is_disjoint(&f.types) || !s.touched_item_ids.is_disjoint(&f.item_ids);
+        let edge_changed = !s.relations.is_disjoint(&f.relations);
+        let membership = !s.membership_types.is_disjoint(&f.types)
+            || !s.membership_item_ids.is_disjoint(&f.item_ids);
+        let mut affected = edge_changed;
+        if !affected && membership {
+            // A source tree cannot contain any occurrence for an anchor without
+            // an incident traversal. Edge removals are already covered above.
+            affected = f.source_tree.is_none()
+                || incident(store, key, version, &s.membership_item_ids, &f.relations).await?;
+        }
+        if !affected && !s.properties.is_disjoint(&f.properties) {
+            affected = owner_touched
+                || incident(store, key, version, &s.touched_item_ids, &f.relations).await?;
+        }
+        if !affected && s.lifecycle_membership && !s.membership_item_ids.is_empty() {
+            affected = incident(store, key, version, &s.membership_item_ids, &f.relations).await?;
+        }
+        if !affected && !s.title_item_ids.is_empty() {
+            affected = f.reads_work_titles
+                && (!s.title_types.is_disjoint(&f.types)
+                    || !s.title_item_ids.is_disjoint(&f.item_ids));
+            if !affected && (f.related_titles || f.reads_work_titles) {
+                affected = incident(store, key, version, &s.title_item_ids, &f.relations).await?;
+            }
+            if !affected && f.reads_namespace_titles {
+                let names = f
+                    .source_tree
+                    .as_ref()
+                    .map(|src| BTreeSet::from([src.namespace_relation.clone()]));
+                affected = incident(
+                    store,
+                    key,
+                    version,
+                    &s.title_item_ids,
+                    names.as_ref().unwrap_or(&f.relations),
+                )
+                .await?;
+            }
+        }
+        if !affected && f.reads_files && s.files_changed {
+            affected = owner_touched
+                || incident(store, key, version, &s.file_item_ids, &f.relations).await?;
+        }
+        if !affected {
+            return Ok(Scope::Unchanged);
+        }
+        if f.objects_view.is_some() {
+            return match localize_objects_refresh(store, key, version, plan, root, s).await? {
+                ObjectsRefreshPlan::Unchanged { .. } => Ok(Scope::Unchanged),
+                ObjectsRefreshPlan::LocalTargets { .. } => {
+                    Ok(Scope::Directories(vec![root.clone()]))
+                }
+                ObjectsRefreshPlan::Full => Ok(Scope::Full),
+            };
+        }
+        if plan.has_partitioned_import_days(root) {
+            if let Some(artifacts) = added_date_artifacts(f, s) {
+                return Ok(if artifacts.is_empty() {
+                    Scope::Unchanged
+                } else {
+                    Scope::ImportDays(artifacts)
+                });
+            }
+            if let Some(changes) =
+                retained::visibility_changes(f, s).or_else(|| retained::publication_changes(f, s))
+            {
+                let members = retained::read(store, key, version, changes).await?;
+                let partitions = members
+                    .as_deref()
+                    .and_then(|members| plan.retained_import_day_partitions(members))
+                    .filter(|partitions| !partitions.days.is_empty());
+                return Ok(partitions.map_or(Scope::Full, Scope::RetainedImportDays));
+            }
+            if let Some(authors) = retained::author_changes(f, s) {
+                return Ok(
+                    match retained::read_author_partitions(store, key, version, plan, authors)
+                        .await?
+                    {
+                        Some(partitions) if partitions.days.is_empty() => Scope::Unchanged,
+                        Some(partitions) => Scope::RetainedImportDays(partitions),
+                        None => Scope::Full,
+                    },
+                );
+            }
+        }
+        if plan.has_partitioned_native(root) {
+            let claimed_only = s.properties.contains(SOURCE_PROVIDER)
+                && !s.touched_item_ids.is_subset(&s.created_item_ids)
+                && retained::only_claimed_files(store, key, version, s).await?;
+            let old_ownership = claimed_only.then_some(&[][..]);
+            return match localize_native_refresh(store, key, version, plan, root, s, old_ownership)
+                .await?
+            {
+                NativeRefreshPlan::Unchanged => Ok(Scope::Unchanged),
+                NativeRefreshPlan::Partial(partitions) => Ok(Scope::NativePartitioned(partitions)),
+                NativeRefreshPlan::Full => Ok(Scope::Full),
+            };
+        }
+        if f.has_adaptive || !plan.has_local_anchors() {
+            return Ok(Scope::Full);
+        }
 
-    // Representation leaves depend on their Work/binding path. With unchanged
-    // edges, membership and file bytes, a root-only predicate/title edit can
-    // only change the listed member directories and their parent name bucket.
-    if s.relations.is_empty()
+        // Representation leaves depend on their Work/binding path. With unchanged
+        // edges, membership and file bytes, a root-only predicate/title edit can
+        // only change the listed member directories and their parent name bucket.
+        if s.relations.is_empty()
         && !s.files_changed
         && s.membership_item_ids.is_empty()
         && !f.related_titles
@@ -995,73 +1016,76 @@ async fn scope(
             store, key, version, &s.touched_item_ids, &f.relations,
             Some(ItemRelationDirection::Incoming),
         ).await?
-    {
-        return Ok(Scope::Directories(keys));
-    }
-    if let Some(source) = &f.source_tree
-        && plan.has_local_source_tree()
-        && s.membership_types.is_disjoint(&f.types)
-        && s.membership_item_ids.is_disjoint(&f.item_ids)
-        && !(f.related_titles
-            && s.relations
-                .contains(trove_core::library::catalog::AUTHORED_RELATION))
-        && let Some(owners) = inserted_paths(source, s)
-    {
-        let mut paths = Vec::new();
-        let ids: Vec<_> = owners.keys().cloned().collect();
-        for chunk in ids.chunks(MAX_ITEM_PROPERTY_OWNERS) {
-            let response = store
-                .item_properties(
-                    key,
-                    &ItemPropertyReadRequest {
-                        owners: chunk
-                            .iter()
-                            .map(|id| ItemPropertyOwner::Item { id: id.clone() })
-                            .collect(),
-                        paths: vec![source.path.clone(), source.component_path.clone()],
-                        expected: version.clone(),
-                    },
-                )
-                .await?;
-            if response.version != *version {
-                return Err(ItemError::StaleVersion);
-            }
-            if response.entries.len() != chunk.len() {
-                return Ok(Scope::Full);
-            }
-            for entry in response.entries {
-                let ItemPropertyOwner::Item { id } = entry.owner else {
-                    return Err(ItemError::Schema);
-                };
-                let Some(relative) = entry
-                    .values
-                    .iter()
-                    .find(|v| v.path == source.path)
-                    .and_then(|v| v.value.as_ref())
-                    .and_then(|v| v.as_str())
-                else {
-                    return Ok(Scope::Full);
-                };
-                let indexed = entry
-                    .values
-                    .iter()
-                    .find(|v| v.path == source.component_path)
-                    .and_then(|v| v.value.as_ref());
-                let components =
-                    trove_core::library::catalog::normalize::source_directory_components(relative);
-                if indexed != Some(&serde_json::json!(components)) {
-                    return Ok(Scope::Full);
-                }
-                for namespace in owners.get(&id).ok_or(ItemError::Schema)? {
-                    paths.push((namespace.clone(), relative.to_owned()));
-                }
-            }
-        }
-        if let Some(keys) = plan.changed_source_directories(root, paths) {
+        {
             return Ok(Scope::Directories(keys));
         }
-    }
-    Ok(Scope::Full)
+        if let Some(source) = &f.source_tree
+            && plan.has_local_source_tree()
+            && s.membership_types.is_disjoint(&f.types)
+            && s.membership_item_ids.is_disjoint(&f.item_ids)
+            && !(f.related_titles
+                && s.relations
+                    .contains(trove_core::library::catalog::AUTHORED_RELATION))
+            && let Some(owners) = inserted_paths(source, s)
+        {
+            let mut paths = Vec::new();
+            let ids: Vec<_> = owners.keys().cloned().collect();
+            for chunk in ids.chunks(MAX_ITEM_PROPERTY_OWNERS) {
+                let response = store
+                    .item_properties(
+                        key,
+                        &ItemPropertyReadRequest {
+                            owners: chunk
+                                .iter()
+                                .map(|id| ItemPropertyOwner::Item { id: id.clone() })
+                                .collect(),
+                            paths: vec![source.path.clone(), source.component_path.clone()],
+                            expected: version.clone(),
+                        },
+                    )
+                    .await?;
+                if response.version != *version {
+                    return Err(ItemError::StaleVersion);
+                }
+                if response.entries.len() != chunk.len() {
+                    return Ok(Scope::Full);
+                }
+                for entry in response.entries {
+                    let ItemPropertyOwner::Item { id } = entry.owner else {
+                        return Err(ItemError::Schema);
+                    };
+                    let Some(relative) = entry
+                        .values
+                        .iter()
+                        .find(|v| v.path == source.path)
+                        .and_then(|v| v.value.as_ref())
+                        .and_then(|v| v.as_str())
+                    else {
+                        return Ok(Scope::Full);
+                    };
+                    let indexed = entry
+                        .values
+                        .iter()
+                        .find(|v| v.path == source.component_path)
+                        .and_then(|v| v.value.as_ref());
+                    let components =
+                        trove_core::library::catalog::normalize::source_directory_components(
+                            relative,
+                        );
+                    if indexed != Some(&serde_json::json!(components)) {
+                        return Ok(Scope::Full);
+                    }
+                    for namespace in owners.get(&id).ok_or(ItemError::Schema)? {
+                        paths.push((namespace.clone(), relative.to_owned()));
+                    }
+                }
+            }
+            if let Some(keys) = plan.changed_source_directories(root, paths) {
+                return Ok(Scope::Directories(keys));
+            }
+        }
+        Ok(Scope::Full)
+    })
 }
 
 /// New members can affect all names and adaptive layout within their day.

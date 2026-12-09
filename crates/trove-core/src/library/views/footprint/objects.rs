@@ -261,13 +261,15 @@ impl ViewPlan {
             out.direct_targets
                 .extend(summary.membership_item_ids.iter().cloned());
         }
-        for id in &summary.membership_item_ids {
-            if !summary.created_item_ids.contains(id) {
-                // Existing items whose alive/type state changed may be a File
-                // losing/gaining `trove:file` OR a parent Artifact whose deletion
-                // hides an outgoing incoming-relation edge to a File.
-                out.direct_targets.insert(id.clone());
-                out.membership_parents.insert(id.clone());
+        if summary.lifecycle_membership {
+            for id in &summary.membership_item_ids {
+                if !summary.created_item_ids.contains(id) {
+                    // Existing items whose alive/kind/typedness state changed may be a File
+                    // losing/gaining `trove:file` OR a parent Artifact whose deletion
+                    // hides an outgoing incoming-relation edge to a File.
+                    out.direct_targets.insert(id.clone());
+                    out.membership_parents.insert(id.clone());
+                }
             }
         }
 

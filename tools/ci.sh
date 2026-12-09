@@ -3,6 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 export CARGO_INCREMENTAL=0
+export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}"
 standalone=(crates/trove-browser-contract/Cargo.toml tools/trove-bench/Cargo.toml)
 
 format() {

@@ -89,10 +89,11 @@ impl ViewPlan {
         let Operation::Branch { branches, .. } = &next.operation else {
             return None;
         };
+        let tz = date_layout::resolve_group_tz(&self.definition.dates.group_tz)?;
         let mut days = BTreeMap::new();
         let mut subtrees = BTreeMap::new();
         for properties in members {
-            let key = date_layout::retained_import_day(properties)?;
+            let key = date_layout::retained_import_day(properties, &tz)?;
             let label = read::calendar_name(key);
             let mtime_ns = date_layout::calendar_mtime_ns(key);
             let day = plan::child_key(&self.root, calendar, GroupValue::Date { key }, next);
