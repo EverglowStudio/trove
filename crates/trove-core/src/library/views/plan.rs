@@ -21,7 +21,7 @@ use weft_core::ConnectError;
 /// Included in `ViewPlan::compiled_hash` and `PlanDigestInputs` so renderer
 /// upgrades trigger a clean `publish_derived` generation swap without mutating
 /// CRDT items.
-pub const RENDERER_VERSION: u32 = 2;
+pub const RENDERER_VERSION: u32 = 3;
 
 const PLAN_DIGEST_CONTEXT: &str = "weft.mount.derived.plan-digest.v1";
 const PLAN_INTERNAL_FORMAT: u32 = 1;

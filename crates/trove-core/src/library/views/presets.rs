@@ -17,6 +17,8 @@ use weft_core::items::DateSourceOwner;
 
 pub const NATIVE_VIEW: &str = "trove:native";
 pub const DATE_TYPE_VIEW: &str = "trove:date_type";
+pub const RATED_VIEW: &str = "trove:rated";
+pub const RATED_QUERY: &str = "trove:rated:works";
 pub const VIEW_VERSION: u32 = 1;
 pub const DATE_TYPE_VIEW_VERSION: u32 = 9;
 pub const ARTIFACT_RELATION: &str = WORK_ARTIFACT_RELATION;
@@ -677,9 +679,9 @@ fn source_tree_node(prefix: &str) -> Node {
     )
 }
 
-fn creator_media_hybrid_node(provider: &str, role: &str) -> Node {
-    // Arm 1 catches any work with non-video primary/attachment/ugoira media (covers excluded).
-    let has_non_video = ItemPredicate::Exists {
+fn has_non_video_artifact_predicate() -> ItemPredicate {
+    // Catches any work with non-video primary/attachment/ugoira media (covers excluded).
+    ItemPredicate::Exists {
         relation: ARTIFACT_RELATION.into(),
         direction: ItemRelationDirection::Outgoing,
         edge_predicate: ItemEdgePredicate::default(),
@@ -691,13 +693,21 @@ fn creator_media_hybrid_node(provider: &str, role: &str) -> Node {
                 predicate: Box::new(property(MEDIA_ROLE, "cover")),
             },
         )),
-    };
-    let has_video = ItemPredicate::Exists {
+    }
+}
+
+fn has_video_artifact_predicate() -> ItemPredicate {
+    ItemPredicate::Exists {
         relation: ARTIFACT_RELATION.into(),
         direction: ItemRelationDirection::Outgoing,
         edge_predicate: ItemEdgePredicate::default(),
         target_predicate: Box::new(property(MEDIA_KIND, "video")),
-    };
+    }
+}
+
+fn creator_media_hybrid_node(provider: &str, role: &str) -> Node {
+    let has_non_video = has_non_video_artifact_predicate();
+    let has_video = has_video_artifact_predicate();
     node(
         &format!("{provider}:creator"),
         Operation::OptionalLevel {
@@ -946,6 +956,120 @@ pub fn native_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
 
 pub fn date_type() -> ViewDefinition {
     date_type_with_providers(&[])
+}
+
+pub fn rated_query() -> QuerySpec {
+    QuerySpec {
+        identity: QueryRef {
+            id: RATED_QUERY.into(),
+            version: 1,
+        },
+        scope: ItemQueryScope::All,
+        predicate: ItemPredicate::from(ItemFilter {
+            types: vec![WORK_TYPE.into()],
+            properties: vec![ItemPropertyFilter {
+                path: vec![RATING100.into()],
+                operator: ItemPropertyOperator::Gte,
+                value: ItemScalar::Integer(0),
+            }],
+        })
+        .into(),
+        result_unit: ResultUnit::Work,
+    }
+}
+
+fn rated_work_folder_node(id: &str) -> Node {
+    node(
+        id,
+        Operation::Members {
+            name: template(vec![NameToken::Title]),
+            open: MemberOpen::Directory {
+                next: Box::new(node(
+                    &format!("{id}:files"),
+                    Operation::ExpandWork {
+                        policy: representations(),
+                        name: template(vec![NameToken::WorkLeaf]),
+                    },
+                )),
+            },
+        },
+    )
+}
+
+fn rated_hybrid_node() -> Node {
+    node(
+        "rated:hybrid",
+        Operation::Branch {
+            directories: false,
+            branches: vec![
+                Branch {
+                    id: "works".into(),
+                    label: "works".into(),
+                    predicate: has_non_video_artifact_predicate(),
+                    date_sources: Vec::new(),
+                    independent: false,
+                    next: rated_work_folder_node("rated:works"),
+                },
+                Branch {
+                    id: "flat-video".into(),
+                    label: "flat-video".into(),
+                    predicate: has_video_artifact_predicate(),
+                    date_sources: Vec::new(),
+                    independent: false,
+                    next: node(
+                        "rated:videos",
+                        Operation::ExpandWork {
+                            policy: primary_video_representations(),
+                            name: template(vec![NameToken::WorkFileLeaf]),
+                        },
+                    ),
+                },
+                Branch {
+                    id: "other-works".into(),
+                    label: "other-works".into(),
+                    predicate: ItemPredicate::default(),
+                    date_sources: Vec::new(),
+                    independent: false,
+                    next: rated_work_folder_node("rated:other_works"),
+                },
+            ],
+        },
+    )
+}
+
+/// Canonical `rated` hybrid view: non-video / image / gallery works open as
+/// clean NFC work folders with `[WorkLeaf]` pages inside, while pure video
+/// works render flat as `<title>.<ext>` directly under the view root.
+pub fn rated() -> ViewDefinition {
+    ViewDefinition {
+        identity: ViewRef {
+            id: RATED_VIEW.into(),
+            version: VIEW_VERSION,
+        },
+        query: QueryRef {
+            id: RATED_QUERY.into(),
+            version: 1,
+        },
+        unit: DateUnitSelector::Identity,
+        dates: DatePolicy {
+            fields: vec![field(TimeField::Published, DateSourceSelector::Unit)],
+            reduce: DateSourceReduce::Earliest,
+            group_tz: DateTimeZone::Named { name: "UTC".into() },
+        },
+        minimum_date: None,
+        order: vec![ItemQueryOrder::Title {
+            direction: ItemSortDirection::Asc,
+        }],
+        providers: Vec::new(),
+        tree: rated_hybrid_node(),
+    }
+}
+
+pub fn rated_program() -> Result<(ViewDefinition, CompiledQuery), weft_core::ConnectError> {
+    let definition = rated();
+    let registry = QueryRegistry::new(vec![rated_query()])?;
+    let matching = registry.compile(&definition.query)?;
+    Ok((definition, matching))
 }
 
 fn date_type_query_ref() -> QueryRef {

@@ -275,11 +275,11 @@ async fn compound_member_names_fixture() {
             "A title containing spaces",
             "pv 2026 A title containing spaces",
         ),
-        ("slash", "Stash /", "pv 2026 Stash %2F"),
+        ("slash", "Stash /", "pv 2026 Stash"),
         ("nfc", "Café", "pv 2026 Café"),
-        ("nfd", "Cafe\u{301}", "pv 2026 Cafe%CC%81"),
-        ("special", "%~()/…", "pv 2026 %25%7E%28%29%2F%E2%80%A6"),
-        ("ordinal", "Same (2)", "pv 2026 Same %282%29"),
+        ("nfd", "Cafe\u{301}", "pv 2026 Café"),
+        ("special", "%~()/…", "pv 2026 %~() …"),
+        ("ordinal", "Same (2)", "pv 2026 Same (2)"),
     ];
     let ids = library
         .apply(
@@ -303,13 +303,26 @@ async fn compound_member_names_fixture() {
     ]);
     let views = Views::new(&library, registry, vec![definition.clone()]).unwrap();
     let plan = views.open(&definition.identity).await.unwrap();
+    let mut cafe_ids = [ids["nfc"].clone(), ids["nfd"].clone()];
+    cafe_ids.sort();
+    let expected = [
+        ("pv 2026 A title containing spaces", ids["spaces"].as_str()),
+        ("pv 2026 Stash", ids["slash"].as_str()),
+        ("pv 2026 Café", cafe_ids[0].as_str()),
+        ("pv 2026 Café (2)", cafe_ids[1].as_str()),
+        ("pv 2026 %~() …", ids["special"].as_str()),
+        ("pv 2026 Same (2)", ids["ordinal"].as_str()),
+    ];
     let mut cold = BTreeMap::new();
-    for (key, _, name) in titles {
+    for (name, id) in expected {
         let entry = lookup(&views, &plan, plan.root.clone(), name).await;
         assert_eq!(entry.name, name);
-        assert_eq!(item_directory_id(&entry), ids[key]);
+        assert_eq!(item_directory_id(&entry), id);
         cold.insert(name.to_owned(), entry);
     }
+    // Looking up by NFD spelling resolves the NFC canonical entry cleanly.
+    let nfd_hit = lookup(&views, &plan, plan.root.clone(), "pv 2026 Cafe\u{301}").await;
+    assert_eq!(nfd_hit, cold["pv 2026 Café"]);
     assert_eq!(entries(&views, &plan, plan.root.clone(), 1).await, cold);
     assert_eq!(entries(&views, &plan, plan.root.clone(), 128).await, cold);
     drop(views);
@@ -348,11 +361,11 @@ async fn long_compound_member_names_fixture() {
     for (metadata, expected) in [
         (
             "pv 2026".to_owned(),
-            format!("pv 2026 {}…", "🦋%2F".repeat(33)),
+            format!("pv 2026 {}🦋…", "🦋 ".repeat(46)),
         ),
         (
             "m".repeat(120),
-            format!("{}… {}🦋…", "m".repeat(93), "🦋%2F".repeat(20)),
+            format!("{}… {}🦋…", "m".repeat(93), "🦋 ".repeat(28)),
         ),
     ] {
         let (registry, definition) = member_view(vec![
@@ -463,38 +476,22 @@ async fn member_capacity_fixture(file_members: bool) {
         assert_eq!(member_item_id(&all[&name]), id);
         assert!(name.len() <= 251);
     }
-    library
+    let extra = library
         .apply("over-capacity".into(), None, vec![record("extra")])
         .await
-        .unwrap();
+        .unwrap()
+        .created_items["extra"]
+        .clone();
+    ids.push(extra);
+    ids.sort();
     let plan = views.open(&definition.identity).await.unwrap();
-    for name in [&title, &last_name] {
-        let error = boxed_fixture(|| {
-            views.lookup(ViewLookupRequest {
-                view: definition.identity.clone(),
-                directory: plan.root.clone(),
-                generation: plan.generation.clone(),
-                name: name.clone(),
-            })
-        })
-        .await
-        .unwrap_err();
-        assert_eq!(error.code, weft_core::ErrorCode::ResourceExhausted);
-    }
-    for limit in [1, 2, 128] {
-        let error = boxed_fixture(|| {
-            views.page(ViewPageRequest {
-                view: definition.identity.clone(),
-                directory: plan.root.clone(),
-                generation: Some(plan.generation.clone()),
-                after: String::new(),
-                limit,
-            })
-        })
-        .await
-        .unwrap_err();
-        assert_eq!(error.code, weft_core::ErrorCode::ResourceExhausted);
-    }
+    let name_129 = name_at(128);
+    assert!(name_129.len() <= 255);
+    let hit_129 = lookup(&views, &plan, plan.root.clone(), &name_129).await;
+    assert_eq!(member_item_id(&hit_129), ids.last().unwrap());
+    let all_129 = entries(&views, &plan, plan.root.clone(), 128).await;
+    assert_eq!(all_129.len(), 129);
+    assert_eq!(all_129[&name_129], hit_129);
     drop(views);
     drop(library);
     owner.close().await.unwrap();
@@ -850,6 +847,8 @@ async fn mixed_file_directory_fixture() {
         for index in 0..expected_directories.len() + 2 {
             let name = if index == 0 {
                 "Same.mp4".into()
+            } else if index < expected_directories.len() {
+                format!("Same.mp4 ({})", index + 1)
             } else {
                 format!("Same ({}).mp4", index + 1)
             };
@@ -1014,23 +1013,25 @@ async fn file_member_names_fixture() {
     );
     let mut duplicates = ["a", "b", "c"].map(|key| ids[key].clone());
     duplicates.sort();
-    let mut expected = ["clip.mp4", "clip (2).mp4", "clip (3).mp4"]
+    // Literal `clip (2).mp4` claims its spelling first, so the colliding
+    // `clip.mp4` siblings allocate `clip.mp4`, `clip (3).mp4`, `clip (4).mp4`.
+    let mut expected = ["clip.mp4", "clip (3).mp4", "clip (4).mp4"]
         .into_iter()
         .map(str::to_owned)
         .zip(duplicates)
         .collect::<BTreeMap<_, _>>();
     for (key, name) in [
-        ("literal", "clip %282%29.mp4"),
-        ("percent", "clip %25282%2529.mp4"),
-        ("escaped", "clip%7E%25.mp4"),
+        ("literal", "clip (2).mp4"),
+        ("percent", "clip %282%29.mp4"),
+        ("escaped", "clip~%.mp4"),
     ] {
         expected.insert(name.into(), ids[key].clone());
     }
-    let mut nfd_ids = [ids["nfd-a"].clone(), ids["nfd-b"].clone()];
-    nfd_ids.sort();
-    let prefix = format!("{}…", "e%CC%81".repeat(34));
-    expected.insert(format!("{prefix}.mp4"), nfd_ids[0].clone());
-    expected.insert(format!("{prefix} (2).mp4"), nfd_ids[1].clone());
+    // 100 NFD `e\u{301}` sequences normalize to 100 NFC `é` (200B), easily fitting
+    // within the 245B NFC budget with zero `%CC%81` explosion or truncation.
+    let nfc_prefix = "é".repeat(100);
+    expected.insert(format!("{nfc_prefix}a.mp4"), ids["nfd-a"].clone());
+    expected.insert(format!("{nfc_prefix}b.mp4"), ids["nfd-b"].clone());
 
     let views = Views::new(&library, registry.clone(), vec![definition.clone()]).unwrap();
     let plan = views.open(&definition.identity).await.unwrap();
@@ -1055,7 +1056,7 @@ async fn file_member_names_fixture() {
     for limit in [1, 2, 128] {
         assert_eq!(entries(&views, &plan, plan.root.clone(), limit).await, cold);
     }
-    for name in ["clip.mp4 (2)", "clip (02).mp4", "clip (4).mp4"] {
+    for name in ["clip.mp4 (2)", "clip (02).mp4", "clip (5).mp4"] {
         assert!(
             boxed_fixture(|| views.lookup(ViewLookupRequest {
                 view: definition.identity.clone(),
@@ -1069,8 +1070,8 @@ async fn file_member_names_fixture() {
             .is_none()
         );
     }
-    // A complete directory with one File does not make the two-digit
-    // publication spelling invertible. Both operations must keep the error.
+    // An undated file rendered with `[Publication]` omits the missing date and
+    // falls back cleanly to `unknown-file`.
     let (r, d) = file_member_view(
         ItemPredicate::Ids {
             ids: vec![ids["a"].clone()],
@@ -1079,31 +1080,31 @@ async fn file_member_names_fixture() {
     );
     let one = Views::new(&library, r, vec![d.clone()]).unwrap();
     let p = one.open(&d.identity).await.unwrap();
-    assert_eq!(
-        boxed_fixture(|| one.page(ViewPageRequest {
+    let pub_page = boxed_fixture(|| {
+        one.page(ViewPageRequest {
             view: d.identity.clone(),
             directory: p.root.clone(),
             generation: Some(p.generation.clone()),
             after: String::new(),
             limit: 1,
-        }))
-        .await
-        .unwrap_err()
-        .code,
-        weft_core::ErrorCode::ResourceExhausted
-    );
-    assert_eq!(
-        boxed_fixture(|| one.lookup(ViewLookupRequest {
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(pub_page.entries.len(), 1);
+    assert_eq!(pub_page.entries[0].name, "unknown-file");
+    let pub_hit = boxed_fixture(|| {
+        one.lookup(ViewLookupRequest {
             view: d.identity,
             directory: p.root,
             generation: p.generation,
-            name: "unknown-date".into(),
-        }))
-        .await
-        .unwrap_err()
-        .code,
-        weft_core::ErrorCode::ResourceExhausted
-    );
+            name: "unknown-file".into(),
+        })
+    })
+    .await
+    .unwrap()
+    .entry;
+    assert_eq!(pub_hit.as_ref(), Some(&pub_page.entries[0]));
     drop(one);
     drop(views);
     drop(library);
@@ -1220,18 +1221,23 @@ async fn scalar_capacity_fixture() {
     };
     let views = Views::new(&library, registry, vec![definition.clone()]).unwrap();
     let plan = views.open(&definition.identity).await.unwrap();
-    let error = boxed_fixture(|| {
+    let result = boxed_fixture(|| {
         views.page(ViewPageRequest {
-            view: definition.identity,
-            directory: plan.root,
-            generation: Some(plan.generation),
+            view: definition.identity.clone(),
+            directory: plan.root.clone(),
+            generation: Some(plan.generation.clone()),
             after: String::new(),
             limit: 1,
         })
     })
     .await
-    .unwrap_err();
-    assert_eq!(error.code, weft_core::ErrorCode::ResourceExhausted);
+    .unwrap();
+    assert_eq!(result.entries.len(), 1);
+    let truncated = format!("{}…", "s".repeat(242));
+    assert_eq!(result.entries[0].name, truncated);
+    assert_eq!(result.entries[0].name.len(), 245);
+    let hit = lookup(&views, &plan, plan.root.clone(), &truncated).await;
+    assert_eq!(hit, result.entries[0]);
     drop(views);
     drop(library);
     owner.close().await.unwrap();

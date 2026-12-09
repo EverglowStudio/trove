@@ -1,5 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+#[path = "views/clean_nfc_and_rated.rs"]
+mod clean_nfc_and_rated;
 #[path = "views/complete_page.rs"]
 mod complete_page;
 #[path = "views/composite.rs"]
@@ -206,10 +208,7 @@ fn names_preserve_source_local_precision_and_work_leaf_policy() {
         publication_name(Some(&publication("2023-11-26T12:00:00"))),
         "23-11-26 12:00"
     );
-    assert_eq!(
-        publication_name(Some(&publication("invalid"))),
-        "unknown-date"
-    );
+    assert_eq!(publication_name(Some(&publication("invalid"))), "");
     let mut facts = NameFacts {
         page_ordinal: Some(1),
         role: Some(MediaRole::Primary),
@@ -2077,7 +2076,7 @@ async fn creator_batches_fixture() {
             .as_deref(),
         Some("Beta")
     );
-    let error = boxed_fixture(|| {
+    let page = boxed_fixture(|| {
         views.page(ViewPageRequest {
             view: definition.identity.clone(),
             directory: plan.root.clone(),
@@ -2087,19 +2086,24 @@ async fn creator_batches_fixture() {
         })
     })
     .await
-    .unwrap_err();
-    assert_eq!(error.code, weft_core::ErrorCode::ResourceExhausted);
-    let error = boxed_fixture(|| {
-        views.lookup(ViewLookupRequest {
-            view: definition.identity.clone(),
-            directory: plan.root.clone(),
-            generation: plan.generation.clone(),
-            name: directory_component(&long).unwrap(),
+    .unwrap();
+    assert_eq!(page.entries.len(), 3);
+    for entry in &page.entries {
+        assert!(entry.name.len() <= 245);
+        assert!(!entry.name.contains('%'));
+        let found = boxed_fixture(|| {
+            views.lookup(ViewLookupRequest {
+                view: definition.identity.clone(),
+                directory: plan.root.clone(),
+                generation: plan.generation.clone(),
+                name: entry.name.clone(),
+            })
         })
-    })
-    .await
-    .unwrap_err();
-    assert_eq!(error.code, weft_core::ErrorCode::ResourceExhausted);
+        .await
+        .unwrap()
+        .entry;
+        assert_eq!(found.as_ref(), Some(entry));
+    }
     drop(views);
     drop(library);
     owner.close().await.unwrap();

@@ -29,6 +29,7 @@ pub const DATE_DISAMBIGUATION_RESERVE_BYTES: usize =
 pub const DATE_SCOPE_MAX_BYTES: usize = 48;
 
 const RESERVED_PREFIX: &str = ".weft-publish-";
+const CLEAN_METADATA_MAX_BYTES: usize = 96;
 
 /// Identify the import day partition of an Artifact from its retained properties.
 /// Prefers `LatestImport` (instant then civil day), falling back to `FirstImport`,
@@ -364,6 +365,10 @@ pub(crate) fn split_ascii_extension(value: &str) -> Option<(&str, &str)> {
 }
 
 fn finalize_date_component(value: String) -> Result<String, ConnectError> {
+    finalize_clean_component(value, "untitled")
+}
+
+fn finalize_clean_component(value: String, fallback: &'static str) -> Result<String, ConnectError> {
     let mut name = if is_nfc(&value) {
         value
     } else {
@@ -372,14 +377,220 @@ fn finalize_date_component(value: String) -> Result<String, ConnectError> {
     if name.starts_with(RESERVED_PREFIX) {
         name.replace_range(..1, "_");
     }
-    if name.is_empty()
-        || name.len() > DATE_LEAF_BUDGET_BYTES
-        || matches!(name.as_str(), "." | "..")
-        || name.contains(['/', '\0'])
-    {
-        return Err(super::plan::invalid("invalid rendered date view component"));
+    if name.is_empty() || matches!(name.as_str(), "." | "..") {
+        name = fallback.to_owned();
+    }
+    if name.len() > DATE_LEAF_BUDGET_BYTES || name.contains(['/', '\0']) || !is_nfc(&name) {
+        return Err(super::plan::invalid("invalid rendered view component"));
     }
     Ok(name)
+}
+
+fn sanitize_separator(separator: &str) -> String {
+    let nfc: String = if is_nfc(separator) {
+        separator.to_owned()
+    } else {
+        separator.nfc().collect()
+    };
+    nfc.chars()
+        .map(|ch| {
+            if ch == '/' || ch == '\\' || ch == '\0' || ch.is_control() || ch == '\u{FEFF}' {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+/// Render a clean NFC UTF-8 directory component strictly within
+/// `DATE_LEAF_BUDGET_BYTES` (245 bytes), keeping human punctuation `( ) % ~ …`
+/// readable and sanitizing only filesystem-unsafe/control characters.
+pub(crate) fn clean_directory_component(raw: &str) -> Result<String, ConnectError> {
+    let cleaned = sanitize_segment(raw);
+    let candidate = if cleaned.is_empty() {
+        "untitled"
+    } else {
+        cleaned.as_str()
+    };
+    let truncated = soft_truncate_utf8(candidate, DATE_LEAF_BUDGET_BYTES);
+    finalize_clean_component(truncated, "untitled")
+}
+
+/// Render a clean NFC UTF-8 file component strictly within
+/// `DATE_LEAF_BUDGET_BYTES` (245 bytes), preserving ASCII file extensions FIRST
+/// when truncating and keeping human punctuation `( ) % ~ …` readable.
+pub(crate) fn clean_file_component(raw: &str) -> Result<String, ConnectError> {
+    let cleaned = sanitize_segment(raw);
+    if cleaned.is_empty() {
+        return Ok("unknown-file".into());
+    }
+    let rendered = if cleaned.len() <= DATE_LEAF_BUDGET_BYTES {
+        cleaned
+    } else if let Some((stem, ext)) = split_ascii_extension(&cleaned) {
+        let ext_suffix = format!(".{ext}");
+        let stem_budget = DATE_LEAF_BUDGET_BYTES.saturating_sub(ext_suffix.len());
+        let trunc = soft_truncate_utf8(stem, stem_budget);
+        if trunc.is_empty() {
+            format!("unknown-file{ext_suffix}")
+        } else {
+            format!("{trunc}{ext_suffix}")
+        }
+    } else {
+        soft_truncate_utf8(&cleaned, DATE_LEAF_BUDGET_BYTES)
+    };
+    finalize_clean_component(rendered, "unknown-file")
+}
+
+/// Render a clean NFC UTF-8 directory template within `DATE_LEAF_BUDGET_BYTES`
+/// (245 bytes), bounding long prefix metadata so the terminal title remains
+/// readable.
+pub(crate) fn render_clean_directory_template(
+    template: &NameTemplate,
+    facts: &NameFacts,
+    providers: &[ProviderViewSpec],
+) -> Result<String, ConnectError> {
+    readable_names::validate_template(template)?;
+    if is_date_work_template(template) {
+        return render_date_work_folder(facts, providers);
+    }
+    let raw = template.render_with(facts, providers)?;
+    let cleaned = sanitize_segment(&raw);
+    if cleaned.len() <= DATE_LEAF_BUDGET_BYTES || template.tokens.len() <= 1 {
+        return clean_directory_component(&raw);
+    }
+
+    let prefix_tokens = &template.tokens[..template.tokens.len() - 1];
+    let raw_meta = NameTemplate {
+        tokens: prefix_tokens.to_vec(),
+        separator: template.separator.clone(),
+    }
+    .render_with(facts, providers)?;
+    let meta = sanitize_segment(&raw_meta);
+    if meta.is_empty() {
+        return clean_directory_component(&raw);
+    }
+    let meta = soft_truncate_utf8(&meta, CLEAN_METADATA_MAX_BYTES);
+    let sep = sanitize_separator(&template.separator);
+    let title_raw = if facts.title.is_empty() {
+        "untitled"
+    } else {
+        &facts.title
+    };
+    let title_cleaned = sanitize_segment(title_raw);
+    let title_src = if title_cleaned.is_empty() {
+        "untitled"
+    } else {
+        title_cleaned.as_str()
+    };
+    let rendered = if let Some(title_budget) =
+        DATE_LEAF_BUDGET_BYTES.checked_sub(meta.len() + sep.len())
+        && title_budget >= readable_names::ELLIPSIS.len_utf8()
+    {
+        let title = soft_truncate_utf8(title_src, title_budget);
+        if title.is_empty() {
+            meta
+        } else {
+            format!("{meta}{sep}{title}")
+        }
+    } else {
+        return clean_directory_component(&raw);
+    };
+    let rendered = if is_nfc(&rendered) {
+        rendered
+    } else {
+        rendered.nfc().collect()
+    };
+    if rendered.len() > DATE_LEAF_BUDGET_BYTES {
+        return clean_directory_component(&raw);
+    }
+    finalize_clean_component(rendered, "untitled")
+}
+
+/// Render a clean NFC UTF-8 file template within `DATE_LEAF_BUDGET_BYTES`
+/// (245 bytes), preserving populated multi-token prefixes and the terminal file
+/// extension when truncating.
+pub(crate) fn render_clean_file_template(
+    template: &NameTemplate,
+    facts: &NameFacts,
+    providers: &[ProviderViewSpec],
+) -> Result<String, ConnectError> {
+    if is_date_flat_template(template) {
+        return render_date_flat(facts, providers);
+    }
+    let raw = template.render_with(facts, providers)?;
+    let cleaned = sanitize_segment(&raw);
+    if cleaned.len() <= DATE_LEAF_BUDGET_BYTES || template.tokens.len() <= 1 {
+        return clean_file_component(&raw);
+    }
+
+    let mut parts = Vec::new();
+    for token in &template.tokens {
+        let value = NameTemplate {
+            tokens: vec![token.clone()],
+            separator: String::new(),
+        }
+        .render_with(facts, providers)?;
+        let part = sanitize_segment(&value);
+        if !part.is_empty() {
+            parts.push(part);
+        }
+    }
+    if parts.len() <= 1 {
+        return clean_file_component(&raw);
+    }
+    let sep = sanitize_separator(&template.separator);
+    let Some(budget) = DATE_LEAF_BUDGET_BYTES.checked_sub(sep.len() * (parts.len() - 1)) else {
+        return clean_file_component(&raw);
+    };
+    let mut limits = vec![0usize; parts.len()];
+    for _ in 0..budget {
+        let Some(index) = (0..parts.len())
+            .filter(|&index| limits[index] < parts[index].len())
+            .min_by_key(|&index| limits[index])
+        else {
+            break;
+        };
+        limits[index] += 1;
+    }
+
+    let mut rendered_parts = Vec::with_capacity(parts.len());
+    for (index, part) in parts.iter().enumerate() {
+        let limit = limits[index];
+        if part.len() <= limit {
+            rendered_parts.push(part.clone());
+            continue;
+        }
+        if index + 1 == parts.len()
+            && let Some((stem, ext)) = split_ascii_extension(part)
+        {
+            let ext_suffix = format!(".{ext}");
+            let Some(stem_budget) = limit.checked_sub(ext_suffix.len()) else {
+                return clean_file_component(&raw);
+            };
+            let trunc = soft_truncate_utf8(stem, stem_budget);
+            if trunc.is_empty() {
+                return clean_file_component(&raw);
+            }
+            rendered_parts.push(format!("{trunc}{ext_suffix}"));
+        } else {
+            let trunc = soft_truncate_utf8(part, limit);
+            if trunc.is_empty() {
+                return clean_file_component(&raw);
+            }
+            rendered_parts.push(trunc);
+        }
+    }
+    let combined = rendered_parts.join(&sep);
+    let combined = if is_nfc(&combined) {
+        combined
+    } else {
+        combined.nfc().collect()
+    };
+    if combined.len() > DATE_LEAF_BUDGET_BYTES {
+        return clean_file_component(&raw);
+    }
+    finalize_clean_component(combined, "unknown-file")
 }
 
 /// Normalize to NFC, replace filesystem-unsafe and control characters with spaces,
@@ -730,5 +941,40 @@ mod tests {
             render_date_flat(&facts, &[]).unwrap(),
             "lc. [26-03-14 09.05] Sample Clip.mp4"
         );
+    }
+
+    #[test]
+    fn clean_nfc_components_preserve_human_punctuation_normalize_nfd_and_sanitize_unsafe() {
+        // NFD Japanese dakuten + human punctuation must stay readable NFC without percent-encoding.
+        let nfd_jp = format!("{} (2007).png", "か\u{3099}".repeat(30));
+        let rendered_file = clean_file_component(&nfd_jp).unwrap();
+        assert_eq!(rendered_file, format!("{} (2007).png", "が".repeat(30)));
+        assert!(is_nfc(&rendered_file));
+        assert!(!rendered_file.contains('%'));
+
+        for (raw, expected) in [
+            ("Artist / Group", "Artist Group"),
+            ("foo/bar", "foo bar"),
+            ("Stash /", "Stash"),
+            ("Cafe\u{301} (2) 100%~…", "Café (2) 100%~…"),
+            (".weft-publish-draft", "_weft-publish-draft"),
+            (".", "untitled"),
+            ("..", "untitled"),
+            ("///", "untitled"),
+            ("a\0b\nc", "a b c"),
+        ] {
+            let dir = clean_directory_component(raw).unwrap();
+            assert_eq!(dir, expected, "dir for {raw:?}");
+            assert!(is_nfc(&dir));
+            assert!(dir.len() <= DATE_LEAF_BUDGET_BYTES);
+        }
+
+        // Long file names reserve the ASCII extension first within 245B NFC.
+        let long_nfd_file = format!("{}.mp4", "e\u{301}".repeat(150));
+        let rendered = clean_file_component(&long_nfd_file).unwrap();
+        assert!(rendered.len() <= DATE_LEAF_BUDGET_BYTES);
+        assert!(is_nfc(&rendered));
+        assert!(rendered.ends_with("….mp4"));
+        assert!(!rendered.contains('%'));
     }
 }

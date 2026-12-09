@@ -203,7 +203,7 @@ impl ViewPlan {
             if let Some(provider_id) = provider
                 && let Some(branch) = provider_branches.iter().find(|b| b.id == provider_id)
             {
-                let label = readable_names::component(&branch.label).ok()?;
+                let label = date_layout::clean_directory_component(&branch.label).ok()?;
                 let key = plan::child_key(
                     &reg_parent,
                     &registered_arm.next,
@@ -226,7 +226,7 @@ impl ViewPlan {
                         GroupValue::Scalar {
                             value: crate::library::ItemScalar::String(id.to_owned()),
                         },
-                        readable_names::component(id).ok()?,
+                        date_layout::clean_directory_component(id).ok()?,
                     ),
                     None => (GroupValue::Missing, "unknown".to_owned()),
                 };
@@ -551,11 +551,22 @@ impl<'a, R: ViewRead> Views<'a, R> {
         generation: &ViewGeneration,
         budget: MaterializeBudget,
     ) -> Result<MaterializedDirectory, ConnectError> {
-        let plan = self.open(view).await?;
+        Box::pin(self.materialize_directory_bounded_inner(view, directory, generation, budget))
+            .await
+    }
+
+    async fn materialize_directory_bounded_inner(
+        &self,
+        view: &ViewRef,
+        directory: &DirectoryKey,
+        generation: &ViewGeneration,
+        budget: MaterializeBudget,
+    ) -> Result<MaterializedDirectory, ConnectError> {
+        let plan = Box::pin(self.open(view)).await?;
         if generation != &plan.generation {
             return Err(plan::stale());
         }
-        let (node, selection) = self.resolve_layout(&plan, directory).await?;
+        let (node, selection) = Box::pin(self.resolve_layout(&plan, directory)).await?;
         let mode = if matches!(
             &node.operation,
             Operation::Group {
@@ -564,12 +575,12 @@ impl<'a, R: ViewRead> Views<'a, R> {
             }
         ) {
             materialize::NamingMode::Calendar
-        } else if date_names::enabled(&plan) {
+        } else if date_names::clean_nfc_enabled(&plan) {
             materialize::NamingMode::DateNames
         } else {
             materialize::NamingMode::ReadableNames
         };
-        let mut builder = materialize::DirectoryMaterializer::new(mode, budget);
+        let mut builder = Box::new(materialize::DirectoryMaterializer::new(mode, budget));
         let mut after = String::new();
         loop {
             let (page, through, has_more) = self
@@ -624,8 +635,12 @@ impl<'a, R: ViewRead> Views<'a, R> {
     }
 
     pub async fn page(&self, request: ViewPageRequest) -> Result<ViewPage, ConnectError> {
+        Box::pin(self.page_inner(request)).await
+    }
+
+    async fn page_inner(&self, request: ViewPageRequest) -> Result<ViewPage, ConnectError> {
         plan::page_limit(&request.after, request.limit)?;
-        let plan = self.open(&request.view).await?;
+        let plan = Box::pin(self.open(&request.view)).await?;
         if request
             .generation
             .as_ref()
@@ -633,7 +648,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
         {
             return Err(plan::stale());
         }
-        let (node, selection) = self.resolve_layout(&plan, &request.directory).await?;
+        let (node, selection) = Box::pin(self.resolve_layout(&plan, &request.directory)).await?;
         let backend = decode_cursor(&request.after, &plan, &request.directory, &node.id)?;
         // These operations contain the generic reader's complete query futures.
         // Keep them out of the public page/lookup state machines, including
@@ -661,9 +676,9 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 ..
             }
         );
-        let entries = if date_names::enabled(&plan) {
+        let entries = if date_names::clean_nfc_enabled(&plan) {
             if !calendar && !executed.is_empty() {
-                self.date_page_resolve(
+                Box::pin(self.date_page_resolve(
                     DirectoryRead {
                         plan: &plan,
                         directory: &request.directory,
@@ -672,7 +687,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     &selection,
                     &mut executed,
                     complete,
-                )
+                ))
                 .await?;
             }
             executed.into_iter().map(|item| item.entry).collect()
@@ -774,16 +789,23 @@ impl<'a, R: ViewRead> Views<'a, R> {
         })
     }
 
-    pub async fn lookup(&self, mut request: ViewLookupRequest) -> Result<ViewLookup, ConnectError> {
+    pub async fn lookup(&self, request: ViewLookupRequest) -> Result<ViewLookup, ConnectError> {
+        Box::pin(self.lookup_inner(request)).await
+    }
+
+    async fn lookup_inner(
+        &self,
+        mut request: ViewLookupRequest,
+    ) -> Result<ViewLookup, ConnectError> {
         if request.name.is_empty() || request.name.len() > 255 || request.name.contains(['/', '\0'])
         {
             return Err(plan::invalid("invalid lookup component"));
         }
-        let plan = self.open(&request.view).await?;
+        let plan = Box::pin(self.open(&request.view)).await?;
         if request.generation != plan.generation {
             return Err(plan::stale());
         }
-        let (mut node, selection) = self.resolve(&plan, &request.directory).await?;
+        let (mut node, selection) = Box::pin(self.resolve(&plan, &request.directory)).await?;
         while let Operation::Adaptive {
             threshold,
             count_unit,
@@ -794,14 +816,14 @@ impl<'a, R: ViewRead> Views<'a, R> {
             if *count_unit != plan.matching.result_unit {
                 return Err(plan::invalid("adaptive unit mismatch"));
             }
-            let count = self.reader.count(selection.clone(), *threshold).await?;
+            let count = Box::pin(self.reader.count(selection.clone(), *threshold)).await?;
             node = if plan::split_group(count.value, *threshold) {
                 split
             } else {
                 flat
             };
         }
-        let entry = if date_names::enabled(&plan) {
+        let entry = if date_names::clean_nfc_enabled(&plan) {
             date_names::normalize(&mut request.name);
             if request.name.is_empty()
                 || request.name.len() > 255
@@ -1187,7 +1209,14 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 plan.definition.providers.clone(),
             )
             .await?;
-        let entries = location_entries(rows, directory, node, name, &plan.definition.providers)?;
+        let entries = location_entries(
+            rows,
+            directory,
+            node,
+            name,
+            &plan.definition.providers,
+            false,
+        )?;
         number_entries(entries, base)
     }
 
@@ -1249,6 +1278,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
             name,
             position,
             &plan.definition.providers,
+            false,
         )? {
             let identity = serde_json::to_string(&entry.identity)
                 .map_err(|_| plan::invalid("entry identity encoding"))?;
@@ -1300,6 +1330,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     name,
                     Some(position),
                     &plan.definition.providers,
+                    false,
                 )? {
                     let identity = serde_json::to_string(&entry.identity)
                         .map_err(|_| plan::invalid("entry identity encoding"))?;
@@ -1388,7 +1419,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     ))
                     .await?;
                     (
-                        occurrence_entries(page.entries, name, &plan.definition.providers)?,
+                        occurrence_entries(page.entries, name, &plan.definition.providers, false)?,
                         page.has_more,
                     )
                 }
@@ -1429,6 +1460,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
             rows.iter().map(|row| row.item.id.clone()).collect(),
         ))
         .await?;
+        let clean_nfc = date_names::clean_nfc_enabled(plan);
         let mut entries = Vec::with_capacity(rows.len());
         for row in rows {
             let mut naming = facts.remove(&row.item.id).ok_or_else(plan::stale)?;
@@ -1440,10 +1472,26 @@ impl<'a, R: ViewRead> Views<'a, R> {
             naming.file_hash = row.item.file.as_ref().map(|file| file.hash.clone());
             let rendered = match open {
                 MemberOpen::Directory { .. } => {
-                    readable_names::render_with(name, &naming, &plan.definition.providers)?
+                    if clean_nfc {
+                        date_layout::render_clean_directory_template(
+                            name,
+                            &naming,
+                            &plan.definition.providers,
+                        )?
+                    } else {
+                        readable_names::render_with(name, &naming, &plan.definition.providers)?
+                    }
                 }
                 MemberOpen::File => {
-                    file_names::render_with(name, &naming, &plan.definition.providers)?
+                    if clean_nfc {
+                        date_layout::render_clean_file_template(
+                            name,
+                            &naming,
+                            &plan.definition.providers,
+                        )?
+                    } else {
+                        file_names::render_with(name, &naming, &plan.definition.providers)?
+                    }
                 }
             };
             let (identity, target) = match open {
@@ -1585,6 +1633,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
         } else {
             BTreeMap::new()
         };
+        let clean_nfc = date_names::clean_nfc_enabled(plan);
         rows.into_iter()
             .map(|row| {
                 let (label, mtime_ns, escaped) = match (key, &row.key) {
@@ -1595,15 +1644,35 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         let mut naming = facts.remove(id).ok_or_else(plan::stale)?;
                         let mtime = work_mtimes.get(id).copied().flatten();
                         naming.title = row.title;
-                        let rendered =
-                            readable_names::render_with(name, &naming, &plan.definition.providers)?;
-                        (rendered, mtime, !date_layout::is_date_work_template(name))
+                        if clean_nfc {
+                            let rendered = date_layout::render_clean_directory_template(
+                                name,
+                                &naming,
+                                &plan.definition.providers,
+                            )?;
+                            (rendered, mtime, false)
+                        } else {
+                            let rendered = readable_names::render_with(
+                                name,
+                                &naming,
+                                &plan.definition.providers,
+                            )?;
+                            (rendered, mtime, !date_layout::is_date_work_template(name))
+                        }
                     }
                     _ => {
                         let mtime = serde_json::to_string(&row.key)
                             .ok()
                             .and_then(|id| group_mtimes.get(&id).copied());
-                        (group_name(&row)?, mtime, true)
+                        if clean_nfc {
+                            (
+                                date_layout::clean_directory_component(&row.title)?,
+                                mtime,
+                                false,
+                            )
+                        } else {
+                            (group_name(&row)?, mtime, true)
+                        }
                     }
                 };
                 Ok(ExecutedEntry::plain(
@@ -1753,7 +1822,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 },
                 &branch.next,
             );
-            let (_, branch_selection) = self.resolve(plan, &child).await?;
+            let (_, branch_selection) = Box::pin(self.resolve(plan, &child)).await?;
             let (page, through, more) = self
                 .execute_entries(
                     plan,
@@ -1793,302 +1862,52 @@ impl<'a, R: ViewRead> Views<'a, R> {
         after: String,
         limit: u32,
     ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
+        let context = DirectoryRead {
+            plan,
+            directory,
+            node,
+        };
         match &node.operation {
             Operation::Branch { branches, .. } => {
-                let start = if after.is_empty() {
-                    0
-                } else {
-                    branches
-                        .iter()
-                        .position(|b| b.id == after)
-                        .ok_or_else(|| plan::invalid("invalid branch cursor"))?
-                        + 1
-                };
-                // Fixed configured branches are not dynamic SQL groups and do not
-                // run an N+1 existence/count query merely to render a directory.
-                let inherited_mtime = inherited_calendar_mtime(directory);
-                let selected = branches
-                    .iter()
-                    .skip(start)
-                    .take(limit as usize)
-                    .collect::<Vec<_>>();
-                let entries = selected
-                    .iter()
-                    .map(|branch| {
-                        Ok(ExecutedEntry::plain(
-                            directory_entry_with_mtime(
-                                plan::child_key(
-                                    directory,
-                                    node,
-                                    GroupValue::Branch {
-                                        id: branch.id.clone(),
-                                    },
-                                    &branch.next,
-                                ),
-                                readable_names::component(&branch.label)?,
-                                inherited_mtime,
-                            ),
-                            true,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, ConnectError>>()?;
-                let more = start + selected.len() < branches.len();
-                Ok((
-                    entries,
-                    selected.last().map_or(String::new(), |b| b.id.clone()),
-                    more,
-                ))
+                Self::node_page_branch(context, branches, &after, limit)
             }
             Operation::Group {
                 key,
                 direction,
                 next,
             } => {
-                let parent = directory.groups.iter().rev().find_map(|g| match g.value {
-                    GroupValue::Date { key } => Some(key),
-                    _ => None,
-                });
-                let page = self
-                    .reader
-                    .groups(
-                        selection.clone(),
-                        key.clone(),
-                        parent,
-                        *direction,
-                        after,
-                        limit,
-                    )
-                    .await?;
-                let entries = Box::pin(self.group_entries(
-                    DirectoryRead {
-                        plan,
-                        directory,
-                        node,
-                    },
-                    &selection,
-                    key,
-                    next,
-                    page.entries,
-                    true,
-                ))
-                .await?;
-                Ok((entries, page.through, page.has_more))
+                Box::pin(
+                    self.node_page_group(context, selection, key, *direction, next, after, limit),
+                )
+                .await
             }
             Operation::OptionalLevel { key, next } => {
-                // Two disjoint SQL streams, in declared directory-first order.
-                // Group keys and the missing-group members each finish their
-                // grouping/order before LIMIT; nothing is regrouped or sorted here.
-                let mut cursor: OptionalCursor = if after.is_empty() {
-                    OptionalCursor::default()
-                } else {
-                    serde_json::from_str(&after)
-                        .map_err(|_| plan::invalid("invalid optional-level cursor"))?
-                };
-                let mut entries = Vec::new();
-                if !cursor.members {
-                    let mut known = selection.clone();
-                    let missing_only =
-                        read::group_predicate(&weft_core::items::ItemGroupConstraint {
-                            selector: read::selector(key)?,
-                            key: weft_core::items::ItemGroupKey::Missing,
-                        })?;
-                    // NOT(missing) is conjoined with the original selection.
-                    known.narrow_units(ItemPredicate::Not {
-                        predicate: Box::new(missing_only),
-                    });
-                    let page = self
-                        .reader
-                        .groups(
-                            known.clone(),
-                            key.clone(),
-                            None,
-                            crate::library::ItemSortDirection::Asc,
-                            cursor.after,
-                            limit,
-                        )
-                        .await?;
-                    entries = Box::pin(self.group_entries(
-                        DirectoryRead {
-                            plan,
-                            directory,
-                            node,
-                        },
-                        &known,
-                        key,
-                        next,
-                        page.entries,
-                        true,
-                    ))
-                    .await?;
-                    if page.has_more {
-                        return Ok((
-                            entries,
-                            serde_json::to_string(&OptionalCursor {
-                                members: false,
-                                after: page.through,
-                            })
-                            .map_err(|_| plan::invalid("cursor encoding"))?,
-                            true,
-                        ));
-                    }
-                    cursor = OptionalCursor {
-                        members: true,
-                        after: String::new(),
-                    };
-                    if entries.len() == limit as usize {
-                        return Ok((
-                            entries,
-                            serde_json::to_string(&cursor)
-                                .map_err(|_| plan::invalid("cursor encoding"))?,
-                            true,
-                        ));
-                    }
-                }
-                let mut missing = selection;
-                narrow(&mut missing, key, &GroupValue::Missing)?;
-                let virtual_parent = plan::child_key(directory, node, GroupValue::Missing, next);
-                let (members, through, has_more) = self
-                    .execute_entries(
-                        plan,
-                        &virtual_parent,
-                        next,
-                        missing,
-                        cursor.after,
-                        limit - entries.len() as u32,
-                    )
-                    .await?;
-                entries.extend(members);
-                Ok((
-                    entries,
-                    serde_json::to_string(&OptionalCursor {
-                        members: true,
-                        after: through,
-                    })
-                    .map_err(|_| plan::invalid("cursor encoding"))?,
-                    has_more,
-                ))
+                Box::pin(self.node_page_optional_level(context, selection, key, next, after, limit))
+                    .await
             }
             Operation::Members { name, open } => {
-                let page = self
-                    .reader
-                    .members(
-                        selection.clone(),
-                        plan.definition.order.clone(),
-                        after,
-                        limit,
-                    )
-                    .await?;
-                let entries = self
-                    .member_entries(
-                        DirectoryRead {
-                            plan,
-                            directory,
-                            node,
-                        },
-                        &selection,
-                        name,
-                        open,
-                        page.entries,
-                    )
-                    .await?;
-                let escaped = !date_layout::is_date_work_template(name)
-                    && !date_layout::is_date_flat_template(name);
-                Ok((
-                    entries
-                        .into_iter()
-                        .map(|entry| ExecutedEntry::plain(entry, escaped))
-                        .collect(),
-                    page.through,
-                    page.has_more,
-                ))
+                Box::pin(self.node_page_members(context, selection, name, open, after, limit)).await
             }
             Operation::ExpandWork { policy, name } => {
-                if plan.matching.result_unit != ResultUnit::Work {
-                    return Err(plan::invalid("ExpandWork requires a Work selection"));
-                }
-                let page = self
-                    .reader
-                    .representations(selection.clone(), policy.clone(), None, after, limit)
-                    .await?;
-                let entries = self
-                    .hydrate_representation_entries(plan, &selection, page.entries, name)
-                    .await?;
-                Ok((entries, page.through, page.has_more))
+                Box::pin(self.node_page_expand_work(context, selection, policy, name, after, limit))
+                    .await
             }
             Operation::Representations { policy, name } => {
-                let page = self
-                    .reader
-                    .bindings(selection.clone(), policy.clone(), None, after, limit)
-                    .await?;
-                let entries = self
-                    .hydrate_representation_entries(plan, &selection, page.entries, name)
-                    .await?;
-                Ok((entries, page.through, page.has_more))
+                Box::pin(
+                    self.node_page_representations(context, selection, policy, name, after, limit),
+                )
+                .await
             }
             Operation::Occurrences { name } => {
-                let page = self
-                    .reader
-                    .occurrences(selection, plan.definition.order.clone(), None, after, limit)
-                    .await?;
-                Ok((
-                    occurrence_entries(page.entries, name, &plan.definition.providers)?
-                        .into_iter()
-                        .map(|entry| ExecutedEntry::plain(entry, true))
-                        .collect(),
-                    page.through,
-                    page.has_more,
-                ))
+                Box::pin(self.node_page_occurrences(context, selection, name, after, limit)).await
             }
             Operation::PreserveSourceTree { source, name } => {
-                let position = source_position(directory, node);
-                let page = self
-                    .reader
-                    .source_tree(
-                        selection.clone(),
-                        source.clone(),
-                        position.clone(),
-                        None,
-                        after,
-                        limit,
-                    )
-                    .await?;
-                Ok((
-                    source_entries(
-                        page.entries,
-                        directory,
-                        node,
-                        source,
-                        name,
-                        position.as_ref(),
-                        &plan.definition.providers,
-                    )?
-                    .into_iter()
-                    .map(|entry| ExecutedEntry::plain(entry, true))
-                    .collect(),
-                    page.through,
-                    page.has_more,
-                ))
+                Box::pin(self.node_page_source_tree(context, selection, source, name, after, limit))
+                    .await
             }
             Operation::LocationTree { tree, name } => {
-                let components = location_components(directory, node);
-                let page = self
-                    .reader
-                    .location_children(selection.clone(), tree.clone(), components, after, limit)
-                    .await?;
-                Ok((
-                    location_entries(
-                        page.entries,
-                        directory,
-                        node,
-                        name,
-                        &plan.definition.providers,
-                    )?
-                    .into_iter()
-                    .map(|entry| ExecutedEntry::plain(entry, true))
-                    .collect(),
-                    page.through,
-                    page.has_more,
-                ))
+                Box::pin(self.node_page_location_tree(context, selection, tree, name, after, limit))
+                    .await
             }
             Operation::Adaptive {
                 threshold,
@@ -2096,19 +1915,431 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 flat,
                 split,
             } => {
-                if *count_unit != plan.matching.result_unit {
-                    return Err(plan::invalid("adaptive unit mismatch"));
-                }
-                let count = self.reader.count(selection.clone(), *threshold).await?;
-                let selected = if plan::split_group(count.value, *threshold) {
-                    split
-                } else {
-                    flat
-                };
-                self.execute_entries(plan, directory, selected, selection, after, limit)
-                    .await
+                Box::pin(self.node_page_adaptive(
+                    context,
+                    selection,
+                    *threshold,
+                    *count_unit,
+                    flat,
+                    split,
+                    after,
+                    limit,
+                ))
+                .await
             }
         }
+    }
+
+    fn node_page_branch(
+        context: DirectoryRead<'_>,
+        branches: &[Branch],
+        after: &str,
+        limit: u32,
+    ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
+        let DirectoryRead {
+            plan,
+            directory,
+            node,
+        } = context;
+        let start = if after.is_empty() {
+            0
+        } else {
+            branches
+                .iter()
+                .position(|b| b.id == after)
+                .ok_or_else(|| plan::invalid("invalid branch cursor"))?
+                + 1
+        };
+        // Fixed configured branches are not dynamic SQL groups and do not
+        // run an N+1 existence/count query merely to render a directory.
+        let inherited_mtime = inherited_calendar_mtime(directory);
+        let selected = branches
+            .iter()
+            .skip(start)
+            .take(limit as usize)
+            .collect::<Vec<_>>();
+        let clean_nfc = date_names::clean_nfc_enabled(plan);
+        let entries = selected
+            .iter()
+            .map(|branch| {
+                let label = if clean_nfc {
+                    date_layout::clean_directory_component(&branch.label)?
+                } else {
+                    readable_names::component(&branch.label)?
+                };
+                Ok(ExecutedEntry::plain(
+                    directory_entry_with_mtime(
+                        plan::child_key(
+                            directory,
+                            node,
+                            GroupValue::Branch {
+                                id: branch.id.clone(),
+                            },
+                            &branch.next,
+                        ),
+                        label,
+                        inherited_mtime,
+                    ),
+                    !clean_nfc,
+                ))
+            })
+            .collect::<Result<Vec<_>, ConnectError>>()?;
+        let more = start + selected.len() < branches.len();
+        Ok((
+            entries,
+            selected.last().map_or(String::new(), |b| b.id.clone()),
+            more,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn node_page_group(
+        &self,
+        context: DirectoryRead<'_>,
+        selection: Selection,
+        key: &Grouping,
+        direction: crate::library::ItemSortDirection,
+        next: &Node,
+        after: String,
+        limit: u32,
+    ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
+        let parent = context
+            .directory
+            .groups
+            .iter()
+            .rev()
+            .find_map(|g| match g.value {
+                GroupValue::Date { key } => Some(key),
+                _ => None,
+            });
+        let page = Box::pin(self.reader.groups(
+            selection.clone(),
+            key.clone(),
+            parent,
+            direction,
+            after,
+            limit,
+        ))
+        .await?;
+        let entries =
+            Box::pin(self.group_entries(context, &selection, key, next, page.entries, true))
+                .await?;
+        Ok((entries, page.through, page.has_more))
+    }
+
+    async fn node_page_optional_level(
+        &self,
+        context: DirectoryRead<'_>,
+        selection: Selection,
+        key: &Grouping,
+        next: &Node,
+        after: String,
+        limit: u32,
+    ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
+        let DirectoryRead {
+            plan,
+            directory,
+            node,
+        } = context;
+        // Two disjoint SQL streams, in declared directory-first order.
+        // Group keys and the missing-group members each finish their
+        // grouping/order before LIMIT; nothing is regrouped or sorted here.
+        let mut cursor: OptionalCursor = if after.is_empty() {
+            OptionalCursor::default()
+        } else {
+            serde_json::from_str(&after)
+                .map_err(|_| plan::invalid("invalid optional-level cursor"))?
+        };
+        let mut entries = Vec::new();
+        if !cursor.members {
+            let mut known = selection.clone();
+            let missing_only = read::group_predicate(&weft_core::items::ItemGroupConstraint {
+                selector: read::selector(key)?,
+                key: weft_core::items::ItemGroupKey::Missing,
+            })?;
+            // NOT(missing) is conjoined with the original selection.
+            known.narrow_units(ItemPredicate::Not {
+                predicate: Box::new(missing_only),
+            });
+            let page = Box::pin(self.reader.groups(
+                known.clone(),
+                key.clone(),
+                None,
+                crate::library::ItemSortDirection::Asc,
+                cursor.after,
+                limit,
+            ))
+            .await?;
+            entries = Box::pin(self.group_entries(context, &known, key, next, page.entries, true))
+                .await?;
+            if page.has_more {
+                return Ok((
+                    entries,
+                    serde_json::to_string(&OptionalCursor {
+                        members: false,
+                        after: page.through,
+                    })
+                    .map_err(|_| plan::invalid("cursor encoding"))?,
+                    true,
+                ));
+            }
+            cursor = OptionalCursor {
+                members: true,
+                after: String::new(),
+            };
+            if entries.len() == limit as usize {
+                return Ok((
+                    entries,
+                    serde_json::to_string(&cursor).map_err(|_| plan::invalid("cursor encoding"))?,
+                    true,
+                ));
+            }
+        }
+        let mut missing = selection;
+        narrow(&mut missing, key, &GroupValue::Missing)?;
+        let virtual_parent = plan::child_key(directory, node, GroupValue::Missing, next);
+        let (members, through, has_more) = self
+            .execute_entries(
+                plan,
+                &virtual_parent,
+                next,
+                missing,
+                cursor.after,
+                limit - entries.len() as u32,
+            )
+            .await?;
+        entries.extend(members);
+        Ok((
+            entries,
+            serde_json::to_string(&OptionalCursor {
+                members: true,
+                after: through,
+            })
+            .map_err(|_| plan::invalid("cursor encoding"))?,
+            has_more,
+        ))
+    }
+
+    async fn node_page_members(
+        &self,
+        context: DirectoryRead<'_>,
+        selection: Selection,
+        name: &names::NameTemplate,
+        open: &MemberOpen,
+        after: String,
+        limit: u32,
+    ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
+        let plan = context.plan;
+        let page = Box::pin(self.reader.members(
+            selection.clone(),
+            plan.definition.order.clone(),
+            after,
+            limit,
+        ))
+        .await?;
+        let entries =
+            Box::pin(self.member_entries(context, &selection, name, open, page.entries)).await?;
+        let escaped = !date_names::clean_nfc_enabled(plan)
+            && !date_layout::is_date_work_template(name)
+            && !date_layout::is_date_flat_template(name);
+        Ok((
+            entries
+                .into_iter()
+                .map(|entry| ExecutedEntry::plain(entry, escaped))
+                .collect(),
+            page.through,
+            page.has_more,
+        ))
+    }
+
+    async fn node_page_expand_work(
+        &self,
+        context: DirectoryRead<'_>,
+        selection: Selection,
+        policy: &RepresentationPolicy,
+        name: &names::NameTemplate,
+        after: String,
+        limit: u32,
+    ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
+        let plan = context.plan;
+        if plan.matching.result_unit != ResultUnit::Work {
+            return Err(plan::invalid("ExpandWork requires a Work selection"));
+        }
+        let page = Box::pin(self.reader.representations(
+            selection.clone(),
+            policy.clone(),
+            None,
+            after,
+            limit,
+        ))
+        .await?;
+        let entries =
+            Box::pin(self.hydrate_representation_entries(plan, &selection, page.entries, name))
+                .await?;
+        Ok((entries, page.through, page.has_more))
+    }
+
+    async fn node_page_representations(
+        &self,
+        context: DirectoryRead<'_>,
+        selection: Selection,
+        policy: &BindingPolicy,
+        name: &names::NameTemplate,
+        after: String,
+        limit: u32,
+    ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
+        let plan = context.plan;
+        let page =
+            Box::pin(
+                self.reader
+                    .bindings(selection.clone(), policy.clone(), None, after, limit),
+            )
+            .await?;
+        let entries =
+            Box::pin(self.hydrate_representation_entries(plan, &selection, page.entries, name))
+                .await?;
+        Ok((entries, page.through, page.has_more))
+    }
+
+    async fn node_page_occurrences(
+        &self,
+        context: DirectoryRead<'_>,
+        selection: Selection,
+        name: &names::NameTemplate,
+        after: String,
+        limit: u32,
+    ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
+        let plan = context.plan;
+        let page = Box::pin(self.reader.occurrences(
+            selection,
+            plan.definition.order.clone(),
+            None,
+            after,
+            limit,
+        ))
+        .await?;
+        let clean_nfc = date_names::clean_nfc_enabled(plan);
+        Ok((
+            occurrence_entries(page.entries, name, &plan.definition.providers, clean_nfc)?
+                .into_iter()
+                .map(|entry| ExecutedEntry::plain(entry, !clean_nfc))
+                .collect(),
+            page.through,
+            page.has_more,
+        ))
+    }
+
+    async fn node_page_source_tree(
+        &self,
+        context: DirectoryRead<'_>,
+        selection: Selection,
+        source: &SourceTree,
+        name: &names::NameTemplate,
+        after: String,
+        limit: u32,
+    ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
+        let DirectoryRead {
+            plan,
+            directory,
+            node,
+        } = context;
+        let position = source_position(directory, node);
+        let page = Box::pin(self.reader.source_tree(
+            selection.clone(),
+            source.clone(),
+            position.clone(),
+            None,
+            after,
+            limit,
+        ))
+        .await?;
+        let clean_nfc = date_names::clean_nfc_enabled(plan);
+        Ok((
+            source_entries(
+                page.entries,
+                directory,
+                node,
+                source,
+                name,
+                position.as_ref(),
+                &plan.definition.providers,
+                clean_nfc,
+            )?
+            .into_iter()
+            .map(|entry| ExecutedEntry::plain(entry, !clean_nfc))
+            .collect(),
+            page.through,
+            page.has_more,
+        ))
+    }
+
+    async fn node_page_location_tree(
+        &self,
+        context: DirectoryRead<'_>,
+        selection: Selection,
+        tree: &LocationTreeSpec,
+        name: &names::NameTemplate,
+        after: String,
+        limit: u32,
+    ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
+        let DirectoryRead {
+            plan,
+            directory,
+            node,
+        } = context;
+        let components = location_components(directory, node);
+        let page = Box::pin(self.reader.location_children(
+            selection.clone(),
+            tree.clone(),
+            components,
+            after,
+            limit,
+        ))
+        .await?;
+        let clean_nfc = date_names::clean_nfc_enabled(plan);
+        Ok((
+            location_entries(
+                page.entries,
+                directory,
+                node,
+                name,
+                &plan.definition.providers,
+                clean_nfc,
+            )?
+            .into_iter()
+            .map(|entry| ExecutedEntry::plain(entry, !clean_nfc))
+            .collect(),
+            page.through,
+            page.has_more,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn node_page_adaptive(
+        &self,
+        context: DirectoryRead<'_>,
+        selection: Selection,
+        threshold: u32,
+        count_unit: ResultUnit,
+        flat: &Node,
+        split: &Node,
+        after: String,
+        limit: u32,
+    ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
+        let DirectoryRead {
+            plan, directory, ..
+        } = context;
+        if count_unit != plan.matching.result_unit {
+            return Err(plan::invalid("adaptive unit mismatch"));
+        }
+        let count = Box::pin(self.reader.count(selection.clone(), threshold)).await?;
+        let selected = if plan::split_group(count.value, threshold) {
+            split
+        } else {
+            flat
+        };
+        self.execute_entries(plan, directory, selected, selection, after, limit)
+            .await
     }
 
     async fn resolve<'p>(
@@ -2245,7 +2476,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
 
 /// First matching branch wins, even when caller predicates overlap.
 fn uses_semantic_group_mtimes(plan: &ViewPlan) -> bool {
-    !date_names::enabled(plan)
+    !date_names::is_date_type(plan)
         && plan.definition.unit == DateUnitSelector::Identity
         && !plan.definition.dates.fields.is_empty()
 }
@@ -2475,7 +2706,8 @@ impl<R: ViewRead> Views<'_, R> {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let is_date_type = date_names::enabled(plan);
+        let is_date_type = date_names::is_date_type(plan);
+        let clean_nfc = date_names::clean_nfc_enabled(plan);
         let need_work_sum = needs_work_summary(name);
         let need_work_props = needs_work_properties(name);
         let need_art_props = needs_artifact_properties(name, is_date_type);
@@ -2565,7 +2797,7 @@ impl<R: ViewRead> Views<'_, R> {
         }
 
         let providers = &plan.definition.providers;
-        let escaped = !date_layout::is_date_flat_template(name);
+        let escaped = !clean_nfc && !date_layout::is_date_flat_template(name);
         let mut entries = Vec::with_capacity(rows.len());
         for row in rows {
             let edge_facts = name_facts(&row.properties)?;
@@ -2691,7 +2923,11 @@ impl<R: ViewRead> Views<'_, R> {
                         .map(str::to_owned)
                 });
             let artifact_id = row.artifact.clone();
-            let rendered = file_names::render_with(name, &facts, providers)?;
+            let rendered = if clean_nfc {
+                date_layout::render_clean_file_template(name, &facts, providers)?
+            } else {
+                file_names::render_with(name, &facts, providers)?
+            };
             let entry = ViewEntry {
                 name: rendered,
                 identity: EntryIdentity::Representation {
@@ -2706,7 +2942,7 @@ impl<R: ViewRead> Views<'_, R> {
                 date_family: row.family,
                 mtime_ns: None,
             };
-            let collision_key = if is_date_type {
+            let collision_key = if clean_nfc {
                 Some(DateCollisionKey::for_representation(
                     &entry,
                     first_import_ms,
@@ -2746,6 +2982,7 @@ fn location_entries(
     node: &Node,
     name: &names::NameTemplate,
     providers: &[presets::ProviderViewSpec],
+    clean_nfc: bool,
 ) -> Result<Vec<ViewEntry>, ConnectError> {
     rows.into_iter()
         .map(|row| match row {
@@ -2753,7 +2990,11 @@ fn location_entries(
                 components,
                 name: dir_name,
             } => {
-                let label = readable_names::component(&dir_name)?;
+                let label = if clean_nfc {
+                    date_layout::clean_directory_component(&dir_name)?
+                } else {
+                    readable_names::component(&dir_name)?
+                };
                 let key = plan::child_key(
                     directory,
                     node,
@@ -2782,8 +3023,13 @@ fn location_entries(
                 let mut facts = name_facts(&properties)?;
                 facts.presentation.original_name = components.last().cloned();
                 facts.file_hash = file.file.as_ref().map(|f| f.hash.clone());
+                let rendered = if clean_nfc {
+                    date_layout::render_clean_file_template(name, &facts, providers)?
+                } else {
+                    file_names::render_with(name, &facts, providers)?
+                };
                 Ok(ViewEntry {
-                    name: file_names::render_with(name, &facts, providers)?,
+                    name: rendered,
                     identity: EntryIdentity::LocationOccurrence {
                         work,
                         artifact,
@@ -2824,6 +3070,7 @@ fn occurrence_entries(
     rows: Vec<OccurrenceRow>,
     name: &names::NameTemplate,
     providers: &[presets::ProviderViewSpec],
+    clean_nfc: bool,
 ) -> Result<Vec<ViewEntry>, ConnectError> {
     rows.into_iter()
         .map(|row| {
@@ -2842,8 +3089,13 @@ fn occurrence_entries(
             facts.file_hash = row.file.file.as_ref().map(|file| file.hash.clone());
             // Direct occurrences carry no selected namespace. Leave its optional
             // label absent while retaining the full Source/Path/Edge identity.
+            let rendered = if clean_nfc {
+                date_layout::render_clean_file_template(name, &facts, providers)?
+            } else {
+                file_names::render_with(name, &facts, providers)?
+            };
             Ok(ViewEntry {
-                name: file_names::render_with(name, &facts, providers)?,
+                name: rendered,
                 identity: EntryIdentity::Occurrence {
                     source: row.source,
                     path: row.path,
@@ -2860,6 +3112,7 @@ fn occurrence_entries(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn source_entries(
     rows: Vec<SourceTreeRow>,
     directory: &DirectoryKey,
@@ -2868,6 +3121,7 @@ fn source_entries(
     name: &names::NameTemplate,
     parent: Option<&SourceTreePosition>,
     providers: &[presets::ProviderViewSpec],
+    clean_nfc: bool,
 ) -> Result<Vec<ViewEntry>, ConnectError> {
     rows.into_iter()
         .map(|row| match row {
@@ -2876,7 +3130,11 @@ fn source_entries(
                     return Err(plan::invalid("namespace inside a source path"));
                 }
                 names::canonical_uuid(&item.id)?;
-                let name = readable_names::component(&item.title)?;
+                let name = if clean_nfc {
+                    date_layout::clean_directory_component(&item.title)?
+                } else {
+                    readable_names::component(&item.title)?
+                };
                 let key = plan::child_key(
                     directory,
                     node,
@@ -2897,7 +3155,11 @@ fn source_entries(
                     .components
                     .last()
                     .ok_or_else(|| plan::invalid("empty source path"))?;
-                let name = readable_names::component(title)?;
+                let name = if clean_nfc {
+                    date_layout::clean_directory_component(title)?
+                } else {
+                    readable_names::component(title)?
+                };
                 let key = plan::child_key(
                     directory,
                     node,
@@ -2945,8 +3207,13 @@ fn source_entries(
                 // This original leaf is the same source's stored path component.
                 facts.presentation.original_name = position.components.last().cloned();
                 facts.file_hash = file.file.as_ref().map(|file| file.hash.clone());
+                let rendered = if clean_nfc {
+                    date_layout::render_clean_file_template(name, &facts, providers)?
+                } else {
+                    file_names::render_with(name, &facts, providers)?
+                };
                 Ok(ViewEntry {
-                    name: file_names::render_with(name, &facts, providers)?,
+                    name: rendered,
                     identity: EntryIdentity::SourceOccurrence {
                         namespace: position.namespace,
                         source: source_id,

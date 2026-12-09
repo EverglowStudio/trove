@@ -3,12 +3,9 @@ use super::bundle::BoxError;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use trove_core::library::{
-    ItemEdgePredicate, ItemFilter, ItemPredicate, ItemPropertyFilter, ItemPropertyOperator,
-    ItemQueryOrder, ItemQueryScope, ItemRelationDirection, ItemScalar, ItemSortDirection, Library,
-    catalog::{
-        ARTIFACT_FILE_RELATION, FILE_TYPE, WORK_TYPE,
-        facts::{RATING100, TimeField},
-    },
+    ItemEdgePredicate, ItemFilter, ItemPredicate, ItemQueryOrder, ItemQueryScope,
+    ItemRelationDirection, ItemSortDirection, Library,
+    catalog::{ARTIFACT_FILE_RELATION, FILE_TYPE, WORK_TYPE, facts::TimeField},
     views::{
         CompiledQuery, DatePolicy, DateSourceReduce, DateSourceSelector, DateTimeZone,
         DateUnitSelector, MemberOpen, Node, Operation, ProviderViewSpec, QueryRef, QueryRegistry,
@@ -21,7 +18,7 @@ use trove_core::library::{
 
 pub const IMPORTED_FILE_VIEW_ID: &str = "trove:imported_file";
 pub const OBJECTS_VIEW_ID: &str = "trove:objects";
-pub const RATED_VIEW_ID: &str = "trove:rated";
+pub const RATED_VIEW_ID: &str = presets::RATED_VIEW;
 pub const RECENTLY_DELETED_VIEW_ID: &str = "trove:recently_deleted";
 
 #[derive(Clone, Debug, Serialize)]
@@ -165,56 +162,7 @@ pub fn objects_program() -> Result<(ViewDefinition, CompiledQuery), BoxError> {
 }
 
 pub fn rated_program() -> Result<(ViewDefinition, CompiledQuery), BoxError> {
-    let query = QueryRef {
-        id: "trove:rated:works".into(),
-        version: 1,
-    };
-    let matching = compile_single(QuerySpec {
-        identity: query.clone(),
-        scope: ItemQueryScope::All,
-        predicate: ItemPredicate::from(ItemFilter {
-            types: vec![WORK_TYPE.into()],
-            properties: vec![ItemPropertyFilter {
-                path: vec![RATING100.into()],
-                operator: ItemPropertyOperator::Gte,
-                value: ItemScalar::Integer(0),
-            }],
-        })
-        .into(),
-        result_unit: ResultUnit::Work,
-    })?;
-    let definition = ViewDefinition {
-        identity: ViewRef {
-            id: RATED_VIEW_ID.into(),
-            version: 1,
-        },
-        query,
-        unit: DateUnitSelector::Identity,
-        dates: DatePolicy {
-            fields: vec![presets::field(
-                TimeField::Published,
-                DateSourceSelector::Unit,
-            )],
-            reduce: DateSourceReduce::Earliest,
-            group_tz: DateTimeZone::Named { name: "UTC".into() },
-        },
-        minimum_date: None,
-        order: vec![ItemQueryOrder::Title {
-            direction: ItemSortDirection::Asc,
-        }],
-        providers: Vec::new(),
-        tree: Node {
-            id: "rated:files".into(),
-            operation: Operation::ExpandWork {
-                policy: presets::primary_representations(),
-                name: NameTemplate {
-                    tokens: vec![NameToken::WorkFileLeaf],
-                    separator: " ".into(),
-                },
-            },
-        },
-    };
-    Ok((definition, matching))
+    Ok(presets::rated_program()?)
 }
 
 async fn list_all_saved(library: &Library) -> Result<BTreeMap<String, SavedView>, BoxError> {

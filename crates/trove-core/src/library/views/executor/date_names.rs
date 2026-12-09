@@ -71,9 +71,27 @@ impl ExecutedEntry {
     }
 }
 
-pub(super) fn enabled(plan: &ViewPlan) -> bool {
+pub(super) fn is_date_type(plan: &ViewPlan) -> bool {
     plan.definition.identity.id == presets::DATE_TYPE_VIEW
         || node_uses_date_templates(&plan.definition.tree)
+}
+
+/// Enable clean NFC human-readable naming for every user-facing derived view
+/// (`date-type`, `native`, `imported-file`, `rated`, and custom views),
+/// keeping only pure hex `FileHash` views (such as `_objects`) on the lossless
+/// hash lookup path.
+pub(super) fn clean_nfc_enabled(plan: &ViewPlan) -> bool {
+    !is_pure_file_hash_tree(&plan.definition.tree)
+}
+
+fn is_pure_file_hash_tree(node: &Node) -> bool {
+    matches!(
+        &node.operation,
+        Operation::Members {
+            name,
+            open: MemberOpen::File,
+        } if name.tokens.as_slice() == [names::NameToken::FileHash]
+    )
 }
 
 fn node_uses_date_templates(node: &Node) -> bool {
@@ -116,34 +134,36 @@ pub(super) fn normalize(value: &mut String) {
     }
 }
 
-fn unescape_to_literal(key: &str) -> String {
-    if !key.contains('%') && is_nfc(key) {
-        return key.into();
-    }
-    let decoded = readable_names::unescape(key)
-        .unwrap_or_else(|_| key.to_owned())
-        .nfc()
-        .collect::<String>();
-    if decoded.is_empty()
-        || matches!(decoded.as_str(), "." | "..")
-        || decoded.starts_with(".weft-publish-")
-        || decoded.contains(['/', '\0'])
-    {
-        key.into()
+fn unescape_to_literal(key: &str, is_dir: bool) -> String {
+    let decoded = if key.contains('%') {
+        readable_names::unescape(key).unwrap_or_else(|_| key.to_owned())
     } else {
-        decoded
-    }
+        key.to_owned()
+    };
+    let cleaned = if is_dir {
+        date_layout::clean_directory_component(&decoded)
+    } else {
+        date_layout::clean_file_component(&decoded)
+    };
+    cleaned.unwrap_or_else(|_| {
+        if is_dir {
+            "untitled".into()
+        } else {
+            "unknown-file".into()
+        }
+    })
 }
 
-/// Assign clean, deterministic sibling names for a `date-type` directory:
+/// Assign clean, deterministic sibling names for a clean-NFC directory:
 /// - Literal sibling names (e.g. a real `clip (2).jpg`) claim their spelling first.
-/// - Colliding siblings are sorted by `(first_import_ms ASC, artifact_id ASC, variant_key ASC, identity ASC)`.
+/// - Colliding siblings are sorted by `(timestamp_ns ASC, artifact_id ASC, variant_key ASC, identity ASC)`.
 /// - Subsequent siblings take ` (2)` / ` (3)` ... strictly within 255 UTF-8 bytes NFC (zero `__8hex` / `~2`).
 pub(super) fn assign_materialized(entries: &mut [ExecutedEntry]) -> Result<(), ConnectError> {
     let mut buckets = BTreeMap::<String, Vec<usize>>::new();
     for (slot, item) in entries.iter_mut().enumerate() {
+        let is_dir = matches!(item.entry.target, ViewTarget::Directory { .. });
         if item.escaped {
-            item.entry.name = unescape_to_literal(&item.entry.name);
+            item.entry.name = unescape_to_literal(&item.entry.name, is_dir);
             item.escaped = false;
         } else {
             normalize(&mut item.entry.name);
@@ -288,8 +308,9 @@ pub(super) fn strip_collision_ordinal(name: &str, is_dir: bool) -> Option<(&str,
 }
 
 pub(super) fn normalized_literal(item: &ExecutedEntry) -> String {
+    let is_dir = matches!(item.entry.target, ViewTarget::Directory { .. });
     if item.escaped {
-        unescape_to_literal(&item.entry.name)
+        unescape_to_literal(&item.entry.name, is_dir)
     } else {
         item.entry.name.nfc().collect()
     }
@@ -312,49 +333,76 @@ fn candidate_matches_base_prefix(
     target_prefix.len() + target_ext.len() >= 235 && stem.starts_with(target_prefix)
 }
 
+fn ordinal_parts_may_share_base(a_prefix: &str, a_ext: &str, b_prefix: &str, b_ext: &str) -> bool {
+    if a_ext == b_ext {
+        return a_prefix == b_prefix
+            || (a_prefix.len() + a_ext.len() >= 235 && b_prefix.starts_with(a_prefix))
+            || (b_prefix.len() + b_ext.len() >= 235 && a_prefix.starts_with(b_prefix));
+    }
+    // Cross-mode match: a directory and a file sharing `"foo.mp4"` produce
+    // `"foo.mp4 (N)"` and `"foo (N).mp4"` from the same base bucket.
+    let a_full = format!("{a_prefix}{a_ext}");
+    let b_full = format!("{b_prefix}{b_ext}");
+    a_full == b_full
+        || (a_prefix.len() + a_ext.len() >= 235 && b_full.starts_with(a_prefix))
+        || (b_prefix.len() + b_ext.len() >= 235 && a_full.starts_with(b_prefix))
+}
+
 enum ResolveTargets<'a> {
     PageBases(&'a BTreeSet<String>),
     LookupName(&'a str),
 }
 
 impl ResolveTargets<'_> {
-    fn wants_bucket(&self, literal: &str, is_dir: bool) -> bool {
+    fn wants_bucket(&self, literal: &str, _is_dir: bool) -> bool {
         match self {
             Self::PageBases(bases) => bases.contains(literal),
             Self::LookupName(name) => {
                 if literal == *name {
                     return true;
                 }
-                if let Some((prefix, ext, _)) = strip_collision_ordinal(name, is_dir) {
-                    return candidate_matches_base_prefix(literal, is_dir, prefix, ext);
+                for mode_dir in [false, true] {
+                    if let Some((prefix, ext, _)) = strip_collision_ordinal(name, mode_dir)
+                        && candidate_matches_base_prefix(literal, mode_dir, prefix, ext)
+                    {
+                        return true;
+                    }
                 }
                 false
             }
         }
     }
 
-    fn reserves_slot(&self, literal: &str, is_dir: bool) -> bool {
-        let Some((prefix, ext, _)) = strip_collision_ordinal(literal, is_dir) else {
-            return false;
-        };
-        match self {
-            Self::PageBases(bases) => bases
-                .iter()
-                .any(|base| candidate_matches_base_prefix(base, is_dir, prefix, ext)),
-            Self::LookupName(name) => {
-                if candidate_matches_base_prefix(name, is_dir, prefix, ext) {
-                    return true;
+    fn reserves_slot(&self, literal: &str, _is_dir: bool) -> bool {
+        for lit_dir in [false, true] {
+            let Some((prefix, ext, _)) = strip_collision_ordinal(literal, lit_dir) else {
+                continue;
+            };
+            let matched = match self {
+                Self::PageBases(bases) => bases
+                    .iter()
+                    .any(|base| candidate_matches_base_prefix(base, lit_dir, prefix, ext)),
+                Self::LookupName(name) => {
+                    candidate_matches_base_prefix(name, lit_dir, prefix, ext)
+                        || [false, true].into_iter().any(|name_dir| {
+                            strip_collision_ordinal(name, name_dir).is_some_and(
+                                |(lookup_prefix, lookup_ext, _)| {
+                                    ordinal_parts_may_share_base(
+                                        prefix,
+                                        ext,
+                                        lookup_prefix,
+                                        lookup_ext,
+                                    )
+                                },
+                            )
+                        })
                 }
-                if let Some((lookup_prefix, lookup_ext, _)) = strip_collision_ordinal(name, is_dir)
-                {
-                    return lookup_ext == ext
-                        && (prefix == lookup_prefix
-                            || (prefix.len() + ext.len() >= 235
-                                && lookup_prefix.starts_with(prefix)));
-                }
-                false
+            };
+            if matched {
+                return true;
             }
         }
+        false
     }
 }
 
@@ -616,23 +664,31 @@ impl<R: ViewRead> Views<'_, R> {
                 directories: true,
             } => {
                 let inherited_mtime = inherited_calendar_mtime(directory);
-                for branch in branches {
-                    if branch.label == name {
-                        return Ok(Some(directory_entry_with_mtime(
-                            plan::child_key(
-                                directory,
-                                node,
-                                GroupValue::Branch {
-                                    id: branch.id.clone(),
-                                },
-                                &branch.next,
+                let mut entries = branches
+                    .iter()
+                    .map(|branch| {
+                        Ok(ExecutedEntry::plain(
+                            directory_entry_with_mtime(
+                                plan::child_key(
+                                    directory,
+                                    node,
+                                    GroupValue::Branch {
+                                        id: branch.id.clone(),
+                                    },
+                                    &branch.next,
+                                ),
+                                date_layout::clean_directory_component(&branch.label)?,
+                                inherited_mtime,
                             ),
-                            branch.label.clone(),
-                            inherited_mtime,
-                        )));
-                    }
-                }
-                return Ok(None);
+                            false,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, ConnectError>>()?;
+                assign_materialized(&mut entries)?;
+                return Ok(entries
+                    .into_iter()
+                    .map(|item| item.entry)
+                    .find(|entry| entry.name == name));
             }
             _ => {}
         }
@@ -1243,5 +1299,37 @@ mod tests {
         assert_eq!(by_id["w-variant"], "photo (3).jpg");
         assert_eq!(by_id["w-late"], "photo (4).jpg");
         assert_eq!(by_id["w-none"], "photo (5).jpg");
+    }
+
+    #[test]
+    fn unescape_to_literal_sanitizes_slashes_and_special_escapes_cleanly() {
+        assert_eq!(unescape_to_literal("Artist %2F Band", true), "Artist Band");
+        assert_eq!(
+            unescape_to_literal("alCreator %282%29 100%25", true),
+            "alCreator (2) 100%"
+        );
+        assert_eq!(
+            unescape_to_literal("Cafe%CC%81 %282007%29.png", false),
+            "Café (2007).png"
+        );
+        assert_eq!(
+            unescape_to_literal("%2Eweft-publish-draft", true),
+            "_weft-publish-draft"
+        );
+        assert_eq!(unescape_to_literal("%2E%2E", true), "untitled");
+    }
+
+    #[test]
+    fn resolve_targets_handles_mixed_file_and_directory_same_base_collisions() {
+        let lookup_file = ResolveTargets::LookupName("Same (3).mp4");
+        assert!(lookup_file.wants_bucket("Same.mp4", true));
+        assert!(lookup_file.wants_bucket("Same.mp4", false));
+        assert!(lookup_file.reserves_slot("Same (2).mp4", false));
+        assert!(lookup_file.reserves_slot("Same.mp4 (2)", true));
+
+        let lookup_dir = ResolveTargets::LookupName("Same.mp4 (2)");
+        assert!(lookup_dir.wants_bucket("Same.mp4", true));
+        assert!(lookup_dir.wants_bucket("Same.mp4", false));
+        assert!(lookup_dir.reserves_slot("Same (2).mp4", false));
     }
 }

@@ -287,5 +287,5 @@ fn compiled_plan_digest_includes_renderer_version_and_is_invariant_to_provider_o
     let plan_a = ViewPlan::from_compiled(def_a, matching.clone(), &state).unwrap();
     let plan_b = ViewPlan::from_compiled(def_b, matching, &state).unwrap();
     assert_eq!(plan_a.generation.plan, plan_b.generation.plan);
-    assert_eq!(RENDERER_VERSION, 2);
+    assert_eq!(RENDERER_VERSION, 3);
 }

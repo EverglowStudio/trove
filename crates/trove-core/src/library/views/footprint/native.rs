@@ -154,7 +154,7 @@ impl ViewPlan {
             if let Some(provider_id) = owner.provider.as_deref()
                 && let Some(branch) = provider_branches.iter().find(|b| b.id == provider_id)
             {
-                let label = readable_names::component(&branch.label).ok()?;
+                let label = date_layout::clean_directory_component(&branch.label).ok()?;
                 let provider_dir = plan::child_key(
                     &reg_parent,
                     &registered_arm.next,
@@ -197,7 +197,7 @@ impl ViewPlan {
                         GroupValue::Scalar {
                             value: crate::library::ItemScalar::String(id.to_owned()),
                         },
-                        readable_names::component(id).ok()?,
+                        date_layout::clean_directory_component(id).ok()?,
                     ),
                     None => (GroupValue::Missing, "unknown".to_owned()),
                 };

@@ -302,25 +302,25 @@ pub fn date_publication_name(fact: Option<&TimeFact>) -> String {
 
 pub fn publication_name(fact: Option<&TimeFact>) -> String {
     let Some(fact) = fact else {
-        return "unknown-date".into();
+        return String::new();
     };
     match &fact.value {
         TimeValue::CivilDate { year, month, day } => NaiveDate::from_ymd_opt(*year, *month, *day)
             .map(|date| date.format("%y-%m-%d").to_string())
-            .unwrap_or_else(|| "unknown-date".into()),
+            .unwrap_or_default(),
         TimeValue::LocalDateTime { components } => {
             if fact.precision == TimePrecision::Unknown {
-                return "unknown-date".into();
+                return String::new();
             }
             let Some(date) =
                 NaiveDate::from_ymd_opt(components.year, components.month, components.day)
             else {
-                return "unknown-date".into();
+                return String::new();
             };
             let Some(time) =
                 date.and_hms_opt(components.hour, components.minute, components.second)
             else {
-                return "unknown-date".into();
+                return String::new();
             };
             match fact.precision {
                 TimePrecision::Day => time.format("%y-%m-%d").to_string(),
@@ -332,12 +332,12 @@ pub fn publication_name(fact: Option<&TimeFact>) -> String {
                 ZoneOrigin::ExplicitOffset { seconds }
                 | ZoneOrigin::SourceOffset { seconds, .. } => seconds,
                 ZoneOrigin::Epoch => 0,
-                ZoneOrigin::Unknown => return "unknown-date".into(),
+                ZoneOrigin::Unknown => return String::new(),
             };
             let Some((time, offset)) =
                 DateTime::<Utc>::from_timestamp_millis(*utc_ms).zip(FixedOffset::east_opt(offset))
             else {
-                return "unknown-date".into();
+                return String::new();
             };
             // checked_add avoids chrono's local date overflow at its range edge.
             let Some(local) = time
@@ -346,15 +346,15 @@ pub fn publication_name(fact: Option<&TimeFact>) -> String {
                     offset.local_minus_utc(),
                 )))
             else {
-                return "unknown-date".into();
+                return String::new();
             };
             match fact.precision {
                 TimePrecision::Day => local.format("%y-%m-%d").to_string(),
-                TimePrecision::Unknown => "unknown-date".into(),
+                TimePrecision::Unknown => String::new(),
                 _ => local.format("%y-%m-%d %H:%M").to_string(),
             }
         }
-        TimeValue::Unknown { .. } => "unknown-date".into(),
+        TimeValue::Unknown { .. } => String::new(),
     }
 }
 
@@ -631,6 +631,21 @@ mod tests {
             ..minute
         };
         assert_eq!(publication_name(Some(&day)), "26-03-14");
+        assert_eq!(publication_name(None), "");
+        let unknown = TimeFact {
+            precision: TimePrecision::Unknown,
+            ..day
+        };
+        assert_eq!(publication_name(Some(&unknown)), "");
+        let tpl = NameTemplate {
+            tokens: vec![NameToken::Publication, NameToken::Title],
+            separator: " ".into(),
+        };
+        let facts = NameFacts {
+            title: "Undated Work".into(),
+            ..Default::default()
+        };
+        assert_eq!(tpl.render(&facts).unwrap(), "Undated Work");
     }
 
     #[test]

@@ -1273,7 +1273,7 @@ async fn source_tree_mixed_work_fixture() {
     let local_names: Vec<_> = local_entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(
         local_names,
-        vec!["nested", "unknown-date Mixed Work"],
+        vec!["nested", "Mixed Work"],
         "located-only Work must not appear in works fallback, while mixed Work stays visible"
     );
 
@@ -1289,7 +1289,7 @@ async fn source_tree_mixed_work_fixture() {
     let mixed_dir = directory(
         local_entries
             .iter()
-            .find(|e| e.name == "unknown-date Mixed Work")
+            .find(|e| e.name == "Mixed Work")
             .unwrap(),
     );
     let mixed_files = page(&views, &plan, mixed_dir, String::new(), 128)
@@ -1437,9 +1437,9 @@ async fn work_file_leaf_lookup_fixture() {
     let creator_dir = directory(&readable::lookup(&views, &plan, tube_dir, "Creator One").await);
 
     // Cold lookup resolves "  Clip.MP4  " rendered via `[Publication, WorkFileLeaf]`
-    // as "unknown-date Clip.mp4" without listing the directory first!
-    let found = readable::lookup(&views, &plan, creator_dir.clone(), "unknown-date Clip.mp4").await;
-    assert_eq!(found.name, "unknown-date Clip.mp4");
+    // cleanly as "Clip.mp4" (omitting missing publication date) without listing the directory first!
+    let found = readable::lookup(&views, &plan, creator_dir.clone(), "Clip.mp4").await;
+    assert_eq!(found.name, "Clip.mp4");
     let listed = page(&views, &plan, creator_dir, String::new(), 128)
         .await
         .entries;
