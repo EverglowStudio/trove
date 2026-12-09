@@ -3117,3 +3117,234 @@ async fn channel_date_flat_unlinking_collection_or_changing_author_role_refreshe
     drop(library);
     owner.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn native_two_phase_file_promotion_stays_partial_while_existing_work_provider_edit_falls_back_to_full()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!(
+        "sqlite:{}",
+        temp.path().join("native-two-phase.db").display()
+    );
+    let owner = Owner::open(&db).await.unwrap();
+    let library = init_library(&owner, "native-two-phase").await;
+    let providers = native_test_providers();
+    let views = library.views_with_providers(&providers).unwrap();
+    let native_id = ViewRef {
+        id: NATIVE_VIEW.into(),
+        version: presets::VIEW_VERSION,
+    };
+
+    // Seed existing creator + Phase 1 staged untyped file item (mirroring live subscription ingest).
+    let phase1 = library
+        .apply(
+            "phase1-staged-file".into(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "creator".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![AUTHOR_TYPE.into()],
+                    title: "Channel One".into(),
+                    properties: ItemProperties::new(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "raw_file".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![],
+                    title: "clip.mp4".into(),
+                    properties: ItemProperties::new(),
+                    file: Some(file_payload(1, "video/mp4")),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let creator_id = phase1.created_items["creator"].clone();
+    let raw_file_id = phase1.created_items["raw_file"].clone();
+    let base_plan = views.open(&native_id).await.unwrap();
+    let v1 = ItemReadVersion::from(&library.state().await.unwrap());
+
+    let localize = |from: ItemReadVersion, to: ItemReadVersion| {
+        let owner = Arc::clone(&owner);
+        let space = library.space();
+        let plan = base_plan.clone();
+        let root = base_plan.root.clone();
+        async move {
+            let delta = owner
+                .storage({
+                    let space = space.clone();
+                    let from = from.clone();
+                    let to = to.clone();
+                    move |store| {
+                        Box::pin(async move {
+                            store
+                                .item_change_summary(&space, &from, &to)
+                                .await
+                                .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))
+                        })
+                    }
+                })
+                .await
+                .unwrap();
+            let ItemChangeDelta::Summary(summary) = delta else {
+                panic!("expected bounded summary, got {delta:?}");
+            };
+            owner
+                .storage(move |store| {
+                    Box::pin(async move {
+                        localize_native_refresh(store, &space, &to, &plan, &root, &summary, None)
+                            .await
+                            .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))
+                    })
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    // Phase 2: promote the existing raw file to `trove:file` while creating brand-new Work + Artifact
+    // with `trove:source_provider`. Must localize strictly to Partial (provider delta / creator_id).
+    let phase2 = library
+        .apply(
+            "phase2-publish-work".into(),
+            None,
+            vec![
+                ItemMutation::AddType {
+                    item: ItemRef::Id(raw_file_id.clone()),
+                    type_id: trove_core::library::catalog::FILE_TYPE.into(),
+                },
+                ItemMutation::EditProperties {
+                    item: ItemRef::Id(raw_file_id.clone()),
+                    mutations: vec![weft_core::items::ItemPropertyMutation::MapSet {
+                        path: vec![],
+                        key: SOURCE_PROVIDER.into(),
+                        value: weft_core::items::ItemPropertyValue::Atomic(serde_json::json!(
+                            "delta"
+                        )),
+                    }],
+                },
+                ItemMutation::Create {
+                    temp_id: "work".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into()],
+                    title: "New Live Clip".into(),
+                    properties: [(SOURCE_PROVIDER.into(), "delta".into())].into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "artifact".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![ARTIFACT_TYPE.into()],
+                    title: "clip.mp4".into(),
+                    properties: ItemProperties::new(),
+                    file: None,
+                },
+                link(
+                    "e_auth",
+                    ItemRef::Id(creator_id.clone()),
+                    ItemRef::Temp("work".into()),
+                    AUTHORED_RELATION,
+                    [(ROLE_PROPERTY.into(), "creator".into())].into(),
+                ),
+                link(
+                    "e_art",
+                    ItemRef::Temp("work".into()),
+                    ItemRef::Temp("artifact".into()),
+                    WORK_ARTIFACT_RELATION,
+                    ItemProperties::new(),
+                ),
+                link(
+                    "e_file",
+                    ItemRef::Temp("artifact".into()),
+                    ItemRef::Id(raw_file_id),
+                    ARTIFACT_FILE_RELATION,
+                    ItemProperties::new(),
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+    let work_id = phase2.created_items["work"].clone();
+    let v2 = ItemReadVersion::from(&library.state().await.unwrap());
+    let NativeRefreshPlan::Partial(p2) = localize(v1, v2.clone()).await else {
+        panic!(
+            "2-phase file promotion with new Work must stay Partial instead of falling back to Full"
+        );
+    };
+    assert_eq!(
+        directory_provider_ids(&p2.dirty_directories),
+        BTreeSet::from(["delta".to_string()])
+    );
+    assert!(
+        p2.dirty_subtrees.iter().any(|d| matches!(
+            d.groups.last().map(|g| &g.value),
+            Some(GroupValue::Item { id }) if id == &creator_id
+        )),
+        "expected creator subtree to be targeted: {:?}",
+        p2.dirty_subtrees
+    );
+
+    // Editing `trove:source_provider` on an existing `trove:work` without `old_ownership` must still fail closed to Full.
+    library
+        .apply(
+            "edit-existing-work-provider".into(),
+            None,
+            vec![ItemMutation::EditProperties {
+                item: ItemRef::Id(work_id.clone()),
+                mutations: vec![weft_core::items::ItemPropertyMutation::MapSet {
+                    path: vec![],
+                    key: SOURCE_PROVIDER.into(),
+                    value: weft_core::items::ItemPropertyValue::Atomic(serde_json::json!(
+                        "other-provider"
+                    )),
+                }],
+            }],
+        )
+        .await
+        .unwrap();
+    let v3 = ItemReadVersion::from(&library.state().await.unwrap());
+    assert!(
+        matches!(localize(v2, v3.clone()).await, NativeRefreshPlan::Full),
+        "editing source_provider on an existing Work without old_ownership must still fail closed to Full"
+    );
+
+    // Coalesced multi-commit transition removing `trove:work` (-> untyped) and then adding another type must still fail closed to Full.
+    let e_auth = phase2.created_edges["e_auth"].clone();
+    let e_art = phase2.created_edges["e_art"].clone();
+    library
+        .apply(
+            "drop-work-type".into(),
+            None,
+            vec![
+                ItemMutation::Unlink { edge_id: e_auth },
+                ItemMutation::Unlink { edge_id: e_art },
+                ItemMutation::RemoveType {
+                    item: ItemRef::Id(work_id.clone()),
+                    type_id: WORK_TYPE.into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    library
+        .apply(
+            "retype-as-tag".into(),
+            None,
+            vec![ItemMutation::AddType {
+                item: ItemRef::Id(work_id),
+                type_id: TAG_TYPE.into(),
+            }],
+        )
+        .await
+        .unwrap();
+    let v4 = ItemReadVersion::from(&library.state().await.unwrap());
+    assert!(
+        matches!(localize(v3, v4).await, NativeRefreshPlan::Full),
+        "coalesced Work->untyped->Tag transition without old_ownership must fail closed to Full"
+    );
+
+    drop(library);
+    owner.close().await.unwrap();
+}

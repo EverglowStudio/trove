@@ -375,6 +375,22 @@ impl ViewFootprint {
     }
 }
 
+fn predicate_requires_type(predicate: &ItemPredicate, required: &str) -> bool {
+    match predicate {
+        ItemPredicate::Filter { filter } => filter.types.iter().any(|ty| ty == required),
+        ItemPredicate::And { predicates } => predicates
+            .iter()
+            .any(|predicate| predicate_requires_type(predicate, required)),
+        ItemPredicate::Or { predicates } => {
+            !predicates.is_empty()
+                && predicates
+                    .iter()
+                    .all(|predicate| predicate_requires_type(predicate, required))
+        }
+        _ => false,
+    }
+}
+
 impl ViewPlan {
     /// The saved daily view can rename its query and view IDs and add an
     /// owner-local Work predicate. Every projected leaf still belongs to the
@@ -423,6 +439,10 @@ impl ViewPlan {
             && self.matching.binding.is_none()
             && self.matching.occurrence.is_none()
             && owner_local(&self.matching.query.predicate)
+            && predicate_requires_type(
+                &self.matching.query.predicate,
+                crate::library::catalog::WORK_TYPE,
+            )
     }
 
     /// True when either `date-type` or `native` partitioned incremental refresh applies.

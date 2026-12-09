@@ -607,21 +607,6 @@ pub async fn localize_native_refresh(
         return Ok(NativeRefreshPlan::Unchanged);
     }
 
-    // Editing `trove:source_provider` on an existing item overwrites the old
-    // provider scalar via LWW; without caller-provided `old_ownership`, the old
-    // provider bucket is unprovable and must safely fall back to Full.
-    let existing_touched: BTreeSet<String> = summary
-        .touched_item_ids
-        .difference(&summary.created_item_ids)
-        .cloned()
-        .collect();
-    if summary.properties.contains(SOURCE_PROVIDER)
-        && !existing_touched.is_empty()
-        && old_ownership.is_none()
-    {
-        return Ok(NativeRefreshPlan::Full);
-    }
-
     // Reparenting an existing `authored` or `in_collection` edge in place (for
     // example `MoveEdge` moving a Work from creator A to B) overwrites prior
     // ownership in place; without caller-supplied `old_ownership`, fail closed
@@ -687,22 +672,40 @@ async fn localize_native_in_tx(
     }
 
     let work_membership_changed = summary.membership_types.contains(WORK_TYPE);
+    let work_type_removed = if summary.removed_membership_types_unknown {
+        work_membership_changed
+    } else {
+        summary.removed_membership_types.contains(WORK_TYPE)
+    };
     let artifact_membership_changed = summary.membership_types.contains(ARTIFACT_TYPE);
     let author_membership_changed = summary.membership_types.contains(AUTHOR_TYPE);
     let collection_membership_changed = summary.membership_types.contains(COLLECTION_TYPE);
     let location_membership_changed = summary.membership_types.contains(SOURCE_LOCATION_TYPE);
+    let existing_source_provider_unknown =
+        summary.properties.contains(SOURCE_PROVIDER) && old_ownership.is_none();
 
     for id in inspect_ids {
         let Some(item) = publication_item(tx, space, &id).await? else {
             return Ok(NativeRefreshPlan::Full);
         };
         let types = &item.summary.types;
+        let existing_touched =
+            summary.touched_item_ids.contains(&id) && !summary.created_item_ids.contains(&id);
         let existing_membership_changed =
             summary.membership_item_ids.contains(&id) && !summary.created_item_ids.contains(&id);
 
         if types.iter().any(|t| t == WORK_TYPE) {
+            // Editing `trove:source_provider` on an existing `trove:work`
+            // overwrites its prior provider bucket via LWW; without caller
+            // `old_ownership`, fail closed to `Full`. Promoting an existing
+            // non-work item (e.g. a staged raw file promoted to `trove:file`
+            // during 2-phase subscription ingest) in the same commit as a
+            // newly created `trove:work` stays partial.
+            if existing_touched && existing_source_provider_unknown {
+                return Ok(NativeRefreshPlan::Full);
+            }
             candidate_works.insert(id.clone());
-        } else if existing_membership_changed && work_membership_changed {
+        } else if existing_membership_changed && work_type_removed {
             // A pre-existing item may have dropped `trove:work`; if caller-supplied
             // prior ownership covers it, its old buckets will be invalidated below,
             // otherwise fail closed to Full so it is never left visible.
