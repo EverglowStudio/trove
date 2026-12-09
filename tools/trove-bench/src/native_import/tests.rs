@@ -316,6 +316,8 @@ impl SyntheticFixture {
             checkpoint_every: 2,
             save_views,
             views_only: false,
+            graph_only: false,
+            adopt_only: false,
             space_id: Some("native-import-test".into()),
             profile_name: Some("synthetic-vnext".into()),
             state_db: Some(self.state_db_path.clone()),
@@ -870,6 +872,8 @@ async fn rejects_duplicate_artifact_variant_key_and_oversized_ext() {
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("dup-test".into()),
         profile_name: None,
         state_db: Some(PathBuf::from(":memory:")),
@@ -916,6 +920,8 @@ async fn rejects_duplicate_artifact_variant_key_and_oversized_ext() {
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("ext-test".into()),
         profile_name: None,
         state_db: Some(PathBuf::from(":memory:")),
@@ -988,6 +994,8 @@ async fn saves_and_replaces_daily_views_with_25_providers() {
         checkpoint_every: 0,
         save_views: true,
         views_only: true,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("providers-25-space".into()),
         profile_name: None,
         state_db: Some(PathBuf::from(":memory:")),
@@ -1023,6 +1031,8 @@ async fn saves_and_replaces_daily_views_with_25_providers() {
         checkpoint_every: 0,
         save_views: true,
         views_only: true,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("providers-25-space".into()),
         profile_name: None,
         state_db: Some(PathBuf::from(":memory:")),
@@ -1079,6 +1089,8 @@ async fn saves_and_replaces_daily_views_with_25_providers() {
         checkpoint_every: 0,
         save_views: true,
         views_only: true,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("providers-25-space".into()),
         profile_name: None,
         state_db: Some(PathBuf::from(":memory:")),
@@ -2846,6 +2858,8 @@ async fn unified_platform_identity_live_publish_reconciles_and_subscription_bind
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("unified-space".into()),
         profile_name: None,
         state_db: Some(state_db),
@@ -3282,6 +3296,8 @@ async fn cross_account_isolation_multi_path_coexistence_and_three_member_classes
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("matrix-space".into()),
         profile_name: None,
         state_db: Some(state_db),
@@ -3725,6 +3741,8 @@ async fn related_to_classification_unclassifiable_reporting_and_retired_relation
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("rel-space".into()),
         profile_name: None,
         state_db: Some(PathBuf::from(":memory:")),
@@ -3830,6 +3848,8 @@ async fn related_to_classification_unclassifiable_reporting_and_retired_relation
             checkpoint_every: 0,
             save_views: false,
             views_only: false,
+            graph_only: false,
+            adopt_only: false,
             space_id: Some(format!("{label}-space")),
             profile_name: None,
             state_db: Some(PathBuf::from(":memory:")),
@@ -3868,6 +3888,8 @@ async fn privacy_guard_rejects_secrets_signed_urls_bad_bodies_and_disallowed_edg
             checkpoint_every: 0,
             save_views: false,
             views_only: false,
+            graph_only: false,
+            adopt_only: false,
             space_id: Some(format!("priv-{name}")),
             profile_name: None,
             state_db: Some(PathBuf::from(":memory:")),
@@ -4143,6 +4165,8 @@ async fn per_relation_edge_identity_post_claim_resume_batch_invariance_and_seaqu
             checkpoint_every: 0,
             save_views: false,
             views_only: false,
+            graph_only: false,
+            adopt_only: false,
             space_id: Some(space.to_owned()),
             profile_name: None,
             state_db: Some(state.to_path_buf()),
@@ -4494,6 +4518,8 @@ async fn account_private_work_author_scope_isolation_and_mismatch_rejection() {
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("scoped-ok".into()),
         profile_name: None,
         state_db: Some(PathBuf::from(":memory:")),
@@ -4730,6 +4756,8 @@ async fn account_private_work_author_scope_isolation_and_mismatch_rejection() {
             checkpoint_every: 0,
             save_views: false,
             views_only: false,
+            graph_only: false,
+            adopt_only: false,
             space_id: Some(format!("scope-err-{label}")),
             profile_name: None,
             state_db: Some(PathBuf::from(":memory:")),
@@ -4836,6 +4864,8 @@ async fn local_member_target_metadata_matches_live_local_import_and_rejects_unpe
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("local-target-space".into()),
         profile_name: None,
         state_db: Some(PathBuf::from(":memory:")),
@@ -5002,6 +5032,8 @@ async fn local_member_target_metadata_matches_live_local_import_and_rejects_unpe
                 checkpoint_every: 0,
                 save_views: false,
                 views_only: false,
+                graph_only: false,
+                adopt_only: false,
                 space_id: Some(label.into()),
                 profile_name: None,
                 state_db: Some(PathBuf::from(":memory:")),
@@ -5084,6 +5116,8 @@ async fn source_location_enforces_single_active_occupant_per_coordinate() {
             checkpoint_every: 0,
             save_views: false,
             views_only: false,
+            graph_only: false,
+            adopt_only: false,
             space_id: Some(label.into()),
             profile_name: None,
             state_db: Some(PathBuf::from(":memory:")),
@@ -5149,6 +5183,8 @@ async fn source_location_enforces_single_active_occupant_per_coordinate() {
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("occ-space".into()),
         profile_name: None,
         state_db: Some(PathBuf::from(":memory:")),
@@ -5238,6 +5274,8 @@ async fn source_location_enforces_single_active_occupant_per_coordinate() {
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("occ-space".into()),
         profile_name: None,
         state_db: Some(PathBuf::from(":memory:")),
@@ -5323,6 +5361,8 @@ async fn canonical_key_claims_dedupe_across_batches_and_reject_ambiguous_target(
             checkpoint_every: 0,
             save_views: false,
             views_only: false,
+            graph_only: false,
+            adopt_only: false,
             space_id: Some(format!("dedupe-{batch_size}")),
             profile_name: None,
             state_db: Some(PathBuf::from(":memory:")),
@@ -5467,6 +5507,8 @@ async fn canonical_key_claims_dedupe_across_batches_and_reject_ambiguous_target(
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("amb-space".into()),
         profile_name: None,
         state_db: Some(PathBuf::from(":memory:")),
@@ -5544,6 +5586,8 @@ async fn fresh_and_resumed_runs_produce_identical_edge_counts_with_explicit_has_
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("edge-parity".into()),
         profile_name: None,
         state_db: Some(dir.path().join("fresh-state.sqlite")),
@@ -5577,6 +5621,8 @@ async fn fresh_and_resumed_runs_produce_identical_edge_counts_with_explicit_has_
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("edge-parity".into()),
         profile_name: None,
         state_db: Some(state_resumed.clone()),
@@ -5606,6 +5652,8 @@ async fn fresh_and_resumed_runs_produce_identical_edge_counts_with_explicit_has_
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("edge-parity".into()),
         profile_name: None,
         state_db: Some(state_resumed),
@@ -5712,6 +5760,8 @@ async fn sealed_bundle_rejects_uncheckpointed_wal_and_hashes_exact_imported_snap
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("wal-space".into()),
         profile_name: None,
         state_db: Some(state.clone()),
@@ -5764,6 +5814,8 @@ async fn sealed_bundle_rejects_uncheckpointed_wal_and_hashes_exact_imported_snap
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("wal-space".into()),
         profile_name: None,
         state_db: Some(state.clone()),
@@ -5860,6 +5912,8 @@ async fn creator_identity_canonicalization_merges_with_live_publish_and_enforces
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("strict-creators".into()),
         profile_name: None,
         state_db: Some(PathBuf::from(":memory:")),
@@ -5899,6 +5953,8 @@ async fn creator_identity_canonicalization_merges_with_live_publish_and_enforces
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("canon-creators".into()),
         profile_name: None,
         state_db: Some(PathBuf::from(":memory:")),
@@ -6082,6 +6138,8 @@ async fn creator_identity_canonicalization_merges_with_live_publish_and_enforces
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("rev-canon".into()),
         profile_name: None,
         state_db: Some(PathBuf::from(":memory:")),
@@ -6278,6 +6336,8 @@ async fn version_pins_import_funnel_accounting_idempotency_and_conflicts() {
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("vp-funnel-nocas".into()),
         profile_name: None,
         state_db: Some(PathBuf::from(":memory:")),
@@ -6314,6 +6374,8 @@ async fn version_pins_import_funnel_accounting_idempotency_and_conflicts() {
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("vp-funnel-ready".into()),
         profile_name: None,
         state_db: Some(state_db.clone()),
@@ -6348,6 +6410,8 @@ async fn version_pins_import_funnel_accounting_idempotency_and_conflicts() {
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some("vp-funnel-ready".into()),
         profile_name: None,
         state_db: Some(state_db),
@@ -6650,6 +6714,8 @@ async fn version_pins_e2e_real_ingest_subscription_all_four_scenarios() {
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some(space_name.into()),
         profile_name: None,
         state_db: Some(PathBuf::from(":memory:")),
@@ -6886,6 +6952,8 @@ async fn version_pins_e2e_real_ingest_subscription_all_four_scenarios() {
         checkpoint_every: 0,
         save_views: false,
         views_only: false,
+        graph_only: false,
+        adopt_only: false,
         space_id: Some(space_name.into()),
         profile_name: None,
         state_db: Some(PathBuf::from(":memory:")),
@@ -7488,4 +7556,592 @@ weftfs://127.0.0.1:4321/?mount=mnt-1&token=supersecret on /Volumes/Trove Library
     let wrong_src_err = verify_weftfs_mount_entries(Path::new("/Volumes/WrongSource"), &entries)
         .expect_err("weftfs mount without weftfs:// source must be rejected");
     assert!(wrong_src_err.to_string().contains("/dev/disk4s2"));
+}
+
+#[tokio::test]
+async fn state_persists_two_phase_graph_committed_and_cas_backfill_verified_across_reopen() {
+    use super::state::{
+        ImportState, META_CAS_BACKFILL_TARGET_ROOT, META_CAS_BACKFILL_VERIFIED,
+        META_CAS_BACKFILL_VERIFIED_AT_MS, META_GRAPH_COMMITTED, META_GRAPH_COMMITTED_AT_MS,
+        ResumeFingerprint, TRANSFORM_VERSION,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let state_path = temp.path().join("import-state.sqlite");
+    let fp = ResumeFingerprint {
+        bundle_sha256: "a".repeat(64),
+        transform_version: TRANSFORM_VERSION.to_owned(),
+        target_epoch: "11111111-1111-4111-8111-111111111111".to_owned(),
+        space_id: "ws-two-phase".to_owned(),
+    };
+
+    // Fresh state starts with both two-phase flags false.
+    let mut state = ImportState::open(Some(&state_path), &fp).await.unwrap();
+    assert!(!state.is_graph_committed());
+    assert!(!state.phase_state().cas_backfill_verified);
+    assert_eq!(state.phase_state().graph_committed_at_ms, None);
+    assert_eq!(state.phase_state().cas_backfill_verified_at_ms, None);
+    assert_eq!(state.phase_state().cas_backfill_target_root, None);
+
+    // Phase 1: mark graph_committed and verify persistence across reopen.
+    state.mark_graph_committed(1_700_000_001_000).await.unwrap();
+    assert!(state.is_graph_committed());
+    assert_eq!(
+        state.phase_state().graph_committed_at_ms,
+        Some(1_700_000_001_000)
+    );
+    state.close().await.unwrap();
+
+    let mut reopened = ImportState::open(Some(&state_path), &fp).await.unwrap();
+    assert!(reopened.is_graph_committed());
+    assert_eq!(
+        reopened.phase_state().graph_committed_at_ms,
+        Some(1_700_000_001_000)
+    );
+    assert!(!reopened.phase_state().cas_backfill_verified);
+    assert_eq!(reopened.phase_state().cas_backfill_target_root, None);
+    assert_eq!(
+        reopened
+            .meta_value(META_GRAPH_COMMITTED)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("true")
+    );
+    assert_eq!(
+        reopened
+            .meta_value(META_GRAPH_COMMITTED_AT_MS)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("1700000001000")
+    );
+
+    // Empty CAS target root is rejected fail-closed.
+    assert!(
+        reopened
+            .mark_cas_backfill_verified(1_700_000_002_000, "   ")
+            .await
+            .is_err()
+    );
+
+    // Phase 2: mark cas_backfill_verified bound to a canonical target root and verify across reopen.
+    reopened
+        .mark_cas_backfill_verified(1_700_000_002_000, "/srv/cas-a")
+        .await
+        .unwrap();
+    reopened.close().await.unwrap();
+
+    let mut verified = ImportState::open(Some(&state_path), &fp).await.unwrap();
+    assert!(verified.is_graph_committed());
+    assert!(verified.phase_state().cas_backfill_verified);
+    assert_eq!(
+        verified.phase_state().cas_backfill_verified_at_ms,
+        Some(1_700_000_002_000)
+    );
+    assert_eq!(
+        verified.phase_state().cas_backfill_target_root.as_deref(),
+        Some("/srv/cas-a")
+    );
+    assert_eq!(
+        verified
+            .meta_value(META_CAS_BACKFILL_VERIFIED)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("true")
+    );
+    assert_eq!(
+        verified
+            .meta_value(META_CAS_BACKFILL_VERIFIED_AT_MS)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("1700000002000")
+    );
+    assert_eq!(
+        verified
+            .meta_value(META_CAS_BACKFILL_TARGET_ROOT)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("/srv/cas-a")
+    );
+
+    // Clearing cas_backfill_verified resets CAS markers + bound target while preserving graph_committed.
+    verified.clear_cas_backfill_verified().await.unwrap();
+    verified.close().await.unwrap();
+
+    let cleared = ImportState::open(Some(&state_path), &fp).await.unwrap();
+    assert!(cleared.is_graph_committed());
+    assert!(!cleared.phase_state().cas_backfill_verified);
+    assert_eq!(cleared.phase_state().cas_backfill_verified_at_ms, None);
+    assert_eq!(cleared.phase_state().cas_backfill_target_root, None);
+    assert_eq!(
+        cleared
+            .meta_value(META_CAS_BACKFILL_VERIFIED)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("false")
+    );
+    assert_eq!(
+        cleared
+            .meta_value(META_CAS_BACKFILL_VERIFIED_AT_MS)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        cleared
+            .meta_value(META_CAS_BACKFILL_TARGET_ROOT)
+            .await
+            .unwrap(),
+        None
+    );
+    cleared.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn two_phase_graph_only_and_resumable_adopt_only_workflow() {
+    use super::state::{ImportState, ResumeFingerprint, TRANSFORM_VERSION};
+    use clap::Parser;
+
+    // 1. CLI parsing verifies --graph-only, --adopt-only, and mutual exclusion.
+    let parsed_graph = super::Cli::try_parse_from([
+        "native_import",
+        "import",
+        "--bundle",
+        "/tmp/bundle.sqlite",
+        "--target-sqlite",
+        "/tmp/target.sqlite",
+        "--graph-only",
+    ])
+    .unwrap();
+    let super::Command::Import(graph_cli) = parsed_graph.command else {
+        panic!("expected Import command");
+    };
+    assert!(graph_cli.graph_only);
+    assert!(!graph_cli.adopt_only);
+    assert!(!graph_cli.views_only);
+
+    let parsed_adopt = super::Cli::try_parse_from([
+        "native_import",
+        "import",
+        "--bundle",
+        "/tmp/bundle.sqlite",
+        "--target-sqlite",
+        "/tmp/target.sqlite",
+        "--cas-target-root",
+        "/tmp/cas",
+        "--adopt-only",
+    ])
+    .unwrap();
+    let super::Command::Import(adopt_cli) = parsed_adopt.command else {
+        panic!("expected Import command");
+    };
+    assert!(adopt_cli.adopt_only);
+    assert!(!adopt_cli.graph_only);
+
+    for conflicting in [
+        &["--graph-only", "--adopt-only"][..],
+        &["--graph-only", "--views-only"][..],
+        &["--adopt-only", "--views-only"][..],
+    ] {
+        let mut argv = vec![
+            "native_import",
+            "import",
+            "--bundle",
+            "/tmp/bundle.sqlite",
+            "--target-sqlite",
+            "/tmp/target.sqlite",
+        ];
+        argv.extend_from_slice(conflicting);
+        assert!(
+            super::Cli::try_parse_from(argv).is_err(),
+            "conflicting flags {conflicting:?} must be rejected by CLI parser"
+        );
+    }
+
+    let fx = SyntheticFixture::build().await;
+
+    // 2. --adopt-only fails closed without --cas-target-root, with :memory:, or before graph commit.
+    let mut missing_cas = fx.import_args(false);
+    missing_cas.adopt_only = true;
+    missing_cas.cas_target_root = None;
+    let err = importer::run(missing_cas).await.unwrap_err();
+    assert!(err.to_string().contains("--cas-target-root"), "got: {err}");
+
+    let mut mem_adopt = fx.import_args(false);
+    mem_adopt.adopt_only = true;
+    mem_adopt.state_db = Some(PathBuf::from(":memory:"));
+    let err = importer::run(mem_adopt).await.unwrap_err();
+    assert!(
+        err.to_string().contains("persistent --state-db"),
+        "got: {err}"
+    );
+
+    let mut premature_adopt = fx.import_args(false);
+    premature_adopt.adopt_only = true;
+    let err = importer::run(premature_adopt).await.unwrap_err();
+    assert!(
+        err.to_string().contains("graph_committed=true"),
+        "adopt-only before graph commit must fail closed, got: {err}"
+    );
+
+    // 3. Phase 1: --graph-only commits graph, daily views, and search immediately without CAS I/O.
+    let mut graph_args = fx.import_args(true);
+    graph_args.graph_only = true;
+    let graph_report = importer::run(graph_args).await.unwrap();
+    assert!(graph_report.graph_only);
+    assert!(!graph_report.adopt_only);
+    assert!(graph_report.graph_committed);
+    assert!(graph_report.graph_committed_at_ms.is_some());
+    assert!(!graph_report.cas_backfill_verified);
+    assert_eq!(graph_report.cas_backfill_verified_at_ms, None);
+    assert_eq!(graph_report.cas.unique_blobs, 0);
+    assert_eq!(graph_report.cas.linked, 0);
+    assert_eq!(graph_report.cas.ready_registered, 0);
+    assert!(!graph_report.views.is_empty());
+    assert!(graph_report.counts.files > 1);
+    assert!(
+        !fx.cas_target_dir.exists()
+            || std::fs::read_dir(&fx.cas_target_dir)
+                .unwrap()
+                .next()
+                .is_none(),
+        "--graph-only must not write into --cas-target-root"
+    );
+
+    // Inspect persistent state DB directly to verify graph_committed=true and cas_backfill_verified=false.
+    let target_url = importer::sqlite_rwc_url(&fx.sqlite_path).unwrap();
+    let owner = Owner::open_existing(&target_url).await.unwrap();
+    let target_epoch = owner
+        .item_state(weft_core::items::ItemSpaceKey {
+            app_id: "trove".into(),
+            workspace_id: graph_report.space_id.clone(),
+        })
+        .await
+        .unwrap()
+        .epoch;
+    owner.close().await.unwrap();
+    let bundle = super::bundle::Bundle::open(&fx.bundle_path).await.unwrap();
+    let fp = ResumeFingerprint {
+        bundle_sha256: bundle.sha256().to_owned(),
+        transform_version: TRANSFORM_VERSION.to_owned(),
+        target_epoch,
+        space_id: graph_report.space_id.clone(),
+    };
+    bundle.close().await.unwrap();
+
+    let state_after_graph = ImportState::open(Some(&fx.state_db_path), &fp)
+        .await
+        .unwrap();
+    assert!(state_after_graph.is_graph_committed());
+    assert!(!state_after_graph.phase_state().cas_backfill_verified);
+    state_after_graph.close().await.unwrap();
+
+    // 4. Phase 2a: Partial CAS source root adopts available blob but leaves cas_backfill_verified=false.
+    let partial_source = fx._dir.path().join("cas-partial-source");
+    let (first_hash, _) = fx.blob_hashes.values().next().unwrap().clone();
+    let prefix = &first_hash[..2];
+    std::fs::create_dir_all(partial_source.join(prefix)).unwrap();
+    std::fs::copy(
+        fx.cas_source_dir.join(prefix).join(&first_hash),
+        partial_source.join(prefix).join(&first_hash),
+    )
+    .unwrap();
+
+    let mut partial_adopt = fx.import_args(false);
+    partial_adopt.adopt_only = true;
+    partial_adopt.cas_source_roots = vec![partial_source];
+    partial_adopt.cas_jobs = Some(1);
+    let partial_report = importer::run(partial_adopt).await.unwrap();
+    assert!(partial_report.adopt_only);
+    assert!(!partial_report.graph_only);
+    assert!(partial_report.graph_committed);
+    assert!(!partial_report.cas_backfill_verified);
+    assert_eq!(partial_report.cas_backfill_verified_at_ms, None);
+    assert_eq!(partial_report.cas.linked, 1);
+    assert!(partial_report.cas.missing_source > 0);
+    assert!(partial_report.cas.ready_registered >= 1);
+
+    // 5. Phase 2b: Resume --adopt-only with full CAS source root + dynamic --cas-jobs 2 verifies completion.
+    let mut full_adopt = fx.import_args(false);
+    full_adopt.adopt_only = true;
+    full_adopt.cas_jobs = Some(2);
+    let full_report = importer::run(full_adopt).await.unwrap();
+    let expected_canonical_cas = std::fs::canonicalize(&fx.cas_target_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(full_report.adopt_only);
+    assert!(full_report.graph_committed);
+    assert!(full_report.cas_backfill_verified);
+    assert!(full_report.cas_backfill_verified_at_ms.is_some());
+    assert_eq!(
+        full_report.cas_backfill_target_root.as_deref(),
+        Some(expected_canonical_cas.as_str())
+    );
+    assert_eq!(full_report.cas.already_present, 1);
+    assert_eq!(full_report.cas.missing_source, 0);
+    assert!(full_report.cas.linked > 0);
+    assert!(full_report.cas.ready_already_set >= 1);
+    assert!(full_report.cas.ready_registered > 0);
+
+    let state_after_adopt = ImportState::open(Some(&fx.state_db_path), &fp)
+        .await
+        .unwrap();
+    assert!(state_after_adopt.is_graph_committed());
+    assert!(state_after_adopt.phase_state().cas_backfill_verified);
+    assert!(
+        state_after_adopt
+            .phase_state()
+            .cas_backfill_verified_at_ms
+            .is_some()
+    );
+    assert_eq!(
+        state_after_adopt
+            .phase_state()
+            .cas_backfill_target_root
+            .as_deref(),
+        Some(expected_canonical_cas.as_str())
+    );
+    state_after_adopt.close().await.unwrap();
+
+    // 6. Phase 2c: Re-running --adopt-only is fully idempotent.
+    let mut replay_adopt = fx.import_args(false);
+    replay_adopt.adopt_only = true;
+    let replay_report = importer::run(replay_adopt).await.unwrap();
+    assert!(replay_report.adopt_only);
+    assert!(replay_report.graph_committed);
+    assert!(replay_report.cas_backfill_verified);
+    assert_eq!(
+        replay_report.cas_backfill_target_root.as_deref(),
+        Some(expected_canonical_cas.as_str())
+    );
+    assert_eq!(replay_report.cas.missing_source, 0);
+    assert_eq!(replay_report.cas.linked, 0);
+    assert_eq!(
+        replay_report.cas.already_present,
+        replay_report.cas.unique_blobs
+    );
+    assert_eq!(replay_report.cas.ready_registered, 0);
+}
+
+#[tokio::test]
+async fn graph_only_rejects_in_memory_state_db_before_mutating_target_library() {
+    let fx = SyntheticFixture::build().await;
+    assert!(!fx.sqlite_path.exists());
+
+    let mut args = fx.import_args(true);
+    args.graph_only = true;
+    args.state_db = Some(PathBuf::from(":memory:"));
+
+    let err = importer::run(args)
+        .await
+        .expect_err("--graph-only with :memory: state db must fail closed");
+    assert!(
+        err.to_string().contains("persistent --state-db"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !fx.sqlite_path.exists(),
+        "--graph-only must reject :memory: before creating or mutating target SQLite"
+    );
+}
+
+#[tokio::test]
+async fn adopt_only_rejects_same_size_corrupted_existing_cas_blob_and_clears_verified_marker() {
+    use super::state::{ImportState, ResumeFingerprint, TRANSFORM_VERSION};
+
+    let fx = SyntheticFixture::build().await;
+
+    // 1. Complete graph import + verified CAS adopt.
+    let mut graph_args = fx.import_args(false);
+    graph_args.graph_only = true;
+    let graph_report = importer::run(graph_args).await.unwrap();
+    assert!(graph_report.graph_committed);
+
+    let mut adopt_args = fx.import_args(false);
+    adopt_args.adopt_only = true;
+    let ok_report = importer::run(adopt_args).await.unwrap();
+    assert!(ok_report.cas_backfill_verified);
+
+    // 2. Corrupt an existing CAS object in place with the EXACT SAME byte length.
+    // Unlink-and-replace a dedicated inode so the source CAS copy remains untouched.
+    let (target_hash, expected_size) = fx.blob_hashes.values().next().unwrap().clone();
+    let obj_path = weft_core::files::FileStore::open(&fx.cas_target_dir)
+        .unwrap()
+        .ready_path(&target_hash)
+        .unwrap();
+    let mut corrupted = std::fs::read(&obj_path).unwrap();
+    assert_eq!(corrupted.len() as u64, expected_size);
+    corrupted[0] ^= 0xff;
+    std::fs::remove_file(&obj_path).unwrap();
+    std::fs::write(&obj_path, &corrupted).unwrap();
+    assert_eq!(
+        std::fs::metadata(&obj_path).unwrap().len(),
+        expected_size,
+        "corrupted object must have identical byte length"
+    );
+
+    // 3. Re-running --adopt-only MUST detect the same-size corruption, fail closed,
+    //    and clear the persisted `cas_backfill_verified` marker.
+    let mut verify_args = fx.import_args(false);
+    verify_args.adopt_only = true;
+    let err = importer::run(verify_args)
+        .await
+        .expect_err("same-size corrupt existing CAS object must not pass verification");
+    assert!(
+        err.to_string().contains("integrity") || err.to_string().contains("verification failed"),
+        "expected integrity failure, got: {err}"
+    );
+
+    let target_url = importer::sqlite_rwc_url(&fx.sqlite_path).unwrap();
+    let owner = Owner::open_existing(&target_url).await.unwrap();
+    let target_epoch = owner
+        .item_state(weft_core::items::ItemSpaceKey {
+            app_id: "trove".into(),
+            workspace_id: graph_report.space_id.clone(),
+        })
+        .await
+        .unwrap()
+        .epoch;
+    owner.close().await.unwrap();
+    let bundle = super::bundle::Bundle::open(&fx.bundle_path).await.unwrap();
+    let fp = ResumeFingerprint {
+        bundle_sha256: bundle.sha256().to_owned(),
+        transform_version: TRANSFORM_VERSION.to_owned(),
+        target_epoch,
+        space_id: graph_report.space_id,
+    };
+    bundle.close().await.unwrap();
+
+    let state = ImportState::open(Some(&fx.state_db_path), &fp)
+        .await
+        .unwrap();
+    assert!(state.is_graph_committed());
+    assert!(
+        !state.phase_state().cas_backfill_verified,
+        "corrupt CAS re-verification must leave cas_backfill_verified=false"
+    );
+    assert_eq!(state.phase_state().cas_backfill_verified_at_ms, None);
+    assert_eq!(state.phase_state().cas_backfill_target_root, None);
+    state.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn cas_backfill_verification_binds_target_root_and_clears_before_different_target_failure() {
+    use super::state::{ImportState, ResumeFingerprint, TRANSFORM_VERSION};
+
+    let fx = SyntheticFixture::build().await;
+    let cas_a = fx._dir.path().join("cas-target-a");
+    let cas_b = fx._dir.path().join("cas-target-b");
+    let cas_c = fx._dir.path().join("cas-target-c");
+
+    // 1. Commit graph and verify CAS A cleanly.
+    let mut graph_args = fx.import_args(false);
+    graph_args.graph_only = true;
+    let graph_report = importer::run(graph_args).await.unwrap();
+
+    let mut adopt_a = fx.import_args(false);
+    adopt_a.adopt_only = true;
+    adopt_a.cas_target_root = Some(cas_a.clone());
+    let report_a = importer::run(adopt_a).await.unwrap();
+    let canonical_a = std::fs::canonicalize(&cas_a)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(report_a.cas_backfill_verified);
+    assert_eq!(
+        report_a.cas_backfill_target_root.as_deref(),
+        Some(canonical_a.as_str())
+    );
+
+    // 2. Attempt adoption into CAS B with a corrupt source file so adoption FAILS mid-scan.
+    let bad_source = fx._dir.path().join("bad-source-for-b");
+    let (bad_hash, bad_size) = fx.blob_hashes.values().next().unwrap().clone();
+    let bad_dir = bad_source.join(&bad_hash[..2]);
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    std::fs::write(bad_dir.join(&bad_hash), vec![0x55u8; bad_size as usize]).unwrap();
+
+    let mut adopt_b = fx.import_args(false);
+    adopt_b.adopt_only = true;
+    adopt_b.cas_target_root = Some(cas_b.clone());
+    adopt_b.cas_source_roots = vec![bad_source];
+    adopt_b.cas_jobs = Some(1);
+    let err_b = importer::run(adopt_b)
+        .await
+        .expect_err("corrupt source during CAS B adoption must fail");
+    assert!(
+        err_b.to_string().contains(&bad_hash) || err_b.to_string().contains("integrity"),
+        "unexpected error for CAS B: {err_b}"
+    );
+
+    // 3. Persisted state MUST have cleared CAS A's verification BEFORE scanning CAS B
+    //    so incomplete CAS B never inherits `cas_backfill_verified=true`.
+    let target_url = importer::sqlite_rwc_url(&fx.sqlite_path).unwrap();
+    let owner = Owner::open_existing(&target_url).await.unwrap();
+    let target_epoch = owner
+        .item_state(weft_core::items::ItemSpaceKey {
+            app_id: "trove".into(),
+            workspace_id: graph_report.space_id.clone(),
+        })
+        .await
+        .unwrap()
+        .epoch;
+    owner.close().await.unwrap();
+    let bundle = super::bundle::Bundle::open(&fx.bundle_path).await.unwrap();
+    let fp = ResumeFingerprint {
+        bundle_sha256: bundle.sha256().to_owned(),
+        transform_version: TRANSFORM_VERSION.to_owned(),
+        target_epoch,
+        space_id: graph_report.space_id,
+    };
+    bundle.close().await.unwrap();
+
+    let state_after_b = ImportState::open(Some(&fx.state_db_path), &fp)
+        .await
+        .unwrap();
+    assert!(state_after_b.is_graph_committed());
+    assert!(
+        !state_after_b.phase_state().cas_backfill_verified,
+        "failed CAS B backfill must leave cas_backfill_verified=false"
+    );
+    assert_eq!(
+        state_after_b.phase_state().cas_backfill_verified_at_ms,
+        None
+    );
+    assert_eq!(state_after_b.phase_state().cas_backfill_target_root, None);
+    state_after_b.close().await.unwrap();
+
+    // 4. Cleanly adopting into CAS C re-verifies and binds `cas_backfill_target_root` to CAS C.
+    let mut adopt_c = fx.import_args(false);
+    adopt_c.adopt_only = true;
+    adopt_c.cas_target_root = Some(cas_c.clone());
+    let report_c = importer::run(adopt_c).await.unwrap();
+    let canonical_c = std::fs::canonicalize(&cas_c)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert_ne!(canonical_a, canonical_c);
+    assert!(report_c.cas_backfill_verified);
+    assert_eq!(
+        report_c.cas_backfill_target_root.as_deref(),
+        Some(canonical_c.as_str())
+    );
+
+    let state_after_c = ImportState::open(Some(&fx.state_db_path), &fp)
+        .await
+        .unwrap();
+    assert!(state_after_c.phase_state().cas_backfill_verified);
+    assert_eq!(
+        state_after_c
+            .phase_state()
+            .cas_backfill_target_root
+            .as_deref(),
+        Some(canonical_c.as_str())
+    );
+    state_after_c.close().await.unwrap();
 }

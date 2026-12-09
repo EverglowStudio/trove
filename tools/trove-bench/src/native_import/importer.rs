@@ -115,8 +115,14 @@ pub struct ImportArgs {
     #[arg(long)]
     pub save_views: bool,
     /// Only (re-)save the daily views from `provider_specs` without importing rows.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["graph_only", "adopt_only"])]
     pub views_only: bool,
+    /// Commit graph tables, daily views, and search index without running CAS adoption or version-pin registration.
+    #[arg(long, conflicts_with_all = ["views_only", "adopt_only"])]
+    pub graph_only: bool,
+    /// Run CAS adoption, Ready registration, and version-pin registration against an already-committed graph (`graph_committed=true` in `--state-db`).
+    #[arg(long, conflicts_with_all = ["views_only", "graph_only"])]
+    pub adopt_only: bool,
     /// Target library workspace ID (reuses unique existing space or creates a new UUIDv7).
     #[arg(long, value_name = "ID")]
     pub space_id: Option<String>,
@@ -220,6 +226,13 @@ pub struct ImportReport {
     pub space_id: String,
     pub profile_name: Option<String>,
     pub views_only: bool,
+    pub graph_only: bool,
+    pub adopt_only: bool,
+    pub graph_committed: bool,
+    pub graph_committed_at_ms: Option<i64>,
+    pub cas_backfill_verified: bool,
+    pub cas_backfill_verified_at_ms: Option<i64>,
+    pub cas_backfill_target_root: Option<String>,
     pub batches_applied: usize,
     pub wal_checkpoints: usize,
     pub counts: TableCounts,
@@ -2448,68 +2461,104 @@ async fn adopt_and_register_cas(
                                 break;
                             };
                             let size = *size;
-                            if store_for_adopt
-                                .open_reader(hash)
-                                .is_ok_and(|reader| reader.manifest().size == size)
-                            {
-                                already_present.fetch_add(1, Ordering::Relaxed);
-                                local_ready.push(hash.clone());
-                            } else if let Some(src) = find_cas_source_file(&source_roots, hash) {
-                                let expected = Manifest {
-                                    hash: hash.clone(),
-                                    size,
-                                };
-                                match store_for_adopt.adopt_immutable_object(&src, &expected, &cancel) {
-                                    Ok(Adoption::Linked) => {
-                                        linked.fetch_add(1, Ordering::Relaxed);
-                                        local_ready.push(hash.clone());
+                            match store_for_adopt.inspect_object(hash, Some(size), &cancel) {
+                                Ok(manifest) if manifest.hash == *hash && manifest.size == size => {
+                                    already_present.fetch_add(1, Ordering::Relaxed);
+                                    local_ready.push(hash.clone());
+                                }
+                                Ok(manifest) => {
+                                    failed.store(true, Ordering::Relaxed);
+                                    let mut guard = first_err.lock().unwrap();
+                                    if guard.is_none() {
+                                        *guard = Some(format!(
+                                            "existing CAS object manifest mismatch for {hash} ({size}B): got {} ({}B)",
+                                            manifest.hash, manifest.size
+                                        ));
                                     }
-                                    Ok(Adoption::Reused) => {
-                                        reused.fetch_add(1, Ordering::Relaxed);
-                                        local_ready.push(hash.clone());
-                                    }
-                                    Err(FileError::Io(io_err)) if io_err.raw_os_error() == Some(18) => {
-                                        match store_for_adopt.import_file_cancellable(&src, &cancel) {
-                                            Ok(manifest) if manifest.hash == expected.hash && manifest.size == expected.size => {
-                                                copied.fetch_add(1, Ordering::Relaxed);
+                                    break;
+                                }
+                                Err(FileError::Io(io_err))
+                                    if io_err.kind() == std::io::ErrorKind::NotFound =>
+                                {
+                                    if let Some(src) = find_cas_source_file(&source_roots, hash) {
+                                        let expected = Manifest {
+                                            hash: hash.clone(),
+                                            size,
+                                        };
+                                        match store_for_adopt.adopt_immutable_object(
+                                            &src,
+                                            &expected,
+                                            &cancel,
+                                        ) {
+                                            Ok(Adoption::Linked) => {
+                                                linked.fetch_add(1, Ordering::Relaxed);
                                                 local_ready.push(hash.clone());
                                             }
-                                            Ok(manifest) => {
-                                                failed.store(true, Ordering::Relaxed);
-                                                let mut guard = first_err.lock().unwrap();
-                                                if guard.is_none() {
-                                                    *guard = Some(format!(
-                                                        "CAS import hash/size mismatch for {}: expected {} ({}B), got {} ({}B)",
-                                                        src.display(),
-                                                        expected.hash,
-                                                        expected.size,
-                                                        manifest.hash,
-                                                        manifest.size
-                                                    ));
+                                            Ok(Adoption::Reused) => {
+                                                reused.fetch_add(1, Ordering::Relaxed);
+                                                local_ready.push(hash.clone());
+                                            }
+                                            Err(FileError::Io(io_err))
+                                                if io_err.raw_os_error() == Some(18) =>
+                                            {
+                                                match store_for_adopt
+                                                    .import_file_cancellable(&src, &cancel)
+                                                {
+                                                    Ok(manifest)
+                                                        if manifest.hash == expected.hash
+                                                            && manifest.size == expected.size =>
+                                                    {
+                                                        copied.fetch_add(1, Ordering::Relaxed);
+                                                        local_ready.push(hash.clone());
+                                                    }
+                                                    Ok(manifest) => {
+                                                        failed.store(true, Ordering::Relaxed);
+                                                        let mut guard = first_err.lock().unwrap();
+                                                        if guard.is_none() {
+                                                            *guard = Some(format!(
+                                                                "CAS import hash/size mismatch for {}: expected {} ({}B), got {} ({}B)",
+                                                                src.display(),
+                                                                expected.hash,
+                                                                expected.size,
+                                                                manifest.hash,
+                                                                manifest.size
+                                                            ));
+                                                        }
+                                                        break;
+                                                    }
+                                                    Err(err) => {
+                                                        failed.store(true, Ordering::Relaxed);
+                                                        let mut guard = first_err.lock().unwrap();
+                                                        if guard.is_none() {
+                                                            *guard = Some(err.to_string());
+                                                        }
+                                                        break;
+                                                    }
                                                 }
-                                                break;
                                             }
                                             Err(err) => {
                                                 failed.store(true, Ordering::Relaxed);
                                                 let mut guard = first_err.lock().unwrap();
                                                 if guard.is_none() {
-                                                    *guard = Some(err.to_string());
+                                                    *guard = Some(format!("adopt {hash}: {err}"));
                                                 }
                                                 break;
                                             }
                                         }
-                                    }
-                                    Err(err) => {
-                                        failed.store(true, Ordering::Relaxed);
-                                        let mut guard = first_err.lock().unwrap();
-                                        if guard.is_none() {
-                                            *guard = Some(format!("adopt {hash}: {err}"));
-                                        }
-                                        break;
+                                    } else {
+                                        missing_source.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
-                            } else {
-                                missing_source.fetch_add(1, Ordering::Relaxed);
+                                Err(err) => {
+                                    failed.store(true, Ordering::Relaxed);
+                                    let mut guard = first_err.lock().unwrap();
+                                    if guard.is_none() {
+                                        *guard = Some(format!(
+                                            "existing CAS object integrity verification failed for {hash} ({size}B): {err}"
+                                        ));
+                                    }
+                                    break;
+                                }
                             }
                             let done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
                             if done.is_multiple_of(512) || done == total_blobs {
@@ -2670,11 +2719,108 @@ fn default_state_db_path(bundle: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|dur| i64::try_from(dur.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+async fn build_adopt_only_pin_scope_context(
+    bundle: &Bundle,
+    files: &[FileRow],
+    state: &ImportState,
+) -> Result<super::version_pins::ImportedScopeContext, BoxError> {
+    let authors = bundle.authors().await?;
+    let mut author_scopes: BTreeMap<i64, AccountScope> = BTreeMap::new();
+    for author in &authors {
+        let (_, scope, _) = canonicalize_author_external_id(
+            &author.source_provider,
+            &author.external_ns,
+            &author.external_val,
+            author.account_scope.as_deref(),
+        )?;
+        author_scopes.insert(author.id, scope);
+    }
+
+    let artifacts = bundle.artifacts().await?;
+    let artifact_by_id: BTreeMap<i64, &ArtifactRow> =
+        artifacts.iter().map(|row| (row.id, row)).collect();
+    let mut resolved_artifact_scopes: BTreeMap<i64, (String, String, AccountScope)> =
+        BTreeMap::new();
+    for artifact in &artifacts {
+        let binding = ProviderBinding::from_raw(&artifact.source_provider)?;
+        let explicit_scope = AccountScope::from_optional(
+            artifact
+                .account_scope
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        )?;
+        let (_, ns_scope) = identity::resolve_namespace_account_scope(
+            &binding.publication_provider,
+            &artifact.external_ns,
+        )?;
+        let effective_scope = merge_scopes(&explicit_scope, &ns_scope)?;
+        resolved_artifact_scopes.insert(
+            artifact.id,
+            (binding.slug, binding.publication_provider, effective_scope),
+        );
+    }
+
+    let edges = bundle.edges().await?;
+    Ok(build_scope_context(
+        files,
+        &artifact_by_id,
+        &resolved_artifact_scopes,
+        &edges,
+        &author_scopes,
+        state,
+    ))
+}
+
+fn canonical_cas_target_root(path: &Path) -> Result<String, BoxError> {
+    let canonical = std::fs::canonicalize(path).map_err(|err| {
+        format!(
+            "failed to canonicalize --cas-target-root {}: {err}",
+            path.display()
+        )
+    })?;
+    Ok(canonical.to_string_lossy().into_owned())
+}
+
 pub async fn run(args: ImportArgs) -> Result<ImportReport, BoxError> {
     Box::pin(run_inner(args)).await
 }
 
 async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
+    let mode_count =
+        usize::from(args.views_only) + usize::from(args.graph_only) + usize::from(args.adopt_only);
+    if mode_count > 1 {
+        return Err(
+            "flags --views-only, --graph-only, and --adopt-only are mutually exclusive".into(),
+        );
+    }
+    if args.adopt_only && args.cas_target_root.is_none() {
+        return Err("--adopt-only requires --cas-target-root".into());
+    }
+    let state_is_memory = args
+        .state_db
+        .as_deref()
+        .is_some_and(|p| p.to_str() == Some(":memory:"));
+    if args.graph_only && state_is_memory {
+        return Err(
+            "--graph-only requires a persistent --state-db (cannot use :memory:) so --adopt-only can resume"
+                .into(),
+        );
+    }
+    if args.adopt_only && state_is_memory {
+        return Err(
+            "--adopt-only requires a persistent --state-db with graph_committed=true".into(),
+        );
+    }
+
     let total_start = Instant::now();
     let open_start = Instant::now();
 
@@ -2775,6 +2921,13 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
             space_id,
             profile_name: args.profile_name,
             views_only: true,
+            graph_only: false,
+            adopt_only: false,
+            graph_committed: false,
+            graph_committed_at_ms: None,
+            cas_backfill_verified: false,
+            cas_backfill_verified_at_ms: None,
+            cas_backfill_target_root: None,
             batches_applied: 0,
             wal_checkpoints: 0,
             counts,
@@ -2807,6 +2960,170 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
         .clone()
         .unwrap_or_else(|| default_state_db_path(&args.bundle));
     let mut state = ImportState::open(Some(&state_path), &fingerprint).await?;
+
+    if args.adopt_only {
+        if !state.is_graph_committed() {
+            let _ = state.close().await;
+            let _ = bundle.close().await;
+            let _ = owner.close().await;
+            return Err(
+                "--adopt-only requires a committed graph in --state-db (graph_committed=true); run graph import first"
+                    .into(),
+            );
+        }
+        let cas_target = args
+            .cas_target_root
+            .as_deref()
+            .ok_or("--adopt-only requires --cas-target-root")?;
+        let files = bundle.files().await?;
+        let mut imported_file_blobs: Vec<(String, String, u64)> = Vec::with_capacity(files.len());
+        for row in &files {
+            let file_uuid = state.get_item("files", row.id).ok_or_else(|| {
+                format!(
+                    "--adopt-only missing committed file UUID in state db for file id={}",
+                    row.id
+                )
+            })?;
+            let size = u64::try_from(row.size_bytes)
+                .map_err(|_| format!("negative size_bytes on file id={}", row.id))?;
+            let blake3_hex = row.blake3_hex.trim().to_ascii_lowercase();
+            if !is_valid_cas_hash(&blake3_hex) {
+                return Err(
+                    format!("invalid blake3_hex on file id={}: {blake3_hex}", row.id).into(),
+                );
+            }
+            imported_file_blobs.push((file_uuid.to_owned(), blake3_hex, size));
+        }
+
+        let ledger_rows = bundle.ingest_ledger().await?;
+        counts.ingest_ledger_rows = ledger_rows.len();
+        let pin_scope_ctx = if ledger_rows.is_empty() {
+            None
+        } else {
+            Some(Box::pin(build_adopt_only_pin_scope_context(&bundle, &files, &state)).await?)
+        };
+
+        let target_space = library.space();
+        // Invalidate any prior CAS backfill verification BEFORE starting a scan so
+        // an interrupted, failed, or different-target backfill can never leave a
+        // stale `cas_backfill_verified=true` marker behind.
+        if let Err(err) = state.clear_cas_backfill_verified().await {
+            let _ = state.close().await;
+            let _ = bundle.close().await;
+            let _ = owner.close().await;
+            return Err(err);
+        }
+
+        let cas_start = Instant::now();
+        let cas = match Box::pin(adopt_and_register_cas(
+            &owner,
+            &target_space,
+            CasAdoptOptions {
+                target_root: cas_target,
+                source_roots: &args.cas_source_roots,
+                register_ready: args.register_ready,
+                jobs: args.cas_jobs,
+            },
+            &imported_file_blobs,
+            &progress,
+        ))
+        .await
+        {
+            Ok(cas) => cas,
+            Err(err) => {
+                let _ = state.close().await;
+                let _ = bundle.close().await;
+                let _ = owner.close().await;
+                return Err(err);
+            }
+        };
+        timings.cas_and_ready_ms = elapsed_ms(cas_start);
+
+        if cas.missing_source == 0 {
+            let canonical_target = match canonical_cas_target_root(cas_target) {
+                Ok(path) => path,
+                Err(err) => {
+                    let _ = state.close().await;
+                    let _ = bundle.close().await;
+                    let _ = owner.close().await;
+                    return Err(err);
+                }
+            };
+            if let Err(err) = state
+                .mark_cas_backfill_verified(now_epoch_ms(), &canonical_target)
+                .await
+            {
+                let _ = state.close().await;
+                let _ = bundle.close().await;
+                let _ = owner.close().await;
+                return Err(err);
+            }
+            progress.emit_transition(
+                "cas_backfill_verified",
+                None,
+                cas.unique_blobs as u64,
+                0,
+                Some("verified"),
+            );
+        }
+        let phase_state = state.phase_state().clone();
+
+        state.close().await?;
+        bundle.close().await?;
+        owner.close().await?;
+
+        let pins_start = Instant::now();
+        let version_pins = if let Some(scope_ctx) = pin_scope_ctx.as_ref() {
+            Box::pin(register_offline_version_pins(
+                &target_url,
+                &target_space,
+                Some(cas_target),
+                &ledger_rows,
+                scope_ctx,
+                &progress,
+            ))
+            .await?
+        } else {
+            super::version_pins::VersionPinStats::default()
+        };
+        timings.version_pins_ms = elapsed_ms(pins_start);
+
+        let peak_rss_kib = progress.peak_rss_kib().or_else(sample_rss_kib);
+        drop(_liveness);
+        progress.emit_transition("done", None, cas.unique_blobs as u64, 0, Some("adopt_only"));
+
+        timings.total_ms = elapsed_ms(total_start);
+        let report = ImportReport {
+            space_id,
+            profile_name: args.profile_name,
+            views_only: false,
+            graph_only: false,
+            adopt_only: true,
+            graph_committed: phase_state.graph_committed,
+            graph_committed_at_ms: phase_state.graph_committed_at_ms,
+            cas_backfill_verified: phase_state.cas_backfill_verified,
+            cas_backfill_verified_at_ms: phase_state.cas_backfill_verified_at_ms,
+            cas_backfill_target_root: phase_state.cas_backfill_target_root,
+            batches_applied: 0,
+            wal_checkpoints: 0,
+            counts,
+            unmapped_creators: Vec::new(),
+            unclassified_relations: Vec::new(),
+            cas,
+            version_pin_input: version_pins.input,
+            version_pin_pinned: version_pins.pinned,
+            version_pin_mappable: version_pins.mappable,
+            version_pin_ready: version_pins.ready,
+            version_pin_inserted: version_pins.inserted,
+            version_pin_already_present: version_pins.already_present,
+            version_pin_conflicts: version_pins.conflicts,
+            views: Vec::new(),
+            timings,
+            peak_rss_kib,
+        };
+        write_report_if_requested(args.json_report.as_deref(), &report)?;
+        return Ok(report);
+    }
 
     let checkpoint_db = if is_sqlite && args.checkpoint_every > 0 {
         let db = Database::connect(&target_url).await?;
@@ -3097,28 +3414,6 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     let ledger_rows = bundle.ingest_ledger().await?;
     counts.ingest_ledger_rows = ledger_rows.len();
 
-    // CAS adoption and Ready registration.
-    let cas_start = Instant::now();
-    let target_space = library.space();
-    let cas = if let Some(cas_target) = args.cas_target_root.as_deref() {
-        Box::pin(adopt_and_register_cas(
-            &owner,
-            &target_space,
-            CasAdoptOptions {
-                target_root: cas_target,
-                source_roots: &args.cas_source_roots,
-                register_ready: args.register_ready,
-                jobs: args.cas_jobs,
-            },
-            &imported_file_blobs,
-            &progress,
-        ))
-        .await?
-    } else {
-        CasStats::default()
-    };
-    timings.cas_and_ready_ms = elapsed_ms(cas_start);
-
     // Daily views.
     let views_start = Instant::now();
     let views = if args.save_views {
@@ -3149,28 +3444,121 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     }
     timings.search_rebuild_ms = elapsed_ms(search_start);
 
-    let resolved_artifact_scopes: BTreeMap<i64, (String, String, AccountScope)> =
-        resolved_artifacts
-            .iter()
-            .map(|(&aid, resolved)| {
-                (
-                    aid,
-                    (
-                        resolved.binding.slug.clone(),
-                        resolved.binding.publication_provider.clone(),
-                        resolved.scope.clone(),
-                    ),
-                )
-            })
-            .collect();
-    let pin_scope_ctx = build_scope_context(
-        &files,
-        &artifact_by_id,
-        &resolved_artifact_scopes,
-        &edges,
-        &author_scopes,
-        &state,
+    // Persist the durable graph-committed marker BEFORE optional multi-TB CAS
+    // adoption so downstream metadata sync can start immediately and an
+    // interrupted CAS backfill can resume directly via `--adopt-only`.
+    state.mark_graph_committed(now_epoch_ms()).await?;
+    progress.emit_transition(
+        "graph_committed",
+        None,
+        apply.items_applied,
+        apply.batches_applied as u64,
+        Some("committed"),
     );
+
+    // CAS adoption and Ready registration (skipped under `--graph-only`).
+    let cas_start = Instant::now();
+    let target_space = library.space();
+    let cas = if !args.graph_only
+        && let Some(cas_target) = args.cas_target_root.as_deref()
+    {
+        // Invalidate any prior CAS backfill verification BEFORE starting a scan so
+        // an interrupted, failed, or different-target backfill never leaves a
+        // stale `cas_backfill_verified=true` marker behind.
+        if let Err(err) = state.clear_cas_backfill_verified().await {
+            apply.close().await;
+            let _ = state.close().await;
+            let _ = bundle.close().await;
+            let _ = owner.close().await;
+            return Err(err);
+        }
+
+        let cas = match Box::pin(adopt_and_register_cas(
+            &owner,
+            &target_space,
+            CasAdoptOptions {
+                target_root: cas_target,
+                source_roots: &args.cas_source_roots,
+                register_ready: args.register_ready,
+                jobs: args.cas_jobs,
+            },
+            &imported_file_blobs,
+            &progress,
+        ))
+        .await
+        {
+            Ok(cas) => cas,
+            Err(err) => {
+                apply.close().await;
+                let _ = state.close().await;
+                let _ = bundle.close().await;
+                let _ = owner.close().await;
+                return Err(err);
+            }
+        };
+        if cas.missing_source == 0 {
+            let canonical_target = match canonical_cas_target_root(cas_target) {
+                Ok(path) => path,
+                Err(err) => {
+                    apply.close().await;
+                    let _ = state.close().await;
+                    let _ = bundle.close().await;
+                    let _ = owner.close().await;
+                    return Err(err);
+                }
+            };
+            if let Err(err) = state
+                .mark_cas_backfill_verified(now_epoch_ms(), &canonical_target)
+                .await
+            {
+                apply.close().await;
+                let _ = state.close().await;
+                let _ = bundle.close().await;
+                let _ = owner.close().await;
+                return Err(err);
+            }
+            progress.emit_transition(
+                "cas_backfill_verified",
+                None,
+                cas.unique_blobs as u64,
+                0,
+                Some("verified"),
+            );
+        }
+        cas
+    } else {
+        CasStats::default()
+    };
+    timings.cas_and_ready_ms = elapsed_ms(cas_start);
+
+    let phase_state = state.phase_state().clone();
+
+    let pin_scope_ctx = if args.graph_only || ledger_rows.is_empty() {
+        None
+    } else {
+        let resolved_artifact_scopes: BTreeMap<i64, (String, String, AccountScope)> =
+            resolved_artifacts
+                .iter()
+                .map(|(&aid, resolved)| {
+                    (
+                        aid,
+                        (
+                            resolved.binding.slug.clone(),
+                            resolved.binding.publication_provider.clone(),
+                            resolved.scope.clone(),
+                        ),
+                    )
+                })
+                .collect();
+        Some(build_scope_context(
+            &files,
+            &artifact_by_id,
+            &resolved_artifact_scopes,
+            &edges,
+            &author_scopes,
+            &state,
+        ))
+    };
 
     apply.record_rss();
     let batches_applied = apply.batches_applied;
@@ -3185,15 +3573,19 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
 
     // Verified offline version-pin ledger registration into `weft-ingest`.
     let pins_start = Instant::now();
-    let version_pins = Box::pin(register_offline_version_pins(
-        &target_url,
-        &target_space,
-        args.cas_target_root.as_deref(),
-        &ledger_rows,
-        &pin_scope_ctx,
-        &progress,
-    ))
-    .await?;
+    let version_pins = if let Some(scope_ctx) = pin_scope_ctx.as_ref() {
+        Box::pin(register_offline_version_pins(
+            &target_url,
+            &target_space,
+            args.cas_target_root.as_deref(),
+            &ledger_rows,
+            scope_ctx,
+            &progress,
+        ))
+        .await?
+    } else {
+        super::version_pins::VersionPinStats::default()
+    };
     timings.version_pins_ms = elapsed_ms(pins_start);
 
     let peak_rss_kib = match (apply_peak_rss, progress.peak_rss_kib()) {
@@ -3207,7 +3599,11 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
         None,
         items_applied,
         batches_applied as u64,
-        Some("complete"),
+        Some(if args.graph_only {
+            "graph_only"
+        } else {
+            "complete"
+        }),
     );
 
     timings.total_ms = elapsed_ms(total_start);
@@ -3215,6 +3611,13 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
         space_id,
         profile_name: args.profile_name,
         views_only: false,
+        graph_only: args.graph_only,
+        adopt_only: false,
+        graph_committed: phase_state.graph_committed,
+        graph_committed_at_ms: phase_state.graph_committed_at_ms,
+        cas_backfill_verified: phase_state.cas_backfill_verified,
+        cas_backfill_verified_at_ms: phase_state.cas_backfill_verified_at_ms,
+        cas_backfill_target_root: phase_state.cas_backfill_target_root,
         batches_applied,
         wal_checkpoints,
         counts,

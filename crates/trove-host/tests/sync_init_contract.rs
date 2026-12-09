@@ -23,8 +23,8 @@ use trove_host::{
     Config, Error, TroveHost,
     progress::{ProgressEmitter, ProgressSnapshot},
     sync_init::{
-        ConvergenceDecision, ConvergenceObservation, ConvergenceTracker, FrozenTarget, SyncError,
-        SyncInitOptions, SyncInitReport, run_sync_init, version_covers,
+        ConvergenceDecision, ConvergenceObservation, ConvergenceTracker, DEFAULT_POLL_INTERVAL_MS,
+        FrozenTarget, SyncError, SyncInitOptions, SyncInitReport, run_sync_init, version_covers,
     },
 };
 use weft_core::{
@@ -2348,4 +2348,157 @@ async fn open_host_runs_non_blocking_background_search_warmup_and_auto_selects_w
     assert!(updated_page.hits.iter().any(|hit| hit.item_id == work_id));
 
     reopened.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_init_resumes_cleanly_from_persisted_cursor_after_interruption_and_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let source_root = temp.path().join("source");
+    let local_root = temp.path().join("local");
+
+    let source = TroveHost::initialize(host_config(&source_root))
+        .await
+        .unwrap();
+    TroveHost::initialize(host_config(&local_root))
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+
+    let source_lib = Library::local(source.files().owner(), WORKSPACE);
+    source_lib.catalog().initialize().await.unwrap();
+    let base_head = source
+        .files()
+        .owner()
+        .item_state(space())
+        .await
+        .unwrap()
+        .head;
+    for idx in 0..3 {
+        source_lib
+            .apply(
+                uuid_id(),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: format!("phase1-{idx}"),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into()],
+                    title: format!("Phase 1 Work {idx}"),
+                    properties: Default::default(),
+                    file: None,
+                }],
+            )
+            .await
+            .unwrap();
+    }
+    let phase1_source = source.files().owner().item_state(space()).await.unwrap();
+    assert_eq!(phase1_source.head, base_head + 3);
+
+    let tls = TlsFixture::generate();
+    let server = PeerServer::start(&source, &tls, "127.0.0.1:0".parse().unwrap()).await;
+    let (route, record) = route_and_record(
+        source.files().owner().identity(),
+        &server.url(),
+        &tls.cert_pem,
+    );
+
+    // Phase 1 sync using the default 5000ms poll interval (verifies change-driven fast convergence).
+    let local1 = TroveHost::open_for_sync(host_config(&local_root), None, route.clone())
+        .await
+        .unwrap();
+    let report1 = run_sync_init(
+        &local1,
+        route.clone(),
+        record.clone(),
+        SyncInitOptions {
+            workspace_id: WORKSPACE.into(),
+            frozen_target: Some(FrozenTarget {
+                epoch: Some(phase1_source.epoch.clone()),
+                applied_version: phase1_source.applied_version.clone(),
+            }),
+            root_item_id: None,
+            saved_view_ids: Vec::new(),
+            work_body_ids: Vec::new(),
+            select_all_work_bodies: false,
+            timeout: Duration::from_secs(30),
+            poll_interval: Duration::from_millis(DEFAULT_POLL_INTERVAL_MS),
+        },
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(report1.synced);
+    assert_eq!(report1.local_head, phase1_source.head);
+    assert_eq!(report1.local_pending, 0);
+    let local_epoch_before = report1.local_epoch.clone();
+    local1.close().await.unwrap();
+
+    // Advance source while local is offline (simulating resumption after an earlier partial run).
+    for idx in 0..3 {
+        source_lib
+            .apply(
+                uuid_id(),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: format!("phase2-{idx}"),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into()],
+                    title: format!("Phase 2 Work {idx}"),
+                    properties: Default::default(),
+                    file: None,
+                }],
+            )
+            .await
+            .unwrap();
+    }
+    let phase2_source = source.files().owner().item_state(space()).await.unwrap();
+    assert_eq!(phase2_source.head, phase1_source.head + 3);
+
+    // Reopen local and verify persisted cursor is at phase 1 before resuming to phase 2.
+    let local2 = TroveHost::open_for_sync(host_config(&local_root), None, route.clone())
+        .await
+        .unwrap();
+    let pre_resume = local2.files().owner().item_state(space()).await.unwrap();
+    assert_eq!(pre_resume.epoch, local_epoch_before);
+    assert_eq!(pre_resume.head, phase1_source.head);
+    assert_eq!(pre_resume.pending, 0);
+
+    let report2 = run_sync_init(
+        &local2,
+        route,
+        record,
+        SyncInitOptions {
+            workspace_id: WORKSPACE.into(),
+            frozen_target: Some(FrozenTarget {
+                epoch: Some(phase2_source.epoch.clone()),
+                applied_version: phase2_source.applied_version.clone(),
+            }),
+            root_item_id: None,
+            saved_view_ids: Vec::new(),
+            work_body_ids: Vec::new(),
+            select_all_work_bodies: false,
+            timeout: Duration::from_secs(30),
+            poll_interval: Duration::from_millis(DEFAULT_POLL_INTERVAL_MS),
+        },
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(report2.synced);
+    assert_eq!(report2.local_epoch, local_epoch_before);
+    assert_eq!(report2.local_head, phase2_source.head);
+    assert_eq!(report2.local_change_head, phase2_source.change_head);
+    assert_eq!(report2.local_pending, 0);
+    assert_eq!(report2.local_item_count, phase2_source.item_count);
+    assert!(version_covers(
+        &report2.local_applied_version,
+        &phase2_source.applied_version
+    ));
+
+    local2.close().await.unwrap();
+    server.stop().await;
+    source.close().await.unwrap();
 }

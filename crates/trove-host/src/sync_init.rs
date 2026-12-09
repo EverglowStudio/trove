@@ -553,6 +553,17 @@ fn check_distinct_replicas(
     Ok(())
 }
 
+/// Minimum allowed `sync-init` poll interval in milliseconds.
+pub const MIN_POLL_INTERVAL_MS: u64 = 10;
+/// Maximum allowed `sync-init` poll interval in milliseconds.
+pub const MAX_POLL_INTERVAL_MS: u64 = 5_000;
+/// Default `sync-init` poll interval in milliseconds.
+///
+/// Uses the 5-second bound so large initial syncs avoid redundant 250ms remote
+/// and SQLite `item_state` polls while `Owner::changes()` still wakes the loop
+/// promptly as replicated batches commit.
+pub const DEFAULT_POLL_INTERVAL_MS: u64 = 5_000;
+
 /// Options controlling standalone initial sync, verification, and timeouts.
 #[derive(Clone, Debug)]
 pub struct SyncInitOptions {
@@ -600,8 +611,8 @@ impl SyncInitOptions {
                 "--timeout-seconds must be at least 1",
             ));
         }
-        if self.poll_interval < Duration::from_millis(10)
-            || self.poll_interval > Duration::from_secs(5)
+        if self.poll_interval < Duration::from_millis(MIN_POLL_INTERVAL_MS)
+            || self.poll_interval > Duration::from_millis(MAX_POLL_INTERVAL_MS)
         {
             return Err(SyncError::InvalidInput(
                 "--poll-interval-ms must be within 10..=5000",
@@ -2972,5 +2983,109 @@ mod tests {
         assert!(!fully_applied(&inconsistent));
         inconsistent.applied_version = v(&[(2, 5)]);
         assert!(fully_applied(&inconsistent));
+    }
+
+    #[test]
+    fn convergence_tracker_resumes_from_partial_prefix_after_interruption_and_validates_poll_bounds()
+     {
+        // Validate default 5000ms poll interval and boundary clamping.
+        let mut opts = SyncInitOptions {
+            workspace_id: "sync-unit".into(),
+            frozen_target: None,
+            root_item_id: None,
+            saved_view_ids: Vec::new(),
+            work_body_ids: Vec::new(),
+            select_all_work_bodies: false,
+            timeout: Duration::from_secs(60),
+            poll_interval: Duration::from_millis(DEFAULT_POLL_INTERVAL_MS),
+        };
+        assert_eq!(DEFAULT_POLL_INTERVAL_MS, 5_000);
+        assert!(opts.validate().is_ok());
+
+        opts.poll_interval = Duration::from_millis(MIN_POLL_INTERVAL_MS - 1);
+        assert!(matches!(opts.validate(), Err(SyncError::InvalidInput(_))));
+        opts.poll_interval = Duration::from_millis(MAX_POLL_INTERVAL_MS + 1);
+        assert!(matches!(opts.validate(), Err(SyncError::InvalidInput(_))));
+
+        // Simulate restart after interruption with local already holding a partial prefix (2, 3)
+        // of remote's (2, 10).
+        let remote = state(REMOTE_EPOCH_1, 2, 10, 10, 0, &[(2, 10)]);
+        let mut resumed = ConvergenceTracker::new(
+            space(),
+            Some(FrozenTarget {
+                epoch: Some(REMOTE_EPOCH_1.into()),
+                applied_version: v(&[(2, 10)]),
+            }),
+        )
+        .unwrap();
+
+        let partial = state(LOCAL_EPOCH, 1, 3, 3, 0, &[(2, 3)]);
+        resumed.check_preflight(&partial, &remote, 1).unwrap();
+        let step1 = resumed
+            .evaluate(&ConvergenceObservation {
+                local: partial,
+                remote: remote.clone(),
+                route_generation: 1,
+            })
+            .unwrap();
+        assert!(matches!(
+            step1,
+            ConvergenceDecision::InProgress(ConvergenceProgress {
+                local_head: 3,
+                local_applied_ops: 3,
+                missing_operations: 7,
+                covers_target: false,
+                ..
+            })
+        ));
+
+        // Any regression below the resumed cursor fails loudly.
+        let regressed = resumed
+            .evaluate(&ConvergenceObservation {
+                local: state(LOCAL_EPOCH, 1, 2, 2, 0, &[(2, 2)]),
+                remote: remote.clone(),
+                route_generation: 1,
+            })
+            .unwrap_err();
+        assert_eq!(regressed, SyncError::LocalJournalRegressed);
+
+        // Advancing from resumed cursor (2, 3) -> (2, 7) -> (2, 10) converges cleanly.
+        let step2 = resumed
+            .evaluate(&ConvergenceObservation {
+                local: state(LOCAL_EPOCH, 1, 7, 7, 0, &[(2, 7)]),
+                remote: remote.clone(),
+                route_generation: 1,
+            })
+            .unwrap();
+        assert!(matches!(
+            step2,
+            ConvergenceDecision::InProgress(ConvergenceProgress {
+                missing_operations: 3,
+                ..
+            })
+        ));
+
+        let final_local = state(LOCAL_EPOCH, 1, 10, 10, 0, &[(2, 10)]);
+        let step3 = resumed
+            .evaluate(&ConvergenceObservation {
+                local: final_local.clone(),
+                remote,
+                route_generation: 1,
+            })
+            .unwrap();
+        assert!(matches!(
+            step3,
+            ConvergenceDecision::Converged(ConvergenceProgress {
+                local_head: 10,
+                missing_operations: 0,
+                local_pending: 0,
+                ..
+            })
+        ));
+        assert!(
+            resumed
+                .verify_drained_local(&final_local, &v(&[(2, 10)]))
+                .is_ok()
+        );
     }
 }

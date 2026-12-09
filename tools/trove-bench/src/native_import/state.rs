@@ -7,6 +7,7 @@ use sea_orm::{
         Alias, ColumnDef, Expr, ExprTrait, Index, OnConflict, Query, Table, TableCreateStatement,
     },
 };
+use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
 
 /// Monotonic transform contract version bound into the sidecar resume fingerprint.
@@ -16,6 +17,25 @@ const META_SPACE_ID: &str = "space_id";
 const META_BUNDLE_SHA256: &str = "bundle_sha256";
 const META_TRANSFORM_VERSION: &str = "transform_version";
 const META_TARGET_EPOCH: &str = "target_epoch";
+/// Persistent sidecar marker recorded as soon as all graph tables, views, and
+/// search rebuild have durably committed to the target database.
+pub const META_GRAPH_COMMITTED: &str = "graph_committed";
+pub const META_GRAPH_COMMITTED_AT_MS: &str = "graph_committed_at_ms";
+/// Persistent sidecar marker recorded once CAS adoption/verification completes
+/// with zero missing blobs (`missing_source == 0`) and full content verification.
+pub const META_CAS_BACKFILL_VERIFIED: &str = "cas_backfill_verified";
+pub const META_CAS_BACKFILL_VERIFIED_AT_MS: &str = "cas_backfill_verified_at_ms";
+pub const META_CAS_BACKFILL_TARGET_ROOT: &str = "cas_backfill_target_root";
+
+/// Explicit two-phase persistent import state stored in `import_meta`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ImportPhaseState {
+    pub graph_committed: bool,
+    pub graph_committed_at_ms: Option<i64>,
+    pub cas_backfill_verified: bool,
+    pub cas_backfill_verified_at_ms: Option<i64>,
+    pub cas_backfill_target_root: Option<String>,
+}
 
 /// Strict resume fingerprint isolating sidecar state to one exact
 /// `(bundle_sha256, transform_version, target_epoch, space_id)` tuple.
@@ -57,6 +77,7 @@ impl ResumeFingerprint {
 
 pub struct ImportState {
     db: DatabaseConnection,
+    phase_state: ImportPhaseState,
     items: BTreeMap<(String, i64), String>,
     internal_edges: BTreeMap<(String, i64), String>,
     edges: BTreeMap<i64, String>,
@@ -180,6 +201,7 @@ impl ImportState {
             .from(Alias::new("import_meta"))
             .to_owned();
         let meta_rows = db.query_all(&meta_query).await?;
+        let mut phase_state = ImportPhaseState::default();
         if meta_rows.is_empty() {
             let tx = db
                 .begin_with_options(TransactionOptions {
@@ -222,6 +244,25 @@ impl ImportState {
                     mismatches.join("; ")
                 )
                 .into());
+            }
+            phase_state.graph_committed =
+                stored.get(META_GRAPH_COMMITTED).map(String::as_str) == Some("true");
+            phase_state.graph_committed_at_ms = stored
+                .get(META_GRAPH_COMMITTED_AT_MS)
+                .and_then(|value| value.parse::<i64>().ok());
+            let target_root = stored
+                .get(META_CAS_BACKFILL_TARGET_ROOT)
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            let verified_flag =
+                stored.get(META_CAS_BACKFILL_VERIFIED).map(String::as_str) == Some("true");
+            if verified_flag && target_root.is_some() {
+                phase_state.cas_backfill_verified = true;
+                phase_state.cas_backfill_verified_at_ms = stored
+                    .get(META_CAS_BACKFILL_VERIFIED_AT_MS)
+                    .and_then(|value| value.parse::<i64>().ok());
+                phase_state.cas_backfill_target_root = target_root;
             }
         }
 
@@ -281,11 +322,128 @@ impl ImportState {
 
         Ok(Self {
             db,
+            phase_state,
             items,
             internal_edges,
             edges,
             bodies_written,
         })
+    }
+
+    pub fn phase_state(&self) -> &ImportPhaseState {
+        &self.phase_state
+    }
+
+    pub fn is_graph_committed(&self) -> bool {
+        self.phase_state.graph_committed
+    }
+
+    pub async fn mark_graph_committed(&mut self, committed_at_ms: i64) -> Result<(), BoxError> {
+        let tx = self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?;
+        let ts = committed_at_ms.to_string();
+        for (key, value) in [
+            (META_GRAPH_COMMITTED, "true"),
+            (META_GRAPH_COMMITTED_AT_MS, ts.as_str()),
+        ] {
+            let upsert = Query::insert()
+                .into_table(Alias::new("import_meta"))
+                .columns([Alias::new("k"), Alias::new("v")])
+                .values_panic([key.into(), value.into()])
+                .on_conflict(
+                    OnConflict::column(Alias::new("k"))
+                        .update_column(Alias::new("v"))
+                        .to_owned(),
+                )
+                .to_owned();
+            tx.execute(&upsert).await?;
+        }
+        tx.commit().await?;
+        self.phase_state.graph_committed = true;
+        self.phase_state.graph_committed_at_ms = Some(committed_at_ms);
+        Ok(())
+    }
+
+    pub async fn mark_cas_backfill_verified(
+        &mut self,
+        verified_at_ms: i64,
+        target_root: &str,
+    ) -> Result<(), BoxError> {
+        let target_root = target_root.trim();
+        if target_root.is_empty() {
+            return Err("cas_backfill_target_root must be non-empty".into());
+        }
+        let tx = self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?;
+        let ts = verified_at_ms.to_string();
+        for (key, value) in [
+            (META_CAS_BACKFILL_VERIFIED, "true"),
+            (META_CAS_BACKFILL_VERIFIED_AT_MS, ts.as_str()),
+            (META_CAS_BACKFILL_TARGET_ROOT, target_root),
+        ] {
+            let upsert = Query::insert()
+                .into_table(Alias::new("import_meta"))
+                .columns([Alias::new("k"), Alias::new("v")])
+                .values_panic([key.into(), value.into()])
+                .on_conflict(
+                    OnConflict::column(Alias::new("k"))
+                        .update_column(Alias::new("v"))
+                        .to_owned(),
+                )
+                .to_owned();
+            tx.execute(&upsert).await?;
+        }
+        tx.commit().await?;
+        self.phase_state.cas_backfill_verified = true;
+        self.phase_state.cas_backfill_verified_at_ms = Some(verified_at_ms);
+        self.phase_state.cas_backfill_target_root = Some(target_root.to_owned());
+        Ok(())
+    }
+
+    pub async fn clear_cas_backfill_verified(&mut self) -> Result<(), BoxError> {
+        let tx = self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?;
+        let upsert = Query::insert()
+            .into_table(Alias::new("import_meta"))
+            .columns([Alias::new("k"), Alias::new("v")])
+            .values_panic([META_CAS_BACKFILL_VERIFIED.into(), "false".into()])
+            .on_conflict(
+                OnConflict::column(Alias::new("k"))
+                    .update_column(Alias::new("v"))
+                    .to_owned(),
+            )
+            .to_owned();
+        tx.execute(&upsert).await?;
+        for key in [
+            META_CAS_BACKFILL_VERIFIED_AT_MS,
+            META_CAS_BACKFILL_TARGET_ROOT,
+        ] {
+            let delete_row = Query::delete()
+                .from_table(Alias::new("import_meta"))
+                .and_where(Expr::col(Alias::new("k")).eq(key))
+                .to_owned();
+            tx.execute(&delete_row).await?;
+        }
+        tx.commit().await?;
+        self.phase_state.cas_backfill_verified = false;
+        self.phase_state.cas_backfill_verified_at_ms = None;
+        self.phase_state.cas_backfill_target_root = None;
+        Ok(())
     }
 
     pub fn get_item(&self, table: &str, row_id: i64) -> Option<&str> {

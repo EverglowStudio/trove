@@ -161,7 +161,7 @@ CREATE TABLE ingest_ledger (
 - `files`: Strictly one `trove:file` item (`ItemContentKind::File`) per `(member_external_id, variant_key)` claimed by `FileIdentity`, linked strictly via `Work -> has_artifact -> Artifact -> representation -> File` (zero `Work -> File` relation edges).
 - `edges.relation`: Normalizes `trove:authored_by` -> `trove:authored`, `trove:in_collection`, `trove:tagged`, and typed directed `trove:related_work` / `trove:related_artifact` requiring `trove:relation_kind`. Legacy `trove:related_to` edges are classified deterministically by source evidence, with unclassifiable items recorded in `ImportReport.unclassified_relations`; unknown or retired (`trove:file`) relations fail closed.
 - `ingest_ledger`: Registers verified historical offline version pins into `weft-ingest` via `JobStore::register_offline_version_pins_verified` using the exact `trove-management` publication scope (`trove:<source_id>:<provider>:<workspace>:<node>`), requiring a verified CAS manifest, `LocalFileStatus::Ready`, and an alive `ItemContentKind::File`. `ImportReport` records the full funnel (`version_pin_input`, `version_pin_pinned`, `version_pin_mappable`, `version_pin_ready`, `version_pin_inserted`, `version_pin_already_present`, `version_pin_conflicts`).
-- Sidecar state (`--state-db`): Bound strictly to `(bundle_sha256, transform_version, target_epoch, space_id)` (with any `--creator-aliases` digest folded into `transform_version`) and persisted only after target claims commit so resuming with a different `--batch-size` preserves byte-identical Item and Edge UUIDs.
+- Sidecar state (`--state-db`): Bound strictly to `(bundle_sha256, transform_version, target_epoch, space_id)` (with any `--creator-aliases` digest folded into `transform_version`) and persisted only after target claims commit so resuming with a different `--batch-size` preserves byte-identical Item and Edge UUIDs. It also persists explicit two-phase completion markers in `import_meta`: `graph_committed` (recorded as soon as all graph tables, views, and search rebuild commit, before CAS backfill) and `cas_backfill_verified` + `cas_backfill_target_root` (cleared before starting any CAS backfill scan and recorded only once all existing and newly adopted objects pass full content verification with `missing_source == 0`). Both `--graph-only` and `--adopt-only` require a persistent `--state-db` (rejecting `:memory:`).
 
 ## Clustered Shard-Locality Write Order
 
@@ -202,6 +202,27 @@ native_import import \
   --batch-size 512 \
   --checkpoint-every 25 \
   --json-report ./import-report.json
+
+# Phase 1: Commit graph metadata, views, and search index immediately (`graph_committed=true`)
+native_import import \
+  --bundle ./normalized_bundle.sqlite3 \
+  --target-sqlite ./library.sqlite \
+  --state-db ./import-state.sqlite \
+  --save-views \
+  --graph-only \
+  --json-report ./graph-report.json
+
+# Phase 2: Resumable background CAS adoption, Ready registration, and version-pin registration (`cas_backfill_verified=true`)
+native_import import \
+  --bundle ./normalized_bundle.sqlite3 \
+  --target-sqlite ./library.sqlite \
+  --state-db ./import-state.sqlite \
+  --cas-target-root ./cas \
+  --cas-source-root ./source-cas \
+  --register-ready \
+  --cas-jobs 2 \
+  --adopt-only \
+  --json-report ./adopt-report.json
 
 # Hot-swap saved views only from updated provider_specs
 native_import import \

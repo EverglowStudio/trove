@@ -10,7 +10,10 @@ use trove_host::mount::RemoteVolume;
 use trove_host::{
     Config, Error, Result, TroveHost,
     progress::{ProgressCursor, ProgressEmitter, ProgressUpdate},
-    sync_init::{FrozenTarget, SyncError, SyncInitOptions, parse_target_json, run_sync_init},
+    sync_init::{
+        DEFAULT_POLL_INTERVAL_MS, FrozenTarget, SyncError, SyncInitOptions, parse_target_json,
+        run_sync_init,
+    },
 };
 use weft_core::items::ItemSpaceKey;
 use weft_plugin_host::{Endpoint, Executable, Registration};
@@ -118,8 +121,8 @@ struct SyncInitArgs {
     /// Maximum seconds to wait for sync convergence and post-sync verification.
     #[arg(long, default_value_t = 1800)]
     timeout_seconds: u64,
-    /// Poll interval in milliseconds (bounded 10..=5000).
-    #[arg(long, default_value_t = 250)]
+    /// Poll interval in milliseconds (bounded 10..=5000; defaults to 5000).
+    #[arg(long, default_value_t = DEFAULT_POLL_INTERVAL_MS)]
     poll_interval_ms: u64,
 }
 
@@ -832,6 +835,28 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn sync_init_cli_defaults_to_5000ms_poll_interval() {
+        let args = Args::try_parse_from([
+            "trove-daemon",
+            "--data-root",
+            "/library",
+            "sync-init",
+            "--remote-read-config",
+            "/private/remote-read.json",
+            "--workspace-id",
+            "candidate-ws",
+        ])
+        .unwrap();
+        let Command::SyncInit(sync) = args.command else {
+            panic!("expected sync-init command");
+        };
+        assert_eq!(sync.poll_interval_ms, DEFAULT_POLL_INTERVAL_MS);
+        assert_eq!(sync.poll_interval_ms, 5_000);
+        let options = sync.build_options(None).unwrap();
+        assert_eq!(options.poll_interval, Duration::from_millis(5_000));
     }
 
     #[tokio::test]

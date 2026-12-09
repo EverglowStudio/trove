@@ -257,6 +257,48 @@ impl TestHost {
     }
 }
 
+/// Pure persistence fixture without live `Management` background schedulers.
+///
+/// Used for deterministic store-level key/isolation tests that must not race
+/// the startup account-inventory / auto-cancel background tick.
+struct TestStore {
+    _root: tempfile::TempDir,
+    url: String,
+    owner: Arc<Owner>,
+    platform: Arc<Store>,
+    store: ManagementStore,
+}
+
+impl TestStore {
+    async fn open_in(root: tempfile::TempDir) -> Self {
+        let url = format!("sqlite:{}", root.path().join("management.db").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(Store::open(&url).await.unwrap());
+        let mut store = ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        Self {
+            _root: root,
+            url,
+            owner,
+            platform,
+            store,
+        }
+    }
+
+    async fn open() -> Self {
+        Self::open_in(tempfile::tempdir_in("/tmp").unwrap()).await
+    }
+
+    async fn close(self) -> tempfile::TempDir {
+        drop(self.store);
+        if let Ok(platform) = Arc::try_unwrap(self.platform) {
+            let _ = platform.close().await;
+        }
+        let _ = self.owner.close().await;
+        self._root
+    }
+}
+
 fn capable_metadata() -> ProviderManifestMetadata {
     ProviderManifestMetadata {
         view: None,
@@ -3761,8 +3803,8 @@ async fn ensure_subscription_idempotent_replay_independent_of_plugin_registratio
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inventory_auto_cancel_keys_distinct_targets_sharing_plan_and_cycle() {
-    let host = TestHost::open().await;
-    let account = create_account(&host.management.store, CAPABLE_PROVIDER, "acct-cancel").await;
+    let fixture = TestStore::open().await;
+    let account = create_account(&fixture.store, CAPABLE_PROVIDER, "acct-cancel").await;
     let cycle = utc_ms("2027-03-01T00:00:00Z");
 
     let r1 = InventoryAutoCancelReservation {
@@ -3786,19 +3828,19 @@ async fn inventory_auto_cancel_keys_distinct_targets_sharing_plan_and_cycle() {
     r2.target_key = "creator/11".into();
     r2.state = AutoCancelState::PendingVerification;
 
-    host.management
+    fixture
         .store
         .upsert_inventory_auto_cancel(SPACE, &r1)
         .await
         .unwrap();
-    host.management
+    fixture
         .store
         .upsert_inventory_auto_cancel(SPACE, &r2)
         .await
         .unwrap();
 
     assert_eq!(
-        host.management
+        fixture
             .store
             .read_inventory_auto_cancel(
                 SPACE,
@@ -3813,7 +3855,7 @@ async fn inventory_auto_cancel_keys_distinct_targets_sharing_plan_and_cycle() {
         Some(r1.clone())
     );
     assert_eq!(
-        host.management
+        fixture
             .store
             .read_inventory_auto_cancel(
                 SPACE,
@@ -3829,8 +3871,8 @@ async fn inventory_auto_cancel_keys_distinct_targets_sharing_plan_and_cycle() {
     );
 
     // Offline schema validator accepts both target-scoped keys.
-    let url = host.url.clone();
-    let root = host.close().await;
+    let url = fixture.url.clone();
+    let root = fixture.close().await;
     let offline = Store::open(&url).await.unwrap();
     ManagementStore::check_offline(offline.connection())
         .await
@@ -3838,9 +3880,8 @@ async fn inventory_auto_cancel_keys_distinct_targets_sharing_plan_and_cycle() {
     offline.close().await.unwrap();
 
     // Deleting creator/10 leaves creator/11 intact.
-    let reopened = TestHost::open_in(root).await;
+    let reopened = TestStore::open_in(root).await;
     reopened
-        .management
         .store
         .delete_inventory_auto_cancel(
             SPACE,
@@ -3854,7 +3895,6 @@ async fn inventory_auto_cancel_keys_distinct_targets_sharing_plan_and_cycle() {
         .unwrap();
     assert!(
         reopened
-            .management
             .store
             .read_inventory_auto_cancel(
                 SPACE,
@@ -3870,7 +3910,6 @@ async fn inventory_auto_cancel_keys_distinct_targets_sharing_plan_and_cycle() {
     );
     assert_eq!(
         reopened
-            .management
             .store
             .read_inventory_auto_cancel(
                 SPACE,
