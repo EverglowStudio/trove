@@ -50,6 +50,7 @@ struct Admission {
     search_warmup: Option<Arc<search_warmup::SearchWarmupWorker>>,
     automatic: Option<Arc<trove_management::browser_credentials::AutomaticSession>>,
     capture: Option<Arc<browser_capture::BrowserCapture>>,
+    native_bridges: browser_capture::NativeBridgeRegistry,
     preview: Option<Arc<image_preview::ImagePreview>>,
     remux: Option<Arc<remote_remux::RemoteRemux>>,
     #[cfg(target_os = "macos")]
@@ -581,6 +582,7 @@ impl TroveHost {
         if let Some(capture) = &capture {
             capture.begin_close();
         }
+        let native_bridges = admission.native_bridges.take_for_close();
         let search_warmup = admission.search_warmup.clone();
         if let Some(warmup) = &search_warmup {
             warmup.begin_close();
@@ -598,7 +600,20 @@ impl TroveHost {
         }
         let task = tokio::spawn(async move {
             // Keep Management and its transport alive until accepted captures,
-            // credential writes and Chrome listener removal have joined.
+            // native bridges, credential writes and Chrome listener removal have joined.
+            let native_bridges = {
+                let results = futures::future::join_all(
+                    native_bridges
+                        .into_iter()
+                        .map(std::future::IntoFuture::into_future),
+                )
+                .await;
+                let mut combined = Ok(());
+                for result in results {
+                    combined = Error::combine(combined, result);
+                }
+                combined
+            };
             let automatic = match automatic {
                 Some(automatic) => automatic.close().await.map_err(Error::from),
                 None => Ok(()),
@@ -626,10 +641,13 @@ impl TroveHost {
                 None => Ok(()),
             };
             let preview = Error::combine(
-                automatic,
+                native_bridges,
                 Error::combine(
-                    search_warmup,
-                    Error::combine(capture, Error::combine(preview, remux)),
+                    automatic,
+                    Error::combine(
+                        search_warmup,
+                        Error::combine(capture, Error::combine(preview, remux)),
+                    ),
                 ),
             );
             // Native Complete/Reclaim transport outlives unmount and every
@@ -687,6 +705,11 @@ impl Drop for TroveHost {
             if let Some(capture) = &self.admission.lock().expect("Trove host admission").capture {
                 capture.begin_close();
             }
+            self.admission
+                .lock()
+                .expect("Trove host admission")
+                .native_bridges
+                .begin_close();
             if let Some(warmup) = &self
                 .admission
                 .lock()

@@ -2329,3 +2329,40 @@ async fn discover_profiles_handles_missing_dir_active_sockets_bridge_meta_and_ta
     fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(client.discover_profiles().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn retained_lock_files_from_closed_profiles_do_not_block_new_active_profiles() {
+    let dir = Directory::new();
+    let config = dir.config();
+    let client = Client::new(config.clone()).unwrap();
+
+    // Open and cleanly close 10 distinct profiles, leaving 10 retained .lock inodes behind.
+    for _ in 0..10 {
+        let id = Uuid::now_v7().to_string();
+        let mut ep = local::Endpoint::bind(&config, &id).unwrap();
+        ep.close().unwrap();
+    }
+    assert!(client.discover_profiles().unwrap().is_empty());
+
+    // Eight new concurrent active profiles must still bind and be discovered cleanly,
+    // while a ninth concurrent active profile is rejected with Error::Busy.
+    let mut active_ids = Vec::new();
+    let mut active = Vec::new();
+    for _ in 0..8 {
+        let id = Uuid::now_v7().to_string();
+        active.push(local::Endpoint::bind(&config, &id).unwrap());
+        active_ids.push(id);
+    }
+    active_ids.sort();
+    assert_eq!(client.discover_profiles().unwrap(), active_ids);
+    assert!(matches!(
+        local::Endpoint::bind(&config, &Uuid::now_v7().to_string()),
+        Err(Error::Busy)
+    ));
+
+    for ep in &mut active {
+        ep.close().unwrap();
+    }
+    drop(active);
+    assert!(client.discover_profiles().unwrap().is_empty());
+}

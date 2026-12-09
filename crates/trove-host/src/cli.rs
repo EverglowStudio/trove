@@ -1347,5 +1347,58 @@ mod tests {
         ));
         assert_eq!(std::fs::read(&cfg_path).unwrap(), valid_bytes);
         assert!(!absent_library.exists());
+
+        // 3) --progress-file targeting native_dir (nodes.json, bridge-preferences.json, or any
+        //    new file inside native_dir) is strictly rejected before opening library or touching disk.
+        let native_dir = root.join("native-dir");
+        std::fs::create_dir(&native_dir).unwrap();
+        let nodes_path = native_dir.join("nodes.json");
+        let prefs_path = native_dir.join("bridge-preferences.json");
+        std::fs::write(&nodes_path, br#"{"nodes":[]}"#).unwrap();
+        std::fs::write(&prefs_path, br#"{}"#).unwrap();
+        let cfg_with_dir = serde_json::to_vec(&serde_json::json!({
+            "extension_origin": "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "native_dir": native_dir,
+            "local_workspace_id": "ws-local",
+        }))
+        .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&cfg_path)
+            .unwrap()
+            .write_all(&cfg_with_dir)
+            .unwrap();
+        for blocked_target in [
+            nodes_path.clone(),
+            prefs_path.clone(),
+            native_dir.join("new-heartbeat.json"),
+        ] {
+            let args = Args::try_parse_from([
+                "trove-daemon",
+                "--data-root",
+                absent_library.to_str().unwrap(),
+                "--progress-file",
+                blocked_target.to_str().unwrap(),
+                "run",
+                "--browser-bridge",
+                cfg_path.to_str().unwrap(),
+            ])
+            .unwrap();
+            assert!(
+                matches!(
+                    execute(args).await,
+                    Err(DaemonError::Host(Error::Invalid(_)))
+                ),
+                "expected native_dir progress target {} to be rejected",
+                blocked_target.display()
+            );
+        }
+        assert_eq!(std::fs::read(&nodes_path).unwrap(), br#"{"nodes":[]}"#);
+        assert_eq!(std::fs::read(&prefs_path).unwrap(), br#"{}"#);
+        assert!(!native_dir.join("new-heartbeat.json").exists());
+        assert!(!absent_library.exists());
     }
 }

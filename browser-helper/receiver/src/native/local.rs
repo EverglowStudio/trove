@@ -10,6 +10,11 @@ use tokio::net::{UnixListener, UnixStream};
 use super::{Config, Error, MAX_CONTROL_BYTES, MAX_PROFILES, wire};
 
 const MAX_BRIDGE_META_FILES: usize = 4;
+/// Retained empty `.lock` files left behind by closed profiles preserve inode
+/// identity across restarts. Bound them separately so closing 8+ historical
+/// profiles never blocks a new active profile from binding or being discovered.
+const MAX_RETAINED_LOCKS: usize = 256;
+const MAX_DIR_ENTRIES: usize = MAX_PROFILES + MAX_RETAINED_LOCKS + MAX_BRIDGE_META_FILES;
 const BRIDGE_PREFERENCES_FILE: &str = "bridge-preferences.json";
 const BRIDGE_PREFERENCES_TEMP_PREFIX: &str = "bridge-preferences.tmp-";
 const BRIDGE_NODES_FILE: &str = "nodes.json";
@@ -96,10 +101,11 @@ fn profiles_in_dir(config: &Config, allow_missing_dir: bool) -> Result<Vec<Strin
     };
     let mut ids = Vec::new();
     let mut lock_count = 0usize;
-    // Only eight UUID socket/lock pairs and bounded bridge metadata files belong in this
-    // dedicated private directory.
+    // Active `.sock` profiles are capped at MAX_PROFILES (8), while closed
+    // profiles' retained `.lock` inodes and bridge metadata files are validated
+    // under separate bounded limits.
     for (count, entry) in entries.enumerate() {
-        if count >= MAX_PROFILES * 2 + MAX_BRIDGE_META_FILES {
+        if count >= MAX_DIR_ENTRIES {
             return Err(Error::Busy);
         }
         let entry = entry.map_err(|_| Error::Protocol)?;
@@ -122,7 +128,7 @@ fn profiles_in_dir(config: &Config, allow_missing_dir: bool) -> Result<Vec<Strin
         } else if let Some(id) = name.strip_suffix(".lock") {
             wire::uuid(id).map_err(|_| Error::Protocol)?;
             lock_count += 1;
-            if lock_count > MAX_PROFILES {
+            if lock_count > MAX_RETAINED_LOCKS {
                 return Err(Error::Busy);
             }
             let meta = fs::symlink_metadata(entry.path()).map_err(|_| Error::Protocol)?;

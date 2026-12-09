@@ -4,6 +4,7 @@ mod dispatch;
 mod native_bridge;
 mod remote;
 
+pub(crate) use native_bridge::NativeBridgeRegistry;
 pub use native_bridge::{NativeBridge, NativeBridgeConfig, RemoteBridgePeer};
 pub use remote::{
     PairedJobWatch, ReadyFile, RemoteConfig, RemoteObservation, RemoteStage,

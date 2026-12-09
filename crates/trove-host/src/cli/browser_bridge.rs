@@ -215,7 +215,7 @@ fn read_and_validate(path: &Path) -> Result<ValidatedBridge> {
         }
     }
 
-    let mut protected_files = Vec::new();
+    let mut protected_files = vec![native_dir.clone()];
     let mut validated_remotes = Vec::with_capacity(raw.remotes.len());
     for remote in raw.remotes {
         let (record, mut peer_files) =
@@ -485,6 +485,7 @@ mod tests {
         );
         let mut minimal = load(minimal_path).await.unwrap();
         let cfg = minimal.take_config().unwrap();
+        assert!(minimal.protected_files.contains(&cfg.native_dir));
         assert_eq!(cfg.extension_origin, VALID_ORIGIN);
         assert!(cfg.browser_id.is_none());
         assert_eq!(cfg.local_label, "Local");
@@ -525,7 +526,8 @@ mod tests {
             .unwrap(),
         );
         let mut prepared = load(full_path).await.unwrap();
-        assert_eq!(prepared.protected_files.len(), 4);
+        assert_eq!(prepared.protected_files.len(), 5);
+        assert!(prepared.protected_files.contains(&native_dir));
         let cfg = prepared.take_config().unwrap();
         assert_eq!(cfg.native_dir, native_dir);
         assert_eq!(cfg.browser_id.as_deref(), Some(browser_id.as_str()));
