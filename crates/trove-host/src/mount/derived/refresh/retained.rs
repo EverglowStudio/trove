@@ -24,6 +24,7 @@ pub(super) struct MemberChanges {
     existing_titled: BTreeSet<String>,
     claimed_files: BTreeSet<String>,
     created_item_ids: BTreeSet<String>,
+    allow_existing_artifacts: bool,
     strict_work_children: bool,
     allow_empty_result: bool,
 }
@@ -75,6 +76,54 @@ pub(super) fn visibility_changes(
         existing_titled: BTreeSet::new(),
         claimed_files: BTreeSet::new(),
         created_item_ids: BTreeSet::new(),
+        allow_existing_artifacts: false,
+        strict_work_children: false,
+        allow_empty_result: false,
+    })
+}
+
+/// Localize edits to existing `Work`, `Artifact`, and `trove:representation`
+/// edges when no partition-key or predicate property changes (for example,
+/// idempotent subscription re-sync updating display-only `trove:date_facts`,
+/// `trove:presentation_facts`, `trove:source_key`, or Work/Artifact titles).
+#[inline(never)]
+pub(super) fn representation_metadata_changes(
+    footprint: &ViewFootprint,
+    summary: &ItemChangeSummary,
+) -> Option<MemberChanges> {
+    if !summary.existing_edges_changed
+        || !summary.added_edges.is_empty()
+        || !summary.created_item_ids.is_empty()
+        || summary.files_changed
+        || summary.lifecycle_membership
+        || !summary.membership_item_ids.is_empty()
+        || !summary.untyped_item_ids.is_empty()
+        || !summary
+            .properties
+            .is_disjoint(&footprint.structural_properties)
+        || summary
+            .touched_types
+            .iter()
+            .any(|kind| !matches!(kind.as_str(), ARTIFACT_TYPE | CATALOG_TYPE | WORK_TYPE))
+        || !summary.relations.contains(ARTIFACT_FILE_RELATION)
+        || summary
+            .relations
+            .intersection(&footprint.relations)
+            .any(|relation| relation != ARTIFACT_FILE_RELATION)
+    {
+        return None;
+    }
+    let touched = summary.touched_item_ids.clone();
+    let mut members = summary.edge_endpoint_ids.clone();
+    members.extend(touched.iter().cloned());
+    Some(MemberChanges {
+        members,
+        owners: BTreeSet::new(),
+        existing_works: touched,
+        existing_titled: BTreeSet::new(),
+        claimed_files: BTreeSet::new(),
+        created_item_ids: BTreeSet::new(),
+        allow_existing_artifacts: true,
         strict_work_children: false,
         allow_empty_result: false,
     })
@@ -150,6 +199,7 @@ pub(super) fn publication_changes(
         existing_titled,
         claimed_files,
         created_item_ids: summary.created_item_ids.clone(),
+        allow_existing_artifacts: false,
         strict_work_children: true,
         allow_empty_result: true,
     })
@@ -164,12 +214,13 @@ pub(super) fn read<'a>(
 ) -> BoxedItemFuture<'a, Option<Vec<ItemProperties>>> {
     Box::pin(async move {
         let tx = store.item_query_snapshot().await?;
-        let result = read_at(&tx, space, version, changes).await;
+        let result = Box::pin(read_at(&tx, space, version, changes)).await;
         tx.rollback().await?;
         result
     })
 }
 
+#[inline(never)]
 async fn read_at(
     tx: &DatabaseTransaction,
     space: &ItemSpaceKey,
@@ -182,10 +233,15 @@ async fn read_at(
     }
     let mut owners = changes.owners;
     for id in &changes.existing_works {
-        if exclusive_work(tx, space, id).await? {
+        if Box::pin(exclusive_work(tx, space, id)).await? {
             owners.insert(id.clone());
-        } else if !changes.existing_titled.contains(id)
-            && exclusive_pure_author(tx, space, id).await?
+        } else if changes.allow_existing_artifacts
+            && Box::pin(exclusive_artifact(tx, space, id)).await?
+        {
+            continue;
+        } else if !changes.allow_existing_artifacts
+            && !changes.existing_titled.contains(id)
+            && Box::pin(exclusive_pure_author(tx, space, id)).await?
         {
             // Pure author metadata enrichment (e.g. aliases/source_url) during work
             // publication with unchanged title and membership cannot affect existing
@@ -277,6 +333,50 @@ async fn exclusive_work(
         {
             return Ok(false);
         }
+    }
+    // Date-type creator grouping follows `trove:authored` edges without
+    // filtering target item type, so a Work with any retained outgoing
+    // `trove:authored` edge can affect another Work's creator folder.
+    if !publication_edges_from(tx, space, id, AUTHORED_RELATION, None, 1)
+        .await?
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+async fn exclusive_artifact(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    id: &str,
+) -> ItemResult<bool> {
+    let Some(item) = publication_item(tx, space, id).await? else {
+        return Ok(false);
+    };
+    if item.summary.kind != ItemContentKind::Metadata
+        || !item.summary.types.iter().any(|kind| kind == ARTIFACT_TYPE)
+        || item
+            .summary
+            .types
+            .iter()
+            .any(|kind| !matches!(kind.as_str(), CATALOG_TYPE | ARTIFACT_TYPE))
+    {
+        return Ok(false);
+    }
+    for relation in [WORK_ARTIFACT_RELATION, AUTHORED_RELATION] {
+        if !publication_edges_from(tx, space, id, relation, None, 1)
+            .await?
+            .is_empty()
+        {
+            return Ok(false);
+        }
+    }
+    if !publication_edges_to(tx, space, id, ARTIFACT_FILE_RELATION, None, 1)
+        .await?
+        .is_empty()
+    {
+        return Ok(false);
     }
     Ok(true)
 }

@@ -612,6 +612,18 @@ pub async fn localize_native_refresh(
         return Ok(NativeRefreshPlan::Full);
     }
 
+    // Modifying an existing `authored` or `in_collection` edge (for example
+    // `MoveEdge` reparenting a Work from creator A to B) can overwrite prior
+    // ownership in place; without caller-supplied `old_ownership`, fail closed
+    // to `Full` so the previous creator/collection subtree is never left stale.
+    if summary.existing_edges_changed
+        && (summary.relations.contains(AUTHORED_RELATION)
+            || summary.relations.contains(IN_COLLECTION_RELATION))
+        && old_ownership.is_none()
+    {
+        return Ok(NativeRefreshPlan::Full);
+    }
+
     let tx = store.item_query_snapshot().await?;
     let result = localize_native_in_tx(&tx, space, version, plan, summary, old_ownership).await;
     tx.rollback().await?;
@@ -691,13 +703,27 @@ async fn localize_native_in_tx(
         {
             candidate_artifacts.insert(id.clone());
         }
-        if types.iter().any(|t| t == AUTHOR_TYPE)
-            || (existing_membership_changed && author_membership_changed)
+        // Only expand an Author's or Collection's existing works when that
+        // Author/Collection itself changed title or relevant membership/lifecycle.
+        // Merely appearing as an edge endpoint (e.g. adding `author --authored-->
+        // new_work` or `collection --in_collection--> new_work`) already places
+        // the affected Work in `candidate_works` and must not traverse all other
+        // works of that Author/Collection.
+        let author_self_mutated = summary.title_item_ids.contains(&id)
+            || (existing_membership_changed
+                && (summary.lifecycle_membership || author_membership_changed));
+        if author_self_mutated
+            && (types.iter().any(|t| t == AUTHOR_TYPE)
+                || (existing_membership_changed && author_membership_changed))
         {
             candidate_authors.insert(id.clone());
         }
-        if types.iter().any(|t| t == COLLECTION_TYPE)
-            || (existing_membership_changed && collection_membership_changed)
+        let collection_self_mutated = summary.title_item_ids.contains(&id)
+            || (existing_membership_changed
+                && (summary.lifecycle_membership || collection_membership_changed));
+        if collection_self_mutated
+            && (types.iter().any(|t| t == COLLECTION_TYPE)
+                || (existing_membership_changed && collection_membership_changed))
         {
             candidate_collections.insert(id.clone());
         }

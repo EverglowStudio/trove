@@ -1530,3 +1530,242 @@ async fn exercise_native_full_fallbacks() {
     mount.close().await.unwrap();
     host.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn native_add_work_for_prolific_author_stays_partial_and_rename_fails_closed() {
+    let harness = NativeHarness::new().await;
+    let NativeHarness {
+        _tmp,
+        host,
+        mount,
+        catalog,
+        namespace,
+        library,
+        space,
+        mount_id,
+        request,
+        root,
+        ..
+    } = harness;
+    let mount_id = mount_id.as_str();
+
+    // Create ONE existing author with 270 (> MAX_CHANGE_SUMMARY_IDS = 256) existing Works.
+    let author_id = library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "prolific".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![
+                    trove_core::library::catalog::CATALOG_TYPE.into(),
+                    AUTHOR_TYPE.into(),
+                ],
+                title: "Prolific Channel".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap()
+        .created_items
+        .remove("prolific")
+        .unwrap();
+
+    for batch in 0..9usize {
+        let mut mutations = Vec::new();
+        for idx in 0..30usize {
+            let n = batch * 30 + idx;
+            let work_temp = format!("w-{n}");
+            let mut work_props = ItemProperties::default();
+            work_props.insert(SOURCE_PROVIDER.into(), serde_json::json!("beta"));
+            mutations.push(ItemMutation::Create {
+                temp_id: work_temp.clone(),
+                kind: ItemContentKind::Metadata,
+                types: vec![
+                    trove_core::library::catalog::CATALOG_TYPE.into(),
+                    WORK_TYPE.into(),
+                ],
+                title: format!("Work {n:04}"),
+                properties: work_props,
+                file: None,
+            });
+            let mut edge_props = ItemProperties::default();
+            edge_props.insert(
+                trove_core::library::catalog::ROLE_PROPERTY.into(),
+                serde_json::json!("creator"),
+            );
+            mutations.push(ItemMutation::Link {
+                temp_id: id(),
+                parent: ItemRef::Id(author_id.clone()),
+                child: ItemRef::Temp(work_temp),
+                relation: trove_core::library::catalog::AUTHORED_RELATION.into(),
+                types: vec![],
+                name: String::new(),
+                order: ItemOrderTarget::End,
+                properties: edge_props,
+            });
+        }
+        library.apply(id(), None, mutations).await.unwrap();
+    }
+
+    // Bring current generation up to the 270-work baseline.
+    let _root = {
+        let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+        let next = Box::pin(complete_full_native(
+            &catalog, mount_id, &request, &snapshot,
+        ))
+        .await;
+        Box::pin(generation::install_generation(
+            &catalog,
+            next,
+            Some(root.stamp()),
+        ))
+        .await
+    };
+
+    // 1. Adding 1 new Work linked to this 270-work author MUST plan Partial
+    // (never expanding all 270 existing works of the untouched edge endpoint!).
+    let mut new_work_props = ItemProperties::default();
+    new_work_props.insert(SOURCE_PROVIDER.into(), serde_json::json!("beta"));
+    let mut edge_props = ItemProperties::default();
+    edge_props.insert(
+        trove_core::library::catalog::ROLE_PROPERTY.into(),
+        serde_json::json!("creator"),
+    );
+    let new_work_applied = library
+        .apply(
+            id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "new-work".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![
+                        trove_core::library::catalog::CATALOG_TYPE.into(),
+                        WORK_TYPE.into(),
+                    ],
+                    title: "Work 0270".into(),
+                    properties: new_work_props,
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "new-authored".into(),
+                    parent: ItemRef::Id(author_id.clone()),
+                    child: ItemRef::Temp("new-work".into()),
+                    relation: trove_core::library::catalog::AUTHORED_RELATION.into(),
+                    types: vec![],
+                    name: String::new(),
+                    order: ItemOrderTarget::End,
+                    properties: edge_props,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let new_authored_edge = new_work_applied.created_edges["new-authored"].clone();
+
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    let previous = current_binding(&catalog, mount_id).await;
+    let refresh = snapshot
+        .reader
+        .plan_refresh(&previous, &snapshot.input)
+        .await
+        .unwrap();
+    assert!(
+        matches!(refresh, DerivedRefresh::Partial { .. }),
+        "adding a work to a >256-work author must plan Partial, got {refresh:?}"
+    );
+    drop(snapshot);
+
+    // 1b. Reparenting an existing `trove:authored` edge (`MoveEdge`) to another
+    // author without caller-supplied old_ownership MUST fail closed to Full so the
+    // previous creator subtree is never left stale.
+    let author_b = library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "author-b".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![
+                    trove_core::library::catalog::CATALOG_TYPE.into(),
+                    AUTHOR_TYPE.into(),
+                ],
+                title: "Second Channel".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap()
+        .created_items
+        .remove("author-b")
+        .unwrap();
+    let _root = {
+        let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+        let next = Box::pin(complete_full_native(
+            &catalog, mount_id, &request, &snapshot,
+        ))
+        .await;
+        Box::pin(generation::install_generation(
+            &catalog,
+            next,
+            Some(_root.stamp()),
+        ))
+        .await
+    };
+    library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::MoveEdge {
+                edge_id: new_authored_edge,
+                parent: ItemRef::Id(author_b),
+                order: ItemOrderTarget::End,
+            }],
+        )
+        .await
+        .unwrap();
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    let previous = current_binding(&catalog, mount_id).await;
+    let refresh = snapshot
+        .reader
+        .plan_refresh(&previous, &snapshot.input)
+        .await
+        .unwrap();
+    assert!(
+        matches!(refresh, DerivedRefresh::Full(_)),
+        "moving an existing authored edge without old_ownership must fail closed to Full, got {refresh:?}"
+    );
+    drop(snapshot);
+
+    // 2. Renaming the 270-work author MUST still expand candidate_authors and safely
+    // fail closed to Full because outgoing authored edges exceed MAX_CHANGE_SUMMARY_IDS.
+    library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::SetTitle {
+                item: ItemRef::Id(author_id),
+                title: "Prolific Channel Renamed".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    let previous = current_binding(&catalog, mount_id).await;
+    let refresh = snapshot
+        .reader
+        .plan_refresh(&previous, &snapshot.input)
+        .await
+        .unwrap();
+    assert!(
+        matches!(refresh, DerivedRefresh::Full(_)),
+        "renaming a >256-work author must safely fail closed to Full, got {refresh:?}"
+    );
+    drop(snapshot);
+
+    mount.close().await.unwrap();
+    host.close().await.unwrap();
+}

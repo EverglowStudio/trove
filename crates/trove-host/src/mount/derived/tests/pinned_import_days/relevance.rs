@@ -1023,3 +1023,224 @@ async fn binding_subscription_to_existing_author_is_unchanged_and_renaming_autho
     let _ = root;
     fixture.close().await;
 }
+
+#[tokio::test]
+async fn date_type_representation_metadata_resync_stays_partial_and_structural_edit_fails_closed() {
+    use trove_core::library::catalog::{
+        ARTIFACT_FILE_RELATION, WORK_ARTIFACT_RELATION,
+        facts::{DATE_FACTS, PRESENTATION_FACTS, SOURCE_KEY},
+    };
+    let fixture = DateFixture::new().await;
+    let catalog = &fixture.catalog;
+    let mount = &fixture.config.mount_id;
+
+    // Add a second day (JULY_02) and advance the initial view to include both days.
+    fixture.publish_file("day2.mp4", JULY_02).await;
+    let _root = {
+        let snapshot = fixture.pin().await;
+        let previous = current(catalog, mount).await;
+        let refresh = snapshot
+            .reader
+            .plan_refresh(&previous, &snapshot.input)
+            .await
+            .unwrap();
+        let DerivedRefresh::Partial {
+            plan,
+            dirty_directories,
+            dirty_subtrees,
+            root_append,
+        } = refresh
+        else {
+            panic!("expected Partial refresh when adding day2.mp4");
+        };
+        let prepared = catalog
+            .begin_derived_using(mount, &fixture.request, Some(&snapshot))
+            .await
+            .unwrap();
+        let next = catalog
+            .complete_derived_with_checkpoints(
+                mount,
+                &prepared.binding,
+                &plan,
+                Some(DerivedReuse {
+                    previous: &previous,
+                    dirty_directories: &dirty_directories,
+                    dirty_subtrees: &dirty_subtrees,
+                    root_append: root_append.as_ref(),
+                }),
+                Some(&snapshot),
+                &|| Ok(()),
+            )
+            .await
+            .unwrap();
+        Box::pin(generation::install_generation(
+            catalog,
+            next,
+            Some(fixture.root.stamp()),
+        ))
+        .await
+    };
+
+    // Verify cached_plan_hints agrees with decode_plan and rejects tampered bytes
+    // even when `digest` is reused.
+    let initial = current(catalog, mount).await;
+    assert!(is_partitioned_plan(&initial.plan));
+    assert_eq!(
+        view_refresh_priority(&initial.plan),
+        pacing::ViewRefreshPriority::Foreground
+    );
+    let mut tampered = initial.plan.clone();
+    tampered.bytes.push(b' ');
+    assert!(!is_partitioned_plan(&tampered));
+    assert_eq!(
+        view_refresh_priority(&tampered),
+        pacing::ViewRefreshPriority::Background
+    );
+
+    // Find the Artifact, Work, and representation edge for fixture.old_file (JULY_01).
+    let bindings = fixture
+        .library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Parents {
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    child: fixture.old_file.clone(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap();
+    let [binding] = bindings.entries.as_slice() else {
+        panic!("expected one representation edge for old_file");
+    };
+    let rep_edge_id = binding.edge.as_ref().unwrap().id.clone();
+    let artifact_id = binding.item.id.clone();
+    let works = fixture
+        .library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Parents {
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    child: artifact_id.clone(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap();
+    let [work] = works.entries.as_slice() else {
+        panic!("expected one owning Work for old_file");
+    };
+    let work_id = work.item.id.clone();
+
+    // 1. Idempotent subscription overlap re-sync: updates Work + Artifact titles and
+    // display-only properties (`trove:date_facts`, `trove:presentation_facts`,
+    // `trove:source_key`) plus an existing `trove:representation` edge without touching
+    // any structural/partition property. Must plan Partial strictly for JULY_01!
+    fixture
+        .library
+        .apply(
+            id(),
+            None,
+            vec![
+                ItemMutation::SetTitle {
+                    item: ItemRef::Id(work_id.clone()),
+                    title: "day1-resynced-work".into(),
+                },
+                ItemMutation::SetTitle {
+                    item: ItemRef::Id(artifact_id.clone()),
+                    title: "day1-resynced.mp4".into(),
+                },
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(work_id.clone()),
+                    key: SOURCE_KEY.into(),
+                    value: Some(serde_json::json!("fixture:resync:day1")),
+                },
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(artifact_id.clone()),
+                    key: PRESENTATION_FACTS.into(),
+                    value: Some(serde_json::json!({"original_name": "day1-resynced.mp4"})),
+                },
+                ItemMutation::EditEdgeProperties {
+                    edge_id: rep_edge_id.clone(),
+                    mutations: vec![weft_core::items::ItemPropertyMutation::MapSet {
+                        path: Vec::new(),
+                        key: DATE_FACTS.into(),
+                        value: weft_core::items::ItemPropertyValue::Json(serde_json::json!({
+                            "binding_imported": {"field": "binding_imported_ms"}
+                        })),
+                    }],
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    {
+        let snapshot = fixture.pin().await;
+        let previous = current(catalog, mount).await;
+        let refresh = snapshot
+            .reader
+            .plan_refresh(&previous, &snapshot.input)
+            .await
+            .unwrap();
+        let DerivedRefresh::Partial { dirty_subtrees, .. } = &refresh else {
+            panic!("display-only representation resync must plan Partial, got {refresh:?}");
+        };
+        assert_eq!(
+            dirty_subtrees.len(),
+            1,
+            "resync must dirty only JULY_01 video branch, not JULY_02"
+        );
+    }
+
+    // 2. Editing a structural/partition property (`trove:time:first_import_ms`) on the
+    // existing Artifact alongside the existing `trove:representation` edge MUST still
+    // fail closed to Full because the Artifact could move out of its previous day.
+    fixture
+        .library
+        .apply(
+            id(),
+            None,
+            vec![
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(artifact_id.clone()),
+                    key: TimeField::FirstImport.property().into(),
+                    value: Some(serde_json::json!(JULY_02)),
+                },
+                ItemMutation::EditEdgeProperties {
+                    edge_id: rep_edge_id,
+                    mutations: vec![weft_core::items::ItemPropertyMutation::MapSet {
+                        path: Vec::new(),
+                        key: SOURCE_KEY.into(),
+                        value: weft_core::items::ItemPropertyValue::Json(serde_json::json!(
+                            "fixture:moved:day1"
+                        )),
+                    }],
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    {
+        let snapshot = fixture.pin().await;
+        let previous = current(catalog, mount).await;
+        let refresh = snapshot
+            .reader
+            .plan_refresh(&previous, &snapshot.input)
+            .await
+            .unwrap();
+        assert!(
+            matches!(refresh, DerivedRefresh::Full(_)),
+            "structural first_import_ms edit must fail closed to Full, got {refresh:?}"
+        );
+    }
+
+    fixture.close().await;
+}

@@ -25,6 +25,12 @@ pub struct ViewFootprint {
     pub types: BTreeSet<String>,
     pub relations: BTreeSet<String>,
     pub properties: BTreeSet<String>,
+    /// Properties read by matching predicates, date partition fields, branch
+    /// predicates, grouping keys, orders, or source/location tree paths.
+    /// Excludes display-only `HYDRATION_PATHS` added solely by `NameTemplate`,
+    /// so metadata edits outside `structural_properties` cannot move an item
+    /// across view partitions or alter query membership.
+    pub structural_properties: BTreeSet<String>,
     pub item_ids: BTreeSet<String>,
     pub reads_work_titles: bool,
     pub reads_namespace_titles: bool,
@@ -95,6 +101,7 @@ impl ViewFootprint {
     fn path(&mut self, path: &[String]) {
         if let Some(key) = path.first() {
             self.properties.insert(key.clone());
+            self.structural_properties.insert(key.clone());
         }
     }
     fn orders(&mut self, orders: &[ItemQueryOrder]) {

@@ -445,12 +445,21 @@ pub(crate) trait PacingDriver: Send + Sync {
     ) -> std::pin::Pin<Box<dyn Future<Output = WaitOutcome> + Send + 'a>>;
 }
 
+/// Target upper bound (64 MiB) on retained SQLite `-wal` file bytes after checkpoints.
+const PRAGMA_WAL_JOURNAL_SIZE_LIMIT: &str = "PRAGMA journal_size_limit = 67108864";
+/// Bounded busy timeout (250 ms) during `PRAGMA wal_checkpoint(TRUNCATE)` so
+/// active FSKit readers are never stalled waiting on truncation.
+const PRAGMA_WAL_TRUNCATE_BUSY_TIMEOUT: &str = "PRAGMA busy_timeout = 250";
+/// Fallback busy timeout (ms) if reading the previous `PRAGMA busy_timeout` fails.
+const DEFAULT_SQLITE_BUSY_TIMEOUT_MS: i64 = 5_000;
+
 struct LivePacingDriver {
     started: Instant,
     owner: Arc<Owner>,
     catalog: CatalogStore,
     mount_id: String,
     wal_path: Option<PathBuf>,
+    wal_high_water_bytes: u64,
     stop: CancellationToken,
     flush: Arc<Notify>,
     foreground_idle: Arc<Notify>,
@@ -554,15 +563,62 @@ impl PacingDriver for LivePacingDriver {
         &'a self,
     ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
+            let wal_path = self.wal_path.clone();
+            let wal_high_water_bytes = self.wal_high_water_bytes;
             let _ = self
                 .owner
-                .storage(|store| {
+                .storage(move |store| {
                     Box::pin(async move {
                         if store.connection().get_database_backend() == DbBackend::Sqlite {
-                            let _ = store
+                            use weft_storage::sea_orm::sqlx;
+                            // Hold one physical SQLite checkout across all PRAGMAs so
+                            // pool connection retirement cannot split `busy_timeout`
+                            // setup from `wal_checkpoint(TRUNCATE)`.
+                            let Ok(mut conn) = store
                                 .connection()
-                                .execute_unprepared("PRAGMA wal_checkpoint(PASSIVE)")
+                                .get_sqlite_connection_pool()
+                                .acquire()
+                                .await
+                            else {
+                                return Ok(());
+                            };
+                            let _ = sqlx::query(PRAGMA_WAL_JOURNAL_SIZE_LIMIT)
+                                .execute(&mut *conn)
                                 .await;
+                            let _ = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+                                .execute(&mut *conn)
+                                .await;
+                            let current_wal = wal_path
+                                .as_deref()
+                                .and_then(|path| std::fs::metadata(path).ok())
+                                .map_or(0, |meta| meta.len());
+                            // `PASSIVE` checkpoints frames into the main DB but does not
+                            // shrink an oversized `-wal` file until the next WAL reset.
+                            // Attempt a short-timeout `TRUNCATE` on the same checkout so
+                            // `-wal` actually shrinks on disk and pressure leaves Critical.
+                            if wal_high_water_bytes > 0 && current_wal >= wal_high_water_bytes {
+                                let previous_timeout =
+                                    sqlx::query_scalar::<_, i64>("PRAGMA busy_timeout")
+                                        .fetch_optional(&mut *conn)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or(DEFAULT_SQLITE_BUSY_TIMEOUT_MS);
+                                if sqlx::query(PRAGMA_WAL_TRUNCATE_BUSY_TIMEOUT)
+                                    .execute(&mut *conn)
+                                    .await
+                                    .is_ok()
+                                {
+                                    let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                                        .execute(&mut *conn)
+                                        .await;
+                                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                                        "PRAGMA busy_timeout = {previous_timeout}"
+                                    )))
+                                    .execute(&mut *conn)
+                                    .await;
+                                }
+                            }
                         }
                         Ok(())
                     })
@@ -684,6 +740,7 @@ impl RefreshPacer {
             catalog,
             mount_id,
             wal_path,
+            wal_high_water_bytes: policy.wal_high_water_bytes,
             stop,
             flush: flush.clone(),
             foreground_idle: foreground_idle.clone(),
@@ -1227,5 +1284,106 @@ mod tests {
             .wait_before_pin("plan-a", ViewRefreshPriority::Foreground, &space())
             .await;
         assert_eq!(driver.recorded_waits().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn live_wal_checkpoint_truncates_oversized_wal_file_on_disk() {
+        use weft_storage::sea_orm::Statement;
+        let dir = tempfile::tempdir().unwrap();
+        let host =
+            crate::TroveHost::initialize(crate::mount::tests::library(&dir.path().join("library")))
+                .await
+                .unwrap();
+        let config = crate::mount::tests::config(&host, dir.path().join("unused")).await;
+        let mount = host
+            .files()
+            .initialize_mount(config.options())
+            .await
+            .unwrap();
+        let owner = host.files().owner();
+        let wal_path = host.files().root().join("library.sqlite-wal");
+        let catalog = CatalogStore::open(&host.files().platform()).await.unwrap();
+
+        // Write enough frames without autocheckpoint so `-wal` exceeds 64 KiB on disk.
+        let before_timeout: i64 = owner
+            .storage(|store| {
+                Box::pin(async move {
+                    let conn = store.connection();
+                    let timeout = conn
+                        .query_one_raw(Statement::from_string(
+                            DbBackend::Sqlite,
+                            "PRAGMA busy_timeout",
+                        ))
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .try_get_by_index::<i64>(0)
+                        .unwrap();
+                    conn.execute_unprepared("PRAGMA wal_autocheckpoint = 0")
+                        .await
+                        .unwrap();
+                    conn.execute_unprepared("CREATE TABLE wal_pad (payload BLOB)")
+                        .await
+                        .unwrap();
+                    let blob = "x".repeat(32_768);
+                    for _ in 0..8 {
+                        conn.execute_unprepared(&format!("INSERT INTO wal_pad VALUES ('{blob}')"))
+                            .await
+                            .unwrap();
+                    }
+                    Ok(timeout)
+                })
+            })
+            .await
+            .unwrap();
+
+        let before_wal = std::fs::metadata(&wal_path).map_or(0, |meta| meta.len());
+        assert!(
+            before_wal >= 64 * 1024,
+            "expected test -wal >= 64 KiB before checkpoint, got {before_wal}"
+        );
+
+        let driver = LivePacingDriver {
+            started: Instant::now(),
+            owner: owner.clone(),
+            catalog,
+            mount_id: "mount-wal-test".into(),
+            wal_path: Some(wal_path.clone()),
+            wal_high_water_bytes: 64 * 1024,
+            stop: CancellationToken::new(),
+            flush: Arc::new(Notify::new()),
+            foreground_idle: Arc::new(Notify::new()),
+        };
+        driver.checkpoint_wal_passive().await;
+
+        let after_wal = std::fs::metadata(&wal_path).map_or(0, |meta| meta.len());
+        assert!(
+            after_wal < 64 * 1024,
+            "checkpoint must truncate oversized -wal below high water, got {after_wal}"
+        );
+        let after_timeout: i64 = owner
+            .storage(|store| {
+                Box::pin(async move {
+                    Ok(store
+                        .connection()
+                        .query_one_raw(Statement::from_string(
+                            DbBackend::Sqlite,
+                            "PRAGMA busy_timeout",
+                        ))
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .try_get_by_index::<i64>(0)
+                        .unwrap())
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            after_timeout, before_timeout,
+            "checkpoint must restore PRAGMA busy_timeout"
+        );
+        mount.close().await.unwrap();
+        host.close().await.unwrap();
     }
 }

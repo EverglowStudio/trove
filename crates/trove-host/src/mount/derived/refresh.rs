@@ -962,8 +962,9 @@ fn scope<'a>(
                     Scope::ImportDays(artifacts)
                 });
             }
-            if let Some(changes) =
-                retained::visibility_changes(f, s).or_else(|| retained::publication_changes(f, s))
+            if let Some(changes) = retained::visibility_changes(f, s)
+                .or_else(|| retained::representation_metadata_changes(f, s))
+                .or_else(|| retained::publication_changes(f, s))
             {
                 let allow_empty = changes.allow_empty_result();
                 return Ok(match retained::read(store, key, version, changes).await? {
@@ -992,8 +993,16 @@ fn scope<'a>(
                 && !s.touched_item_ids.is_subset(&s.created_item_ids)
                 && retained::only_claimed_files(store, key, version, plan, s).await?;
             let old_ownership = claimed_only.then_some(&[][..]);
-            return match localize_native_refresh(store, key, version, plan, root, s, old_ownership)
-                .await?
+            return match Box::pin(localize_native_refresh(
+                store,
+                key,
+                version,
+                plan,
+                root,
+                s,
+                old_ownership,
+            ))
+            .await?
             {
                 NativeRefreshPlan::Unchanged => Ok(Scope::Unchanged),
                 NativeRefreshPlan::Partial(partitions) => Ok(Scope::NativePartitioned(partitions)),

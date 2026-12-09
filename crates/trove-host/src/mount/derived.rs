@@ -986,36 +986,73 @@ fn is_rated_view_id(view_id: &str) -> bool {
     view_id == RATED_VIEW_ID || view_id.ends_with(":rated") || view_id.contains(":rated:")
 }
 
-pub(super) fn is_partitioned_plan(encoded: &DerivedPlan) -> bool {
+#[derive(Clone, Copy, Debug)]
+struct CachedPlanHints {
+    is_partitioned: bool,
+    priority: pacing::ViewRefreshPriority,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlanHintsKey {
+    format: u32,
+    bytes_hash: [u8; 32],
+    root_hash: [u8; 32],
+    digest: String,
+}
+
+const MAX_CACHED_PLAN_HINTS: usize = 64;
+
+fn cached_plan_hints(encoded: &DerivedPlan) -> Option<CachedPlanHints> {
     if encoded.format != FORMAT {
-        return false;
+        return None;
     }
-    let Ok(plan) = decode_plan(encoded) else {
-        return false;
+    static CACHE: std::sync::OnceLock<Mutex<VecDeque<(PlanHintsKey, CachedPlanHints)>>> =
+        std::sync::OnceLock::new();
+    let key = PlanHintsKey {
+        format: encoded.format,
+        bytes_hash: *blake3::hash(&encoded.bytes).as_bytes(),
+        root_hash: *blake3::hash(&encoded.root.key).as_bytes(),
+        digest: encoded.digest.clone(),
     };
-    let Ok(root) = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES) else {
-        return false;
+    let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_CACHED_PLAN_HINTS)));
+    if let Ok(guard) = cache.lock()
+        && let Some((_, hints)) = guard.iter().find(|(cached, _)| *cached == key)
+    {
+        return Some(*hints);
+    }
+    let plan = decode_plan(encoded).ok()?;
+    let root: DirectoryKey = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES).ok()?;
+    let is_partitioned = plan.is_partitioned(&root);
+    let priority = if is_partitioned || is_rated_view_id(&plan.definition.identity.id) {
+        pacing::ViewRefreshPriority::Foreground
+    } else {
+        pacing::ViewRefreshPriority::Background
     };
-    plan.is_partitioned(&root)
+    let hints = CachedPlanHints {
+        is_partitioned,
+        priority,
+    };
+    if let Ok(mut guard) = cache.lock()
+        && !guard.iter().any(|(cached, _)| *cached == key)
+    {
+        if guard.len() >= MAX_CACHED_PLAN_HINTS {
+            guard.pop_front();
+        }
+        guard.push_back((key, hints));
+    }
+    Some(hints)
+}
+
+pub(super) fn is_partitioned_plan(encoded: &DerivedPlan) -> bool {
+    cached_plan_hints(encoded).is_some_and(|hints| hints.is_partitioned)
 }
 
 /// Strictly prioritize lightweight/high-frequency views (`rated`, `date-type`,
 /// `native`) ahead of heavy background views (`imported-file`, `_objects`).
 pub(super) fn view_refresh_priority(encoded: &DerivedPlan) -> pacing::ViewRefreshPriority {
-    if encoded.format != FORMAT {
-        return pacing::ViewRefreshPriority::Background;
-    }
-    let Ok(plan) = decode_plan(encoded) else {
-        return pacing::ViewRefreshPriority::Background;
-    };
-    let Ok(root) = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES) else {
-        return pacing::ViewRefreshPriority::Background;
-    };
-    if plan.is_partitioned(&root) || is_rated_view_id(&plan.definition.identity.id) {
-        pacing::ViewRefreshPriority::Foreground
-    } else {
-        pacing::ViewRefreshPriority::Background
-    }
+    cached_plan_hints(encoded).map_or(pacing::ViewRefreshPriority::Background, |hints| {
+        hints.priority
+    })
 }
 
 pub(super) fn plan_view_id(encoded: &DerivedPlan) -> Option<String> {
