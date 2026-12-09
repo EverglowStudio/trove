@@ -10,6 +10,7 @@ import {
   sanitizePassiveObservation
 } from "./sniffer.js";
 import {
+  isSubscribableAuthor,
   matchSiteAdapter,
   resolveAuthorForUrl,
   sanitizeThumbnailSprite,
@@ -53,6 +54,7 @@ export function applyQualitySelection(item, qualityId = null) {
       bitrateBps: item.bitrateBps,
       sizeBytes: item.sizeBytes,
       estimatedSizeBytes: item.estimatedSizeBytes,
+      sourceKind: item.sourceKind,
       kind: item.kind
     };
   }
@@ -60,10 +62,18 @@ export function applyQualitySelection(item, qualityId = null) {
   item.selected_quality_id = chosen.id;
   item.selectedQualityId = chosen.id;
   item.url = chosen.url;
-  let isHls = item.sourceKind === "hls_manifest";
+  let urlIsHls = false;
   try {
-    if (new URL(chosen.url).pathname.toLowerCase().endsWith(".m3u8")) isHls = true;
+    urlIsHls = new URL(chosen.url).pathname.toLowerCase().endsWith(".m3u8");
   } catch { /* ignore */ }
+  const fmtLower = typeof chosen.format === "string" ? chosen.format.toLowerCase() : "";
+  const isHls = urlIsHls
+    || fmtLower === "application/vnd.apple.mpegurl"
+    || fmtLower === "application/x-mpegurl"
+    || (!fmtLower && base.sourceKind === "hls_manifest" && !/\.(mp4|m4v|webm|mov|mkv|mp3|m4a|flac|jpg|jpeg|png|webp|avif)$/i.test(chosen.url));
+  item.sourceKind = isHls
+    ? "hls_manifest"
+    : (base.sourceKind === "hls_manifest" ? "direct_file" : base.sourceKind);
   item.previewUrl = isHls ? undefined : (chosen.url || base.previewUrl);
   item.sourceKey = chosen.source_key ?? base.sourceKey;
   item.width = chosen.width ?? base.width;
@@ -672,10 +682,11 @@ export function initUnifiedUi({
       }
     }
 
+    const creatorId = authorDescriptor.canonical_creator_id || authorDescriptor.handle || null;
     const submitBtn = el("author-sub-submit");
     if (submitBtn) {
       submitBtn.textContent = subState === "not_subscribed" ? "添加订阅" : "更新订阅";
-      submitBtn.disabled = !elig.eligible || submitting;
+      submitBtn.disabled = !elig.eligible || !creatorId || submitting;
     }
   }
 
@@ -1853,13 +1864,8 @@ export function initUnifiedUi({
       ? (item.thumbnailUrl || item.previewUrl || item.posterUrl || null)
       : (item.posterUrl || item.thumbnailUrl || null);
 
-    if (imgSrc) {
-      const img = doc.createElement("img");
-      img.src = imgSrc;
-      img.alt = item.displayName;
-      img.setAttribute?.("loading", "lazy");
-      container.append(img);
-    } else if (sprite) {
+    // Always prefer an explicit cropped CSS sprite over an uncropped image/sheet URL.
+    if (sprite) {
       const frame = doc.createElement("div");
       frame.className = "media-sprite-frame";
       frame.dataset.spriteUrl = sprite.url;
@@ -1880,6 +1886,12 @@ export function initUnifiedUi({
         frame.style.transform = `scale(${scale.toFixed(4)})`;
       }
       container.append(frame);
+    } else if (imgSrc) {
+      const img = doc.createElement("img");
+      img.src = imgSrc;
+      img.alt = item.displayName;
+      img.setAttribute?.("loading", "lazy");
+      container.append(img);
     } else {
       const label = doc.createElement("span");
       label.textContent = isHlsItem(item)
@@ -1890,7 +1902,7 @@ export function initUnifiedUi({
       container.append(label);
     }
 
-    if (item.kind === "video" && (imgSrc || sprite)) {
+    if (item.kind === "video" && (sprite || imgSrc)) {
       const overlay = doc.createElement("span");
       overlay.className = "video-overlay-badge";
       overlay.textContent = formatVideoOverlayText(item);
@@ -2980,9 +2992,10 @@ export function initUnifiedUi({
       const observedAuthor = observedSnapshots.find((snap) => snap?.author)?.author
         ?? descriptor?.observedSnapshot?.author
         ?? null;
-      authorDescriptor = resolveAuthorForUrl(tab.url, { observedAuthor, domSnapshot, descriptor })
-        ?? descriptor?.author
-        ?? null;
+      const resolvedAuthor = resolveAuthorForUrl(tab.url, { observedAuthor, domSnapshot, descriptor });
+      authorDescriptor = isSubscribableAuthor(resolvedAuthor)
+        ? resolvedAuthor
+        : (isSubscribableAuthor(descriptor?.author) ? descriptor.author : null);
       authorTags = [...(authorDescriptor?.prefill_tags ?? [])];
       authorTagMode = authorDescriptor?.default_tag_mode ?? "all";
       const shouldCollapseAuthor = Boolean(
@@ -3116,6 +3129,11 @@ export function initUnifiedUi({
     renderAuthorBar();
     try {
       const isUpdate = authorSubscription && authorSubscription.status !== "not_subscribed" && authorSubscription.subscription_id;
+      const creatorId = authorDescriptor.canonical_creator_id || authorDescriptor.handle || null;
+      if (!isUpdate && !creatorId) {
+        if (feedback) feedback.textContent = "缺少有效的作者身份标识，无法创建订阅。";
+        return;
+      }
       const action = isUpdate
         ? {
           kind: "update_subscription",
@@ -3130,7 +3148,7 @@ export function initUnifiedUi({
           kind: "create_subscription",
           target_node_id: targetNodeId,
           provider: authorDescriptor.provider,
-          canonical_creator_id: authorDescriptor.canonical_creator_id ?? authorDescriptor.handle ?? authorDescriptor.display_name,
+          canonical_creator_id: creatorId,
           display_name: authorDescriptor.display_name,
           account_id: accountId,
           initial_window: initialWindow,
@@ -3300,7 +3318,13 @@ export function initUnifiedUi({
           const { mediaPayload, headers } = await buildHeadersFor(snapshot, snapshotChosen);
           const selectedAssetIds = snapshotChosen.map((item) => item.sourceKey || item.id);
           const capture = typeof currentDescriptor.buildCapture === "function"
-            ? currentDescriptor.buildCapture(snapshotChosen, { headers, selectedAssetIds, snapshot })
+            ? await currentDescriptor.buildCapture(snapshotChosen, {
+              headers,
+              selectedAssetIds,
+              snapshot,
+              mediaPayload,
+              observedSnapshot: currentDescriptor.observedSnapshot
+            })
             : prepareCapture(snapshot, mediaPayload, headers.media, uuidv7(), Date.now(), headers.page, {
               provider: currentDescriptor.provider,
               page_metadata: currentDescriptor.pageMetadata,
@@ -3347,7 +3371,13 @@ export function initUnifiedUi({
           ? (selectable.length > 1 ? chosen.map((item) => `#ordinal=${selectable.indexOf(item) + 1}`) : [])
           : (isPartial && allHaveSourceKey ? chosen.map((item) => item.sourceKey || item.id) : []);
         const capture = typeof currentDescriptor.buildCapture === "function"
-          ? currentDescriptor.buildCapture(chosen, { headers, selectedAssetIds, snapshot })
+          ? await currentDescriptor.buildCapture(chosen, {
+            headers,
+            selectedAssetIds,
+            snapshot,
+            mediaPayload,
+            observedSnapshot: null
+          })
           : prepareCapture(snapshot, mediaPayload, headers.media, uuidv7(), Date.now(), headers.page, {
             provider: currentDescriptor.provider,
             page_metadata: currentDescriptor.pageMetadata,

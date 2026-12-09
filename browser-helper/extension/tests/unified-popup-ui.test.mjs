@@ -2252,3 +2252,155 @@ test("Cat Catch media experience: generic HLS selection & auto-probe cap (<= 6),
   assert.equal(cSpa.getState().currentItems.length, 1);
   assert.equal(cSpa.getState().currentItems[0].posterUrl, "https://cdn.video.example/spa-p.jpg");
 });
+
+test("hardening regressions: sprite takes precedence over uncropped image URL, display-name-only descriptor.author is never subscribable, and buildCapture honors selected quality", async (t) => {
+  t.after(() => resetSiteAdapters());
+  resetSiteAdapters();
+
+  const state = sampleBridgeState();
+  let mode = "display_only_author";
+  const buildCaptureCalls = [];
+  const submittedCaptures = [];
+
+  registerSiteAdapter({
+    id: "sprite-quality-site",
+    provider: "trove.site-alpha",
+    matchesUrl: (u) => u.hostname === "gallery.example",
+    resolveAuthor: () => null,
+    extractCapture() {
+      const author = mode === "display_only_author"
+        ? { provider: "trove.site-alpha", display_name: "Display Name Only" }
+        : { provider: "trove.site-alpha", handle: "verified_creator", display_name: "Verified Display Name" };
+      return {
+        provider: "site-alpha",
+        viewKind: "work_detail",
+        routeModeLabel: "站点观测",
+        workExternalId: "gallery:work:300",
+        author,
+        items: [
+          {
+            id: "sheet-img-1",
+            url: "https://cdn.gallery.example/full-page-1.jpg",
+            previewUrl: "https://cdn.gallery.example/full-page-1.jpg",
+            thumbnailUrl: "https://cdn.gallery.example/uncropped-sheet.jpg",
+            thumbnailSprite: { url: "https://cdn.gallery.example/uncropped-sheet.jpg", x: 200, y: 100, width: 100, height: 150 },
+            displayName: "page-001.jpg",
+            kind: "image",
+            sourceKind: "direct_file",
+            sourceKey: "sk-img-1"
+          },
+          {
+            id: "vid-multi",
+            url: "https://cdn.gallery.example/master.m3u8",
+            posterUrl: "https://cdn.gallery.example/uncropped-video-sheet.jpg",
+            thumbnailSprite: { url: "https://cdn.gallery.example/uncropped-video-sheet.jpg", x: 160, y: 0, width: 160, height: 90 },
+            displayName: "clip.mp4",
+            kind: "video",
+            sourceKind: "hls_manifest",
+            qualities: [
+              { id: "hls-1080", label: "1080p HLS", url: "https://cdn.gallery.example/1080.m3u8", height: 1080, bitrate_bps: 6_000_000, is_original: true, source_key: "sk-hls-1080", format: "application/vnd.apple.mpegurl" },
+              { id: "mp4-720", label: "720p MP4", url: "https://cdn.gallery.example/720.mp4", width: 1280, height: 720, bitrate_bps: 2_500_000, source_key: "sk-mp4-720", format: "video/mp4" }
+            ]
+          }
+        ],
+        buildCapture(chosenItems, ctx) {
+          buildCaptureCalls.push({ chosenItems: chosenItems.map((i) => ({ ...i })), ctx });
+          return {
+            version: 1,
+            capture_id: "01941234-5678-7abc-8def-555555555555",
+            provider: "site-alpha",
+            expires_at_ms: Date.now() + 300_000,
+            page: { url: ctx.snapshot.url, headers: ctx.headers.page },
+            media: chosenItems.map((item, idx) => ({
+              url: item.url,
+              display_name: item.displayName,
+              source_key: item.sourceKey,
+              selected_quality_id: item.selected_quality_id ?? null,
+              headers: ctx.headers.media[idx] ?? []
+            }))
+          };
+        }
+      };
+    }
+  });
+
+  const { elements, doc } = await createDomFromPopupHtml();
+  const rpcs = [];
+  const fakeApi = {
+    tabs: { async query() { return [{ id: 85, windowId: 4, url: "https://gallery.example/work/300", title: "Work 300" }]; } },
+    scripting: { async executeScript() { return [{ documentId: "doc-300", result: "https://gallery.example/work/300" }]; } },
+    runtime: {
+      async sendMessage(msg) {
+        if (msg.type === "bridge_snapshot") return { connected: true, state, prefs: { minImageDimension: 200 } };
+        if (msg.type === "tab_sniff_state") return { media: [], observations: [] };
+        if (msg.type === "ui_prefs_set") return { minImageDimension: 200, ...msg.prefs };
+        if (msg.type === "bridge_rpc") {
+          rpcs.push(msg.action);
+          if (msg.action.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+          if (msg.action.kind === "check_catalog_dedup") {
+            return { result: { type: "catalog_dedup", dedup: { target_node_id: msg.action.target_node_id, provider: msg.action.provider, existing_work_ids: [], existing_media_ids: [] } } };
+          }
+          if (msg.action.kind === "submit_capture") {
+            submittedCaptures.push(msg.action.capture);
+            return { result: { type: "capture_submitted", target_node_id: msg.action.target_node_id, command_id: "cmd-bc-1", capture_id: msg.action.capture.capture_id } };
+          }
+          if (msg.action.kind === "create_subscription") {
+            return { result: { type: "subscription_updated", subscription: { status: "active", subscription_id: "sub-verified", revision: "1" } } };
+          }
+        }
+        return {};
+      }
+    }
+  };
+
+  const controller = initUnifiedUi({ doc, api: fakeApi, win: { location: { search: "" } } });
+  await controller.ready;
+
+  // 1) Display-name-only `descriptor.author` MUST NOT become subscribable!
+  assert.equal(controller.getState().authorDescriptor, null);
+  assert.equal(elements.get("author-sub-bar").hidden, true);
+
+  // 2) Sprite thumbnail takes precedence over BOTH `thumbnailUrl`/`previewUrl` (image) AND `posterUrl` (video) in List AND Grid views!
+  const listEl = elements.get("capture-items-list");
+  const listSprites = listEl.findAll((el) => el.className === "media-sprite-frame");
+  assert.equal(listSprites.length, 2);
+  assert.equal(listSprites[0].style.backgroundPosition, "-200px -100px");
+  assert.equal(listSprites[1].style.backgroundPosition, "-160px -0px");
+  assert.equal(listEl.findAll((el) => el.tagName === "IMG").length, 0, "cropped sprites must not be shadowed by uncropped thumbnailUrl/posterUrl");
+
+  await elements.get("ui-view-grid").emit("click");
+  const gridSprites = elements.get("capture-items-list").findAll((el) => el.className === "media-sprite-frame");
+  assert.equal(gridSprites.length, 2);
+  assert.equal(elements.get("capture-items-list").findAll((el) => el.tagName === "IMG").length, 0);
+
+  // 3) Switch back to List view, pick 720p MP4 quality pill, and submit -> `descriptor.buildCapture` receives updated rendition!
+  await elements.get("ui-view-list").emit("click");
+  const mp4Pill = elements.get("capture-items-list").findAll((el) => el.dataset.qualityId === "mp4-720")[0];
+  assert.ok(mp4Pill);
+  await mp4Pill.emit("click", { stopPropagation() {} });
+  const updatedVid = controller.getState().currentItems[1];
+  assert.equal(updatedVid.selected_quality_id, "mp4-720");
+  assert.equal(updatedVid.url, "https://cdn.gallery.example/720.mp4");
+  assert.equal(updatedVid.sourceKey, "sk-mp4-720");
+  assert.equal(updatedVid.sourceKind, "direct_file");
+
+  await elements.get("ui-import-selected").emit("click");
+  assert.equal(buildCaptureCalls.length, 1);
+  assert.equal(buildCaptureCalls[0].chosenItems[1].url, "https://cdn.gallery.example/720.mp4");
+  assert.equal(buildCaptureCalls[0].chosenItems[1].selected_quality_id, "mp4-720");
+  assert.equal(buildCaptureCalls[0].ctx.mediaPayload[1].url, "https://cdn.gallery.example/720.mp4");
+  assert.equal(submittedCaptures.length, 1);
+  assert.equal(submittedCaptures[0].media[1].url, "https://cdn.gallery.example/720.mp4");
+  assert.equal(submittedCaptures[0].media[1].source_key, "sk-mp4-720");
+
+  // 4) Valid `descriptor.author` with provider + handle IS allowed as fallback and submits `handle` (never `display_name`)!
+  mode = "valid_handle_author";
+  await controller.scanCurrentPage();
+  assert.equal(controller.getState().authorDescriptor.handle, "verified_creator");
+  assert.equal(elements.get("author-sub-bar").hidden, false);
+  await elements.get("author-sub-submit").emit("click");
+  const subRpc = rpcs.find((r) => r.kind === "create_subscription");
+  assert.ok(subRpc);
+  assert.equal(subRpc.canonical_creator_id, "verified_creator");
+  assert.notEqual(subRpc.canonical_creator_id, "Verified Display Name");
+});

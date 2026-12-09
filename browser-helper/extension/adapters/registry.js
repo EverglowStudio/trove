@@ -106,6 +106,18 @@ function sanitizePreviewHeaderRule(raw) {
   });
 }
 
+export function isSubscribableAuthor(author) {
+  if (!author || typeof author !== "object" || Array.isArray(author)) return false;
+  if (typeof author.provider !== "string" || !PROVIDER_ID.test(author.provider) || author.provider === "browser") {
+    return false;
+  }
+  const hasCanonicalId = typeof author.canonical_creator_id === "string"
+    && author.canonical_creator_id.trim().length > 0;
+  const hasHandle = typeof author.handle === "string"
+    && author.handle.trim().length > 0;
+  return hasCanonicalId || hasHandle;
+}
+
 function sanitizeAuthorDescriptor(raw, adapter) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const fallbackProvider = adapter?.provider ?? "browser";
@@ -113,11 +125,11 @@ function sanitizeAuthorDescriptor(raw, adapter) {
     ? raw.provider : fallbackProvider;
   const canonicalId = typeof raw.canonical_creator_id === "string" && raw.canonical_creator_id.trim().length > 0
     ? raw.canonical_creator_id.trim() : null;
-  const displayName = typeof raw.display_name === "string" && raw.display_name.trim().length > 0
-    ? raw.display_name.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim().slice(0, 256)
-    : (typeof raw.handle === "string" && raw.handle.trim() ? raw.handle.trim() : canonicalId ?? provider);
   const handle = typeof raw.handle === "string" && raw.handle.trim().length > 0
     ? raw.handle.trim().slice(0, 128) : null;
+  const displayName = typeof raw.display_name === "string" && raw.display_name.trim().length > 0
+    ? raw.display_name.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim().slice(0, 256)
+    : (handle ?? canonicalId ?? provider);
   const prefillTags = cleanTagList(raw.prefill_tags);
   const candidateTags = cleanTagList(raw.candidate_tags ?? raw.candidateTags);
   const supportsTags = Boolean(raw.supports_tags);
@@ -606,12 +618,13 @@ export function sanitizeCaptureDescriptor(raw, defaults = {}) {
   const relay = sanitizeRelayConfig(raw.relay);
   const rawViewMode = raw.preferredViewMode ?? raw.preferred_view_mode ?? defaults.preferredViewMode ?? null;
   const preferredViewMode = ALLOWED_VIEW_MODES.has(rawViewMode) ? rawViewMode : undefined;
-  const author = raw.author
+  const rawAuthor = raw.author
     ? sanitizeAuthorDescriptor(raw.author, {
       id: defaults.adapterId ?? provider,
       provider: defaults.provider ?? provider
     })
     : null;
+  const author = isSubscribableAuthor(rawAuthor) ? rawAuthor : null;
 
   const descriptor = {
     provider,
@@ -752,7 +765,8 @@ export function resolveAuthorForUrl(rawUrl, context = {}) {
   try { url = networkUrl(rawUrl); } catch { return null; }
   let raw;
   try { raw = adapter.resolveAuthor(url, context); } catch { return null; }
-  return sanitizeAuthorDescriptor(raw, adapter);
+  const normalized = sanitizeAuthorDescriptor(raw, adapter);
+  return isSubscribableAuthor(normalized) ? normalized : null;
 }
 
 export function collectPassiveObserverConfigs() {

@@ -7,6 +7,7 @@ import {
   listSiteAdapters,
   matchSiteAdapter,
   resolveAuthorForUrl,
+  isSubscribableAuthor,
   collectPassiveObserverConfigs,
   collectPreviewHeaderRules,
   selectDefaultQuality,
@@ -499,4 +500,32 @@ test("registerSiteAdapter validates preferredViewMode, collectPreviewHeaderRules
   assert.deepEqual(resolvedAuthor.candidate_tags, ["portrait", "color"]);
 
   assert.equal(sanitizeThumbnailSprite({ url: "https://cdn.gallery.example/s.jpg", x: 0, y: 0, width: 0, height: 90 }), undefined);
+
+  // Strict subscription author guard: display-name-only or generic browser authors are never subscribable.
+  assert.equal(isSubscribableAuthor({ provider: "trove.gallery-demo", display_name: "Name Only" }), false);
+  assert.equal(isSubscribableAuthor({ provider: "browser", canonical_creator_id: "c-1", display_name: "Generic" }), false);
+  assert.equal(isSubscribableAuthor({ provider: "trove.gallery-demo", canonical_creator_id: "c-1", display_name: "Valid" }), true);
+  assert.equal(isSubscribableAuthor({ provider: "trove.gallery-demo", handle: "artist_ok", display_name: "Valid" }), true);
+
+  const displayOnlyDesc = sanitizeCaptureDescriptor({
+    provider: "gallery-demo",
+    author: { provider: "trove.gallery-demo", display_name: "Display Name Only" },
+    items: []
+  }, { adapterId: "gallery-demo", provider: "trove.gallery-demo" });
+  assert.equal(displayOnlyDesc.author, undefined);
+
+  const browserProviderDesc = sanitizeCaptureDescriptor({
+    provider: "browser",
+    author: { canonical_creator_id: "c-1", display_name: "Generic Author" },
+    items: []
+  });
+  assert.equal(browserProviderDesc.author, undefined);
+
+  registerSiteAdapter({
+    id: "name-only-site",
+    provider: "trove.name-only",
+    matchesUrl: (u) => u.hostname === "name-only.example",
+    resolveAuthor: () => ({ display_name: "Unverified Display Name" })
+  });
+  assert.equal(resolveAuthorForUrl("https://name-only.example/work/1"), null);
 });
