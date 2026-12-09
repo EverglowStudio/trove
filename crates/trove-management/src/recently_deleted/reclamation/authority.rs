@@ -356,14 +356,46 @@ impl ManagementStore {
                             .ok()
                     })
                 }
-                _ => PublicationMetadata::target_member_external_id(
-                    &target.plugin_id,
-                    &source.id,
-                    &source.public_metadata,
-                )
-                .and_then(|id| id.map(|id| id.key()).transpose())
-                .ok()
-                .flatten(),
+                _ => {
+                    let parsed = PublicationMetadata::target_member_external_id(
+                        &target.plugin_id,
+                        &source.id,
+                        &source.public_metadata,
+                    )
+                    .and_then(|id| id.map(|id| id.key()).transpose())
+                    .ok()
+                    .flatten();
+                    if parsed.is_some() {
+                        parsed
+                    } else if identity::is_local_provider(&target.plugin_id)
+                        && crate::runtime::scheduler::publications::parse_local_public_metadata(
+                            &source.public_metadata,
+                        )
+                        .is_ok()
+                        && let Ok(slot_key) =
+                            crate::runtime::scheduler::publications::local_member_slot_key(
+                                &source.id,
+                            )
+                    {
+                        crate::store::records::read_local_member_metadata_in(
+                            tx,
+                            &target.space.workspace_id,
+                            &target.plugin_id,
+                            &slot_key,
+                        )
+                        .await?
+                        .and_then(|persisted| {
+                            persisted
+                                .metadata
+                                .local_member
+                                .external_id()
+                                .and_then(|id| id.key())
+                                .ok()
+                        })
+                    } else {
+                        None
+                    }
+                }
             }
             .filter(|member_key| identity::is_member_external_id_key(member_key));
             if target.target_node != self.node_id

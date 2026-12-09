@@ -1552,6 +1552,138 @@ pub(crate) async fn read_local_member_metadata_in(
     Ok(value)
 }
 
+pub(crate) async fn list_local_members_for_provider_in(
+    db: &impl ConnectionTrait,
+    workspace_id: &str,
+    provider_id: &str,
+) -> Result<Vec<PersistedLocalMember>> {
+    let rows = rows::Entity::find()
+        .filter(rows::Column::Kind.eq(KIND_LOCAL_MEMBER_IDENTITY))
+        .filter(rows::Column::Workspace.eq(workspace_id))
+        .filter(rows::Column::Provider.eq(provider_id))
+        .order_by_asc(rows::Column::Id)
+        .all(db)
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.revision <= 0 {
+            return Err(Error::Schema);
+        }
+        let entry: PersistedLocalMember = decode_ext(&row.payload)?;
+        entry.validate()?;
+        if entry.workspace_id != workspace_id || entry.provider_id != provider_id {
+            return Err(Error::Schema);
+        }
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+async fn insert_local_member_if_absent_in(
+    tx: &DatabaseTransaction,
+    entry: &PersistedLocalMember,
+) -> Result<()> {
+    entry.validate()?;
+    let remote_key = local_member_slot_remote_key(&entry.slot_key);
+    let id = row_id(
+        KIND_LOCAL_MEMBER_IDENTITY,
+        &entry.workspace_id,
+        &entry.provider_id,
+        &remote_key,
+    );
+    let model = rows::ActiveModel {
+        id: Set(id),
+        kind: Set(KIND_LOCAL_MEMBER_IDENTITY.into()),
+        workspace: Set(entry.workspace_id.clone()),
+        provider: Set(entry.provider_id.clone()),
+        remote_key: Set(remote_key),
+        revision: Set(1),
+        payload: Set(encode_ext(entry)?),
+    };
+    rows::Entity::insert(model)
+        .on_conflict(OnConflict::column(rows::Column::Id).do_nothing().to_owned())
+        .exec_without_returning(tx)
+        .await?;
+    Ok(())
+}
+
+/// Atomically resolve or mint+persist `LocalTargetMetadata` (`local-member:<uuid>`)
+/// inside an existing write transaction using `ON CONFLICT DO NOTHING` + re-read.
+pub(crate) async fn resolve_or_persist_local_member_metadata_in(
+    tx: &DatabaseTransaction,
+    workspace_id: &str,
+    provider_id: &str,
+    slot_key: &str,
+    evidence: LocalPromotionEvidence,
+) -> Result<LocalTargetMetadata> {
+    text(workspace_id, 256)?;
+    text(provider_id, 128)?;
+    if !identity::is_local_provider(provider_id) {
+        return Err(Error::Invalid(
+            "local member identity requires a local provider",
+        ));
+    }
+    text(slot_key, 2048)?;
+    if let Some(existing) =
+        read_local_member_metadata_in(tx, workspace_id, provider_id, slot_key).await?
+    {
+        return Ok(existing.metadata);
+    }
+    let local_member = LocalMemberIdentity::new_v7(evidence)
+        .map_err(|_| Error::Invalid("invalid local member promotion evidence"))?;
+    let metadata = LocalTargetMetadata::new(local_member)
+        .map_err(|_| Error::Invalid("invalid local member metadata"))?;
+    let entry = PersistedLocalMember {
+        version: EXT_VERSION,
+        workspace_id: workspace_id.into(),
+        provider_id: provider_id.into(),
+        slot_key: slot_key.into(),
+        metadata,
+    };
+    insert_local_member_if_absent_in(tx, &entry).await?;
+    let current = read_local_member_metadata_in(tx, workspace_id, provider_id, slot_key)
+        .await?
+        .ok_or(Error::Schema)?;
+    Ok(current.metadata)
+}
+
+/// Atomically bind an explicit `LocalTargetMetadata` to `(workspace_id, provider_id, slot_key)`
+/// inside an existing write transaction, rejecting a conflicting UUID with `Error::Conflict`.
+pub(crate) async fn persist_local_member_metadata_in(
+    tx: &DatabaseTransaction,
+    workspace_id: &str,
+    provider_id: &str,
+    slot_key: &str,
+    metadata: &LocalTargetMetadata,
+) -> Result<LocalTargetMetadata> {
+    text(workspace_id, 256)?;
+    text(provider_id, 128)?;
+    if !identity::is_local_provider(provider_id) {
+        return Err(Error::Invalid(
+            "local member identity requires a local provider",
+        ));
+    }
+    text(slot_key, 2048)?;
+    let entry = PersistedLocalMember {
+        version: EXT_VERSION,
+        workspace_id: workspace_id.into(),
+        provider_id: provider_id.into(),
+        slot_key: slot_key.into(),
+        metadata: metadata.clone(),
+    };
+    entry
+        .validate()
+        .map_err(|_| Error::Invalid("invalid local member metadata"))?;
+    insert_local_member_if_absent_in(tx, &entry).await?;
+    let current = read_local_member_metadata_in(tx, workspace_id, provider_id, slot_key)
+        .await?
+        .ok_or(Error::Schema)?;
+    if current.metadata.local_member.member_uuid != metadata.local_member.member_uuid {
+        return Err(Error::Conflict);
+    }
+    Ok(current.metadata)
+}
+
 pub(crate) async fn upsert_local_member_metadata_in(
     tx: &DatabaseTransaction,
     entry: &PersistedLocalMember,

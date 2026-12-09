@@ -692,7 +692,9 @@ async fn local_date_view_excludes_observed_companions_and_preserves_attachment_b
     }
     assert_eq!(expected.len(), 4);
     let (file_id, file, imported_at) = companion.unwrap();
-    // Exact same File and name, explicitly an attachment of a different Work.
+    // Exact same CAS bytes and filename, explicitly an attachment of a different Work.
+    // Reusing an already-claimed `trove:file` across unrelated members fails closed;
+    // a distinct `trove:file` sharing the exact same CAS bytes is preserved as an attachment.
     let attachment = PublicationMetadata::parse(
         br#"{"author":{"external_id":{"namespace":"fixture","value":"author"}},
              "work":{"external_id":{"namespace":"fixture","value":"work"},"title":"Attachment"},
@@ -700,12 +702,49 @@ async fn local_date_view_excludes_observed_companions_and_preserves_attachment_b
                       "kind":"file","role":"attachment"}}"#,
     )
     .unwrap();
+    assert_eq!(
+        library
+            .catalog()
+            .project_metadata(
+                "fixture",
+                PublishedFile {
+                    item_id: &file_id,
+                    file: Some(&file),
+                    first_published_at_ms: Some(imported_at),
+                    ..PublishedFile::default()
+                },
+                &attachment,
+            )
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::FailedPrecondition
+    );
+    let attachment_file_id = h
+        .platform
+        .item_mutate(
+            &space(),
+            &id(),
+            None,
+            &[ItemMutation::Create {
+                temp_id: "attachment-file".into(),
+                kind: ItemContentKind::File,
+                types: vec![],
+                title: "film.info.json".into(),
+                properties: Default::default(),
+                file: Some(file.clone()),
+            }],
+        )
+        .await
+        .unwrap()
+        .created_items["attachment-file"]
+        .clone();
     library
         .catalog()
         .project_metadata(
             "fixture",
             PublishedFile {
-                item_id: &file_id,
+                item_id: &attachment_file_id,
                 file: Some(&file),
                 first_published_at_ms: Some(imported_at),
                 ..PublishedFile::default()
@@ -714,7 +753,10 @@ async fn local_date_view_excludes_observed_companions_and_preserves_attachment_b
         )
         .await
         .unwrap();
-    expected.insert(("other".into(), "fixture. Attachment.json".into()), file_id);
+    expected.insert(
+        ("other".into(), "fixture. Attachment.json".into()),
+        attachment_file_id,
+    );
 
     let saved = library.saved_views();
     let (view_id, plan) = open_local_date_view(&library).await;

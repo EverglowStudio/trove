@@ -13,7 +13,7 @@ use trove_core::library::{
         facts::DEFAULT_VARIANT_KEY,
         identity::{self, AccountScope},
         normalize::normalize_mime,
-        projection::{LocalTargetMetadata, PublicationMetadata, PublishedFile},
+        projection::{LocalCompanionRole, LocalTargetMetadata, PublicationMetadata, PublishedFile},
     },
     views::ProviderViewSpec,
 };
@@ -333,17 +333,22 @@ impl Publications {
             return Ok(true);
         };
 
-        let (effective_provider, public) = match resolve_target_publication(
+        let (effective_provider, public) = match resolve_target_publication_live(
+            &self.management,
+            &request.space.workspace_id,
             &request.plugin_id,
             self.delegated_owner.as_ref(),
             &target.source,
             file,
             self.local_collection.as_deref(),
-        ) {
+        )
+        .await
+        {
             Ok(resolved) => resolved,
             Err(error) => {
+                let terminal = is_terminal_projection_error(&error);
                 return self
-                    .handle_target_failure(request, target, error, retry, true)
+                    .handle_target_failure(request, target, error, retry, terminal)
                     .await;
             }
         };
@@ -828,6 +833,210 @@ fn synthesize_delegated_metadata(
     PublicationMetadata::parse(&bytes).map_err(super::super::subscriptions::catalog_error)
 }
 
+const MAX_LOCAL_COMPANION_BYTES: usize = 1024;
+
+fn parse_local_companion_observation(bytes: &[u8]) -> Option<LocalCompanionRole> {
+    struct CompanionObjectVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for CompanionObjectVisitor {
+        type Value = LocalCompanionRole;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON object with a single `companion` field")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut role: Option<LocalCompanionRole> = None;
+            while let Some(key) = map.next_key::<String>()? {
+                if key != "companion" {
+                    return Err(serde::de::Error::unknown_field(&key, &["companion"]));
+                }
+                if role.is_some() {
+                    return Err(serde::de::Error::duplicate_field("companion"));
+                }
+                role = Some(map.next_value::<LocalCompanionRole>()?);
+            }
+            role.ok_or_else(|| serde::de::Error::missing_field("companion"))
+        }
+    }
+
+    if bytes.len() > MAX_LOCAL_COMPANION_BYTES {
+        return None;
+    }
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let role = serde::Deserializer::deserialize_map(&mut de, CompanionObjectVisitor).ok()?;
+    de.end().ok()?;
+    Some(role)
+}
+
+pub(crate) enum LocalPublicMetadataInput {
+    Explicit(LocalTargetMetadata),
+    Discovered {
+        companion: Option<LocalCompanionRole>,
+    },
+}
+
+/// Deterministic bounded slot key for persisting a stable `local-member:<uuid>`
+/// per discovered `weft.local-import` target. Hashes `source.id` so long relative
+/// paths (up to 3+ KiB hex-encoded) always fit within the 2048-byte slot limit.
+pub(crate) fn local_member_slot_key(source_id: &str) -> Result<String> {
+    if source_id.is_empty() {
+        return Err(Error::Invalid("local-import target id must not be empty"));
+    }
+    Ok(format!(
+        "local-target-v1:{}",
+        blake3::hash(source_id.as_bytes()).to_hex()
+    ))
+}
+
+/// Classify `public_metadata` emitted for a local provider target into either an
+/// explicit persisted `LocalTargetMetadata` envelope or a live `weft.local-import`
+/// discovery payload (empty bytes or `{"companion": "subtitle" | "metadata"}`).
+/// Any other payload fails closed.
+pub(crate) fn parse_local_public_metadata(bytes: &[u8]) -> Result<LocalPublicMetadataInput> {
+    if bytes.is_empty() {
+        return Ok(LocalPublicMetadataInput::Discovered { companion: None });
+    }
+    match LocalTargetMetadata::parse(bytes) {
+        Ok(meta) => Ok(LocalPublicMetadataInput::Explicit(meta)),
+        Err(local_err) => {
+            if let Some(companion) = parse_local_companion_observation(bytes) {
+                return Ok(LocalPublicMetadataInput::Discovered {
+                    companion: Some(companion),
+                });
+            }
+            Err(super::super::subscriptions::catalog_error(local_err))
+        }
+    }
+}
+
+pub(crate) fn local_promotion_evidence(
+    source: &SourceTarget,
+    file: Option<&ItemFile>,
+) -> identity::LocalPromotionEvidence {
+    let mut evidence = identity::LocalPromotionEvidence::default();
+    if !source.name.is_empty() {
+        let candidate = identity::LocalPromotionEvidence {
+            original_name: Some(source.name.clone()),
+            ..Default::default()
+        };
+        if candidate.validate().is_ok() {
+            evidence.original_name = candidate.original_name;
+        }
+    }
+    if let Some(file) = file
+        && !file.hash.is_empty()
+    {
+        let candidate = identity::LocalPromotionEvidence {
+            content_hash: Some(file.hash.clone()),
+            ..Default::default()
+        };
+        if candidate.validate().is_ok() {
+            evidence.content_hash = candidate.content_hash;
+        }
+    }
+    evidence
+}
+
+/// Resolve an explicit or durably persisted `LocalTargetMetadata` (`local-member:<uuid>`)
+/// for a live local-import target before ownership reservation or catalog projection.
+pub(crate) async fn resolve_local_target_metadata(
+    management: &crate::ManagementStore,
+    workspace_id: &str,
+    effective_provider: &str,
+    source: &SourceTarget,
+    file: Option<&ItemFile>,
+) -> Result<LocalTargetMetadata> {
+    match parse_local_public_metadata(&source.public_metadata)? {
+        LocalPublicMetadataInput::Explicit(meta) => Ok(meta),
+        LocalPublicMetadataInput::Discovered { companion } => {
+            let slot_key = local_member_slot_key(&source.id)?;
+            let mut meta = management
+                .resolve_or_persist_local_member_metadata(
+                    workspace_id,
+                    effective_provider,
+                    &slot_key,
+                    local_promotion_evidence(source, file),
+                )
+                .await?;
+            if let Some(companion) = companion {
+                meta = meta.with_companion(companion);
+            }
+            Ok(meta)
+        }
+    }
+}
+
+/// Canonical `(work_key, member_key, variant_key)` owner tuple derived from a
+/// persisted `LocalTargetMetadata` envelope.
+pub(crate) fn local_target_owner_keys(
+    effective_provider: &str,
+    local_target: &LocalTargetMetadata,
+) -> Result<(String, String, String)> {
+    let placeholder = ItemFile {
+        hash: String::new(),
+        size: 0,
+        media_type: String::new(),
+    };
+    let public = PublicationMetadata::from_local_target(local_target, "local", &placeholder, None)
+        .map_err(super::super::subscriptions::catalog_error)?;
+    let work_key = public
+        .work_external_id_scoped(effective_provider, &AccountScope::Shared)
+        .and_then(|id| id.key())
+        .map_err(super::super::subscriptions::catalog_error)?;
+    let member_key = public
+        .member_external_id_scoped(effective_provider, &AccountScope::Shared)
+        .and_then(|id| id.key())
+        .map_err(super::super::subscriptions::catalog_error)?;
+    Ok((work_key, member_key, DEFAULT_VARIANT_KEY.to_owned()))
+}
+
+async fn resolve_target_publication_live<'a>(
+    management: &crate::ManagementStore,
+    workspace_id: &str,
+    request_plugin_id: &'a str,
+    delegated_owner: Option<&'a DelegatedPublicationOwner>,
+    source: &SourceTarget,
+    file: &ItemFile,
+    local_collection: Option<&str>,
+) -> Result<(&'a str, PublicationMetadata)> {
+    let effective_provider = match delegated_owner {
+        Some(owner) => {
+            crate::external::codec::valid_delegated_provider_id(&owner.provider)?;
+            owner.provider.as_str()
+        }
+        None => request_plugin_id,
+    };
+    if identity::is_local_provider(effective_provider) {
+        let local_target = resolve_local_target_metadata(
+            management,
+            workspace_id,
+            effective_provider,
+            source,
+            Some(file),
+        )
+        .await?;
+        let metadata = PublicationMetadata::from_local_target(
+            &local_target,
+            &source.name,
+            file,
+            local_collection,
+        )
+        .map_err(super::super::subscriptions::catalog_error)?;
+        return Ok((effective_provider, metadata));
+    }
+    resolve_target_publication(
+        request_plugin_id,
+        delegated_owner,
+        source,
+        file,
+        local_collection,
+    )
+}
+
 pub(crate) fn resolve_target_publication<'a>(
     request_plugin_id: &'a str,
     delegated_owner: Option<&'a DelegatedPublicationOwner>,
@@ -917,27 +1126,13 @@ pub(crate) fn resolve_target_owner(
     if identity::is_local_provider(effective_provider) {
         let local_target = LocalTargetMetadata::parse(&source.public_metadata)
             .map_err(super::super::subscriptions::catalog_error)?;
-        let placeholder = ItemFile {
-            hash: String::new(),
-            size: source.size.unwrap_or(0),
-            media_type: String::new(),
-        };
-        let public =
-            PublicationMetadata::from_local_target(&local_target, &source.name, &placeholder, None)
-                .map_err(super::super::subscriptions::catalog_error)?;
-        let work_key = public
-            .work_external_id_scoped(effective_provider, &AccountScope::Shared)
-            .and_then(|id| id.key())
-            .map_err(super::super::subscriptions::catalog_error)?;
-        let member_key = public
-            .member_external_id_scoped(effective_provider, &AccountScope::Shared)
-            .and_then(|id| id.key())
-            .map_err(super::super::subscriptions::catalog_error)?;
+        let (work_key, member_key, variant_key) =
+            local_target_owner_keys(effective_provider, &local_target)?;
         return Ok(Some(LogicalFileOwner {
             source_provider: effective_provider.to_owned(),
             work_key,
             member_key,
-            variant_key: DEFAULT_VARIANT_KEY.to_owned(),
+            variant_key,
         }));
     }
     if !source.public_metadata.is_empty() {
@@ -3630,6 +3825,452 @@ mod tests {
         assert!(
             receipt3.is_none(),
             "trashing a local member must block re-import even after rename, got {receipt3:?}"
+        );
+
+        drop((library, jobs, store));
+        files.close().await.unwrap();
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_local_import_persists_slot_identity_preserves_companions_and_excludes_after_trash()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite:{}",
+            dir.path().join("live-local-slot-identity.db").display()
+        );
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = crate::ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let files = ManagedFiles::new(FileStore::open(dir.path().join("cas")).unwrap());
+        let jobs = JobStore::new(&platform);
+        let workspace = "live-local-slot-ws";
+        let space = ItemSpaceKey {
+            app_id: "trove".into(),
+            workspace_id: workspace.into(),
+        };
+        let library = Library::local(owner.clone(), workspace);
+        library.catalog().initialize().await.unwrap();
+        let scope = TrashScope::library_owner(workspace).unwrap();
+
+        // Malformed local metadata payloads fail closed (including JSON array sequence form and duplicate keys).
+        for bad in [
+            br#"["subtitle"]"#.as_slice(),
+            br#"["metadata"]"#.as_slice(),
+            br#"{}"#.as_slice(),
+            br#"{"companion":"subtitle","companion":"metadata"}"#.as_slice(),
+            br#"{"companion":"bogus"}"#.as_slice(),
+            br#"{"companion":"subtitle","extra":true}"#.as_slice(),
+            br#"{"work":{"external_id":{"namespace":"trove.local","value":"w"},"title":"x"}}"#
+                .as_slice(),
+            br#"{"companion":"subtitle"} trailing"#.as_slice(),
+        ] {
+            let err = parse_local_public_metadata(bad).err().unwrap_or_else(|| {
+                panic!(
+                    "unexpectedly accepted malformed local payload: {}",
+                    String::from_utf8_lossy(bad)
+                )
+            });
+            assert!(is_terminal_projection_error(&err));
+        }
+        assert!(!is_terminal_projection_error(&Error::from(
+            sea_orm::DbErr::Custom("transient db busy".into()),
+        )));
+
+        // Unauthorized media namespace must route through Unparsed (never reserving a slot).
+        let spoof_req = SubmitJob {
+            key: JobKey {
+                namespace: "trove".into(),
+                command_id: id(),
+            },
+            publication_scope: "spoof-ns-scope".into(),
+            target_node: platform.identity().await.unwrap(),
+            plugin_id: "trove.alpha".into(),
+            artifact: "v1".into(),
+            space: space.clone(),
+            parent_item_id: None,
+            source: "alpha:root".into(),
+            incremental: Some(IncrementalDiscovery::Initial),
+            expected_root: None,
+            name: "alpha".into(),
+            max_file_bytes: 1024 * 1024,
+        };
+        let spoof_media = SourceTarget {
+            id: "alpha:item:1".into(),
+            name: "spoof.mp4".into(),
+            version: "v1".into(),
+            size: Some(12),
+            directory: false,
+            public_metadata: br#"{"work":{"external_id":{"namespace":"trove.alpha","value":"w1"},"title":"Spoof"},"media":{"external_id":{"namespace":"trove.beta","value":"m1"},"name":"spoof.mp4","kind":"video"}}"#.to_vec(),
+        };
+        let spoof_key = (SUBSCRIBED_MEMBER_EXCLUSION.identity)(&spoof_req, &spoof_media)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            crate::recently_deleted::ownership::parse_target_identity(&spoof_key),
+            crate::recently_deleted::ownership::ParsedTargetIdentity::Unparsed { .. }
+        ));
+
+        let src_path = dir.path().join("clip.srt");
+        std::fs::write(&src_path, b"1\n00:00:00,000 --> 00:00:01,000\nhello\n").unwrap();
+        let manifest = files.import_file(&src_path).await.unwrap();
+        let item_file = ItemFile {
+            hash: manifest.hash,
+            size: manifest.size,
+            media_type: "application/x-subrip".into(),
+        };
+
+        let root_scope = blake3::hash(b"live-local-root-v1").to_hex().to_string();
+        let root_id = format!("local:v1:{root_scope}:");
+        let target_id = format!("local:v1:{root_scope}:{}", encode_hex(b"clip.srt"));
+        let companion_meta = br#"{"companion":"subtitle"}"#.to_vec();
+
+        let publish_discovered =
+            |pub_scope: String, meta_bytes: Vec<u8>, incremental: Option<IncrementalDiscovery>| {
+                let platform = platform.clone();
+                let jobs = &jobs;
+                let space = space.clone();
+                let item_file = item_file.clone();
+                let root_id = root_id.clone();
+                let target_id = target_id.clone();
+                async move {
+                    let req = SubmitJob {
+                        key: JobKey {
+                            namespace: "trove".into(),
+                            command_id: id(),
+                        },
+                        publication_scope: pub_scope,
+                        target_node: platform.identity().await.unwrap(),
+                        plugin_id: "weft.local-import".into(),
+                        artifact: "v1".into(),
+                        space,
+                        parent_item_id: None,
+                        source: root_id.clone(),
+                        incremental,
+                        expected_root: None,
+                        name: "films".into(),
+                        max_file_bytes: 1024 * 1024,
+                    };
+                    jobs.submit(req.clone()).await.unwrap();
+                    let claim = jobs
+                        .claim(&req.key, &req.target_node, "w", 60_000)
+                        .await
+                        .unwrap()
+                        .with_target_exclusion(SUBSCRIBED_MEMBER_EXCLUSION);
+                    let root = jobs
+                        .record_root(
+                            &claim,
+                            SourceTarget {
+                                id: root_id,
+                                name: "films".into(),
+                                version: "v1".into(),
+                                size: None,
+                                directory: true,
+                                public_metadata: Vec::new(),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    jobs.pin_publication(&claim, &root.key).await.unwrap();
+                    jobs.prepare(&claim, &root.key, None).await.unwrap();
+                    publish_job_target(&platform, &claim, &root.key)
+                        .await
+                        .unwrap();
+                    let target = &jobs
+                        .record_page(
+                            &claim,
+                            &root.key,
+                            &[],
+                            DiscoveryPage {
+                                targets: &[SourceTarget {
+                                    id: target_id,
+                                    name: "clip.srt".into(),
+                                    version: "v1".into(),
+                                    size: Some(item_file.size),
+                                    directory: false,
+                                    public_metadata: meta_bytes,
+                                }],
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap()[0];
+                    if jobs.exclude_if_needed(&claim, target).await.unwrap() {
+                        jobs.complete(&claim).await.unwrap();
+                        return (req, None);
+                    }
+                    let stage = format!("{}.part", id());
+                    jobs.pin_publication(&claim, &target.key).await.unwrap();
+                    jobs.start_staging(&claim, &target.key, &stage)
+                        .await
+                        .unwrap();
+                    jobs.progress(&claim, &target.key, &stage, item_file.size)
+                        .await
+                        .unwrap();
+                    jobs.prepare(&claim, &target.key, Some(item_file.clone()))
+                        .await
+                        .unwrap();
+                    jobs.sealed(&claim, &target.key, &item_file.hash, item_file.size)
+                        .await
+                        .unwrap();
+                    let receipt = publish_job_target(&platform, &claim, &target.key)
+                        .await
+                        .unwrap();
+                    jobs.complete(&claim).await.unwrap();
+                    (req, Some(receipt))
+                }
+            };
+
+        // 1. Ordinary non-incremental local directory import (`incremental: None`) atomically
+        //    binds `local-member:<uuid>`, reserves publication ownership inside
+        //    `publish_in_transaction`, and marks its managed source alias BEFORE projection runs.
+        let (req1, receipt1) =
+            publish_discovered("live-local-scope".into(), companion_meta.clone(), None).await;
+        let file1_id = receipt1.unwrap().object.item_id;
+
+        // 1b. Before `Publications::drain` runs, a second racing job trying to overwrite the
+        //     same publication slot with a different explicit `LocalTargetMetadata` fails closed.
+        let competing = LocalTargetMetadata::new(
+            identity::LocalMemberIdentity::new_v7(Default::default()).unwrap(),
+        )
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+        let competing_req = SubmitJob {
+            key: JobKey {
+                namespace: "trove".into(),
+                command_id: id(),
+            },
+            publication_scope: "live-local-scope".into(),
+            target_node: platform.identity().await.unwrap(),
+            plugin_id: "weft.local-import".into(),
+            artifact: "v1".into(),
+            space: space.clone(),
+            parent_item_id: None,
+            source: root_id.clone(),
+            incremental: Some(IncrementalDiscovery::Initial),
+            expected_root: None,
+            name: "films".into(),
+            max_file_bytes: 1024 * 1024,
+        };
+        jobs.submit(competing_req.clone()).await.unwrap();
+        let competing_claim = jobs
+            .claim(&competing_req.key, &competing_req.target_node, "w2", 60_000)
+            .await
+            .unwrap()
+            .with_target_exclusion(SUBSCRIBED_MEMBER_EXCLUSION);
+        let competing_root = jobs
+            .record_root(
+                &competing_claim,
+                SourceTarget {
+                    id: root_id.clone(),
+                    name: "films".into(),
+                    version: "v1".into(),
+                    size: None,
+                    directory: true,
+                    public_metadata: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        jobs.pin_publication(&competing_claim, &competing_root.key)
+            .await
+            .unwrap();
+        jobs.prepare(&competing_claim, &competing_root.key, None)
+            .await
+            .unwrap();
+        publish_job_target(&platform, &competing_claim, &competing_root.key)
+            .await
+            .unwrap();
+        let competing_target = &jobs
+            .record_page(
+                &competing_claim,
+                &competing_root.key,
+                &[],
+                DiscoveryPage {
+                    targets: &[SourceTarget {
+                        id: target_id.clone(),
+                        name: "clip.srt".into(),
+                        version: "v2".into(),
+                        size: Some(item_file.size),
+                        directory: false,
+                        public_metadata: competing,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()[0];
+        assert!(matches!(
+            jobs.exclude_if_needed(&competing_claim, competing_target)
+                .await,
+            Err(JobError::Conflict)
+        ));
+        let stage = format!("{}.part", id());
+        jobs.pin_publication(&competing_claim, &competing_target.key)
+            .await
+            .unwrap();
+        jobs.start_staging(&competing_claim, &competing_target.key, &stage)
+            .await
+            .unwrap();
+        jobs.progress(
+            &competing_claim,
+            &competing_target.key,
+            &stage,
+            item_file.size,
+        )
+        .await
+        .unwrap();
+        jobs.prepare(
+            &competing_claim,
+            &competing_target.key,
+            Some(item_file.clone()),
+        )
+        .await
+        .unwrap();
+        jobs.sealed(
+            &competing_claim,
+            &competing_target.key,
+            &item_file.hash,
+            item_file.size,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            publish_job_target(&platform, &competing_claim, &competing_target.key).await,
+            Err(JobError::Conflict)
+        ));
+
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &req1)
+            .await
+            .unwrap();
+        let art1_entry = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Parents {
+                        child: file1_id.clone(),
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                2,
+            )
+            .await
+            .unwrap()
+            .entries
+            .pop()
+            .unwrap();
+        let art1_id = art1_entry.item.id.clone();
+        let binding1_id = art1_entry.edge.unwrap().id;
+        let work1_id = library.catalog().works_for_file(&file1_id).await.unwrap()[0]
+            .summary
+            .id
+            .clone();
+        let art1 = library.get(art1_id.clone()).await.unwrap();
+        assert_eq!(
+            art1.properties[trove_core::library::catalog::facts::MEDIA_ROLE],
+            "subtitle"
+        );
+        let member_key = art1.properties[trove_core::library::catalog::EXTERNAL_ID_PROPERTY]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(matches!(
+            identity::parse_member_key_class(&member_key),
+            Some(identity::MemberIdentityClass::Local { .. })
+        ));
+
+        // 2. Re-importing the exact same slot under the same scope passes incremental ownership
+        //    checks and reuses the exact same persisted `local-member:<uuid>` and Artifact.
+        let (req2, receipt2) = publish_discovered(
+            "live-local-scope".into(),
+            Vec::new(),
+            Some(IncrementalDiscovery::Initial),
+        )
+        .await;
+        assert!(receipt2.is_some());
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &req2)
+            .await
+            .unwrap();
+        let art2 = library.get(art1_id.clone()).await.unwrap();
+        assert_eq!(
+            art2.properties[trove_core::library::catalog::EXTERNAL_ID_PROPERTY],
+            member_key
+        );
+
+        // 3. Trashing the discovered local member blocks incremental re-import through `LocalSlot`.
+        store
+            .delete_member(
+                &platform,
+                &scope,
+                TrashMemberRequest {
+                    workspace_id: workspace.into(),
+                    command_id: id(),
+                    member: Some(TrashMember {
+                        work_id: work1_id,
+                        artifact_id: art1_id,
+                        binding_id: binding1_id,
+                        file_id: file1_id.clone(),
+                        file: Some(PublicationFile {
+                            hash: item_file.hash.clone(),
+                            size: item_file.size,
+                            media_type: item_file.media_type.clone(),
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    origin: Some(TrashOrigin {
+                        view_version: 1,
+                        name: "clip.srt".into(),
+                        parent_json: serde_json::to_vec(&DirectoryKey {
+                            library: space.clone(),
+                            view: DATE_TYPE_VIEW.into(),
+                            node: "fixture".into(),
+                            groups: Vec::new(),
+                        })
+                        .unwrap(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                },
+                || Ok(1_796_330_100_000_i64),
+            )
+            .await
+            .unwrap();
+        // Trashing a live local import must also hide its managed source alias marked with `LocalSlot`.
+        let visible_parents = platform
+            .item_parents(&space, &file1_id, "", 16)
+            .await
+            .unwrap();
+        assert!(
+            visible_parents.entries.is_empty(),
+            "trashing live discovered local import left visible parent/source alias edges: {:?}",
+            visible_parents.entries
+        );
+        let (_req3, receipt3) = publish_discovered(
+            "live-local-scope-after-trash".into(),
+            companion_meta,
+            Some(IncrementalDiscovery::Initial),
+        )
+        .await;
+        assert!(
+            receipt3.is_none(),
+            "trashing a discovered local member must block incremental re-import, got {receipt3:?}"
         );
 
         drop((library, jobs, store));

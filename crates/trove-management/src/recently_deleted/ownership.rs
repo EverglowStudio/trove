@@ -25,6 +25,7 @@ use weft_ingest::jobs::{JobStore, PublicationRef, SourceTarget, SubmitJob};
 use weft_storage::items::publication::{publication_edges_to, publication_item};
 
 const TARGET_OWNER_TAG: &str = "trove:member-target";
+const LOCAL_SLOT_TARGET_TAG: &str = "trove:local-slot-target";
 const UNPARSED_TARGET_TAG: &str = "trove:unparsed-target";
 
 /// Canonical logical owner tuple for a writable `trove:file` item.
@@ -49,6 +50,10 @@ pub(crate) enum ParsedTargetIdentity {
         work_key: String,
         member_key: String,
         variant_key: String,
+        target_key: String,
+    },
+    LocalSlot {
+        slot_key: String,
         target_key: String,
     },
     Unparsed {
@@ -76,6 +81,13 @@ pub(crate) fn encode_target_identity(
     .map_err(|_| Error::Schema)
 }
 
+pub(crate) fn encode_local_slot_target_identity(
+    slot_key: &str,
+    target_key: &str,
+) -> Result<String> {
+    serde_json::to_string(&(LOCAL_SLOT_TARGET_TAG, slot_key, target_key)).map_err(|_| Error::Schema)
+}
+
 pub(crate) fn encode_unparsed_target_identity(target_key: &str) -> Result<String> {
     serde_json::to_string(&(UNPARSED_TARGET_TAG, target_key)).map_err(|_| Error::Schema)
 }
@@ -90,6 +102,15 @@ pub(crate) fn parse_target_identity(identity: &str) -> ParsedTargetIdentity {
             work_key,
             member_key,
             variant_key,
+            target_key,
+        };
+    }
+    if let Ok((tag, slot_key, target_key)) =
+        serde_json::from_str::<(String, String, String)>(identity)
+        && tag == LOCAL_SLOT_TARGET_TAG
+    {
+        return ParsedTargetIdentity::LocalSlot {
+            slot_key,
             target_key,
         };
     }
@@ -337,13 +358,44 @@ impl ManagementStore {
         if target.directory {
             return Ok(());
         }
-        let Some(owner) = crate::runtime::scheduler::publications::resolve_target_owner(
-            &request.plugin_id,
-            delegated_owner,
-            target,
-        )?
-        else {
-            return Ok(());
+        let effective_provider = match delegated_owner {
+            Some(owner) => {
+                crate::external::codec::valid_delegated_provider_id(&owner.provider)?;
+                owner.provider.as_str()
+            }
+            None => request.plugin_id.as_str(),
+        };
+        let owner = if identity::is_local_provider(effective_provider) {
+            let local_target =
+                crate::runtime::scheduler::publications::resolve_local_target_metadata(
+                    self,
+                    &request.space.workspace_id,
+                    effective_provider,
+                    target,
+                    None,
+                )
+                .await?;
+            let (work_key, member_key, variant_key) =
+                crate::runtime::scheduler::publications::local_target_owner_keys(
+                    effective_provider,
+                    &local_target,
+                )?;
+            LogicalFileOwner {
+                source_provider: effective_provider.to_owned(),
+                work_key,
+                member_key,
+                variant_key,
+            }
+        } else {
+            let Some(owner) = crate::runtime::scheduler::publications::resolve_target_owner(
+                &request.plugin_id,
+                delegated_owner,
+                target,
+            )?
+            else {
+                return Ok(());
+            };
+            owner
         };
         let reference = PublicationRef {
             namespace: request.key.namespace.clone(),
@@ -464,10 +516,45 @@ impl ManagementStore {
             query = query.filter(publication_owner::Column::VariantKey.eq(variant));
         }
         let rows = query.all(tx).await?;
-        let mut identities: BTreeSet<String> = rows
-            .into_iter()
-            .filter_map(|row| row.source_identity)
-            .collect();
+        let mut identities = BTreeSet::new();
+        let mut local_members_by_provider: std::collections::BTreeMap<
+            String,
+            Vec<crate::store::records::PersistedLocalMember>,
+        > = std::collections::BTreeMap::new();
+        for row in rows {
+            if let Some(source_identity) = row.source_identity {
+                identities.insert(source_identity);
+            }
+            if identity::is_local_provider(&row.source_provider) {
+                if !local_members_by_provider.contains_key(&row.source_provider) {
+                    let entries = crate::store::records::list_local_members_for_provider_in(
+                        tx,
+                        workspace,
+                        &row.source_provider,
+                    )
+                    .await?;
+                    local_members_by_provider.insert(row.source_provider.clone(), entries);
+                }
+                if let Some(entries) = local_members_by_provider.get(&row.source_provider) {
+                    for entry in entries {
+                        if let Ok((work_key, persisted_member_key, persisted_variant_key)) =
+                            crate::runtime::scheduler::publications::local_target_owner_keys(
+                                &row.source_provider,
+                                &entry.metadata,
+                            )
+                            && work_key == row.work_key
+                            && persisted_member_key == row.member_key
+                            && persisted_variant_key == row.variant_key
+                        {
+                            identities.insert(encode_local_slot_target_identity(
+                                &entry.slot_key,
+                                &row.target_key,
+                            )?);
+                        }
+                    }
+                }
+            }
+        }
         identities.insert(member_key.to_owned());
         Ok(identities)
     }

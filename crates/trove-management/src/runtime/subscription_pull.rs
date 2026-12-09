@@ -495,6 +495,35 @@ impl Management {
                             )
                             .await?
                         }
+                        crate::recently_deleted::ownership::ParsedTargetIdentity::LocalSlot {
+                            slot_key,
+                            ..
+                        } => {
+                            if let Some(persisted) =
+                                crate::store::records::read_local_member_metadata_in(
+                                    &self.store.connection,
+                                    &request.space.workspace_id,
+                                    &request.plugin_id,
+                                    &slot_key,
+                                )
+                                .await?
+                            {
+                                let (_, member_key, variant_key) =
+                                    crate::runtime::scheduler::publications::local_target_owner_keys(
+                                        &request.plugin_id,
+                                        &persisted.metadata,
+                                    )?;
+                                ManagementStore::recently_deleted_excludes_variant_in_transaction(
+                                    &self.store.connection,
+                                    &request.space.workspace_id,
+                                    &member_key,
+                                    &variant_key,
+                                )
+                                .await?
+                            } else {
+                                false
+                            }
+                        }
                         crate::recently_deleted::ownership::ParsedTargetIdentity::Unparsed {
                             ..
                         } => false,

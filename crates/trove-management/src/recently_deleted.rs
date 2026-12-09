@@ -316,6 +316,7 @@ pub(crate) const SUBSCRIBED_MEMBER_EXCLUSION: weft_ingest::jobs::TargetExclusion
     weft_ingest::jobs::TargetExclusion {
         identity: subscription_member_key,
         excluded: subscription_member_excluded,
+        before_publish: Some(subscription_member_reserve_in_transaction),
     };
 
 fn subscription_member_key(
@@ -325,34 +326,42 @@ fn subscription_member_key(
     use trove_core::library::catalog::{
         facts::DEFAULT_VARIANT_KEY,
         identity::{self, AccountScope},
-        projection::{LocalTargetMetadata, PublicationMetadata},
+        projection::PublicationMetadata,
     };
     let target_key = source.key();
     let (work_key, member_key, variant_key) = if identity::is_local_provider(&request.plugin_id) {
-        let Ok(local_target) = LocalTargetMetadata::parse(&source.public_metadata) else {
-            // Local imports require persisted LocalTargetMetadata (`local-member:<uuid>`);
-            // never fall back to path-derived SingleFileTarget identities.
-            return ownership::encode_unparsed_target_identity(&target_key)
-                .map(Some)
-                .map_err(|_| weft_ingest::jobs::JobError::Schema);
-        };
-        let dummy = ItemFile {
-            hash: String::new(),
-            size: 0,
-            media_type: String::new(),
-        };
-        let meta =
-            PublicationMetadata::from_local_target(&local_target, &source.name, &dummy, None)
-                .map_err(|_| weft_ingest::jobs::JobError::Schema)?;
-        let work_key = meta
-            .work_external_id_scoped(&request.plugin_id, &AccountScope::Shared)
-            .and_then(|id| id.key())
-            .map_err(|_| weft_ingest::jobs::JobError::Schema)?;
-        let member_key = meta
-            .member_external_id_scoped(&request.plugin_id, &AccountScope::Shared)
-            .and_then(|id| id.key())
-            .map_err(|_| weft_ingest::jobs::JobError::Schema)?;
-        (work_key, member_key, DEFAULT_VARIANT_KEY.to_owned())
+        match crate::runtime::scheduler::publications::parse_local_public_metadata(
+            &source.public_metadata,
+        ) {
+            Ok(crate::runtime::scheduler::publications::LocalPublicMetadataInput::Explicit(
+                local_target,
+            )) => crate::runtime::scheduler::publications::local_target_owner_keys(
+                &request.plugin_id,
+                &local_target,
+            )
+            .map_err(|_| weft_ingest::jobs::JobError::Schema)?,
+            Ok(crate::runtime::scheduler::publications::LocalPublicMetadataInput::Discovered {
+                ..
+            }) => {
+                let Ok(slot_key) =
+                    crate::runtime::scheduler::publications::local_member_slot_key(&source.id)
+                else {
+                    return ownership::encode_unparsed_target_identity(&target_key)
+                        .map(Some)
+                        .map_err(|_| weft_ingest::jobs::JobError::Schema);
+                };
+                return ownership::encode_local_slot_target_identity(&slot_key, &target_key)
+                    .map(Some)
+                    .map_err(|_| weft_ingest::jobs::JobError::Schema);
+            }
+            Err(_) => {
+                // Invalid local import envelopes fail closed without falling back
+                // to path-derived SingleFileTarget identities.
+                return ownership::encode_unparsed_target_identity(&target_key)
+                    .map(Some)
+                    .map_err(|_| weft_ingest::jobs::JobError::Schema);
+            }
+        }
     } else if source.public_metadata.is_empty() {
         let dummy = ItemFile {
             hash: String::new(),
@@ -385,19 +394,19 @@ fn subscription_member_key(
                         .map(Some)
                         .map_err(|_| weft_ingest::jobs::JobError::Schema);
                 };
-                if !meta.has_media() {
-                    // Valid zero-media work targets have no File/Artifact member identity.
-                    // Namespace-invalid zero-media envelopes route through Unparsed so
-                    // quarantined targets remain excluded on subsequent runs.
-                    if meta
-                        .validate_namespaces(&request.plugin_id, &effective_scope)
-                        .is_ok()
-                    {
-                        return Ok(None);
-                    }
+                if meta
+                    .validate_namespaces(&request.plugin_id, &effective_scope)
+                    .is_err()
+                {
+                    // Unauthorized or cross-provider envelopes must route through Unparsed
+                    // so they never reserve a publication slot before projection rejects them.
                     return ownership::encode_unparsed_target_identity(&target_key)
                         .map(Some)
                         .map_err(|_| weft_ingest::jobs::JobError::Schema);
+                }
+                if !meta.has_media() {
+                    // Valid zero-media work targets have no File/Artifact member identity.
+                    return Ok(None);
                 }
                 let Ok(work_key) = meta
                     .work_external_id_scoped(&request.plugin_id, &effective_scope)
@@ -447,6 +456,68 @@ fn subscription_member_excluded<'a>(
 ) -> futures::future::BoxFuture<'a, weft_ingest::jobs::JobResult<bool>> {
     Box::pin(async move {
         match ownership::parse_target_identity(key) {
+            ownership::ParsedTargetIdentity::LocalSlot {
+                slot_key,
+                target_key,
+            } => {
+                let reference = weft_ingest::jobs::PublicationRef {
+                    namespace: request.key.namespace.clone(),
+                    publication_scope: request.publication_scope.clone(),
+                    target_key: target_key.clone(),
+                };
+                if let Some(persisted) = crate::store::records::read_local_member_metadata_in(
+                    tx,
+                    &request.space.workspace_id,
+                    &request.plugin_id,
+                    &slot_key,
+                )
+                .await
+                .map_err(map_exclusion_error)?
+                {
+                    let (work_key, member_key, variant_key) =
+                        crate::runtime::scheduler::publications::local_target_owner_keys(
+                            &request.plugin_id,
+                            &persisted.metadata,
+                        )
+                        .map_err(map_exclusion_error)?;
+                    if ManagementStore::recently_deleted_excludes_variant_in_transaction(
+                        tx,
+                        &request.space.workspace_id,
+                        &member_key,
+                        &variant_key,
+                    )
+                    .await
+                    .map_err(map_exclusion_error)?
+                    {
+                        return Ok(true);
+                    }
+                    let owner = ownership::LogicalFileOwner {
+                        source_provider: request.plugin_id.clone(),
+                        work_key,
+                        member_key,
+                        variant_key,
+                    };
+                    ManagementStore::check_publication_owner_in_transaction(
+                        tx,
+                        &reference,
+                        &request.space.workspace_id,
+                        &owner,
+                    )
+                    .await
+                    .map_err(map_exclusion_error)?;
+                } else {
+                    ManagementStore::ensure_unparsed_slot_unbound_in_transaction(tx, &reference)
+                        .await
+                        .map_err(map_exclusion_error)?;
+                }
+                if request.incremental.is_some()
+                    && subscription_completed_target_in_transaction(tx, request, &target_key)
+                        .await?
+                {
+                    return Ok(true);
+                }
+                Ok(false)
+            }
             ownership::ParsedTargetIdentity::Unparsed { target_key } => {
                 let reference = weft_ingest::jobs::PublicationRef {
                     namespace: request.key.namespace.clone(),
@@ -500,6 +571,201 @@ fn subscription_member_excluded<'a>(
                 )
                 .await
                 .map_err(map_exclusion_error)?;
+                if request.incremental.is_some()
+                    && subscription_completed_target_in_transaction(tx, request, &target_key)
+                        .await?
+                {
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            ownership::ParsedTargetIdentity::LegacyMember {
+                member_key,
+                variant_key,
+            } => ManagementStore::recently_deleted_excludes_variant_in_transaction(
+                tx,
+                &request.space.workspace_id,
+                &member_key,
+                &variant_key,
+            )
+            .await
+            .map_err(map_exclusion_error),
+        }
+    })
+}
+
+fn subscription_member_reserve_in_transaction<'a>(
+    tx: &'a DatabaseTransaction,
+    request: &'a weft_ingest::jobs::SubmitJob,
+    source: &'a weft_ingest::jobs::SourceTarget,
+    key: &'a str,
+) -> futures::future::BoxFuture<'a, weft_ingest::jobs::JobResult<bool>> {
+    Box::pin(async move {
+        match ownership::parse_target_identity(key) {
+            ownership::ParsedTargetIdentity::LocalSlot {
+                slot_key,
+                target_key,
+            } => {
+                if request.incremental.is_some()
+                    && subscription_completed_target_in_transaction(tx, request, &target_key)
+                        .await?
+                {
+                    return Ok(true);
+                }
+                let local_target = if let Some(persisted) =
+                    crate::store::records::read_local_member_metadata_in(
+                        tx,
+                        &request.space.workspace_id,
+                        &request.plugin_id,
+                        &slot_key,
+                    )
+                    .await
+                    .map_err(map_exclusion_error)?
+                {
+                    persisted.metadata
+                } else {
+                    let evidence =
+                        crate::runtime::scheduler::publications::local_promotion_evidence(
+                            source, None,
+                        );
+                    crate::store::records::resolve_or_persist_local_member_metadata_in(
+                        tx,
+                        &request.space.workspace_id,
+                        &request.plugin_id,
+                        &slot_key,
+                        evidence,
+                    )
+                    .await
+                    .map_err(map_exclusion_error)?
+                };
+                let (work_key, member_key, variant_key) =
+                    crate::runtime::scheduler::publications::local_target_owner_keys(
+                        &request.plugin_id,
+                        &local_target,
+                    )
+                    .map_err(map_exclusion_error)?;
+                if request.incremental.is_some()
+                    && ManagementStore::recently_deleted_excludes_variant_in_transaction(
+                        tx,
+                        &request.space.workspace_id,
+                        &member_key,
+                        &variant_key,
+                    )
+                    .await
+                    .map_err(map_exclusion_error)?
+                {
+                    return Ok(true);
+                }
+                let reference = weft_ingest::jobs::PublicationRef {
+                    namespace: request.key.namespace.clone(),
+                    publication_scope: request.publication_scope.clone(),
+                    target_key: target_key.clone(),
+                };
+                let source_identity = ownership::encode_target_identity(
+                    &work_key,
+                    &member_key,
+                    &variant_key,
+                    &target_key,
+                )
+                .map_err(map_exclusion_error)?;
+                let owner = ownership::LogicalFileOwner {
+                    source_provider: request.plugin_id.clone(),
+                    work_key,
+                    member_key,
+                    variant_key,
+                };
+                ManagementStore::reserve_publication_owner_in_transaction(
+                    tx,
+                    &reference,
+                    &request.space.workspace_id,
+                    &owner,
+                    Some(&source_identity),
+                )
+                .await
+                .map_err(map_exclusion_error)?;
+                Ok(false)
+            }
+            ownership::ParsedTargetIdentity::Owned {
+                work_key,
+                member_key,
+                variant_key,
+                target_key,
+            } => {
+                if request.incremental.is_some()
+                    && ManagementStore::recently_deleted_excludes_variant_in_transaction(
+                        tx,
+                        &request.space.workspace_id,
+                        &member_key,
+                        &variant_key,
+                    )
+                    .await
+                    .map_err(map_exclusion_error)?
+                {
+                    return Ok(true);
+                }
+                if request.incremental.is_some()
+                    && subscription_completed_target_in_transaction(tx, request, &target_key)
+                        .await?
+                {
+                    return Ok(true);
+                }
+                if trove_core::library::catalog::identity::is_local_provider(&request.plugin_id) {
+                    let explicit =
+                        trove_core::library::catalog::projection::LocalTargetMetadata::parse(
+                            &source.public_metadata,
+                        )
+                        .map_err(|_| weft_ingest::jobs::JobError::Schema)?;
+                    let slot_key =
+                        crate::runtime::scheduler::publications::local_member_slot_key(&source.id)
+                            .map_err(map_exclusion_error)?;
+                    crate::store::records::persist_local_member_metadata_in(
+                        tx,
+                        &request.space.workspace_id,
+                        &request.plugin_id,
+                        &slot_key,
+                        &explicit,
+                    )
+                    .await
+                    .map_err(map_exclusion_error)?;
+                }
+                let reference = weft_ingest::jobs::PublicationRef {
+                    namespace: request.key.namespace.clone(),
+                    publication_scope: request.publication_scope.clone(),
+                    target_key: target_key.clone(),
+                };
+                let source_identity = ownership::encode_target_identity(
+                    &work_key,
+                    &member_key,
+                    &variant_key,
+                    &target_key,
+                )
+                .map_err(map_exclusion_error)?;
+                let owner = ownership::LogicalFileOwner {
+                    source_provider: request.plugin_id.clone(),
+                    work_key,
+                    member_key,
+                    variant_key,
+                };
+                ManagementStore::reserve_publication_owner_in_transaction(
+                    tx,
+                    &reference,
+                    &request.space.workspace_id,
+                    &owner,
+                    Some(&source_identity),
+                )
+                .await
+                .map_err(map_exclusion_error)?;
+                Ok(false)
+            }
+            ownership::ParsedTargetIdentity::Unparsed { target_key } => {
+                let reference = weft_ingest::jobs::PublicationRef {
+                    namespace: request.key.namespace.clone(),
+                    publication_scope: request.publication_scope.clone(),
+                    target_key: target_key.clone(),
+                };
+                ManagementStore::ensure_unparsed_slot_unbound_in_transaction(tx, &reference)
+                    .await
+                    .map_err(map_exclusion_error)?;
                 if request.incremental.is_some()
                     && subscription_completed_target_in_transaction(tx, request, &target_key)
                         .await?
