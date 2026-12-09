@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use trove_browser_contract::unix_ms;
 use trove_browser_helper::native::{
@@ -53,6 +53,10 @@ use super::{Destination, dispatch};
 use crate::{Completion, Error, Result, TroveHost};
 
 const STATE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const DEFAULT_DISCOVERY_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const MIN_DISCOVERY_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const MAX_DISCOVERY_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_CONCURRENT_PROFILES: usize = native::MAX_PROFILES;
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Paired remote node reachable over Connect `ManagementServiceClient`.
@@ -64,22 +68,28 @@ pub struct RemoteBridgePeer {
     pub parent_item_id: Option<String>,
     pub max_file_bytes: u64,
     pub has_scheduler: bool,
+    pub default_route_mode: Option<String>,
     pub rpc: ManagementServiceClient<Transport>,
 }
 
-/// Configuration for attaching `TroveHost` to a Chrome profile's Native Messaging bridge.
+/// Configuration for attaching `TroveHost` to Chrome's Native Messaging bridge.
 #[derive(Clone)]
 pub struct NativeBridgeConfig {
     pub native_dir: PathBuf,
     pub extension_origin: String,
-    pub browser_id: String,
+    /// Optional explicit Chrome profile UUID. `None` auto-discovers and supervises
+    /// all active profiles in `native_dir`.
+    pub browser_id: Option<String>,
     pub local_label: String,
     pub local_destination: Destination,
     pub remotes: Vec<RemoteBridgePeer>,
+    /// Optional profile discovery/reconnection poll interval (defaults to 1s).
+    pub poll_interval: Option<Duration>,
 }
 
-/// Live owner of the production Native Bridge session (`publish_bridge_state` +
-/// `serve_bridge_requests`). Cancelling or closing cleanly drains both UDS tasks.
+/// Live owner of the production Native Bridge supervisor (`publish_bridge_state` +
+/// `serve_bridge_requests` across one pinned or all auto-discovered Chrome profiles).
+/// Cancelling or closing cleanly drains and joins the snapshot poller and all sessions.
 pub struct NativeBridge {
     stop: CancellationToken,
     done: Completion,
@@ -104,21 +114,54 @@ impl Drop for NativeBridge {
 
 impl TroveHost {
     /// Attach this Host (local `Management` + any paired remote `ManagementServiceClient`s)
-    /// to the Chrome Native Messaging bridge for `config.browser_id`, serving live node state,
+    /// to Chrome's Native Messaging bridge (either pinned to `config.browser_id` or
+    /// auto-discovering all active profiles in `config.native_dir`), serving live node state,
     /// job status, capture dispatch, Catalog dedup queries, and remote subscriptions.
+    ///
+    /// Never fails if `config.native_dir` does not exist yet or currently has no active
+    /// profile sockets; the supervisor attaches automatically when sockets appear or recover.
     pub fn enable_native_browser_bridge(
         &self,
         config: NativeBridgeConfig,
     ) -> Result<Arc<NativeBridge>> {
-        let client = native::Client::new(native::Config {
-            directory: config.native_dir.clone(),
-            extension_origin: config.extension_origin.clone(),
-        })
-        .map_err(|_| Error::Invalid("invalid native browser bridge configuration"))?;
+        if self
+            .admission
+            .lock()
+            .expect("Trove host admission")
+            .close
+            .is_some()
+        {
+            return Err(Error::Invalid("host closing"));
+        }
+        let client = Arc::new(
+            native::Client::new(native::Config {
+                directory: config.native_dir.clone(),
+                extension_origin: config.extension_origin.clone(),
+            })
+            .map_err(|_| Error::Invalid("invalid native browser bridge configuration"))?,
+        );
+        if let Some(ref browser_id) = config.browser_id {
+            let parsed = uuid::Uuid::parse_str(browser_id)
+                .map_err(|_| Error::Invalid("invalid native browser bridge profile id"))?;
+            if parsed.hyphenated().to_string() != *browser_id {
+                return Err(Error::Invalid("invalid native browser bridge profile id"));
+            }
+        }
         let local_node_id = self.files.owner().identity().to_owned();
+        let mut seen_nodes = HashSet::with_capacity(1 + config.remotes.len());
+        seen_nodes.insert(local_node_id.clone());
+        for remote in &config.remotes {
+            if !seen_nodes.insert(remote.node_id.clone()) {
+                return Err(Error::Invalid("duplicate native browser bridge node_id"));
+            }
+        }
         let management = self.management.clone();
         let stop = CancellationToken::new();
         let task_stop = stop.clone();
+        let poll_interval = config
+            .poll_interval
+            .unwrap_or(DEFAULT_DISCOVERY_POLL_INTERVAL)
+            .clamp(MIN_DISCOVERY_POLL_INTERVAL, MAX_DISCOVERY_POLL_INTERVAL);
 
         let runtime = Arc::new(BridgeRuntime {
             local_node_id,
@@ -127,13 +170,14 @@ impl TroveHost {
             management,
             remotes: config.remotes,
         });
-        let browser_id = config.browser_id;
+        let pinned_browser_id = config.browser_id;
 
         let task = tokio::spawn(async move {
-            let initial = runtime.collect_snapshot().await;
-            let (state_tx, mut state_rx) = watch::channel(initial);
+            let (state_tx, initial_rx) = watch::channel(BridgeStateSnapshot::default());
+            drop(initial_rx);
+
             let poll_runtime = runtime.clone();
-            let poll_stop = task_stop.clone();
+            let poll_stop = task_stop.child_token();
             let poll_tx = state_tx.clone();
             let poller = tokio::spawn(async move {
                 loop {
@@ -141,37 +185,127 @@ impl TroveHost {
                         biased;
                         _ = poll_stop.cancelled() => return,
                         _ = tokio::time::sleep(STATE_POLL_INTERVAL) => {
-                            let snap = poll_runtime.collect_snapshot().await;
+                            if poll_tx.receiver_count() == 0 {
+                                continue;
+                            }
+                            let snap = tokio::select! {
+                                biased;
+                                _ = poll_stop.cancelled() => return,
+                                snap = poll_runtime.collect_snapshot() => snap,
+                            };
                             let _ = poll_tx.send_replace(snap);
                         }
                     }
                 }
             });
 
-            let handle_runtime = runtime.clone();
-            let refresh_tx = state_tx.clone();
-            let session_res = client
-                .run_bridge_session(
-                    &browser_id,
-                    &mut state_rx,
-                    move |request| {
-                        let rt = handle_runtime.clone();
-                        let tx = refresh_tx.clone();
-                        async move {
-                            let response = rt.handle_request(request).await;
-                            let snap = rt.collect_snapshot().await;
-                            let _ = tx.send_replace(snap);
-                            response
+            let mut sessions: JoinSet<(String, std::result::Result<(), native::Error>)> =
+                JoinSet::new();
+            let mut active_sessions: HashMap<String, tokio::task::Id> = HashMap::new();
+            let mut ticker = tokio::time::interval(poll_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = task_stop.cancelled() => break,
+                    joined = sessions.join_next(), if !sessions.is_empty() => {
+                        match joined {
+                            Some(Ok((profile_id, result))) => {
+                                active_sessions.remove(&profile_id);
+                                if let Err(error) = result {
+                                    tracing::debug!(
+                                        target: "trove::host::browser_bridge",
+                                        error = %error,
+                                        "native browser bridge profile session ended"
+                                    );
+                                }
+                            }
+                            Some(Err(join_error)) => {
+                                let failed_id = join_error.id();
+                                active_sessions.retain(|_, id| *id != failed_id);
+                            }
+                            None => {}
                         }
-                    },
-                    &task_stop,
-                )
-                .await
-                .map_err(|_| Error::Invalid("native browser bridge session failed"));
+                    }
+                    _ = ticker.tick() => {
+                        let discovered = match client.discover_profiles() {
+                            Ok(profiles) => profiles,
+                            Err(error) => {
+                                tracing::debug!(
+                                    target: "trove::host::browser_bridge",
+                                    error = %error,
+                                    "native browser bridge profile discovery skipped tick"
+                                );
+                                continue;
+                            }
+                        };
+                        for profile_id in discovered {
+                            if let Some(ref pinned) = pinned_browser_id
+                                && pinned != &profile_id
+                            {
+                                continue;
+                            }
+                            if active_sessions.contains_key(&profile_id) {
+                                continue;
+                            }
+                            if active_sessions.len() >= MAX_CONCURRENT_PROFILES {
+                                break;
+                            }
+                            let session_client = client.clone();
+                            let session_runtime = runtime.clone();
+                            let session_tx = state_tx.clone();
+                            let session_stop = task_stop.child_token();
+                            let spawned_id = profile_id.clone();
+                            let handle = sessions.spawn(async move {
+                                let initial = tokio::select! {
+                                    biased;
+                                    _ = session_stop.cancelled() => return (spawned_id, Ok(())),
+                                    snap = session_runtime.collect_snapshot() => snap,
+                                };
+                                let _ = session_tx.send_replace(initial);
+                                let mut state_rx = session_tx.subscribe();
+                                let handle_runtime = session_runtime.clone();
+                                let refresh_tx = session_tx.clone();
+                                let cb_stop = session_stop.clone();
+                                let res = session_client
+                                    .run_bridge_session(
+                                        &spawned_id,
+                                        &mut state_rx,
+                                        move |request| {
+                                            let rt = handle_runtime.clone();
+                                            let tx = refresh_tx.clone();
+                                            let stop = cb_stop.clone();
+                                            async move {
+                                                let response = rt.handle_request(request).await;
+                                                if !stop.is_cancelled() {
+                                                    let snap = tokio::select! {
+                                                        biased;
+                                                        _ = stop.cancelled() => None,
+                                                        snap = rt.collect_snapshot() => Some(snap),
+                                                    };
+                                                    if let Some(snap) = snap {
+                                                        let _ = tx.send_replace(snap);
+                                                    }
+                                                }
+                                                response
+                                            }
+                                        },
+                                        &session_stop,
+                                    )
+                                    .await;
+                                (spawned_id, res)
+                            });
+                            active_sessions.insert(profile_id, handle.id());
+                        }
+                    }
+                }
+            }
 
             task_stop.cancel();
+            while sessions.join_next().await.is_some() {}
             let _ = poller.await;
-            session_res
+            Ok(())
         });
 
         Ok(Arc::new(NativeBridge {
@@ -229,7 +363,13 @@ impl BridgeRuntime {
         // (including W2-S `GetSubscriptionCapabilities` for authoritative scheduling readiness).
         for remote in &self.remotes {
             let polled = self.poll_remote(remote).await;
-            let (route_modes, default_route_mode) = project_routes(polled.routes.as_ref());
+            let (route_modes, projected_default_route) = project_routes(polled.routes.as_ref());
+            let default_route_mode = remote
+                .default_route_mode
+                .as_ref()
+                .filter(|mode| route_modes.contains(mode))
+                .cloned()
+                .or(projected_default_route);
             let (has_scheduler, scheduled_workspace_id, projected_plugins, projected_accounts) =
                 if let Some(caps) = polled.capabilities.as_ref() {
                     let (plugins, accounts) =
@@ -659,7 +799,7 @@ impl BridgeRuntime {
             }
         };
         let route = route_choice_from_mode(
-            route_mode,
+            route_mode.or(remote.default_route_mode.as_deref()),
             &RouteChoice {
                 selection: Some(route_choice::Selection::Direct(true)),
                 ..Default::default()
@@ -1542,14 +1682,16 @@ impl BridgeRuntime {
     }
 
     fn external_route_choice(&self, target: ExternalTarget<'_>, mode: Option<&str>) -> RouteChoice {
-        let fallback = match target {
-            ExternalTarget::Local => &self.local_destination.route,
-            ExternalTarget::Remote(_) => &RouteChoice {
-                selection: Some(route_choice::Selection::Direct(true)),
-                ..Default::default()
-            },
+        let direct = RouteChoice {
+            selection: Some(route_choice::Selection::Direct(true)),
+            ..Default::default()
         };
-        route_choice_from_mode(mode, fallback)
+        match target {
+            ExternalTarget::Local => route_choice_from_mode(mode, &self.local_destination.route),
+            ExternalTarget::Remote(remote) => {
+                route_choice_from_mode(mode.or(remote.default_route_mode.as_deref()), &direct)
+            }
+        }
     }
 
     async fn list_target_plugins(
@@ -4166,7 +4308,7 @@ mod tests {
             .enable_native_browser_bridge(NativeBridgeConfig {
                 native_dir: native_dir.clone(),
                 extension_origin: origin.into(),
-                browser_id: browser_id.clone(),
+                browser_id: Some(browser_id.clone()),
                 local_label: "Local Test Mac".into(),
                 local_destination: Destination {
                     workspace_id: "ws-local".into(),
@@ -4178,6 +4320,7 @@ mod tests {
                     max_file_bytes: 1024 * 1024,
                 },
                 remotes: Vec::new(),
+                poll_interval: None,
             })
             .unwrap();
 
@@ -5394,6 +5537,7 @@ mod tests {
                 parent_item_id: None,
                 max_file_bytes: 100 * 1024 * 1024,
                 has_scheduler: true,
+                default_route_mode: None,
                 rpc: remote_rpc,
             }],
         };
@@ -5910,5 +6054,414 @@ mod tests {
         der: Vec<u8>,
     ) -> tokio_rustls::rustls::pki_types::PrivateKeyDer<'static> {
         tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(der.into())
+    }
+
+    async fn spawn_test_profile(
+        native_dir: &std::path::Path,
+        origin: &str,
+        browser_id: &str,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<std::result::Result<(), native::Error>>,
+    ) {
+        let (mut browser_read, host_write) = tokio::io::duplex(64 * 1024);
+        let (host_read, mut browser_write) = tokio::io::duplex(64 * 1024);
+        let cfg = native::Config {
+            directory: native_dir.to_path_buf(),
+            extension_origin: origin.into(),
+        };
+        let handle =
+            tokio::spawn(async move { native::run_host(cfg, host_read, host_write).await });
+        write_frame(
+            &mut browser_write,
+            &serde_json::json!({ "version": 1, "type": "hello", "browser_id": browser_id }),
+        )
+        .await;
+        // Consume the initial unavailable credential_status frame emitted on hello.
+        let initial = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut browser_read))
+            .await
+            .unwrap();
+        assert_eq!(initial["type"], "credential_status");
+        let sock = native_dir.join(format!("{browser_id}.sock"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !sock.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        (browser_read, browser_write, handle)
+    }
+
+    async fn next_bridge_state_with_connected<R: tokio::io::AsyncRead + Unpin>(
+        r: &mut R,
+        expected_connected: bool,
+    ) -> serde_json::Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = read_frame(r).await;
+                if frame["type"] == "bridge_state"
+                    && frame["state"]["host_connected"] == expected_connected
+                {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn check_catalog_dedup_when_ready<
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    >(
+        reader: &mut R,
+        writer: &mut W,
+        target_node_id: &str,
+    ) -> serde_json::Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let req_id = uuid::Uuid::now_v7().to_string();
+                write_frame(
+                    writer,
+                    &serde_json::json!({
+                        "version": 1,
+                        "type": "bridge_request",
+                        "request_id": req_id,
+                        "action": {
+                            "kind": "check_catalog_dedup",
+                            "target_node_id": target_node_id,
+                            "provider": "trove.browser",
+                            "work_external_ids": ["work:missing"],
+                            "media_external_ids": ["media:missing"]
+                        }
+                    }),
+                )
+                .await;
+                loop {
+                    let frame = read_frame(reader).await;
+                    if frame["type"] == "bridge_response" && frame["request_id"] == req_id {
+                        if frame["result"]["type"] == "error"
+                            && frame["result"]["code"] == "host_unavailable"
+                        {
+                            // Controller UDS stream is still finishing BridgeAttach; retry cleanly.
+                            tokio::task::yield_now().await;
+                            break;
+                        }
+                        return frame;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn auto_discovery_attaches_late_profiles_reattaches_after_disconnect_and_drains_on_close()
+    {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        // Deliberately point at a native_dir that does NOT exist yet at bridge startup.
+        let native_dir = dir.path().join("native-absent");
+        assert!(!native_dir.exists());
+
+        let origin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let host = TroveHost::initialize(crate::Config {
+            files: weft_file_host::Config {
+                data_root: dir.path().join("library"),
+                log_filter: "warn".into(),
+                ingest: weft_ingest::Config {
+                    provider_capacity: Default::default(),
+                    lease_ms: 3_000,
+                    call_timeout: Duration::from_secs(30),
+                    max_staging_bytes: 16 * 1024 * 1024,
+                },
+            },
+            routes: None,
+        })
+        .await
+        .unwrap();
+        host.management()
+            .enable_route(api::RouteEnable {
+                node_id: "direct".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let bridge = host
+            .enable_native_browser_bridge(NativeBridgeConfig {
+                native_dir: native_dir.clone(),
+                extension_origin: origin.into(),
+                browser_id: None,
+                local_label: "Auto Mac".into(),
+                local_destination: Destination {
+                    workspace_id: "ws-local".into(),
+                    parent_item_id: None,
+                    route: RouteChoice {
+                        selection: Some(route_choice::Selection::Direct(true)),
+                        ..Default::default()
+                    },
+                    max_file_bytes: 1024 * 1024,
+                },
+                remotes: Vec::new(),
+                poll_interval: Some(Duration::from_millis(20)),
+            })
+            .unwrap();
+
+        // 1) Profile 1 socket created AFTER bridge startup attaches automatically.
+        let profile1 = uuid::Uuid::now_v7().to_string();
+        let (mut p1_read, p1_write, p1_host) =
+            spawn_test_profile(&native_dir, origin, &profile1).await;
+        let p1_state = next_bridge_state_with_connected(&mut p1_read, true).await;
+        assert_eq!(p1_state["state"]["nodes"][0]["label"], "Auto Mac");
+        let local_node_id = p1_state["state"]["nodes"][0]["node_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // 2) Concurrent second profile also attaches automatically.
+        let profile2 = uuid::Uuid::now_v7().to_string();
+        let (mut p2_read, mut p2_write, p2_host) =
+            spawn_test_profile(&native_dir, origin, &profile2).await;
+        let p2_state = next_bridge_state_with_connected(&mut p2_read, true).await;
+        assert_eq!(p2_state["state"]["nodes"][0]["node_id"], local_node_id);
+
+        // 3) Simulate Profile 1 disconnect (Chrome exit / extension reload), then recreate socket.
+        drop(p1_write);
+        drop(p1_read);
+        p1_host.await.unwrap().unwrap();
+        assert!(!native_dir.join(format!("{profile1}.sock")).exists());
+
+        let (mut p1_read_2, mut p1_write_2, p1_host_2) =
+            spawn_test_profile(&native_dir, origin, &profile1).await;
+        let reattached = next_bridge_state_with_connected(&mut p1_read_2, true).await;
+        assert_eq!(reattached["state"]["nodes"][0]["label"], "Auto Mac");
+
+        // Verify interactive RPC works on the re-attached profile and concurrent Profile 2.
+        let dedup_1 =
+            check_catalog_dedup_when_ready(&mut p1_read_2, &mut p1_write_2, &local_node_id).await;
+        assert_eq!(dedup_1["result"]["type"], "catalog_dedup");
+        let dedup_2 =
+            check_catalog_dedup_when_ready(&mut p2_read, &mut p2_write, &local_node_id).await;
+        assert_eq!(dedup_2["result"]["type"], "catalog_dedup");
+
+        // 4) bridge.close() cancels root token, emits host_connected=false, and drains all tasks.
+        tokio::time::timeout(Duration::from_secs(5), bridge.close())
+            .await
+            .unwrap()
+            .unwrap();
+        let p1_closed = next_bridge_state_with_connected(&mut p1_read_2, false).await;
+        assert_eq!(p1_closed["state"]["host_connected"], false);
+        let p2_closed = next_bridge_state_with_connected(&mut p2_read, false).await;
+        assert_eq!(p2_closed["state"]["host_connected"], false);
+
+        host.close().await.unwrap();
+        drop(p1_write_2);
+        drop(p1_read_2);
+        drop(p2_write);
+        drop(p2_read);
+        p1_host_2.await.unwrap().unwrap();
+        p2_host.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_default_route_mode_overrides_projected_default_and_falls_back_when_absent() {
+        use buffa::Message;
+        use hyper::{Request, Response, body::Incoming, service::service_fn};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use std::convert::Infallible;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let native_dir = dir.path().join("native");
+        let origin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        let host = TroveHost::initialize(crate::Config {
+            files: weft_file_host::Config {
+                data_root: dir.path().join("library"),
+                log_filter: "warn".into(),
+                ingest: weft_ingest::Config {
+                    provider_capacity: Default::default(),
+                    lease_ms: 3_000,
+                    call_timeout: Duration::from_secs(30),
+                    max_staging_bytes: 16 * 1024 * 1024,
+                },
+            },
+            routes: None,
+        })
+        .await
+        .unwrap();
+
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let cert_pem = cert.cert.pem();
+        let cert_der = cert.cert.der().clone();
+        let key_der = rustls_pki_types_private_key(cert.signing_key.serialize_der());
+        #[allow(deprecated)]
+        let crypto_provider = tokio_rustls::rustls::crypto::ring::default_provider();
+        let mut tls_cfg =
+            tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .unwrap();
+        tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let svc = service_fn(move |req: Request<Incoming>| async move {
+                        let path = req.uri().path().to_owned();
+                        let reply_bytes = match path.as_str() {
+                            "/trove.management.v1.ManagementService/ListPlugins" => {
+                                api::Plugins::default().encode_to_vec()
+                            }
+                            "/trove.management.v1.ManagementService/ListRoutes" => RouteList {
+                                direct_enabled: true,
+                                pools: vec![
+                                    api::RoutePool {
+                                        id: "pool-a".into(),
+                                        ..Default::default()
+                                    },
+                                    api::RoutePool {
+                                        id: "pool-b".into(),
+                                        ..Default::default()
+                                    },
+                                ],
+                                nodes: vec![api::RouteNode {
+                                    id: "node-1".into(),
+                                    enabled: true,
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }
+                            .encode_to_vec(),
+                            "/trove.management.v1.ManagementService/ListJobs" => {
+                                api::Jobs::default().encode_to_vec()
+                            }
+                            "/trove.management.v1.ManagementService/List" => {
+                                api::Records::default().encode_to_vec()
+                            }
+                            _ => {
+                                let resp = Response::builder()
+                                    .status(404)
+                                    .header("content-type", "application/json")
+                                    .body(connectrpc::ConnectRpcBody::Full(
+                                        bytes::Bytes::from_static(
+                                            br#"{"code":"unimplemented","message":"unimplemented"}"#,
+                                        )
+                                        .into(),
+                                    ))
+                                    .unwrap();
+                                return Ok::<_, Infallible>(resp);
+                            }
+                        };
+                        let resp = Response::builder()
+                            .header("content-type", "application/proto")
+                            .body(connectrpc::ConnectRpcBody::Full(
+                                bytes::Bytes::from(reply_bytes).into(),
+                            ))
+                            .unwrap();
+                        Ok::<_, Infallible>(resp)
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tls), svc)
+                        .await;
+                });
+            }
+        });
+
+        let client = weft_core::client::Client::peer(
+            &format!("https://{addr}"),
+            &cert_pem,
+            "test-token-for-route-override-1234567890",
+        )
+        .unwrap();
+        let (transport, cfg) = client.connection().unwrap();
+        let make_peer = |id: &str, default_route_mode: Option<&str>| RemoteBridgePeer {
+            node_id: id.into(),
+            label: id.into(),
+            workspace_id: "ws-remote".into(),
+            parent_item_id: None,
+            max_file_bytes: 100 * 1024 * 1024,
+            has_scheduler: true,
+            default_route_mode: default_route_mode.map(str::to_owned),
+            rpc: ManagementServiceClient::new(transport.clone(), cfg.clone()),
+        };
+
+        let profile_id = uuid::Uuid::now_v7().to_string();
+        let (mut browser_read, browser_write, native_host) =
+            spawn_test_profile(&native_dir, origin, &profile_id).await;
+
+        let bridge = host
+            .enable_native_browser_bridge(NativeBridgeConfig {
+                native_dir: native_dir.clone(),
+                extension_origin: origin.into(),
+                browser_id: Some(profile_id.clone()),
+                local_label: "Local Mac".into(),
+                local_destination: Destination {
+                    workspace_id: "ws-local".into(),
+                    parent_item_id: None,
+                    route: RouteChoice {
+                        selection: Some(route_choice::Selection::Direct(true)),
+                        ..Default::default()
+                    },
+                    max_file_bytes: 1024 * 1024,
+                },
+                remotes: vec![
+                    make_peer("nas-override-direct", Some("direct")),
+                    make_peer("nas-override-pool", Some("pool:pool-b")),
+                    make_peer("nas-override-missing", Some("pool:absent")),
+                    make_peer("nas-default-none", None),
+                ],
+                poll_interval: Some(Duration::from_millis(20)),
+            })
+            .unwrap();
+
+        let state = next_bridge_state_with_connected(&mut browser_read, true).await;
+        let nodes = state["state"]["nodes"].as_array().unwrap();
+        let find_default = |node_id: &str| {
+            nodes.iter().find(|n| n["node_id"] == node_id).unwrap()["default_route_mode"]
+                .as_str()
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            find_default("nas-override-direct").as_deref(),
+            Some("direct")
+        );
+        assert_eq!(
+            find_default("nas-override-pool").as_deref(),
+            Some("pool:pool-b")
+        );
+        // Unknown mode not in route_modes falls back to project_routes()'s first entry.
+        assert_eq!(
+            find_default("nas-override-missing").as_deref(),
+            Some("pool:pool-a")
+        );
+        // None preserves existing project_routes() first entry.
+        assert_eq!(
+            find_default("nas-default-none").as_deref(),
+            Some("pool:pool-a")
+        );
+
+        bridge.close().await.unwrap();
+        client.close().await;
+        server_task.abort();
+        host.close().await.unwrap();
+        drop(browser_write);
+        drop(browser_read);
+        native_host.await.unwrap().unwrap();
     }
 }

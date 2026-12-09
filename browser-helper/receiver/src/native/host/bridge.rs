@@ -114,7 +114,10 @@ pub(super) async fn controller_connection(
             match framing::read::<_, BridgeResponseFrame>(&mut reader, MAX_FRAME_BYTES).await {
                 Ok(Some(response)) => {
                     if reader_commands
-                        .send(Command::BridgeResponse { owner, response })
+                        .send(Command::BridgeResponse {
+                            owner,
+                            response: Box::new(response),
+                        })
                         .await
                         .is_err()
                     {
@@ -314,11 +317,11 @@ impl BridgeHub {
             for req_id in orphaned {
                 self.inflight_requests.remove(&req_id);
                 let _ = outgoing.try_send(Outgoing {
-                    message: NativeMessage::BridgeResponse(BridgeResponseFrame::error(
+                    message: NativeMessage::BridgeResponse(Box::new(BridgeResponseFrame::error(
                         &req_id,
                         BridgeErrorCode::HostUnavailable,
                         None,
-                    )),
+                    ))),
                     delivered: None,
                     limit: MAX_FRAME_BYTES,
                 });
@@ -339,7 +342,7 @@ impl BridgeHub {
         self.inflight_requests.remove(&response.request_id);
         outgoing
             .try_send(Outgoing {
-                message: NativeMessage::BridgeResponse(response),
+                message: NativeMessage::BridgeResponse(Box::new(response)),
                 delivered: None,
                 limit: MAX_FRAME_BYTES,
             })
@@ -701,7 +704,7 @@ impl BridgeHub {
     ) -> Result<(), Error> {
         outgoing
             .try_send(Outgoing {
-                message: NativeMessage::BridgeResponse(response),
+                message: NativeMessage::BridgeResponse(Box::new(response)),
                 delivered: None,
                 limit: MAX_FRAME_BYTES,
             })

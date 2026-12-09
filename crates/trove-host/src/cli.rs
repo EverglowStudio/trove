@@ -19,6 +19,8 @@ use weft_core::items::ItemSpaceKey;
 use weft_plugin_host::{Endpoint, Executable, Registration};
 
 use trove_host::startup_plugins as plugins;
+#[path = "cli/browser_bridge.rs"]
+mod browser_bridge;
 #[cfg(target_os = "macos")]
 #[path = "cli/pull.rs"]
 mod pull;
@@ -83,6 +85,9 @@ struct RunArgs {
     /// Restore explicit provider registrations from a local JSON manifest.
     #[arg(long, value_name = "FILE")]
     plugins: Option<PathBuf>,
+    /// Attach the Native Messaging browser bridge using a private JSON configuration file.
+    #[arg(long, value_name = "FILE")]
+    browser_bridge: Option<PathBuf>,
     /// An already built local-import executable, checked by the plugin handshake.
     #[arg(long, requires = "local_import_artifact")]
     local_import: Option<PathBuf>,
@@ -209,6 +214,9 @@ impl Command {
             if let Some(path) = runtime.plugins.as_deref() {
                 protected.push(path);
             }
+            if let Some(path) = runtime.browser_bridge.as_deref() {
+                protected.push(path);
+            }
             if let Some(path) = runtime.local_import.as_deref() {
                 protected.push(path);
             }
@@ -330,6 +338,8 @@ enum DaemonError {
     Host(#[from] Error),
     #[error("remote read configuration: {0}")]
     RemoteRead(#[from] crate::host_support::Error),
+    #[error("browser bridge configuration: {0}")]
+    BrowserBridge(crate::host_support::Error),
 }
 
 pub async fn main() -> ExitCode {
@@ -340,7 +350,7 @@ pub async fn main() -> ExitCode {
             eprintln!("Trove host failed: {error}");
             match &error {
                 DaemonError::Host(error) => report_cleanup_causes(error, 0),
-                DaemonError::RemoteRead(_) => {}
+                DaemonError::RemoteRead(_) | DaemonError::BrowserBridge(_) => {}
             }
             ExitCode::FAILURE
         }
@@ -435,26 +445,57 @@ async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
         Some((options, _)) => options.remote_read().await?,
         None => None,
     };
-    #[cfg(target_os = "macos")]
-    let extra_check = if let (Some(emitter), Some(peer)) = (progress.as_ref(), remote.as_ref()) {
-        let extra: Vec<&Path> = peer.protected_files.iter().map(PathBuf::as_path).collect();
-        emitter.ensure_not_protected(&extra)
+    let browser_bridge_path = args
+        .command
+        .runtime()
+        .and_then(|runtime| runtime.browser_bridge.clone());
+    let mut browser_bridge = match browser_bridge_path {
+        Some(path) => match browser_bridge::load(path).await {
+            Ok(prepared) => Some(prepared),
+            Err(error) => {
+                #[cfg(target_os = "macos")]
+                if let Some(peer) = remote {
+                    peer.volume.close().await;
+                }
+                return Err(DaemonError::BrowserBridge(error));
+            }
+        },
+        None => None,
+    };
+    let extra_check = if let Some(emitter) = progress.as_ref() {
+        let mut extra: Vec<&Path> = Vec::new();
+        #[cfg(target_os = "macos")]
+        if let Some(peer) = remote.as_ref() {
+            extra.extend(peer.protected_files.iter().map(PathBuf::as_path));
+        }
+        if let Some(bridge) = browser_bridge.as_ref() {
+            extra.extend(bridge.protected_files.iter().map(PathBuf::as_path));
+        }
+        if extra.is_empty() {
+            Ok(())
+        } else {
+            emitter.ensure_not_protected(&extra)
+        }
     } else {
         Ok(())
     };
-    #[cfg(not(target_os = "macos"))]
-    let extra_check: Result<()> = Ok(());
     let result = match extra_check {
         Ok(()) => run(
             args,
             signals,
             progress,
+            browser_bridge.take(),
             #[cfg(target_os = "macos")]
             remote.as_mut(),
         )
         .await
         .map_err(DaemonError::Host),
-        Err(error) => Err(DaemonError::Host(error)),
+        Err(error) => {
+            if let Some(bridge) = browser_bridge.take() {
+                bridge.close_clients().await;
+            }
+            Err(DaemonError::Host(error))
+        }
     };
     #[cfg(target_os = "macos")]
     if let Some(peer) = remote {
@@ -520,67 +561,100 @@ async fn run(
     args: Args,
     mut signals: weft_host::Signals,
     progress: Option<ProgressEmitter>,
+    mut browser_bridge: Option<browser_bridge::PreparedBridge>,
     #[cfg(target_os = "macos")] mut remote: Option<&mut remote_read::MountPeer>,
 ) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    let views = match args.command.mount() {
-        Some((options, _)) => {
-            let manages_files = remote
-                .as_ref()
-                .is_none_or(|peer| peer.volume.manages_files());
-            views::parse(&options.views, manages_files)?
-        }
-        None => Vec::new(),
-    };
-    let plugins = match args.command.runtime() {
-        Some(runtime) => runtime
-            .plugins
-            .as_deref()
-            .map(|path| plugins::Manifest::read(path, runtime.local_import.is_some()))
-            .transpose()?,
-        None => None,
-    };
-    let routes = match args.command.runtime() {
-        Some(RunArgs {
-            mihomo_archive: Some(path),
-            route_controller,
-            ..
-        }) => {
-            let artifact = weft_route::MihomoArtifact::verify(path.clone())
-                .await
-                .map_err(trove_management::Error::from)?;
-            Some(weft_route::RouteEngineConfig {
-                artifact,
-                directory: args.data_root.join("routes"),
-                controller: *route_controller,
-            })
-        }
-        _ => None,
-    };
-    let config = Config {
-        files: weft_file_host::Config {
-            data_root: args.data_root,
-            ingest: weft_ingest::Config {
-                provider_capacity: Default::default(),
-                lease_ms: 30_000,
-                call_timeout: Duration::from_secs(3600),
-                max_staging_bytes: args.staging_bytes,
-            },
-            log_filter: args.log_filter,
-        },
-        routes,
-    };
-    let host = match (&args.command, args.cas_root) {
+    struct PreparedRun {
         #[cfg(target_os = "macos")]
-        (Command::MountInit(_) | Command::Mount(_), cas_root) => {
-            let route = remote.as_ref().and_then(|peer| peer.metadata_route());
-            TroveHost::open_for_mount(config, cas_root, route).await?
+        views: Vec<views::Selection>,
+        plugins: Option<plugins::Manifest>,
+        host: Arc<TroveHost>,
+    }
+    let prepared = async {
+        #[cfg(target_os = "macos")]
+        let views = match args.command.mount() {
+            Some((options, _)) => {
+                let manages_files = remote
+                    .as_ref()
+                    .is_none_or(|peer| peer.volume.manages_files());
+                views::parse(&options.views, manages_files)?
+            }
+            None => Vec::new(),
+        };
+        let plugins = match args.command.runtime() {
+            Some(runtime) => runtime
+                .plugins
+                .as_deref()
+                .map(|path| plugins::Manifest::read(path, runtime.local_import.is_some()))
+                .transpose()?,
+            None => None,
+        };
+        let routes = match args.command.runtime() {
+            Some(RunArgs {
+                mihomo_archive: Some(path),
+                route_controller,
+                ..
+            }) => {
+                let artifact = weft_route::MihomoArtifact::verify(path.clone())
+                    .await
+                    .map_err(trove_management::Error::from)?;
+                Some(weft_route::RouteEngineConfig {
+                    artifact,
+                    directory: args.data_root.join("routes"),
+                    controller: *route_controller,
+                })
+            }
+            _ => None,
+        };
+        let config = Config {
+            files: weft_file_host::Config {
+                data_root: args.data_root,
+                ingest: weft_ingest::Config {
+                    provider_capacity: Default::default(),
+                    lease_ms: 30_000,
+                    call_timeout: Duration::from_secs(3600),
+                    max_staging_bytes: args.staging_bytes,
+                },
+                log_filter: args.log_filter,
+            },
+            routes,
+        };
+        let host = match (&args.command, args.cas_root) {
+            #[cfg(target_os = "macos")]
+            (Command::MountInit(_) | Command::Mount(_), cas_root) => {
+                let route = remote.as_ref().and_then(|peer| peer.metadata_route());
+                TroveHost::open_for_mount(config, cas_root, route).await?
+            }
+            (Command::Init, Some(cas_root)) => {
+                TroveHost::initialize_with_cas(config, cas_root).await?
+            }
+            (Command::Init, None) => TroveHost::initialize(config).await?,
+            (_, Some(cas_root)) => TroveHost::open_with_cas(config, cas_root).await?,
+            (_, None) => TroveHost::open(config).await?,
+        };
+        Ok::<_, Error>(PreparedRun {
+            #[cfg(target_os = "macos")]
+            views,
+            plugins,
+            host,
+        })
+    }
+    .await;
+    let PreparedRun {
+        #[cfg(target_os = "macos")]
+        views,
+        plugins,
+        host,
+    } = match prepared {
+        Ok(value) => value,
+        Err(error) => {
+            if let Some(bridge) = browser_bridge.take() {
+                bridge.close_clients().await;
+            }
+            return Err(error);
         }
-        (Command::Init, Some(cas_root)) => TroveHost::initialize_with_cas(config, cas_root).await?,
-        (Command::Init, None) => TroveHost::initialize(config).await?,
-        (_, Some(cas_root)) => TroveHost::open_with_cas(config, cas_root).await?,
-        (_, None) => TroveHost::open(config).await?,
     };
+    let mut browser_bridge_live: Option<Arc<trove_host::browser_capture::NativeBridge>> = None;
     #[cfg(target_os = "macos")]
     let mut metadata_session = None;
     let mut signal_shutdown = false;
@@ -654,6 +728,12 @@ async fn run(
                     Some(mounted)
                 } else { None };
                 let endpoints = host.listen()?;
+                if let Some(bridge_config) = browser_bridge
+                    .as_mut()
+                    .and_then(browser_bridge::PreparedBridge::take_config)
+                {
+                    browser_bridge_live = Some(host.enable_native_browser_bridge(bridge_config)?);
+                }
                 let status = serde_json::json!({"management_socket":endpoints.management,"platform_socket":endpoints.platform});
                 #[cfg(target_os = "macos")]
                 let status = if let Some(mounted) = mounted {
@@ -692,6 +772,13 @@ async fn run(
         tracing::dispatcher::with_default(&host.files().logging().dispatch(), || {
             tracing::error!(target: "trove::host", operation = "run", error = %error, "host stopped with an error");
         });
+    }
+    let result = match browser_bridge_live.take() {
+        Some(bridge) => Error::combine(result, bridge.close().await),
+        None => result,
+    };
+    if let Some(prepared) = browser_bridge.take() {
+        prepared.close_clients().await;
     }
     #[cfg(target_os = "macos")]
     let result = match metadata_session {
@@ -1109,5 +1196,156 @@ mod tests {
             ),
             Err(Error::Invalid("run failed"))
         ));
+    }
+
+    #[test]
+    fn browser_bridge_cli_flag_parses_for_run_and_mount_and_protects_progress_targets() {
+        let plain_run =
+            Args::try_parse_from(["trove-daemon", "--data-root", "/library", "run"]).unwrap();
+        assert!(
+            plain_run
+                .command
+                .runtime()
+                .unwrap()
+                .browser_bridge
+                .is_none()
+        );
+
+        let run_args = Args::try_parse_from([
+            "trove-daemon",
+            "--data-root",
+            "/library",
+            "run",
+            "--browser-bridge",
+            "/private/browser-bridge.json",
+        ])
+        .unwrap();
+        assert_eq!(
+            run_args
+                .command
+                .runtime()
+                .unwrap()
+                .browser_bridge
+                .as_deref(),
+            Some(Path::new("/private/browser-bridge.json"))
+        );
+        assert!(
+            run_args
+                .command
+                .protected_progress_targets()
+                .contains(&Path::new("/private/browser-bridge.json"))
+        );
+
+        #[cfg(target_os = "macos")]
+        for command in ["mount", "mount-init"] {
+            let args = mount_args(
+                command,
+                &["--browser-bridge", "/private/browser-bridge.json"],
+            );
+            assert_eq!(
+                args.command.runtime().unwrap().browser_bridge.as_deref(),
+                Some(Path::new("/private/browser-bridge.json"))
+            );
+            assert!(
+                args.command
+                    .protected_progress_targets()
+                    .contains(&Path::new("/private/browser-bridge.json"))
+            );
+        }
+
+        // init and sync-init do not accept --browser-bridge.
+        assert!(
+            Args::try_parse_from([
+                "trove-daemon",
+                "--data-root",
+                "/library",
+                "init",
+                "--browser-bridge",
+                "/private/browser-bridge.json",
+            ])
+            .is_err()
+        );
+        assert!(
+            Args::try_parse_from([
+                "trove-daemon",
+                "--data-root",
+                "/library",
+                "sync-init",
+                "--remote-read-config",
+                "/private/remote-read.json",
+                "--workspace-id",
+                "ws",
+                "--browser-bridge",
+                "/private/browser-bridge.json",
+            ])
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_bridge_invalid_config_and_progress_collision_fail_before_opening_library() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let absent_library = root.join("absent-library");
+        let cfg_path = root.join("bridge.json");
+
+        // 1) Invalid config fails before touching absent_library.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&cfg_path)
+            .unwrap()
+            .write_all(br#"{"extension_origin":"https://bad","local_workspace_id":"ws-local"}"#)
+            .unwrap();
+        let args = Args::try_parse_from([
+            "trove-daemon",
+            "--data-root",
+            absent_library.to_str().unwrap(),
+            "run",
+            "--browser-bridge",
+            cfg_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            execute(args).await,
+            Err(DaemonError::BrowserBridge(
+                crate::host_support::Error::Invalid("invalid browser bridge extension_origin")
+            ))
+        ));
+        assert!(!absent_library.exists());
+
+        // 2) --progress-file colliding with --browser-bridge config is rejected before touching disk.
+        let valid_bytes = br#"{"extension_origin":"chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","local_workspace_id":"ws-local"}"#;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&cfg_path)
+            .unwrap()
+            .write_all(valid_bytes)
+            .unwrap();
+        let args = Args::try_parse_from([
+            "trove-daemon",
+            "--data-root",
+            absent_library.to_str().unwrap(),
+            "--progress-file",
+            cfg_path.to_str().unwrap(),
+            "run",
+            "--browser-bridge",
+            cfg_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            execute(args).await,
+            Err(DaemonError::Host(Error::Invalid(_)))
+        ));
+        assert_eq!(std::fs::read(&cfg_path).unwrap(), valid_bytes);
+        assert!(!absent_library.exists());
     }
 }

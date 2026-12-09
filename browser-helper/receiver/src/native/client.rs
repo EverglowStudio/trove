@@ -57,6 +57,13 @@ impl Client {
         Ok(Self { config })
     }
 
+    /// Safely list active, ownership- and permission-validated `<uuid>.sock`
+    /// Chrome profile IDs in `self.config.directory`. Returns an empty list if
+    /// the directory does not exist yet or contains no sockets.
+    pub fn discover_profiles(&self) -> Result<Vec<String>, Error> {
+        local::discover_profiles(&self.config)
+    }
+
     /// Probe IDs only, across all profiles or one explicitly selected UUID.
     /// An all-profile error never becomes a partial automatic selection.
     pub async fn list(

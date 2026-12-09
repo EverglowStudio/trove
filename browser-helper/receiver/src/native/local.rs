@@ -7,10 +7,30 @@ use std::{
 use nix::fcntl::{Flock, FlockArg};
 use tokio::net::{UnixListener, UnixStream};
 
-use super::{Config, Error, MAX_PROFILES, wire};
+use super::{Config, Error, MAX_CONTROL_BYTES, MAX_PROFILES, wire};
+
+const MAX_BRIDGE_META_FILES: usize = 4;
+const BRIDGE_PREFERENCES_FILE: &str = "bridge-preferences.json";
+const BRIDGE_PREFERENCES_TEMP_PREFIX: &str = "bridge-preferences.tmp-";
+const BRIDGE_NODES_FILE: &str = "nodes.json";
 
 fn private(meta: &Metadata, mode: u32) -> Result<(), Error> {
     if meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o777 != mode {
+        return Err(Error::Protocol);
+    }
+    Ok(())
+}
+
+fn owner_only(meta: &Metadata) -> Result<(), Error> {
+    if meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Err(Error::Protocol);
+    }
+    Ok(())
+}
+
+fn validate_socket_meta(meta: &Metadata) -> Result<(), Error> {
+    private(meta, 0o600)?;
+    if !meta.file_type().is_socket() || meta.nlink() != 1 {
         return Err(Error::Protocol);
     }
     Ok(())
@@ -39,20 +59,47 @@ pub(super) fn directory(config: &Config, create: bool) -> Result<(), Error> {
 
 pub(super) fn socket(path: &Path) -> Result<Metadata, Error> {
     let meta = fs::symlink_metadata(path).map_err(|_| Error::Disconnected)?;
-    private(&meta, 0o600)?;
-    if !meta.file_type().is_socket() || meta.nlink() != 1 {
-        return Err(Error::Protocol);
-    }
+    validate_socket_meta(&meta)?;
     Ok(meta)
 }
 
 pub(super) fn profiles(config: &Config) -> Result<Vec<String>, Error> {
-    directory(config, false)?;
-    let entries = fs::read_dir(&config.directory).map_err(|_| Error::Disconnected)?;
+    profiles_in_dir(config, false)
+}
+
+pub(super) fn discover_profiles(config: &Config) -> Result<Vec<String>, Error> {
+    profiles_in_dir(config, true)
+}
+
+fn profiles_in_dir(config: &Config, allow_missing_dir: bool) -> Result<Vec<String>, Error> {
+    if allow_missing_dir {
+        config.validate()?;
+        match fs::symlink_metadata(&config.directory) {
+            Ok(meta) => {
+                private(&meta, 0o700)?;
+                if !meta.is_dir() {
+                    return Err(Error::Protocol);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err(Error::Disconnected),
+        }
+    } else {
+        directory(config, false)?;
+    }
+    let entries = match fs::read_dir(&config.directory) {
+        Ok(entries) => entries,
+        Err(error) if allow_missing_dir && error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        Err(_) => return Err(Error::Disconnected),
+    };
     let mut ids = Vec::new();
-    // Only eight UUID socket/lock pairs belong in this dedicated private directory.
+    let mut lock_count = 0usize;
+    // Only eight UUID socket/lock pairs and bounded bridge metadata files belong in this
+    // dedicated private directory.
     for (count, entry) in entries.enumerate() {
-        if count >= MAX_PROFILES * 2 {
+        if count >= MAX_PROFILES * 2 + MAX_BRIDGE_META_FILES {
             return Err(Error::Busy);
         }
         let entry = entry.map_err(|_| Error::Protocol)?;
@@ -62,13 +109,50 @@ pub(super) fn profiles(config: &Config) -> Result<Vec<String>, Error> {
             .map_err(|_| Error::Protocol)?;
         if let Some(id) = name.strip_suffix(".sock") {
             wire::uuid(id).map_err(|_| Error::Protocol)?;
-            socket(&entry.path())?;
-            ids.push(id.to_owned());
+            match fs::symlink_metadata(entry.path()) {
+                Ok(meta) => {
+                    validate_socket_meta(&meta)?;
+                    ids.push(id.to_owned());
+                }
+                Err(error) if allow_missing_dir && error.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(_) => return Err(Error::Disconnected),
+            }
         } else if let Some(id) = name.strip_suffix(".lock") {
             wire::uuid(id).map_err(|_| Error::Protocol)?;
+            lock_count += 1;
+            if lock_count > MAX_PROFILES {
+                return Err(Error::Busy);
+            }
             let meta = fs::symlink_metadata(entry.path()).map_err(|_| Error::Protocol)?;
             private(&meta, 0o600)?;
             if !meta.is_file() || meta.nlink() != 1 || meta.len() != 0 {
+                return Err(Error::Protocol);
+            }
+        } else if name == BRIDGE_PREFERENCES_FILE {
+            let meta = fs::symlink_metadata(entry.path()).map_err(|_| Error::Protocol)?;
+            private(&meta, 0o600)?;
+            if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_CONTROL_BYTES as u64 {
+                return Err(Error::Protocol);
+            }
+        } else if let Some(temp_id) = name.strip_prefix(BRIDGE_PREFERENCES_TEMP_PREFIX) {
+            wire::uuid(temp_id).map_err(|_| Error::Protocol)?;
+            match fs::symlink_metadata(entry.path()) {
+                Ok(meta) => {
+                    private(&meta, 0o600)?;
+                    if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_CONTROL_BYTES as u64
+                    {
+                        return Err(Error::Protocol);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(Error::Protocol),
+            }
+        } else if name == BRIDGE_NODES_FILE {
+            let meta = fs::symlink_metadata(entry.path()).map_err(|_| Error::Protocol)?;
+            owner_only(&meta)?;
+            if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_CONTROL_BYTES as u64 {
                 return Err(Error::Protocol);
             }
         } else {

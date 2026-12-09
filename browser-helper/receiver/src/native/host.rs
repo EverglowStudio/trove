@@ -67,7 +67,7 @@ enum Command {
     },
     BridgeResponse {
         owner: Uuid,
-        response: super::BridgeResponseFrame,
+        response: Box<super::BridgeResponseFrame>,
     },
     Start {
         owner: Uuid,
@@ -370,7 +370,7 @@ where
                         }
                         BrowserFrame::Result(reply) => reply,
                         BrowserFrame::BridgeRequest(request) => {
-                            bridge_hub.handle_browser_request(request, &outgoing)?;
+                            bridge_hub.handle_browser_request(*request, &outgoing)?;
                             continue;
                         }
                     };
@@ -445,7 +445,7 @@ where
                             bridge_hub.detach_controller(owner, &outgoing)?;
                         },
                         Command::BridgeResponse { owner, response } => {
-                            bridge_hub.forward_controller_response(owner, response, &outgoing)?;
+                            bridge_hub.forward_controller_response(owner, *response, &outgoing)?;
                         },
                         Command::Start { owner, request, reply, observation } => {
                             let time = wire::now()?;

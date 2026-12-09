@@ -2270,3 +2270,62 @@ fn text_material_mut<'a>(
     };
     text
 }
+
+#[tokio::test]
+async fn discover_profiles_handles_missing_dir_active_sockets_bridge_meta_and_tampering() {
+    // 1) Non-existent native_dir returns empty list gracefully.
+    let absent_root = Directory::new();
+    let absent_dir = absent_root.0.join("not-created-yet");
+    let absent_client = Client::new(Config {
+        directory: absent_dir.clone(),
+        extension_origin: ORIGIN.into(),
+    })
+    .unwrap();
+    assert!(absent_client.discover_profiles().unwrap().is_empty());
+
+    // 2) Empty existing directory returns empty list.
+    let dir = Directory::new();
+    let config = dir.config();
+    let client = Client::new(config.clone()).unwrap();
+    assert!(client.discover_profiles().unwrap().is_empty());
+
+    // 3) Multiple active profiles plus bridge-preferences.json and nodes.json return sorted IDs.
+    let mut ep2 = local::Endpoint::bind(&config, PROFILE2).unwrap();
+    let mut ep1 = local::Endpoint::bind(&config, PROFILE1).unwrap();
+    let prefs_store = super::BridgePreferencesStore::in_directory(&dir.0);
+    prefs_store
+        .save(&super::BridgeTargetPreferences {
+            capture_target_node_id: Some("local".into()),
+            subscription_target_node_id: Some("nas-1".into()),
+        })
+        .unwrap();
+    let nodes_path = dir.0.join("nodes.json");
+    fs::write(&nodes_path, br#"{"nodes":[]}"#).unwrap();
+    fs::set_permissions(&nodes_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        client.discover_profiles().unwrap(),
+        vec![PROFILE1.to_owned(), PROFILE2.to_owned()]
+    );
+
+    // 4) Closing a profile removes its .sock while keeping .lock; only active sockets are listed.
+    ep1.close().unwrap();
+    drop(ep1);
+    assert_eq!(
+        client.discover_profiles().unwrap(),
+        vec![PROFILE2.to_owned()]
+    );
+    ep2.close().unwrap();
+    drop(ep2);
+    assert!(client.discover_profiles().unwrap().is_empty());
+
+    // 5) Unexpected rogue files and bad directory permissions still fail closed with Error::Protocol.
+    let rogue = dir.0.join("unexpected.txt");
+    fs::write(&rogue, b"rogue").unwrap();
+    assert_eq!(client.discover_profiles(), Err(Error::Protocol));
+    fs::remove_file(&rogue).unwrap();
+
+    fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(client.discover_profiles(), Err(Error::Protocol));
+    fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(client.discover_profiles().unwrap().is_empty());
+}
