@@ -1,6 +1,10 @@
 //! Saved View startup selections over the host's existing mount and Owner.
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, time::Instant};
+use std::{
+    collections::BTreeSet,
+    future::Future,
+    time::{Duration, Instant},
+};
 use trove_core::library::{
     Library,
     views::{ViewLookupRequest, ViewTarget},
@@ -10,9 +14,49 @@ use trove_host::{
     mount::{Mounted, derived},
     progress::{ProgressCursor, ProgressEmitter, ProgressUpdate},
 };
+use weft_core::{ConnectError, ErrorCode};
 use weft_mount_catalog::{
     CatalogStore, DerivedGeneration, DerivedPhase, DerivedPlan, OccurrenceId, normalize_name,
 };
+
+const STALE_VIEW_OPEN_MAX_ATTEMPTS: usize = 8;
+
+async fn retry_stale_view<T, F, Fut>(
+    max_attempts: usize,
+    base_delay: Duration,
+    mut op: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::result::Result<T, StaleViewError>>,
+{
+    let attempts = max_attempts.max(1);
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(StaleViewError::Connect(err))
+                if err.code == ErrorCode::Aborted && attempt < attempts =>
+            {
+                tokio::time::sleep(base_delay.saturating_mul(attempt as u32)).await;
+            }
+            Err(StaleViewError::Connect(err)) => return Err(Error::from(err)),
+            Err(StaleViewError::Invalid(msg)) => return Err(Error::Invalid(msg)),
+        }
+    }
+}
+
+enum StaleViewError {
+    Connect(ConnectError),
+    Invalid(&'static str),
+}
+
+impl From<ConnectError> for StaleViewError {
+    fn from(error: ConnectError) -> Self {
+        Self::Connect(error)
+    }
+}
 
 const RATED_VIEW_ID: &str = "trove:rated";
 const DATE_TYPE_VIEW_ID: &str = "trove:date_type";
@@ -240,33 +284,41 @@ pub(super) async fn publish(
             &saved_item.definition.providers,
             &runtime_providers,
         );
-        let plan = library
-            .saved_views()
-            .open_with_runtime_providers(selection.item_id.clone(), &merged_providers)
-            .await?;
-        let mut directory = plan.root.clone();
-        for name in &selection.path {
-            let result = library
-                .saved_views()
-                .lookup_with_runtime_providers(
-                    selection.item_id.clone(),
-                    &merged_providers,
-                    ViewLookupRequest {
-                        view: plan.definition.identity.clone(),
-                        directory,
-                        generation: plan.generation.clone(),
-                        name: name.clone(),
-                    },
-                )
-                .await?;
-            let Some(entry) = result.entry else {
-                return Err(Error::Invalid("--view path does not exist"));
-            };
-            let ViewTarget::Directory { key } = entry.target else {
-                return Err(Error::Invalid("--view path is not a directory"));
-            };
-            directory = key;
-        }
+        let (plan, directory) = retry_stale_view(
+            STALE_VIEW_OPEN_MAX_ATTEMPTS,
+            Duration::from_millis(50),
+            || async {
+                let plan = library
+                    .saved_views()
+                    .open_with_runtime_providers(selection.item_id.clone(), &merged_providers)
+                    .await?;
+                let mut directory = plan.root.clone();
+                for name in &selection.path {
+                    let result = library
+                        .saved_views()
+                        .lookup_with_runtime_providers(
+                            selection.item_id.clone(),
+                            &merged_providers,
+                            ViewLookupRequest {
+                                view: plan.definition.identity.clone(),
+                                directory,
+                                generation: plan.generation.clone(),
+                                name: name.clone(),
+                            },
+                        )
+                        .await?;
+                    let Some(entry) = result.entry else {
+                        return Err(StaleViewError::Invalid("--view path does not exist"));
+                    };
+                    let ViewTarget::Directory { key } = entry.target else {
+                        return Err(StaleViewError::Invalid("--view path is not a directory"));
+                    };
+                    directory = key;
+                }
+                Ok((plan, directory))
+            },
+        )
+        .await?;
         let encoded =
             derived::saved_plan(&plan, &directory).map_err(weft_file_host::Error::from)?;
         let boundary_id = host

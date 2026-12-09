@@ -378,3 +378,51 @@ fn publication_ordering_recognizes_rated_and_objects_by_view_id_even_with_locali
         ["rated", "native", "date-type", "imported-file", "_objects"]
     );
 }
+
+#[tokio::test]
+async fn retry_stale_view_recovers_from_transient_aborted_and_stops_on_permanent_errors() {
+    let mut attempts = 0usize;
+    let value = retry_stale_view(4, Duration::from_millis(1), || {
+        attempts += 1;
+        async move {
+            if attempts < 3 {
+                Err(StaleViewError::Connect(ConnectError::aborted(
+                    "stale view generation; restart directory",
+                )))
+            } else {
+                Ok("opened")
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(value, "opened");
+    assert_eq!(attempts, 3);
+
+    let mut non_retry_attempts = 0usize;
+    let err = retry_stale_view::<(), _, _>(4, Duration::from_millis(1), || {
+        non_retry_attempts += 1;
+        async move { Err(StaleViewError::Invalid("--view path does not exist")) }
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::Invalid("--view path does not exist")));
+    assert_eq!(non_retry_attempts, 1);
+
+    let mut exhausted = 0usize;
+    let err = retry_stale_view::<(), _, _>(3, Duration::from_millis(1), || {
+        exhausted += 1;
+        async move {
+            Err(StaleViewError::Connect(ConnectError::aborted(
+                "stale view generation; restart directory",
+            )))
+        }
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Core(inner) if inner.code == ErrorCode::Aborted
+    ));
+    assert_eq!(exhausted, 3);
+}

@@ -102,6 +102,9 @@ pub struct ImportArgs {
     /// Register `LocalFileStatus::Ready` for imported files verified in `--cas-target-root`.
     #[arg(long)]
     pub register_ready: bool,
+    /// Optional worker count for CAS adoption/verification (defaults to CPU parallelism clamped to 1..=8; use 1-2 on spinning HDD arrays).
+    #[arg(long, value_name = "N")]
+    pub cas_jobs: Option<usize>,
     /// Maximum logical rows per `Library::apply` batch (use <= 180 for live-mounted testing).
     #[arg(long, default_value_t = 512, value_parser = parse_batch_size)]
     pub batch_size: usize,
@@ -2361,15 +2364,26 @@ fn find_cas_source_file(roots: &[PathBuf], blake3_hex: &str) -> Option<PathBuf> 
     None
 }
 
+struct CasAdoptOptions<'a> {
+    target_root: &'a Path,
+    source_roots: &'a [PathBuf],
+    register_ready: bool,
+    jobs: Option<usize>,
+}
+
 async fn adopt_and_register_cas(
     owner: &Owner,
     space: &ItemSpaceKey,
-    cas_target_root: &Path,
-    cas_source_roots: &[PathBuf],
-    register_ready: bool,
+    options: CasAdoptOptions<'_>,
     imported_files: &[(String, String, u64)],
     progress: &ProgressEmitter,
 ) -> Result<CasStats, BoxError> {
+    let CasAdoptOptions {
+        target_root: cas_target_root,
+        source_roots: cas_source_roots,
+        register_ready,
+        jobs: cas_jobs,
+    } = options;
     let mut stats = CasStats::default();
     let target_root = cas_target_root.to_path_buf();
     let store = tokio::task::spawn_blocking(move || FileStore::open(&target_root))
@@ -2413,9 +2427,13 @@ async fn adopt_and_register_cas(
             let missing_source = AtomicUsize::new(0);
             let ready_hashes: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
             let first_err: Mutex<Option<String>> = Mutex::new(None);
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get().clamp(1, 8))
-                .unwrap_or(4);
+            let workers = cas_jobs
+                .map(|n| n.clamp(1, 64))
+                .unwrap_or_else(|| {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get().clamp(1, 8))
+                        .unwrap_or(4)
+                });
 
             std::thread::scope(|scope| {
                 for _ in 0..workers {
@@ -3086,9 +3104,12 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
         Box::pin(adopt_and_register_cas(
             &owner,
             &target_space,
-            cas_target,
-            &args.cas_source_roots,
-            args.register_ready,
+            CasAdoptOptions {
+                target_root: cas_target,
+                source_roots: &args.cas_source_roots,
+                register_ready: args.register_ready,
+                jobs: args.cas_jobs,
+            },
             &imported_file_blobs,
             &progress,
         ))
