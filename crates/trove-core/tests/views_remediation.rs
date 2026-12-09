@@ -2933,3 +2933,187 @@ async fn canonical_provider_order_matches_digests_branch_listing_and_cursors_acr
     drop(library);
     owner.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn channel_date_flat_unlinking_collection_or_changing_author_role_refreshes_provider_subtree()
+{
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!(
+        "sqlite:{}",
+        temp.path().join("channel-unowned.db").display()
+    );
+    let owner = Owner::open(&db).await.unwrap();
+    let library = init_library(&owner, "channel-unowned").await;
+    let providers = native_test_providers();
+    let views = library.views_with_providers(&providers).unwrap();
+    let native_id = ViewRef {
+        id: NATIVE_VIEW.into(),
+        version: presets::VIEW_VERSION,
+    };
+
+    let seed = library
+        .apply(
+            "seed-channel-unowned".into(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "col".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![COLLECTION_TYPE.into()],
+                    title: "Channel A".into(),
+                    properties: [(SOURCE_PROVIDER.into(), serde_json::json!("delta"))].into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "auth".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![AUTHOR_TYPE.into()],
+                    title: "Author A".into(),
+                    properties: [(SOURCE_PROVIDER.into(), serde_json::json!("delta"))].into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "w_col".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into()],
+                    title: "Work In Col".into(),
+                    properties: [
+                        (SOURCE_PROVIDER.into(), serde_json::json!("delta")),
+                        (
+                            "trove:published_at_ms".into(),
+                            serde_json::json!(1_746_057_600_000i64),
+                        ),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "w_auth".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into()],
+                    title: "Work By Auth".into(),
+                    properties: [
+                        (SOURCE_PROVIDER.into(), serde_json::json!("delta")),
+                        (
+                            "trove:published_at_ms".into(),
+                            serde_json::json!(1_746_057_600_000i64),
+                        ),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                link(
+                    "e_col",
+                    ItemRef::Temp("col".into()),
+                    ItemRef::Temp("w_col".into()),
+                    IN_COLLECTION_RELATION,
+                    ItemProperties::new(),
+                ),
+                link(
+                    "e_auth",
+                    ItemRef::Temp("auth".into()),
+                    ItemRef::Temp("w_auth".into()),
+                    AUTHORED_RELATION,
+                    [(ROLE_PROPERTY.into(), serde_json::json!("creator"))].into(),
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+    let e_col = seed.created_edges["e_col"].clone();
+    let e_auth = seed.created_edges["e_auth"].clone();
+    let base_plan = views.open(&native_id).await.unwrap();
+    let v0 = ItemReadVersion::from(&library.state().await.unwrap());
+
+    let localize = |from: ItemReadVersion, to: ItemReadVersion| {
+        let owner = Arc::clone(&owner);
+        let space = library.space();
+        let plan = base_plan.clone();
+        let root = base_plan.root.clone();
+        async move {
+            let delta = owner
+                .storage({
+                    let space = space.clone();
+                    let from = from.clone();
+                    let to = to.clone();
+                    move |store| {
+                        Box::pin(async move {
+                            store
+                                .item_change_summary(&space, &from, &to)
+                                .await
+                                .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))
+                        })
+                    }
+                })
+                .await
+                .unwrap();
+            let ItemChangeDelta::Summary(summary) = delta else {
+                panic!("expected bounded summary, got {delta:?}");
+            };
+            owner
+                .storage(move |store| {
+                    Box::pin(async move {
+                        localize_native_refresh(store, &space, &to, &plan, &root, &summary, None)
+                            .await
+                            .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))
+                    })
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. Unlink last collection edge -> Work moves into provider unowned day bucket.
+    library
+        .apply(
+            "unlink-last-col".into(),
+            None,
+            vec![ItemMutation::Unlink { edge_id: e_col }],
+        )
+        .await
+        .unwrap();
+    let v1 = ItemReadVersion::from(&library.state().await.unwrap());
+    let NativeRefreshPlan::Partial(p1) = localize(v0, v1.clone()).await else {
+        panic!("expected Partial refresh when unlinking ChannelDateFlat collection");
+    };
+    assert!(
+        p1.dirty_subtrees.iter().any(|d| matches!(
+            d.groups.last().map(|g| &g.value),
+            Some(GroupValue::Branch { id }) if id == "delta"
+        )),
+        "unlinking last collection must dirty the provider subtree for unowned day buckets: {:?}",
+        p1.dirty_subtrees
+    );
+
+    // 2. Edit last authored edge role away from `creator` -> Work moves into unowned day bucket.
+    library
+        .apply(
+            "edit-author-role".into(),
+            None,
+            vec![ItemMutation::EditEdgeProperties {
+                edge_id: e_auth,
+                mutations: vec![weft_core::items::ItemPropertyMutation::MapSet {
+                    path: vec![],
+                    key: ROLE_PROPERTY.into(),
+                    value: weft_core::items::ItemPropertyValue::Atomic(serde_json::json!("guest")),
+                }],
+            }],
+        )
+        .await
+        .unwrap();
+    let v2 = ItemReadVersion::from(&library.state().await.unwrap());
+    let NativeRefreshPlan::Partial(p2) = localize(v1, v2).await else {
+        panic!("expected Partial refresh when editing ChannelDateFlat author role");
+    };
+    assert!(
+        p2.dirty_subtrees.iter().any(|d| matches!(
+            d.groups.last().map(|g| &g.value),
+            Some(GroupValue::Branch { id }) if id == "delta"
+        )),
+        "changing last authored role must dirty the provider subtree for unowned day buckets: {:?}",
+        p2.dirty_subtrees
+    );
+
+    drop(library);
+    owner.close().await.unwrap();
+}

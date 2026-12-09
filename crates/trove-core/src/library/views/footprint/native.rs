@@ -340,57 +340,67 @@ fn mark_registered_provider_subtrees(
                 branches.iter().find(|b| b.id == "collections"),
                 branches.iter().find(|b| b.id == "creators"),
             ) {
-                if !owner.collection_ids.is_empty() {
-                    if let Operation::Group { next: col_days, .. } = &col_arm.next.operation {
-                        let col_parent = plan::child_key(
-                            provider_dir,
-                            provider_node,
-                            GroupValue::Branch {
-                                id: col_arm.id.clone(),
-                            },
-                            &col_arm.next,
-                        );
-                        for col_id in &owner.collection_ids {
-                            let col_dir = plan::child_key(
-                                &col_parent,
-                                &col_arm.next,
-                                GroupValue::Item { id: col_id.clone() },
-                                col_days,
-                            );
-                            push_subtree(col_dir)?;
-                        }
-                    } else {
-                        push_subtree(provider_dir.clone())?;
-                    }
-                }
-                if owner.collection_ids.is_empty() || !owner.creator_ids.is_empty() {
-                    // When a work leaves its last collection it moves into creators (and vice versa).
-                    if let Operation::OptionalLevel { next: cr_days, .. } = &cr_arm.next.operation {
-                        if !owner.creator_ids.is_empty() {
-                            let cr_parent = plan::child_key(
+                if owner.include_unowned {
+                    // Unowned works render into day directories directly under
+                    // `provider_dir`; refresh the provider subtree so both the
+                    // prior collection/creator bucket and destination unowned day
+                    // stay consistent.
+                    push_subtree(provider_dir.clone())?;
+                } else {
+                    if !owner.collection_ids.is_empty() {
+                        if let Operation::Group { next: col_days, .. } = &col_arm.next.operation {
+                            let col_parent = plan::child_key(
                                 provider_dir,
                                 provider_node,
                                 GroupValue::Branch {
-                                    id: cr_arm.id.clone(),
+                                    id: col_arm.id.clone(),
                                 },
-                                &cr_arm.next,
+                                &col_arm.next,
                             );
-                            for creator_id in &owner.creator_ids {
-                                let cr_dir = plan::child_key(
-                                    &cr_parent,
-                                    &cr_arm.next,
-                                    GroupValue::Item {
-                                        id: creator_id.clone(),
-                                    },
-                                    cr_days,
+                            for col_id in &owner.collection_ids {
+                                let col_dir = plan::child_key(
+                                    &col_parent,
+                                    &col_arm.next,
+                                    GroupValue::Item { id: col_id.clone() },
+                                    col_days,
                                 );
-                                push_subtree(cr_dir)?;
+                                push_subtree(col_dir)?;
                             }
-                        } else if owner.collection_ids.is_empty() {
+                        } else {
                             push_subtree(provider_dir.clone())?;
                         }
-                    } else {
-                        push_subtree(provider_dir.clone())?;
+                    }
+                    if owner.collection_ids.is_empty() || !owner.creator_ids.is_empty() {
+                        // When a work leaves its last collection it moves into creators (and vice versa).
+                        if let Operation::OptionalLevel { next: cr_days, .. } =
+                            &cr_arm.next.operation
+                        {
+                            if !owner.creator_ids.is_empty() {
+                                let cr_parent = plan::child_key(
+                                    provider_dir,
+                                    provider_node,
+                                    GroupValue::Branch {
+                                        id: cr_arm.id.clone(),
+                                    },
+                                    &cr_arm.next,
+                                );
+                                for creator_id in &owner.creator_ids {
+                                    let cr_dir = plan::child_key(
+                                        &cr_parent,
+                                        &cr_arm.next,
+                                        GroupValue::Item {
+                                            id: creator_id.clone(),
+                                        },
+                                        cr_days,
+                                    );
+                                    push_subtree(cr_dir)?;
+                                }
+                            } else if owner.collection_ids.is_empty() {
+                                push_subtree(provider_dir.clone())?;
+                            }
+                        } else {
+                            push_subtree(provider_dir.clone())?;
+                        }
                     }
                 }
             } else if let (Some(loc_arm), Some(works_arm)) = (
@@ -612,11 +622,13 @@ pub async fn localize_native_refresh(
         return Ok(NativeRefreshPlan::Full);
     }
 
-    // Modifying an existing `authored` or `in_collection` edge (for example
-    // `MoveEdge` reparenting a Work from creator A to B) can overwrite prior
+    // Reparenting an existing `authored` or `in_collection` edge in place (for
+    // example `MoveEdge` moving a Work from creator A to B) overwrites prior
     // ownership in place; without caller-supplied `old_ownership`, fail closed
     // to `Full` so the previous creator/collection subtree is never left stale.
+    // Same-parent edits/unlinks retain the tombstone edge and stay partial.
     if summary.existing_edges_changed
+        && summary.edge_reparented
         && (summary.relations.contains(AUTHORED_RELATION)
             || summary.relations.contains(IN_COLLECTION_RELATION))
         && old_ownership.is_none()
@@ -940,8 +952,13 @@ async fn read_works_ownership_in_tx(
                 else {
                     return Ok(None);
                 };
+                let mut has_live_collection = false;
                 for edge in col_edges {
-                    if !opts.include_retained_edges && (!edge.alive || !edge.visible) {
+                    let live = edge.alive && edge.visible;
+                    if live {
+                        has_live_collection = true;
+                    }
+                    if !opts.include_retained_edges && !live {
                         continue;
                     }
                     owner.collection_ids.insert(edge.parent);
@@ -970,7 +987,7 @@ async fn read_works_ownership_in_tx(
                         owner.creator_ids.insert(edge.parent);
                     }
                 }
-                if !has_live_creator && item.summary.alive {
+                if !has_live_collection && !has_live_creator && item.summary.alive {
                     owner.include_unowned = true;
                 }
             }
