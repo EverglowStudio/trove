@@ -10,6 +10,7 @@ import {
   isSubscribableAuthor,
   collectPassiveObserverConfigs,
   collectPreviewHeaderRules,
+  sanitizePreviewUrlFilter,
   selectDefaultQuality,
   sanitizeCaptureDescriptor,
   sanitizeThumbnailSprite,
@@ -388,6 +389,14 @@ test("registerSiteAdapter validates preferredViewMode, collectPreviewHeaderRules
       { id: "BAD ID", urlFilter: "||cdn.gallery.example/", resourceTypes: ["image"], referer: "https://gallery.example/" },
       { id: "bad-filter-space", urlFilter: "||cdn.gallery.example/ bad", resourceTypes: ["image"], referer: "https://gallery.example/" },
       { id: "bad-filter-long", urlFilter: "a".repeat(257), resourceTypes: ["image"], referer: "https://gallery.example/" },
+      { id: "bad-filter-nonascii", urlFilter: "||cdn.gallery.example/图片/", resourceTypes: ["image"], referer: "https://gallery.example/" },
+      { id: "bad-filter-unanchored", urlFilter: "cdn.gallery.example/img/", resourceTypes: ["image"], referer: "https://gallery.example/" },
+      { id: "bad-filter-pathonly", urlFilter: "/images/", resourceTypes: ["image"], referer: "https://gallery.example/" },
+      { id: "bad-filter-wildcard", urlFilter: "||*.gallery.example/", resourceTypes: ["image"], referer: "https://gallery.example/" },
+      { id: "bad-filter-star", urlFilter: "||*/", resourceTypes: ["image"], referer: "https://gallery.example/" },
+      { id: "bad-filter-nodelim", urlFilter: "||cdn.gallery.example", resourceTypes: ["image"], referer: "https://gallery.example/" },
+      { id: "bad-filter-http", urlFilter: "http://cdn.gallery.example/", resourceTypes: ["image"], referer: "https://gallery.example/" },
+      { id: "bad-filter-ip", urlFilter: "||127.0.0.1/", resourceTypes: ["image"], referer: "https://gallery.example/" },
       { id: "bad-rt", urlFilter: "||cdn.gallery.example/", resourceTypes: ["image", "main_frame"], referer: "https://gallery.example/" },
       { id: "bad-rt-empty", urlFilter: "||cdn.gallery.example/", resourceTypes: [], referer: "https://gallery.example/" },
       { id: "bad-ref-http", urlFilter: "||cdn.gallery.example/", resourceTypes: ["image"], referer: "http://gallery.example/" },
@@ -528,4 +537,13 @@ test("registerSiteAdapter validates preferredViewMode, collectPreviewHeaderRules
     resolveAuthor: () => ({ display_name: "Unverified Display Name" })
   });
   assert.equal(resolveAuthorForUrl("https://name-only.example/work/1"), null);
+
+  // Explicit ASCII & host-anchor checks on sanitizePreviewUrlFilter.
+  assert.equal(sanitizePreviewUrlFilter("||cdn.gallery.example/"), "||cdn.gallery.example/");
+  assert.equal(sanitizePreviewUrlFilter("||cdn.gallery.example^"), "||cdn.gallery.example^");
+  assert.equal(sanitizePreviewUrlFilter("||cdn.gallery.example:8443/img/"), "||cdn.gallery.example:8443/img/");
+  assert.equal(sanitizePreviewUrlFilter("https://cdn.gallery.example/media/"), "https://cdn.gallery.example/media/");
+  assert.equal(sanitizePreviewUrlFilter("https://*/media/"), null);
+  assert.equal(sanitizePreviewUrlFilter("||cdn.gallery.example/é"), null);
+  assert.equal(sanitizePreviewUrlFilter("||localhost/"), null);
 });

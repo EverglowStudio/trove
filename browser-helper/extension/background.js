@@ -8,6 +8,7 @@ import {
   MAX_HLS_PLAYLIST_BYTES,
   MediaSniffer,
   isAllowedHlsProbeUrl,
+  normalizePageUrl,
   parseHlsPlaylist,
   updateTabBadge
 } from "./sniffer.js";
@@ -16,6 +17,7 @@ import {
   collectPassiveObserverConfigs,
   collectPreviewHeaderRules,
   matchSiteAdapter,
+  sanitizePreviewUrlFilter,
   selectDefaultQuality
 } from "./adapters/registry.js";
 import { registerInstalledAdapters } from "./adapters/installed.js";
@@ -228,14 +230,18 @@ function unconfirmedResultFromEntry(op) {
 
 async function queryAndRecordTabObservations(tabId, tabUrl, documentId = null) {
   if (!Number.isSafeInteger(tabId) || tabId < 0 || typeof tabUrl !== "string") return 0;
-  const adapter = matchSiteAdapter(tabUrl);
+  const expectedPageUrl = normalizePageUrl(tabUrl);
+  if (!expectedPageUrl) return 0;
+  const adapter = matchSiteAdapter(expectedPageUrl);
   if (!adapter?.passiveObserver) return 0;
   if (typeof chrome?.tabs?.sendMessage !== "function") return 0;
+
+  const startRoute = sniffer.getTabRouteState(tabId);
   let reply;
   try {
     reply = await chrome.tabs.sendMessage(
       tabId,
-      { type: "query_passive_observation", url: tabUrl },
+      { type: "query_passive_observation", url: expectedPageUrl },
       { frameId: 0 }
     );
   } catch {
@@ -245,12 +251,36 @@ async function queryAndRecordTabObservations(tabId, tabUrl, documentId = null) {
       || !Array.isArray(reply.observations)) {
     return 0;
   }
+
+  // Verify tab did not navigate, reload, change document, or close while query was in flight.
+  const routeAfterSend = sniffer.getTabRouteState(tabId);
+  if (routeAfterSend.generation !== startRoute.generation) return 0;
+  if (routeAfterSend.url && routeAfterSend.url !== expectedPageUrl) return 0;
+  if (documentId && routeAfterSend.documentId && routeAfterSend.documentId !== documentId) return 0;
+
+  if (typeof chrome?.tabs?.get === "function") {
+    let liveTab;
+    try {
+      liveTab = await chrome.tabs.get(tabId);
+    } catch {
+      return 0;
+    }
+    if (!liveTab || normalizePageUrl(liveTab.url) !== expectedPageUrl) return 0;
+    const routeAfterTabCheck = sniffer.getTabRouteState(tabId);
+    if (routeAfterTabCheck.generation !== startRoute.generation) return 0;
+    if (routeAfterTabCheck.url && routeAfterTabCheck.url !== expectedPageUrl) return 0;
+    if (documentId && routeAfterTabCheck.documentId && routeAfterTabCheck.documentId !== documentId) return 0;
+  }
+
   let recorded = 0;
   for (const rawPayload of reply.observations.slice(0, 32)) {
     const normalized = typeof adapter.passiveObserver.normalizeObservation === "function"
-      ? adapter.passiveObserver.normalizeObservation(rawPayload, tabUrl)
+      ? adapter.passiveObserver.normalizeObservation(rawPayload, expectedPageUrl)
       : rawPayload;
-    if (normalized && sniffer.recordObservation(tabId, adapter.id, normalized, { documentId, url: tabUrl })) {
+    if (normalized && sniffer.recordObservation(tabId, adapter.id, normalized, {
+      documentId: documentId ?? routeAfterSend.documentId ?? null,
+      url: expectedPageUrl
+    })) {
       recorded += 1;
     }
   }
@@ -268,7 +298,9 @@ export async function syncPreviewHeaderRules() {
   const extId = chrome?.runtime?.id;
   if (typeof extId !== "string" || !extId) return;
   try {
-    const rules = collectPreviewHeaderRules().slice(0, MAX_PREVIEW_HEADER_RULES);
+    const rules = collectPreviewHeaderRules()
+      .filter((rule) => Boolean(sanitizePreviewUrlFilter(rule.urlFilter)))
+      .slice(0, MAX_PREVIEW_HEADER_RULES);
     const addRules = rules.map((rule, idx) => ({
       id: PREVIEW_HEADER_RULE_ID_START + idx,
       priority: 1,
@@ -770,12 +802,17 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     return true;
   }
   if (message?.type === "bridge_reconnect" && Object.keys(message).length === 1) {
-    const attempt = isPortOpen() ? Promise.resolve() : open();
-    void Promise.resolve(attempt).then(() => {
+    void (async () => {
+      if (connection?.closing) {
+        await connection.closing.catch(() => {});
+      }
+      if (!isPortOpen()) {
+        await open();
+      }
       const connected = isBridgeConnected();
       const connecting = isPortOpen() && !connected;
       respond({ ok: true, connected, connecting });
-    });
+    })();
     return true;
   }
   if (message?.type === "bridge_rpc" && message.action && typeof message.action === "object") {

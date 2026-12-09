@@ -862,6 +862,15 @@ button:disabled { opacity: 0.55; cursor: default; }
   .media-list.is-grid { grid-template-columns: repeat(auto-fill, minmax(108px, 1fr)); }
 }
 
+body.is-sidepanel {
+  width: 100%;
+  min-height: 100vh;
+}
+body.is-sidepanel .media-list {
+  max-height: none;
+  flex: 1;
+}
+
 @media (min-height: 640px) {
   body { min-height: 100vh; }
   .media-list { max-height: none; flex: 1; }

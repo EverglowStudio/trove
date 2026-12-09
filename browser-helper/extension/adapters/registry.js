@@ -77,15 +77,46 @@ function sanitizePreviewReferer(raw) {
   return canonical;
 }
 
+const ASCII_PRINTABLE_NO_WS = /^[\x21-\x7e]+$/;
+const VALID_PREVIEW_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/i;
+
+/**
+ * Strictly validate a declarativeNetRequest `urlFilter` for extension-only
+ * preview Referer rules:
+ * - Strictly ASCII printable (`[\x21-\x7e]+`, <= 256 chars, no spaces/controls/non-ASCII)
+ * - Strictly anchored to an explicit non-wildcard FQDN host via either:
+ *   `||<host>/...`, `||<host>^...`, `||<host>:<port>/...`, or `https://<host>(:<port>)?/...`
+ *   (never unanchored, path-only, plaintext `http://`, IP literal, or `*` host).
+ */
+export function sanitizePreviewUrlFilter(raw) {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_PREVIEW_URL_FILTER_CHARS) {
+    return null;
+  }
+  if (!ASCII_PRINTABLE_NO_WS.test(raw)) return null;
+
+  let match = null;
+  if (raw.startsWith("||")) {
+    match = raw.match(/^\|\|([^/:^?*@#]+)(?::(\d{1,5}))?([/^].*)$/);
+  } else if (raw.startsWith("https://")) {
+    match = raw.match(/^https:\/\/([^/:^?*@#]+)(?::(\d{1,5}))?(\/.*)$/);
+  } else {
+    return null;
+  }
+  if (!match) return null;
+  const [, host, portStr] = match;
+  if (!host || host.length > 253 || !VALID_PREVIEW_HOST_RE.test(host)) return null;
+  if (portStr !== undefined) {
+    const port = Number(portStr);
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65535) return null;
+  }
+  return raw;
+}
+
 function sanitizePreviewHeaderRule(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   if (typeof raw.id !== "string" || !ADAPTER_ID.test(raw.id)) return null;
-  if (typeof raw.urlFilter !== "string"
-      || raw.urlFilter.length === 0
-      || raw.urlFilter.length > MAX_PREVIEW_URL_FILTER_CHARS
-      || /[\s\u0000-\u001f\u007f-\u009f]/.test(raw.urlFilter)) {
-    return null;
-  }
+  const urlFilter = sanitizePreviewUrlFilter(raw.urlFilter);
+  if (!urlFilter) return null;
   if (!Array.isArray(raw.resourceTypes) || raw.resourceTypes.length === 0) return null;
   const resourceTypes = [];
   const seenTypes = new Set();
@@ -100,7 +131,7 @@ function sanitizePreviewHeaderRule(raw) {
   if (!referer) return null;
   return Object.freeze({
     id: raw.id,
-    urlFilter: raw.urlFilter,
+    urlFilter,
     resourceTypes: Object.freeze(resourceTypes),
     referer
   });

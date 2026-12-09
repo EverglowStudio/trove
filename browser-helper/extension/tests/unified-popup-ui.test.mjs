@@ -80,9 +80,11 @@ async function createDomFromPopupHtml() {
   }
   if (elements.has("author-sub-window")) elements.get("author-sub-window").value = "current_month";
   if (elements.has("author-sub-tag-mode")) elements.get("author-sub-tag-mode").value = "all";
+  const body = new FakeElement("body");
   return {
     elements,
     doc: {
+      body,
       getElementById(id) { return elements.get(id) ?? null; },
       createElement(tag) { return new FakeElement(tag); }
     }
@@ -169,7 +171,7 @@ test("manifest declares sidePanel with popup.html, declarativeNetRequestWithHost
   const manifest = JSON.parse(await readFile(new URL("../manifest.json", import.meta.url), "utf8"));
   assert.ok(manifest.permissions.includes("sidePanel"));
   assert.ok(manifest.permissions.includes("declarativeNetRequestWithHostAccess"));
-  assert.deepEqual(manifest.side_panel, { default_path: "popup.html" });
+  assert.deepEqual(manifest.side_panel, { default_path: "popup.html?view=sidepanel" });
   assert.equal(manifest.options_page, undefined);
   assert.equal(manifest.options_ui, undefined);
 
@@ -594,7 +596,7 @@ test("SidePanel re-verifies active tab/document before submit, handles unconfirm
   const controller = initUnifiedUi({
     doc,
     api: fakeApi,
-    win: { location: { search: "?sidepanel=1" }, innerWidth: 480, addEventListener() {} }
+    win: { location: { search: "?view=sidepanel" }, innerWidth: 480, addEventListener() {} }
   });
   await controller.ready;
 
@@ -1067,12 +1069,18 @@ test("On-demand deepSearch never auto-runs, inline HLS probe populates variants/
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(hlsProbeCalls, 1);
   const hlsItem = controller.getState().currentItems[hlsIdx];
-  assert.equal(hlsItem.qualities.length, 2);
-  assert.equal(hlsItem.selected_quality_id, "hls-v2");
+  assert.equal(hlsItem.qualities.length, 3);
+  assert.equal(hlsItem.selected_quality_id, "hls-master");
+  assert.equal(hlsItem.url, "https://cdn.media.example/video/master.m3u8");
   assert.equal(hlsItem.segmentCount, 8);
   assert.equal(hlsItem.estimatedSizeBytes, Math.round((40 * 5_000_000) / 8));
   const hlsPills = listEl.findAll((el) => el.tagName === "BUTTON" && el.className.includes("quality-pill") && el.dataset.itemId === hlsItem.id);
-  assert.equal(hlsPills.length, 2);
+  assert.equal(hlsPills.length, 3);
+  assert.equal(hlsPills[0].textContent, "自动 (主清单)");
+  // Clicking an explicit child variant pill opts into that child playlist URL.
+  await hlsPills[2].emit("click", { stopPropagation() {} });
+  assert.equal(hlsItem.selected_quality_id, "hls-v2");
+  assert.equal(hlsItem.url, "https://cdn.media.example/video/1080p.m3u8");
 });
 
 test("Relay paid safety: incomplete preview disables Confirm (#6), uncertain dispatch reconciles and updates quote (#8,#9), confirmed quote resumes directly at Dispatch (#10), popup reopen recovers via list (#11), need_confirm requotes same operation_id (#12), accepted stays inspectable & requires publication proof (#13,#14)", async (t) => {
@@ -2159,9 +2167,13 @@ test("Cat Catch media experience: generic HLS selection & auto-probe cap (<= 6),
   assert.equal(checkboxes.length, 9);
   assert.ok(checkboxes.every((cb) => cb.disabled === false));
   assert.equal(controller.getState().selectedIds.length, 9);
-  // 3) MSE activeVideos enriched sniffed HLS stream with posterUrl!
+  // 3) Ambiguous multi-video page MUST NOT spray activeVideos[0] onto arbitrary HLS items,
+  //    AND HLS auto-probe preserves master URL while recording playlist's true durationMs (30s)!
   const firstHls = controller.getState().currentItems.find((i) => i.id === "hls-1");
-  assert.equal(firstHls.posterUrl, "https://cdn.video.example/mse-poster.jpg");
+  assert.equal(firstHls.posterUrl, undefined);
+  assert.equal(firstHls.url, "https://cdn.video.example/stream-1/master.m3u8");
+  assert.equal(firstHls.selected_quality_id, "hls-master");
+  assert.equal(firstHls.durationMs, 30_000);
   // 4) Sprite thumbnail rendered with CSS background-image & negative background-position!
   const spriteFrame = listEl.findAll((el) => el.className === "media-sprite-frame")[0];
   assert.ok(spriteFrame);
@@ -2187,11 +2199,77 @@ test("Cat Catch media experience: generic HLS selection & auto-probe cap (<= 6),
   assert.ok(directBadgesText.includes("1920×1080"));
   assert.ok(directBadgesText.includes("~9.5 MB"));
 
-  // 6) Expanding HLS video renders poster preview `<img>`!
-  const hlsIdx = controller.getState().currentItems.findIndex((i) => i.id === "hls-1");
-  await elements.get("capture-items-list").findAll((el) => el.className === "expand-btn")[hlsIdx].emit("click");
-  const hlsCard = elements.get("capture-items-list").children[hlsIdx];
-  const hlsPosterImg = hlsCard.findAll((el) => el.tagName === "IMG" && el.className === "inline-preview")[0];
+  // 6) Unambiguous 1-to-1 MSE page attaches activeVideos poster & dimensions WITHOUT overriding HLS playlist duration!
+  const domMse = await createDomFromPopupHtml();
+  const mseApi = {
+    tabs: { async query() { return [{ id: 78, windowId: 3, url: "https://video.example/watch/single", title: "Single MSE" }]; } },
+    scripting: {
+      async executeScript({ func }) {
+        if (func.name === "extractGenericPageSnapshot") {
+          return [{
+            documentId: "doc-mse-single",
+            result: {
+              url: "https://video.example/watch/single",
+              title: "Single MSE",
+              user_agent: "TroveUA/1",
+              page_metadata: { title: "Single MSE" },
+              activeVideos: [
+                { posterUrl: "https://cdn.video.example/mse-poster.jpg", width: 1920, height: 1080, durationMs: 90_000, playing: true }
+              ],
+              items: []
+            }
+          }];
+        }
+        return [{ documentId: "doc-mse-single", result: "https://video.example/watch/single" }];
+      }
+    },
+    runtime: {
+      async sendMessage(msg) {
+        if (msg.type === "bridge_snapshot") return { connected: true, state, prefs: { minImageDimension: 200 } };
+        if (msg.type === "tab_sniff_state") {
+          return {
+            media: [{
+              id: "hls-single",
+              url: "https://cdn.video.example/single/master.m3u8",
+              displayName: "master.m3u8",
+              kind: "video",
+              mimeType: "application/vnd.apple.mpegurl",
+              sourceKind: "hls_manifest"
+            }],
+            observations: []
+          };
+        }
+        if (msg.type === "probe_hls_playlist") {
+          return {
+            ok: true,
+            playlist: {
+              type: "master",
+              variants: [{ id: "v1080", label: "1080p", url: "https://cdn.video.example/single/1080p.m3u8", width: 1920, height: 1080, bitrate_bps: 4_000_000 }],
+              totalDurationSec: 30,
+              durationMs: 30_000,
+              segmentCount: 5,
+              bandwidthBps: 4_000_000,
+              estimatedSizeBytes: 15_000_000
+            }
+          };
+        }
+        if (msg.type === "bridge_rpc" && msg.action.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+        return {};
+      }
+    }
+  };
+  const cMse = initUnifiedUi({ doc: domMse.doc, api: mseApi, win: { location: { search: "" } } });
+  await cMse.ready;
+  await new Promise((r) => setTimeout(r, 15));
+  const singleHls = cMse.getState().currentItems[0];
+  assert.equal(singleHls.posterUrl, "https://cdn.video.example/mse-poster.jpg");
+  assert.equal(singleHls.width, 1920);
+  assert.equal(singleHls.height, 1080);
+  // Playlist's authoritative 30s duration wins over playing element's 90s!
+  assert.equal(singleHls.durationMs, 30_000);
+  // Expanding HLS video renders poster preview `<img>`!
+  await domMse.elements.get("capture-items-list").findAll((el) => el.className === "expand-btn")[0].emit("click");
+  const hlsPosterImg = domMse.elements.get("capture-items-list").children[0].findAll((el) => el.tagName === "IMG" && el.className === "inline-preview")[0];
   assert.ok(hlsPosterImg);
   assert.equal(hlsPosterImg.src, "https://cdn.video.example/mse-poster.jpg");
 
@@ -2403,4 +2481,119 @@ test("hardening regressions: sprite takes precedence over uncropped image URL, d
   assert.ok(subRpc);
   assert.equal(subRpc.canonical_creator_id, "verified_creator");
   assert.notEqual(subRpc.canonical_creator_id, "Verified Display Name");
+});
+
+test("580px action popup is NOT misclassified as sidepanel, ?view=sidepanel is detected accurately, and HLS master auto-probe avoids child-playlist duplicate collisions", async (t) => {
+  t.after(() => resetSiteAdapters());
+  resetSiteAdapters();
+
+  const state = sampleBridgeState();
+  const submitted = [];
+
+  const makeApi = () => ({
+    tabs: { async query() { return [{ id: 90, windowId: 8, url: "https://video.example/dual-hls", title: "Dual HLS" }]; } },
+    sidePanel: { open: () => Promise.resolve() },
+    scripting: {
+      async executeScript({ func }) {
+        if (func.name === "extractGenericPageSnapshot") {
+          return [{ documentId: "doc-dual", result: { url: "https://video.example/dual-hls", title: "Dual HLS", items: [], page_metadata: {} } }];
+        }
+        return [{ documentId: "doc-dual", result: "https://video.example/dual-hls" }];
+      }
+    },
+    runtime: {
+      async sendMessage(msg) {
+        if (msg.type === "bridge_snapshot") {
+          return { connected: true, state, prefs: { minImageDimension: 200, autoCollapseOnSubmit: true } };
+        }
+        if (msg.type === "tab_sniff_state") {
+          return {
+            media: [
+              { id: "net-master", url: "https://cdn.video.example/master.m3u8", displayName: "master.m3u8", kind: "video", sourceKind: "hls_manifest" },
+              { id: "net-1080", url: "https://cdn.video.example/1080p.m3u8", displayName: "1080p.m3u8", kind: "video", sourceKind: "hls_manifest" }
+            ],
+            observations: []
+          };
+        }
+        if (msg.type === "probe_hls_playlist") {
+          if (msg.url.endsWith("master.m3u8")) {
+            return {
+              ok: true,
+              playlist: {
+                type: "master",
+                variants: [
+                  { id: "v1080", label: "1080p", url: "https://cdn.video.example/1080p.m3u8", width: 1920, height: 1080, bitrate_bps: 5_000_000 }
+                ],
+                totalDurationSec: 20,
+                durationMs: 20_000,
+                segmentCount: 4,
+                bandwidthBps: 5_000_000,
+                estimatedSizeBytes: 12_500_000
+              }
+            };
+          }
+          return {
+            ok: true,
+            playlist: {
+              type: "media",
+              variants: [],
+              totalDurationSec: 20,
+              durationMs: 20_000,
+              segmentCount: 4,
+              bandwidthBps: 5_000_000,
+              estimatedSizeBytes: 12_500_000
+            }
+          };
+        }
+        if (msg.type === "bridge_rpc") {
+          if (msg.action.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+          if (msg.action.kind === "submit_capture") {
+            submitted.push(msg.action.capture);
+            return { result: { type: "capture_submitted", target_node_id: msg.action.target_node_id, command_id: "cmd-dual", capture_id: msg.action.capture.capture_id } };
+          }
+        }
+        return {};
+      }
+    }
+  });
+
+  // 1) Action popup at width 580px (no ?view=sidepanel) -> closes on pin AND auto-collapse, AND submits both master + child without URL collision!
+  let popupClosedCount = 0;
+  const domPopup = await createDomFromPopupHtml();
+  const cPopup = initUnifiedUi({
+    doc: domPopup.doc,
+    api: makeApi(),
+    win: { location: { search: "" }, innerWidth: 580, close() { popupClosedCount += 1; } }
+  });
+  await cPopup.ready;
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(domPopup.doc.body.classList.contains("is-sidepanel"), false);
+  assert.equal(domPopup.elements.get("ui-pin-sidepanel").hidden, false);
+  await domPopup.elements.get("ui-pin-sidepanel").emit("click");
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(popupClosedCount, 1, "580px action popup must close after pinning to side panel");
+
+  // Auto-probe kept master.m3u8 distinct from sniffed 1080p.m3u8 -> submit succeeds with 2 unique URLs & auto-collapses!
+  await domPopup.elements.get("ui-import-selected").emit("click");
+  assert.equal(submitted.length, 1);
+  assert.deepEqual(
+    submitted[0].media.map((m) => m.url),
+    ["https://cdn.video.example/master.m3u8", "https://cdn.video.example/1080p.m3u8"]
+  );
+  assert.equal(popupClosedCount, 2, "580px action popup must honor autoCollapseOnSubmit");
+
+  // 2) SidePanel (?view=sidepanel) -> sets body.is-sidepanel, hides pin button, and never closes on autoCollapseOnSubmit!
+  let sidePanelClosed = false;
+  const domSide = await createDomFromPopupHtml();
+  const cSide = initUnifiedUi({
+    doc: domSide.doc,
+    api: makeApi(),
+    win: { location: { search: "?view=sidepanel" }, innerWidth: 360, close() { sidePanelClosed = true; } }
+  });
+  await cSide.ready;
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(domSide.doc.body.classList.contains("is-sidepanel"), true);
+  assert.equal(domSide.elements.get("ui-pin-sidepanel").hidden, true);
+  await domSide.elements.get("ui-import-selected").emit("click");
+  assert.equal(sidePanelClosed, false, "SidePanel must never close itself on submit");
 });

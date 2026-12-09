@@ -4,11 +4,13 @@ import { extractPageMetadataFromDocument, extractGenericPageSnapshot } from "../
 import { collectDeepSearchSources } from "../page-capture.js";
 import {
   desensitizeUrl,
+  normalizePageUrl,
   sanitizePassiveObservation,
   classifyMediaFromHeaders,
   deduplicateMediaItems,
   updateTabBadge,
   MediaSniffer,
+  SNIFFER_SESSION_KEY,
   parseHlsPlaylist,
   isAllowedHlsProbeUrl,
   extractDeepSearchCandidates,
@@ -606,4 +608,124 @@ test("MediaSniffer install is idempotent across permission grants, handles SPA U
   assert.equal(restoredObs.length, 1);
   assert.equal(restoredObs[0].snapshot.work_id, "w-2");
   assert.ok(rebootedBadges.some((b) => b.tabId === 44 && b.text === "2"));
+});
+
+test("MediaSniffer preserves #fragment for hash-routed SPAs and reconciles early wake-up events with session hydration", async () => {
+  assert.equal(normalizePageUrl("https://spa.example/#/work/A"), "https://spa.example/#/work/A");
+  assert.notEqual(
+    normalizePageUrl("https://spa.example/#/work/A"),
+    normalizePageUrl("https://spa.example/#/work/B")
+  );
+
+  // Part 1: Hash-routed SPA navigation (#/work/A -> #/work/B) prunes old route & fires onSpaUrlChange!
+  const spaNavEvents = [];
+  const hashListeners = {};
+  const hashSniffer = new MediaSniffer({
+    action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+    tabs: {
+      onRemoved: { addListener: (fn) => { hashListeners.removed = fn; } },
+      onUpdated: { addListener: (fn) => { hashListeners.updated = fn; } }
+    }
+  }, {
+    onSpaUrlChange: (tabId, nextUrl) => spaNavEvents.push({ tabId, nextUrl })
+  });
+  hashSniffer.install();
+  hashSniffer.recordObservation(11, "spa-site", {
+    work_id: "hash-A",
+    assets: [{ asset_id: "a1", url: "https://cdn.spa.example/a1.jpg", kind: "image" }]
+  }, { url: "https://spa.example/#/work/A", documentId: "doc-hash-1" });
+  assert.equal(hashSniffer.getObservations(11, { url: "https://spa.example/#/work/A" }).length, 1);
+  assert.equal(hashSniffer.getObservations(11, { url: "https://spa.example/#/work/B" }).length, 0);
+
+  hashListeners.updated(11, { url: "https://spa.example/#/work/B" }, { url: "https://spa.example/#/work/B" });
+  assert.deepEqual(spaNavEvents, [{ tabId: 11, nextUrl: "https://spa.example/#/work/B" }]);
+  assert.equal(hashSniffer.getObservations(11).length, 0);
+  assert.equal(hashSniffer.getTabRouteState(11).url, "https://spa.example/#/work/B");
+  assert.equal(hashSniffer.getTabRouteState(11).documentId, "doc-hash-1");
+
+  // Part 2: Reconcile delayed storage.session hydration with early wake-up events!
+  let resolveGet;
+  const persistedState = {
+    version: 1,
+    tabs: [
+      {
+        tabId: 1, // Will be removed BEFORE hydration finishes -> must NOT resurrect!
+        doc: { url: "https://gallery.example/closed", documentId: "doc-closed" },
+        touchedAt: 100,
+        media: [{ id: "m-closed", url: "https://cdn.gallery.example/closed.mp4", kind: "video", sourceKind: "direct_file", pageUrl: "https://gallery.example/closed", documentId: "doc-closed" }],
+        observations: []
+      },
+      {
+        tabId: 2, // Will navigate BEFORE hydration finishes -> must NOT overwrite new page!
+        doc: { url: "https://gallery.example/old", documentId: "doc-old" },
+        touchedAt: 100,
+        media: [{ id: "m-old", url: "https://cdn.gallery.example/old.mp4", kind: "video", sourceKind: "direct_file", pageUrl: "https://gallery.example/old", documentId: "doc-old" }],
+        observations: []
+      },
+      {
+        tabId: 3, // Same document receives a new subresource BEFORE hydration resolves -> MUST MERGE!
+        doc: { url: "https://gallery.example/same", documentId: "doc-same" },
+        touchedAt: 100,
+        media: [{ id: "m-prev", url: "https://cdn.gallery.example/prev.mp4", kind: "video", sourceKind: "direct_file", pageUrl: "https://gallery.example/same", documentId: "doc-same" }],
+        observations: [{
+          adapterId: "gallery-demo",
+          snapshot: { work_id: "w-prev", assets: [{ asset_id: "p0", url: "https://cdn.gallery.example/p0.jpg", kind: "image" }] },
+          byteSize: 120,
+          documentId: "doc-same",
+          pageUrl: "https://gallery.example/same",
+          observedAtMs: 100
+        }]
+      }
+    ]
+  };
+  const sessionStore = { [SNIFFER_SESSION_KEY]: persistedState };
+  const wakeListeners = {};
+  let sessionWrites = 0;
+  const wakeSniffer = new MediaSniffer({
+    action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+    storage: {
+      session: {
+        get: () => new Promise((resolve) => { resolveGet = resolve; }),
+        set: async (obj) => { sessionWrites += 1; Object.assign(sessionStore, obj); }
+      }
+    },
+    webRequest: { onHeadersReceived: { addListener: (fn) => { wakeListeners.headers = fn; } } },
+    tabs: {
+      onRemoved: { addListener: (fn) => { wakeListeners.removed = fn; } },
+      onUpdated: { addListener: (fn) => { wakeListeners.updated = fn; } }
+    }
+  }, { persistDebounceMs: 0 });
+  wakeSniffer.install();
+  const hydratePromise = wakeSniffer.hydrate();
+
+  // Events occur BEFORE chrome.storage.session.get resolves!
+  wakeListeners.removed(1);
+  wakeListeners.updated(2, { status: "loading", url: "https://gallery.example/new" }, { url: "https://gallery.example/new" });
+  wakeListeners.headers({
+    tabId: 3,
+    statusCode: 200,
+    documentId: "doc-same",
+    url: "https://cdn.gallery.example/newly-arrived.mp4",
+    type: "media",
+    responseHeaders: [{ name: "content-type", value: "video/mp4" }]
+  });
+  // Pre-hydration events must NOT clobber session storage before hydration finishes!
+  assert.equal(sessionWrites, 0);
+
+  resolveGet({ [SNIFFER_SESSION_KEY]: persistedState });
+  await hydratePromise;
+
+  // Tab 1 (closed) was NOT resurrected.
+  assert.equal(wakeSniffer.getMedia(1).length, 0);
+  // Tab 2 (navigated) was NOT overwritten with old media.
+  assert.equal(wakeSniffer.getMedia(2).length, 0);
+  assert.equal(wakeSniffer.getTabRouteState(2).url, "https://gallery.example/new");
+  // Tab 3 (same document) MERGED persisted prev.mp4 + newly-arrived.mp4 AND restored observation + pageUrl!
+  const mergedTab3Media = wakeSniffer.getMedia(3, 0, { url: "https://gallery.example/same", documentId: "doc-same" });
+  assert.deepEqual(
+    mergedTab3Media.map((m) => m.url).sort(),
+    ["https://cdn.gallery.example/newly-arrived.mp4", "https://cdn.gallery.example/prev.mp4"]
+  );
+  assert.equal(wakeSniffer.getObservations(3, { url: "https://gallery.example/same", documentId: "doc-same" }).length, 1);
+  assert.ok(sessionWrites >= 1, "merged state persists once hydration finishes");
 });

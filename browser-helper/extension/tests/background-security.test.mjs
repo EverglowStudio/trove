@@ -705,3 +705,159 @@ test("background installs extension-only declarative Referer preview rules, gate
   assert.equal(prefsRes.reply.viewModeBySite["site-139.example"], "list");
   assert.equal(prefsRes.reply.viewModeBySite["site-0.example"], undefined);
 });
+
+test("background discards stale query_passive_observation replies after navigation and awaits connection.closing before bridge_reconnect", async (t) => {
+  const prevChrome = globalThis.chrome;
+  const listeners = {
+    onInstalled: [],
+    onStartup: [],
+    onAlarm: [],
+    onMessage: [],
+    onMessageExternal: [],
+    tabsUpdated: [],
+    portMessage: [],
+    portDisconnect: []
+  };
+  let connectCount = 0;
+  let resolveSlowTabReply = null;
+  let resolveSlowPermission = null;
+  let permissionStarted = null;
+  const permissionPromise = new Promise((r) => { permissionStarted = r; });
+  let liveTabUrl = "https://gallery.example/#/work/A";
+  const storage = { nativeBrowserId: "01941234-5678-7abc-8def-0123456789ab" };
+  const extId = "c".repeat(32);
+
+  registerSiteAdapter({
+    id: "gallery-stale-spa",
+    provider: "trove.gallery-stale-spa",
+    matchesUrl: (u) => u.hostname === "gallery.example",
+    passiveObserver: {
+      id: "gallery-stale-obs",
+      matches: ["https://gallery.example/*"],
+      messageType: "gallery_stale_v1"
+    }
+  });
+
+  globalThis.chrome = {
+    runtime: {
+      id: extId,
+      getManifest: () => ({ manifest_version: 3, name: "Trove", version: "0.6.19" }),
+      getURL: (p) => `chrome-extension://${extId}/${p}`,
+      reload: () => {},
+      connectNative: () => {
+        connectCount += 1;
+        return {
+          onMessage: { addListener: (fn) => listeners.portMessage.push(fn) },
+          onDisconnect: { addListener: (fn) => listeners.portDisconnect.push(fn) },
+          postMessage: () => {},
+          disconnect: () => {}
+        };
+      },
+      onInstalled: { addListener: (fn) => listeners.onInstalled.push(fn) },
+      onStartup: { addListener: (fn) => listeners.onStartup.push(fn) },
+      onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
+      onMessageExternal: { addListener: (fn) => listeners.onMessageExternal.push(fn) },
+      sendMessage: () => Promise.resolve()
+    },
+    management: { getSelf: async () => ({ id: extId, installType: "development" }) },
+    permissions: {
+      contains: () => {
+        permissionStarted?.();
+        return new Promise((resolve) => { resolveSlowPermission = resolve; });
+      }
+    },
+    scripting: { async executeScript() { return []; } },
+    tabs: {
+      onUpdated: { addListener: (fn) => listeners.tabsUpdated.push(fn) },
+      onRemoved: { addListener: () => {} },
+      get: async (id) => ({ id, url: liveTabUrl }),
+      sendMessage: async (_tabId, msg) => {
+        if (msg?.type === "query_passive_observation" && msg.url.endsWith("#/work/A")) {
+          return await new Promise((resolve) => { resolveSlowTabReply = resolve; });
+        }
+        return { ok: true, messageType: "gallery_stale_v1", observations: [] };
+      }
+    },
+    storage: {
+      local: {
+        setAccessLevel: async () => {},
+        get: async (k) => ({ [k]: storage[k] }),
+        set: async (obj) => { Object.assign(storage, obj); }
+      },
+      session: {
+        get: async () => ({}),
+        set: async () => {}
+      }
+    },
+    alarms: {
+      create: async () => {},
+      onAlarm: { addListener: (fn) => listeners.onAlarm.push(fn) }
+    },
+    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} }
+  };
+  t.after(() => {
+    globalThis.chrome = prevChrome;
+    resetSiteAdapters();
+  });
+
+  await import(`../background.js?sec=${++seq}`);
+  await new Promise((r) => setTimeout(r, 15));
+
+  const popupSender = { id: extId, url: `chrome-extension://${extId}/popup.html` };
+  const dispatchMessage = (msg) => new Promise((resolve) => {
+    listeners.onMessage[0](msg, popupSender, resolve);
+  });
+
+  // 1) Stale query_passive_observation reply for #/work/A MUST be discarded after navigating to #/work/B!
+  const slowQueryPromise = dispatchMessage({
+    type: "query_tab_observations",
+    tabId: 33,
+    url: "https://gallery.example/#/work/A"
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(resolveSlowTabReply);
+
+  // User navigates to #/work/B while query for #/work/A is still in flight!
+  liveTabUrl = "https://gallery.example/#/work/B";
+  listeners.tabsUpdated[0](33, { url: liveTabUrl }, { url: liveTabUrl });
+
+  // Now the superseded reply for #/work/A arrives!
+  resolveSlowTabReply({
+    ok: true,
+    messageType: "gallery_stale_v1",
+    observations: [{
+      work_id: "stale-work-A",
+      assets: [{ asset_id: "a1", url: "https://cdn.gallery.example/stale-a.jpg", kind: "image" }]
+    }]
+  });
+  const queryReply = await slowQueryPromise;
+  assert.equal(queryReply.recorded, 0);
+  const sniffState = await dispatchMessage({ type: "tab_sniff_state", tabId: 33 });
+  assert.equal(sniffState.observations.length, 0);
+
+  // 2) bridge_reconnect awaits in-flight connection.closing drain and immediately opens a fresh native port!
+  assert.equal(connectCount, 1);
+  // Start an in-flight native operation so teardown(current) stays in `current.closing` until permission resolves.
+  listeners.portMessage[0]({
+    version: 1,
+    type: "capture",
+    request_id: "00000000-0000-4000-8000-000000000099",
+    page_url: "https://gallery.example/#/work/B",
+    expires_at_ms: Date.now() + 30_000,
+    tab_id: 33,
+    include_session: false
+  });
+  await permissionPromise;
+  // Trigger port disconnect while session is draining -> `connection.closing` is now pending!
+  listeners.portDisconnect[0]();
+
+  // Issue bridge_reconnect while closing is still in flight -> must await drain and immediately open port #2!
+  const reconnectPromise = dispatchMessage({ type: "bridge_reconnect" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(connectCount, 1, "must wait for closing drain before opening replacement port");
+  resolveSlowPermission(false);
+  const reconnectReply = await reconnectPromise;
+  assert.equal(reconnectReply.ok, true);
+  assert.equal(connectCount, 2, "must immediately open a fresh native port after closing finishes");
+  assert.equal(reconnectReply.connecting, true);
+});

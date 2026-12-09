@@ -323,10 +323,14 @@ export function initUnifiedUi({
 
   const isSidePanelContext = () => {
     try {
-      return Boolean(win?.location?.search?.includes("sidepanel=1")
-        || (win?.innerWidth && win.innerWidth > 440));
+      return new URLSearchParams(win?.location?.search ?? "").get("view") === "sidepanel";
     } catch { return false; }
   };
+
+  const inSidePanel = isSidePanelContext();
+  doc?.body?.classList?.toggle?.("is-sidepanel", inSidePanel);
+  const pinBtn = el("ui-pin-sidepanel");
+  if (pinBtn && inSidePanel) pinBtn.hidden = true;
 
   function setActiveTab(name) {
     activeTabName = name;
@@ -725,11 +729,25 @@ export function initUnifiedUi({
           error: null
         });
         if (!isAdapterBacked && Array.isArray(playlist.variants) && playlist.variants.length > 0) {
-          item.qualities = playlist.variants;
+          const masterUrl = item._baseSnapshot?.url ?? item.url;
+          const bestVariant = selectDefaultQuality(playlist.variants);
+          const masterOption = {
+            id: "hls-master",
+            label: "自动 (主清单)",
+            url: masterUrl,
+            kind: "video",
+            format: "application/vnd.apple.mpegurl",
+            is_original: true
+          };
+          if (bestVariant?.width) masterOption.width = bestVariant.width;
+          if (bestVariant?.height) masterOption.height = bestVariant.height;
+          if (bestVariant?.bitrate_bps) masterOption.bitrate_bps = bestVariant.bitrate_bps;
+          item.qualities = [masterOption, ...playlist.variants];
           item._hlsInjectedQualities = true;
-          applyQualitySelection(item, item.selected_quality_id ?? item.selectedQualityId ?? null);
+          const requestedQualityId = item.selected_quality_id ?? item.selectedQualityId ?? "hls-master";
+          applyQualitySelection(item, requestedQualityId);
         }
-        if (playlist.durationMs && !item.durationMs) item.durationMs = playlist.durationMs;
+        if (playlist.durationMs) item.durationMs = playlist.durationMs;
         if (playlist.segmentCount) item.segmentCount = playlist.segmentCount;
         if (playlist.bandwidthBps && !item.bitrateBps) item.bitrateBps = playlist.bandwidthBps;
         if (playlist.estimatedSizeBytes && !item.sizeBytes) {
@@ -2852,27 +2870,38 @@ export function initUnifiedUi({
 
   function enrichGenericMediaWithActiveVideos(items, activeVideos) {
     if (!Array.isArray(activeVideos) || !activeVideos.length) return items;
-    const playingVideos = activeVideos.filter((v) => v?.playing);
-    const primaryVideo = playingVideos.length === 1
-      ? playingVideos[0]
-      : (activeVideos.length === 1 ? activeVideos[0] : playingVideos[0] ?? null);
-    if (!primaryVideo) return items;
-    const videoCount = items.filter((item) => item.kind === "video").length;
+    const videoItems = items.filter((item) => item.kind === "video");
+    if (!videoItems.length) return items;
+    const isExactSinglePair = videoItems.length === 1 && activeVideos.length === 1;
+
     return items.map((item) => {
       if (item.kind !== "video") return item;
-      const copy = { ...item };
-      if (!copy.posterUrl && !copy.thumbnailUrl && !copy.thumbnailSprite && primaryVideo.posterUrl) {
-        copy.posterUrl = primaryVideo.posterUrl;
+      let matched = null;
+      if (item.posterUrl) {
+        const posterMatches = activeVideos.filter((v) => v?.posterUrl && v.posterUrl === item.posterUrl);
+        if (posterMatches.length === 1) matched = posterMatches[0];
       }
-      const canAttachPlaybackDims = isHlsItem(copy) || videoCount === 1;
-      if (canAttachPlaybackDims) {
-        if (!copy.width && !copy.height && primaryVideo.width && primaryVideo.height) {
-          copy.width = primaryVideo.width;
-          copy.height = primaryVideo.height;
-        }
-        if (!copy.durationMs && primaryVideo.durationMs) {
-          copy.durationMs = primaryVideo.durationMs;
-        }
+      if (!matched && item.url) {
+        const urlMatches = activeVideos.filter((v) => v?.srcUrl && v.srcUrl === item.url);
+        if (urlMatches.length === 1) matched = urlMatches[0];
+      }
+      if (!matched && isExactSinglePair) {
+        matched = activeVideos[0];
+      }
+      if (!matched) return item;
+
+      const copy = { ...item };
+      if (!copy.posterUrl && !copy.thumbnailUrl && !copy.thumbnailSprite && matched.posterUrl) {
+        copy.posterUrl = matched.posterUrl;
+      }
+      if (!copy.width && !copy.height && matched.width && matched.height) {
+        copy.width = matched.width;
+        copy.height = matched.height;
+      }
+      // Never pre-populate HLS durationMs from an arbitrary playing <video>;
+      // HLS playlist probing provides the stream's authoritative duration.
+      if (!isHlsItem(copy) && !copy.durationMs && matched.durationMs) {
+        copy.durationMs = matched.durationMs;
       }
       return copy;
     });

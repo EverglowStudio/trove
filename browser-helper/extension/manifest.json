@@ -10,7 +10,7 @@
   "optional_host_permissions": ["http://*/*", "https://*/*"],
   "host_permissions": ["http://127.0.0.1:19281/*"],
   "background": { "service_worker": "background.js", "type": "module" },
-  "side_panel": { "default_path": "popup.html" },
+  "side_panel": { "default_path": "popup.html?view=sidepanel" },
   "action": {
     "default_title": "Trove browser connection",
     "default_popup": "popup.html"

@@ -312,10 +312,19 @@ export function updateTabBadge(api, tabId, count, tone = "media") {
   } catch { /* Ignore closed tab badge races. */ }
 }
 
-function normalizeDocUrl(rawUrl) {
-  if (typeof rawUrl !== "string") return null;
+/**
+ * Normalize a page/document URL for tab and SPA route identity while preserving
+ * `#fragment` (e.g. `#/work/A` vs `#/work/B`). Network media/resource URLs keep
+ * using fragment-free `networkUrl()`.
+ */
+export function normalizePageUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return null;
   try {
-    return networkUrl(rawUrl).href;
+    const parsed = new URL(rawUrl.trim());
+    if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password) {
+      return null;
+    }
+    return parsed.href;
   } catch {
     return null;
   }
@@ -330,12 +339,16 @@ export class MediaSniffer {
   #observations = new Map();
   #tabDocs = new Map();
   #tabTouchedAt = new Map();
+  #tabRouteGen = new Map();
+  #removedBeforeHydration = new Set();
+  #navigatedBeforeHydration = new Set();
   #minImageDimension = DEFAULT_MIN_IMAGE_DIMENSION;
   #api;
   #onSpaUrlChange;
   #onTabComplete;
   #persistDebounceMs;
   #persistTimer = null;
+  #persistPendingAfterHydrate = false;
   #hydrationPromise = null;
   #hydrated = false;
   #webRequestInstalled = false;
@@ -364,6 +377,37 @@ export class MediaSniffer {
     return this.#hydrated;
   }
 
+  getTabRouteState(tabId) {
+    const doc = this.#tabDocs.get(tabId) ?? null;
+    return {
+      generation: this.#tabRouteGen.get(tabId) ?? 0,
+      url: doc?.url ?? null,
+      documentId: doc?.documentId ?? null
+    };
+  }
+
+  #bumpTabRouteGen(tabId) {
+    const next = (this.#tabRouteGen.get(tabId) ?? 0) + 1;
+    this.#tabRouteGen.set(tabId, next);
+    return next;
+  }
+
+  #markNavigated(tabId) {
+    this.#bumpTabRouteGen(tabId);
+    if (!this.#hydrated) {
+      this.#removedBeforeHydration.delete(tabId);
+      this.#navigatedBeforeHydration.add(tabId);
+    }
+  }
+
+  #markRemoved(tabId) {
+    this.#bumpTabRouteGen(tabId);
+    if (!this.#hydrated) {
+      this.#removedBeforeHydration.add(tabId);
+      this.#navigatedBeforeHydration.delete(tabId);
+    }
+  }
+
   install() {
     if (!this.#webRequestInstalled && this.#api?.webRequest?.onHeadersReceived?.addListener) {
       this.#webRequestInstalled = true;
@@ -375,22 +419,27 @@ export class MediaSniffer {
     }
     if (!this.#tabRemovedInstalled && this.#api?.tabs?.onRemoved?.addListener) {
       this.#tabRemovedInstalled = true;
-      this.#api.tabs.onRemoved.addListener((tabId) => { this.clearTab(tabId); });
+      this.#api.tabs.onRemoved.addListener((tabId) => {
+        this.#markRemoved(tabId);
+        this.clearTab(tabId);
+      });
     }
     if (!this.#tabUpdatedInstalled && this.#api?.tabs?.onUpdated?.addListener) {
       this.#tabUpdatedInstalled = true;
       this.#api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-        const nextUrl = normalizeDocUrl(changeInfo?.url ?? tab?.url);
+        const nextUrl = normalizePageUrl(changeInfo?.url ?? tab?.url);
         const current = this.#tabDocs.get(tabId);
         // Full document load or reload (`status === "loading"`) always resets tab state.
         if (changeInfo?.status === "loading") {
+          this.#markNavigated(tabId);
           this.clearTab(tabId);
           this.#tabDocs.set(tabId, { url: nextUrl, documentId: null });
           return;
         }
-        // SPA URL change while document stays alive: prune entries from prior URLs,
-        // retain any entries already recorded for `nextUrl`, keep `documentId`, and notify callback.
+        // SPA URL change (including `#fragment` hash routes) while document stays alive:
+        // prune entries from prior routes, keep `documentId`, and notify callback.
         if (typeof changeInfo?.url === "string" && nextUrl !== current?.url) {
+          this.#markNavigated(tabId);
           this.#pruneTabForSpaUrl(tabId, nextUrl, current?.documentId ?? null);
           if (this.#onSpaUrlChange && nextUrl) {
             try { this.#onSpaUrlChange(tabId, nextUrl, tab); } catch { /* Isolate callback errors. */ }
@@ -413,9 +462,10 @@ export class MediaSniffer {
       this.#webNavInstalled = true;
       this.#api.webNavigation.onCommitted.addListener((details) => {
         if (details && Number.isSafeInteger(details.tabId) && details.frameId === 0) {
+          this.#markNavigated(details.tabId);
           this.clearTab(details.tabId);
           this.#tabDocs.set(details.tabId, {
-            url: normalizeDocUrl(details.url),
+            url: normalizePageUrl(details.url),
             documentId: typeof details.documentId === "string" ? details.documentId : null
           });
         }
@@ -444,6 +494,10 @@ export class MediaSniffer {
 
   #schedulePersist() {
     if (typeof this.#api?.storage?.session?.set !== "function") return;
+    if (this.#hydrationPromise !== null && !this.#hydrated) {
+      this.#persistPendingAfterHydrate = true;
+      return;
+    }
     if (this.#persistTimer !== null) return;
     if (this.#persistDebounceMs === 0) {
       void this.flushPersistence();
@@ -513,44 +567,125 @@ export class MediaSniffer {
         for (const entry of payload.tabs.slice(0, MAX_PERSISTED_TABS)) {
           if (!entry || !Number.isSafeInteger(entry.tabId) || entry.tabId < 0) continue;
           const tabId = entry.tabId;
-          // Do not overwrite tabs that already received live events before hydration finished.
-          if (this.#tabs.has(tabId) || this.#observations.has(tabId) || this.#tabDocs.has(tabId)) continue;
-          if (entry.doc && typeof entry.doc === "object") {
-            this.#tabDocs.set(tabId, {
-              url: normalizeDocUrl(entry.doc.url),
+          // Never resurrect tabs closed or navigated/reloaded before hydration finished.
+          if (this.#removedBeforeHydration.has(tabId) || this.#navigatedBeforeHydration.has(tabId)) {
+            continue;
+          }
+
+          const persistedDoc = entry.doc && typeof entry.doc === "object"
+            ? {
+              url: normalizePageUrl(entry.doc.url),
               documentId: typeof entry.doc.documentId === "string" ? entry.doc.documentId : null
-            });
+            }
+            : null;
+          const liveDoc = this.#tabDocs.get(tabId) ?? null;
+          const hasLive = this.#tabs.has(tabId) || this.#observations.has(tabId) || this.#tabDocs.has(tabId);
+
+          if (hasLive) {
+            // Skip persisted state if live events belong to a different document or route.
+            if (liveDoc?.documentId && persistedDoc?.documentId && liveDoc.documentId !== persistedDoc.documentId) {
+              continue;
+            }
+            if (liveDoc?.url && persistedDoc?.url && liveDoc.url !== persistedDoc.url) {
+              continue;
+            }
           }
-          if (Array.isArray(entry.media) && entry.media.length) {
-            const restoredMedia = deduplicateMediaItems(entry.media.slice(0, MAX_TAB_ITEMS), { minImageDimension: 0 });
-            if (restoredMedia.length) this.#tabs.set(tabId, restoredMedia);
+
+          const mergedDoc = (liveDoc || persistedDoc)
+            ? {
+              url: liveDoc?.url ?? persistedDoc?.url ?? null,
+              documentId: liveDoc?.documentId ?? persistedDoc?.documentId ?? null
+            }
+            : null;
+          if (mergedDoc && (mergedDoc.url || mergedDoc.documentId)) {
+            this.#tabDocs.set(tabId, mergedDoc);
           }
+
+          const matchesMergedDoc = (recDocId, recPageUrl) => {
+            if (mergedDoc?.documentId && recDocId && recDocId !== mergedDoc.documentId) return false;
+            if (mergedDoc?.url && recPageUrl && recPageUrl !== mergedDoc.url) return false;
+            return true;
+          };
+
+          const restoredMedia = Array.isArray(entry.media) && entry.media.length
+            ? entry.media.slice(0, MAX_TAB_ITEMS).map((item) => {
+              if (!item || typeof item !== "object") return null;
+              const pageUrl = normalizePageUrl(item.pageUrl) ?? mergedDoc?.url ?? null;
+              const docId = typeof item.documentId === "string" ? item.documentId : (mergedDoc?.documentId ?? null);
+              if (!matchesMergedDoc(docId, pageUrl)) return null;
+              return { ...item, pageUrl, documentId: docId };
+            }).filter(Boolean)
+            : [];
+          const liveMedia = (this.#tabs.get(tabId) ?? []).map((item) => ({
+            ...item,
+            pageUrl: item.pageUrl ?? mergedDoc?.url ?? null,
+            documentId: item.documentId ?? mergedDoc?.documentId ?? null
+          }));
+          if (restoredMedia.length || liveMedia.length) {
+            const combinedMedia = deduplicateMediaItems(
+              [...restoredMedia, ...liveMedia],
+              { minImageDimension: 0 }
+            );
+            if (combinedMedia.length) this.#tabs.set(tabId, combinedMedia);
+          }
+
+          const restoredObs = [];
           if (Array.isArray(entry.observations) && entry.observations.length) {
-            const restoredObs = [];
-            let totalBytes = 0;
             for (const rawObs of entry.observations.slice(-MAX_TAB_OBSERVATIONS)) {
               if (!rawObs || typeof rawObs.adapterId !== "string") continue;
               const sanitized = sanitizePassiveObservation(rawObs.snapshot);
               if (!sanitized) continue;
-              if (restoredObs.length > 0 && totalBytes + sanitized.byteSize > MAX_TAB_OBSERVATION_BYTES) continue;
-              totalBytes += sanitized.byteSize;
+              const obsDocId = typeof rawObs.documentId === "string" ? rawObs.documentId : (mergedDoc?.documentId ?? null);
+              const obsPageUrl = normalizePageUrl(rawObs.pageUrl) ?? mergedDoc?.url ?? null;
+              if (!matchesMergedDoc(obsDocId, obsPageUrl)) continue;
               restoredObs.push({
                 adapterId: rawObs.adapterId,
                 snapshot: sanitized.snapshot,
                 byteSize: sanitized.byteSize,
-                documentId: typeof rawObs.documentId === "string" ? rawObs.documentId : null,
-                pageUrl: normalizeDocUrl(rawObs.pageUrl),
+                documentId: obsDocId,
+                pageUrl: obsPageUrl,
                 observedAtMs: Number.isFinite(rawObs.observedAtMs) ? rawObs.observedAtMs : Date.now()
               });
             }
-            if (restoredObs.length) this.#observations.set(tabId, restoredObs);
           }
-          this.#tabTouchedAt.set(tabId, Number.isFinite(entry.touchedAt) ? entry.touchedAt : Date.now());
+          const liveObs = (this.#observations.get(tabId) ?? []).map((obs) => ({
+            ...obs,
+            pageUrl: obs.pageUrl ?? mergedDoc?.url ?? null,
+            documentId: obs.documentId ?? mergedDoc?.documentId ?? null
+          }));
+          if (restoredObs.length || liveObs.length) {
+            const mergedObs = [];
+            const seenKeys = new Set();
+            for (const obs of [...restoredObs, ...liveObs]) {
+              const key = `${obs.adapterId}|${obs.pageUrl ?? ""}|${obs.documentId ?? ""}|${JSON.stringify(obs.snapshot)}`;
+              if (seenKeys.has(key)) continue;
+              seenKeys.add(key);
+              mergedObs.push(obs);
+            }
+            let totalBytes = mergedObs.reduce((sum, item) => sum + item.byteSize, 0);
+            while (mergedObs.length > MAX_TAB_OBSERVATIONS
+                || (mergedObs.length > 1 && totalBytes > MAX_TAB_OBSERVATION_BYTES)) {
+              const removed = mergedObs.shift();
+              totalBytes -= removed?.byteSize ?? 0;
+            }
+            if (mergedObs.length) this.#observations.set(tabId, mergedObs);
+          }
+
+          const liveTouched = this.#tabTouchedAt.get(tabId) ?? 0;
+          const persistedTouched = Number.isFinite(entry.touchedAt) ? entry.touchedAt : Date.now();
+          this.#tabTouchedAt.set(tabId, Math.max(liveTouched, persistedTouched));
           this.syncBadge(tabId);
+          if (hasLive) this.#persistPendingAfterHydrate = true;
         }
       } catch { /* Ignore unavailable session storage. */ }
       finally {
         this.#hydrated = true;
+        this.#removedBeforeHydration.clear();
+        this.#navigatedBeforeHydration.clear();
+        if (this.#persistPendingAfterHydrate) {
+          this.#persistPendingAfterHydrate = false;
+          this.#schedulePersist();
+        }
       }
     })();
     return this.#hydrationPromise;
@@ -562,9 +697,10 @@ export class MediaSniffer {
     const docState = this.#tabDocs.get(details.tabId);
     const reqDocId = typeof details.documentId === "string" ? details.documentId : null;
     if (details.type === "main_frame") {
+      this.#markNavigated(details.tabId);
       this.clearTab(details.tabId);
       this.#tabDocs.set(details.tabId, {
-        url: normalizeDocUrl(details.url),
+        url: normalizePageUrl(details.url),
         documentId: reqDocId
       });
       return;
@@ -599,12 +735,13 @@ export class MediaSniffer {
     if (!Number.isSafeInteger(tabId) || tabId < 0 || typeof adapterId !== "string") return false;
     const sanitized = sanitizePassiveObservation(rawSnapshot);
     if (!sanitized) return false;
-    const obsUrl = normalizeDocUrl(context.url);
+    const obsUrl = normalizePageUrl(context.url);
     const obsDocId = typeof context.documentId === "string" ? context.documentId : null;
     const docState = this.#tabDocs.get(tabId);
     if (docState) {
       if ((obsDocId && docState.documentId && obsDocId !== docState.documentId)
           || (obsUrl && docState.url && obsUrl !== docState.url)) {
+        this.#markNavigated(tabId);
         this.clearTab(tabId);
         this.#tabDocs.set(tabId, { url: obsUrl, documentId: obsDocId });
       } else {
@@ -656,7 +793,7 @@ export class MediaSniffer {
   getObservations(tabId, expectedDoc = null) {
     const list = this.#observations.get(tabId) ?? [];
     if (!expectedDoc) return [...list];
-    const expUrl = normalizeDocUrl(expectedDoc.url);
+    const expUrl = normalizePageUrl(expectedDoc.url);
     const expDocId = typeof expectedDoc.documentId === "string" ? expectedDoc.documentId : null;
     return list.filter((entry) => {
       if (expDocId && entry.documentId && entry.documentId !== expDocId) return false;
@@ -668,7 +805,7 @@ export class MediaSniffer {
   getMedia(tabId, minImageDimension = this.#minImageDimension, expectedDoc = null) {
     let items = this.#tabs.get(tabId) ?? [];
     if (expectedDoc) {
-      const expUrl = normalizeDocUrl(expectedDoc.url);
+      const expUrl = normalizePageUrl(expectedDoc.url);
       const expDocId = typeof expectedDoc.documentId === "string" ? expectedDoc.documentId : null;
       items = items.filter((item) => {
         if (expDocId && item.documentId && item.documentId !== expDocId) return false;
