@@ -23,7 +23,7 @@ use weft_mount_catalog::{
 fn levels(name: &str) -> &'static [(&'static str, &'static str)] {
     match name {
         "imported-file" => &[(SOURCE_REL_PATH, "imported-files")],
-        "stash" => &[(SOURCE_PROVIDER, "Stash %2F"), (SOURCE_KEY, "data")],
+        "stash" => &[(SOURCE_PROVIDER, "Stash"), (SOURCE_KEY, "data")],
         _ => &[],
     }
 }

@@ -284,7 +284,7 @@ async fn check_published_directory(duplicates: usize, suffix_match: bool) {
                 NameToken::Creator,
                 NameToken::Title,
             ],
-            "unknown-source unknown-date Z",
+            "unknown-source Z",
         )
     };
     let mut duplicate_ids: Vec<_> = ids.into_values().collect();
