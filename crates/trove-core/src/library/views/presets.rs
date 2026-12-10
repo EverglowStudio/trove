@@ -574,7 +574,7 @@ pub fn primary_representations() -> RepresentationPolicy {
 
 pub fn primary_video_representations() -> RepresentationPolicy {
     RepresentationPolicy {
-        roles: vec![MediaRole::Primary],
+        roles: vec![MediaRole::Primary, MediaRole::Attachment, MediaRole::Ugoira],
         ..representations()
     }
 }
@@ -697,11 +697,18 @@ fn has_non_video_artifact_predicate() -> ItemPredicate {
 }
 
 fn has_video_artifact_predicate() -> ItemPredicate {
+    // Catches any work with non-cover video media (primary, attachment, or ugoira).
+    // Cover-only video works fall through to `other-works` so they stay visible.
     ItemPredicate::Exists {
         relation: ARTIFACT_RELATION.into(),
         direction: ItemRelationDirection::Outgoing,
         edge_predicate: ItemEdgePredicate::default(),
-        target_predicate: Box::new(property(MEDIA_KIND, "video")),
+        target_predicate: Box::new(plan::predicate_and(
+            property(MEDIA_KIND, "video"),
+            ItemPredicate::Not {
+                predicate: Box::new(property(MEDIA_ROLE, "cover")),
+            },
+        )),
     }
 }
 
@@ -997,8 +1004,11 @@ fn rated_work_folder_node(id: &str) -> Node {
 }
 
 fn rated_hybrid_node() -> Node {
+    // Keep the root node ID as `"rated:files"` so replacing an existing
+    // `trove:rated` SavedView in place preserves the encoded root
+    // `DirectoryKey` for live generation swap.
     node(
-        "rated:hybrid",
+        "rated:files",
         Operation::Branch {
             directories: false,
             branches: vec![

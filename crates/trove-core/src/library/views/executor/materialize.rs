@@ -37,6 +37,10 @@ use std::{
 /// temporary storage.
 pub const DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
+/// Default hard upper bound on total entries in one materialized directory and
+/// identical-base collision bucket across `materialize`, `page`, and `lookup`.
+pub const DEFAULT_MATERIALIZE_MAX_ENTRIES: u32 = 1_000_000;
+
 #[cfg(not(target_arch = "wasm32"))]
 const SPILL_BLOCK_ENTRIES: usize = 128;
 #[cfg(not(target_arch = "wasm32"))]
@@ -72,7 +76,7 @@ impl Default for MaterializeBudget {
     fn default() -> Self {
         Self {
             max_memory_bytes: DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES,
-            max_entries: 1_000_000,
+            max_entries: DEFAULT_MATERIALIZE_MAX_ENTRIES,
         }
     }
 }
@@ -1722,6 +1726,7 @@ impl DirectoryMaterializer {
 
         Ok(MaterializedDirectory {
             generation,
+            mode: self.mode,
             entries,
             overrides,
             name_index,
@@ -1754,6 +1759,9 @@ fn resolve_readable_names(
                 *colliding_entries += 1;
             }
             group_len += 1;
+            if group_len > date_names::MAX_IDENTICAL_BASE_COLLISIONS {
+                return Err(name_capacity());
+            }
             prev_sort_key = Some(cand.sort_key);
             let base = prev_base.as_deref().unwrap_or("");
             let used_len = used.len();
@@ -1815,6 +1823,9 @@ fn resolve_date_names(
                 *colliding_entries += 1;
             }
             group_len += 1;
+            if group_len > date_names::MAX_IDENTICAL_BASE_COLLISIONS {
+                return Err(name_capacity());
+            }
             prev_sort_key = Some(cand.sort_key);
             collisions.push(cand.base, cand.slot, cand.is_dir, tracker)?;
         } else {
@@ -1879,6 +1890,7 @@ fn resolve_date_names(
 /// sibling names.
 pub struct MaterializedDirectory {
     generation: ViewGeneration,
+    mode: NamingMode,
     entries: FinishedEntries,
     overrides: FinishedOverrides,
     name_index: Vec<(u64, u32)>,
@@ -1917,8 +1929,14 @@ impl MaterializedDirectory {
 
     /// O(log N) indexed lookup over the final globally disambiguated names,
     /// reading only the matching slot(s) from memory or the spill file.
+    ///
+    /// For clean-NFC directories (`DateNames` / `Calendar`), normalizes `name`
+    /// to NFC before enforcing the 255-byte component limit and probing the
+    /// index so validation and lookup match stateless `Views::lookup`.
     pub fn lookup_name(&self, name: &str) -> Result<Option<ViewEntry>, ConnectError> {
-        let target = name_hash64(name);
+        let clean_nfc = matches!(self.mode, NamingMode::DateNames | NamingMode::Calendar);
+        let lookup = date_names::normalize_lookup_component(name, clean_nfc)?;
+        let target = name_hash64(lookup.as_ref());
         let start = self.name_index.partition_point(|(h, _)| *h < target);
         for &(hash, slot) in &self.name_index[start..] {
             if hash != target {
@@ -1926,7 +1944,7 @@ impl MaterializedDirectory {
             }
             let page = self.read_page(slot as usize, 1)?;
             if let Some(entry) = page.into_iter().next()
-                && entry.name == name
+                && entry.name == lookup.as_ref()
             {
                 return Ok(Some(entry));
             }
@@ -2326,5 +2344,68 @@ mod tests {
         );
         let cal_expected: Vec<ViewEntry> = cal_items.into_iter().map(|i| i.entry).collect();
         assert_eq!(cal_done.into_vec().unwrap(), cal_expected);
+    }
+
+    #[test]
+    fn lookup_name_normalizes_nfd_before_length_check_and_index_probe() {
+        let long_nfc = "が".repeat(80); // 240 bytes in NFC (<= 255)
+        let long_nfd = "か\u{3099}".repeat(80); // 480 bytes in NFD (> 255 raw, 240 bytes NFC)
+        assert_eq!(long_nfc.len(), 240);
+        assert_eq!(long_nfd.len(), 480);
+
+        let too_long_nfd = "か\u{3099}".repeat(86); // 516 bytes NFD -> 258 bytes NFC (> 255)
+        assert_eq!(too_long_nfd.len(), 516);
+
+        let mut entries = vec![
+            file_entry("nfc-short", "caf\u{00e9}.png", 100),
+            dir_entry("nfc-long", &long_nfc, 200),
+        ];
+        // Add extra entries to cover both in-memory and spilled materialization.
+        for i in 0..80usize {
+            entries.push(file_entry(
+                &format!("pad-{i:03}"),
+                &format!("pad-{i:03}.jpg"),
+                300 + i as i64,
+            ));
+        }
+
+        for budget_bytes in [64 * 1024, 2 * 1024] {
+            let mut mat = DirectoryMaterializer::new(
+                NamingMode::DateNames,
+                MaterializeBudget::new(10_000, budget_bytes),
+            );
+            for chunk in entries.chunks(16) {
+                mat.push_page(chunk.to_vec()).unwrap();
+            }
+            let done = mat.finish(test_generation()).unwrap();
+
+            // Decomposed short name resolves the NFC-indexed entry.
+            let short_hit = done
+                .lookup_name("cafe\u{0301}.png")
+                .unwrap()
+                .expect("NFD lookup must match NFC entry");
+            assert_eq!(short_hit.name, "caf\u{00e9}.png");
+
+            // Decomposed 480B NFD key normalizes to 240B NFC BEFORE the 255B cap.
+            let long_hit = done
+                .lookup_name(&long_nfd)
+                .unwrap()
+                .expect("480B NFD lookup with 240B NFC form must succeed");
+            assert_eq!(long_hit.name, long_nfc);
+
+            // Key whose NFC form exceeds 255B is still rejected.
+            let err = done.lookup_name(&too_long_nfd).unwrap_err();
+            assert_eq!(err.code, weft_core::ErrorCode::InvalidArgument);
+
+            // Empty / slash / NUL components are rejected.
+            assert_eq!(
+                done.lookup_name("").unwrap_err().code,
+                weft_core::ErrorCode::InvalidArgument
+            );
+            assert_eq!(
+                done.lookup_name("a/b").unwrap_err().code,
+                weft_core::ErrorCode::InvalidArgument
+            );
+        }
     }
 }

@@ -121,6 +121,11 @@ async fn rated_hybrid_and_all_user_views_fixture() {
     let expected_video_leaf = "Café Reel (2007) Cut.mp4";
     let creator_with_slash = "Artist / Band か\u{3099} (2007)";
     let expected_creator_dir = "Artist Band が (2007)";
+    // 240 bytes in NFC (<= 255B) whose NFD form is 480 bytes (> 255B raw!).
+    let long_nfc_title = "が".repeat(80);
+    let long_nfd_title = "か\u{3099}".repeat(80);
+    assert_eq!(long_nfc_title.len(), 240);
+    assert_eq!(long_nfd_title.len(), 480);
 
     let seed = library
         .apply(
@@ -136,6 +141,9 @@ async fn rated_hybrid_and_all_user_views_fixture() {
                 file_item("f-loc-nfd", "17", "image/jpeg"),
                 file_item("f-loc-nfc", "18", "image/jpeg"),
                 file_item("f-loc-lit2", "19", "image/jpeg"),
+                file_item("f-vid-att", "1a", "video/mp4"),
+                file_item("f-vid-att-cov", "1b", "image/jpeg"),
+                file_item("f-vid-cov-only", "1c", "video/mp4"),
                 item(
                     creator_with_slash,
                     [(SOURCE_PROVIDER.into(), json!("alpha"))].into(),
@@ -273,6 +281,75 @@ async fn rated_hybrid_and_all_user_views_fixture() {
                     .into(),
                     vec![WORK_TYPE.into()],
                     "w-empty-rated",
+                ),
+                // 4b. Rated video-only work whose video is an `attachment` (+ image cover) -> MUST stay visible flat!
+                item(
+                    "Bonus Clip (Attachment)",
+                    [
+                        (SOURCE_PROVIDER.into(), json!("beta")),
+                        (RATING100.into(), json!(75)),
+                    ]
+                    .into(),
+                    vec![WORK_TYPE.into()],
+                    "w-vid-attachment",
+                ),
+                item(
+                    "art-vid-att",
+                    [
+                        (SOURCE_PROVIDER.into(), json!("beta")),
+                        (MEDIA_KIND.into(), json!("video")),
+                        (MEDIA_ROLE.into(), json!("attachment")),
+                        (MEDIA_MIME.into(), json!("video/mp4")),
+                    ]
+                    .into(),
+                    vec![ARTIFACT_TYPE.into()],
+                    "art-vid-att",
+                ),
+                item(
+                    "art-vid-att-cov",
+                    [
+                        (SOURCE_PROVIDER.into(), json!("beta")),
+                        (MEDIA_KIND.into(), json!("image")),
+                        (MEDIA_ROLE.into(), json!("cover")),
+                        (MEDIA_MIME.into(), json!("image/jpeg")),
+                    ]
+                    .into(),
+                    vec![ARTIFACT_TYPE.into()],
+                    "art-vid-att-cov",
+                ),
+                // 4c. Rated cover-only video work -> lands in `other-works` folder so it never vanishes!
+                item(
+                    "Preview Cover Only",
+                    [
+                        (SOURCE_PROVIDER.into(), json!("beta")),
+                        (RATING100.into(), json!(65)),
+                    ]
+                    .into(),
+                    vec![WORK_TYPE.into()],
+                    "w-vid-cover-only",
+                ),
+                item(
+                    "art-vid-cov-only",
+                    [
+                        (SOURCE_PROVIDER.into(), json!("beta")),
+                        (MEDIA_KIND.into(), json!("video")),
+                        (MEDIA_ROLE.into(), json!("cover")),
+                        (MEDIA_MIME.into(), json!("video/mp4")),
+                    ]
+                    .into(),
+                    vec![ARTIFACT_TYPE.into()],
+                    "art-vid-cov-only",
+                ),
+                // 4d. Rated work with 240B NFC title (480B NFD > 255B raw) for NFC-before-length lookup checks.
+                item(
+                    &long_nfd_title,
+                    [
+                        (SOURCE_PROVIDER.into(), json!("beta")),
+                        (RATING100.into(), json!(60)),
+                    ]
+                    .into(),
+                    vec![WORK_TYPE.into()],
+                    "w-long-nfd",
                 ),
                 // 5. Unrated work with NFD + NFC colliding SourceLocations for `imported-file` LocationTree.
                 item(
@@ -556,6 +633,48 @@ async fn rated_hybrid_and_all_user_views_fixture() {
                     LOCATED_AT_RELATION,
                     ItemProperties::new(),
                 ),
+                link(
+                    "wa-vatt",
+                    &seed["w-vid-attachment"],
+                    &seed["art-vid-att"],
+                    presets::ARTIFACT_RELATION,
+                    ItemProperties::new(),
+                ),
+                link(
+                    "wa-vatt-cov",
+                    &seed["w-vid-attachment"],
+                    &seed["art-vid-att-cov"],
+                    presets::ARTIFACT_RELATION,
+                    ItemProperties::new(),
+                ),
+                link(
+                    "af-vatt",
+                    &seed["art-vid-att"],
+                    &seed["f-vid-att"],
+                    presets::FILE_RELATION,
+                    rep_props("attachment", None, "bonus_att.mp4", "video/mp4"),
+                ),
+                link(
+                    "af-vatt-cov",
+                    &seed["art-vid-att-cov"],
+                    &seed["f-vid-att-cov"],
+                    presets::FILE_RELATION,
+                    rep_props("cover", None, "bonus_cov.jpg", "image/jpeg"),
+                ),
+                link(
+                    "wa-vcov",
+                    &seed["w-vid-cover-only"],
+                    &seed["art-vid-cov-only"],
+                    presets::ARTIFACT_RELATION,
+                    ItemProperties::new(),
+                ),
+                link(
+                    "af-vcov",
+                    &seed["art-vid-cov-only"],
+                    &seed["f-vid-cov-only"],
+                    presets::FILE_RELATION,
+                    rep_props("cover", None, "preview.mp4", "video/mp4"),
+                ),
             ],
         )
         .await
@@ -565,8 +684,11 @@ async fn rated_hybrid_and_all_user_views_fixture() {
         &library,
         expected_gallery_dir,
         expected_video_leaf,
+        &long_nfc_title,
+        &long_nfd_title,
     ))
     .await;
+    Box::pin(verify_rated_saved_view_replace_preserves_root_key(&library)).await;
     Box::pin(verify_native_and_date_type_views(
         &library,
         expected_creator_dir,
@@ -584,19 +706,26 @@ async fn verify_rated_view(
     library: &Library,
     expected_gallery_dir: &str,
     expected_video_leaf: &str,
+    long_nfc_title: &str,
+    long_nfd_title: &str,
 ) {
     // 1. Verify `rated` hybrid view (`presets::rated_program()`).
     let (rated_def, rated_matching) = presets::rated_program().unwrap();
+    assert_eq!(
+        rated_def.tree.id, "rated:files",
+        "rated root node ID must stay `rated:files` for live generation swap"
+    );
     let rated_reg = QueryRegistry::new(vec![presets::rated_query()]).unwrap();
     let rated_views = Views::new(library, rated_reg, vec![rated_def.clone()]).unwrap();
     let rated_plan = rated_views.open(&rated_def.identity).await.unwrap();
     assert_eq!(rated_plan.matching, rated_matching);
+    assert_eq!(rated_plan.root.node, "rated:files");
 
     let rated_root = verify_dir_parity(&rated_views, &rated_plan, &rated_plan.root).await;
     assert_eq!(
         rated_root.len(),
-        4,
-        "expected exactly 4 rated works (gallery folder, mixed folder, empty folder, flat video), got: {rated_root:?}"
+        7,
+        "expected exactly 7 rated works (gallery, mixed, empty, cover-only, long-nfd folders + primary & attachment flat videos), got: {rated_root:?}"
     );
     let rated_by_name: BTreeMap<&str, &ViewEntry> =
         rated_root.iter().map(|e| (e.name.as_str(), e)).collect();
@@ -618,6 +747,26 @@ async fn verify_rated_view(
     assert!(
         !rated_by_name.contains_key("cover.jpg"),
         "cover thumbnail must not leak flat into /rated/"
+    );
+
+    // Video-only work with `media_role == "attachment"` (+ cover) -> flat `<title>.mp4` (never disappears!).
+    let att_video_entry = rated_by_name["Bonus Clip (Attachment).mp4"];
+    assert!(matches!(att_video_entry.target, ViewTarget::File { .. }));
+
+    // Cover-only video work -> folder in `other-works` containing `cover.mp4` (never disappears!).
+    let cov_only_entry = rated_by_name["Preview Cover Only"];
+    assert!(matches!(
+        cov_only_entry.target,
+        ViewTarget::Directory { .. }
+    ));
+    let cov_only_files =
+        verify_dir_parity(&rated_views, &rated_plan, &directory(cov_only_entry)).await;
+    assert_eq!(
+        cov_only_files
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cover.mp4"]
     );
 
     // Mixed video + image -> folder containing both representations.
@@ -643,6 +792,101 @@ async fn verify_rated_view(
         .unwrap()
         .entry;
     assert_eq!(nfd_lookup.as_ref(), Some(video_entry));
+
+    // Long NFD lookup (480B raw > 255B, 240B NFC <= 255B) succeeds identically across
+    // stateless `Views::lookup` and indexed `MaterializedDirectory::lookup_name`!
+    let long_entry = rated_by_name[long_nfc_title];
+    let materialized = rated_views
+        .materialize_directory_bounded(
+            &rated_plan.definition.identity,
+            &rated_plan.root,
+            &rated_plan.generation,
+            MaterializeBudget::new(10_000, 64 * 1024),
+        )
+        .await
+        .unwrap();
+    let long_stateless = rated_views
+        .lookup(ViewLookupRequest {
+            view: rated_plan.definition.identity.clone(),
+            directory: rated_plan.root.clone(),
+            generation: rated_plan.generation.clone(),
+            name: long_nfd_title.into(),
+        })
+        .await
+        .unwrap()
+        .entry;
+    let long_indexed = materialized.lookup_name(long_nfd_title).unwrap();
+    assert_eq!(long_stateless.as_ref(), Some(long_entry));
+    assert_eq!(long_indexed.as_ref(), Some(long_entry));
+
+    // NFD lookup whose NFC form exceeds 255B (258B NFC) is rejected identically by both.
+    let over_255_nfd = "か\u{3099}".repeat(86);
+    assert_eq!(
+        rated_views
+            .lookup(ViewLookupRequest {
+                view: rated_plan.definition.identity.clone(),
+                directory: rated_plan.root.clone(),
+                generation: rated_plan.generation.clone(),
+                name: over_255_nfd.clone(),
+            })
+            .await
+            .unwrap_err()
+            .code,
+        weft_core::ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        materialized.lookup_name(&over_255_nfd).unwrap_err().code,
+        weft_core::ErrorCode::InvalidArgument
+    );
+}
+
+async fn verify_rated_saved_view_replace_preserves_root_key(library: &Library) {
+    let saved = library.saved_views();
+    saved.initialize().await.unwrap();
+    let (hybrid_def, hybrid_matching) = presets::rated_program().unwrap();
+    let mut legacy_def = hybrid_def.clone();
+    legacy_def.tree = Node {
+        id: "rated:files".into(),
+        operation: Operation::ExpandWork {
+            policy: presets::primary_representations(),
+            name: NameTemplate {
+                tokens: vec![NameToken::WorkFileLeaf],
+                separator: " ".into(),
+            },
+        },
+    };
+    let created = saved
+        .create(
+            "create-legacy-rated".into(),
+            None,
+            legacy_def,
+            hybrid_matching.clone(),
+            true,
+        )
+        .await
+        .unwrap();
+    let item_id = created.created_items[trove_core::library::views::saved::CREATED_VIEW].clone();
+    let old_plan = saved.open(item_id.clone()).await.unwrap();
+    assert_eq!(old_plan.root.node, "rated:files");
+
+    saved
+        .replace(
+            "replace-with-hybrid-rated".into(),
+            None,
+            trove_core::library::views::SavedView {
+                item_id: item_id.clone(),
+                definition: hybrid_def,
+                matching: hybrid_matching,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+    let new_plan = saved.open(item_id).await.unwrap();
+    assert_eq!(
+        new_plan.root, old_plan.root,
+        "in-place replace of trove:rated must keep the exact same encoded root DirectoryKey"
+    );
 }
 
 async fn verify_native_and_date_type_views(
@@ -853,9 +1097,36 @@ async fn verify_objects_view(library: &Library) {
     let obj_views = Views::new(library, obj_reg, vec![obj_def.clone()]).unwrap();
     let obj_plan = obj_views.open(&obj_def.identity).await.unwrap();
     let obj_entries = verify_dir_parity(&obj_views, &obj_plan, &obj_plan.root).await;
-    assert_eq!(obj_entries.len(), 9);
+    assert_eq!(obj_entries.len(), 12);
     for entry in &obj_entries {
         assert_eq!(entry.name.len(), 64);
         assert!(entry.name.bytes().all(|b| b.is_ascii_hexdigit()));
     }
+    let obj_mat = obj_views
+        .materialize_directory_bounded(
+            &obj_plan.definition.identity,
+            &obj_plan.root,
+            &obj_plan.generation,
+            MaterializeBudget::new(10_000, 64 * 1024),
+        )
+        .await
+        .unwrap();
+    let over_255_ascii = "a".repeat(256);
+    assert_eq!(
+        obj_views
+            .lookup(ViewLookupRequest {
+                view: obj_plan.definition.identity.clone(),
+                directory: obj_plan.root.clone(),
+                generation: obj_plan.generation.clone(),
+                name: over_255_ascii.clone(),
+            })
+            .await
+            .unwrap_err()
+            .code,
+        weft_core::ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        obj_mat.lookup_name(&over_255_ascii).unwrap_err().code,
+        weft_core::ErrorCode::InvalidArgument
+    );
 }

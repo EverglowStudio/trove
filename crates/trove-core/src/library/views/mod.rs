@@ -31,8 +31,9 @@ mod types;
 pub use compiler::{ViewCompiler, ViewReadSnapshot};
 
 pub use executor::{
-    DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES, ImportDayPartitions, MaterializeBudget,
-    MaterializeStats, MaterializedDirectory, PartitionedViewRefresh, Views, validate_components,
+    DEFAULT_MATERIALIZE_MAX_ENTRIES, DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES, ImportDayPartitions,
+    MaterializeBudget, MaterializeStats, MaterializedDirectory, PartitionedViewRefresh, Views,
+    validate_components,
 };
 pub use plan::{PlanDigestInputs, RENDERER_VERSION, ViewPlan, renderer_version_tag, split_group};
 pub use presets::{

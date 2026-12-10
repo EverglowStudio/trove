@@ -181,7 +181,7 @@ pub(super) async fn save(
     selections.push(Selection {
         item_id: stash.into(),
         name: "stash".into(),
-        path: vec!["Stash %2F".into(), "data".into()],
+        path: vec!["Stash".into(), "data".into()],
     });
     Ok(selections)
 }
@@ -332,6 +332,79 @@ mod tests {
                     assert!(
                         matches!(entry.target, ViewTarget::File { item } if item.id == file_id)
                     );
+                }
+                "stash" => {
+                    assert_eq!(selection.path, ["Stash", "data"]);
+                    let works = library
+                        .query(
+                            ItemQuery {
+                                scope: ItemQueryScope::All,
+                                predicate: ItemFilter {
+                                    types: vec![WORK_TYPE.into()],
+                                    properties: vec![ItemPropertyFilter {
+                                        path: vec![metadata::SNAPSHOT.into()],
+                                        operator: ItemPropertyOperator::Eq,
+                                        value: ItemScalar::String(source.snapshot().to_owned()),
+                                    }],
+                                }
+                                .into(),
+                                order: Vec::new(),
+                            },
+                            String::new(),
+                            1,
+                        )
+                        .await
+                        .unwrap();
+                    let work_id = works.entries[0].item.id.clone();
+                    source_tree::record_file(
+                        &library,
+                        source.snapshot(),
+                        &work_id,
+                        1,
+                        "/data/sample.mp4",
+                        &file_id,
+                    )
+                    .await
+                    .unwrap();
+                    let plan = saved.open(selection.item_id.clone()).await.unwrap();
+                    let mut directory = plan.root.clone();
+                    for component in &selection.path {
+                        let entry = saved
+                            .lookup(
+                                selection.item_id.clone(),
+                                ViewLookupRequest {
+                                    view: plan.definition.identity.clone(),
+                                    directory,
+                                    generation: plan.generation.clone(),
+                                    name: component.clone(),
+                                },
+                            )
+                            .await
+                            .unwrap()
+                            .entry
+                            .unwrap_or_else(|| {
+                                panic!("expected stash path component {component:?} to resolve")
+                            });
+                        let ViewTarget::Directory { key } = entry.target else {
+                            panic!("expected {component:?} to be a directory");
+                        };
+                        directory = key;
+                    }
+                    let leaf = saved
+                        .lookup(
+                            selection.item_id.clone(),
+                            ViewLookupRequest {
+                                view: plan.definition.identity.clone(),
+                                directory,
+                                generation: plan.generation.clone(),
+                                name: "sample.mp4".into(),
+                            },
+                        )
+                        .await
+                        .unwrap()
+                        .entry
+                        .expect("expected sample.mp4 inside Stash/data");
+                    assert!(matches!(leaf.target, ViewTarget::File { item } if item.id == file_id));
                 }
                 _ => {}
             }

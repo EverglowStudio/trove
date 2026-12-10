@@ -10,8 +10,8 @@ mod date_names;
 mod materialize;
 
 pub use materialize::{
-    DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES, MaterializeBudget, MaterializeStats,
-    MaterializedDirectory,
+    DEFAULT_MATERIALIZE_MAX_ENTRIES, DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES, MaterializeBudget,
+    MaterializeStats, MaterializedDirectory,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -793,11 +793,10 @@ impl<'a, R: ViewRead> Views<'a, R> {
         Box::pin(self.lookup_inner(request)).await
     }
 
-    async fn lookup_inner(
-        &self,
-        mut request: ViewLookupRequest,
-    ) -> Result<ViewLookup, ConnectError> {
-        if request.name.is_empty() || request.name.len() > 255 || request.name.contains(['/', '\0'])
+    async fn lookup_inner(&self, request: ViewLookupRequest) -> Result<ViewLookup, ConnectError> {
+        if request.name.is_empty()
+            || request.name.len() > date_names::MAX_RAW_LOOKUP_COMPONENT_BYTES
+            || request.name.contains(['/', '\0'])
         {
             return Err(plan::invalid("invalid lookup component"));
         }
@@ -805,6 +804,8 @@ impl<'a, R: ViewRead> Views<'a, R> {
         if request.generation != plan.generation {
             return Err(plan::stale());
         }
+        let clean_nfc = date_names::clean_nfc_enabled(&plan);
+        let lookup_name = date_names::normalize_lookup_component(&request.name, clean_nfc)?;
         let (mut node, selection) = Box::pin(self.resolve(&plan, &request.directory)).await?;
         while let Operation::Adaptive {
             threshold,
@@ -823,14 +824,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 flat
             };
         }
-        let entry = if date_names::clean_nfc_enabled(&plan) {
-            date_names::normalize(&mut request.name);
-            if request.name.is_empty()
-                || request.name.len() > 255
-                || request.name.contains(['/', '\0'])
-            {
-                return Err(plan::invalid("invalid lookup component"));
-            }
+        let entry = if clean_nfc {
             Box::pin(self.date_lookup(
                 DirectoryRead {
                     plan: &plan,
@@ -838,14 +832,14 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     node,
                 },
                 &selection,
-                &request.name,
+                lookup_name.as_ref(),
             ))
             .await?
-        } else if let Ok((base, _)) = readable_names::parse(&request.name) {
+        } else if let Ok((base, _)) = readable_names::parse(lookup_name.as_ref()) {
             Box::pin(self.name_bucket(&plan, &request.directory, node, selection, &base, true))
                 .await?
                 .into_iter()
-                .find(|entry| entry.name == request.name)
+                .find(|entry| entry.name == lookup_name.as_ref())
         } else {
             None
         };

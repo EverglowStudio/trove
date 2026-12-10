@@ -4,7 +4,16 @@ use unicode_normalization::{UnicodeNormalization, is_nfc};
 
 /// Safety cap on identical colliding siblings sharing the exact same rendered
 /// base name inside one directory (unrelated siblings stream unboundedly).
-const MAX_IDENTICAL_BASE_COLLISIONS: usize = 65_536;
+/// Aligned with `materialize::DEFAULT_MATERIALIZE_MAX_ENTRIES` so `page`,
+/// `lookup`, and `materialize_directory_bounded` enforce the same ceiling.
+pub(super) const MAX_IDENTICAL_BASE_COLLISIONS: usize =
+    materialize::DEFAULT_MATERIALIZE_MAX_ENTRIES as usize;
+
+/// Upper bound on raw lookup input bytes accepted before NFC normalization.
+/// Any valid 255-byte NFC string expands to at most 3x (765 bytes) in NFD, so
+/// 1024 bytes safely guards against unbounded allocations while permitting all
+/// decomposed lookups whose NFC form fits within 255 bytes.
+pub(super) const MAX_RAW_LOOKUP_COMPONENT_BYTES: usize = 1024;
 
 /// Deterministic collision ordering key for `date-type` siblings:
 /// `(timestamp_ns ASC, artifact_id ASC, variant_key ASC, identity ASC)`.
@@ -131,6 +140,38 @@ fn node_uses_date_templates(node: &Node) -> bool {
 pub(super) fn normalize(value: &mut String) {
     if !is_nfc(value) {
         *value = value.nfc().collect();
+    }
+}
+
+/// Validate and (for clean-NFC modes) normalize a lookup path component before
+/// enforcing the 255-byte UTF-8 filename limit. Shared by stateless
+/// `Views::lookup` and indexed `MaterializedDirectory::lookup_name` so both
+/// validate and match decomposed inputs identically.
+pub(super) fn normalize_lookup_component<'a>(
+    name: &'a str,
+    clean_nfc: bool,
+) -> Result<std::borrow::Cow<'a, str>, ConnectError> {
+    if name.is_empty() || name.contains(['/', '\0']) {
+        return Err(plan::invalid("invalid lookup component"));
+    }
+    if clean_nfc {
+        if name.len() > MAX_RAW_LOOKUP_COMPONENT_BYTES {
+            return Err(plan::invalid("invalid lookup component"));
+        }
+        let normalized = if is_nfc(name) {
+            std::borrow::Cow::Borrowed(name)
+        } else {
+            std::borrow::Cow::Owned(name.nfc().collect::<String>())
+        };
+        if normalized.is_empty() || normalized.len() > 255 || normalized.contains(['/', '\0']) {
+            return Err(plan::invalid("invalid lookup component"));
+        }
+        Ok(normalized)
+    } else {
+        if name.len() > 255 {
+            return Err(plan::invalid("invalid lookup component"));
+        }
+        Ok(std::borrow::Cow::Borrowed(name))
     }
 }
 
@@ -1331,5 +1372,275 @@ mod tests {
         assert!(lookup_dir.wants_bucket("Same.mp4", true));
         assert!(lookup_dir.wants_bucket("Same.mp4", false));
         assert!(lookup_dir.reserves_slot("Same (2).mp4", false));
+    }
+
+    #[tokio::test]
+    async fn collision_bucket_above_65536_stays_consistent_across_materialize_page_and_lookup() {
+        use crate::library::ItemQueryOrder;
+        use crate::library::views::names::{NameTemplate, NameToken};
+        use weft_core::items::{DateCount, DateMember, DateMemberPage};
+
+        assert_eq!(
+            MAX_IDENTICAL_BASE_COLLISIONS,
+            materialize::DEFAULT_MATERIALIZE_MAX_ENTRIES as usize
+        );
+
+        struct WideCollisionStub {
+            total: usize,
+        }
+
+        impl ViewRead for WideCollisionStub {
+            async fn state(&self) -> Result<ViewReadState, ConnectError> {
+                Ok(ViewReadState {
+                    space: crate::library::ItemSpaceKey {
+                        app_id: "trove".into(),
+                        workspace_id: "wide-collision".into(),
+                    },
+                    version: weft_core::items::ItemReadVersion {
+                        epoch: "00000000-0000-0000-0000-000000000001".into(),
+                        change_head: 1,
+                    },
+                })
+            }
+            async fn occurrences(
+                &self,
+                _: Selection,
+                _: Vec<ItemQueryOrder>,
+                _: Option<FileNamePredicate>,
+                _: String,
+                _: u32,
+            ) -> Result<OccurrencePage, ConnectError> {
+                unimplemented!()
+            }
+            async fn groups(
+                &self,
+                _: Selection,
+                _: Grouping,
+                _: Option<DateGroupKey>,
+                _: crate::library::ItemSortDirection,
+                _: String,
+                _: u32,
+            ) -> Result<GroupPage, ConnectError> {
+                unimplemented!()
+            }
+            async fn members(
+                &self,
+                _: Selection,
+                _: Vec<ItemQueryOrder>,
+                after: String,
+                limit: u32,
+            ) -> Result<DateMemberPage, ConnectError> {
+                let start: usize = if after.is_empty() {
+                    0
+                } else {
+                    after.parse().unwrap()
+                };
+                let end = (start + limit as usize).min(self.total);
+                let entries = (start..end)
+                    .map(|idx| DateMember {
+                        item: crate::library::ItemSummary {
+                            id: format!("00000000-0000-4000-8000-{idx:012}"),
+                            kind: crate::library::ItemContentKind::Metadata,
+                            types: vec![crate::library::catalog::WORK_TYPE.into()],
+                            title: "Same Title".to_owned(),
+                            file: None,
+                            alive: true,
+                        },
+                        field_used: None,
+                        family: None,
+                    })
+                    .collect();
+                let has_more = end < self.total;
+                Ok(DateMemberPage {
+                    entries,
+                    through: if has_more {
+                        end.to_string()
+                    } else {
+                        String::new()
+                    },
+                    has_more,
+                })
+            }
+            async fn count(&self, _: Selection, _: u32) -> Result<DateCount, ConnectError> {
+                unimplemented!()
+            }
+            async fn properties(
+                &self,
+                owners: Vec<PropertyOwner>,
+                _: &ViewGeneration,
+            ) -> Result<Vec<PropertyRow>, ConnectError> {
+                Ok(owners
+                    .into_iter()
+                    .map(|owner| {
+                        let PropertyOwner::Item { ref id } = owner else {
+                            unreachable!()
+                        };
+                        let idx: i64 = id.rsplit('-').next().unwrap().parse().unwrap();
+                        let mut props = crate::library::ItemProperties::new();
+                        props.insert(
+                            crate::library::catalog::facts::TimeField::FirstImport
+                                .property()
+                                .into(),
+                            serde_json::json!(1_700_000_000_000_i64 + idx),
+                        );
+                        PropertyRow {
+                            owner,
+                            properties: props,
+                        }
+                    })
+                    .collect())
+            }
+            async fn creator_names(
+                &self,
+                _: &Selection,
+                owners: &[(String, String)],
+            ) -> Result<BTreeMap<String, Option<String>>, ConnectError> {
+                Ok(owners.iter().map(|(id, _)| (id.clone(), None)).collect())
+            }
+            async fn representations(
+                &self,
+                _: Selection,
+                _: RepresentationPolicy,
+                _: Option<FileNamePredicate>,
+                _: String,
+                _: u32,
+            ) -> Result<RepresentationPage, ConnectError> {
+                unimplemented!()
+            }
+            async fn bindings(
+                &self,
+                _: Selection,
+                _: BindingPolicy,
+                _: Option<FileNamePredicate>,
+                _: String,
+                _: u32,
+            ) -> Result<RepresentationPage, ConnectError> {
+                unimplemented!()
+            }
+            async fn source_tree(
+                &self,
+                _: Selection,
+                _: SourceTree,
+                _: Option<SourceTreePosition>,
+                _: Option<SourceTreeIdentity>,
+                _: String,
+                _: u32,
+            ) -> Result<SourceTreePage, ConnectError> {
+                unimplemented!()
+            }
+            async fn group_name_candidates(
+                &self,
+                _: Selection,
+                _: Grouping,
+                _: String,
+            ) -> Result<Vec<GroupRow>, ConnectError> {
+                unimplemented!()
+            }
+            async fn namespace_name_candidates(
+                &self,
+                _: Selection,
+                _: SourceTree,
+                _: String,
+            ) -> Result<Vec<SourceTreeRow>, ConnectError> {
+                unimplemented!()
+            }
+        }
+
+        // Strictly above the previous 65,536 bucket cliff while well within 1,000,000.
+        let total = 65_537usize;
+        let stub = WideCollisionStub { total };
+        let query = QueryRef {
+            id: "wide-collision-query".into(),
+            version: 1,
+        };
+        let registry = QueryRegistry::new(vec![QuerySpec {
+            identity: query.clone(),
+            scope: crate::library::ItemQueryScope::All,
+            predicate: ItemPredicate::default().into(),
+            result_unit: ResultUnit::Work,
+        }])
+        .unwrap();
+        let definition = ViewDefinition {
+            identity: ViewRef {
+                id: "test:wide_collision".into(),
+                version: 1,
+            },
+            query,
+            unit: DateUnitSelector::Identity,
+            dates: presets::native_dates(),
+            minimum_date: None,
+            order: Vec::new(),
+            providers: Vec::new(),
+            tree: Node {
+                id: "wide:works".into(),
+                operation: Operation::Members {
+                    name: NameTemplate {
+                        tokens: vec![NameToken::Title],
+                        separator: " ".into(),
+                    },
+                    open: MemberOpen::Directory {
+                        next: Box::new(Node {
+                            id: "wide:files".into(),
+                            operation: Operation::ExpandWork {
+                                policy: presets::representations(),
+                                name: NameTemplate {
+                                    tokens: vec![NameToken::WorkLeaf],
+                                    separator: " ".into(),
+                                },
+                            },
+                        }),
+                    },
+                },
+            },
+        };
+        let views = Views::new(&stub, registry, vec![definition.clone()]).unwrap();
+        let plan = views.open(&definition.identity).await.unwrap();
+
+        // 1. Materialize with default 1,000,000 entry ceiling succeeds.
+        let materialized = views
+            .materialize_directory_bounded(
+                &definition.identity,
+                &plan.root,
+                &plan.generation,
+                MaterializeBudget::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(materialized.len(), total);
+
+        // 2. Partial page(limit=128) succeeds past 65,536 and matches materialized page 0.
+        let first_page = views
+            .page(ViewPageRequest {
+                view: definition.identity.clone(),
+                directory: plan.root.clone(),
+                generation: Some(plan.generation.clone()),
+                after: String::new(),
+                limit: 128,
+            })
+            .await
+            .unwrap();
+        assert!(first_page.has_more);
+        assert_eq!(first_page.entries, materialized.read_page(0, 128).unwrap());
+
+        // 3. Cold lookup for both first and 65,537th sibling matches materialized lookup_name.
+        for name in ["Same Title", "Same Title (65537)"] {
+            let cold = views
+                .lookup(ViewLookupRequest {
+                    view: definition.identity.clone(),
+                    directory: plan.root.clone(),
+                    generation: plan.generation.clone(),
+                    name: name.into(),
+                })
+                .await
+                .unwrap()
+                .entry
+                .unwrap_or_else(|| panic!("expected cold lookup match for {name}"));
+            let indexed = materialized
+                .lookup_name(name)
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected materialized lookup match for {name}"));
+            assert_eq!(cold, indexed);
+            assert_eq!(cold.name, name);
+        }
     }
 }
