@@ -59,6 +59,7 @@ pub struct ManagementStore {
     pub(crate) connection: DatabaseConnection,
     pub(crate) node_id: String,
     owner: Option<std::sync::Weak<weft_core::service::Owner>>,
+    fixed_routes: std::sync::Arc<std::sync::Mutex<Vec<TrustedFixedRoute>>>,
     pull_receiver: std::sync::Arc<private_pull::Receiver>,
     pub(crate) operations: Option<HostPaths>,
     job_budget: JobBudget,
@@ -102,6 +103,28 @@ impl ManagementStore {
             .ok_or(Error::Closed)
     }
 
+    /// Registers a host-verified fixed mount route eligible for bidirectional private sync
+    /// without a stored `weft_pairing` row. Only trusted host startup code may call this.
+    pub fn attach_fixed_route(&self, route: TrustedFixedRoute) {
+        let mut routes = self.fixed_routes.lock().expect("fixed routes");
+        if !routes.contains(&route) {
+            routes.push(route);
+        }
+    }
+
+    pub(crate) fn lookup_fixed_route(
+        &self,
+        pair_space: &weft_storage::items::ItemSpaceKey,
+        pairing_id: &str,
+    ) -> Option<TrustedFixedRoute> {
+        self.fixed_routes
+            .lock()
+            .expect("fixed routes")
+            .iter()
+            .find(|route| route.pair_space == *pair_space && route.pairing_id == pairing_id)
+            .cloned()
+    }
+
     /// Check the current product schema, record/intent envelopes and SQL
     /// references on a caller-owned, already offline read-only connection.
     /// No pool, transaction, worker, repair or initialization is started here.
@@ -139,6 +162,7 @@ impl ManagementStore {
     pub async fn recover_offline(connection: &DatabaseConnection) -> Result<()> {
         let store = Self {
             owner: None,
+            fixed_routes: Default::default(),
             pull_receiver: Default::default(),
             subscription_gate: Default::default(),
             operations: None,
@@ -178,6 +202,7 @@ impl ManagementStore {
     ) -> Result<Self> {
         let this = Self {
             owner: None,
+            fixed_routes: Default::default(),
             pull_receiver: Default::default(),
             subscription_gate: Default::default(),
             operations: None,

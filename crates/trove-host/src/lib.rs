@@ -216,6 +216,9 @@ impl TroveHost {
             } else {
                 execution_placement::CasOrigin::External
             };
+            let fixed_route = route
+                .as_ref()
+                .and_then(|cfg| weft_account_private::TrustedFixedRoute::from_route_config(cfg).ok());
             let files = if initialize {
                 FileHost::initialize_checked(config.files, cas_root, check).await?
             } else {
@@ -232,6 +235,9 @@ impl TroveHost {
                 let mut store =
                     ManagementStore::open_with_job_budget(&platform, job_budget).await?;
                 store.attach_owner(&owner);
+                if let Some(trusted_route) = fixed_route {
+                    store.attach_fixed_route(trusted_route);
+                }
                 let scratch_location =
                     trove_management::scratch::resolve_scratch_location(files.root());
                 store.attach_host_operations_with_volumes(

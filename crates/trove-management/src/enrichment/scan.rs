@@ -868,9 +868,16 @@ where
                 let provider = obj
                     .get("provider")
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
-                let value = obj.get("value").and_then(Value::as_str).unwrap_or("").trim();
+                let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("").trim();
+                let value = obj
+                    .get("value")
+                    .or_else(|| obj.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
                 if value.is_empty() {
                     continue;
                 }
@@ -879,7 +886,7 @@ where
                         if let Some(p) = provider.clone() {
                             push(
                                 Some(p.clone()),
-                                "ext.clues",
+                                "ext.clues.canonical",
                                 MetadataLookupKey::CanonicalExternalId {
                                     provider: p,
                                     key: value.to_owned(),
@@ -887,7 +894,7 @@ where
                             );
                         }
                     }
-                    "url" => {
+                    "url" | "source_url" => {
                         if facts::validate_public_url(value, "clue url").is_ok() {
                             push(
                                 provider,
@@ -904,8 +911,10 @@ where
                             .and_then(Value::as_str)
                             .unwrap_or("sha256")
                             .to_ascii_lowercase();
+                        // Leave `target_provider` unset for content-hash clues so multi-upstream
+                        // hash-archive lookup providers can match by digest regardless of origin label.
                         push(
-                            provider,
+                            None,
                             "ext.clues",
                             MetadataLookupKey::ContentHash {
                                 algorithm: alg,
@@ -913,7 +922,17 @@ where
                             },
                         );
                     }
-                    "release_code" => {
+                    "sha256" | "blake3" | "md5" => {
+                        push(
+                            None,
+                            "ext.clues",
+                            MetadataLookupKey::ContentHash {
+                                algorithm: kind.to_ascii_lowercase(),
+                                digest: value.to_owned(),
+                            },
+                        );
+                    }
+                    "release_code" | "code" => {
                         push(
                             provider,
                             "ext.clues",
@@ -922,6 +941,18 @@ where
                                 hints: None,
                             },
                         );
+                    }
+                    other if !other.is_empty() => {
+                        if let Some(p) = provider.clone() {
+                            push(
+                                Some(p.clone()),
+                                "ext.clues",
+                                MetadataLookupKey::CanonicalExternalId {
+                                    provider: p,
+                                    key: format!("{other}:{value}"),
+                                },
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -1387,4 +1418,81 @@ pub(crate) fn year_from_epoch_ms(ms: i64) -> Option<i32> {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
     i32::try_from(year).ok()
+}
+
+#[cfg(test)]
+mod clue_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extract_keys_from_clues_array_supports_id_sha256_and_generic_kinds() {
+        let clues = json!([
+            {"id": "d3cd42f9f44a798f7af5c6957b05b16e839277985efe19be7df571000572d84d", "kind": "sha256", "provider": "archive-a"},
+            {"id": "1959565949990060259", "kind": "status_id", "provider": "site-a"},
+            {"id": "ABC-123", "kind": "code", "provider": "catalog-a"},
+            {"value": "https://media.example.test/work/42", "kind": "url", "provider": "site-b"},
+            {"value": "site-a:post:42", "kind": "canonical_external_id", "provider": "site-a"}
+        ]);
+        let mut out = Vec::new();
+        extract_keys_from_clues(&clues, &mut |prov, origin, key| {
+            out.push((prov, origin.to_owned(), key));
+        });
+        assert_eq!(out.len(), 5);
+        assert_eq!(
+            out[0],
+            (
+                None,
+                "ext.clues".to_owned(),
+                MetadataLookupKey::ContentHash {
+                    algorithm: "sha256".to_owned(),
+                    digest: "d3cd42f9f44a798f7af5c6957b05b16e839277985efe19be7df571000572d84d"
+                        .to_owned(),
+                }
+            )
+        );
+        assert_eq!(
+            out[1],
+            (
+                Some("site-a".to_owned()),
+                "ext.clues".to_owned(),
+                MetadataLookupKey::CanonicalExternalId {
+                    provider: "site-a".to_owned(),
+                    key: "status_id:1959565949990060259".to_owned(),
+                }
+            )
+        );
+        assert_eq!(
+            out[2],
+            (
+                Some("catalog-a".to_owned()),
+                "ext.clues".to_owned(),
+                MetadataLookupKey::ReleaseCode {
+                    code: "ABC-123".to_owned(),
+                    hints: None,
+                }
+            )
+        );
+        assert_eq!(
+            out[3],
+            (
+                Some("site-b".to_owned()),
+                "ext.clues".to_owned(),
+                MetadataLookupKey::Url {
+                    url: "https://media.example.test/work/42".to_owned(),
+                }
+            )
+        );
+        assert_eq!(
+            out[4],
+            (
+                Some("site-a".to_owned()),
+                "ext.clues.canonical".to_owned(),
+                MetadataLookupKey::CanonicalExternalId {
+                    provider: "site-a".to_owned(),
+                    key: "site-a:post:42".to_owned(),
+                }
+            )
+        );
+    }
 }

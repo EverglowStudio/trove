@@ -574,6 +574,7 @@ struct PendingBatchItem {
     canonical_key: String,
     covered_fields: Vec<String>,
     query_digest: String,
+    exact_canonical_key: bool,
 }
 
 impl EnrichmentEngine {
@@ -694,38 +695,77 @@ impl EnrichmentEngine {
 
                 // Select only keys matching both provider capability AND account-scope binding!
                 let matched_keys = select_keys_for_provider(&derived_keys, provider, &auth_scope);
-                for key in matched_keys {
+                for (key, exact_canonical_key) in matched_keys {
                     let canonical_key = canonical_lookup_key_string(&key)?;
+                    let clue_cache_key =
+                        if !exact_canonical_key
+                            && matches!(key, MetadataLookupKey::CanonicalExternalId { .. })
+                        {
+                            Some(format!("clue:{canonical_key}"))
+                        } else {
+                            None
+                        };
+                    let digest_key = clue_cache_key.as_deref().unwrap_or(&canonical_key);
                     let q_digest = fetch_query_digest(
                         &target.target_id,
                         &provider.provider_id,
                         &auth_scope_str,
-                        &canonical_key,
+                        digest_key,
                     );
                     if request.resume && completed_queries.contains(&q_digest) {
                         continue;
                     }
                     target_had_query = true;
 
-                    if let Some(hit) = self
-                        .store
-                        .lookup_fetch_cache(
-                            &provider.provider_id,
-                            provider.capability_version,
-                            &provider.rule_version,
-                            &auth_scope,
-                            &canonical_key,
-                            &requested_fields,
-                        )
-                        .await?
-                    {
+                    let cache_hit = if let Some(ref ck) = clue_cache_key {
+                        match self
+                            .store
+                            .lookup_fetch_cache(
+                                &provider.provider_id,
+                                provider.capability_version,
+                                &provider.rule_version,
+                                &auth_scope,
+                                ck,
+                                &requested_fields,
+                            )
+                            .await?
+                        {
+                            Some(hit) => Some(hit),
+                            None => {
+                                self.store
+                                    .lookup_fetch_cache(
+                                        &provider.provider_id,
+                                        provider.capability_version,
+                                        &provider.rule_version,
+                                        &auth_scope,
+                                        &canonical_key,
+                                        &requested_fields,
+                                    )
+                                    .await?
+                            }
+                        }
+                    } else {
+                        self.store
+                            .lookup_fetch_cache(
+                                &provider.provider_id,
+                                provider.capability_version,
+                                &provider.rule_version,
+                                &auth_scope,
+                                &canonical_key,
+                                &requested_fields,
+                            )
+                            .await?
+                    };
+                    if let Some(hit) = cache_hit {
                         match hit.status {
                             MetadataLookupStatus::Verified => {
                                 report.cache_hits += 1;
                                 let validated = validate_entry_candidates(
                                     &provider.provider_id,
+                                    &provider.url_patterns,
                                     &auth_scope,
                                     &key,
+                                    exact_canonical_key,
                                     &hit.candidates,
                                     hit.lossy,
                                 )?;
@@ -790,6 +830,7 @@ impl EnrichmentEngine {
                         canonical_key,
                         covered_fields: covered_fields.clone(),
                         query_digest: q_digest,
+                        exact_canonical_key,
                     });
                 }
             }
@@ -901,8 +942,10 @@ impl EnrichmentEngine {
                         ) {
                             validate_entry_candidates(
                                 &provider.provider_id,
+                                &provider.url_patterns,
                                 &effective_scope,
                                 &item.query.key,
+                                item.exact_canonical_key,
                                 &entry.candidates,
                                 entry_lossy,
                             )?
@@ -944,13 +987,20 @@ impl EnrichmentEngine {
                                 }
                             }
                             if !entry_lossy || !cache_covered_fields.is_empty() {
+                                let cache_key = select_fetch_cache_write_key(
+                                    &provider.provider_id,
+                                    &item.query.key,
+                                    item.exact_canonical_key,
+                                    &item.canonical_key,
+                                    &cached_candidates,
+                                );
                                 self.store
                                     .put_fetch_cache(FetchCacheWrite {
                                         provider_id: provider.provider_id.clone(),
                                         capability_version: provider.capability_version,
                                         rule_version: provider.rule_version.clone(),
                                         auth_scope: effective_scope_str.clone(),
-                                        canonical_key: item.canonical_key.clone(),
+                                        canonical_key: cache_key,
                                         covered_fields: cache_covered_fields,
                                         lossy: entry_lossy,
                                         status: entry.status,
@@ -1304,8 +1354,10 @@ struct ValidatedCandidate {
 
 fn validate_entry_candidates(
     provider_id: &str,
+    provider_url_patterns: &[String],
     auth_scope: &AuthScopeKey,
     queried_key: &MetadataLookupKey,
+    exact_canonical_key: bool,
     candidates: &[MetadataCandidate],
     lossy: bool,
 ) -> Result<Vec<ValidatedCandidate>> {
@@ -1332,18 +1384,31 @@ fn validate_entry_candidates(
         facts::validate_public_text(&cand.canonical_external_id, "candidate canonical_external_id")
             .map_err(|e| Error::Catalog(Arc::new(e)))?;
 
-        // P1-9: For exact `CanonicalExternalId` lookups, verify returned canonical identity
-        // matches the queried provider & key!
+        // P1-9: For exact `work_external_id` `CanonicalExternalId` lookups, verify returned
+        // canonical identity matches the queried provider AND key byte-for-byte.
+        // For unnormalized `ext.clues` lookups (`exact_canonical_key == false`), allow the
+        // provider to normalize the raw clue (e.g. `post_id:123` -> `provider:post:123`)
+        // while still enforcing provider equivalence or declared host-overlay claim!
         if let MetadataLookupKey::CanonicalExternalId {
             provider: q_prov,
             key: q_key,
         } = queried_key
-            && (!identity::providers_equivalent(&canonical_provider, q_prov)
-                || cand.canonical_external_id != *q_key)
         {
-            return Err(Error::Evidence(
-                "metadata lookup candidate canonical_external_id does not match queried key",
-            ));
+            if exact_canonical_key {
+                if !identity::providers_equivalent(&canonical_provider, q_prov)
+                    || cand.canonical_external_id != *q_key
+                {
+                    return Err(Error::Evidence(
+                        "metadata lookup candidate canonical_external_id does not match queried key",
+                    ));
+                }
+            } else if !identity::providers_equivalent(&canonical_provider, q_prov)
+                && !url_patterns_claim_clue_provider(provider_url_patterns, q_prov)
+            {
+                return Err(Error::Evidence(
+                    "metadata lookup candidate provider does not match queried clue provider",
+                ));
+            }
         }
 
         // P1-4: Validate provenance fields recursively before caching!
@@ -1596,11 +1661,37 @@ fn resolve_provider_auth_scope(
     }
 }
 
+fn url_patterns_claim_clue_provider(url_patterns: &[String], clue_provider: &str) -> bool {
+    let slug = clue_provider.trim().to_ascii_lowercase();
+    if slug.len() < 2
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return false;
+    }
+    let prefix = format!("{slug}.");
+    url_patterns.iter().any(|pat| {
+        let p = pat.trim().to_ascii_lowercase();
+        p.strip_prefix("host:")
+            .is_some_and(|host| host.starts_with(&prefix))
+    })
+}
+
+fn provider_accepts_clue_source(
+    provider: &MetadataLookupProviderInfo,
+    clue_provider: &str,
+    from_clues: bool,
+) -> bool {
+    identity::providers_equivalent(clue_provider, &provider.provider_id)
+        || (from_clues && url_patterns_claim_clue_provider(&provider.url_patterns, clue_provider))
+}
+
 fn select_keys_for_provider(
     derived_keys: &[DerivedLookupKey],
     provider: &MetadataLookupProviderInfo,
     auth_scope: &AuthScopeKey,
-) -> Vec<MetadataLookupKey> {
+) -> Vec<(MetadataLookupKey, bool)> {
     let mut out = Vec::new();
     for dk in derived_keys {
         if !provider.key_kinds.contains(&dk.key.kind()) {
@@ -1614,13 +1705,14 @@ fn select_keys_for_provider(
                 _ => continue,
             }
         }
+        let from_clues = dk.origin == "ext.clues";
         if let Some(target_prov) = dk.target_provider.as_deref()
-            && !identity::providers_equivalent(target_prov, &provider.provider_id)
+            && !provider_accepts_clue_source(provider, target_prov, from_clues)
         {
             continue;
         }
         if let MetadataLookupKey::CanonicalExternalId { provider: kp, .. } = &dk.key
-            && !identity::providers_equivalent(kp, &provider.provider_id)
+            && !provider_accepts_clue_source(provider, kp, from_clues)
         {
             continue;
         }
@@ -1630,16 +1722,51 @@ fn select_keys_for_provider(
         {
             continue;
         }
-        out.push(dk.key.clone());
+        out.push((dk.key.clone(), !from_clues));
     }
     out
+}
+
+fn select_fetch_cache_write_key(
+    provider_id: &str,
+    queried_key: &MetadataLookupKey,
+    exact_canonical_key: bool,
+    base_canonical_key: &str,
+    candidates: &[MetadataCandidate],
+) -> String {
+    if !exact_canonical_key
+        && let MetadataLookupKey::CanonicalExternalId {
+            provider: q_prov,
+            key: q_key,
+        } = queried_key
+    {
+        let canonical_provider = identity::canonical_publication_provider(provider_id)
+            .unwrap_or_else(|_| provider_id.to_owned());
+        let normalized_or_overlay = !identity::providers_equivalent(&canonical_provider, q_prov)
+            || candidates
+                .iter()
+                .any(|cand| cand.canonical_external_id != *q_key);
+        if normalized_or_overlay {
+            return format!("clue:{base_canonical_key}");
+        }
+    }
+    base_canonical_key.to_owned()
 }
 
 fn url_matches_any_pattern(url: &str, patterns: &[String]) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
+    let scheme = parsed.scheme().to_ascii_lowercase();
     let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let authority = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.clone(),
+    };
+    let path_and_query = match parsed.query() {
+        Some(q) => format!("{}?{q}", parsed.path()).to_ascii_lowercase(),
+        None => parsed.path().to_ascii_lowercase(),
+    };
     let full_lower = url.to_ascii_lowercase();
     patterns.iter().any(|pat| {
         let p = pat.trim().to_ascii_lowercase();
@@ -1647,13 +1774,81 @@ fn url_matches_any_pattern(url: &str, patterns: &[String]) -> bool {
             return true;
         }
         if let Some(host_pat) = p.strip_prefix("host:") {
-            host == host_pat || host.ends_with(&format!(".{host_pat}"))
-        } else if let Some(prefix) = p.strip_suffix('*') {
-            full_lower.starts_with(prefix) || host.starts_with(prefix)
+            if host_pat.contains('*') {
+                glob_matches(host_pat, &host)
+            } else {
+                host == host_pat || host.ends_with(&format!(".{host_pat}"))
+            }
+        } else if let Some((pat_scheme, rest)) = p.split_once("://") {
+            if pat_scheme != scheme {
+                return false;
+            }
+            let (pat_auth, pat_path) = match rest.find('/') {
+                Some(idx) => (&rest[..idx], Some(&rest[idx..])),
+                None => (rest, None),
+            };
+            // Match authority separately from path so wildcards in the host segment
+            // can never cross `/` into the path of an unrelated host.
+            let auth_target = if pat_auth.contains(':') {
+                authority.as_str()
+            } else {
+                host.as_str()
+            };
+            let auth_ok = if pat_auth.contains('*') {
+                glob_matches(pat_auth, auth_target)
+            } else {
+                auth_target == pat_auth
+            };
+            if !auth_ok {
+                return false;
+            }
+            match pat_path {
+                Some(pp) => {
+                    if pp.contains('*') {
+                        glob_matches(pp, &path_and_query)
+                    } else if pp.ends_with('/') {
+                        path_and_query.starts_with(pp)
+                    } else {
+                        path_and_query == pp
+                    }
+                }
+                None => true,
+            }
+        } else if p.contains('*') {
+            glob_matches(&p, &host)
         } else {
             host == p || host.ends_with(&format!(".{p}")) || full_lower.contains(&p)
         }
     })
+}
+
+/// Linear-time wildcard glob matcher (`*` matches zero or more bytes).
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn matched_key_kind_str(kind: MetadataLookupKeyKind) -> &'static str {
@@ -1663,5 +1858,213 @@ fn matched_key_kind_str(kind: MetadataLookupKeyKind) -> &'static str {
         MetadataLookupKeyKind::ContentHash => "content_hash",
         MetadataLookupKeyKind::ReleaseCode => "release_code",
         MetadataLookupKeyKind::TitleHints => "title_hints",
+    }
+}
+
+#[cfg(test)]
+mod pattern_tests {
+    use super::*;
+
+    #[test]
+    fn url_matches_any_pattern_supports_mid_pattern_wildcards() {
+        let patterns = vec![
+            "https://mirror*.example.test/v/*".to_owned(),
+            "https://*.video.example.test/watch/*".to_owned(),
+            "host:api*.example.net".to_owned(),
+        ];
+        assert!(url_matches_any_pattern(
+            "https://mirror36.example.test/v/69q17",
+            &patterns
+        ));
+        assert!(url_matches_any_pattern(
+            "https://mirror.example.test/v/abc",
+            &patterns
+        ));
+        assert!(!url_matches_any_pattern(
+            "https://mirror36.example.test/other/69q17",
+            &patterns
+        ));
+        assert!(url_matches_any_pattern(
+            "https://ja.video.example.test/watch/123",
+            &patterns
+        ));
+        assert!(url_matches_any_pattern(
+            "https://api2.example.net/items/9",
+            &patterns
+        ));
+        assert!(!url_matches_any_pattern(
+            "https://unrelated.example.org/v/1",
+            &patterns
+        ));
+        // Host wildcards must NEVER match across the `/` authority boundary!
+        assert!(!url_matches_any_pattern(
+            "https://evil.test/mirror1.example.test/v/123",
+            &patterns
+        ));
+        assert!(!url_matches_any_pattern(
+            "https://mirror1.evil.test/example.test/v/123",
+            &patterns
+        ));
+        assert!(!url_matches_any_pattern(
+            "https://evil.test/a.video.example.test/watch/123",
+            &patterns
+        ));
+        assert!(!url_matches_any_pattern(
+            "http://mirror36.example.test/v/69q17",
+            &patterns
+        ));
+    }
+
+    #[test]
+    fn clue_routing_and_normalization_work_without_weakening_exact_work_identity_checks() {
+        let generic_web = MetadataLookupProviderInfo {
+            provider_id: "trove.browser".into(),
+            capability_version: 1,
+            rule_version: "v1".into(),
+            auth_mode: MetadataLookupAuthMode::Anonymous,
+            key_kinds: vec![
+                MetadataLookupKeyKind::CanonicalExternalId,
+                MetadataLookupKeyKind::Url,
+            ],
+            max_batch_size: 10,
+            url_patterns: vec!["host:video-site.example".into(), "*".into()],
+        };
+        let site_a = MetadataLookupProviderInfo {
+            provider_id: "trove.site-a".into(),
+            capability_version: 1,
+            rule_version: "v1".into(),
+            auth_mode: MetadataLookupAuthMode::Anonymous,
+            key_kinds: vec![MetadataLookupKeyKind::CanonicalExternalId],
+            max_batch_size: 10,
+            url_patterns: vec![],
+        };
+
+        let clue_for_site_a = DerivedLookupKey {
+            target_provider: Some("site-a".into()),
+            required_account_scope: None,
+            origin: "ext.clues".into(),
+            key: MetadataLookupKey::CanonicalExternalId {
+                provider: "site-a".into(),
+                key: "post_id:888999".into(),
+            },
+        };
+        let clue_for_overlay = DerivedLookupKey {
+            target_provider: Some("video-site".into()),
+            required_account_scope: None,
+            origin: "ext.clues".into(),
+            key: MetadataLookupKey::CanonicalExternalId {
+                provider: "video-site".into(),
+                key: "video_id:abc123".into(),
+            },
+        };
+        let exact_clue = DerivedLookupKey {
+            target_provider: Some("site-a".into()),
+            required_account_scope: None,
+            origin: "ext.clues.canonical".into(),
+            key: MetadataLookupKey::CanonicalExternalId {
+                provider: "site-a".into(),
+                key: "site-a:post:888999".into(),
+            },
+        };
+        let exact_work = DerivedLookupKey {
+            target_provider: Some("trove.site-a".into()),
+            required_account_scope: None,
+            origin: "work_external_id".into(),
+            key: MetadataLookupKey::CanonicalExternalId {
+                provider: "trove.site-a".into(),
+                key: "site-a:post:888999".into(),
+            },
+        };
+
+        // Overlay clue routes to generic_web via declared `host:video-site.example` pattern,
+        // while `site-a` clue does NOT leak into generic_web!
+        let web_keys = select_keys_for_provider(
+            &[clue_for_site_a.clone(), clue_for_overlay.clone()],
+            &generic_web,
+            &AuthScopeKey::Anonymous,
+        );
+        assert_eq!(web_keys.len(), 1);
+        assert_eq!(web_keys[0], (clue_for_overlay.key.clone(), false));
+
+        // Site-A receives its raw clue (`exact_canonical_key = false`), explicit canonical clue
+        // (`exact_canonical_key = true`), and exact work key (`exact_canonical_key = true`).
+        let a_keys = select_keys_for_provider(
+            &[clue_for_site_a.clone(), exact_clue.clone(), exact_work.clone()],
+            &site_a,
+            &AuthScopeKey::Anonymous,
+        );
+        assert_eq!(a_keys.len(), 3);
+        assert!(!a_keys[0].1);
+        assert!(a_keys[1].1);
+        assert!(a_keys[2].1);
+
+        // Cache write key partitions normalized clue responses (`clue:...`) from exact
+        // canonical refreshes while allowing byte-identical clue hits to share the base key.
+        let normalized_cand = MetadataCandidate {
+            entity_kind: MetadataEntityKind::Work,
+            canonical_external_id: "site-a:post:888999".into(),
+            source_tier: MetadataSourceTier::Official,
+            matched_key: MetadataLookupKeyKind::CanonicalExternalId,
+            confidence_bps: 9800,
+            provenance: trove_integration_protocol::MetadataProvenance {
+                provider_id: "trove.site-a".into(),
+                endpoint_kind: "public_api".into(),
+                fetched_at_ms: 1_700_000_000_000,
+                canonical_url: None,
+                raw_ref: None,
+            },
+            metadata: Default::default(),
+            field_confidence_bps: Default::default(),
+        };
+        let raw_base = canonical_lookup_key_string(&clue_for_site_a.key).unwrap();
+        let norm_cache_key = select_fetch_cache_write_key(
+            "trove.site-a",
+            &clue_for_site_a.key,
+            false,
+            &raw_base,
+            std::slice::from_ref(&normalized_cand),
+        );
+        assert_eq!(norm_cache_key, format!("clue:{raw_base}"));
+        let exact_base = canonical_lookup_key_string(&exact_work.key).unwrap();
+        let exact_cache_key = select_fetch_cache_write_key(
+            "trove.site-a",
+            &exact_work.key,
+            false,
+            &exact_base,
+            std::slice::from_ref(&normalized_cand),
+        );
+        assert_eq!(exact_cache_key, exact_base);
+
+        // Clue lookup normalizes `post_id:888999` -> `site-a:post:888999` cleanly!
+        assert!(
+            validate_entry_candidates(
+                "trove.site-a",
+                &[],
+                &AuthScopeKey::Anonymous,
+                &clue_for_site_a.key,
+                false,
+                std::slice::from_ref(&normalized_cand),
+                false,
+            )
+            .is_ok()
+        );
+
+        // Exact work_external_id lookup STILL strictly rejects any key mismatch!
+        let swapped = MetadataCandidate {
+            canonical_external_id: "site-a:post:999999".into(),
+            ..normalized_cand
+        };
+        assert!(
+            validate_entry_candidates(
+                "trove.site-a",
+                &[],
+                &AuthScopeKey::Anonymous,
+                &exact_work.key,
+                true,
+                &[swapped],
+                false,
+            )
+            .is_err()
+        );
     }
 }
