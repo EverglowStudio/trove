@@ -12,7 +12,10 @@ use std::{
     path::PathBuf,
     pin::Pin,
     process::{Output, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{io::AsyncWriteExt, net::UnixListener, process::Command, sync::Notify};
@@ -40,8 +43,9 @@ use trove_management::{
     Management, ManagementStore,
     api::*,
     enrichment::{
-        EnrichmentStore, FixtureLookupEntry, FixtureMetadataLookup, MetadataLookupBackend,
-        MetadataLookupInvocation, MetadataLookupProviderInfo, MetadataLookupResult,
+        ApplyRequest, EnrichmentEngine, EnrichmentStore, FixtureLookupEntry, FixtureMetadataLookup,
+        MetadataLookupBackend, MetadataLookupInvocation, MetadataLookupProviderInfo,
+        MetadataLookupResult,
     },
     rpc::{self, Authorizer, MAX_CONTROL_BYTES, Rpc, UnixClient},
 };
@@ -78,6 +82,24 @@ struct RpcHarness {
 impl RpcHarness {
     async fn open_with_authorizer(
         authorize: Option<Authorizer>,
+        policy: PromotionSourcePolicy,
+        backend: Option<Arc<dyn MetadataLookupBackend>>,
+    ) -> Self {
+        Self::open_with_options(authorize, false, policy, backend).await
+    }
+
+    async fn open_remote_with_lock_override(
+        authorize: Authorizer,
+        allow_lock_override: bool,
+        policy: PromotionSourcePolicy,
+        backend: Option<Arc<dyn MetadataLookupBackend>>,
+    ) -> Self {
+        Self::open_with_options(Some(authorize), allow_lock_override, policy, backend).await
+    }
+
+    async fn open_with_options(
+        authorize: Option<Authorizer>,
+        allow_lock_override: bool,
         policy: PromotionSourcePolicy,
         backend: Option<Arc<dyn MetadataLookupBackend>>,
     ) -> Self {
@@ -133,7 +155,7 @@ impl RpcHarness {
         let mgmt_clone = management.clone();
         let server_task = if let Some(auth) = authorize {
             tokio::spawn(async move {
-                let rpc = Rpc::new(mgmt_clone, auth);
+                let rpc = Rpc::new(mgmt_clone, auth).with_lock_override_allowed(allow_lock_override);
                 let service = connectrpc::ConnectRpcService::new(
                     Arc::new(rpc).register(connectrpc::Router::new()),
                 )
@@ -2110,6 +2132,1221 @@ async fn enrich_fetch_max_queries_resume_and_preview_only_conflicts_over_rpc() {
     assert!(preview.lane_a_pure_meta.is_empty());
     assert!(preview.lane_b_view_fields.is_empty());
     assert!(preview.lane_b_promotions.is_empty());
+
+    harness.close().await;
+}
+
+// ============================================================================
+// Targeted Regression Tests for Codex P1-1 through P1-8
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_1_lock_override_rejected_on_promote_work_and_unauthorized_remote_patch() {
+    let allow_all: Authorizer = Arc::new(|_| Ok(()));
+    let remote = RpcHarness::open_remote_with_lock_override(
+        allow_all.clone(),
+        false,
+        PromotionSourcePolicy::standard(),
+        None,
+    )
+    .await;
+    let remote_client = remote.client().await;
+
+    let (work_id, _, _) = remote
+        .create_work_with_file(
+            "local",
+            "trove.local",
+            "p1-1-lock-target",
+            "User Locked Title",
+            "p1-1.mp4",
+            b"p1-1 payload",
+            None,
+        )
+        .await;
+
+    // Locking fields is allowed over remote RPC.
+    remote_client
+        .patch_catalog_metadata(PatchCatalogMetadataRequest {
+            workspace_id: WORKSPACE.into(),
+            item_id: work_id.clone(),
+            lock_fields: vec!["title".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Remote caller WITHOUT host lock-override grant MUST NOT bypass via `force_locked: true`.
+    let force_err = remote_client
+        .patch_catalog_metadata(PatchCatalogMetadataRequest {
+            workspace_id: WORKSPACE.into(),
+            item_id: work_id.clone(),
+            title: Some("Remote Forced Title".into()),
+            force_locked: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(force_err.code, connectrpc::ErrorCode::PermissionDenied);
+
+    // Remote caller MUST NOT bypass via two-step `unlock_fields`.
+    let unlock_err = remote_client
+        .patch_catalog_metadata(PatchCatalogMetadataRequest {
+            workspace_id: WORKSPACE.into(),
+            item_id: work_id.clone(),
+            unlock_fields: vec!["title".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(unlock_err.code, connectrpc::ErrorCode::PermissionDenied);
+
+    // Verify title and lock remain intact.
+    let live = remote.library().catalog().get(work_id.clone()).await.unwrap();
+    assert_eq!(live.summary.title, "User Locked Title");
+    assert!(facts::is_field_locked(&facts::read_locked_fields(&live), "title"));
+    remote.close().await;
+
+    // Host-granted remote override (`with_lock_override_allowed(true)`) succeeds.
+    let granted = RpcHarness::open_remote_with_lock_override(
+        allow_all,
+        true,
+        PromotionSourcePolicy::standard(),
+        None,
+    )
+    .await;
+    let granted_client = granted.client().await;
+    let (granted_work, _, _) = granted
+        .create_work_with_file(
+            "local",
+            "trove.local",
+            "p1-1-granted",
+            "Original",
+            "p1-1-g.mp4",
+            b"granted payload",
+            None,
+        )
+        .await;
+    granted_client
+        .patch_catalog_metadata(PatchCatalogMetadataRequest {
+            workspace_id: WORKSPACE.into(),
+            item_id: granted_work.clone(),
+            lock_fields: vec!["title".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let unlocked = granted_client
+        .patch_catalog_metadata(PatchCatalogMetadataRequest {
+            workspace_id: WORKSPACE.into(),
+            item_id: granted_work.clone(),
+            title: Some("Authorized Override".into()),
+            unlock_fields: vec!["title".into()],
+            force_locked: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(unlocked.changed);
+    let live_granted = granted
+        .library()
+        .catalog()
+        .get(granted_work.clone())
+        .await
+        .unwrap();
+    assert_eq!(live_granted.summary.title, "Authorized Override");
+    assert!(!facts::is_field_locked(
+        &facts::read_locked_fields(&live_granted),
+        "title"
+    ));
+
+    // PromoteWork MUST ALWAYS reject `force_locked: true` AND non-empty `unlock_fields`
+    // in `post_promotion_patch_json` — even on a trusted local admin endpoint!
+    let local = RpcHarness::open_local(PromotionSourcePolicy::standard(), None).await;
+    let local_client = local.client().await;
+    let (promo_work, promo_art, _) = local
+        .create_work_with_file(
+            "local",
+            "trove.local",
+            "p1-1-promo",
+            "Promo Local",
+            "p1-1-p.mp4",
+            b"promo payload",
+            None,
+        )
+        .await;
+    for bad_patch in [
+        json!({"summary": "Forced", "force_locked": true}),
+        json!({"summary": "Unlocked", "unlock_fields": ["title"]}),
+    ] {
+        let err = local_client
+            .promote_work(PromoteWorkRequest {
+                workspace_id: WORKSPACE.into(),
+                source_work_id: promo_work.clone(),
+                provider: PROVIDER_A.into(),
+                target_work_external_id: "work:p1-1-blocked".into(),
+                post_promotion_patch_json: Some(serde_json::to_vec(&bad_patch).unwrap()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, connectrpc::ErrorCode::InvalidArgument);
+    }
+    // Zero members moved: source work and artifact remain alive.
+    assert!(
+        local
+            .library()
+            .catalog()
+            .get(promo_work)
+            .await
+            .unwrap()
+            .summary
+            .alive
+    );
+    assert!(
+        local
+            .library()
+            .catalog()
+            .get(promo_art)
+            .await
+            .unwrap()
+            .summary
+            .alive
+    );
+    granted.close().await;
+    local.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_2_patch_catalog_metadata_commits_scalars_authors_and_tags_atomically_with_cas() {
+    let harness = RpcHarness::open_local(PromotionSourcePolicy::standard(), None).await;
+    let client = harness.client().await;
+
+    let (work_id, _, _) = harness
+        .create_work_with_file(
+            "local",
+            "trove.local",
+            "p1-2-atomic",
+            "Before Atomic",
+            "p1-2.mp4",
+            b"p1-2 payload",
+            None,
+        )
+        .await;
+
+    let v0 = harness.library().state().await.unwrap().applied_version;
+    let patched = client
+        .patch_catalog_metadata(PatchCatalogMetadataRequest {
+            workspace_id: WORKSPACE.into(),
+            item_id: work_id.clone(),
+            title: Some("After Atomic".into()),
+            summary: Some("Atomic Summary".into()),
+            ext_set_json: Some(serde_json::to_vec(&json!({"atomic_key": "ok"})).unwrap()),
+            expected_graph_version_json: Some(serde_json::to_vec(&v0).unwrap()),
+            assertion_provider: Some(PROVIDER_A.into()),
+            authors: vec![CatalogAuthorPatch {
+                display_name: "Atomic Author".into(),
+                role: "author".into(),
+                ..Default::default()
+            }],
+            tags: vec![CatalogTagPatch {
+                namespace: Some("genre".into()),
+                key: "atomic-tag".into(),
+                display_name: Some("Atomic Tag".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(patched.changed);
+    assert!(patched.applied_fields.iter().any(|f| f == "title"));
+    assert!(patched.applied_fields.iter().any(|f| f == "authors"));
+    assert!(patched.applied_fields.iter().any(|f| f == "tags"));
+
+    let v1 = harness.library().state().await.unwrap().applied_version;
+    // Advance graph version independently so `v1` becomes stale.
+    client
+        .patch_catalog_metadata(PatchCatalogMetadataRequest {
+            workspace_id: WORKSPACE.into(),
+            item_id: work_id.clone(),
+            user_note: Some("Concurrent edit".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Attempt a combined scalar + ext + author + tag patch pinned to stale `v1`:
+    // MUST abort cleanly with ZERO partial commit of scalars, authors, or tags.
+    let conflict_err = client
+        .patch_catalog_metadata(PatchCatalogMetadataRequest {
+            workspace_id: WORKSPACE.into(),
+            item_id: work_id.clone(),
+            title: Some("Should Never Commit".into()),
+            ext_set_json: Some(serde_json::to_vec(&json!({"stale_key": true})).unwrap()),
+            expected_graph_version_json: Some(serde_json::to_vec(&v1).unwrap()),
+            assertion_provider: Some(PROVIDER_A.into()),
+            authors: vec![CatalogAuthorPatch {
+                display_name: "Should Never Land Author".into(),
+                role: "author".into(),
+                ..Default::default()
+            }],
+            tags: vec![CatalogTagPatch {
+                namespace: Some("genre".into()),
+                key: "never-land-tag".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(conflict_err.code, connectrpc::ErrorCode::Aborted);
+
+    let live = harness.library().catalog().get(work_id.clone()).await.unwrap();
+    assert_eq!(live.summary.title, "After Atomic");
+    assert!(
+        live.properties
+            .get(facts::EXT_PROPERTY)
+            .and_then(|v| v.get("stale_key"))
+            .is_none()
+    );
+    let tag_page = harness
+        .library()
+        .query(
+            trove_core::library::ItemQuery {
+                scope: trove_core::library::ItemQueryScope::Children {
+                    parent: work_id.clone(),
+                    relation: trove_core::library::catalog::WORK_TAG_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            32,
+        )
+        .await
+        .unwrap();
+    assert!(tag_page.entries.iter().all(|e| e.item.title != "never-land-tag"));
+
+    harness.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_3_patch_catalog_metadata_rejects_empty_cas_version_strings() {
+    let harness = RpcHarness::open_local(PromotionSourcePolicy::standard(), None).await;
+    let client = harness.client().await;
+
+    let (work_id, _, _) = harness
+        .create_work_with_file(
+            "local",
+            "trove.local",
+            "p1-3-empty-cas",
+            "Unchanged Title",
+            "p1-3.mp4",
+            b"p1-3 payload",
+            None,
+        )
+        .await;
+
+    for empty_bytes in [Vec::new(), b"   \n\t ".to_vec()] {
+        let err_graph = client
+            .patch_catalog_metadata(PatchCatalogMetadataRequest {
+                workspace_id: WORKSPACE.into(),
+                item_id: work_id.clone(),
+                title: Some("Bypassed CAS".into()),
+                expected_graph_version_json: Some(empty_bytes.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_graph.code, connectrpc::ErrorCode::InvalidArgument);
+
+        let err_body = client
+            .patch_catalog_metadata(PatchCatalogMetadataRequest {
+                workspace_id: WORKSPACE.into(),
+                item_id: work_id.clone(),
+                title: Some("Bypassed Body CAS".into()),
+                expected_body_version_json: Some(empty_bytes.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_body.code, connectrpc::ErrorCode::InvalidArgument);
+
+        let err_ext = client
+            .patch_catalog_metadata(PatchCatalogMetadataRequest {
+                workspace_id: WORKSPACE.into(),
+                item_id: work_id.clone(),
+                ext_set_json: Some(empty_bytes),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_ext.code, connectrpc::ErrorCode::InvalidArgument);
+    }
+
+    assert_eq!(
+        harness
+            .library()
+            .catalog()
+            .get(work_id)
+            .await
+            .unwrap()
+            .summary
+            .title,
+        "Unchanged Title"
+    );
+    harness.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_4_promote_work_rejects_invalid_post_promotion_patch_upfront_with_zero_members_moved() {
+    let harness = RpcHarness::open_local(PromotionSourcePolicy::standard(), None).await;
+    let client = harness.client().await;
+
+    let (work_id, art_id, _) = harness
+        .create_work_with_file(
+            "local",
+            "trove.local",
+            "p1-4-invalid-patch",
+            "Local Work",
+            "p1-4.mp4",
+            b"p1-4 payload",
+            None,
+        )
+        .await;
+
+    let invalid_rating = serde_json::to_vec(&json!({"rating100": 101})).unwrap();
+    let invalid_secret_url =
+        serde_json::to_vec(&json!({"source_url": "https://catalog-a.example/item?token=secret"}))
+            .unwrap();
+
+    for (dry_run, payload) in [
+        (true, invalid_rating.clone()),
+        (false, invalid_rating),
+        (false, invalid_secret_url),
+    ] {
+        let err = client
+            .promote_work(PromoteWorkRequest {
+                workspace_id: WORKSPACE.into(),
+                source_work_id: work_id.clone(),
+                provider: PROVIDER_A.into(),
+                target_work_external_id: "work:p1-4-should-not-exist".into(),
+                post_promotion_patch_json: Some(payload),
+                dry_run,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, connectrpc::ErrorCode::InvalidArgument);
+    }
+
+    // Source work and artifact MUST remain untouched and alive; canonical work was NEVER created.
+    assert!(
+        harness
+            .library()
+            .catalog()
+            .get(work_id)
+            .await
+            .unwrap()
+            .summary
+            .alive
+    );
+    assert!(
+        harness
+            .library()
+            .catalog()
+            .get(art_id)
+            .await
+            .unwrap()
+            .summary
+            .alive
+    );
+    let maybe_canon = harness
+        .library()
+        .catalog()
+        .lookup(
+            Some(WORK_TYPE.into()),
+            ExternalId {
+                namespace: PROVIDER_A.into(),
+                value: "work:p1-4-should-not-exist".into(),
+            },
+            String::new(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(maybe_canon.entries.is_empty());
+
+    harness.close().await;
+}
+
+struct LateCancelRacingBackend {
+    inner: Arc<FixtureMetadataLookup>,
+    enrichment_root: PathBuf,
+    run_id: std::sync::Mutex<Option<String>>,
+}
+
+impl MetadataLookupBackend for LateCancelRacingBackend {
+    fn list_providers<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = trove_management::Result<Vec<MetadataLookupProviderInfo>>> + Send + 'a>>
+    {
+        self.inner.list_providers()
+    }
+
+    fn lookup_metadata<'a>(
+        &'a self,
+        invocation: MetadataLookupInvocation,
+    ) -> Pin<Box<dyn Future<Output = trove_management::Result<MetadataLookupResult>> + Send + 'a>> {
+        Box::pin(async move {
+            let result = self.inner.lookup_metadata(invocation).await?;
+            // Simulate a late `EnrichCancel` landing right before fetch finalizes state!
+            let run_id = self.run_id.lock().unwrap().clone();
+            if let Some(run_id) = run_id {
+                let store = EnrichmentStore::open_in_data_root(&self.enrichment_root)
+                    .await
+                    .unwrap();
+                let _ = store.cancel_run_if_not_terminal(&run_id).await.unwrap();
+                store.close().await.unwrap();
+            }
+            Ok(result)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_5_enrich_cancel_refuses_cancelled_runs_preserves_state_and_stops_apply_resume() {
+    let url = "https://catalog-a.example/works/p1-5";
+    let fixture = fixture_backend_for_url(url, "work:p1-5", "P1-5 Work");
+    let harness = RpcHarness::open_local(PromotionSourcePolicy::standard(), Some(fixture.clone())).await;
+    let client = harness.client().await;
+
+    let mut props = ItemProperties::new();
+    props.insert(facts::SOURCE_URL.into(), Value::String(url.into()));
+    let (work_id, _, _) = harness
+        .create_work_with_file(
+            "local",
+            "trove.local",
+            "p1-5-work",
+            "P1-5 Work",
+            "p1-5.mp4",
+            b"p1-5 payload",
+            Some(props),
+        )
+        .await;
+
+    // Part A: Cancelled run MUST refuse starting Fetch, Preview, ResolveDecision, and Apply.
+    let scan = client
+        .enrich_scan(EnrichScanRequest {
+            workspace_id: WORKSPACE.into(),
+            work_ids: vec![work_id.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    client
+        .enrich_cancel(EnrichCancelRequest {
+            run_id: scan.run_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let fetch_err = client
+        .enrich_fetch(EnrichFetchRequest {
+            run_id: scan.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(fetch_err.code, connectrpc::ErrorCode::FailedPrecondition);
+
+    let preview_err = client
+        .enrich_preview(EnrichPreviewRequest {
+            run_id: scan.run_id.clone(),
+            accept_threshold: EnrichAcceptThreshold::ENRICH_ACCEPT_THRESHOLD_STRONG.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(preview_err.code, connectrpc::ErrorCode::FailedPrecondition);
+
+    let resolve_err = client
+        .enrich_resolve_decision(EnrichResolveDecisionRequest {
+            run_id: scan.run_id.clone(),
+            work_item_id: work_id.clone(),
+            field_path: "summary".into(),
+            resolution: EnrichManualResolution::ENRICH_MANUAL_RESOLUTION_SKIP.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(resolve_err.code, connectrpc::ErrorCode::FailedPrecondition);
+
+    let apply_err = client
+        .enrich_apply(EnrichApplyRequest {
+            run_id: scan.run_id.clone(),
+            dry_run: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(apply_err.code, connectrpc::ErrorCode::FailedPrecondition);
+
+    // Part B: Late cancel during fetch MUST NOT be overwritten to `fetched`.
+    let racing_backend = Arc::new(LateCancelRacingBackend {
+        inner: fixture,
+        enrichment_root: harness.root.clone(),
+        run_id: std::sync::Mutex::new(None),
+    });
+    harness
+        .management
+        .set_metadata_lookup_backend(racing_backend.clone());
+    let scan_race = client
+        .enrich_scan(EnrichScanRequest {
+            workspace_id: WORKSPACE.into(),
+            work_ids: vec![work_id.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    *racing_backend.run_id.lock().unwrap() = Some(scan_race.run_id.clone());
+    let fetch_race = client
+        .enrich_fetch(EnrichFetchRequest {
+            run_id: scan_race.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(fetch_race.cancelled);
+    let status_after_race = client
+        .enrich_status(EnrichStatusRequest {
+            run_id: scan_race.run_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(status_after_race.state, "cancelled");
+
+    // Part C: `Apply(resume: true)` respects `cancel.is_cancelled()` checkpoints inside
+    // BOTH `pending` and `graph_committed` resume loops without mutating intents!
+    let store = harness.management.enrichment_store().await.unwrap();
+    let resume_run = store
+        .create_run(WORKSPACE, "full", "{}", "{}")
+        .await
+        .unwrap();
+    let v_json = serde_json::to_string(&harness.library().state().await.unwrap().applied_version)
+        .unwrap();
+    let body_ver_json = serde_json::to_string(
+        &harness
+            .library()
+            .catalog()
+            .work_body_version(&work_id)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let pending_intent = store
+        .create_apply_intent(
+            &resume_run.run_id,
+            &work_id,
+            "lane_a",
+            &format!("cmd-pending-{}", id()),
+            &v_json,
+            &body_ver_json,
+            "[]",
+            Some("{}"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let committed_intent = store
+        .create_apply_intent(
+            &resume_run.run_id,
+            &work_id,
+            "lane_a",
+            &format!("cmd-committed-{}", id()),
+            &v_json,
+            &body_ver_json,
+            "[]",
+            None,
+            None,
+            Some("Body text waiting for resume"),
+        )
+        .await
+        .unwrap();
+    store
+        .update_apply_intent_phase(&committed_intent.intent_id, "graph_committed", None, None)
+        .await
+        .unwrap();
+
+    let cancelled_token = CancellationToken::new();
+    cancelled_token.cancel();
+    let engine = EnrichmentEngine::new(store.clone()).with_cancellation(cancelled_token);
+    let apply_resumed = engine
+        .apply(
+            &harness.library(),
+            Some(harness.management.as_ref()),
+            ApplyRequest {
+                run_id: resume_run.run_id.clone(),
+                resume: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(apply_resumed.cancelled);
+    assert_eq!(apply_resumed.applied_works, 0);
+    // Both intents remain untouched at their safe pre-cancel phases.
+    let still_pending = store
+        .list_apply_intents_by_phase(&resume_run.run_id, "pending")
+        .await
+        .unwrap();
+    let still_committed = store
+        .list_apply_intents_by_phase(&resume_run.run_id, "graph_committed")
+        .await
+        .unwrap();
+    assert_eq!(still_pending.len(), 1);
+    assert_eq!(still_pending[0].intent_id, pending_intent.intent_id);
+    assert_eq!(still_committed.len(), 1);
+    assert_eq!(still_committed[0].intent_id, committed_intent.intent_id);
+    assert_eq!(
+        store.require_run(&resume_run.run_id).await.unwrap().state,
+        "cancelled"
+    );
+
+    harness.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_6_enrich_apply_dry_run_is_read_only_and_run_mutations_are_mutually_exclusive() {
+    let url = "https://catalog-a.example/works/p1-6-medium";
+    let fixture = Arc::new(FixtureMetadataLookup::new());
+    fixture.register_provider(MetadataLookupProviderInfo {
+        provider_id: PROVIDER_A.into(),
+        capability_version: 1,
+        rule_version: "2026.12".into(),
+        auth_mode: MetadataLookupAuthMode::Anonymous,
+        key_kinds: vec![MetadataLookupKeyKind::Url],
+        max_batch_size: 8,
+        url_patterns: vec!["https://catalog-a.example/*".into()],
+    });
+    // Confidence 8_200 -> Recommendation::Medium (passes Medium, rejected by Strong!).
+    fixture
+        .insert_response(
+            PROVIDER_A,
+            None,
+            &MetadataLookupKey::Url { url: url.into() },
+            FixtureLookupEntry {
+                status: MetadataLookupStatus::Verified,
+                candidates: vec![MetadataCandidate {
+                    canonical_external_id: "work:p1-6-med".into(),
+                    entity_kind: MetadataEntityKind::Work,
+                    confidence_bps: 8_200,
+                    matched_key: MetadataLookupKeyKind::Url,
+                    source_tier: MetadataSourceTier::Official,
+                    provenance: MetadataProvenance {
+                        provider_id: PROVIDER_A.into(),
+                        endpoint_kind: "api".into(),
+                        canonical_url: Some(url.into()),
+                        raw_ref: None,
+                        fetched_at_ms: 1_700_000_000_000,
+                    },
+                    metadata: NormalizedMetadataPatch {
+                        title: Some("P1-6 Medium Work".into()),
+                        summary: Some("Medium confidence summary".into()),
+                        source_url: Some(url.into()),
+                        ..Default::default()
+                    },
+                    field_confidence_bps: BTreeMap::new(),
+                }],
+                retry_after_ms: None,
+                auth_required: false,
+                diagnostic: None,
+            },
+        )
+        .unwrap();
+
+    let harness = RpcHarness::open_local(PromotionSourcePolicy::standard(), Some(fixture)).await;
+    let client = harness.client().await;
+
+    let mut props = ItemProperties::new();
+    props.insert(facts::SOURCE_URL.into(), Value::String(url.into()));
+    let (work_id, _, _) = harness
+        .create_work_with_file(
+            "local",
+            "trove.local",
+            "p1-6-local",
+            "P1-6 Medium Work",
+            "p1-6.mp4",
+            b"p1-6 payload",
+            Some(props),
+        )
+        .await;
+
+    let scan = client
+        .enrich_scan(EnrichScanRequest {
+            workspace_id: WORKSPACE.into(),
+            work_ids: vec![work_id.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    client
+        .enrich_fetch(EnrichFetchRequest {
+            run_id: scan.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Step 1: Prepare a Medium preview plan (generation 1).
+    let med_preview = client
+        .enrich_preview(EnrichPreviewRequest {
+            run_id: scan.run_id.clone(),
+            accept_threshold: EnrichAcceptThreshold::ENRICH_ACCEPT_THRESHOLD_MEDIUM.into(),
+            pure_meta_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(med_preview.lane_a_pure_meta.len(), 1);
+    let store = harness.management.enrichment_store().await.unwrap();
+    assert_eq!(
+        store
+            .require_run(&scan.run_id)
+            .await
+            .unwrap()
+            .preview_generation,
+        1
+    );
+    let gen1_decisions = store
+        .list_decisions_for_generation(&scan.run_id, 1)
+        .await
+        .unwrap();
+    assert!(gen1_decisions.iter().any(|d| d.field_path == "summary"));
+
+    // Step 2: Run `EnrichApply(dry_run: true, accept_threshold: STRONG)`:
+    // MUST evaluate Strong dry-run WITHOUT advancing `preview_generation` or clobbering Medium decisions!
+    let strong_dry = client
+        .enrich_apply(EnrichApplyRequest {
+            run_id: scan.run_id.clone(),
+            dry_run: true,
+            pure_meta_only: true,
+            accept_threshold: EnrichAcceptThreshold::ENRICH_ACCEPT_THRESHOLD_STRONG.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(strong_dry.dry_run);
+    assert!(strong_dry.dry_run_preview.lane_a_pure_meta.is_empty());
+    assert_eq!(
+        store
+            .require_run(&scan.run_id)
+            .await
+            .unwrap()
+            .preview_generation,
+        1
+    );
+    let gen1_after_dry = store
+        .list_decisions_for_generation(&scan.run_id, 1)
+        .await
+        .unwrap();
+    assert_eq!(gen1_after_dry.len(), gen1_decisions.len());
+
+    // Step 3: `EnrichApply(dry_run: true)` without explicit threshold inspects persisted Medium plan!
+    let snapshot_dry = client
+        .enrich_apply(EnrichApplyRequest {
+            run_id: scan.run_id.clone(),
+            dry_run: true,
+            pure_meta_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(snapshot_dry.dry_run_preview.lane_a_pure_meta.len(), 1);
+    assert_eq!(
+        store
+            .require_run(&scan.run_id)
+            .await
+            .unwrap()
+            .preview_generation,
+        1
+    );
+
+    // Step 4: Real `EnrichApply(dry_run: false)` commits the untouched Medium plan cleanly!
+    let applied = client
+        .enrich_apply(EnrichApplyRequest {
+            run_id: scan.run_id.clone(),
+            dry_run: false,
+            pure_meta_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(applied.applied_works, 1);
+    let live = harness.library().catalog().get(work_id.clone()).await.unwrap();
+    assert_eq!(
+        live.properties
+            .get(facts::SUMMARY_PROPERTY)
+            .and_then(Value::as_str),
+        Some("Medium confidence summary")
+    );
+
+    // Part B: Concurrent mutating calls on the same `run_id` MUST be serialized/rejected (`Aborted`).
+    let started = Arc::new(Notify::new());
+    let blocking = Arc::new(BlockingLookupBackend {
+        started: started.clone(),
+    });
+    harness.management.set_metadata_lookup_backend(blocking);
+    let scan2 = client
+        .enrich_scan(EnrichScanRequest {
+            workspace_id: WORKSPACE.into(),
+            work_ids: vec![work_id.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+
+    let fetch_client = client.clone();
+    let run_id_2 = scan2.run_id.clone();
+    let fetch_task = tokio::spawn(async move {
+        fetch_client
+            .enrich_fetch(EnrichFetchRequest {
+                run_id: run_id_2,
+                providers: vec![PROVIDER_A.into()],
+                ..Default::default()
+            })
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+
+    // While `Fetch` holds the run lock, concurrent Preview / ResolveDecision / Apply MUST reject!
+    let preview_conflict = client
+        .enrich_preview(EnrichPreviewRequest {
+            run_id: scan2.run_id.clone(),
+            accept_threshold: EnrichAcceptThreshold::ENRICH_ACCEPT_THRESHOLD_STRONG.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(preview_conflict.code, connectrpc::ErrorCode::Aborted);
+
+    let resolve_conflict = client
+        .enrich_resolve_decision(EnrichResolveDecisionRequest {
+            run_id: scan2.run_id.clone(),
+            work_item_id: work_id,
+            field_path: "summary".into(),
+            resolution: EnrichManualResolution::ENRICH_MANUAL_RESOLUTION_SKIP.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(resolve_conflict.code, connectrpc::ErrorCode::Aborted);
+
+    let apply_conflict = client
+        .enrich_apply(EnrichApplyRequest {
+            run_id: scan2.run_id.clone(),
+            dry_run: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(apply_conflict.code, connectrpc::ErrorCode::Aborted);
+
+    // Cleanly cancel the blocked fetch to wind down.
+    client
+        .enrich_cancel(EnrichCancelRequest {
+            run_id: scan2.run_id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let fetch_res = fetch_task.await.unwrap().unwrap().into_owned();
+    assert!(fetch_res.cancelled);
+
+    harness.close().await;
+}
+
+struct CountingLookupBackend {
+    calls: Arc<AtomicUsize>,
+}
+
+impl MetadataLookupBackend for CountingLookupBackend {
+    fn list_providers<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = trove_management::Result<Vec<MetadataLookupProviderInfo>>> + Send + 'a>>
+    {
+        Box::pin(async {
+            Ok(vec![MetadataLookupProviderInfo {
+                provider_id: PROVIDER_A.into(),
+                capability_version: 1,
+                rule_version: "2026.12".into(),
+                auth_mode: MetadataLookupAuthMode::Anonymous,
+                key_kinds: vec![MetadataLookupKeyKind::Url],
+                max_batch_size: 8,
+                url_patterns: vec!["https://catalog-a.example/*".into()],
+            }])
+        })
+    }
+
+    fn lookup_metadata<'a>(
+        &'a self,
+        _invocation: MetadataLookupInvocation,
+    ) -> Pin<Box<dyn Future<Output = trove_management::Result<MetadataLookupResult>> + Send + 'a>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(trove_management::Error::Invalid("should never be called")) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_7_enrich_fetch_rejects_unknown_json_route_fields_and_empty_route_choice() {
+    // Part A: Unknown/misspelled JSON key inside nested `route` MUST fail deserialization!
+    let bad_json = r#"{"runId":"01950000-0000-7000-8000-000000000001","route":{"direc":true}}"#;
+    let parsed_err = serde_json::from_str::<EnrichFetchRequest>(bad_json);
+    assert!(
+        parsed_err.is_err(),
+        "misspelled route field must be rejected by strict_message_field"
+    );
+
+    let good_json = r#"{"runId":"01950000-0000-7000-8000-000000000001","route":{"direct":true}}"#;
+    let parsed_ok = serde_json::from_str::<EnrichFetchRequest>(good_json).unwrap();
+    assert!(matches!(
+        parsed_ok.route.as_option().and_then(|r| r.selection.as_ref()),
+        Some(route_choice::Selection::Direct(true))
+    ));
+
+    // Part B: Present but empty `RouteChoice` (or `direct: false`) MUST fail closed with
+    // `InvalidArgument` without ever invoking the backend or falling back to Direct!
+    let calls = Arc::new(AtomicUsize::new(0));
+    let backend = Arc::new(CountingLookupBackend {
+        calls: calls.clone(),
+    });
+    let harness = RpcHarness::open_local(PromotionSourcePolicy::standard(), Some(backend)).await;
+    let client = harness.client().await;
+
+    let mut props = ItemProperties::new();
+    props.insert(
+        facts::SOURCE_URL.into(),
+        Value::String("https://catalog-a.example/works/p1-7".into()),
+    );
+    let (work_id, _, _) = harness
+        .create_work_with_file(
+            "local",
+            "trove.local",
+            "p1-7-work",
+            "P1-7 Work",
+            "p1-7.mp4",
+            b"p1-7 payload",
+            Some(props),
+        )
+        .await;
+    let scan = client
+        .enrich_scan(EnrichScanRequest {
+            workspace_id: WORKSPACE.into(),
+            work_ids: vec![work_id],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+
+    let empty_route_err = client
+        .enrich_fetch(EnrichFetchRequest {
+            run_id: scan.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            route: Some(RouteChoice::default()).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(empty_route_err.code, connectrpc::ErrorCode::InvalidArgument);
+
+    let false_direct_err = client
+        .enrich_fetch(EnrichFetchRequest {
+            run_id: scan.run_id,
+            providers: vec![PROVIDER_A.into()],
+            route: Some(RouteChoice {
+                selection: Some(route_choice::Selection::Direct(false)),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        false_direct_err.code,
+        connectrpc::ErrorCode::InvalidArgument
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    harness.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_8_cli_catalog_promote_exits_nonzero_and_outputs_valid_json_on_conflict() {
+    let harness = RpcHarness::open_local(PromotionSourcePolicy::standard(), None).await;
+
+    // Create a local work with TWO alive artifacts so omitting `--artifact-map` yields `Conflict`.
+    let (work_id, _, _) = harness
+        .create_work_with_file(
+            "local",
+            "trove.local",
+            "p1-8-multi-art",
+            "Multi Artifact Work",
+            "part1.mp4",
+            b"part 1 payload",
+            None,
+        )
+        .await;
+    let file2 = harness
+        .import_bytes("part2.mp4", "video/mp4", b"part 2 payload")
+        .await;
+    let art2_props = ItemProperties::from([
+        (SOURCE_PROVIDER.into(), Value::String("local".into())),
+        (MEDIA_KIND.into(), Value::String("video".into())),
+        (MEDIA_ROLE.into(), Value::String("primary".into())),
+        (MEDIA_MIME.into(), Value::String("video/mp4".into())),
+    ]);
+    let loc2_props = ItemProperties::from([
+        (SOURCE_PROVIDER.into(), Value::String("local".into())),
+        (SOURCE_REL_PATH.into(), Value::String("part2.mp4".into())),
+    ]);
+    let rep2_props = ItemProperties::from([
+        (VARIANT_KEY.into(), Value::String("original".into())),
+        (IS_PREFERRED.into(), Value::Bool(true)),
+    ]);
+    harness
+        .library()
+        .apply(
+            id(),
+            None,
+            vec![
+                record_mutation(
+                    "a2".into(),
+                    Record {
+                        type_id: ARTIFACT_TYPE.into(),
+                        title: "part2.mp4".into(),
+                        external_id: Some(ExternalId {
+                            namespace: "trove.local".into(),
+                            value: "p1-8-multi-art:art2".into(),
+                        }),
+                        properties: art2_props,
+                    },
+                )
+                .unwrap(),
+                ItemMutation::Create {
+                    temp_id: "f2".into(),
+                    kind: ItemContentKind::File,
+                    title: "part2.mp4".into(),
+                    types: vec![FILE_TYPE.into()],
+                    properties: ItemProperties::new(),
+                    file: Some(file2),
+                },
+                record_mutation(
+                    "loc2".into(),
+                    Record {
+                        type_id: SOURCE_LOCATION_TYPE.into(),
+                        title: "part2.mp4".into(),
+                        external_id: None,
+                        properties: loc2_props,
+                    },
+                )
+                .unwrap(),
+                assertion_mutation(
+                    "wa2".into(),
+                    WORK_ARTIFACT_RELATION.into(),
+                    ItemRef::Id(work_id.clone()),
+                    ItemRef::Temp("a2".into()),
+                    Assertion {
+                        source: "local".into(),
+                        confirmed: true,
+                        role: None,
+                        properties: ItemProperties::new(),
+                    },
+                )
+                .unwrap(),
+                assertion_mutation(
+                    "af2".into(),
+                    ARTIFACT_FILE_RELATION.into(),
+                    ItemRef::Temp("a2".into()),
+                    ItemRef::Temp("f2".into()),
+                    Assertion {
+                        source: "local".into(),
+                        confirmed: true,
+                        role: None,
+                        properties: rep2_props,
+                    },
+                )
+                .unwrap(),
+                assertion_mutation(
+                    "aloc2".into(),
+                    LOCATED_AT_RELATION.into(),
+                    ItemRef::Temp("a2".into()),
+                    ItemRef::Temp("loc2".into()),
+                    Assertion {
+                        source: "local".into(),
+                        confirmed: true,
+                        role: None,
+                        properties: ItemProperties::new(),
+                    },
+                )
+                .unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let output = harness
+        .run_cli(
+            &[
+                "catalog",
+                "--workspace",
+                WORKSPACE,
+                "promote",
+                &work_id,
+                "--provider",
+                PROVIDER_A,
+                "--external-id",
+                "work:p1-8-conflict",
+            ],
+            None,
+        )
+        .await;
+
+    // MUST exit nonzero AND still emit clean, parseable JSON report on stdout!
+    assert!(
+        !output.status.success(),
+        "expected nonzero exit on promotion conflict, stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout must remain valid JSON on conflict ({e}): {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(report["outcome"], "WORK_PROMOTION_OUTCOME_KIND_CONFLICT");
+    assert!(report["conflictReason"].as_str().is_some_and(|s| !s.is_empty()));
 
     harness.close().await;
 }

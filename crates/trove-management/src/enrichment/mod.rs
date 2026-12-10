@@ -628,12 +628,7 @@ impl EnrichmentEngine {
     /// Request cooperative cancellation and mark the run as `cancelled` if not already terminal.
     pub async fn cancel(&self, run_id: &str) -> Result<EnrichmentRunStatus> {
         self.stop.cancel();
-        let current = self.store.require_run(run_id).await?;
-        if !matches!(current.state.as_str(), "completed" | "failed" | "cancelled") {
-            self.store
-                .update_run_state(run_id, "cancelled", None, None, &RunStatsDelta::default())
-                .await?;
-        }
+        self.store.cancel_run_if_not_terminal(run_id).await?;
         self.status(run_id).await
     }
 }

@@ -103,6 +103,14 @@ pub struct WorkMetadataPatch {
     pub force_locked: bool,
 }
 
+impl WorkMetadataPatch {
+    /// Run full semantic & public-fact validation on this patch before admitting
+    /// or committing any graph or promotion work.
+    pub fn validate(&self) -> Result<(), ConnectError> {
+        validate_patch_inputs(self)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PinnedBodyState {
     body_item_id: String,
@@ -1020,9 +1028,10 @@ impl Catalog<'_> {
         expected_graph_version: Option<ItemVersion>,
         expected_body_version: Option<&WorkBodyVersion>,
     ) -> Result<WorkMetadataPatchResult, ConnectError> {
-        self.patch_work_metadata_with_hook(
+        self.patch_work_metadata_with_extra_and_hook(
             work_id,
             patch,
+            Vec::new(),
             expected_graph_version,
             expected_body_version,
             || async {},
@@ -1030,10 +1039,59 @@ impl Catalog<'_> {
         .await
     }
 
+    /// Atomically patch an existing `trove:work`'s metadata together with
+    /// caller-planned additional graph mutations (such as validated author/tag
+    /// assertions) in ONE `Library::apply` OCC transaction pinned to
+    /// `expected_graph_version`, preserving positive `expected_body_version` CAS
+    /// and guarded body rollback.
+    pub async fn patch_work_metadata_with_extra_mutations(
+        &self,
+        work_id: &str,
+        patch: &WorkMetadataPatch,
+        extra_mutations: Vec<ItemMutation>,
+        expected_graph_version: Option<ItemVersion>,
+        expected_body_version: Option<&WorkBodyVersion>,
+    ) -> Result<WorkMetadataPatchResult, ConnectError> {
+        self.patch_work_metadata_with_extra_and_hook(
+            work_id,
+            patch,
+            extra_mutations,
+            expected_graph_version,
+            expected_body_version,
+            || async {},
+        )
+        .await
+    }
+
+    #[cfg(test)]
     async fn patch_work_metadata_with_hook<F, Fut>(
         &self,
         work_id: &str,
         patch: &WorkMetadataPatch,
+        expected_graph_version: Option<ItemVersion>,
+        expected_body_version: Option<&WorkBodyVersion>,
+        before_graph_apply: F,
+    ) -> Result<WorkMetadataPatchResult, ConnectError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        self.patch_work_metadata_with_extra_and_hook(
+            work_id,
+            patch,
+            Vec::new(),
+            expected_graph_version,
+            expected_body_version,
+            before_graph_apply,
+        )
+        .await
+    }
+
+    async fn patch_work_metadata_with_extra_and_hook<F, Fut>(
+        &self,
+        work_id: &str,
+        patch: &WorkMetadataPatch,
+        extra_mutations: Vec<ItemMutation>,
         expected_graph_version: Option<ItemVersion>,
         expected_body_version: Option<&WorkBodyVersion>,
         before_graph_apply: F,
@@ -1055,20 +1113,23 @@ impl Catalog<'_> {
             .plan_work_metadata_patch(work_id, patch, expected_body_version, None)
             .await?;
 
+        let mut all_mutations = planned.mutations;
+        all_mutations.extend(extra_mutations);
+
         let mut work_body_id = if planned.retiring_body {
             None
         } else {
             planned.existing_body_id.clone()
         };
         let mut newly_created_body = false;
-        let (post_graph_version, graph_changed) = if !planned.mutations.is_empty() {
+        let (post_graph_version, graph_changed) = if !all_mutations.is_empty() {
             before_graph_apply().await;
-            let payload = serde_json::to_vec(&(&observed_version, work_id, &planned.mutations))
+            let payload = serde_json::to_vec(&(&observed_version, work_id, &all_mutations))
                 .map_err(|_| ConnectError::internal("invalid work patch command"))?;
             let command_id = format!("trove:catalog:work-patch:{}", blake3::hash(&payload));
             let applied = self
                 .library
-                .apply(command_id, Some(observed_version), planned.mutations)
+                .apply(command_id, Some(observed_version), all_mutations)
                 .await?;
             if !applied.receipt.applied || !applied.receipt.durable {
                 return Err(ConnectError::failed_precondition(
@@ -1645,6 +1706,133 @@ mod race_tests {
         assert!(catalog.find_work_body(&work_id).await.unwrap().is_some());
         let snap2 = client.item_body_get(body_key).await.unwrap();
         assert_eq!(snap2.text.as_deref(), Some(concurrent_text_2.as_str()));
+
+        drop(library);
+        owner.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn patch_work_metadata_with_extra_mutations_aborts_atomically_on_mid_flight_graph_conflict()
+    {
+        let dir = tempdir().unwrap();
+        let owner = Owner::open(&format!(
+            "sqlite:{}",
+            dir.path().join("atomic-extra-race.sqlite").display()
+        ))
+        .await
+        .unwrap();
+        let library = Library::local(owner.clone(), "atomic-extra-race-space");
+        let catalog = library.catalog();
+        catalog.initialize().await.unwrap();
+        let seeded = library
+            .apply(
+                "seed-work".into(),
+                None,
+                vec![
+                    record_mutation(
+                        "w".into(),
+                        Record {
+                            type_id: WORK_TYPE.into(),
+                            title: "Original Title".into(),
+                            external_id: None,
+                            properties: Default::default(),
+                        },
+                    )
+                    .unwrap(),
+                ],
+            )
+            .await
+            .unwrap();
+        let work_id = seeded.created_items["w"].clone();
+        let v0 = library.state().await.unwrap().applied_version;
+
+        let extra = vec![
+            record_mutation(
+                "extra-tag".into(),
+                Record {
+                    type_id: crate::library::catalog::TAG_TYPE.into(),
+                    title: "atomic-race-tag".into(),
+                    external_id: None,
+                    properties: ItemProperties::new(),
+                },
+            )
+            .unwrap(),
+            assertion_mutation(
+                "extra-tag-edge".into(),
+                crate::library::catalog::WORK_TAG_RELATION.into(),
+                ItemRef::Id(work_id.clone()),
+                ItemRef::Temp("extra-tag".into()),
+                Assertion {
+                    source: "local".into(),
+                    confirmed: true,
+                    role: None,
+                    properties: ItemProperties::new(),
+                },
+            )
+            .unwrap(),
+        ];
+
+        let patch = WorkMetadataPatch {
+            title: Some("Raced Title".into()),
+            summary: Some("Raced Summary".into()),
+            ..WorkMetadataPatch::default()
+        };
+
+        let race_library = Library::local(owner.clone(), "atomic-extra-race-space");
+        let race_work_id = work_id.clone();
+        let err = catalog
+            .patch_work_metadata_with_extra_and_hook(
+                &work_id,
+                &patch,
+                extra,
+                Some(v0),
+                None,
+                || async move {
+                    // Concurrent graph mutation commits AFTER planning and RIGHT BEFORE `library.apply`!
+                    race_library
+                        .apply(
+                            "concurrent-graph-writer".into(),
+                            None,
+                            vec![ItemMutation::SetProperty {
+                                item: ItemRef::Id(race_work_id),
+                                key: facts::USER_NOTE_PROPERTY.into(),
+                                value: Some(Value::String("Concurrent writer won".into())),
+                            }],
+                        )
+                        .await
+                        .unwrap();
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Aborted);
+
+        // ZERO partial commit: title & summary unchanged, tag NOT created/linked, concurrent note intact!
+        let live = catalog.get(work_id.clone()).await.unwrap();
+        assert_eq!(live.summary.title, "Original Title");
+        assert!(!live.properties.contains_key(SUMMARY_PROPERTY));
+        assert_eq!(
+            live.properties
+                .get(facts::USER_NOTE_PROPERTY)
+                .and_then(Value::as_str),
+            Some("Concurrent writer won")
+        );
+        let tags = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: work_id,
+                        relation: crate::library::catalog::WORK_TAG_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                16,
+            )
+            .await
+            .unwrap();
+        assert!(tags.entries.is_empty());
 
         drop(library);
         owner.close().await.unwrap();

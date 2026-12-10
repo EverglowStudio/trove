@@ -199,7 +199,17 @@ where
         })
         .await?
         .into_owned();
-    output(&reply)
+    output(&reply)?;
+    if matches!(
+        reply.outcome.as_known(),
+        Some(
+            WorkPromotionOutcomeKind::WORK_PROMOTION_OUTCOME_KIND_CONFLICT
+                | WorkPromotionOutcomeKind::WORK_PROMOTION_OUTCOME_KIND_UNSPECIFIED
+        ) | None
+    ) {
+        return Err(Failure::Local("作品晋升存在冲突，请检查输出报告"));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

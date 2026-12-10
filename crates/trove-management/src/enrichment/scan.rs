@@ -393,8 +393,9 @@ impl EnrichmentEngine {
             last_work_id = Some(work_id);
         }
 
-        self.store
-            .update_run_state(
+        let (_, preserved_cancelled) = self
+            .store
+            .update_run_state_unless_cancelled(
                 &run_id,
                 "scanned",
                 Some(None),
@@ -414,7 +415,7 @@ impl EnrichmentEngine {
             archive_sidecar_candidates,
             derived_keys_total,
             skipped_tampered_sidecars,
-            cancelled: false,
+            cancelled: preserved_cancelled || self.stop.is_cancelled(),
         })
     }
 }

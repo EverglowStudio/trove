@@ -93,7 +93,27 @@ impl EnrichmentEngine {
         // `graph_committed` intents before planning any remaining unapplied works!
         if request.resume {
             Box::pin(self.apply_resume_pending_intents(library, &request, &mut report)).await?;
-            Box::pin(self.apply_resume_graph_committed(library, &request, &mut report)).await?;
+            if !report.cancelled {
+                Box::pin(self.apply_resume_graph_committed(library, &request, &mut report)).await?;
+            }
+        }
+        if report.cancelled || self.stop.is_cancelled() {
+            report.cancelled = true;
+            self.store
+                .update_run_state(
+                    &request.run_id,
+                    "cancelled",
+                    None,
+                    None,
+                    &RunStatsDelta {
+                        applied_count: report.applied_works as i64,
+                        skipped_locked_count: report.locked_fields_skipped as i64,
+                        conflict_count: report.conflicted_works as i64,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            return Ok(report);
         }
 
         // Step 1: Load ONLY unapplied actionable decisions belonging to the run's
@@ -207,25 +227,32 @@ impl EnrichmentEngine {
             .await?;
         }
 
-        let next_state = if report.cancelled {
-            "cancelled"
-        } else {
-            "completed"
+        let stats_delta = RunStatsDelta {
+            applied_count: report.applied_works as i64,
+            skipped_locked_count: report.locked_fields_skipped as i64,
+            conflict_count: report.conflicted_works as i64,
+            ..Default::default()
         };
-        self.store
-            .update_run_state(
-                &request.run_id,
-                next_state,
-                None,
-                None,
-                &RunStatsDelta {
-                    applied_count: report.applied_works as i64,
-                    skipped_locked_count: report.locked_fields_skipped as i64,
-                    conflict_count: report.conflicted_works as i64,
-                    ..Default::default()
-                },
-            )
-            .await?;
+        if report.cancelled || self.stop.is_cancelled() {
+            report.cancelled = true;
+            self.store
+                .update_run_state(&request.run_id, "cancelled", None, None, &stats_delta)
+                .await?;
+        } else {
+            let (_, preserved_cancelled) = self
+                .store
+                .update_run_state_unless_cancelled(
+                    &request.run_id,
+                    "completed",
+                    None,
+                    None,
+                    &stats_delta,
+                )
+                .await?;
+            if preserved_cancelled {
+                report.cancelled = true;
+            }
+        }
 
         Ok(report)
     }
@@ -267,6 +294,10 @@ impl EnrichmentEngine {
         }
 
         for command_id in command_order {
+            if self.stop.is_cancelled() {
+                report.cancelled = true;
+                return Ok(());
+            }
             let Some(intents) = groups.remove(&command_id) else {
                 continue;
             };
@@ -398,6 +429,10 @@ impl EnrichmentEngine {
             .list_apply_intents_by_phase(&request.run_id, "graph_committed")
             .await?;
         for intent in pending_resume {
+            if self.stop.is_cancelled() {
+                report.cancelled = true;
+                return Ok(());
+            }
             let owner_writes: Vec<FieldOwnerWrite> =
                 serde_json::from_str(&intent.decision_metas_json).unwrap_or_default();
             let all_lane_a_paths: Vec<String> = self

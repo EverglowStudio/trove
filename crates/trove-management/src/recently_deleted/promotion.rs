@@ -582,6 +582,14 @@ impl ManagementStore {
         if let Some(view) = request.view {
             view.validate().map_err(catalog_error)?;
         }
+        if let Some(patch) = request.post_promotion_patch {
+            patch.validate().map_err(catalog_error)?;
+            if patch.force_locked || !patch.unlock_fields.is_empty() {
+                return Err(Error::Invalid(
+                    "post_promotion_patch cannot set force_locked or unlock_fields",
+                ));
+            }
+        }
         let requested_scope =
             identity::AccountScope::from_optional(request.account_scope).map_err(catalog_error)?;
         let canonical_provider =

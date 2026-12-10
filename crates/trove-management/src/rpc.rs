@@ -17,6 +17,7 @@ pub struct Rpc {
     management: Arc<Management>,
     authorize: Authorizer,
     local_admin: bool,
+    allow_lock_override: bool,
     trash_scope: Option<TrashScope>,
 }
 impl Rpc {
@@ -25,11 +26,20 @@ impl Rpc {
             management,
             authorize,
             local_admin: false,
+            allow_lock_override: false,
             trash_scope: None,
         }
     }
     pub fn with_trash_scope(mut self, scope: TrashScope) -> Self {
         self.trash_scope = Some(scope);
+        self
+    }
+    /// Explicitly authorize remote callers on this [`Rpc`] instance to use
+    /// catalog lock-override controls (`force_locked` / `unlock_fields`) on
+    /// `PatchCatalogMetadata`. Defaults to `false` for remote routers and
+    /// `true` for trusted local UDS administration (`serve_local`).
+    pub fn with_lock_override_allowed(mut self, allowed: bool) -> Self {
+        self.allow_lock_override = allowed;
         self
     }
     // Only serve_local installs this authority. Headers and Authorizer success
@@ -39,6 +49,7 @@ impl Rpc {
             management,
             authorize,
             local_admin: true,
+            allow_lock_override: true,
             trash_scope: None,
         }
     }
@@ -921,12 +932,23 @@ impl ManagementService for Rpc {
         PromoteWorkResponse,
         rpc_promote_work
     );
-    scoped_unary!(
-        patch_catalog_metadata,
-        PatchCatalogMetadataRequest,
-        PatchCatalogMetadataResponse,
-        rpc_patch_catalog_metadata
-    );
+    async fn patch_catalog_metadata<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, PatchCatalogMetadataRequest>,
+    ) -> ServiceResult<impl Encodable<PatchCatalogMetadataResponse> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        let scope = self.trash_scope.clone();
+        let management = self.management.clone();
+        let allow_lock_override = self.local_admin || self.allow_lock_override;
+        self.finish("patch_catalog_metadata", async move {
+            management
+                .rpc_patch_catalog_metadata(scope.as_ref(), request, allow_lock_override)
+                .await
+        })
+        .await
+    }
     scoped_unary!(
         enrich_scan,
         EnrichScanRequest,

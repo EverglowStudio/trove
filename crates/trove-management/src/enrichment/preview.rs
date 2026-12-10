@@ -53,6 +53,163 @@ impl EnrichmentEngine {
         library: &Library,
         request: PreviewRequest,
     ) -> Result<PreviewReport> {
+        self.preview_inner(library, request, true).await
+    }
+
+    /// Read-only preview evaluation (used by `EnrichApply --dry-run`): computes the
+    /// exact same scoring, collision detection, and field settlement report without
+    /// mutating `EnrichmentStore` rows or advancing `preview_generation`.
+    pub async fn preview_dry_run(
+        &self,
+        library: &Library,
+        request: PreviewRequest,
+    ) -> Result<PreviewReport> {
+        self.preview_inner(library, request, false).await
+    }
+
+    /// Build a strictly read-only [`PreviewReport`] directly from the run's already
+    /// persisted `preview_generation` decisions without mutating `EnrichmentStore`.
+    pub async fn preview_persisted_snapshot(
+        &self,
+        run_id: &str,
+        pure_meta_only: bool,
+    ) -> Result<PreviewReport> {
+        let run = self.store.require_run(run_id).await?;
+        let targets = self.store.list_targets(run_id).await?;
+        let rows = self
+            .store
+            .list_decisions_for_generation(run_id, run.preview_generation)
+            .await?;
+
+        let mut decisions_by_work: BTreeMap<String, Vec<super::entities::decision::Model>> =
+            BTreeMap::new();
+        for row in rows {
+            decisions_by_work
+                .entry(row.work_item_id.clone())
+                .or_default()
+                .push(row);
+        }
+
+        let mut reverse_collisions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut upstream_conflicts: Vec<PreviewConflict> = Vec::new();
+        let mut lane_a_pure_meta = Vec::new();
+        let mut lane_b_view_fields = Vec::new();
+        let mut lane_b_promotions = Vec::new();
+        let mut all_decisions = Vec::new();
+        let mut locked_skipped_count = 0usize;
+        let mut owned_skipped_count = 0usize;
+        let mut manual_rejected_count = 0usize;
+
+        for target in &targets {
+            let work_id = &target.work_item_id;
+            let work_rows = decisions_by_work.remove(work_id).unwrap_or_default();
+            let mut has_reverse_collision = false;
+            let mut work_lane_a_fields = Vec::new();
+            let mut work_lane_b_fields = Vec::new();
+
+            for row in work_rows {
+                if row.field_path == "promote" && row.action == "conflict_pending" {
+                    if let Ok(canon_ids) =
+                        serde_json::from_str::<Vec<String>>(&row.proposed_value_json)
+                    {
+                        for canon_id in canon_ids {
+                            reverse_collisions
+                                .entry(canon_id)
+                                .or_default()
+                                .insert(work_id.clone());
+                        }
+                        has_reverse_collision = true;
+                    }
+                    all_decisions.push(decision_item_from_row(row));
+                    continue;
+                }
+
+                let is_lane_a = is_lane_a_field(&row.field_path);
+                if pure_meta_only && !is_lane_a {
+                    continue;
+                }
+
+                match row.action.as_str() {
+                    "auto_apply" | "manual_apply" => {
+                        if row.field_path == "promote" {
+                            if let Ok(proposal) =
+                                serde_json::from_str::<PromotionProposal>(&row.proposed_value_json)
+                            {
+                                lane_b_promotions.push(PreviewPromotionItem {
+                                    work_item_id: work_id.clone(),
+                                    target_provider: proposal.provider_id,
+                                    target_work_external_id: proposal.target_work_external_id,
+                                    account_scope: proposal.account_scope,
+                                    confidence_bps: proposal.confidence_bps,
+                                });
+                            }
+                        } else if is_lane_a {
+                            work_lane_a_fields.push(row.field_path.clone());
+                        } else {
+                            work_lane_b_fields.push(row.field_path.clone());
+                        }
+                    }
+                    "skip_locked" => locked_skipped_count += 1,
+                    "skip_owned" => owned_skipped_count += 1,
+                    "manual_reject" => manual_rejected_count += 1,
+                    _ => {}
+                }
+                all_decisions.push(decision_item_from_row(row));
+            }
+
+            if target.status == "conflict_pending" && !has_reverse_collision {
+                upstream_conflicts.push(PreviewConflict::UpstreamConflict {
+                    work_item_id: work_id.clone(),
+                    reason: "upstream provider returned conflicting candidates".into(),
+                });
+            }
+            if !work_lane_a_fields.is_empty() {
+                lane_a_pure_meta.push(PreviewLaneAItem {
+                    work_item_id: work_id.clone(),
+                    fields: work_lane_a_fields,
+                });
+            }
+            if !work_lane_b_fields.is_empty() {
+                lane_b_view_fields.push(PreviewLaneBItem {
+                    work_item_id: work_id.clone(),
+                    fields: work_lane_b_fields,
+                });
+            }
+        }
+
+        let mut conflicts: Vec<PreviewConflict> = reverse_collisions
+            .into_iter()
+            .map(
+                |(canonical_external_id, work_ids)| PreviewConflict::ReverseIndexCollision {
+                    canonical_external_id,
+                    work_item_ids: work_ids.into_iter().collect(),
+                },
+            )
+            .collect();
+        conflicts.extend(upstream_conflicts);
+
+        Ok(PreviewReport {
+            run_id: run_id.to_owned(),
+            lane_a_pure_meta,
+            lane_b_view_fields,
+            lane_b_promotions,
+            locked_skipped_count,
+            owned_skipped_count,
+            manual_rejected_count,
+            conflicts,
+            cache_hits: run.cache_hit_count as usize,
+            cache_misses: run.cache_miss_count as usize,
+            negative_cache_hits: run.negative_cache_hit_count as usize,
+            decisions: all_decisions,
+        })
+    }
+
+    async fn preview_inner(
+        &self,
+        library: &Library,
+        request: PreviewRequest,
+        persist: bool,
+    ) -> Result<PreviewReport> {
         let run = self.store.require_run(&request.run_id).await?;
         let active_auth_scopes: BTreeMap<String, String> =
             if let Some(explicit) = &request.active_auth_scopes {
@@ -64,14 +221,20 @@ impl EnrichmentEngine {
                         scope.canonical_string()?,
                     );
                 }
-                self.store
-                    .set_run_active_auth_scopes(&request.run_id, &map)
-                    .await?;
+                if persist {
+                    self.store
+                        .set_run_active_auth_scopes(&request.run_id, &map)
+                        .await?;
+                }
                 map
             } else {
                 serde_json::from_str(&run.active_auth_scopes_json).unwrap_or_default()
             };
-        let next_gen = run.preview_generation.saturating_add(1);
+        let next_gen = if persist {
+            run.preview_generation.saturating_add(1)
+        } else {
+            run.preview_generation
+        };
         let catalog = library.catalog();
         let targets = self.store.list_targets(&request.run_id).await?;
         let min_rec = match request.accept_threshold {
@@ -88,15 +251,27 @@ impl EnrichmentEngine {
 
         for target in &targets {
             let Ok(work) = catalog.get(target.work_item_id.clone()).await else {
-                self.store
-                    .clear_unapplied_decisions_for_work(&request.run_id, &target.work_item_id, next_gen)
-                    .await?;
+                if persist {
+                    self.store
+                        .clear_unapplied_decisions_for_work(
+                            &request.run_id,
+                            &target.work_item_id,
+                            next_gen,
+                        )
+                        .await?;
+                }
                 continue;
             };
             if !work.summary.alive {
-                self.store
-                    .clear_unapplied_decisions_for_work(&request.run_id, &target.work_item_id, next_gen)
-                    .await?;
+                if persist {
+                    self.store
+                        .clear_unapplied_decisions_for_work(
+                            &request.run_id,
+                            &target.work_item_id,
+                            next_gen,
+                        )
+                        .await?;
+                }
                 continue;
             }
             let body_text = catalog
@@ -175,15 +350,17 @@ impl EnrichmentEngine {
             {
                 let penalty_json =
                     serde_json::to_string(&score.penalty_breakdown).map_err(|_| Error::Schema)?;
-                self.store
-                    .update_candidate_score(
-                        &row.candidate_id,
-                        score.distance_bps,
-                        score.confidence_bps,
-                        score.recommendation.as_str(),
-                        &penalty_json,
-                    )
-                    .await?;
+                if persist {
+                    self.store
+                        .update_candidate_score(
+                            &row.candidate_id,
+                            score.distance_bps,
+                            score.confidence_bps,
+                            score.recommendation.as_str(),
+                            &penalty_json,
+                        )
+                        .await?;
+                }
                 row.distance_bps = i32::from(score.distance_bps);
                 row.confidence_bps = i32::from(score.confidence_bps);
                 row.recommendation = score.recommendation.as_str().to_owned();
@@ -210,23 +387,36 @@ impl EnrichmentEngine {
         let mut colliding_works: BTreeMap<String, Vec<String>> = BTreeMap::new(); // work_id -> colliding canonical IDs
         let mut conflicts: Vec<PreviewConflict> = Vec::new();
         for canon_id in &distinct_canonical_ids {
-            let matches = self
-                .store
-                .find_candidates_by_canonical_id(&request.run_id, canon_id)
-                .await?;
-            let claiming_works: BTreeSet<String> = matches
-                .into_iter()
-                .filter(|c| {
-                    Recommendation::parse(&c.recommendation) >= min_rec
-                        && candidate_matches_active_auth_scope(
-                            &c.source_kind,
-                            &c.source_id,
-                            &c.auth_scope,
-                            &active_auth_scopes,
-                        )
-                })
-                .map(|c| c.work_item_id)
-                .collect();
+            let claiming_works: BTreeSet<String> = if persist {
+                let matches = self
+                    .store
+                    .find_candidates_by_canonical_id(&request.run_id, canon_id)
+                    .await?;
+                matches
+                    .into_iter()
+                    .filter(|c| {
+                        Recommendation::parse(&c.recommendation) >= min_rec
+                            && candidate_matches_active_auth_scope(
+                                &c.source_kind,
+                                &c.source_id,
+                                &c.auth_scope,
+                                &active_auth_scopes,
+                            )
+                    })
+                    .map(|c| c.work_item_id)
+                    .collect()
+            } else {
+                decoded_by_work
+                    .iter()
+                    .filter(|(_, cands)| {
+                        cands.iter().any(|c| {
+                            c.score.recommendation >= min_rec
+                                && c.row.canonical_external_id.as_deref() == Some(canon_id.as_str())
+                        })
+                    })
+                    .map(|(work_id, _)| work_id.clone())
+                    .collect()
+            };
             if claiming_works.len() >= 2 {
                 let list: Vec<String> = claiming_works.into_iter().collect();
                 for wid in &list {
@@ -269,9 +459,11 @@ impl EnrichmentEngine {
                 });
             }
             if let Some(canon_ids) = colliding_works.get(work_id) {
-                self.store
-                    .set_target_status(&request.run_id, work_id, "conflict_pending")
-                    .await?;
+                if persist {
+                    self.store
+                        .set_target_status(&request.run_id, work_id, "conflict_pending")
+                        .await?;
+                }
                 let existing_manual = self
                     .store
                     .get_decision(&request.run_id, work_id, "promote")
@@ -280,29 +472,46 @@ impl EnrichmentEngine {
                     .as_ref()
                     .is_some_and(|d| d.decided_by == "user")
                 {
-                    let row = self
-                        .store
-                        .upsert_decision(
-                            &request.run_id,
-                            next_gen,
-                            work_id,
-                            "promote",
-                            "conflict",
-                            "conflict_pending",
-                            None,
-                            None,
-                            &serde_json::to_string(canon_ids).unwrap_or_else(|_| "[]".into()),
-                            "null",
-                            "[]",
-                            "auto",
-                        )
-                        .await?;
-                    // P1-8: Clear all stale scalar/collection decisions from older generations
-                    // when a work enters reverse-index `conflict_pending`!
-                    self.store
-                        .clear_unapplied_decisions_for_work(&request.run_id, work_id, next_gen)
-                        .await?;
-                    all_decisions.push(decision_item_from_row(row));
+                    let proposed_json =
+                        serde_json::to_string(canon_ids).unwrap_or_else(|_| "[]".into());
+                    let item = if persist {
+                        let row = self
+                            .store
+                            .upsert_decision(
+                                &request.run_id,
+                                next_gen,
+                                work_id,
+                                "promote",
+                                "conflict",
+                                "conflict_pending",
+                                None,
+                                None,
+                                &proposed_json,
+                                "null",
+                                "[]",
+                                "auto",
+                            )
+                            .await?;
+                        // P1-8: Clear all stale scalar/collection decisions from older generations
+                        // when a work enters reverse-index `conflict_pending`!
+                        self.store
+                            .clear_unapplied_decisions_for_work(&request.run_id, work_id, next_gen)
+                            .await?;
+                        decision_item_from_row(row)
+                    } else {
+                        PreviewDecisionItem {
+                            decision_id: String::new(),
+                            work_item_id: work_id.clone(),
+                            field_path: "promote".to_owned(),
+                            action: "conflict_pending".to_owned(),
+                            chosen_candidate_id: None,
+                            chosen_candidate_digest: None,
+                            proposed_value_json: proposed_json,
+                            base_value_json: "null".to_owned(),
+                            decided_by: "auto".to_owned(),
+                        }
+                    };
+                    all_decisions.push(item);
                     continue;
                 }
             }
@@ -313,9 +522,11 @@ impl EnrichmentEngine {
                 .collect();
             if eligible.is_empty() {
                 // P1-8: Clear stale decisions from older generations when a work becomes ineligible.
-                self.store
-                    .clear_unapplied_decisions_for_work(&request.run_id, work_id, next_gen)
-                    .await?;
+                if persist {
+                    self.store
+                        .clear_unapplied_decisions_for_work(&request.run_id, work_id, next_gen)
+                        .await?;
+                }
                 continue;
             }
 
@@ -367,6 +578,7 @@ impl EnrichmentEngine {
                         &locked,
                         &field_owners,
                         &active_auth_scopes,
+                        persist,
                     )
                     .await?;
                 if let Some(item) = outcome {
@@ -423,6 +635,7 @@ impl EnrichmentEngine {
                         &locked,
                         &field_owners,
                         &active_auth_scopes,
+                        persist,
                     )
                     .await?;
                 if let Some(item) = outcome {
@@ -469,6 +682,7 @@ impl EnrichmentEngine {
                             &serde_json::json!(proposed_vec),
                             &serde_json::json!(base_vec),
                             &locked,
+                            persist,
                         )
                         .await?;
                     match item.action.as_str() {
@@ -510,6 +724,7 @@ impl EnrichmentEngine {
                             &serde_json::to_value(&proposed_tags).map_err(|_| Error::Schema)?,
                             &serde_json::json!(existing_tags.into_iter().collect::<Vec<_>>()),
                             &locked,
+                            persist,
                         )
                         .await?;
                     match item.action.as_str() {
@@ -555,6 +770,7 @@ impl EnrichmentEngine {
                             &serde_json::to_value(&proposed_authors).map_err(|_| Error::Schema)?,
                             &serde_json::json!(existing_authors.into_iter().collect::<Vec<_>>()),
                             &locked,
+                            persist,
                         )
                         .await?;
                     match item.action.as_str() {
@@ -575,6 +791,7 @@ impl EnrichmentEngine {
                         work_id,
                         work,
                         &eligible,
+                        persist,
                     )
                     .await?
                 {
@@ -598,9 +815,11 @@ impl EnrichmentEngine {
 
             // P1-8: Purge any stale unapplied decisions from prior preview generations
             // for this work (e.g. fields dropped when switching to `pure_meta_only`).
-            self.store
-                .clear_unapplied_decisions_for_work(&request.run_id, work_id, next_gen)
-                .await?;
+            if persist {
+                self.store
+                    .clear_unapplied_decisions_for_work(&request.run_id, work_id, next_gen)
+                    .await?;
+            }
 
             if !work_lane_a_fields.is_empty() {
                 lane_a_pure_meta.push(PreviewLaneAItem {
@@ -615,31 +834,35 @@ impl EnrichmentEngine {
                 });
             }
 
-            self.store
-                .set_target_status(&request.run_id, work_id, "ready")
-                .await?;
+            if persist {
+                self.store
+                    .set_target_status(&request.run_id, work_id, "ready")
+                    .await?;
+            }
         }
 
-        self.store
-            .set_run_preview_generation(&request.run_id, next_gen)
-            .await?;
+        if persist {
+            self.store
+                .set_run_preview_generation(&request.run_id, next_gen)
+                .await?;
 
-        self.store
-            .set_run_conflict_and_locked_counts(
-                &request.run_id,
-                conflicts.len() as i64,
-                locked_skipped_count as i64,
-            )
-            .await?;
-        self.store
-            .update_run_state(
-                &request.run_id,
-                "ready",
-                None,
-                None,
-                &RunStatsDelta::default(),
-            )
-            .await?;
+            self.store
+                .set_run_conflict_and_locked_counts(
+                    &request.run_id,
+                    conflicts.len() as i64,
+                    locked_skipped_count as i64,
+                )
+                .await?;
+            self.store
+                .update_run_state_unless_cancelled(
+                    &request.run_id,
+                    "ready",
+                    None,
+                    None,
+                    &RunStatsDelta::default(),
+                )
+                .await?;
+        }
 
         Ok(PreviewReport {
             run_id: request.run_id,
@@ -792,6 +1015,7 @@ impl EnrichmentEngine {
         locked: &BTreeSet<String>,
         field_owners: &BTreeMap<String, super::entities::field_owner::Model>,
         active_auth_scopes: &BTreeMap<String, String>,
+        persist: bool,
     ) -> Result<Option<PreviewDecisionItem>> {
         // Respect existing explicit manual decision in THIS run only if its auth_scope
         // is still active (preventing cross-account reuse!).
@@ -801,6 +1025,9 @@ impl EnrichmentEngine {
                 || existing.auth_scope == "conflict"
                 || active_auth_scopes.values().any(|s| s == &existing.auth_scope))
         {
+            if !persist {
+                return Ok(Some(decision_item_from_row(existing)));
+            }
             let refreshed = self
                 .store
                 .upsert_decision(
@@ -869,85 +1096,46 @@ impl EnrichmentEngine {
         let winner_scope = winner.row.auth_scope.as_str();
 
         // 1. CRDT `trove:locked_fields` hard guard (user lock wins unconditionally!).
-        if facts::is_field_locked(locked, field_path) {
-            let row = self
-                .store
-                .upsert_decision(
-                    run_id,
-                    preview_generation,
-                    work_id,
-                    field_path,
-                    winner_scope,
-                    "skip_locked",
-                    Some(&winner.row.candidate_id),
-                    Some(&winner.row.candidate_digest),
-                    &proposed_json,
-                    &base_json,
-                    &overruled_json,
-                    "auto",
-                )
-                .await?;
-            return Ok(Some(decision_item_from_row(row)));
-        }
-
+        let (action, decided_by) = if facts::is_field_locked(locked, field_path) {
+            ("skip_locked", "auto")
         // 2. Manual rejection memory across runs for exact `(work, field, candidate_digest)`.
-        if self
+        } else if self
             .store
             .is_manually_rejected(work_id, field_path, &winner.row.candidate_digest)
             .await?
         {
-            let row = self
-                .store
-                .upsert_decision(
-                    run_id,
-                    preview_generation,
-                    work_id,
-                    field_path,
-                    winner_scope,
-                    "manual_reject",
-                    Some(&winner.row.candidate_id),
-                    Some(&winner.row.candidate_digest),
-                    &proposed_json,
-                    &base_json,
-                    &overruled_json,
-                    "user",
-                )
-                .await?;
-            return Ok(Some(decision_item_from_row(row)));
-        }
-
+            ("manual_reject", "user")
         // 3. Automatic tier ownership ledger (`trove_enrich_field_owner`).
-        if let Some(owner_row) = field_owners.get(field_path)
+        } else if let Some(owner_row) = field_owners.get(field_path)
             && !base_val.is_null()
-        {
-            let existing_tier = parse_source_tier(&owner_row.source_tier)?;
-            let existing_rank = source_tier_rank(existing_tier);
-            let winner_rank = source_tier_rank(winner.tier);
-            let existing_conf = owner_row.confidence_bps.clamp(0, 10_000) as u16;
-            if existing_rank > winner_rank
-                || (existing_rank == winner_rank
-                    && owner_row.owner != winner.row.source_id
-                    && existing_conf >= winner_field_conf)
-            {
-                let row = self
-                    .store
-                    .upsert_decision(
-                        run_id,
-                        preview_generation,
-                        work_id,
-                        field_path,
-                        winner_scope,
-                        "skip_owned",
-                        Some(&winner.row.candidate_id),
-                        Some(&winner.row.candidate_digest),
-                        &proposed_json,
-                        &base_json,
-                        &overruled_json,
-                        "auto",
-                    )
-                    .await?;
-                return Ok(Some(decision_item_from_row(row)));
+            && {
+                let existing_tier = parse_source_tier(&owner_row.source_tier)?;
+                let existing_rank = source_tier_rank(existing_tier);
+                let winner_rank = source_tier_rank(winner.tier);
+                let existing_conf = owner_row.confidence_bps.clamp(0, 10_000) as u16;
+                existing_rank > winner_rank
+                    || (existing_rank == winner_rank
+                        && owner_row.owner != winner.row.source_id
+                        && existing_conf >= winner_field_conf)
             }
+        {
+            ("skip_owned", "auto")
+        } else {
+            ("auto_apply", "auto")
+        };
+
+        if !persist {
+            return Ok(Some(PreviewDecisionItem {
+                decision_id: String::new(),
+                work_item_id: work_id.to_owned(),
+                field_path: field_path.to_owned(),
+                action: action.to_owned(),
+                chosen_candidate_id: Some(winner.row.candidate_id.clone()),
+                chosen_candidate_digest: Some(winner.row.candidate_digest.clone()),
+                proposed_value_json: proposed_json,
+                base_value_json: base_json,
+                decided_by: decided_by.to_owned(),
+            }));
         }
 
         let row = self
@@ -958,13 +1146,13 @@ impl EnrichmentEngine {
                 work_id,
                 field_path,
                 winner_scope,
-                "auto_apply",
+                action,
                 Some(&winner.row.candidate_id),
                 Some(&winner.row.candidate_digest),
                 &proposed_json,
                 &base_json,
                 &overruled_json,
-                "auto",
+                decided_by,
             )
             .await?;
         Ok(Some(decision_item_from_row(row)))
@@ -981,6 +1169,7 @@ impl EnrichmentEngine {
         proposed_val: &Value,
         base_val: &Value,
         locked: &BTreeSet<String>,
+        persist: bool,
     ) -> Result<PreviewDecisionItem> {
         let primary = candidates
             .iter()
@@ -995,6 +1184,9 @@ impl EnrichmentEngine {
             && existing.decided_by == "user"
             && existing.auth_scope == primary.row.auth_scope
         {
+            if !persist {
+                return Ok(decision_item_from_row(existing));
+            }
             let refreshed = self
                 .store
                 .upsert_decision(
@@ -1034,6 +1226,20 @@ impl EnrichmentEngine {
             ("auto_apply", "auto")
         };
 
+        if !persist {
+            return Ok(PreviewDecisionItem {
+                decision_id: String::new(),
+                work_item_id: work_id.to_owned(),
+                field_path: field_path.to_owned(),
+                action: action.to_owned(),
+                chosen_candidate_id: Some(primary.row.candidate_id.clone()),
+                chosen_candidate_digest: Some(collection_digest),
+                proposed_value_json: proposed_json,
+                base_value_json: base_json,
+                decided_by: decided_by.to_owned(),
+            });
+        }
+
         let row = self
             .store
             .upsert_decision(
@@ -1054,6 +1260,7 @@ impl EnrichmentEngine {
         Ok(decision_item_from_row(row))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn evaluate_promotion_proposal(
         &self,
         library: &Library,
@@ -1062,6 +1269,7 @@ impl EnrichmentEngine {
         work_id: &str,
         work: &Item,
         eligible: &[&DecodedCandidate],
+        persist: bool,
     ) -> Result<Option<(PromotionProposal, PreviewDecisionItem)>> {
         if let Some(existing) = self.store.get_decision(run_id, work_id, "promote").await?
             && existing.decided_by == "user"
@@ -1069,6 +1277,9 @@ impl EnrichmentEngine {
             if let Ok(proposal) =
                 serde_json::from_str::<PromotionProposal>(&existing.proposed_value_json)
             {
+                if !persist {
+                    return Ok(Some((proposal, decision_item_from_row(existing))));
+                }
                 let refreshed = self
                     .store
                     .upsert_decision(
@@ -1189,6 +1400,23 @@ impl EnrichmentEngine {
             ("auto_apply", "auto")
         };
 
+        if !persist {
+            return Ok(Some((
+                proposal,
+                PreviewDecisionItem {
+                    decision_id: String::new(),
+                    work_item_id: work_id.to_owned(),
+                    field_path: "promote".to_owned(),
+                    action: action.to_owned(),
+                    chosen_candidate_id: Some(winner.row.candidate_id.clone()),
+                    chosen_candidate_digest: Some(winner.row.candidate_digest.clone()),
+                    proposed_value_json: proposed_json,
+                    base_value_json: base_json,
+                    decided_by: decided_by.to_owned(),
+                },
+            )));
+        }
+
         let row = self
             .store
             .upsert_decision(
@@ -1208,6 +1436,10 @@ impl EnrichmentEngine {
             .await?;
         Ok(Some((proposal, decision_item_from_row(row))))
     }
+}
+
+fn is_lane_a_field(field_path: &str) -> bool {
+    matches!(field_path, "summary" | "body" | "body_format") || field_path.starts_with("ext.")
 }
 
 fn extract_scalar_value(patch: &EnrichmentCandidatePatch, field_path: &str) -> Option<Value> {

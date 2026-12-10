@@ -74,6 +74,12 @@ fn require_scope(scope: Option<&TrashScope>, workspace_id: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct RunRegistry {
+    active_runs: BTreeMap<String, CancellationToken>,
+    cancelling_runs: BTreeMap<String, usize>,
+}
+
 /// Host-owned enrichment runtime state embedded inside [`Management`].
 pub(crate) struct EnrichmentRuntime {
     promotion_policy: Mutex<PromotionSourcePolicy>,
@@ -83,7 +89,7 @@ pub(crate) struct EnrichmentRuntime {
     routing_policy: Mutex<FieldRoutingPolicy>,
     preset_store: Mutex<Option<EnrichmentStore>>,
     store_slot: tokio::sync::Mutex<Option<EnrichmentStore>>,
-    active_runs: Arc<Mutex<BTreeMap<String, CancellationToken>>>,
+    run_registry: Arc<Mutex<RunRegistry>>,
 }
 
 impl Default for EnrichmentRuntime {
@@ -96,20 +102,38 @@ impl Default for EnrichmentRuntime {
             routing_policy: Mutex::new(FieldRoutingPolicy::default()),
             preset_store: Mutex::new(None),
             store_slot: tokio::sync::Mutex::new(None),
-            active_runs: Arc::new(Mutex::new(BTreeMap::new())),
+            run_registry: Arc::new(Mutex::new(RunRegistry::default())),
         }
     }
 }
 
 struct ActiveRunGuard {
-    active_runs: Arc<Mutex<BTreeMap<String, CancellationToken>>>,
+    run_registry: Arc<Mutex<RunRegistry>>,
     run_id: String,
 }
 
 impl Drop for ActiveRunGuard {
     fn drop(&mut self) {
-        let mut active = self.active_runs.lock().expect("enrichment active runs");
-        active.remove(&self.run_id);
+        let mut registry = self.run_registry.lock().expect("enrichment run registry");
+        registry.active_runs.remove(&self.run_id);
+    }
+}
+
+struct CancelRunGuard {
+    run_registry: Arc<Mutex<RunRegistry>>,
+    run_id: String,
+}
+
+impl Drop for CancelRunGuard {
+    fn drop(&mut self) {
+        let mut registry = self.run_registry.lock().expect("enrichment run registry");
+        if let Some(count) = registry.cancelling_runs.get_mut(&self.run_id) {
+            if *count <= 1 {
+                registry.cancelling_runs.remove(&self.run_id);
+            } else {
+                *count -= 1;
+            }
+        }
     }
 }
 
@@ -266,12 +290,12 @@ impl Management {
 
     pub(crate) async fn close_enrichment(&self) {
         {
-            let active = self
+            let registry = self
                 .enrichment
-                .active_runs
+                .run_registry
                 .lock()
-                .expect("enrichment active runs");
-            for token in active.values() {
+                .expect("enrichment run registry");
+            for token in registry.active_runs.values() {
                 token.cancel();
             }
         }
@@ -339,33 +363,46 @@ impl Management {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
-        let mut active = self
+        let mut registry = self
             .enrichment
-            .active_runs
+            .run_registry
             .lock()
-            .expect("enrichment active runs");
-        if active.contains_key(run_id) {
+            .expect("enrichment run registry");
+        if registry.cancelling_runs.contains_key(run_id) {
+            return Err(catalog_err(connectrpc::ConnectError::failed_precondition(
+                "enrichment run is being cancelled",
+            )));
+        }
+        if registry.active_runs.contains_key(run_id) {
             return Err(Error::Conflict);
         }
         let token = self.stop.child_token();
-        active.insert(run_id.to_owned(), token.clone());
+        registry.active_runs.insert(run_id.to_owned(), token.clone());
         Ok((
             token,
             ActiveRunGuard {
-                active_runs: self.enrichment.active_runs.clone(),
+                run_registry: self.enrichment.run_registry.clone(),
                 run_id: run_id.to_owned(),
             },
         ))
     }
 
-    fn cancel_active_run_token(&self, run_id: &str) {
-        let active = self
+    fn begin_run_cancel(&self, run_id: &str) -> CancelRunGuard {
+        let mut registry = self
             .enrichment
-            .active_runs
+            .run_registry
             .lock()
-            .expect("enrichment active runs");
-        if let Some(token) = active.get(run_id) {
+            .expect("enrichment run registry");
+        *registry
+            .cancelling_runs
+            .entry(run_id.to_owned())
+            .or_insert(0) += 1;
+        if let Some(token) = registry.active_runs.get(run_id) {
             token.cancel();
+        }
+        CancelRunGuard {
+            run_registry: self.enrichment.run_registry.clone(),
+            run_id: run_id.to_owned(),
         }
     }
 
@@ -483,6 +520,12 @@ impl Management {
                 }
                 let parsed: WorkMetadataPatch = serde_json::from_slice(bytes)
                     .map_err(|_| Error::Invalid("invalid post_promotion_patch_json"))?;
+                if parsed.force_locked || !parsed.unlock_fields.is_empty() {
+                    return Err(Error::Invalid(
+                        "post_promotion_patch_json cannot set force_locked or unlock_fields",
+                    ));
+                }
+                parsed.validate().map_err(catalog_err)?;
                 Some(parsed)
             }
             None => None,
@@ -511,11 +554,17 @@ impl Management {
         &self,
         scope: Option<&TrashScope>,
         request: PatchCatalogMetadataRequest,
+        allow_lock_override: bool,
     ) -> Result<PatchCatalogMetadataResponse> {
         store::known_fields(&request)?;
         store::text(&request.workspace_id, 256)?;
         require_scope(scope, &request.workspace_id)?;
         store::uuid(&request.item_id)?;
+        if (request.force_locked || !request.unlock_fields.is_empty()) && !allow_lock_override {
+            return Err(catalog_err(connectrpc::ConnectError::permission_denied(
+                "catalog lock override (force_locked / unlock_fields) requires local operator or explicit host authorization",
+            )));
+        }
         if request.body_text.is_some() && request.retire_body {
             return Err(Error::Invalid(
                 "body_text and retire_body are mutually exclusive",
@@ -552,9 +601,17 @@ impl Management {
         }
 
         let ext_set: Map<String, Value> = match request.ext_set_json.as_ref() {
-            Some(bytes) if !bytes.is_empty() => {
-                if bytes.len() > MAX_EXT_SET_JSON_BYTES {
-                    return Err(Error::Invalid("ext_set_json exceeds 64 KiB"));
+            Some(bytes) => {
+                if bytes.is_empty()
+                    || bytes.len() > MAX_EXT_SET_JSON_BYTES
+                    || std::str::from_utf8(bytes)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                {
+                    return Err(Error::Invalid(
+                        "ext_set_json must be non-empty JSON within 64 KiB",
+                    ));
                 }
                 let parsed: Value = serde_json::from_slice(bytes)
                     .map_err(|_| Error::Invalid("invalid ext_set_json"))?;
@@ -563,33 +620,49 @@ impl Management {
                 };
                 map
             }
-            _ => Map::new(),
+            None => Map::new(),
         };
 
         let expected_graph_version: Option<ItemVersion> =
             match request.expected_graph_version_json.as_ref() {
-                Some(bytes) if !bytes.is_empty() => {
-                    if bytes.len() > MAX_VERSION_JSON_BYTES {
-                        return Err(Error::Invalid("expected_graph_version_json exceeds 16 KiB"));
+                Some(bytes) => {
+                    if bytes.is_empty()
+                        || bytes.len() > MAX_VERSION_JSON_BYTES
+                        || std::str::from_utf8(bytes)
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .is_empty()
+                    {
+                        return Err(Error::Invalid(
+                            "expected_graph_version_json must be non-empty JSON within 16 KiB",
+                        ));
                     }
                     let ver: ItemVersion = serde_json::from_slice(bytes)
                         .map_err(|_| Error::Invalid("invalid expected_graph_version_json"))?;
                     Some(ver)
                 }
-                _ => None,
+                None => None,
             };
 
         let expected_body_version: Option<WorkBodyVersion> =
             match request.expected_body_version_json.as_ref() {
-                Some(bytes) if !bytes.is_empty() => {
-                    if bytes.len() > MAX_VERSION_JSON_BYTES {
-                        return Err(Error::Invalid("expected_body_version_json exceeds 16 KiB"));
+                Some(bytes) => {
+                    if bytes.is_empty()
+                        || bytes.len() > MAX_VERSION_JSON_BYTES
+                        || std::str::from_utf8(bytes)
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .is_empty()
+                    {
+                        return Err(Error::Invalid(
+                            "expected_body_version_json must be non-empty JSON within 16 KiB",
+                        ));
                     }
                     let ver: WorkBodyVersion = serde_json::from_slice(bytes)
                         .map_err(|_| Error::Invalid("invalid expected_body_version_json"))?;
                     Some(ver)
                 }
-                _ => None,
+                None => None,
             };
 
         let mut authors = Vec::with_capacity(request.authors.len());
@@ -780,19 +853,10 @@ impl Management {
             force_locked: request.force_locked,
         };
 
-        let planned = catalog
-            .plan_work_metadata_patch(
-                &request.item_id,
-                &patch,
-                expected_body_version.as_ref(),
-                None,
-            )
-            .await
-            .map_err(catalog_err)?;
+        let pinned_graph_version = expected_graph_version.unwrap_or_else(|| observed_version.clone());
 
         let locked = facts::read_locked_fields(&item);
-        let mut skipped_locked: BTreeSet<String> =
-            planned.skipped_locked_fields.iter().cloned().collect();
+        let mut skipped_locked: BTreeSet<String> = BTreeSet::new();
         if !authors.is_empty() && !patch.force_locked && facts::is_field_locked(&locked, "authors")
         {
             skipped_locked.insert("authors".to_owned());
@@ -848,6 +912,18 @@ impl Management {
         }
 
         if request.dry_run {
+            let planned = catalog
+                .plan_work_metadata_patch(
+                    &request.item_id,
+                    &patch,
+                    expected_body_version.as_ref(),
+                    None,
+                )
+                .await
+                .map_err(catalog_err)?;
+            for f in planned.skipped_locked_fields {
+                skipped_locked.insert(f);
+            }
             let mut applied_fields = planned.applied_fields;
             applied_fields.extend(rel_applied_fields);
             applied_fields.sort();
@@ -873,46 +949,36 @@ impl Management {
             });
         }
 
+        let has_rel_mutations = !rel_mutations.is_empty();
         let patch_result = catalog
-            .patch_work_metadata(
+            .patch_work_metadata_with_extra_mutations(
                 &request.item_id,
                 &patch,
-                expected_graph_version,
+                rel_mutations,
+                Some(pinned_graph_version),
                 expected_body_version.as_ref(),
             )
             .await
             .map_err(catalog_err)?;
 
         let mut applied_fields = patch_result.applied_fields;
-        for f in patch_result.skipped_locked_fields {
-            skipped_locked.insert(f);
-        }
-        let mut final_version = patch_result.graph_version;
-        let mut changed = patch_result.changed;
-
-        if !rel_mutations.is_empty() {
-            let payload =
-                serde_json::to_vec(&(&final_version, &request.item_id, &rel_mutations))
-                    .map_err(|_| Error::Schema)?;
-            let cmd = format!("trove:catalog:work-rel-patch:{}", blake3::hash(&payload));
-            let applied = library
-                .apply(cmd, Some(final_version), rel_mutations)
-                .await
-                .map_err(catalog_err)?;
-            final_version = applied.state.applied_version;
+        if has_rel_mutations {
             applied_fields.extend(rel_applied_fields);
-            changed = true;
         }
         applied_fields.sort();
         applied_fields.dedup();
+        for f in patch_result.skipped_locked_fields {
+            skipped_locked.insert(f);
+        }
 
         Ok(PatchCatalogMetadataResponse {
             item_id: request.item_id,
             applied_fields,
             skipped_locked_fields: skipped_locked.into_iter().collect(),
             work_body_id: patch_result.work_body_id,
-            graph_version_json: serde_json::to_vec(&final_version).map_err(|_| Error::Schema)?,
-            changed,
+            graph_version_json: serde_json::to_vec(&patch_result.graph_version)
+                .map_err(|_| Error::Schema)?,
+            changed: patch_result.changed,
             dry_run: false,
             ..Default::default()
         })
@@ -954,42 +1020,63 @@ impl Management {
 
         let (skip_sidecars, skip_archives) =
             resolve_scan_source_filters(request.from_sidecars, request.from_archives);
+        let library = self.store.library(&request.workspace_id)?;
+        let routing_policy = self.enrichment_routing_policy();
+        let mut scan_request = ScanRequest {
+            work_ids: request.work_ids,
+            source_providers: request.source_providers,
+            limit,
+            pure_meta_only: request.pure_meta_only,
+            resume_run_id: request.resume_run_id.clone(),
+            skip_sidecars,
+            skip_archives,
+        };
 
-        let store = self.enrichment_store().await?;
-        let (token, _guard) = if let Some(resume_id) = request.resume_run_id.as_deref() {
-            let existing = store.require_run(resume_id).await?;
+        let (store, token, _guard, run_id) = if let Some(resume_id) = request.resume_run_id {
+            let (tok, guard) = self.acquire_run_token(&resume_id)?;
+            let store = self.enrichment_store().await?;
+            let existing = store.require_run(&resume_id).await?;
             if existing.library_id != request.workspace_id {
                 return Err(Error::Conflict);
             }
-            let (tok, guard) = self.acquire_run_token(resume_id)?;
-            (tok, Some(guard))
+            if existing.state == "cancelled" {
+                return Err(catalog_err(connectrpc::ConnectError::failed_precondition(
+                    "enrichment run has been cancelled",
+                )));
+            }
+            (store, tok, guard, resume_id)
         } else {
-            (self.stop.child_token(), None)
+            let store = self.enrichment_store().await?;
+            let options_json = serde_json::to_string(&scan_request).map_err(|_| Error::Schema)?;
+            let route_policy_json =
+                serde_json::to_string(&routing_policy).map_err(|_| Error::Schema)?;
+            let mode = if scan_request.pure_meta_only {
+                "pure_meta_only"
+            } else {
+                "full"
+            };
+            let created = store
+                .create_run(
+                    &request.workspace_id,
+                    mode,
+                    &route_policy_json,
+                    &options_json,
+                )
+                .await?;
+            let (tok, guard) = self.acquire_run_token(&created.run_id)?;
+            (store, tok, guard, created.run_id)
         };
+        scan_request.resume_run_id = Some(run_id);
 
-        let library = self.store.library(&request.workspace_id)?;
         let mut engine = EnrichmentEngine::new(store)
-            .with_routing_policy(self.enrichment_routing_policy())
+            .with_routing_policy(routing_policy)
             .with_promotion_policy(self.promotion_policy())
             .with_cancellation(token);
         if let Some(file_store) = self.enrichment_file_store().await {
             engine = engine.with_file_store(file_store);
         }
 
-        let report = engine
-            .scan(
-                &library,
-                ScanRequest {
-                    work_ids: request.work_ids,
-                    source_providers: request.source_providers,
-                    limit,
-                    pure_meta_only: request.pure_meta_only,
-                    resume_run_id: request.resume_run_id,
-                    skip_sidecars,
-                    skip_archives,
-                },
-            )
-            .await?;
+        let report = engine.scan(&library, scan_request).await?;
         Ok(encode_scan_report(report))
     }
 
@@ -1025,14 +1112,35 @@ impl Management {
         };
         let route_selection = parse_lookup_route(request.route.as_option())?;
 
+        // Register the run's CancellationToken BEFORE any async work (including
+        // store/account lookup) so `EnrichCancel` can always observe and abort it.
+        let (token, _guard) = self.acquire_run_token(&request.run_id)?;
         let store = self.enrichment_store().await?;
         let run = store.require_run(&request.run_id).await?;
         require_scope(scope, &run.library_id)?;
+        if token.is_cancelled() {
+            return Ok(EnrichFetchResponse {
+                run_id: request.run_id,
+                cancelled: true,
+                ..Default::default()
+            });
+        }
+        if run.state == "cancelled" {
+            return Err(catalog_err(connectrpc::ConnectError::failed_precondition(
+                "enrichment run has been cancelled",
+            )));
+        }
 
         let auth_scopes = self
             .resolve_account_bindings(&run.library_id, &request.accounts)
             .await?;
-        let (token, _guard) = self.acquire_run_token(&request.run_id)?;
+        if token.is_cancelled() {
+            return Ok(EnrichFetchResponse {
+                run_id: request.run_id,
+                cancelled: true,
+                ..Default::default()
+            });
+        }
         let backend = self.build_lookup_backend(route_selection);
         let engine = EnrichmentEngine::new(store)
             .with_lookup_backend(backend)
@@ -1067,9 +1175,15 @@ impl Management {
         store::uuid(&request.run_id)?;
         let accept_threshold = parse_accept_threshold(request.accept_threshold)?;
 
+        let (token, _guard) = self.acquire_run_token(&request.run_id)?;
         let store = self.enrichment_store().await?;
         let run = store.require_run(&request.run_id).await?;
         require_scope(scope, &run.library_id)?;
+        if run.state == "cancelled" || token.is_cancelled() {
+            return Err(catalog_err(connectrpc::ConnectError::failed_precondition(
+                "enrichment run has been cancelled",
+            )));
+        }
 
         let active_auth_scopes = if request.active_accounts.is_empty() {
             None
@@ -1082,7 +1196,8 @@ impl Management {
         let library = self.store.library(&run.library_id)?;
         let engine = EnrichmentEngine::new(store)
             .with_routing_policy(self.enrichment_routing_policy())
-            .with_promotion_policy(self.promotion_policy());
+            .with_promotion_policy(self.promotion_policy())
+            .with_cancellation(token);
 
         let report = engine
             .preview(
@@ -1123,9 +1238,15 @@ impl Management {
             }
         };
 
+        let (token, _guard) = self.acquire_run_token(&request.run_id)?;
         let store = self.enrichment_store().await?;
         let run = store.require_run(&request.run_id).await?;
         require_scope(scope, &run.library_id)?;
+        if run.state == "cancelled" || token.is_cancelled() {
+            return Err(catalog_err(connectrpc::ConnectError::failed_precondition(
+                "enrichment run has been cancelled",
+            )));
+        }
 
         let engine = EnrichmentEngine::new(store)
             .with_routing_policy(self.enrichment_routing_policy())
@@ -1174,26 +1295,37 @@ impl Management {
             promotion_artifact_maps.insert(work_id.clone(), inner);
         }
 
+        // Acquire per-run exclusivity token BEFORE any async work.
+        let (token, _guard) = self.acquire_run_token(&request.run_id)?;
         let store = self.enrichment_store().await?;
         let run = store.require_run(&request.run_id).await?;
         require_scope(scope, &run.library_id)?;
         let library = self.store.library(&run.library_id)?;
 
         if request.dry_run {
+            // Strictly read-only dry-run: NEVER mutate `trove_enrich_decision` or
+            // advance `preview_generation`.
             let engine = EnrichmentEngine::new(store)
                 .with_routing_policy(self.enrichment_routing_policy())
                 .with_promotion_policy(self.promotion_policy());
-            let preview = engine
-                .preview(
-                    &library,
-                    PreviewRequest {
-                        run_id: request.run_id.clone(),
-                        accept_threshold: explicit_threshold.unwrap_or(AcceptThreshold::Strong),
-                        pure_meta_only: request.pure_meta_only,
-                        active_auth_scopes: None,
-                    },
-                )
-                .await?;
+            let preview = if explicit_threshold.is_none() && run.preview_generation > 0 {
+                engine
+                    .preview_persisted_snapshot(&request.run_id, request.pure_meta_only)
+                    .await?
+            } else {
+                engine
+                    .preview_dry_run(
+                        &library,
+                        PreviewRequest {
+                            run_id: request.run_id.clone(),
+                            accept_threshold: explicit_threshold
+                                .unwrap_or(AcceptThreshold::Strong),
+                            pure_meta_only: request.pure_meta_only,
+                            active_auth_scopes: None,
+                        },
+                    )
+                    .await?
+            };
             return Ok(EnrichApplyResponse {
                 run_id: request.run_id,
                 dry_run: true,
@@ -1202,11 +1334,23 @@ impl Management {
             });
         }
 
-        let (token, _guard) = self.acquire_run_token(&request.run_id)?;
+        if token.is_cancelled() {
+            return Ok(EnrichApplyResponse {
+                run_id: request.run_id,
+                cancelled: true,
+                ..Default::default()
+            });
+        }
+        if run.state == "cancelled" {
+            return Err(catalog_err(connectrpc::ConnectError::failed_precondition(
+                "enrichment run has been cancelled",
+            )));
+        }
+
         let engine = EnrichmentEngine::new(store)
             .with_routing_policy(self.enrichment_routing_policy())
             .with_promotion_policy(self.promotion_policy())
-            .with_cancellation(token);
+            .with_cancellation(token.clone());
 
         if let Some(threshold) = explicit_threshold {
             engine
@@ -1220,6 +1364,13 @@ impl Management {
                     },
                 )
                 .await?;
+            if token.is_cancelled() {
+                return Ok(EnrichApplyResponse {
+                    run_id: request.run_id,
+                    cancelled: true,
+                    ..Default::default()
+                });
+            }
         }
 
         let report = engine
@@ -1263,7 +1414,7 @@ impl Management {
         let store = self.enrichment_store().await?;
         let run = store.require_run(&request.run_id).await?;
         require_scope(scope, &run.library_id)?;
-        self.cancel_active_run_token(&request.run_id);
+        let _cancel_guard = self.begin_run_cancel(&request.run_id);
         let engine = EnrichmentEngine::new(store);
         let status = engine.cancel(&request.run_id).await?;
         Ok(EnrichCancelResponse {
@@ -1511,7 +1662,7 @@ fn parse_lookup_route(choice: Option<&RouteChoice>) -> Result<RouteSelection> {
     };
     store::known_fields(route)?;
     match &route.selection {
-        None | Some(route_choice::Selection::Direct(true)) => Ok(RouteSelection::Direct),
+        Some(route_choice::Selection::Direct(true)) => Ok(RouteSelection::Direct),
         Some(route_choice::Selection::Node(id)) => {
             weft_route::validate_route_id(id)
                 .map_err(|_| Error::Invalid("invalid enrichment route node"))?;
@@ -1522,6 +1673,9 @@ fn parse_lookup_route(choice: Option<&RouteChoice>) -> Result<RouteSelection> {
                 .map_err(|_| Error::Invalid("invalid enrichment route pool"))?;
             Ok(RouteSelection::Pool(id.clone()))
         }
+        None => Err(Error::Invalid(
+            "enrichment route must specify direct=true, node, or pool",
+        )),
         _ => Err(Error::Invalid(
             "metadata lookup requires a network route (direct, node, or pool)",
         )),

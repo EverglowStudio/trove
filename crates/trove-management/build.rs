@@ -38,7 +38,11 @@ fn main() {
             "#[serde(deny_unknown_fields)]".into(),
         ));
     }
-    for field in ["Mutation.record", "Receipt.record"] {
+    for field in [
+        "Mutation.record",
+        "Receipt.record",
+        "EnrichFetchRequest.route",
+    ] {
         types.field_attributes.push((
             format!(".trove.management.v1.{field}"),
             r#"#[serde(deserialize_with = "crate::proto::strict_message_field")]"#.into(),

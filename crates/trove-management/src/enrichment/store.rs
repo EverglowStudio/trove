@@ -336,7 +336,11 @@ impl EnrichmentStore {
         last_error: Option<Option<String>>,
         delta: &RunStatsDelta,
     ) -> Result<run::Model> {
-        let current = self.require_run(run_id).await?;
+        let tx = self.connection.begin().await?;
+        let current = run::Entity::find_by_id(run_id)
+            .one(&tx)
+            .await?
+            .ok_or(Error::NotFound)?;
         let now = self.now_ms();
         let next_scanned = current.scanned_count + delta.scanned_count;
         let next_fetched = current.fetched_count + delta.fetched_count;
@@ -365,7 +369,97 @@ impl EnrichmentStore {
         active.skipped_locked_count = Set(next_skipped_locked);
         active.conflict_count = Set(next_conflicts);
         active.updated_at_ms = Set(now);
-        active.update(&self.connection).await.map_err(Error::from)
+        let updated = active.update(&tx).await.map_err(Error::from)?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    /// Conditionally update run stats and state ONLY when the persisted row is
+    /// not already `cancelled` (`WHERE run_id = ? AND state != 'cancelled'`).
+    ///
+    /// If a concurrent `EnrichCancel` already transitioned the row to `cancelled`,
+    /// the terminal `cancelled` state is preserved and `(row, true)` is returned.
+    pub async fn update_run_state_unless_cancelled(
+        &self,
+        run_id: &str,
+        state: &str,
+        cursor_json: Option<Option<String>>,
+        last_error: Option<Option<String>>,
+        delta: &RunStatsDelta,
+    ) -> Result<(run::Model, bool)> {
+        use sea_orm::sea_query::Expr;
+        let tx = self.connection.begin().await?;
+        let current = run::Entity::find_by_id(run_id)
+            .one(&tx)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let now = self.now_ms();
+        let next_scanned = current.scanned_count + delta.scanned_count;
+        let next_fetched = current.fetched_count + delta.fetched_count;
+        let next_cache_hit = current.cache_hit_count + delta.cache_hit_count;
+        let next_cache_miss = current.cache_miss_count + delta.cache_miss_count;
+        let next_neg_hit = current.negative_cache_hit_count + delta.negative_cache_hit_count;
+        let next_candidates = current.candidate_count + delta.candidate_count;
+        let next_applied = current.applied_count + delta.applied_count;
+        let next_skipped_locked = current.skipped_locked_count + delta.skipped_locked_count;
+        let next_conflicts = current.conflict_count + delta.conflict_count;
+
+        let mut query = run::Entity::update_many()
+            .filter(run::Column::RunId.eq(run_id))
+            .filter(run::Column::State.ne("cancelled"))
+            .col_expr(run::Column::State, Expr::value(state.to_owned()))
+            .col_expr(run::Column::ScannedCount, Expr::value(next_scanned))
+            .col_expr(run::Column::FetchedCount, Expr::value(next_fetched))
+            .col_expr(run::Column::CacheHitCount, Expr::value(next_cache_hit))
+            .col_expr(run::Column::CacheMissCount, Expr::value(next_cache_miss))
+            .col_expr(run::Column::NegativeCacheHitCount, Expr::value(next_neg_hit))
+            .col_expr(run::Column::CandidateCount, Expr::value(next_candidates))
+            .col_expr(run::Column::AppliedCount, Expr::value(next_applied))
+            .col_expr(
+                run::Column::SkippedLockedCount,
+                Expr::value(next_skipped_locked),
+            )
+            .col_expr(run::Column::ConflictCount, Expr::value(next_conflicts))
+            .col_expr(run::Column::UpdatedAtMs, Expr::value(now));
+        if let Some(cursor) = cursor_json {
+            query = query.col_expr(run::Column::CursorJson, Expr::value(cursor));
+        }
+        if let Some(err) = last_error {
+            query = query.col_expr(run::Column::LastError, Expr::value(err));
+        }
+        let res = query.exec(&tx).await.map_err(Error::from)?;
+        let preserved_cancelled = res.rows_affected == 0;
+        let latest = run::Entity::find_by_id(run_id)
+            .one(&tx)
+            .await?
+            .ok_or(Error::NotFound)?;
+        tx.commit().await?;
+        Ok((latest, preserved_cancelled))
+    }
+
+    /// Atomically mark a non-terminal run as `cancelled` inside a transaction.
+    pub async fn cancel_run_if_not_terminal(&self, run_id: &str) -> Result<run::Model> {
+        use sea_orm::sea_query::Expr;
+        let tx = self.connection.begin().await?;
+        let _ = run::Entity::find_by_id(run_id)
+            .one(&tx)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let now = self.now_ms();
+        run::Entity::update_many()
+            .filter(run::Column::RunId.eq(run_id))
+            .filter(run::Column::State.is_not_in(["completed", "failed", "cancelled"]))
+            .col_expr(run::Column::State, Expr::value("cancelled"))
+            .col_expr(run::Column::UpdatedAtMs, Expr::value(now))
+            .exec(&tx)
+            .await
+            .map_err(Error::from)?;
+        let latest = run::Entity::find_by_id(run_id)
+            .one(&tx)
+            .await?
+            .ok_or(Error::NotFound)?;
+        tx.commit().await?;
+        Ok(latest)
     }
 
     pub async fn set_run_conflict_and_locked_counts(

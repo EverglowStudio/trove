@@ -586,6 +586,7 @@ impl EnrichmentEngine {
     /// lossless query-level `--resume` after cancellation.
     pub async fn fetch(&self, request: FetchRequest) -> Result<FetchReport> {
         let run = self.store.require_run(&request.run_id).await?;
+        let started_from_cancelled = run.state == "cancelled";
         validate_auth_scope_for_library(&self.routing_policy.default_auth_scope, &run.library_id)?;
         for scope in request.auth_scopes.values() {
             validate_auth_scope_for_library(scope, &run.library_id)?;
@@ -1025,11 +1026,6 @@ impl EnrichmentEngine {
             .set_run_active_auth_scopes(&request.run_id, &active_auth_scopes)
             .await?;
 
-        let next_state = if report.cancelled {
-            "cancelled"
-        } else {
-            "fetched"
-        };
         let next_cursor = if report.cancelled || hit_query_limit {
             Some(
                 serde_json::to_string(&FetchCursor { completed_queries })
@@ -1038,22 +1034,50 @@ impl EnrichmentEngine {
         } else {
             None
         };
-        self.store
-            .update_run_state(
-                &request.run_id,
-                next_state,
-                Some(next_cursor),
-                None,
-                &RunStatsDelta {
-                    fetched_count: report.targets_processed as i64,
-                    cache_hit_count: report.cache_hits as i64,
-                    cache_miss_count: report.cache_misses as i64,
-                    negative_cache_hit_count: report.negative_cache_hits as i64,
-                    candidate_count: report.candidates_stored as i64,
-                    ..Default::default()
-                },
-            )
-            .await?;
+        let stats_delta = RunStatsDelta {
+            fetched_count: report.targets_processed as i64,
+            cache_hit_count: report.cache_hits as i64,
+            cache_miss_count: report.cache_misses as i64,
+            negative_cache_hit_count: report.negative_cache_hits as i64,
+            candidate_count: report.candidates_stored as i64,
+            ..Default::default()
+        };
+        if report.cancelled || self.stop.is_cancelled() {
+            report.cancelled = true;
+            self.store
+                .update_run_state(
+                    &request.run_id,
+                    "cancelled",
+                    Some(next_cursor),
+                    None,
+                    &stats_delta,
+                )
+                .await?;
+        } else if started_from_cancelled {
+            self.store
+                .update_run_state(
+                    &request.run_id,
+                    "fetched",
+                    Some(next_cursor),
+                    None,
+                    &stats_delta,
+                )
+                .await?;
+        } else {
+            let (_, preserved_cancelled) = self
+                .store
+                .update_run_state_unless_cancelled(
+                    &request.run_id,
+                    "fetched",
+                    Some(next_cursor),
+                    None,
+                    &stats_delta,
+                )
+                .await?;
+            if preserved_cancelled {
+                report.cancelled = true;
+            }
+        }
 
         Ok(report)
     }
