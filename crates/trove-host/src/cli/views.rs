@@ -61,6 +61,7 @@ impl From<ConnectError> for StaleViewError {
 const RATED_VIEW_ID: &str = "trove:rated";
 const DATE_TYPE_VIEW_ID: &str = "trove:date_type";
 const NATIVE_VIEW_ID: &str = "trove:native";
+const SIMILAR_MEDIA_VIEW_ID: &str = "trove:similar_media";
 const OBJECTS_VIEW_ID: &str = "trove:objects";
 
 fn is_rated_view(name: &str, view_id: Option<&str>) -> bool {
@@ -73,7 +74,11 @@ fn is_rated_view(name: &str, view_id: Option<&str>) -> bool {
 fn is_foreground_partitioned_view(name: &str, view_id: Option<&str>) -> bool {
     name.eq_ignore_ascii_case("date-type")
         || name.eq_ignore_ascii_case("native")
-        || matches!(view_id, Some(DATE_TYPE_VIEW_ID | NATIVE_VIEW_ID))
+        || name.eq_ignore_ascii_case("similar-media")
+        || matches!(
+            view_id,
+            Some(DATE_TYPE_VIEW_ID | NATIVE_VIEW_ID | SIMILAR_MEDIA_VIEW_ID)
+        )
 }
 
 fn is_objects_view(name: &str, view_id: Option<&str>) -> bool {

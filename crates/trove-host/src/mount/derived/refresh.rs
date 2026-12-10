@@ -10,9 +10,10 @@ use trove_core::library::{
     views::{
         DateGroupKey, GroupValue, ImportDayPartitions, LocationTreeSpec, NativePartitionedRefresh,
         NativeRefreshPlan, ObjectsChangeCandidates, ObjectsRefreshPlan, Operation,
-        PartitionedViewRefresh, SourceTree, ViewFootprint, ViewLookupRequest,
-        localize_native_refresh, localize_objects_refresh, localize_objects_refresh_candidates,
-        read::HYDRATION_PATHS,
+        PartitionedViewRefresh, SimilarMediaPartitionedRefresh, SimilarMediaRefreshPlan,
+        SourceTree, ViewFootprint, ViewLookupRequest, localize_native_refresh,
+        localize_objects_refresh, localize_objects_refresh_candidates,
+        localize_similar_media_refresh, read::HYDRATION_PATHS,
     },
 };
 use weft_core::service::StorageFuture;
@@ -35,6 +36,7 @@ enum Scope {
     ImportDays(Vec<String>),
     RetainedImportDays(ImportDayPartitions),
     NativePartitioned(NativePartitionedRefresh),
+    SimilarMediaPartitioned(SimilarMediaPartitionedRefresh),
     Full,
 }
 
@@ -233,6 +235,12 @@ impl Namespace {
                     for dir in partitions.dirty_directories {
                         dirty_dirs.insert(encode(&dir, MAX_DERIVED_KEY_BYTES)?, dir);
                     }
+                    for subtree in partitions.dirty_subtrees {
+                        subtrees.insert(encode(&subtree, MAX_DERIVED_KEY_BYTES)?, subtree);
+                    }
+                    continue;
+                }
+                Scope::SimilarMediaPartitioned(partitions) => {
                     for subtree in partitions.dirty_subtrees {
                         subtrees.insert(encode(&subtree, MAX_DERIVED_KEY_BYTES)?, subtree);
                     }
@@ -633,6 +641,9 @@ async fn location_tree_summary_affected(
     if s.definitions_changed || s.sets_overflow || s.items_overflow || s.edges_overflow {
         return Ok(true);
     }
+    if !footprint.matches_change_summary(s) {
+        return Ok(false);
+    }
     let Some(terminal) = tree.location.last() else {
         return Ok(true);
     };
@@ -970,6 +981,9 @@ fn scope<'a>(
         {
             return Ok(Scope::Full);
         }
+        if !f.matches_change_summary(s) {
+            return Ok(Scope::Unchanged);
+        }
         let owner_touched =
             !s.touched_types.is_disjoint(&f.types) || !s.touched_item_ids.is_disjoint(&f.item_ids);
         let edge_changed = !s.relations.is_disjoint(&f.relations);
@@ -1080,6 +1094,19 @@ fn scope<'a>(
                 NativeRefreshPlan::Unchanged => Ok(Scope::Unchanged),
                 NativeRefreshPlan::Partial(partitions) => Ok(Scope::NativePartitioned(partitions)),
                 NativeRefreshPlan::Full => Ok(Scope::Full),
+            };
+        }
+        if plan.has_partitioned_similar_media(root) {
+            return match Box::pin(localize_similar_media_refresh(
+                store, key, version, plan, root, s,
+            ))
+            .await?
+            {
+                SimilarMediaRefreshPlan::Unchanged => Ok(Scope::Unchanged),
+                SimilarMediaRefreshPlan::Partial(partitions) => {
+                    Ok(Scope::SimilarMediaPartitioned(partitions))
+                }
+                SimilarMediaRefreshPlan::Full => Ok(Scope::Full),
             };
         }
         if f.has_adaptive || !plan.has_local_anchors() {

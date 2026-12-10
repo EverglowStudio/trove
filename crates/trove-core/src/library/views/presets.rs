@@ -19,8 +19,11 @@ pub const NATIVE_VIEW: &str = "trove:native";
 pub const DATE_TYPE_VIEW: &str = "trove:date_type";
 pub const RATED_VIEW: &str = "trove:rated";
 pub const RATED_QUERY: &str = "trove:rated:works";
+pub const SIMILAR_MEDIA_VIEW: &str = "trove:similar_media";
+pub const SIMILAR_MEDIA_QUERY: &str = "trove:similar_media:clusters";
 pub const VIEW_VERSION: u32 = 1;
 pub const DATE_TYPE_VIEW_VERSION: u32 = 9;
+pub const SIMILAR_MEDIA_VIEW_VERSION: u32 = 1;
 pub const ARTIFACT_RELATION: &str = WORK_ARTIFACT_RELATION;
 pub const FILE_RELATION: &str = ARTIFACT_FILE_RELATION;
 pub const MAX_MANIFEST_PROVIDERS: usize = 64;
@@ -464,6 +467,7 @@ pub fn registry() -> Result<QueryRegistry, weft_core::ConnectError> {
             result_unit: ResultUnit::Work,
         },
         date_type_query(date_type_query_ref(), ItemPredicate::default())?,
+        similar_media_query(),
     ])
 }
 
@@ -475,6 +479,7 @@ pub fn builtins_with_providers(providers: &[ProviderViewSpec]) -> Vec<ViewDefini
     vec![
         native_with_providers(providers),
         date_type_with_providers(providers),
+        similar_media(),
     ]
 }
 
@@ -1078,6 +1083,83 @@ pub fn rated() -> ViewDefinition {
 pub fn rated_program() -> Result<(ViewDefinition, CompiledQuery), weft_core::ConnectError> {
     let definition = rated();
     let registry = QueryRegistry::new(vec![rated_query()])?;
+    let matching = registry.compile(&definition.query)?;
+    Ok((definition, matching))
+}
+
+pub fn similar_media_query_ref() -> QueryRef {
+    QueryRef {
+        id: SIMILAR_MEDIA_QUERY.into(),
+        version: 1,
+    }
+}
+
+pub fn similar_media_query() -> QuerySpec {
+    QuerySpec {
+        identity: similar_media_query_ref(),
+        scope: ItemQueryScope::All,
+        predicate: ItemPredicate::from(ItemFilter {
+            types: vec![SIMILARITY_CLUSTER_TYPE.into()],
+            properties: vec![ItemPropertyFilter {
+                path: vec![SIM_MEMBER_COUNT.into()],
+                operator: ItemPropertyOperator::Gte,
+                value: ItemScalar::Integer(2),
+            }],
+        })
+        .into(),
+        result_unit: ResultUnit::Cluster,
+    }
+}
+
+/// Built-in `trove:similar_media` view partitioned into 4 fixed mutually-exclusive
+/// similarity tier directories (`01-exact`..`04-edit-match`), listing sharpness-ranked
+/// cluster members ordered by `trove:sim:sort_ordinal`.
+pub fn similar_media() -> ViewDefinition {
+    let branches = SIM_TIERS
+        .into_iter()
+        .map(|tier| Branch {
+            id: tier.into(),
+            label: tier.into(),
+            predicate: property(SIM_TIER, tier),
+            date_sources: Vec::new(),
+            independent: true,
+            next: node(
+                &format!("similar_media:{tier}"),
+                Operation::ClusterMembers {
+                    relation: SIMILARITY_MEMBER_RELATION.into(),
+                    order_path: vec![SIM_SORT_ORDINAL.into()],
+                },
+            ),
+        })
+        .collect();
+    ViewDefinition {
+        identity: ViewRef {
+            id: SIMILAR_MEDIA_VIEW.into(),
+            version: SIMILAR_MEDIA_VIEW_VERSION,
+        },
+        query: similar_media_query_ref(),
+        unit: DateUnitSelector::Identity,
+        dates: DatePolicy {
+            fields: vec![field(TimeField::RecordModified, DateSourceSelector::Unit)],
+            reduce: DateSourceReduce::Earliest,
+            group_tz: DateTimeZone::Named { name: "UTC".into() },
+        },
+        minimum_date: None,
+        order: Vec::new(),
+        providers: Vec::new(),
+        tree: node(
+            "similar_media:tiers",
+            Operation::Branch {
+                branches,
+                directories: true,
+            },
+        ),
+    }
+}
+
+pub fn similar_media_program() -> Result<(ViewDefinition, CompiledQuery), weft_core::ConnectError> {
+    let definition = similar_media();
+    let registry = QueryRegistry::new(vec![similar_media_query()])?;
     let matching = registry.compile(&definition.query)?;
     Ok((definition, matching))
 }

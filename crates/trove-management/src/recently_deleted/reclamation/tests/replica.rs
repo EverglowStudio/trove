@@ -1253,3 +1253,375 @@ async fn promoted_file_is_reclaimed_on_authority_and_replica_via_durable_promoti
     replica.close().await;
     server.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn similar_media_live_cluster_edges_do_not_block_authority_or_replica_reclamation() {
+    use trove_core::library::{
+        ItemContentKind, ItemMutation, ItemOrderTarget, ItemProperties, Library,
+        catalog::{
+            ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, Assertion, ExternalId, FILE_TYPE, Record,
+            SIMILARITY_CLUSTER_NAMESPACE, SIMILARITY_CLUSTER_TYPE, SIMILARITY_MEMBER_RELATION,
+            WORK_ARTIFACT_RELATION, WORK_TYPE, assertion_mutation,
+            facts::{
+                IS_PREFERRED, MEDIA_KIND, MEDIA_ROLE, SIM_ALGO_VERSION, SIM_CLARITY_GRADE,
+                SIM_CLARITY_SCORE, SIM_CLUSTER_KEY, SIM_EFFECTIVE_RESOLUTION, SIM_MEDIA_KIND,
+                SIM_MEMBER_COUNT, SIM_RANK, SIM_SIMILARITY_BPS, SIM_SORT_ORDINAL, SIM_TIER,
+                SIM_TIER_EXACT, SOURCE_PROVIDER, VARIANT_KEY,
+            },
+            record_mutation,
+        },
+        views::{DirectoryKey, GroupBinding, GroupValue, presets::SIMILAR_MEDIA_VIEW},
+    };
+    use weft_core::items::ItemRef;
+
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let server_root = root.path().join("server");
+    let replica_root = root.path().join("replica");
+    fs::create_dir_all(&server_root).unwrap();
+    fs::create_dir_all(&replica_root).unwrap();
+    let server_url = format!("sqlite:{}", server_root.join("server.sqlite").display());
+    let replica_url = format!("sqlite:{}", replica_root.join("replica.sqlite").display());
+    let server = Node::open(&server_root, &server_url, true).await;
+    let (authority, listener) = Authority::bind().await;
+    let listener = authority.serve(&server, listener);
+    let node_id = server.owner.identity().to_owned();
+    let route = RouteConfig {
+        scope: peer_scope(),
+        target_node_id: node_id.clone(),
+        lan_pairing_id: authority.pairing().id,
+        cloud: None,
+        cached_lan_origins: Vec::new(),
+    };
+    let replica = Node::open_with_route(&replica_root, &replica_url, true, Some(&route)).await;
+    let scope = TrashScope::library_owner(WORKSPACE).unwrap();
+    let space = scope.space();
+    let connected =
+        RouteSession::open_fixed_with_item_sync(&replica.owner, route.clone(), authority.pairing())
+            .await
+            .unwrap();
+
+    let library = Library::local(server.owner.clone(), WORKSPACE);
+    library.catalog().initialize().await.unwrap();
+
+    let src_path = root.path().join("clustered.mp4");
+    fs::write(&src_path, b"similar-media-replica-reclamation-payload").unwrap();
+    let manifest = server
+        .owner
+        .files()
+        .unwrap()
+        .import_file(&src_path)
+        .await
+        .unwrap();
+    let replica_manifest = replica
+        .owner
+        .files()
+        .unwrap()
+        .import_file(&src_path)
+        .await
+        .unwrap();
+    assert_eq!(manifest, replica_manifest);
+    let item_file = ItemFile {
+        hash: manifest.hash.clone(),
+        size: manifest.size,
+        media_type: "video/mp4".into(),
+    };
+
+    let make_sim_props = |rank: i64, ordinal: i64| -> ItemProperties {
+        [
+            (SIM_CLUSTER_KEY.into(), "G00001".into()),
+            (SIM_RANK.into(), rank.into()),
+            (SIM_SORT_ORDINAL.into(), ordinal.into()),
+            (SIM_CLARITY_SCORE.into(), 8100.into()),
+            (SIM_CLARITY_GRADE.into(), "A".into()),
+            (SIM_EFFECTIVE_RESOLUTION.into(), 1080.into()),
+            (SIM_SIMILARITY_BPS.into(), 10_000.into()),
+            (SIM_MEDIA_KIND.into(), "video".into()),
+        ]
+        .into()
+    };
+
+    // 1. Seed a cataloged member AND an initial live `trove:similarity_cluster` + edge.
+    let seeded = library
+        .apply(
+            id(),
+            None,
+            vec![
+                record_mutation(
+                    "work".into(),
+                    Record {
+                        type_id: WORK_TYPE.into(),
+                        title: "Clustered Video".into(),
+                        external_id: Some(ExternalId {
+                            namespace: "local".into(),
+                            value: "local-work:sim-reclaim".into(),
+                        }),
+                        properties: [(SOURCE_PROVIDER.into(), "local".into())].into(),
+                    },
+                )
+                .unwrap(),
+                record_mutation(
+                    "art".into(),
+                    Record {
+                        type_id: ARTIFACT_TYPE.into(),
+                        title: "clustered.mp4".into(),
+                        external_id: Some(ExternalId {
+                            namespace: "local".into(),
+                            value: "local-art:sim-reclaim".into(),
+                        }),
+                        properties: [
+                            (SOURCE_PROVIDER.into(), "local".into()),
+                            (MEDIA_KIND.into(), "video".into()),
+                            (MEDIA_ROLE.into(), "primary".into()),
+                        ]
+                        .into(),
+                    },
+                )
+                .unwrap(),
+                ItemMutation::Create {
+                    temp_id: "file".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: "clustered.mp4".into(),
+                    properties: Default::default(),
+                    file: Some(item_file.clone()),
+                },
+                ItemMutation::Link {
+                    temp_id: "wa".into(),
+                    parent: ItemRef::Temp("work".into()),
+                    child: ItemRef::Temp("art".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "rep".into(),
+                    parent: ItemRef::Temp("art".into()),
+                    child: ItemRef::Temp("file".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: "clustered.mp4".into(),
+                    properties: [
+                        (VARIANT_KEY.into(), "original".into()),
+                        (IS_PREFERRED.into(), true.into()),
+                        (MEDIA_KIND.into(), "video".into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+                record_mutation(
+                    "cluster".into(),
+                    Record {
+                        type_id: SIMILARITY_CLUSTER_TYPE.into(),
+                        title: "G00001".into(),
+                        external_id: Some(ExternalId {
+                            namespace: SIMILARITY_CLUSTER_NAMESPACE.into(),
+                            value: format!("{SIM_TIER_EXACT}:G00001"),
+                        }),
+                        properties: [
+                            (SIM_TIER.into(), SIM_TIER_EXACT.into()),
+                            (SIM_MEDIA_KIND.into(), "video".into()),
+                            (SIM_CLUSTER_KEY.into(), "G00001".into()),
+                            (SIM_MEMBER_COUNT.into(), 2.into()),
+                            (SIM_ALGO_VERSION.into(), 1.into()),
+                        ]
+                        .into(),
+                    },
+                )
+                .unwrap(),
+                assertion_mutation(
+                    "sim-edge-1".into(),
+                    SIMILARITY_MEMBER_RELATION.into(),
+                    ItemRef::Temp("cluster".into()),
+                    ItemRef::Temp("file".into()),
+                    Assertion {
+                        source: "trove:media-similarity".into(),
+                        confirmed: true,
+                        role: None,
+                        properties: make_sim_props(2, 10_002),
+                    },
+                )
+                .unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+    let work_id = seeded.created_items["work"].clone();
+    let art_id = seeded.created_items["art"].clone();
+    let file_id = seeded.created_items["file"].clone();
+    let cluster_id = seeded.created_items["cluster"].clone();
+    let binding_id = seeded.created_edges["rep"].clone();
+
+    let version = library.state().await.unwrap().applied_version;
+    applied(&replica.owner, &scope, &version).await;
+    for platform in [&server.platform, &replica.platform] {
+        platform
+            .item_record_file_fact(
+                &space,
+                &file_id,
+                &LocalFileFact {
+                    hash: item_file.hash.clone(),
+                    size: item_file.size,
+                    status: LocalFileStatus::Ready,
+                    verified_bytes: item_file.size,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    // 2. Soft-delete from `similar-media` origin (already past retention).
+    let del = server
+        .management
+        .store
+        .delete_member(
+            &server.platform,
+            &scope,
+            TrashMemberRequest {
+                workspace_id: WORKSPACE.into(),
+                command_id: id(),
+                member: Some(TrashMember {
+                    work_id,
+                    artifact_id: art_id,
+                    binding_id,
+                    file_id: file_id.clone(),
+                    file: Some(PublicationFile {
+                        hash: item_file.hash.clone(),
+                        size: item_file.size,
+                        media_type: item_file.media_type.clone(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .into(),
+                origin: Some(TrashOrigin {
+                    view_version: 1,
+                    name: "G00001 #02 [A 1080p Q81] Clustered Video.mp4".into(),
+                    parent_json: serde_json::to_vec(&DirectoryKey {
+                        library: space.clone(),
+                        view: SIMILAR_MEDIA_VIEW.into(),
+                        node: format!("similar_media:{SIM_TIER_EXACT}"),
+                        groups: vec![GroupBinding {
+                            node: "similar_media:tiers".into(),
+                            value: GroupValue::Branch {
+                                id: SIM_TIER_EXACT.into(),
+                            },
+                        }],
+                    })
+                    .unwrap(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            },
+            || Ok(now_ms()? - RETENTION_MS),
+        )
+        .await
+        .unwrap();
+
+    // 3. Add a brand-new live `trove:similarity_member` edge AFTER soft-delete
+    //    (before authority reclamation).
+    library
+        .apply(
+            id(),
+            None,
+            vec![
+                assertion_mutation(
+                    "sim-edge-2".into(),
+                    SIMILARITY_MEMBER_RELATION.into(),
+                    ItemRef::Id(cluster_id.clone()),
+                    ItemRef::Id(file_id.clone()),
+                    Assertion {
+                        source: "trove:media-similarity".into(),
+                        confirmed: true,
+                        role: None,
+                        properties: make_sim_props(3, 10_003),
+                    },
+                )
+                .unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Authority reclamation MUST ignore all live `trove:similarity_member` edges,
+    // exclude them from `AuthorizedFile.edges`, and release CAS bytes cleanly.
+    let run = server.trigger().await;
+    server
+        .wait_for(run, |row| row.state == RunState::Succeeded)
+        .await;
+    assert_eq!(server.receipt(&del).await.state, ReclamationState::Released);
+    assert!(!named(server.cas.root(), "objects", &manifest.hash).exists());
+
+    let page = server
+        .management
+        .replica_reclamation_page(&scope, WORKSPACE, "")
+        .await
+        .unwrap();
+    let grant = page
+        .grants
+        .iter()
+        .find(|g| g.trash_id == trash_id(&del))
+        .unwrap()
+        .clone();
+    assert_eq!(
+        grant.files[0].edges.len(),
+        1,
+        "AuthorizedFile.edges must exclude derived trove:similarity_member edges"
+    );
+
+    // 4. Add YET ANOTHER live `trove:similarity_member` edge AFTER grant issuance and
+    //    sync to replica: `replica_obligations` / `apply_replica_reclamation` MUST still
+    //    succeed and release CAS bytes on the replica!
+    library
+        .apply(
+            id(),
+            None,
+            vec![
+                assertion_mutation(
+                    "sim-edge-3".into(),
+                    SIMILARITY_MEMBER_RELATION.into(),
+                    ItemRef::Id(cluster_id),
+                    ItemRef::Id(file_id),
+                    Assertion {
+                        source: "trove:media-similarity".into(),
+                        confirmed: true,
+                        role: None,
+                        properties: make_sim_props(4, 10_004),
+                    },
+                )
+                .unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+    let post_grant_version = library.state().await.unwrap().applied_version;
+    applied(&replica.owner, &scope, &post_grant_version).await;
+
+    let cache =
+        Arc::new(FileCache::open(replica_root.join("sim-cache"), CacheLimits::default()).unwrap());
+    let replica_receipt = replica
+        .management
+        .apply_replica_reclamation(
+            &node_id,
+            WORKSPACE,
+            grant,
+            cache.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replica_receipt.cas.state, ReclamationState::Released);
+    assert!(!named(replica.cas.root(), "objects", &manifest.hash).exists());
+
+    drop(library);
+    connected.close().await.unwrap();
+    listener.close().await;
+    cache.close().await.unwrap();
+    replica.close().await;
+    server.close().await;
+}

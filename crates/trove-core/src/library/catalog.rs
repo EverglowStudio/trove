@@ -9,7 +9,7 @@ pub mod identity;
 pub mod normalize;
 pub mod person;
 pub mod projection;
-mod schema;
+pub mod schema;
 pub mod search;
 pub mod sidecar;
 mod subscription;
@@ -22,7 +22,10 @@ pub use batch_budget::{
 };
 pub use facts::LOCKED_FIELDS_PROPERTY;
 pub use person::{CONFIDENCE_PROPERTY, MergePersonsResult, PersonIdentityLink};
-pub use schema::schema;
+pub use schema::{
+    MEDIA_SIMILARITY_SCHEMA_ID, media_similarity, media_similarity as media_similarity_schema,
+    schema,
+};
 pub use subscription::*;
 pub use taxonomy::{
     ResolvedTagTaxonomy, TagRelationAssertion, TagTaxonomyEdge, TagTaxonomyRelation,
@@ -54,6 +57,8 @@ pub const ARTIFACT_TYPE: &str = "trove:artifact";
 pub const FILE_TYPE: &str = "trove:file";
 pub const SOURCE_LOCATION_TYPE: &str = "trove:source_location";
 pub const TAG_TYPE: &str = "trove:tag";
+pub const SIMILARITY_CLUSTER_TYPE: &str = "trove:similarity_cluster";
+pub const SIMILARITY_CLUSTER_NAMESPACE: &str = "trove:sim-cluster";
 
 pub const PERSON_IDENTITY_RELATION: &str = "trove:identity";
 pub const AUTHORED_RELATION: &str = "trove:authored";
@@ -67,6 +72,7 @@ pub const RELATED_ARTIFACT_RELATION: &str = "trove:related_artifact";
 pub const WORK_TAG_RELATION: &str = "trove:tagged";
 pub const TAG_PARENT_RELATION: &str = "trove:tag_parent";
 pub const TAG_ALIAS_RELATION: &str = "trove:tag_alias";
+pub const SIMILARITY_MEMBER_RELATION: &str = "trove:similarity_member";
 /// Retired `Work -> File` shortcut relation. Removed from the catalog schema,
 /// never emitted by projection, and rejected by `assertion_mutation` and
 /// `Catalog::link`. Retained temporarily as a constant only while downstream
@@ -367,6 +373,12 @@ impl<'a> Catalog<'a> {
         Self { library }
     }
 
+    /// Canonical additive media-similarity schema declarations shared across
+    /// `trove-core` and downstream media-analysis crates.
+    pub fn media_similarity_schema() -> weft_core::items::schema::SchemaSet {
+        schema::media_similarity()
+    }
+
     /// Install shared schema Items and their query indexes. Fails closed before
     /// emitting any write when an incompatible older Catalog schema already exists.
     /// The final durable receipt carries the stable identities installed by the schema command.
@@ -384,6 +396,10 @@ impl<'a> Catalog<'a> {
         self.library
             .client
             .item_apply(schema::enrichment_properties().command(space.clone())?)
+            .await?;
+        self.library
+            .client
+            .item_apply(schema::media_similarity().command(space.clone())?)
             .await?;
         let installed = self
             .library

@@ -698,3 +698,361 @@ async fn unified_three_class_member_identity_suppression_restore_and_cross_accou
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn similar_media_origin_deletes_restores_and_reclaims_with_live_similarity_edges() {
+    use trove_core::library::{
+        Library,
+        catalog::{
+            self, Assertion, ExternalId, FILE_TYPE, Record, SIMILARITY_CLUSTER_NAMESPACE,
+            SIMILARITY_CLUSTER_TYPE, SIMILARITY_MEMBER_RELATION, assertion_mutation,
+            facts::{
+                SIM_ALGO_VERSION, SIM_CLARITY_GRADE, SIM_CLARITY_SCORE, SIM_CLUSTER_KEY,
+                SIM_EFFECTIVE_RESOLUTION, SIM_MEDIA_KIND, SIM_MEMBER_COUNT, SIM_RANK,
+                SIM_SIMILARITY_BPS, SIM_SORT_ORDINAL, SIM_TIER, SIM_TIER_EXACT,
+            },
+            record_mutation,
+        },
+        views::{
+            GroupBinding, GroupValue,
+            presets::{DATE_TYPE_VIEW, NATIVE_VIEW, SIMILAR_MEDIA_VIEW},
+        },
+    };
+    use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
+
+    let root = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", root.path().join("sim-trash.db").display());
+    let owner = Owner::open(&url).await.unwrap();
+    let platform = std::sync::Arc::new(Store::open(&url).await.unwrap());
+    let mut store = ManagementStore::open(&platform).await.unwrap();
+    store.attach_owner(&owner);
+    let raw_files = FileStore::open(root.path().join("cas")).unwrap();
+    let files = ManagedFiles::new(raw_files.clone());
+    let workspace = "sim-trash";
+    let scope = TrashScope::library_owner(workspace).unwrap();
+    let space = scope.space();
+    let library = Library::local(owner.clone(), workspace);
+    library.catalog().initialize().await.unwrap();
+
+    // Import one real CAS file so reclamation can also verify CAS authorization after expiry.
+    let src = root.path().join("clip.mp4");
+    std::fs::write(&src, b"similar-media-video-bytes").unwrap();
+    let manifest = files.import_file(&src).await.unwrap();
+    let content = PublicationFile {
+        hash: manifest.hash.clone(),
+        size: manifest.size,
+        media_type: "video/mp4".into(),
+        ..Default::default()
+    };
+    let source_key = trove_core::library::catalog::identity::MemberIdentity::single_file_target(
+        "fixture",
+        trove_core::library::catalog::identity::AccountScope::Shared,
+        "sim-member-1",
+    )
+    .key()
+    .unwrap();
+    let created = platform
+        .item_mutate(
+            &space,
+            &id(),
+            None,
+            &[
+                ItemMutation::Create {
+                    temp_id: "work".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into()],
+                    title: "Dup Clip".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "artifact".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![ARTIFACT_TYPE.into()],
+                    title: "clip.mp4".into(),
+                    properties: [
+                        (MEDIA_ROLE.into(), "primary".into()),
+                        (EXTERNAL_ID_PROPERTY.into(), source_key.clone().into()),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "file".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: "clip.mp4".into(),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: content.hash.clone(),
+                        size: content.size,
+                        media_type: content.media_type.clone(),
+                    }),
+                },
+                link("member", "work", "artifact", WORK_ARTIFACT_RELATION),
+                link("binding", "artifact", "file", ARTIFACT_FILE_RELATION),
+            ],
+        )
+        .await
+        .unwrap();
+    let work_id = created.created_items["work"].clone();
+    let artifact_id = created.created_items["artifact"].clone();
+    let binding_id = created.created_edges["binding"].clone();
+    let file_id = created.created_items["file"].clone();
+
+    // Link the file into a `01-exact` similarity cluster.
+    let cluster_created = library
+        .apply(
+            id(),
+            None,
+            vec![
+                record_mutation(
+                    "cluster".into(),
+                    Record {
+                        type_id: SIMILARITY_CLUSTER_TYPE.into(),
+                        title: "G00001".into(),
+                        external_id: Some(ExternalId {
+                            namespace: SIMILARITY_CLUSTER_NAMESPACE.into(),
+                            value: "01-exact:G00001".into(),
+                        }),
+                        properties: [
+                            (SIM_TIER.into(), SIM_TIER_EXACT.into()),
+                            (SIM_MEDIA_KIND.into(), "video".into()),
+                            (SIM_CLUSTER_KEY.into(), "G00001".into()),
+                            (SIM_MEMBER_COUNT.into(), 2.into()),
+                            (SIM_ALGO_VERSION.into(), 1.into()),
+                        ]
+                        .into(),
+                    },
+                )
+                .unwrap(),
+                assertion_mutation(
+                    "sim-edge".into(),
+                    SIMILARITY_MEMBER_RELATION.into(),
+                    ItemRef::Temp("cluster".into()),
+                    ItemRef::Id(file_id.clone()),
+                    Assertion {
+                        source: "trove:media-similarity".into(),
+                        confirmed: true,
+                        role: None,
+                        properties: [
+                            (SIM_CLUSTER_KEY.into(), "G00001".into()),
+                            (SIM_RANK.into(), 2.into()),
+                            (SIM_SORT_ORDINAL.into(), 10_002.into()),
+                            (SIM_CLARITY_SCORE.into(), 8100.into()),
+                            (SIM_CLARITY_GRADE.into(), "A".into()),
+                            (SIM_EFFECTIVE_RESOLUTION.into(), 1080.into()),
+                            (SIM_SIMILARITY_BPS.into(), 10_000.into()),
+                            (SIM_MEDIA_KIND.into(), "video".into()),
+                        ]
+                        .into(),
+                    },
+                )
+                .unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+    let cluster_id = cluster_created.created_items["cluster"].clone();
+    let sim_edge_id = cluster_created.created_edges["sim-edge"].clone();
+
+    // Non-trash-capable view origins (e.g. `trove:native`) remain rejected.
+    let rejected_origin = TrashOrigin {
+        view_version: 1,
+        name: "clip.mp4".into(),
+        parent_json: serde_json::to_vec(&DirectoryKey {
+            library: space.clone(),
+            view: NATIVE_VIEW.into(),
+            node: "native:root".into(),
+            groups: Vec::new(),
+        })
+        .unwrap(),
+        ..Default::default()
+    };
+    assert!(validate_origin(&scope, &rejected_origin).is_err());
+
+    // `SIMILAR_MEDIA_VIEW` origin is accepted alongside `DATE_TYPE_VIEW`.
+    let sim_origin = TrashOrigin {
+        view_version: 1,
+        name: "G00001 #02 [A 1080p Q81] Dup Clip.mp4".into(),
+        parent_json: serde_json::to_vec(&DirectoryKey {
+            library: space.clone(),
+            view: SIMILAR_MEDIA_VIEW.into(),
+            node: "similar_media:01-exact".into(),
+            groups: vec![GroupBinding {
+                node: "similar_media:tiers".into(),
+                value: GroupValue::Branch {
+                    id: SIM_TIER_EXACT.into(),
+                },
+            }],
+        })
+        .unwrap(),
+        ..Default::default()
+    };
+    validate_origin(&scope, &sim_origin).unwrap();
+    let _ = DATE_TYPE_VIEW;
+
+    let mut trash_req = TrashMemberRequest {
+        workspace_id: workspace.into(),
+        command_id: id(),
+        member: Some(TrashMember {
+            work_id: work_id.clone(),
+            artifact_id: artifact_id.clone(),
+            binding_id: binding_id.clone(),
+            file_id: file_id.clone(),
+            file: Some(content.clone()).into(),
+            ..Default::default()
+        })
+        .into(),
+        origin: Some(sim_origin.clone()).into(),
+        ..Default::default()
+    };
+    let receipt = store
+        .delete_member(&platform, &scope, trash_req.clone(), || {
+            Ok(1_780_700_000_000)
+        })
+        .await
+        .unwrap();
+
+    // Soft-delete hides the representation binding while leaving derived
+    // `trove:similarity_member` edges untouched (`similar-media` renders strictly
+    // through live visible representations).
+    {
+        let tx = store.begin().await.unwrap();
+        let rep = publication_edge(&tx, &space, &binding_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let sim = publication_edge(&tx, &space, &sim_edge_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!rep.alive && !rep.visible);
+        assert!(sim.alive && sim.visible);
+        tx.rollback().await.unwrap();
+    }
+
+    // `read_page` (used by `list_recently_deleted`) and `export_active_deletion_suppressions`
+    // accept `similar-media` origin cleanly.
+    let listed = read_page(
+        &store.connection,
+        scope_entries(&scope).filter(entry::Column::State.eq(RECOVERABLE)),
+        "",
+        16,
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed.entries.len(), 1);
+    assert_eq!(
+        listed.entries[0].origin.as_option().unwrap().name,
+        sim_origin.name
+    );
+    let export = store
+        .export_active_deletion_suppressions(workspace)
+        .await
+        .unwrap();
+    assert_eq!(export.entries.len(), 1);
+    assert!(export.unmapped_entries.is_empty());
+
+    // Restore unhides the representation binding without touching retired/live similarity edges.
+    store
+        .restore_member(&platform, &scope, restore_request(&receipt), || {
+            Ok(1_780_700_002_000)
+        })
+        .await
+        .unwrap();
+    {
+        let tx = store.begin().await.unwrap();
+        let rep = publication_edge(&tx, &space, &binding_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let sim = publication_edge(&tx, &space, &sim_edge_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rep.alive && rep.visible);
+        assert!(sim.alive && sim.visible);
+        tx.rollback().await.unwrap();
+    }
+
+    // Re-delete, add a brand-new live `trove:similarity_member` edge AFTER soft-delete,
+    // expire, and confirm authority reclamation STILL releases CAS bytes!
+    trash_req.command_id = id();
+    let second = store
+        .delete_member(&platform, &scope, trash_req, || Ok(1_780_700_100_000))
+        .await
+        .unwrap();
+    let mut post_delete_sim_props = trove_core::library::ItemProperties::new();
+    post_delete_sim_props.insert(SIM_CLUSTER_KEY.into(), "G00001".into());
+    post_delete_sim_props.insert(SIM_RANK.into(), 3.into());
+    post_delete_sim_props.insert(SIM_SORT_ORDINAL.into(), 10_003.into());
+    post_delete_sim_props.insert(SIM_CLARITY_SCORE.into(), 8000.into());
+    post_delete_sim_props.insert(SIM_CLARITY_GRADE.into(), "A".into());
+    post_delete_sim_props.insert(SIM_EFFECTIVE_RESOLUTION.into(), 1080.into());
+    post_delete_sim_props.insert(SIM_SIMILARITY_BPS.into(), 10_000.into());
+    post_delete_sim_props.insert(SIM_MEDIA_KIND.into(), "video".into());
+    library
+        .apply(
+            id(),
+            None,
+            vec![
+                assertion_mutation(
+                    "sim-edge-after-delete".into(),
+                    SIMILARITY_MEMBER_RELATION.into(),
+                    ItemRef::Id(cluster_id),
+                    ItemRef::Id(file_id.clone()),
+                    Assertion {
+                        source: "trove:media-similarity".into(),
+                        confirmed: true,
+                        role: None,
+                        properties: post_delete_sim_props,
+                    },
+                )
+                .unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+    let tx = store.begin().await.unwrap();
+    assert_eq!(
+        expire(&tx, Some(workspace), second.expires_at_ms)
+            .await
+            .unwrap(),
+        1
+    );
+    tx.commit().await.unwrap();
+    let run_id = uuid::Uuid::now_v7();
+    let candidate = store
+        .next_reclamation(workspace, "", second.expires_at_ms, run_id)
+        .await
+        .unwrap()
+        .expect("expired reclamation candidate");
+    let reclaimed = store
+        .reclaim_expired(
+            &platform,
+            raw_files,
+            candidate,
+            weft_core::CancellationToken::new(),
+            run_id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reclaimed.state,
+        reclamation::ReclamationState::Released,
+        "live similarity_member edges must not block expired CAS reclamation: {reclaimed:?}"
+    );
+    let _ = catalog::SIMILARITY_CLUSTER_TYPE;
+
+    drop((library, store));
+    files.close().await.unwrap();
+    owner.close().await.unwrap();
+    std::sync::Arc::try_unwrap(platform)
+        .ok()
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+}

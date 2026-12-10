@@ -279,7 +279,10 @@ impl ManagementStore {
                 match publication_edges_touching(tx, &space, &proof.id, MAX_ITEM_MUTATIONS as u32)
                     .await
                 {
-                    Ok(edges) => edges,
+                    Ok(edges) => edges
+                        .into_iter()
+                        .filter(|edge| !is_derived_index_edge(edge, &proof.id))
+                        .collect::<Vec<_>>(),
                     Err(ItemError::Capacity) => return Ok(Err(Keep::CoverageUnknown)),
                     Err(error) => return Err(item_error(error)),
                 };

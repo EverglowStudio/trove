@@ -169,6 +169,7 @@ mod paging;
 mod pinned_import_days;
 mod refresh_scope;
 mod rule_hot_swap;
+mod similar_media;
 
 async fn published_names(
     catalog: &weft_mount_catalog::CatalogStore,
@@ -597,20 +598,29 @@ async fn view_priority_classification_and_entry_guardrail_separate_foreground_fr
     let enc_rated = saved_plan(&rated_plan, &rated_plan.root).unwrap();
     let enc_imported = saved_plan(&imported_plan, &imported_plan.root).unwrap();
     let enc_objects = saved_plan(&objects_plan, &objects_plan.root).unwrap();
+    let sim_plan = library
+        .views()
+        .unwrap()
+        .open(&presets::similar_media().identity)
+        .await
+        .unwrap();
+    let enc_similar = saved_plan(&sim_plan, &sim_plan.root).unwrap();
 
-    // Foreground refresh lane strictly includes rated, date-type, and native,
-    // keeping heavy imported-file and _objects on the background lane.
+    // Foreground refresh lane strictly includes rated, date-type, native, and
+    // similar-media, keeping heavy imported-file and _objects on background.
     assert!(ns.foreground_refresh(&enc_rated));
     assert!(ns.foreground_refresh(&enc_date));
     assert!(ns.foreground_refresh(&enc_native));
+    assert!(ns.foreground_refresh(&enc_similar));
     assert!(!ns.foreground_refresh(&enc_imported));
     assert!(!ns.foreground_refresh(&enc_objects));
 
-    // Only partitioned views (`date-type`, `native`) enable live directories;
-    // `rated` keeps `discard_equivalent_derived`.
+    // Only partitioned views (`date-type`, `native`, `similar-media`) enable live
+    // directories; `rated` keeps `discard_equivalent_derived`.
     assert!(!ns.live_directories(&enc_rated));
     assert!(ns.live_directories(&enc_date));
     assert!(ns.live_directories(&enc_native));
+    assert!(ns.live_directories(&enc_similar));
     assert!(!ns.live_directories(&enc_imported));
     assert!(!ns.live_directories(&enc_objects));
 

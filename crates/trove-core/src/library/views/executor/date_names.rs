@@ -133,7 +133,8 @@ fn node_uses_date_templates(node: &Node) -> bool {
         }
         Operation::PreserveSourceTree { .. }
         | Operation::LocationTree { .. }
-        | Operation::Occurrences { .. } => false,
+        | Operation::Occurrences { .. }
+        | Operation::ClusterMembers { .. } => false,
     }
 }
 

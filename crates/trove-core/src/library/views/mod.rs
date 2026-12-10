@@ -11,12 +11,12 @@ mod footprint;
 pub use footprint::{
     MAX_MERGED_OBJECTS_TRACKING_IDS, NativePartitionedRefresh, NativeRefreshPlan,
     NativeWorkOwnership, ObjectsChangeCandidates, ObjectsRefreshPlan, ObjectsViewSpec,
-    ViewFootprint,
+    SimilarMediaPartitionedRefresh, SimilarMediaRefreshPlan, ViewFootprint,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use footprint::{
     localize_native_refresh, localize_objects_refresh, localize_objects_refresh_candidates,
-    read_native_work_ownership,
+    localize_similar_media_refresh, read_native_work_ownership,
 };
 mod lower;
 pub mod names;

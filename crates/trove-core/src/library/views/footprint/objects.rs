@@ -261,7 +261,22 @@ impl ViewPlan {
             out.direct_targets
                 .extend(summary.membership_item_ids.iter().cloned());
         }
-        if summary.lifecycle_membership {
+        let auxiliary_only_membership = !summary.untyped_membership
+            && !summary.membership_types.is_empty()
+            && summary.membership_types.is_disjoint(&spec.type_tags)
+            && !spec
+                .type_tags
+                .contains(crate::library::catalog::CATALOG_TYPE)
+            && summary
+                .membership_types
+                .iter()
+                .any(|ty| ty != crate::library::catalog::CATALOG_TYPE)
+            && summary.membership_types.iter().all(|ty| {
+                ty == crate::library::catalog::CATALOG_TYPE
+                    || ty == crate::library::catalog::WORK_BODY_TYPE
+                    || ty == crate::library::catalog::SIMILARITY_CLUSTER_TYPE
+            });
+        if summary.lifecycle_membership && !auxiliary_only_membership {
             for id in &summary.membership_item_ids {
                 if !summary.created_item_ids.contains(id) {
                     // Existing items whose alive/kind/typedness state changed may be a File

@@ -148,7 +148,10 @@ impl ManagementStore {
             )
             .await
             {
-                Ok(edges) => edges,
+                Ok(edges) => edges
+                    .into_iter()
+                    .filter(|edge| !is_derived_index_edge(edge, &reference.item.summary.id))
+                    .collect::<Vec<_>>(),
                 Err(ItemError::Capacity) => return Ok(Proof::Retain(Keep::CoverageUnknown)),
                 Err(error) => return Err(item_error(error)),
             };

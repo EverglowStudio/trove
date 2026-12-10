@@ -403,6 +403,147 @@ fn sanitize_separator(separator: &str) -> String {
         .collect()
 }
 
+/// Structured inputs for rendering a clean NFC `trove:similar_media` filename.
+#[derive(Clone, Debug, Default)]
+pub struct SimilarMediaNameInputs<'a> {
+    pub cluster_key: &'a str,
+    pub rank: i64,
+    pub clarity_score: i64,
+    pub clarity_grade: &'a str,
+    pub effective_resolution: i64,
+    pub media_kind: &'a str,
+    pub match_note: Option<&'a str>,
+    pub title: &'a str,
+    pub original_name: Option<&'a str>,
+    pub mime: Option<&'a str>,
+    pub role: Option<crate::library::catalog::facts::MediaRole>,
+}
+
+/// Render a clean NFC UTF-8 `trove:similar_media` filename strictly within
+/// `DATE_LEAF_BUDGET_BYTES` (245 bytes), preserving the original/MIME-checked
+/// file extension FIRST so any collision disambiguation suffix fits within 255B.
+///
+/// Format:
+/// - Video (`media_kind != "image"`): `"{cluster_key} #{rank:02} [{grade} {eff_res}p Q{q:02}{note}] {title}.{ext}"`
+/// - Image (`media_kind == "image"`): `"{cluster_key} #{rank:02} [{grade} {eff_res}px Q{q:02}{note}] {title}.{ext}"`
+/// - When `effective_resolution <= 0`, omit the resolution token (e.g. `[S Q96]`).
+/// - When `match_note` is absent, empty, or `"EXACT"`, omit `{note}`.
+pub fn render_similar_media_name(
+    inputs: &SimilarMediaNameInputs<'_>,
+) -> Result<String, ConnectError> {
+    let cluster_key = {
+        let cleaned = sanitize_segment(inputs.cluster_key);
+        if cleaned.is_empty() {
+            "G00000".to_owned()
+        } else {
+            cleaned
+        }
+    };
+    let rank = inputs.rank.clamp(0, 999_999);
+    let grade = {
+        let cleaned = sanitize_segment(inputs.clarity_grade);
+        if cleaned.is_empty() {
+            "?".to_owned()
+        } else {
+            cleaned
+        }
+    };
+    let quality = inputs.clarity_score.clamp(0, 9999) / 100;
+    let mut bracket_parts = Vec::with_capacity(4);
+    bracket_parts.push(grade);
+    if inputs.effective_resolution > 0 {
+        let suffix = if inputs.media_kind.eq_ignore_ascii_case("image") {
+            "px"
+        } else {
+            "p"
+        };
+        bracket_parts.push(format!("{}{suffix}", inputs.effective_resolution));
+    }
+    bracket_parts.push(format!("Q{quality:02}"));
+    if let Some(note) = inputs
+        .match_note
+        .map(sanitize_segment)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("EXACT"))
+    {
+        bracket_parts.push(note);
+    }
+    let prefix = format!("{cluster_key} #{rank:02} [{}]", bracket_parts.join(" "));
+
+    let mut ext_facts = NameFacts {
+        role: inputs.role,
+        mime: inputs.mime.map(str::to_owned),
+        ..Default::default()
+    };
+    ext_facts.presentation.original_name = inputs
+        .original_name
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let trimmed = inputs.title.trim();
+            split_ascii_extension(trimmed).map(|_| trimmed.to_owned())
+        });
+    let resolved_ext = names::resolved_extension(&ext_facts);
+    let ext_suffix = resolved_ext
+        .as_deref()
+        .map(|ext| format!(".{ext}"))
+        .unwrap_or_default();
+
+    let raw_stem = similar_media_stem(inputs.title, inputs.original_name, resolved_ext.as_deref());
+    let cleaned_stem = sanitize_segment(&raw_stem);
+    let stem = if cleaned_stem.is_empty() {
+        "untitled"
+    } else {
+        cleaned_stem.as_str()
+    };
+
+    let available_for_name = DATE_LEAF_BUDGET_BYTES.saturating_sub(ext_suffix.len());
+    let prefix = soft_truncate_utf8(&prefix, available_for_name);
+    let rendered = if let Some(stem_budget) = available_for_name.checked_sub(prefix.len() + 1)
+        && stem_budget >= readable_names::ELLIPSIS.len_utf8()
+    {
+        let body = soft_truncate_utf8(stem, stem_budget);
+        if body.is_empty() {
+            format!("{prefix}{ext_suffix}")
+        } else {
+            format!("{prefix} {body}{ext_suffix}")
+        }
+    } else {
+        format!("{prefix}{ext_suffix}")
+    };
+    finalize_clean_component(rendered, "unknown-file")
+}
+
+fn similar_media_stem(
+    title: &str,
+    original_name: Option<&str>,
+    resolved_ext: Option<&str>,
+) -> String {
+    let title = title.trim();
+    if !title.is_empty() {
+        if let Some(ext) = resolved_ext
+            && let Some((stem, existing_ext)) = split_ascii_extension(title)
+            && existing_ext.eq_ignore_ascii_case(ext)
+            && !stem.trim().is_empty()
+        {
+            return stem.trim().to_owned();
+        }
+        return title.to_owned();
+    }
+    if let Some(original) = original_name
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if let Some((stem, _)) = split_ascii_extension(original)
+            && !stem.trim().is_empty()
+        {
+            return stem.trim().to_owned();
+        }
+        return original.to_owned();
+    }
+    "untitled".into()
+}
+
 /// Render a clean NFC UTF-8 directory component strictly within
 /// `DATE_LEAF_BUDGET_BYTES` (245 bytes), keeping human punctuation `( ) % ~ …`
 /// readable and sanitizing only filesystem-unsafe/control characters.

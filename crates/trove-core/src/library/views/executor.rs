@@ -917,7 +917,8 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 // Its entries alone are not proof about that lookup.
                 Operation::Adaptive { .. }
                 | Operation::OptionalLevel { .. }
-                | Operation::Group { .. } => return Ok(false),
+                | Operation::Group { .. }
+                | Operation::ClusterMembers { .. } => return Ok(false),
             };
             // Composite file templates can have ambiguous token boundaries;
             // keep their full indexed admission and rendering checks.
@@ -1165,6 +1166,36 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 | Operation::Representations { name, .. }
                 | Operation::Occurrences { name } => {
                     Box::pin(self.assertion_name_bucket(plan, node, &selection, name, base)).await?
+                }
+                Operation::ClusterMembers {
+                    relation,
+                    order_path,
+                } => {
+                    let mut after = String::new();
+                    let mut out = Vec::new();
+                    loop {
+                        let page = Box::pin(self.reader.cluster_members(
+                            selection.clone(),
+                            relation.clone(),
+                            order_path.clone(),
+                            after.clone(),
+                            128,
+                        ))
+                        .await?;
+                        for item in cluster_member_entries(page.entries)? {
+                            if item.entry.name == base {
+                                out.push(item.entry);
+                                if out.len() > readable_names::BUCKET_LIMIT as usize {
+                                    return Err(name_capacity());
+                                }
+                            }
+                        }
+                        if !page.has_more || page.through.is_empty() {
+                            break;
+                        }
+                        after = page.through;
+                    }
+                    out
                 }
             };
             matches.extend(entries.into_iter().map(|mut entry| {
@@ -1903,6 +1934,15 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 Box::pin(self.node_page_location_tree(context, selection, tree, name, after, limit))
                     .await
             }
+            Operation::ClusterMembers {
+                relation,
+                order_path,
+            } => {
+                Box::pin(
+                    self.node_page_cluster_members(selection, relation, order_path, after, limit),
+                )
+                .await
+            }
             Operation::Adaptive {
                 threshold,
                 count_unit,
@@ -2306,6 +2346,32 @@ impl<'a, R: ViewRead> Views<'a, R> {
             page.through,
             page.has_more,
         ))
+    }
+
+    async fn node_page_cluster_members(
+        &self,
+        selection: Selection,
+        relation: &str,
+        order_path: &[String],
+        after: String,
+        limit: u32,
+    ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
+        let mut cursor = after;
+        loop {
+            let page = Box::pin(self.reader.cluster_members(
+                selection.clone(),
+                relation.to_owned(),
+                order_path.to_vec(),
+                cursor,
+                limit,
+            ))
+            .await?;
+            let entries = cluster_member_entries(page.entries)?;
+            if !entries.is_empty() || !page.has_more || page.through.is_empty() {
+                return Ok((entries, page.through, page.has_more));
+            }
+            cursor = page.through;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2954,6 +3020,131 @@ impl<R: ViewRead> Views<'_, R> {
         }
         Ok(entries)
     }
+}
+
+fn cluster_member_entries(rows: Vec<ClusterMemberRow>) -> Result<Vec<ExecutedEntry>, ConnectError> {
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        names::canonical_uuid(&row.cluster)?;
+        names::canonical_uuid(&row.edge_id)?;
+        names::canonical_uuid(&row.file.id)?;
+        if row.file.file.is_none() {
+            return Err(plan::invalid("cluster member has no canonical File"));
+        }
+        let cluster_key = row
+            .edge_properties
+            .get(SIM_CLUSTER_KEY)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("G00000");
+        let rank = row
+            .edge_properties
+            .get(SIM_RANK)
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let sort_ordinal = row
+            .edge_properties
+            .get(SIM_SORT_ORDINAL)
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(i64::MAX);
+        let clarity_score = row
+            .edge_properties
+            .get(SIM_CLARITY_SCORE)
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let clarity_grade = row
+            .edge_properties
+            .get(SIM_CLARITY_GRADE)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("?");
+        let effective_resolution = row
+            .edge_properties
+            .get(SIM_EFFECTIVE_RESOLUTION)
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let media_kind = row
+            .edge_properties
+            .get(SIM_MEDIA_KIND)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("video");
+        let match_note = row
+            .edge_properties
+            .get(SIM_MATCH_NOTE)
+            .and_then(serde_json::Value::as_str);
+
+        // Require a live visible `Work -> Artifact -> File` representation.
+        // Never emit a bare unrepresented `trove:file` so soft-deleted members
+        // disappear immediately and never resurrect even if derived similarity
+        // edges remain live or are added later.
+        let Some(rep) = row.representation else {
+            continue;
+        };
+        for id in [&rep.work, &rep.artifact, &rep.binding] {
+            names::canonical_uuid(id)?;
+        }
+        let art_facts = name_facts(&rep.artifact_properties)?;
+        let edge_facts = name_facts(&rep.binding_properties)?;
+        let original_name = edge_facts
+            .presentation
+            .original_name
+            .or(art_facts.presentation.original_name);
+        let mime = edge_facts.mime.or(art_facts.mime).or_else(|| {
+            row.file
+                .file
+                .as_ref()
+                .map(|f| f.media_type.clone())
+                .filter(|m| !m.is_empty())
+        });
+        let role = edge_facts.role.or(art_facts.role);
+        let title = if !rep.work_title.trim().is_empty() {
+            rep.work_title
+        } else if !rep.artifact_title.trim().is_empty() {
+            rep.artifact_title
+        } else {
+            row.file.title.clone()
+        };
+        let identity = EntryIdentity::Representation {
+            work: rep.work,
+            artifact: rep.artifact,
+            binding: rep.binding,
+            file: row.file.id.clone(),
+            alias: Some(row.edge_id.clone()),
+        };
+
+        let rendered =
+            date_layout::render_similar_media_name(&date_layout::SimilarMediaNameInputs {
+                cluster_key,
+                rank,
+                clarity_score,
+                clarity_grade,
+                effective_resolution,
+                media_kind,
+                match_note,
+                title: &title,
+                original_name: original_name.as_deref(),
+                mime: mime.as_deref(),
+                role,
+            })?;
+        let entry = ViewEntry {
+            name: rendered,
+            identity,
+            target: ViewTarget::File { item: row.file },
+            field_used: None,
+            date_family: None,
+            mtime_ns: None,
+        };
+        let collision_key = Some(DateCollisionKey {
+            timestamp_ns: i128::from(sort_ordinal),
+            artifact_id: row.cluster,
+            variant_key: row.edge_id,
+            identity: identity_key(&entry)?,
+        });
+        entries.push(ExecutedEntry {
+            entry,
+            collision_key,
+            escaped: false,
+        });
+    }
+    Ok(entries)
 }
 
 fn location_components(directory: &DirectoryKey, node: &Node) -> Vec<String> {

@@ -7,10 +7,16 @@ use crate::library::{
         SOURCE_PROPERTY,
         facts::{
             BODY_FORMAT_PROPERTY, DISPLAY_UNIT_REF, DURATION_MS, HEIGHT, IS_PAID, IS_PREFERRED,
-            MEDIA_KIND, MEDIA_MIME, MEDIA_ROLE, PAGE_ORDINAL, PROVIDER_TAG_KEY, PROVIDER_TAG_REF,
-            RATING100, SOURCE_HOST, SOURCE_KEY, SOURCE_PARENT_DIR, SOURCE_PROVIDER,
-            SOURCE_REL_PATH, SOURCE_ROOT_ID, SOURCE_URL, SUMMARY_PROPERTY, TAG_SCOPE_REF,
-            TimeField, USER_NOTE_PROPERTY, VARIANT_KEY, VISIBILITY, WIDTH,
+            MEDIA_ANALYSIS_VERSION, MEDIA_ANALYZED_HASH, MEDIA_BITRATE_BPS, MEDIA_CLARITY_FLAGS,
+            MEDIA_CLARITY_GRADE, MEDIA_CLARITY_SCORE, MEDIA_CODEC, MEDIA_EFFECTIVE_RESOLUTION,
+            MEDIA_FP_ALGO, MEDIA_FP_DIGEST, MEDIA_FPS_MILLI, MEDIA_KIND, MEDIA_MIME, MEDIA_PDQ_HEX,
+            MEDIA_ROLE, PAGE_ORDINAL, PROVIDER_TAG_KEY, PROVIDER_TAG_REF, RATING100,
+            SIM_ALGO_VERSION, SIM_CLARITY_GRADE, SIM_CLARITY_SCORE, SIM_CLUSTER_KEY,
+            SIM_EFFECTIVE_RESOLUTION, SIM_MATCH_NOTE, SIM_MEDIA_KIND, SIM_MEMBER_COUNT,
+            SIM_OVERLAP_MS, SIM_RANK, SIM_SIMILARITY_BPS, SIM_SORT_ORDINAL, SIM_TIER, SOURCE_HOST,
+            SOURCE_KEY, SOURCE_PARENT_DIR, SOURCE_PROVIDER, SOURCE_REL_PATH, SOURCE_ROOT_ID,
+            SOURCE_URL, SUMMARY_PROPERTY, TAG_SCOPE_REF, TimeField, USER_NOTE_PROPERTY,
+            VARIANT_KEY, VISIBILITY, WIDTH,
         },
     },
 };
@@ -607,6 +613,22 @@ fn validate_node(
         Operation::Occurrences { name } => {
             name.render(&names::NameFacts::default())?;
         }
+        Operation::ClusterMembers {
+            relation,
+            order_path,
+        } => {
+            if relation.is_empty()
+                || relation.len() > 128
+                || relation.contains('\0')
+                || order_path.is_empty()
+                || order_path.len() > 32
+                || order_path.iter().any(|segment| {
+                    segment.is_empty() || segment.len() > 128 || segment.contains('\0')
+                })
+            {
+                return Err(invalid("invalid cluster member selector"));
+            }
+        }
     }
     Ok(())
 }
@@ -714,6 +736,9 @@ fn validate_unit(node: &Node, unit: ResultUnit) -> Result<(), ConnectError> {
             if !matches!(unit, ResultUnit::Artifact | ResultUnit::Representation) =>
         {
             return Err(invalid("Representations requires an Artifact selection"));
+        }
+        Operation::ClusterMembers { .. } if unit != ResultUnit::Cluster => {
+            return Err(invalid("ClusterMembers requires a Cluster selection"));
         }
         Operation::Branch { branches, .. } => {
             for branch in branches {
@@ -944,6 +969,31 @@ fn is_single_valued_property(key: &str) -> bool {
             | SUMMARY_PROPERTY
             | BODY_FORMAT_PROPERTY
             | USER_NOTE_PROPERTY
+            | MEDIA_ANALYZED_HASH
+            | MEDIA_ANALYSIS_VERSION
+            | MEDIA_FP_ALGO
+            | MEDIA_FP_DIGEST
+            | MEDIA_PDQ_HEX
+            | MEDIA_CLARITY_SCORE
+            | MEDIA_CLARITY_GRADE
+            | MEDIA_CLARITY_FLAGS
+            | MEDIA_EFFECTIVE_RESOLUTION
+            | MEDIA_CODEC
+            | MEDIA_BITRATE_BPS
+            | MEDIA_FPS_MILLI
+            | SIM_TIER
+            | SIM_MEDIA_KIND
+            | SIM_CLUSTER_KEY
+            | SIM_MEMBER_COUNT
+            | SIM_ALGO_VERSION
+            | SIM_RANK
+            | SIM_SORT_ORDINAL
+            | SIM_CLARITY_SCORE
+            | SIM_CLARITY_GRADE
+            | SIM_EFFECTIVE_RESOLUTION
+            | SIM_SIMILARITY_BPS
+            | SIM_OVERLAP_MS
+            | SIM_MATCH_NOTE
     ) || TimeField::ALL
         .iter()
         .any(|field| key == field.property() || key == field.civil_property())

@@ -234,6 +234,33 @@ pub struct LocationTreePage {
     pub has_more: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClusterMemberBinding {
+    pub work: String,
+    pub work_title: String,
+    pub artifact: String,
+    pub artifact_title: String,
+    pub binding: String,
+    pub artifact_properties: ItemProperties,
+    pub binding_properties: ItemProperties,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClusterMemberRow {
+    pub cluster: String,
+    pub edge_id: String,
+    pub edge_properties: ItemProperties,
+    pub file: ItemSummary,
+    pub representation: Option<ClusterMemberBinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClusterMemberPage {
+    pub entries: Vec<ClusterMemberRow>,
+    pub through: String,
+    pub has_more: bool,
+}
+
 /// These operations are SQL pages/snapshots, not callbacks per candidate. The
 /// Library implementation borrows its existing Client and accepted-work owner.
 #[allow(async_fn_in_trait)]
@@ -359,6 +386,19 @@ pub trait ViewRead {
         _providers: Vec<presets::ProviderViewSpec>,
     ) -> Result<Vec<LocationTreeRow>, ConnectError> {
         Err(plan::invalid("location tree lookup is not supported"))
+    }
+
+    /// List similarity cluster member assertions ordered by an indexed integer edge property,
+    /// batch-resolving each member File's live `(work, artifact, binding)` representation.
+    async fn cluster_members(
+        &self,
+        _selection: Selection,
+        _relation: String,
+        _order_path: Vec<String>,
+        _after: String,
+        _limit: u32,
+    ) -> Result<ClusterMemberPage, ConnectError> {
+        Err(plan::invalid("cluster members read is not supported"))
     }
 }
 
@@ -1666,6 +1706,17 @@ impl<R: QueryRead> ViewRead for R {
         providers: Vec<presets::ProviderViewSpec>,
     ) -> Result<Vec<LocationTreeRow>, ConnectError> {
         read_location_lookup(self, selection, tree, components, base, name, providers).await
+    }
+
+    async fn cluster_members(
+        &self,
+        selection: Selection,
+        relation: String,
+        order_path: Vec<String>,
+        after: String,
+        limit: u32,
+    ) -> Result<ClusterMemberPage, ConnectError> {
+        read_cluster_members(self, selection, relation, order_path, after, limit).await
     }
 }
 
@@ -3020,4 +3071,283 @@ async fn hydrate_location_files<R: QueryRead>(
         });
     }
     Ok(out)
+}
+
+async fn read_cluster_members<R: QueryRead>(
+    library: &R,
+    selection: Selection,
+    relation: String,
+    order_path: Vec<String>,
+    after: String,
+    limit: u32,
+) -> Result<ClusterMemberPage, ConnectError> {
+    use crate::library::{
+        ItemEdgePredicate, ItemFilter, ItemRelationDirection, ItemSortDirection,
+        catalog::{ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, FILE_TYPE, facts::*},
+    };
+    plan::page_limit(&after, limit)?;
+    let mut member_step = presets::step(
+        &relation,
+        ItemRelationDirection::Outgoing,
+        ItemEdgePredicate::default(),
+    );
+    member_step.target_predicate = ItemFilter {
+        types: vec![FILE_TYPE.into()],
+        properties: Vec::new(),
+    }
+    .into();
+    let page = library
+        .assertions_raw(SelectionAssertions {
+            space: library.space(),
+            request: ItemAssertionRequest {
+                selection: selection.assertion_selection(vec![member_step])?,
+                order: vec![ItemAssertionOrder::EdgeInteger {
+                    path: order_path,
+                    direction: ItemSortDirection::Asc,
+                }],
+                identity: None,
+                after,
+                limit,
+            },
+        })
+        .await?;
+    check_version(
+        &selection.generation,
+        &page.version.epoch,
+        page.version.change_head,
+    )?;
+    if page.entries.is_empty() {
+        return Ok(ClusterMemberPage {
+            entries: Vec::new(),
+            through: page.through,
+            has_more: page.has_more,
+        });
+    }
+
+    let file_ids: Vec<String> = page
+        .entries
+        .iter()
+        .filter(|row| row.item.file.is_some())
+        .map(|row| row.item.id.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let expected = read_version(&selection.generation);
+    let generation_json = serde_json::to_string(&selection.generation)
+        .map_err(|_| plan::invalid("generation encoding"))?;
+
+    // 1. Batch-resolve File <- Artifact (`trove:representation`) edges (chunked by 64).
+    let mut file_to_candidates = std::collections::BTreeMap::<
+        String,
+        Vec<(String, String, weft_core::items::ItemEdge)>,
+    >::new();
+    let mut artifact_ids = std::collections::BTreeSet::<String>::new();
+    let mut incoming_rep = presets::step(
+        ARTIFACT_FILE_RELATION,
+        ItemRelationDirection::Incoming,
+        ItemEdgePredicate::default(),
+    );
+    incoming_rep.target_predicate = ItemFilter {
+        types: vec![ARTIFACT_TYPE.into()],
+        properties: Vec::new(),
+    }
+    .into();
+    for chunk in file_ids.chunks(64) {
+        let mut rep_after = String::new();
+        loop {
+            let rep_page = library
+                .assertions_raw(SelectionAssertions {
+                    space: library.space(),
+                    request: ItemAssertionRequest {
+                        selection: ItemAssertionSelection {
+                            scope: ItemSelectionScope {
+                                selection: ItemSelection::Query {
+                                    query: ItemQuery {
+                                        scope: crate::library::ItemQueryScope::All,
+                                        predicate: ItemPredicate::Ids {
+                                            ids: chunk.to_vec(),
+                                        },
+                                        order: Vec::new(),
+                                    },
+                                },
+                                groups: Vec::new(),
+                                unit_predicate: ItemPredicate::default(),
+                                generation: generation_json.clone(),
+                            },
+                            steps: vec![incoming_rep.clone()],
+                            groups: Vec::new(),
+                            dates: None,
+                            expected: expected.clone(),
+                        },
+                        order: Vec::new(),
+                        identity: None,
+                        after: rep_after,
+                        limit: 128,
+                    },
+                })
+                .await?;
+            check_version(
+                &selection.generation,
+                &rep_page.version.epoch,
+                rep_page.version.change_head,
+            )?;
+            for rep in rep_page.entries {
+                if !rep.edge.alive
+                    || !rep.edge.visible
+                    || !rep.item.alive
+                    || rep.edge.child != rep.unit_id
+                {
+                    continue;
+                }
+                let artifact_id = rep.item.id.clone();
+                if rep.edge.parent != artifact_id {
+                    continue;
+                }
+                artifact_ids.insert(artifact_id.clone());
+                file_to_candidates.entry(rep.unit_id).or_default().push((
+                    artifact_id,
+                    rep.item.title,
+                    rep.edge,
+                ));
+            }
+            if !rep_page.has_more || rep_page.through.is_empty() {
+                break;
+            }
+            rep_after = rep_page.through;
+        }
+    }
+
+    // 2. Batch-resolve Artifact <- Work (`trove:has_artifact`) summaries (chunked by 128).
+    let mut artifact_to_work = std::collections::BTreeMap::<String, ItemSummary>::new();
+    let artifact_list: Vec<String> = artifact_ids.into_iter().collect();
+    for chunk in artifact_list.chunks(128) {
+        let related = library
+            .first_related_raw(FirstRelated {
+                space: library.space(),
+                request: ItemFirstRelatedRequest {
+                    unit_ids: chunk.to_vec(),
+                    steps: vec![presets::date_type_work(ItemPredicate::default())],
+                    expected: expected.clone(),
+                },
+            })
+            .await?;
+        if related.version != expected || related.entries.len() != chunk.len() {
+            return Err(plan::stale());
+        }
+        for (artifact_id, row) in chunk.iter().zip(related.entries) {
+            if row.unit_id != *artifact_id {
+                return Err(plan::stale());
+            }
+            if let Some(work) = row.target
+                && work.alive
+            {
+                artifact_to_work.insert(artifact_id.clone(), work);
+            }
+        }
+    }
+
+    // 3. Pick one deterministic live Work-owned binding per File.
+    let role_rank = |edge: &weft_core::items::ItemEdge| -> u8 {
+        match edge
+            .properties
+            .get(MEDIA_ROLE)
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("primary" | "attachment" | "ugoira") => 0,
+            Some("cover") => 1,
+            _ => 2,
+        }
+    };
+    let pref_rank = |edge: &weft_core::items::ItemEdge| -> u8 {
+        match edge
+            .properties
+            .get(IS_PREFERRED)
+            .and_then(serde_json::Value::as_bool)
+        {
+            Some(true) => 0,
+            None => 1,
+            Some(false) => 2,
+        }
+    };
+
+    let mut chosen_by_file = std::collections::BTreeMap::<
+        String,
+        (ItemSummary, String, String, weft_core::items::ItemEdge),
+    >::new();
+    let mut chosen_artifacts = std::collections::BTreeSet::<String>::new();
+    for (file_id, candidates) in file_to_candidates {
+        let best = candidates
+            .into_iter()
+            .filter_map(|(artifact_id, artifact_title, edge)| {
+                let work = artifact_to_work.get(&artifact_id)?.clone();
+                Some((work, artifact_id, artifact_title, edge))
+            })
+            .min_by(|a, b| {
+                (role_rank(&a.3), pref_rank(&a.3), a.3.id.as_str()).cmp(&(
+                    role_rank(&b.3),
+                    pref_rank(&b.3),
+                    b.3.id.as_str(),
+                ))
+            });
+        if let Some((work, artifact_id, artifact_title, edge)) = best {
+            chosen_artifacts.insert(artifact_id.clone());
+            chosen_by_file.insert(file_id, (work, artifact_id, artifact_title, edge));
+        }
+    }
+
+    // 4. Batch-hydrate HYDRATION_PATHS properties for chosen Artifacts (chunked by 128).
+    let artifact_props =
+        hydrate_unit_properties(library, &chosen_artifacts, &selection.generation).await?;
+
+    let entries = page
+        .entries
+        .into_iter()
+        .map(|row| {
+            if !row.edge.alive
+                || !row.edge.visible
+                || row.edge.relation != relation
+                || row.edge.parent != row.unit_id
+                || row.edge.child != row.item.id
+                || row.item.file.is_none()
+            {
+                return Err(plan::invalid("invalid similarity cluster member witness"));
+            }
+            let representation = chosen_by_file.get(&row.item.id).map(
+                |(work, artifact_id, artifact_title, binding_edge)| {
+                    let binding_properties = binding_edge
+                        .properties
+                        .iter()
+                        .filter(|(k, _)| HYDRATION_PATHS.contains(&k.as_str()))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    ClusterMemberBinding {
+                        work: work.id.clone(),
+                        work_title: work.title.clone(),
+                        artifact: artifact_id.clone(),
+                        artifact_title: artifact_title.clone(),
+                        binding: binding_edge.id.clone(),
+                        artifact_properties: artifact_props
+                            .get(artifact_id)
+                            .cloned()
+                            .unwrap_or_default(),
+                        binding_properties,
+                    }
+                },
+            );
+            Ok(ClusterMemberRow {
+                cluster: row.unit_id,
+                edge_id: row.edge.id,
+                edge_properties: row.edge.properties,
+                file: row.item,
+                representation,
+            })
+        })
+        .collect::<Result<Vec<_>, ConnectError>>()?;
+
+    Ok(ClusterMemberPage {
+        entries,
+        through: page.through,
+        has_more: page.has_more,
+    })
 }

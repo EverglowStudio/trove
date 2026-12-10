@@ -16,6 +16,7 @@ pub enum ResultUnit {
     Artifact,
     Representation,
     Occurrence,
+    Cluster,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -111,6 +112,12 @@ pub enum Operation {
     },
     Occurrences {
         name: NameTemplate,
+    },
+    /// Expand `trove:similarity_cluster` units along `relation` (`trove:similarity_member -> trove:file`),
+    /// ordered by the indexed integer edge property at `order_path`.
+    ClusterMembers {
+        relation: String,
+        order_path: Vec<String>,
     },
 }
 

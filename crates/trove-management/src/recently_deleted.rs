@@ -132,10 +132,14 @@ fn validate_origin(scope: &TrashScope, origin: &TrashOrigin) -> Result<()> {
     let parent: DirectoryKey = serde_json::from_slice(&origin.parent_json)
         .map_err(|_| Error::Invalid("original directory must be a Catalog DirectoryKey"))?;
     if parent.library != scope.space()
-        || parent.view != trove_core::library::views::presets::DATE_TYPE_VIEW
+        || !matches!(
+            parent.view.as_str(),
+            trove_core::library::views::presets::DATE_TYPE_VIEW
+                | trove_core::library::views::presets::SIMILAR_MEDIA_VIEW
+        )
     {
         return Err(Error::Invalid(
-            "original directory must belong to this date-type view",
+            "original directory must belong to a managed trash-capable view",
         ));
     }
     Ok(())

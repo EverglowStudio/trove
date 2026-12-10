@@ -342,6 +342,11 @@ fn publication_ordering_recognizes_rated_and_objects_by_view_id_even_with_locali
     assert_eq!(publication_priority("custom", Some("trove:native")), 1);
     assert_eq!(publication_priority("custom", Some("trove:date_type")), 1);
     assert_eq!(
+        publication_priority("custom", Some("trove:similar_media")),
+        1
+    );
+    assert_eq!(publication_priority("similar-media", None), 1);
+    assert_eq!(
         publication_priority("imported-file", Some("trove:imported_file")),
         2
     );

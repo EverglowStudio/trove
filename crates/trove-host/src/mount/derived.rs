@@ -13,7 +13,8 @@ use std::{
 use trove_core::library::views::{
     DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES, DirectoryKey, EntryIdentity, MaterializeBudget,
     MaterializedDirectory, ViewCompilationCache, ViewCompiler, ViewEntry, ViewGeneration, ViewPlan,
-    ViewReadSnapshot, ViewTarget, presets::DATE_TYPE_VIEW,
+    ViewReadSnapshot, ViewTarget,
+    presets::{DATE_TYPE_VIEW, SIMILAR_MEDIA_VIEW},
 };
 use weft_core::{ConnectError, ErrorCode, service::Owner};
 use weft_mount_catalog::{
@@ -1352,6 +1353,10 @@ impl DerivedNamespace for PinnedViewReader<'_> {
     }
 }
 
+fn supports_managed_trash(view_id: &str) -> bool {
+    matches!(view_id, DATE_TYPE_VIEW | SIMILAR_MEDIA_VIEW)
+}
+
 fn trash_request(
     operation: &str,
     selection: &weft_mount_catalog::DerivedFileSelection,
@@ -1361,8 +1366,8 @@ fn trash_request(
     let binding = &selection.binding;
     let plan = decode_plan(&binding.plan)?;
     let parent = directory_key(&plan, &binding.plan.root, &selection.directory)?;
-    if plan.definition.identity.id != DATE_TYPE_VIEW
-        || parent.view != DATE_TYPE_VIEW
+    if !supports_managed_trash(&plan.definition.identity.id)
+        || parent.view != plan.definition.identity.id
         || parent.library != binding.input.space
         || parent.library.app_id != "trove"
     {
@@ -1495,7 +1500,7 @@ fn entry(value: ViewEntry, parent: &DirectoryKey) -> CatalogResult<DerivedEntry>
                     file: target,
                     alias,
                     ..
-                } if parent.view == DATE_TYPE_VIEW => {
+                } if supports_managed_trash(&parent.view) => {
                     if target != &item.id {
                         return Err(CatalogError::Conflict);
                     }

@@ -9,6 +9,7 @@ use weft_core::{ConnectError, items::*};
 
 mod native;
 mod objects;
+mod similar_media;
 
 pub use native::{NativePartitionedRefresh, NativeRefreshPlan, NativeWorkOwnership};
 #[cfg(not(target_arch = "wasm32"))]
@@ -18,6 +19,9 @@ pub use objects::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use objects::{localize_objects_refresh, localize_objects_refresh_candidates};
+#[cfg(not(target_arch = "wasm32"))]
+pub use similar_media::localize_similar_media_refresh;
+pub use similar_media::{SimilarMediaPartitionedRefresh, SimilarMediaRefreshPlan};
 
 #[derive(Debug, Default)]
 pub struct ViewFootprint {
@@ -121,12 +125,19 @@ impl ViewFootprint {
         }
         let body_only_types = |types: &BTreeSet<String>| {
             !types.is_empty()
+                && !self.types.contains(crate::library::catalog::CATALOG_TYPE)
+                && types
+                    .iter()
+                    .any(|ty| ty != crate::library::catalog::CATALOG_TYPE)
                 && types.iter().all(|ty| {
                     ty == crate::library::catalog::CATALOG_TYPE
-                        || ty == crate::library::catalog::WORK_BODY_TYPE
+                        || (ty == crate::library::catalog::WORK_BODY_TYPE
+                            && !self.types.contains(crate::library::catalog::WORK_BODY_TYPE))
+                        || (ty == crate::library::catalog::SIMILARITY_CLUSTER_TYPE
+                            && !self
+                                .types
+                                .contains(crate::library::catalog::SIMILARITY_CLUSTER_TYPE))
                 })
-                && !self.types.contains(crate::library::catalog::CATALOG_TYPE)
-                && !self.types.contains(crate::library::catalog::WORK_BODY_TYPE)
         };
         if !summary.membership_item_ids.is_empty() {
             let touches_type_or_id = !summary.membership_types.is_disjoint(&self.types)
@@ -430,6 +441,35 @@ impl ViewFootprint {
                 self.name(name);
                 self.reads_files = true;
             }
+            Operation::ClusterMembers {
+                relation,
+                order_path,
+            } => {
+                self.relations.insert(relation.clone());
+                self.relations.insert(presets::FILE_RELATION.into());
+                self.relations.insert(presets::ARTIFACT_RELATION.into());
+                self.path(order_path);
+                for prop in [
+                    crate::library::catalog::facts::SIM_CLUSTER_KEY,
+                    crate::library::catalog::facts::SIM_RANK,
+                    crate::library::catalog::facts::SIM_SORT_ORDINAL,
+                    crate::library::catalog::facts::SIM_CLARITY_SCORE,
+                    crate::library::catalog::facts::SIM_CLARITY_GRADE,
+                    crate::library::catalog::facts::SIM_EFFECTIVE_RESOLUTION,
+                    crate::library::catalog::facts::SIM_SIMILARITY_BPS,
+                    crate::library::catalog::facts::SIM_MEDIA_KIND,
+                    crate::library::catalog::facts::SIM_OVERLAP_MS,
+                    crate::library::catalog::facts::SIM_MATCH_NOTE,
+                    crate::library::catalog::facts::PRESENTATION_FACTS,
+                    crate::library::catalog::facts::MEDIA_MIME,
+                    crate::library::catalog::facts::MEDIA_ROLE,
+                    crate::library::catalog::facts::IS_PREFERRED,
+                ] {
+                    self.properties.insert(prop.into());
+                }
+                self.related_titles = true;
+                self.reads_files = true;
+            }
         }
     }
 }
@@ -504,9 +544,30 @@ impl ViewPlan {
             )
     }
 
-    /// True when either `date-type` or `native` partitioned incremental refresh applies.
+    /// True when this view matches the canonical `trove:similar_media` layout
+    /// partitioned by `trove:sim:tier`, enabling tier-scoped incremental refresh.
+    pub fn has_partitioned_similar_media(&self, root: &DirectoryKey) -> bool {
+        let mut expected = presets::similar_media();
+        expected.identity = self.definition.identity.clone();
+        expected.query = self.definition.query.clone();
+        *root == self.root
+            && self.definition == expected
+            && self.matching.result_unit == ResultUnit::Cluster
+            && self.matching.query.scope == ItemQueryScope::All
+            && self.matching.binding.is_none()
+            && self.matching.occurrence.is_none()
+            && owner_local(&self.matching.query.predicate)
+            && predicate_requires_type(
+                &self.matching.query.predicate,
+                crate::library::catalog::SIMILARITY_CLUSTER_TYPE,
+            )
+    }
+
+    /// True when `date-type`, `native`, or `similar-media` partitioned incremental refresh applies.
     pub fn is_partitioned(&self, root: &DirectoryKey) -> bool {
-        self.has_partitioned_import_days(root) || self.has_partitioned_native(root)
+        self.has_partitioned_import_days(root)
+            || self.has_partitioned_native(root)
+            || self.has_partitioned_similar_media(root)
     }
 
     /// Candidate directories use the same key constructor as the live executor.

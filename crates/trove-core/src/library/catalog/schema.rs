@@ -7,6 +7,21 @@ use weft_core::items::{
     RELATION_SCHEMA_TYPE, SCHEMA_DEFINITION_PROPERTY, TYPE_SCHEMA_TYPE, schema::SchemaSet,
 };
 
+pub const MEDIA_SIMILARITY_SCHEMA_ID: &str = "trove:catalog:media-similarity-schema:v1";
+
+pub use super::facts::{
+    MEDIA_ANALYSIS_VERSION, MEDIA_ANALYZED_HASH, MEDIA_BITRATE_BPS, MEDIA_CLARITY_FLAGS,
+    MEDIA_CLARITY_GRADE, MEDIA_CLARITY_SCORE, MEDIA_CODEC, MEDIA_EFFECTIVE_RESOLUTION,
+    MEDIA_FP_ALGO, MEDIA_FP_DIGEST, MEDIA_FPS_MILLI, MEDIA_PDQ_HEX, MEDIA_VPDQ_SUMMARY,
+    SIM_ALGO_VERSION, SIM_CLARITY_GRADE, SIM_CLARITY_SCORE, SIM_CLUSTER_KEY,
+    SIM_EFFECTIVE_RESOLUTION, SIM_MATCH_NOTE, SIM_MEDIA_KIND, SIM_MEMBER_COUNT, SIM_OVERLAP_MS,
+    SIM_RANK, SIM_SIMILARITY_BPS, SIM_SORT_ORDINAL, SIM_TIER, SIM_TIER_CLIP_OVERLAP,
+    SIM_TIER_EDIT_MATCH, SIM_TIER_EXACT, SIM_TIER_HIGH_SIMILAR, SIM_TIERS,
+};
+pub use super::{
+    SIMILARITY_CLUSTER_NAMESPACE, SIMILARITY_CLUSTER_TYPE, SIMILARITY_MEMBER_RELATION,
+};
+
 const RETIRED_CATALOG_RELATIONS: &[&str] = &[WORK_FILE_RELATION, "trove:related_to"];
 
 /// Fail closed before issuing any schema or index mutations when the workspace
@@ -184,6 +199,56 @@ pub(super) fn enrichment_properties() -> SchemaSet {
         ItemSchemaCardinality::Many,
         false,
     );
+    set
+}
+
+/// Additive media-similarity schema declarations installed alongside base Catalog v4
+/// so existing v4 workspaces upgrade idempotently without mutating `trove:catalog:schema:v4`.
+pub fn media_similarity() -> SchemaSet {
+    let mut set = SchemaSet::new(MEDIA_SIMILARITY_SCHEMA_ID);
+    set.item_type(SIMILARITY_CLUSTER_TYPE);
+    set.relation(
+        SIMILARITY_MEMBER_RELATION,
+        &[SIMILARITY_CLUSTER_TYPE],
+        &[FILE_TYPE],
+        ItemSchemaCardinality::Many,
+    );
+    for (name, value_type, indexed) in [
+        // Per-file media analysis properties (outside view HYDRATION_PATHS).
+        (MEDIA_ANALYZED_HASH, ItemSchemaValueType::String, true),
+        (MEDIA_ANALYSIS_VERSION, ItemSchemaValueType::Integer, true),
+        (MEDIA_FP_ALGO, ItemSchemaValueType::String, true),
+        (MEDIA_FP_DIGEST, ItemSchemaValueType::String, true),
+        (MEDIA_PDQ_HEX, ItemSchemaValueType::String, true),
+        (MEDIA_VPDQ_SUMMARY, ItemSchemaValueType::Object, false),
+        (MEDIA_CLARITY_SCORE, ItemSchemaValueType::Integer, true),
+        (MEDIA_CLARITY_GRADE, ItemSchemaValueType::String, true),
+        (MEDIA_CLARITY_FLAGS, ItemSchemaValueType::Integer, true),
+        (
+            MEDIA_EFFECTIVE_RESOLUTION,
+            ItemSchemaValueType::Integer,
+            true,
+        ),
+        (MEDIA_CODEC, ItemSchemaValueType::String, true),
+        (MEDIA_BITRATE_BPS, ItemSchemaValueType::Integer, true),
+        (MEDIA_FPS_MILLI, ItemSchemaValueType::Integer, true),
+        // Per-cluster and per-edge similarity properties.
+        (SIM_TIER, ItemSchemaValueType::String, true),
+        (SIM_MEDIA_KIND, ItemSchemaValueType::String, true),
+        (SIM_CLUSTER_KEY, ItemSchemaValueType::String, true),
+        (SIM_MEMBER_COUNT, ItemSchemaValueType::Integer, true),
+        (SIM_ALGO_VERSION, ItemSchemaValueType::Integer, true),
+        (SIM_RANK, ItemSchemaValueType::Integer, true),
+        (SIM_SORT_ORDINAL, ItemSchemaValueType::Integer, true),
+        (SIM_CLARITY_SCORE, ItemSchemaValueType::Integer, true),
+        (SIM_CLARITY_GRADE, ItemSchemaValueType::String, true),
+        (SIM_EFFECTIVE_RESOLUTION, ItemSchemaValueType::Integer, true),
+        (SIM_SIMILARITY_BPS, ItemSchemaValueType::Integer, true),
+        (SIM_OVERLAP_MS, ItemSchemaValueType::Integer, false),
+        (SIM_MATCH_NOTE, ItemSchemaValueType::String, false),
+    ] {
+        set.property(name, value_type, ItemSchemaCardinality::One, indexed);
+    }
     set
 }
 

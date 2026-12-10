@@ -45,6 +45,54 @@ pub const MOVED_FROM_BINDINGS_PROPERTY: &str = "trove:moved_from_bindings";
 pub const DATE_FACTS: &str = "trove:date_facts";
 pub const PRESENTATION_FACTS: &str = "trove:presentation_facts";
 
+// Media analysis and similarity CRDT contract constants.
+pub use super::schema::MEDIA_SIMILARITY_SCHEMA_ID;
+pub use super::{
+    SIMILARITY_CLUSTER_NAMESPACE, SIMILARITY_CLUSTER_TYPE, SIMILARITY_MEMBER_RELATION,
+};
+
+// Per-file (`trove:file`) media analysis properties (intentionally outside view HYDRATION_PATHS).
+pub const MEDIA_ANALYZED_HASH: &str = "trove:media:analyzed_hash";
+pub const MEDIA_ANALYSIS_VERSION: &str = "trove:media:analysis_version";
+pub const MEDIA_FP_ALGO: &str = "trove:media:fp_algo";
+pub const MEDIA_FP_DIGEST: &str = "trove:media:fp_digest";
+pub const MEDIA_PDQ_HEX: &str = "trove:media:pdq_hex";
+pub const MEDIA_VPDQ_SUMMARY: &str = "trove:media:vpdq_summary";
+pub const MEDIA_CLARITY_SCORE: &str = "trove:media:clarity_score";
+pub const MEDIA_CLARITY_GRADE: &str = "trove:media:clarity_grade";
+pub const MEDIA_CLARITY_FLAGS: &str = "trove:media:clarity_flags";
+pub const MEDIA_EFFECTIVE_RESOLUTION: &str = "trove:media:effective_resolution";
+pub const MEDIA_CODEC: &str = "trove:media:codec";
+pub const MEDIA_BITRATE_BPS: &str = "trove:media:bitrate_bps";
+pub const MEDIA_FPS_MILLI: &str = "trove:media:fps_milli";
+
+// Per-cluster (`trove:similarity_cluster`) and per-edge (`trove:similarity_member`) properties.
+pub const SIM_TIER: &str = "trove:sim:tier";
+pub const SIM_MEDIA_KIND: &str = "trove:sim:media_kind";
+pub const SIM_CLUSTER_KEY: &str = "trove:sim:cluster_key";
+pub const SIM_MEMBER_COUNT: &str = "trove:sim:member_count";
+pub const SIM_ALGO_VERSION: &str = "trove:sim:algo_version";
+pub const SIM_RANK: &str = "trove:sim:rank";
+pub const SIM_SORT_ORDINAL: &str = "trove:sim:sort_ordinal";
+pub const SIM_CLARITY_SCORE: &str = "trove:sim:clarity_score";
+pub const SIM_CLARITY_GRADE: &str = "trove:sim:clarity_grade";
+pub const SIM_EFFECTIVE_RESOLUTION: &str = "trove:sim:effective_resolution";
+pub const SIM_SIMILARITY_BPS: &str = "trove:sim:similarity_bps";
+pub const SIM_OVERLAP_MS: &str = "trove:sim:overlap_ms";
+pub const SIM_MATCH_NOTE: &str = "trove:sim:match_note";
+
+// Fixed similarity tier directory keys for `trove:similar_media`.
+pub const SIM_TIER_EXACT: &str = "01-exact";
+pub const SIM_TIER_HIGH_SIMILAR: &str = "02-high-similar";
+pub const SIM_TIER_CLIP_OVERLAP: &str = "03-clip-overlap";
+pub const SIM_TIER_EDIT_MATCH: &str = "04-edit-match";
+pub const SIM_TIERS: [&str; 4] = [
+    SIM_TIER_EXACT,
+    SIM_TIER_HIGH_SIMILAR,
+    SIM_TIER_CLIP_OVERLAP,
+    SIM_TIER_EDIT_MATCH,
+];
+
 /// Allowed `trove:body_format` values (lowercase ASCII format identifiers).
 pub const ALLOWED_BODY_FORMATS: &[&str] =
     &["plain", "markdown", "html", "bbcode", "richtext", "json"];
@@ -1305,6 +1353,20 @@ fn allowed_edge_properties_for_trove_relation(relation: &str) -> Option<&'static
             SOURCE_PROVIDER,
             SOURCE_KEY,
             "trove:confidence",
+        ],
+        super::SIMILARITY_MEMBER_RELATION => &[
+            super::SOURCE_PROPERTY,
+            super::CONFIRMED_PROPERTY,
+            SIM_CLUSTER_KEY,
+            SIM_RANK,
+            SIM_SORT_ORDINAL,
+            SIM_CLARITY_SCORE,
+            SIM_CLARITY_GRADE,
+            SIM_EFFECTIVE_RESOLUTION,
+            SIM_SIMILARITY_BPS,
+            SIM_MEDIA_KIND,
+            SIM_OVERLAP_MS,
+            SIM_MATCH_NOTE,
         ],
         _ => return None,
     })

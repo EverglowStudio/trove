@@ -13,6 +13,15 @@ use weft_core::files::{Manifest, RecoveryAllocation};
 pub(crate) const TABLE: &str = "trove_management_recently_deleted_reclamation";
 const BOUND: u32 = crate::placement::release::OBLIGATION_LIMIT;
 
+/// Incoming `trove:similarity_member` edges are pure derived-index links rather
+/// than content-retention obligations. Ignoring them regardless of `alive` or
+/// `visible` state ensures both authority and replica reclamation succeed even
+/// when similarity analysis leaves or adds cluster edges on a soft-deleted File.
+pub(super) fn is_derived_index_edge(edge: &weft_storage::items::ItemEdge, file_id: &str) -> bool {
+    edge.child == file_id
+        && edge.relation == trove_core::library::catalog::SIMILARITY_MEMBER_RELATION
+}
+
 mod journal {
     use sea_orm::entity::prelude::*;
     #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
