@@ -1,0 +1,34 @@
+[package]
+name = "trove-media-analysis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "trove-media-analyzer"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+clap = { version = "4.6", features = ["derive"] }
+connectrpc.workspace = true
+futures.workspace = true
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+rustfft = "6.2"
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time", "process", "io-util", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+trove-core = { path = "../trove-core" }
+weft-core.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+weft-storage.workspace = true

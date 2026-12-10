@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/trove-core", "crates/trove-ffi", "crates/trove-management", "crates/trove-host", "crates/trove-integration-protocol", "crates/trove-integration-sdk"]
+members = ["crates/trove-core", "crates/trove-ffi", "crates/trove-management", "crates/trove-host", "crates/trove-integration-protocol", "crates/trove-integration-sdk", "crates/trove-media-analysis"]
 exclude = ["crates/trove-browser-contract", "browser-helper/receiver", "tools/trove-bench"]
 resolver = "3"
 
