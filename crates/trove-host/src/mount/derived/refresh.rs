@@ -99,31 +99,22 @@ impl Namespace {
             }
         } else if from != expected && plan.objects_view_spec(&root).is_some() {
             Box::pin(self.objects_changes(&plan, &root, target, snapshot, from)).await?
+        } else if from != expected {
+            Box::pin(self.non_partitioned_changes(&plan, &root, footprint, target, snapshot, from))
+                .await?
         } else {
-            let candidate = plan.clone();
-            let boundary = root.clone();
             let scope = self
                 .read_refresh(snapshot, move |store| {
                     Box::pin(async move {
                         match store.item_change_summary(&key, &from, &expected).await? {
                             ItemChangeDelta::Unchanged => Ok(Scope::Unchanged),
-                            ItemChangeDelta::EpochChanged | ItemChangeDelta::Overflow => {
-                                Ok(Scope::Full)
-                            }
-                            ItemChangeDelta::Summary(summary) => {
-                                scope(
-                                    store, &key, &expected, &candidate, &boundary, &footprint,
-                                    &summary,
-                                )
-                                .await
-                            }
+                            _ => Ok(Scope::Full),
                         }
                     })
                 })
                 .await?;
             match scope {
                 Scope::Unchanged => Some((Vec::new(), Vec::new(), None)),
-                Scope::Directories(keys) => Some((keys, Vec::new(), None)),
                 _ => None,
             }
         };
@@ -434,6 +425,87 @@ impl Namespace {
         }
         Ok(true)
     }
+
+    /// Page through `[from, target.version]` for non-partitioned views (such as
+    /// `rated` or source-tree views) so multiple sequential pure-metadata commits
+    /// that coalesce beyond `MAX_CHANGE_SUMMARY_IDS` still certify `Unchanged`
+    /// without forcing a `Scope::Full` rebuild.
+    async fn non_partitioned_changes(
+        &self,
+        plan: &ViewPlan,
+        root: &DirectoryKey,
+        footprint: Arc<ViewFootprint>,
+        target: &DerivedInputVersion,
+        snapshot: Option<&ItemReadSnapshot>,
+        mut from: ItemReadVersion,
+    ) -> CatalogResult<Option<PartitionedRefresh>> {
+        let mut dirty_dirs = BTreeMap::<Vec<u8>, DirectoryKey>::new();
+        while from != target.version {
+            let candidate = plan.clone();
+            let boundary = root.clone();
+            let fp = Arc::clone(&footprint);
+            let input = target.clone();
+            let Some((through, page_scope)) = self
+                .read_refresh(snapshot, move |store| {
+                    Box::pin(async move {
+                        non_partitioned_page(store, &input, &from, &candidate, &boundary, &fp).await
+                    })
+                })
+                .await?
+            else {
+                return Ok(None);
+            };
+            from = through;
+            match page_scope {
+                Scope::Unchanged => continue,
+                Scope::Directories(keys) => {
+                    for dir in keys {
+                        dirty_dirs.insert(encode(&dir, MAX_DERIVED_KEY_BYTES)?, dir);
+                        if dirty_dirs.len() > MAX_CHANGE_SUMMARY_IDS {
+                            return Ok(None);
+                        }
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some((dirty_dirs.into_values().collect(), Vec::new(), None)))
+    }
+}
+
+async fn non_partitioned_page(
+    store: &Store,
+    target: &DerivedInputVersion,
+    from: &ItemReadVersion,
+    plan: &ViewPlan,
+    root: &DirectoryKey,
+    footprint: &ViewFootprint,
+) -> ItemResult<Option<(ItemReadVersion, Scope)>> {
+    let Some(page) = store
+        .item_change_summary_page_through(
+            &target.space,
+            from,
+            &target.version,
+            target.version.change_head,
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    if page.through == *from {
+        return Ok(None);
+    }
+    let page_scope = scope(
+        store,
+        &target.space,
+        &target.version,
+        plan,
+        root,
+        footprint,
+        &page.summary,
+    )
+    .await?;
+    Ok(Some((page.through, page_scope)))
 }
 
 async fn objects_page_candidates(

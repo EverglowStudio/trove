@@ -8,17 +8,23 @@ publish.workspace = true
 
 [features]
 default = []
-client = ["dep:weft-plugin-host"]
+client = ["dep:weft-plugin-host", "dep:weft-route", "dep:tokio"]
 
 [dependencies]
 trove-integration-protocol = { path = "../trove-integration-protocol" }
 
 [target.'cfg(unix)'.dependencies]
-weft-plugin-sdk.workspace = true
+weft-plugin-sdk = { workspace = true, features = ["route"] }
 weft-plugin-host = { workspace = true, optional = true }
+weft-route = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["macros"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+uuid.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
+weft-core.workspace = true
 futures.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "process", "io-util", "fs", "time"] }
 tempfile = "3"

@@ -1,4 +1,4 @@
-use crate::InventoryCollection;
+use crate::{InventoryCollection, MetadataLookupAuthMode, MetadataLookupKeyKind};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -54,6 +54,7 @@ pub enum Capability {
     Session,
     ExternalOperation,
     AccountInventory,
+    MetadataLookup,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +77,16 @@ pub enum CapabilitySpec {
         cancellation: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whoami: bool,
+    },
+    MetadataLookup {
+        version: u32,
+        formats: Vec<Format>,
+        key_kinds: Vec<MetadataLookupKeyKind>,
+        max_batch_size: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        url_patterns: Vec<String>,
+        auth_mode: MetadataLookupAuthMode,
+        rule_version: String,
     },
 }
 
@@ -114,6 +125,34 @@ impl FrozenBinding {
     pub fn is_one_time_source(&self) -> bool {
         self.subscription.is_none() && self.association.is_none()
     }
+}
+
+/// Route-scoped execution binding for anonymous operations that must still traverse
+/// an explicit host-selected network route without attaching account credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnonymousBinding {
+    pub workspace_id: String,
+    pub route_digest: Digest,
+    pub capability_version: u32,
+}
+
+/// Execution binding selecting either an authenticated account binding or a
+/// route-only anonymous binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Bounded wire DTOs retain direct public payload types"
+)]
+pub enum ExecutionBinding {
+    Account(FrozenBinding),
+    Anonymous(AnonymousBinding),
 }
 
 /// A checked, scoped state fragment; Debug deliberately omits its bytes.

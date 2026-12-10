@@ -2326,3 +2326,193 @@ async fn objects_view_multi_page_first_links_merges_candidates_before_visibility
     drop(ns);
     owner.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn non_partitioned_rated_view_pages_pure_metadata_commits_as_unchanged() {
+    use trove_core::library::catalog::{
+        CATALOG_TYPE,
+        facts::{BODY_FORMAT_PROPERTY, SUMMARY_PROPERTY, ext_patch_mutations},
+    };
+    use weft_core::items::ItemChangeDelta;
+
+    let dir = tempfile::tempdir().unwrap();
+    let owner = Owner::open(&format!(
+        "sqlite:{}",
+        dir.path().join("rated-paged-meta.db").display()
+    ))
+    .await
+    .unwrap();
+    let lib = Library::local(owner.clone(), "rated-paged-meta");
+    lib.catalog().initialize().await.unwrap();
+    let ns = Namespace::new(owner.clone());
+
+    let mut rating_schema = SchemaSet::new("test:rated_paged");
+    rating_schema.property(
+        "test:rating",
+        ItemSchemaValueType::Integer,
+        ItemSchemaCardinality::One,
+        true,
+    );
+    apply(&lib, rating_schema.mutations().unwrap()).await;
+
+    // Seed 300 rated Works (> MAX_CHANGE_SUMMARY_IDS = 256) in bounded batches.
+    let mut work_ids = Vec::with_capacity(300);
+    for batch in 0..6u32 {
+        let mut mutations = Vec::with_capacity(100);
+        for i in 0..50u32 {
+            let idx = batch * 50 + i;
+            let temp = format!("work-{idx}");
+            mutations.push(item(&temp, &[CATALOG_TYPE, WORK_TYPE]));
+            mutations.push(ItemMutation::SetProperty {
+                item: ItemRef::Temp(temp),
+                key: "test:rating".into(),
+                value: Some(json!(5)),
+            });
+        }
+        let created = apply(&lib, mutations).await;
+        for i in 0..50u32 {
+            let idx = batch * 50 + i;
+            work_ids.push(created[&format!("work-{idx}")].clone());
+        }
+    }
+
+    let mut rated = bind(&lib, &ns, true).await;
+    let initial_version = rated.input.version.clone();
+
+    // Commit 1 (90 works): pure `trove:ext` patches.
+    let mut ext_batch_1 = Vec::new();
+    for (idx, work_id) in work_ids[0..90].iter().enumerate() {
+        let mut patch = serde_json::Map::new();
+        patch.insert("enrichment_batch".into(), json!(1));
+        patch.insert("ordinal".into(), json!(idx));
+        ext_batch_1.extend(ext_patch_mutations(ItemRef::Id(work_id.clone()), None, &patch).unwrap());
+    }
+    apply(&lib, ext_batch_1).await;
+
+    // Commit 2 (90 works): pure `trove:summary` + `trove:body_format` writes.
+    let mut summary_batch = Vec::new();
+    for (idx, work_id) in work_ids[90..180].iter().enumerate() {
+        summary_batch.push(ItemMutation::SetProperty {
+            item: ItemRef::Id(work_id.clone()),
+            key: SUMMARY_PROPERTY.into(),
+            value: Some(json!(format!("Summary text for work {idx}"))),
+        });
+        summary_batch.push(ItemMutation::SetProperty {
+            item: ItemRef::Id(work_id.clone()),
+            key: BODY_FORMAT_PROPERTY.into(),
+            value: Some(json!("plain")),
+        });
+    }
+    apply(&lib, summary_batch).await;
+
+    // Commit 3 (90 works): pure `trove:ext` + `trove:summary` writes.
+    let mut mixed_meta_batch = Vec::new();
+    for (idx, work_id) in work_ids[180..270].iter().enumerate() {
+        let mut patch = serde_json::Map::new();
+        patch.insert("enrichment_batch".into(), json!(3));
+        mixed_meta_batch
+            .extend(ext_patch_mutations(ItemRef::Id(work_id.clone()), None, &patch).unwrap());
+        mixed_meta_batch.push(ItemMutation::SetProperty {
+            item: ItemRef::Id(work_id.clone()),
+            key: SUMMARY_PROPERTY.into(),
+            value: Some(json!(format!("Mixed metadata summary {idx}"))),
+        });
+    }
+    apply(&lib, mixed_meta_batch).await;
+
+    // Commits 4+: spill long descriptions (> 2 KiB) into real `trove:work_body`
+    // items on the remaining 30 distinct Works, pushing total touched items to 300+ (> 256).
+    let long_body = "Long metadata description paragraph. ".repeat(80);
+    for work_id in &work_ids[270..300] {
+        let body_id = lib
+            .catalog()
+            .upsert_work_body(work_id, &long_body, Some("markdown"))
+            .await
+            .unwrap();
+        assert!(body_id.is_some(), "body > 2 KiB must create trove:work_body");
+    }
+
+    let after_meta = input(&lib).await;
+    let space = lib.space();
+    let from_check = initial_version.clone();
+    let target_check = after_meta.version.clone();
+    let (unpaged_overflow, summary_pages) = owner
+        .storage(move |store| {
+            Box::pin(async move {
+                let unpaged = store
+                    .item_change_summary(&space, &from_check, &target_check)
+                    .await
+                    .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))?;
+                let mut cursor = from_check;
+                let mut pages = 0usize;
+                while cursor != target_check {
+                    let page = store
+                        .item_change_summary_page_through(
+                            &space,
+                            &cursor,
+                            &target_check,
+                            target_check.change_head,
+                        )
+                        .await
+                        .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))?
+                        .expect("each bounded pure-meta commit must retain a summary page");
+                    assert_ne!(page.through, cursor);
+                    cursor = page.through;
+                    pages += 1;
+                }
+                Ok((matches!(unpaged, ItemChangeDelta::Overflow), pages))
+            })
+        })
+        .await
+        .unwrap();
+    assert!(
+        unpaged_overflow,
+        "coalesced pure-meta commits spanning 300+ items must overflow unpaged item_change_summary"
+    );
+    assert!(
+        summary_pages >= 2,
+        "coalesced window must span >= 2 summary pages, got {summary_pages}"
+    );
+
+    // Non-partitioned `rated` view MUST certify `Unchanged` (zero rebuild) via paged summaries.
+    let refresh = step(&ns, &lib, &mut rated).await;
+    assert!(
+        matches!(refresh, DerivedRefresh::Unchanged(_)),
+        "coalesced sequential pure-metadata commits against non-partitioned rated view must certify Unchanged, got {refresh:?}"
+    );
+
+    // Subsequent multi-page window that ALSO mutates a view-relevant property (`test:rating`)
+    // must NOT falsely certify `Unchanged`.
+    apply(
+        &lib,
+        vec![ItemMutation::SetProperty {
+            item: ItemRef::Id(work_ids[0].clone()),
+            key: "test:rating".into(),
+            value: Some(json!(2)),
+        }],
+    )
+    .await;
+    for chunk in work_ids[1..281].chunks(70) {
+        let mut mutations = Vec::new();
+        for work_id in chunk {
+            mutations.push(ItemMutation::SetProperty {
+                item: ItemRef::Id(work_id.clone()),
+                key: SUMMARY_PROPERTY.into(),
+                value: Some(json!("post-rating summary update")),
+            });
+        }
+        apply(&lib, mutations).await;
+    }
+    let after_rating_change = step(&ns, &lib, &mut rated).await;
+    assert!(
+        matches!(
+            after_rating_change,
+            DerivedRefresh::Partial { .. } | DerivedRefresh::Full(_)
+        ),
+        "rating change coalesced with multi-page pure-meta commits must refresh rated view, got {after_rating_change:?}"
+    );
+
+    drop(lib);
+    drop(ns);
+    owner.close().await.unwrap();
+}

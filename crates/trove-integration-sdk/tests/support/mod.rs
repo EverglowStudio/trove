@@ -61,6 +61,21 @@ pub fn descriptor() -> p::Descriptor {
                 formats: vec![format()],
                 reference_formats: vec![format()],
             },
+            p::CapabilitySpec::MetadataLookup {
+                version: p::VERSION,
+                formats: vec![format()],
+                key_kinds: vec![
+                    p::MetadataLookupKeyKind::CanonicalExternalId,
+                    p::MetadataLookupKeyKind::Url,
+                    p::MetadataLookupKeyKind::ContentHash,
+                    p::MetadataLookupKeyKind::ReleaseCode,
+                    p::MetadataLookupKeyKind::TitleHints,
+                ],
+                max_batch_size: 20,
+                url_patterns: vec!["https://catalog.example.test/works/*".into()],
+                auth_mode: p::MetadataLookupAuthMode::OptionalAccount,
+                rule_version: "v1".into(),
+            },
         ],
     }
 }
@@ -312,6 +327,72 @@ impl Integration for Provider {
     ) -> Result<p::DispatchResponse, ConnectError> {
         let _body_lifetime = self.start(&call);
         Err(ConnectError::unavailable("external reply unavailable"))
+    }
+    async fn lookup_metadata(
+        &self,
+        _call: Call,
+        request: p::MetadataLookupRequest,
+        context: Vec<u8>,
+    ) -> Result<p::MetadataLookupResponse, ConnectError> {
+        let auth_tag = match &request.binding {
+            p::ExecutionBinding::Anonymous(_) => {
+                // Verify strict route-only context contains no credentials.
+                let route = trove_integration_sdk::decode_anonymous_route_context(&context)
+                    .map_err(|_| ConnectError::failed_precondition("invalid anonymous route"))?;
+                format!("anon:{}", route.node_id)
+            }
+            p::ExecutionBinding::Account(b) => {
+                let route = trove_integration_sdk::extract_route_lease(&context)
+                    .map_err(|_| ConnectError::failed_precondition("invalid account route"))?;
+                format!("acct:{}:{}", b.account.id, route.node_id)
+            }
+        };
+        let entries: Vec<p::MetadataLookupEntry> = request
+            .queries
+            .iter()
+            .map(|query| {
+                let body_text = match &query.key {
+                    p::MetadataLookupKey::ReleaseCode { code, .. } if code == "LARGE" => {
+                        Some("x".repeat(7_000))
+                    }
+                    p::MetadataLookupKey::ReleaseCode { code, .. } if code == "HUGE" => {
+                        Some("世".repeat(10_000))
+                    }
+                    _ => Some(format!("body for {} ({auth_tag})", query.query_id)),
+                };
+                p::MetadataLookupEntry {
+                    query_id: query.query_id.clone(),
+                    status: p::MetadataLookupStatus::Verified,
+                    candidates: vec![p::MetadataCandidate {
+                        canonical_external_id: format!("work:{}", query.query_id),
+                        entity_kind: p::MetadataEntityKind::Work,
+                        confidence_bps: 9500,
+                        matched_key: query.key.kind(),
+                        source_tier: p::MetadataSourceTier::Official,
+                        provenance: p::MetadataProvenance {
+                            provider_id: descriptor().provider.provider_id,
+                            endpoint_kind: auth_tag.clone(),
+                            fetched_at_ms: 1_765_000_000_000,
+                            canonical_url: None,
+                            raw_ref: None,
+                        },
+                        metadata: p::NormalizedMetadataPatch {
+                            title: Some(format!("Title {}", query.query_id)),
+                            body_text,
+                            body_format: Some("plain".into()),
+                            ..Default::default()
+                        },
+                        field_confidence_bps: Default::default(),
+                    }],
+                    retry_after_ms: None,
+                    auth_required: false,
+                    diagnostic: None,
+                    rule_version: "v1".into(),
+                }
+            })
+            .collect();
+        trove_integration_sdk::pack_lookup_response(entries, request.max_response_bytes)
+            .map_err(|_| ConnectError::resource_exhausted("metadata response packing failed"))
     }
 }
 impl Plugin for Provider {

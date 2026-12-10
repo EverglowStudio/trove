@@ -81,6 +81,18 @@ pub fn digest<T: Serialize + ?Sized>(value: &T) -> Result<Digest> {
 pub fn binding_digest(value: &FrozenBinding) -> Result<Digest> {
     digest(&("trove.integration.v1/binding", value))
 }
+pub fn anonymous_binding_digest(value: &AnonymousBinding) -> Result<Digest> {
+    digest(&("trove.integration.v1/anonymous-binding", value))
+}
+pub fn execution_binding_digest(value: &ExecutionBinding) -> Result<Digest> {
+    match value {
+        ExecutionBinding::Account(binding) => binding_digest(binding),
+        ExecutionBinding::Anonymous(binding) => anonymous_binding_digest(binding),
+    }
+}
+pub fn route_lease_digest<T: Serialize + ?Sized>(route: &T) -> Result<Digest> {
+    digest(&("trove.integration.v1/route-lease", route))
+}
 pub fn material_origin_scope(origin: &MaterialOrigin) -> Result<Digest> {
     digest(&("trove.integration.v1/material-origin", origin))
 }

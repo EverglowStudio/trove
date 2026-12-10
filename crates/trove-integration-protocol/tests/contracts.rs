@@ -265,3 +265,132 @@ fn consent_quote_and_later_fence_revisions_bind_exact_material_without_host_body
     wrong.quote.request.bytes.push(b'!');
     assert!(validate_request(&Request::Dispatch(wrong), &descriptor()).is_err());
 }
+
+#[test]
+fn metadata_lookup_anonymous_and_account_bindings_roundtrip_and_bound_response() {
+    let mut d = descriptor();
+    d.capabilities.push(CapabilitySpec::AccountInventory {
+        version: VERSION,
+        formats: vec![format("state")],
+        collections: vec![InventoryCollection {
+            id: "follows".into(),
+            mode: InventoryMode::Remote,
+        }],
+        cancellation: false,
+        whoami: false,
+    });
+    d.capabilities.push(CapabilitySpec::MetadataLookup {
+        version: VERSION,
+        formats: vec![format("state")],
+        key_kinds: vec![
+            MetadataLookupKeyKind::CanonicalExternalId,
+            MetadataLookupKeyKind::Url,
+            MetadataLookupKeyKind::ContentHash,
+        ],
+        max_batch_size: 50,
+        url_patterns: vec!["https://archive.example.test/items/*".into()],
+        auth_mode: MetadataLookupAuthMode::OptionalAccount,
+        rule_version: "2026.12.10".into(),
+    });
+    d.validate().unwrap();
+
+    let route_digest = route_lease_digest(&("direct", "lease-1")).unwrap();
+    let anon_binding = ExecutionBinding::Anonymous(AnonymousBinding {
+        workspace_id: "workspace-a".into(),
+        route_digest,
+        capability_version: VERSION,
+    });
+    assert_eq!(
+        execution_binding_digest(&anon_binding).unwrap(),
+        anonymous_binding_digest(&AnonymousBinding {
+            workspace_id: "workspace-a".into(),
+            route_digest,
+            capability_version: VERSION,
+        })
+        .unwrap()
+    );
+
+    let req = Request::LookupMetadata(MetadataLookupRequest {
+        binding: anon_binding,
+        queries: vec![
+            MetadataLookupQuery {
+                query_id: "q-0".into(),
+                key: MetadataLookupKey::Url {
+                    url: "https://archive.example.test/items/1".into(),
+                },
+                requested_fields: vec!["title".into(), "tags".into()],
+                max_candidates: 2,
+            },
+            MetadataLookupQuery {
+                query_id: "q-1".into(),
+                key: MetadataLookupKey::ContentHash {
+                    algorithm: "sha256".into(),
+                    digest: "ab".repeat(32),
+                },
+                requested_fields: vec![],
+                max_candidates: 1,
+            },
+        ],
+        max_response_bytes: MIN_METADATA_RESPONSE_BYTES,
+    });
+    let env = RequestEnvelope {
+        version: VERSION,
+        context_digest: digest_bytes(b"{\"route\":{}}"),
+        request: req.clone(),
+    };
+    let encoded = encode_request(&env).unwrap();
+    assert_eq!(decode_request(&encoded).unwrap(), env);
+    validate_request(&req, &d).unwrap();
+
+    // Unsupported key kind fails validation.
+    let mut bad_key = req.clone();
+    if let Request::LookupMetadata(ref mut lookup) = bad_key {
+        lookup.queries[0].key = MetadataLookupKey::ReleaseCode {
+            code: "REL-001".into(),
+            hints: None,
+        };
+    }
+    assert!(matches!(
+        validate_request(&bad_key, &d),
+        Err(Error::Unsupported(_))
+    ));
+
+    // Oversized response beyond request.max_response_bytes fails validation.
+    let oversized_resp = Response::LookupMetadata(MetadataLookupResponse {
+        entries: vec![MetadataLookupEntry {
+            query_id: "q-0".into(),
+            status: MetadataLookupStatus::Verified,
+            candidates: vec![MetadataCandidate {
+                canonical_external_id: "item:1".into(),
+                entity_kind: MetadataEntityKind::Work,
+                confidence_bps: 9000,
+                matched_key: MetadataLookupKeyKind::Url,
+                source_tier: MetadataSourceTier::Official,
+                provenance: MetadataProvenance {
+                    provider_id: d.provider.provider_id.clone(),
+                    endpoint_kind: "api".into(),
+                    fetched_at_ms: 1_765_000_000_000,
+                    canonical_url: None,
+                    raw_ref: None,
+                },
+                metadata: NormalizedMetadataPatch {
+                    title: Some("Oversized".into()),
+                    body_text: Some("z".repeat(MIN_METADATA_RESPONSE_BYTES as usize)),
+                    body_format: Some("plain".into()),
+                    ..Default::default()
+                },
+                field_confidence_bps: Default::default(),
+            }],
+            retry_after_ms: None,
+            auth_required: false,
+            diagnostic: None,
+            rule_version: "2026.12.10".into(),
+        }],
+        truncated: true,
+        next_query_index: Some(1),
+    });
+    assert!(matches!(
+        validate_response(&req, &oversized_resp, &d),
+        Err(Error::Limit(_))
+    ));
+}

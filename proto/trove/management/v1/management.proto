@@ -846,6 +846,7 @@ enum IntegrationCapability {
   reserved "INTEGRATION_CAPABILITY_SCAN";
   INTEGRATION_CAPABILITY_EXTERNAL_OPERATION = 3;
   INTEGRATION_CAPABILITY_ACCOUNT_INVENTORY = 4;
+  INTEGRATION_CAPABILITY_METADATA_LOOKUP = 5;
 }
 message IntegrationBinding {
   string workspace_id = 1; string node_id = 2; IntegrationProvider provider = 3;

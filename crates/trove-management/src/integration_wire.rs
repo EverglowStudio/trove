@@ -253,6 +253,7 @@ impl TryFrom<a::IntegrationBinding> for p::FrozenBinding {
                 1 => p::Capability::Session,
                 3 => p::Capability::ExternalOperation,
                 4 => p::Capability::AccountInventory,
+                5 => p::Capability::MetadataLookup,
                 _ => return Err(Error::Invalid("capability")),
             },
             capability_version: v.capability_version,
@@ -282,6 +283,7 @@ impl From<p::FrozenBinding> for a::IntegrationBinding {
                 p::Capability::Session => 1,
                 p::Capability::ExternalOperation => 3,
                 p::Capability::AccountInventory => 4,
+                p::Capability::MetadataLookup => 5,
             })
             .into(),
             capability_version: v.capability_version,

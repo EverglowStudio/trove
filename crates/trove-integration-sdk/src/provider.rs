@@ -61,4 +61,17 @@ pub trait Integration: Send + Sync + 'static {
             ))
         }
     }
+
+    fn lookup_metadata(
+        &self,
+        _call: Call,
+        _request: MetadataLookupRequest,
+        _context: Vec<u8>,
+    ) -> impl Future<Output = Result<MetadataLookupResponse, ConnectError>> + Send {
+        async {
+            Err(ConnectError::unimplemented(
+                "integration metadata lookup unavailable",
+            ))
+        }
+    }
 }

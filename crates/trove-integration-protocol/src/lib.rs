@@ -5,12 +5,14 @@ mod codec;
 mod common;
 mod external;
 mod inventory;
+mod metadata;
 mod validate;
 
 pub use codec::*;
 pub use common::*;
 pub use external::*;
 pub use inventory::*;
+pub use metadata::*;
 pub use validate::*;
 
 use serde::{Deserialize, Serialize};
@@ -33,6 +35,7 @@ pub enum Request {
     Dispatch(DispatchRequest),
     InspectExternal(InspectExternalRequest),
     AccountInventory(InventoryRequest),
+    LookupMetadata(MetadataLookupRequest),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53,6 +56,7 @@ pub enum Response {
     Dispatch(DispatchResponse),
     InspectExternal(InspectExternalResponse),
     AccountInventory(InventoryResponse),
+    LookupMetadata(MetadataLookupResponse),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

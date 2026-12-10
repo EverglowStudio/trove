@@ -173,6 +173,100 @@ impl Client {
         };
         Ok(value)
     }
+    pub async fn lookup_metadata(
+        &self,
+        attempt: &Attempt,
+        permit: &weft_route::RoutePermit,
+        request: MetadataLookupRequest,
+        context: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<MetadataLookupResponse, CallError> {
+        let invocation = attempt.invocation();
+        let client_check = (|| -> Result<(), protocol::Error> {
+            crate::route::verify_live_route_permit(
+                permit,
+                &self.descriptor.provider.provider_id,
+                &invocation,
+            )?;
+            let live_lease = permit.lease();
+            match &request.binding {
+                ExecutionBinding::Anonymous(binding) => {
+                    if invocation.account_ref.is_some() {
+                        return Err(protocol::Error::Mismatch(
+                            "anonymous metadata lookup must not bind an account",
+                        ));
+                    }
+                    let route = crate::route::decode_anonymous_route_context(&context)?;
+                    if &route != live_lease {
+                        return Err(protocol::Error::Mismatch(
+                            "anonymous route context differs from live route permit",
+                        ));
+                    }
+                    if crate::route::route_lease_digest(live_lease)? != binding.route_digest {
+                        return Err(protocol::Error::Mismatch("anonymous route digest"));
+                    }
+                }
+                ExecutionBinding::Account(binding) => {
+                    let expected_account = binding.account.id.to_string();
+                    if invocation.account_ref.as_deref() != Some(expected_account.as_str()) {
+                        return Err(protocol::Error::Mismatch(
+                            "account metadata lookup requires matching account lease",
+                        ));
+                    }
+                    let route = crate::route::extract_route_lease(&context)?;
+                    if &route != live_lease {
+                        return Err(protocol::Error::Mismatch(
+                            "account route context differs from live route permit",
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(source) = client_check {
+            return Err(CallError {
+                correlation: Box::new(CallCorrelation {
+                    requested_invocation: invocation,
+                    delivered_invocation: None,
+                    request_digest: None,
+                    dispatch: None,
+                }),
+                source: CallFailure::Protocol(source),
+            });
+        }
+        let revoked = permit.cancellation();
+        let call = invoke(
+            &self.handle,
+            Some(&self.descriptor),
+            attempt,
+            Request::LookupMetadata(request),
+            context,
+            timeout,
+        );
+        tokio::pin!(call);
+        let value = tokio::select! { biased;
+            _ = revoked.cancelled() => {
+                attempt.cancel();
+                call.await?
+            }
+            result = &mut call => result?,
+        };
+        if permit.cancellation().is_cancelled() {
+            return Err(CallError {
+                correlation: Box::new(CallCorrelation {
+                    requested_invocation: invocation,
+                    delivered_invocation: None,
+                    request_digest: None,
+                    dispatch: None,
+                }),
+                source: CallFailure::Transport(weft_plugin_host::Error::Cancelled),
+            });
+        }
+        let Response::LookupMetadata(value) = value else {
+            unreachable!("invoke checks response method")
+        };
+        Ok(value)
+    }
 }
 
 async fn invoke(

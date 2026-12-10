@@ -51,20 +51,23 @@ impl CapabilitySpec {
             Self::Session { .. } => Capability::Session,
             Self::ExternalOperation { .. } => Capability::ExternalOperation,
             Self::AccountInventory { .. } => Capability::AccountInventory,
+            Self::MetadataLookup { .. } => Capability::MetadataLookup,
         }
     }
     pub fn version(&self) -> u32 {
         match self {
             Self::Session { version, .. }
             | Self::ExternalOperation { version, .. }
-            | Self::AccountInventory { version, .. } => *version,
+            | Self::AccountInventory { version, .. }
+            | Self::MetadataLookup { version, .. } => *version,
         }
     }
     pub fn formats(&self) -> &[Format] {
         match self {
             Self::Session { formats, .. }
             | Self::ExternalOperation { formats, .. }
-            | Self::AccountInventory { formats, .. } => formats,
+            | Self::AccountInventory { formats, .. }
+            | Self::MetadataLookup { formats, .. } => formats,
         }
     }
 }
@@ -86,7 +89,7 @@ impl Descriptor {
         provider(&self.provider)?;
         validate_format(&self.identity_format)?;
         validate_format(&self.account_format)?;
-        if self.capabilities.is_empty() || self.capabilities.len() > 3 {
+        if self.capabilities.is_empty() || self.capabilities.len() > 4 {
             return Err(Error::Invalid("capability count"));
         }
         for (index, spec) in self.capabilities.iter().enumerate() {
@@ -121,6 +124,9 @@ impl Descriptor {
                         return Err(Error::Invalid("inventory collection identity"));
                     }
                 }
+            }
+            if matches!(spec, CapabilitySpec::MetadataLookup { .. }) {
+                metadata::validate_lookup_spec(spec)?;
             }
         }
         encode_bounded(self, MAX_PAYLOAD_BYTES)?;
@@ -165,12 +171,11 @@ pub(crate) fn target(target: &weft_plugin_sdk::Target) -> Result<()> {
     Ok(())
 }
 
-pub fn validate_execution<'a>(
-    execution: &Execution,
+pub(crate) fn validate_frozen_binding<'a>(
+    b: &FrozenBinding,
     capability: Capability,
     descriptor: &'a Descriptor,
 ) -> Result<&'a CapabilitySpec> {
-    let b = &execution.binding;
     text(&b.workspace_id, 256, "workspace")?;
     if b.node_id.is_empty()
         || b.node_id.len() > 128
@@ -208,6 +213,16 @@ pub fn validate_execution<'a>(
     }
     let spec = descriptor.capability(capability)?;
     declared(&b.state_format, spec)?;
+    Ok(spec)
+}
+
+pub fn validate_execution<'a>(
+    execution: &Execution,
+    capability: Capability,
+    descriptor: &'a Descriptor,
+) -> Result<&'a CapabilitySpec> {
+    let b = &execution.binding;
+    let spec = validate_frozen_binding(b, capability, descriptor)?;
     let scope = binding_digest(b)?;
     state(&execution.source, scope, spec)?;
     state(&execution.selection, scope, spec)?;
@@ -238,6 +253,7 @@ pub fn validate_request(request: &Request, descriptor: &Descriptor) -> Result<()
         Request::Dispatch(request) => external::dispatch_request(request, descriptor)?,
         Request::InspectExternal(request) => external::inspect_request(request, descriptor)?,
         Request::AccountInventory(request) => inventory::request(request, descriptor)?,
+        Request::LookupMetadata(request) => metadata::validate_lookup_request(request, descriptor)?,
     }
     Ok(())
 }
@@ -304,6 +320,9 @@ pub fn validate_response(
         }
         (Request::AccountInventory(request), Response::AccountInventory(value)) => {
             inventory::response(request, value, descriptor)?
+        }
+        (Request::LookupMetadata(request), Response::LookupMetadata(value)) => {
+            metadata::validate_lookup_response(request, value, descriptor)?
         }
         _ => return Err(Error::Mismatch("response method")),
     }

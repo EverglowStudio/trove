@@ -4632,6 +4632,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "url",
  "uuid",
  "weft-plugin-sdk",
 ]
@@ -4641,13 +4642,17 @@ name = "trove-integration-sdk"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "trove-integration-protocol",
  "uuid",
+ "weft-core",
  "weft-plugin-host",
  "weft-plugin-sdk",
+ "weft-route",
 ]
 
 [[package]]
