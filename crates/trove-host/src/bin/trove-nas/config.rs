@@ -40,6 +40,9 @@ pub struct Config {
     pub execution: Option<execution::Config>,
     pub writeback: Option<crate::writeback::config::ReceiverConfig>,
     pub account_pull_issuer: Option<super::transport::issuer::Config>,
+    /// Optional host-authorized legacy import shell provider slugs for controlled promotion.
+    #[serde(default)]
+    pub legacy_import_shells: Vec<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -166,7 +169,18 @@ impl Config {
                 return Err(Error::Invalid("writeback and NAS peer scopes differ"));
             }
         }
+        let _ = self.promotion_policy()?;
         Ok(())
+    }
+
+    pub fn promotion_policy(&self) -> Result<trove_management::PromotionSourcePolicy> {
+        let mut policy = trove_management::PromotionSourcePolicy::standard();
+        for slug in &self.legacy_import_shells {
+            policy = policy
+                .with_legacy_import_shell(slug)
+                .map_err(|_| Error::Invalid("invalid legacy_import_shells provider slug"))?;
+        }
+        Ok(policy)
     }
 
     pub fn database_url(&self) -> Result<String> {

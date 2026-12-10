@@ -98,6 +98,9 @@ struct RunArgs {
     mihomo_archive: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:19090")]
     route_controller: std::net::SocketAddr,
+    /// Explicitly authorize a legacy import shell provider slug for controlled work/member promotion.
+    #[arg(long = "legacy-import-shell", value_name = "SLUG")]
+    legacy_import_shells: Vec<String>,
 }
 
 #[derive(ClapArgs)]
@@ -589,6 +592,14 @@ async fn run(
                 .transpose()?,
             None => None,
         };
+        let mut promotion_policy = trove_management::PromotionSourcePolicy::standard();
+        if let Some(runtime) = args.command.runtime() {
+            for slug in &runtime.legacy_import_shells {
+                promotion_policy = promotion_policy
+                    .with_legacy_import_shell(slug)
+                    .map_err(|_| Error::Invalid("invalid --legacy-import-shell provider slug"))?;
+            }
+        }
         let routes = match args.command.runtime() {
             Some(RunArgs {
                 mihomo_archive: Some(path),
@@ -632,6 +643,7 @@ async fn run(
             (_, Some(cas_root)) => TroveHost::open_with_cas(config, cas_root).await?,
             (_, None) => TroveHost::open(config).await?,
         };
+        host.management().set_promotion_policy(promotion_policy);
         Ok::<_, Error>(PreparedRun {
             #[cfg(target_os = "macos")]
             views,

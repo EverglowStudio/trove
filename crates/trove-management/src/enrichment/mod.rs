@@ -262,6 +262,12 @@ pub struct ScanRequest {
     /// Optional existing `run_id` to resume scanning from its persisted cursor.
     #[serde(default)]
     pub resume_run_id: Option<String>,
+    /// When `true`, skip reading attached companion sidecar files.
+    #[serde(default)]
+    pub skip_sidecars: bool,
+    /// When `true`, skip inspecting embedded sidecars inside ZIP/CBZ archives.
+    #[serde(default)]
+    pub skip_archives: bool,
 }
 
 /// Structured output of Stage 1 (`scan`).
@@ -302,6 +308,9 @@ pub struct FetchRequest {
     /// Resume from persisted `cursor_json` after cancellation.
     #[serde(default)]
     pub resume: bool,
+    /// Optional cap on cache-miss backend queries dispatched in this invocation.
+    #[serde(default)]
+    pub max_queries: Option<usize>,
 }
 
 fn default_max_candidates() -> u32 {

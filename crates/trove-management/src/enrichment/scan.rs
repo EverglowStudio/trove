@@ -163,7 +163,9 @@ impl EnrichmentEngine {
                     let Some(item_file) = &file.summary.file else {
                         continue;
                     };
-                    if let Some(fmt) = detect_sidecar_format(&file.summary.title) {
+                    if !request.skip_sidecars
+                        && let Some(fmt) = detect_sidecar_format(&file.summary.title)
+                    {
                         if let Some(expected_hash) = expected_obs_blake3.as_deref()
                             && expected_hash != item_file.hash
                         {
@@ -181,7 +183,8 @@ impl EnrichmentEngine {
                                 parsed,
                             ));
                         }
-                    } else if is_zip_archive(&file.summary.title, &item_file.media_type)
+                    } else if !request.skip_archives
+                        && is_zip_archive(&file.summary.title, &item_file.media_type)
                         && let Ok(Some((fmt, bytes))) =
                             read_embedded_zip_sidecar(cas, &item_file.hash).await
                         && let Ok(parsed) = parse_sidecar(fmt, &bytes)

@@ -96,6 +96,24 @@ macro_rules! unary {
         }
     };
 }
+macro_rules! scoped_unary {
+    ($method:ident, $request:ty, $response:ty, $handler:ident) => {
+        async fn $method<'a>(
+            &'a self,
+            context: RequestContext,
+            request: ServiceRequest<'_, $request>,
+        ) -> ServiceResult<impl Encodable<$response> + Send + use<'a>> {
+            (self.authorize)(&context)?;
+            let request = request.to_owned_message();
+            let scope = self.trash_scope.clone();
+            let management = self.management.clone();
+            self.finish(stringify!($method), async move {
+                management.$handler(scope.as_ref(), request).await
+            })
+            .await
+        }
+    };
+}
 macro_rules! local_admin_unary {
     ($method:ident, $request:ty, $response:ty, $body:expr) => {
         async fn $method<'a>(
@@ -890,6 +908,114 @@ impl ManagementService for Rpc {
         Empty,
         LogStatus,
         |m: Arc<Management>, _: Empty| async move { Ok(m.log_status()) }
+    );
+    scoped_unary!(
+        promote_local_member,
+        PromoteLocalMemberRequest,
+        PromoteLocalMemberResponse,
+        rpc_promote_local_member
+    );
+    scoped_unary!(
+        promote_work,
+        PromoteWorkRequest,
+        PromoteWorkResponse,
+        rpc_promote_work
+    );
+    scoped_unary!(
+        patch_catalog_metadata,
+        PatchCatalogMetadataRequest,
+        PatchCatalogMetadataResponse,
+        rpc_patch_catalog_metadata
+    );
+    scoped_unary!(
+        enrich_scan,
+        EnrichScanRequest,
+        EnrichScanResponse,
+        rpc_enrich_scan
+    );
+    scoped_unary!(
+        enrich_fetch,
+        EnrichFetchRequest,
+        EnrichFetchResponse,
+        rpc_enrich_fetch
+    );
+    scoped_unary!(
+        enrich_preview,
+        EnrichPreviewRequest,
+        EnrichPreviewResponse,
+        rpc_enrich_preview
+    );
+    scoped_unary!(
+        enrich_resolve_decision,
+        EnrichResolveDecisionRequest,
+        EnrichResolveDecisionResponse,
+        rpc_enrich_resolve_decision
+    );
+    scoped_unary!(
+        enrich_apply,
+        EnrichApplyRequest,
+        EnrichApplyResponse,
+        rpc_enrich_apply
+    );
+    scoped_unary!(
+        enrich_status,
+        EnrichStatusRequest,
+        EnrichStatusResponse,
+        rpc_enrich_status
+    );
+    scoped_unary!(
+        enrich_cancel,
+        EnrichCancelRequest,
+        EnrichCancelResponse,
+        rpc_enrich_cancel
+    );
+    scoped_unary!(
+        link_person_identity,
+        LinkPersonIdentityRequest,
+        PersonMutationResponse,
+        rpc_link_person_identity
+    );
+    scoped_unary!(
+        unlink_person_identity,
+        UnlinkPersonIdentityRequest,
+        PersonMutationResponse,
+        rpc_unlink_person_identity
+    );
+    scoped_unary!(
+        merge_persons,
+        MergePersonsRequest,
+        PersonMutationResponse,
+        rpc_merge_persons
+    );
+    scoped_unary!(
+        set_tag_alias,
+        SetTagAliasRequest,
+        TagTaxonomyMutationResponse,
+        rpc_set_tag_alias
+    );
+    scoped_unary!(
+        remove_tag_alias,
+        RemoveTagAliasRequest,
+        TagTaxonomyMutationResponse,
+        rpc_remove_tag_alias
+    );
+    scoped_unary!(
+        set_tag_parent,
+        SetTagParentRequest,
+        TagTaxonomyMutationResponse,
+        rpc_set_tag_parent
+    );
+    scoped_unary!(
+        remove_tag_parent,
+        RemoveTagParentRequest,
+        TagTaxonomyMutationResponse,
+        rpc_remove_tag_parent
+    );
+    scoped_unary!(
+        list_tag_taxonomy_conflicts,
+        ListTagTaxonomyConflictsRequest,
+        ListTagTaxonomyConflictsResponse,
+        rpc_list_tag_taxonomy_conflicts
     );
 }
 

@@ -52,6 +52,9 @@ enum Command {
         /// Owner-only JSON containing trusted worker, ffmpeg and ffprobe paths.
         #[arg(long)]
         video_tools_config: Option<std::path::PathBuf>,
+        /// Explicitly authorize a legacy import shell provider slug for controlled promotion.
+        #[arg(long = "legacy-import-shell", value_name = "SLUG")]
+        legacy_import_shells: Vec<String>,
     },
 }
 
@@ -72,12 +75,25 @@ async fn execute(args: Args) -> Result<()> {
     trove_host::ensure_default_nofile_soft_limit();
     let mut signals = weft_host::Signals::install()
         .map_err(|error| Error::io("install shutdown signals", error))?;
-    let config = tokio::task::spawn_blocking(move || config::Config::read(&args.config)).await??;
+    let mut config =
+        tokio::task::spawn_blocking(move || config::Config::read(&args.config)).await??;
+    if let Command::Run {
+        legacy_import_shells,
+        ..
+    } = &args.command
+        && !legacy_import_shells.is_empty()
+    {
+        config
+            .legacy_import_shells
+            .extend(legacy_import_shells.iter().cloned());
+        config.validate()?;
+    }
     let host = match &args.command {
         Command::Init => NasHost::initialize(config).await?,
         Command::Run {
             image_tools_config,
             video_tools_config,
+            ..
         } => match (image_tools_config, video_tools_config) {
             (Some(path), None) => {
                 let path = path.clone();

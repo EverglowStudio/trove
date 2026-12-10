@@ -2132,7 +2132,7 @@ fn build_combined_patch(
     Ok((combined, writes, tags, authors))
 }
 
-async fn append_tag_mutations(
+pub(crate) async fn append_tag_mutations(
     library: &Library,
     work_id: &str,
     provider: &str,
@@ -2235,7 +2235,7 @@ async fn append_tag_mutations(
     Ok(())
 }
 
-async fn append_author_mutations(
+pub(crate) async fn append_author_mutations(
     library: &Library,
     work_id: &str,
     provider: &str,

@@ -13,6 +13,8 @@ mod browser_credentials;
 mod catalog;
 #[path = "cli/connection.rs"]
 mod connection;
+#[path = "cli/enrich.rs"]
+mod enrich;
 #[path = "cli/inventory_read.rs"]
 mod inventory_read;
 #[path = "cli/operations.rs"]
@@ -124,6 +126,8 @@ enum Command {
     AccountInventoryRead(inventory_read::Args),
     #[command(about = "公开人物、站点身份、作品和标签；复用 Library 的平台 Connect")]
     Catalog(catalog::CatalogArgs),
+    #[command(about = "4 阶段可断点续传元信息补全工作流（scan/fetch/preview/resolve/apply/status/cancel）")]
+    Enrich(enrich::EnrichArgs),
     #[command(subcommand, about = "管理库中的最近删除")]
     RecentlyDeleted(recently_deleted::Command),
     #[command(subcommand)]
@@ -779,6 +783,7 @@ where
             }
         }
         Command::Subscription(command) => subscriptions::run(&client, command, workspace).await,
+        Command::Enrich(args) => enrich::run(&client, args, workspace).await,
         Command::RecentlyDeleted(command) => {
             recently_deleted::run(&client, command, workspace).await
         }
@@ -2290,5 +2295,394 @@ mod credential_arguments {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn catalog_management_subcommands_parse_locally_and_remotely() {
+        let local = ["--socket", "/fixture-management.sock"];
+        let remote = [
+            "--remote",
+            "https://nas.example",
+            "--library-token-file",
+            "/tmp/lib.tok",
+            "--management-token-file",
+            "/tmp/mgmt.tok",
+        ];
+
+        for conn in [local.as_slice(), remote.as_slice()] {
+            // promote
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
+                        "catalog",
+                        "--workspace",
+                        "ws-a",
+                        "promote",
+                        "01900000-0000-7000-8000-000000000001",
+                        "--provider",
+                        "trove.provider-a",
+                        "--external-id",
+                        "work:42",
+                        "--artifact-map",
+                        r#"{"01900000-0000-7000-8000-000000000002":"media:42"}"#,
+                        "--account",
+                        "acct-1",
+                        "--dry-run",
+                    ])
+                )
+                .is_ok()
+            );
+
+            // patch-ext single + batch
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
+                        "catalog",
+                        "--workspace",
+                        "ws-a",
+                        "patch-ext",
+                        "01900000-0000-7000-8000-000000000001",
+                        "--set",
+                        "k1=v1",
+                        "--set",
+                        "n=42",
+                        "--unset",
+                        "old_key",
+                        "--expected-version",
+                        "{}",
+                        "--lock-fields",
+                        "--dry-run",
+                    ])
+                )
+                .is_ok()
+            );
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
+                        "catalog",
+                        "--workspace",
+                        "ws-a",
+                        "patch-ext",
+                        "--json",
+                        "-",
+                        "--dry-run",
+                    ])
+                )
+                .is_ok()
+            );
+
+            // apply-enrichment single + batch
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
+                        "catalog",
+                        "--workspace",
+                        "ws-a",
+                        "apply-enrichment",
+                        "01900000-0000-7000-8000-000000000001",
+                        "--from-json",
+                        "/tmp/patch.json",
+                        "--body-file",
+                        "/tmp/body.md",
+                        "--lock-fields",
+                        "--dry-run",
+                    ])
+                )
+                .is_ok()
+            );
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
+                        "catalog",
+                        "--workspace",
+                        "ws-a",
+                        "apply-enrichment",
+                        "--from-json",
+                        "-",
+                    ])
+                )
+                .is_ok()
+            );
+
+            // person link / unlink / merge
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
+                        "catalog",
+                        "--workspace",
+                        "ws-a",
+                        "person",
+                        "link",
+                        "01900000-0000-7000-8000-000000000010",
+                        "01900000-0000-7000-8000-000000000011",
+                        "--source",
+                        "operator:audit",
+                        "--confirmed",
+                        "--confidence",
+                        "0.95",
+                    ])
+                )
+                .is_ok()
+            );
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
+                        "catalog",
+                        "--workspace",
+                        "ws-a",
+                        "person",
+                        "unlink",
+                        "01900000-0000-7000-8000-000000000010",
+                        "01900000-0000-7000-8000-000000000011",
+                    ])
+                )
+                .is_ok()
+            );
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
+                        "catalog",
+                        "--workspace",
+                        "ws-a",
+                        "person",
+                        "merge",
+                        "01900000-0000-7000-8000-000000000010",
+                        "01900000-0000-7000-8000-000000000012",
+                    ])
+                )
+                .is_ok()
+            );
+
+            // tag alias / unalias / parent / unparent / conflicts
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
+                        "catalog",
+                        "--workspace",
+                        "ws-a",
+                        "tag",
+                        "alias",
+                        "01900000-0000-7000-8000-000000000020",
+                        "01900000-0000-7000-8000-000000000021",
+                        "--confirmed",
+                    ])
+                )
+                .is_ok()
+            );
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
+                        "catalog",
+                        "--workspace",
+                        "ws-a",
+                        "tag",
+                        "unalias",
+                        "01900000-0000-7000-8000-000000000020",
+                        "--canonical",
+                        "01900000-0000-7000-8000-000000000021",
+                    ])
+                )
+                .is_ok()
+            );
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
+                        "catalog",
+                        "--workspace",
+                        "ws-a",
+                        "tag",
+                        "parent",
+                        "01900000-0000-7000-8000-000000000022",
+                        "01900000-0000-7000-8000-000000000023",
+                        "--confirmed",
+                    ])
+                )
+                .is_ok()
+            );
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
+                        "catalog",
+                        "--workspace",
+                        "ws-a",
+                        "tag",
+                        "unparent",
+                        "01900000-0000-7000-8000-000000000022",
+                        "01900000-0000-7000-8000-000000000023",
+                    ])
+                )
+                .is_ok()
+            );
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"]
+                        .into_iter()
+                        .chain(conn.iter().copied())
+                        .chain(["catalog", "--workspace", "ws-a", "tag", "conflicts"])
+                )
+                .is_ok()
+            );
+        }
+
+        // Reject legacy-shell injection flags on catalog promote (policy is strictly host-owned).
+        assert!(
+            Cli::try_parse_from([
+                "trove",
+                "--socket",
+                "/fixture.sock",
+                "catalog",
+                "--workspace",
+                "ws-a",
+                "promote",
+                "01900000-0000-7000-8000-000000000001",
+                "--provider",
+                "trove.provider-a",
+                "--external-id",
+                "work:1",
+                "--legacy-import-shell",
+                "arbitrary",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn enrich_subcommands_parse_locally_and_remotely_with_strict_helpers() {
+        let local = ["--socket", "/fixture-management.sock"];
+        let remote = [
+            "--remote",
+            "https://nas.example",
+            "--library-token-file",
+            "/tmp/lib.tok",
+            "--management-token-file",
+            "/tmp/mgmt.tok",
+        ];
+        let run_id = "01900000-0000-7000-8000-000000000099";
+
+        for conn in [local.as_slice(), remote.as_slice()] {
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
+                        "enrich",
+                        "scan",
+                        "--workspace",
+                        "ws-a",
+                        "--provider",
+                        "local",
+                        "--provider",
+                        "trove.provider-a",
+                        "--work-id",
+                        "01900000-0000-7000-8000-000000000001",
+                        "--limit",
+                        "50",
+                        "--from-sidecars",
+                        "--from-archives",
+                    ])
+                )
+                .is_ok()
+            );
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
+                        "enrich",
+                        "fetch",
+                        run_id,
+                        "--provider",
+                        "trove.provider-a",
+                        "--account",
+                        "trove.provider-a=01900000-0000-7000-8000-000000000050",
+                        "--max-queries",
+                        "25",
+                        "--direct",
+                    ])
+                )
+                .is_ok()
+            );
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
+                        "enrich",
+                        "preview",
+                        run_id,
+                        "--accept",
+                        "medium",
+                        "--only-conflicts",
+                        "--resolve",
+                        "01900000-0000-7000-8000-000000000001:title=reject",
+                    ])
+                )
+                .is_ok()
+            );
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
+                        "enrich",
+                        "resolve",
+                        run_id,
+                        "01900000-0000-7000-8000-000000000001",
+                        "summary",
+                        "apply",
+                    ])
+                )
+                .is_ok()
+            );
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
+                        "enrich",
+                        "apply",
+                        run_id,
+                        "--dry-run",
+                        "--accept",
+                        "strong",
+                        "--pure-meta-only",
+                        "--resume",
+                    ])
+                )
+                .is_ok()
+            );
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"]
+                        .into_iter()
+                        .chain(conn.iter().copied())
+                        .chain(["enrich", "status", run_id])
+                )
+                .is_ok()
+            );
+            assert!(
+                Cli::try_parse_from(
+                    ["trove"]
+                        .into_iter()
+                        .chain(conn.iter().copied())
+                        .chain(["enrich", "cancel", run_id])
+                )
+                .is_ok()
+            );
+        }
+
+        // Verify strict helper parsing.
+        let accounts = enrich::parse_account_bindings(&[
+            "trove.provider-a=acct-1".into(),
+            "trove.provider-b=acct-2@7".into(),
+        ])
+        .unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].credential_revision, 0);
+        assert_eq!(accounts[1].credential_revision, 7);
+        assert!(enrich::parse_account_bindings(&["missing-equals".into()]).is_err());
+        assert!(enrich::parse_account_bindings(&["=acct".into()]).is_err());
+        assert!(enrich::parse_account_bindings(&["prov=acct@bad".into()]).is_err());
+
+        let resolved = enrich::parse_resolve_specs(&[
+            "01900000-0000-7000-8000-000000000001:ext.code=apply".into(),
+            "01900000-0000-7000-8000-000000000002:title=reject".into(),
+            "01900000-0000-7000-8000-000000000003:summary=skip".into(),
+        ])
+        .unwrap();
+        assert_eq!(resolved.len(), 3);
+        assert_eq!(resolved[0].1, "ext.code");
+        assert!(enrich::parse_resolve_specs(&["bad-spec".into()]).is_err());
+        assert!(enrich::parse_resolve_specs(&["id:field=unknown".into()]).is_err());
     }
 }

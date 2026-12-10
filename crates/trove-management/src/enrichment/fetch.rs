@@ -648,8 +648,10 @@ impl EnrichmentEngine {
             (MetadataLookupProviderInfo, AuthScopeKey, Vec<PendingBatchItem>),
         > = BTreeMap::new();
         let mut touched_works = BTreeSet::new();
+        let mut queued_backend_queries = 0usize;
+        let mut hit_query_limit = false;
 
-        for target in &targets {
+        'targets: for target in &targets {
             if self.stop.is_cancelled() {
                 report.cancelled = true;
                 break;
@@ -758,6 +760,17 @@ impl EnrichmentEngine {
                         continue;
                     }
 
+                    if request
+                        .max_queries
+                        .is_some_and(|cap| queued_backend_queries >= cap)
+                    {
+                        if target_had_query {
+                            report.targets_processed += 1;
+                        }
+                        hit_query_limit = true;
+                        break 'targets;
+                    }
+                    queued_backend_queries += 1;
                     report.cache_misses += 1;
                     let batch_key = (provider.provider_id.clone(), auth_scope_str.clone());
                     let (_, _, items) = pending_batches.entry(batch_key).or_insert_with(|| {
@@ -1017,7 +1030,7 @@ impl EnrichmentEngine {
         } else {
             "fetched"
         };
-        let next_cursor = if report.cancelled {
+        let next_cursor = if report.cancelled || hit_query_limit {
             Some(
                 serde_json::to_string(&FetchCursor { completed_queries })
                     .map_err(|_| Error::Schema)?,

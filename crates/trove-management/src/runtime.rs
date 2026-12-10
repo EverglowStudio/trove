@@ -5,6 +5,7 @@ mod subscriptions;
 pub use capture::CaptureWritebackPage;
 mod controls;
 mod dispatch;
+pub(crate) mod enrichment;
 pub(crate) mod execution;
 mod external;
 pub(crate) mod operations;
@@ -210,6 +211,7 @@ pub struct Management {
     pub(crate) first_failure: Arc<Mutex<Option<Failure>>>,
     pub(crate) browser_credential_states:
         Mutex<Option<tokio::sync::watch::Receiver<crate::browser_credentials::AutomaticSnapshot>>>,
+    pub(crate) enrichment: enrichment::EnrichmentRuntime,
 }
 impl Management {
     pub fn new(
@@ -387,6 +389,7 @@ impl Management {
             stop,
             first_failure: Default::default(),
             browser_credential_states: Mutex::new(None),
+            enrichment: Default::default(),
         });
         let _ = this.dispatcher_task.set(owned(
             dispatch::run(Arc::downgrade(&this), this.stop.clone(), receiver),
@@ -925,6 +928,7 @@ impl Management {
         }
         self.close_external().await;
         self.close_retentions().await;
+        self.close_enrichment().await;
         self.registry.drain_respawns().await;
         self.ingest.begin_close();
         let result = self.ingest.close().await;

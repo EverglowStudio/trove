@@ -961,6 +961,30 @@ service ManagementService {
   rpc GetStatusDigest(StatusDigestRequest) returns (StatusDigest);
   rpc QueryLogs(QueryLogsRequest) returns (LogPage);
   rpc TailLogs(TailLogsRequest) returns (stream HostLogEntry);
+
+  // Controlled promotion and catalog metadata patching.
+  rpc PromoteLocalMember(PromoteLocalMemberRequest) returns (PromoteLocalMemberResponse);
+  rpc PromoteWork(PromoteWorkRequest) returns (PromoteWorkResponse);
+  rpc PatchCatalogMetadata(PatchCatalogMetadataRequest) returns (PatchCatalogMetadataResponse);
+
+  // 4-stage resumable metadata enrichment pipeline.
+  rpc EnrichScan(EnrichScanRequest) returns (EnrichScanResponse);
+  rpc EnrichFetch(EnrichFetchRequest) returns (EnrichFetchResponse);
+  rpc EnrichPreview(EnrichPreviewRequest) returns (EnrichPreviewResponse);
+  rpc EnrichResolveDecision(EnrichResolveDecisionRequest) returns (EnrichResolveDecisionResponse);
+  rpc EnrichApply(EnrichApplyRequest) returns (EnrichApplyResponse);
+  rpc EnrichStatus(EnrichStatusRequest) returns (EnrichStatusResponse);
+  rpc EnrichCancel(EnrichCancelRequest) returns (EnrichCancelResponse);
+
+  // Cross-provider Person and Tag taxonomy graph mutations and diagnostics.
+  rpc LinkPersonIdentity(LinkPersonIdentityRequest) returns (PersonMutationResponse);
+  rpc UnlinkPersonIdentity(UnlinkPersonIdentityRequest) returns (PersonMutationResponse);
+  rpc MergePersons(MergePersonsRequest) returns (PersonMutationResponse);
+  rpc SetTagAlias(SetTagAliasRequest) returns (TagTaxonomyMutationResponse);
+  rpc RemoveTagAlias(RemoveTagAliasRequest) returns (TagTaxonomyMutationResponse);
+  rpc SetTagParent(SetTagParentRequest) returns (TagTaxonomyMutationResponse);
+  rpc RemoveTagParent(RemoveTagParentRequest) returns (TagTaxonomyMutationResponse);
+  rpc ListTagTaxonomyConflicts(ListTagTaxonomyConflictsRequest) returns (ListTagTaxonomyConflictsResponse);
 }
 
 // Read-only Resolve using one local Ready account credential snapshot.
@@ -1156,4 +1180,473 @@ message PublicationTarget {
   bytes cursor = 5; bool enumerated = 6; optional string item_id = 7; optional string edge_id = 8;
   optional string stage_name = 9; uint64 staged_bytes = 10; PublicationIntent intent = 11; bool sealed = 12; PublicationReceipt publication = 13;
   bool projected = 14; bool excluded = 15;
+}
+
+// --- Controlled promotion & catalog metadata patching ---
+// Promotion source classes are authorized exclusively by host-owned policy;
+// callers cannot inject arbitrary legacy import shell slugs over RPC.
+
+message PromoteLocalMemberRequest {
+  string workspace_id = 1;
+  string source_artifact_id = 2;
+  string provider = 3;
+  // Bounded canonical PublicationMetadata UTF-8 JSON envelope (<= 64 KiB).
+  bytes metadata_json = 4;
+  optional string account_scope = 5;
+}
+
+enum PromotionOutcomeKind {
+  PROMOTION_OUTCOME_KIND_UNSPECIFIED = 0;
+  PROMOTION_OUTCOME_KIND_CREATED_CANONICAL = 1;
+  PROMOTION_OUTCOME_KIND_MERGED_INTO_EXISTING = 2;
+  PROMOTION_OUTCOME_KIND_SUPPRESSED_BY_DELETION = 3;
+  PROMOTION_OUTCOME_KIND_CONFLICT = 4;
+}
+
+message PromoteLocalMemberResponse {
+  PromotionOutcomeKind outcome = 1;
+  optional string work_id = 2;
+  optional string artifact_id = 3;
+  optional string retired_artifact_id = 4;
+  optional string retired_work_id = 5;
+  repeated string retired_binding_edge_ids = 6;
+  repeated string created_binding_edge_ids = 7;
+  repeated string added_variants = 8;
+  uint64 added_locations = 9;
+  optional string suppressed_namespace = 10;
+  optional string suppressed_external_id = 11;
+  optional string conflict_reason = 12;
+}
+
+message PromoteWorkRequest {
+  string workspace_id = 1;
+  string source_work_id = 2;
+  string provider = 3;
+  string target_work_external_id = 4;
+  // Explicit source_artifact_id -> target_media_external_id map (required when >= 2 artifacts).
+  map<string, string> artifact_media_map = 5;
+  optional string work_title = 6;
+  optional string account_scope = 7;
+  // Optional bounded WorkMetadataPatch UTF-8 JSON landed on the surviving canonical Work.
+  optional bytes post_promotion_patch_json = 8;
+  bool dry_run = 9;
+}
+
+message PlannedWorkPromotionMember {
+  string source_artifact_id = 1;
+  string target_media_external_id = 2;
+}
+
+message WorkMemberPromotionOutcome {
+  string source_artifact_id = 1;
+  string target_media_external_id = 2;
+  PromoteLocalMemberResponse result = 3;
+}
+
+enum WorkPromotionOutcomeKind {
+  WORK_PROMOTION_OUTCOME_KIND_UNSPECIFIED = 0;
+  WORK_PROMOTION_OUTCOME_KIND_DRY_RUN = 1;
+  WORK_PROMOTION_OUTCOME_KIND_PROMOTED = 2;
+  WORK_PROMOTION_OUTCOME_KIND_SUPPRESSED_BY_DELETION = 3;
+  WORK_PROMOTION_OUTCOME_KIND_CONFLICT = 4;
+}
+
+message PromoteWorkResponse {
+  WorkPromotionOutcomeKind outcome = 1;
+  optional string source_work_id = 2;
+  optional string source_class = 3;
+  optional string canonical_work_id = 4;
+  bool retired_source_work = 5;
+  repeated PlannedWorkPromotionMember planned_members = 6;
+  repeated WorkMemberPromotionOutcome member_results = 7;
+  repeated string metadata_applied_fields = 8;
+  repeated string metadata_skipped_locked_fields = 9;
+  optional string conflict_reason = 10;
+}
+
+message CatalogAuthorPatch {
+  optional string external_id = 1;
+  string display_name = 2;
+  string role = 3;
+  repeated string aliases = 4;
+  optional string source_url = 5;
+}
+
+message CatalogTagPatch {
+  optional string namespace = 1;
+  string key = 2;
+  optional string display_name = 3;
+  repeated string aliases = 4;
+}
+
+message PatchCatalogMetadataRequest {
+  string workspace_id = 1;
+  string item_id = 2;
+  optional string title = 3;
+  optional string summary = 4;
+  optional string body_text = 5;
+  bool retire_body = 6;
+  optional string body_format = 7;
+  optional int64 published_ms = 8;
+  optional string published_at = 9;
+  optional string source_url = 10;
+  optional string source_host = 11;
+  optional bool is_paid = 12;
+  optional string visibility = 13;
+  optional int64 rating100 = 14;
+  optional string user_note = 15;
+  repeated string aliases = 16;
+  // Bounded UTF-8 JSON object of trove:ext sub-keys to set via MapSet.
+  optional bytes ext_set_json = 17;
+  repeated string ext_unset = 18;
+  repeated string lock_fields = 19;
+  repeated string unlock_fields = 20;
+  bool force_locked = 21;
+  // Optional OCC graph ItemVersion JSON and positive WorkBodyVersion CAS JSON.
+  optional bytes expected_graph_version_json = 22;
+  optional bytes expected_body_version_json = 23;
+  bool dry_run = 24;
+  optional string assertion_provider = 25;
+  repeated CatalogAuthorPatch authors = 26;
+  repeated CatalogTagPatch tags = 27;
+}
+
+message PatchCatalogMetadataResponse {
+  string item_id = 1;
+  repeated string applied_fields = 2;
+  repeated string skipped_locked_fields = 3;
+  optional string work_body_id = 4;
+  bytes graph_version_json = 5;
+  bool changed = 6;
+  bool dry_run = 7;
+}
+
+// --- 4-stage resumable metadata enrichment pipeline ---
+
+message EnrichScanRequest {
+  string workspace_id = 1;
+  repeated string work_ids = 2;
+  repeated string source_providers = 3;
+  optional uint32 limit = 4;
+  bool pure_meta_only = 5;
+  optional string resume_run_id = 6;
+  optional bool from_sidecars = 7;
+  optional bool from_archives = 8;
+}
+
+message EnrichScanResponse {
+  string run_id = 1;
+  uint64 scanned_works = 2;
+  uint64 sidecar_candidates = 3;
+  uint64 archive_sidecar_candidates = 4;
+  uint64 derived_keys_total = 5;
+  uint64 skipped_tampered_sidecars = 6;
+  bool cancelled = 7;
+}
+
+message EnrichAccountBinding {
+  string provider = 1;
+  string account_id = 2;
+  // Zero resolves the host's live ready credential revision.
+  uint64 credential_revision = 3;
+}
+
+message EnrichFetchRequest {
+  string run_id = 1;
+  repeated string providers = 2;
+  repeated string requested_fields = 3;
+  repeated EnrichAccountBinding accounts = 4;
+  optional uint32 max_candidates = 5;
+  optional uint32 max_response_bytes = 6;
+  optional bool short_circuit_settled_scalars = 7;
+  optional uint32 max_queries = 8;
+  bool resume = 9;
+  RouteChoice route = 10;
+}
+
+message EnrichFetchResponse {
+  string run_id = 1;
+  uint64 targets_processed = 2;
+  uint64 cache_hits = 3;
+  uint64 cache_misses = 4;
+  uint64 negative_cache_hits = 5;
+  uint64 short_circuited_targets = 6;
+  uint64 backend_calls = 7;
+  uint64 continuations = 8;
+  uint64 verified_entries = 9;
+  uint64 retryable_entries = 10;
+  uint64 unavailable_entries = 11;
+  uint64 conflict_entries = 12;
+  uint64 candidates_stored = 13;
+  bool cancelled = 14;
+}
+
+enum EnrichAcceptThreshold {
+  ENRICH_ACCEPT_THRESHOLD_UNSPECIFIED = 0;
+  ENRICH_ACCEPT_THRESHOLD_STRONG = 1;
+  ENRICH_ACCEPT_THRESHOLD_MEDIUM = 2;
+}
+
+message EnrichPreviewRequest {
+  string run_id = 1;
+  EnrichAcceptThreshold accept_threshold = 2;
+  bool pure_meta_only = 3;
+  bool only_conflicts = 4;
+  repeated EnrichAccountBinding active_accounts = 5;
+}
+
+message EnrichPreviewLaneItem {
+  string work_item_id = 1;
+  repeated string fields = 2;
+}
+
+message EnrichPreviewPromotionItem {
+  string work_item_id = 1;
+  string target_provider = 2;
+  string target_work_external_id = 3;
+  optional string account_scope = 4;
+  uint32 confidence_bps = 5;
+}
+
+enum EnrichConflictKind {
+  ENRICH_CONFLICT_KIND_UNSPECIFIED = 0;
+  ENRICH_CONFLICT_KIND_REVERSE_INDEX_COLLISION = 1;
+  ENRICH_CONFLICT_KIND_UPSTREAM_CONFLICT = 2;
+}
+
+message EnrichPreviewConflict {
+  EnrichConflictKind kind = 1;
+  optional string canonical_external_id = 2;
+  repeated string work_item_ids = 3;
+  optional string work_item_id = 4;
+  optional string reason = 5;
+}
+
+message EnrichDecisionItem {
+  string decision_id = 1;
+  string work_item_id = 2;
+  string field_path = 3;
+  string action = 4;
+  optional string chosen_candidate_id = 5;
+  optional string chosen_candidate_digest = 6;
+  string proposed_value_json = 7;
+  string base_value_json = 8;
+  string decided_by = 9;
+}
+
+message EnrichPreviewResponse {
+  string run_id = 1;
+  repeated EnrichPreviewLaneItem lane_a_pure_meta = 2;
+  repeated EnrichPreviewLaneItem lane_b_view_fields = 3;
+  repeated EnrichPreviewPromotionItem lane_b_promotions = 4;
+  uint64 locked_skipped_count = 5;
+  uint64 owned_skipped_count = 6;
+  uint64 manual_rejected_count = 7;
+  repeated EnrichPreviewConflict conflicts = 8;
+  uint64 cache_hits = 9;
+  uint64 cache_misses = 10;
+  uint64 negative_cache_hits = 11;
+  repeated EnrichDecisionItem decisions = 12;
+}
+
+enum EnrichManualResolution {
+  ENRICH_MANUAL_RESOLUTION_UNSPECIFIED = 0;
+  ENRICH_MANUAL_RESOLUTION_APPLY = 1;
+  ENRICH_MANUAL_RESOLUTION_REJECT = 2;
+  ENRICH_MANUAL_RESOLUTION_SKIP = 3;
+}
+
+message EnrichResolveDecisionRequest {
+  string run_id = 1;
+  string work_item_id = 2;
+  string field_path = 3;
+  EnrichManualResolution resolution = 4;
+  optional string candidate_id = 5;
+}
+
+message EnrichResolveDecisionResponse {
+  EnrichDecisionItem decision = 1;
+}
+
+message PromotionArtifactMap {
+  map<string, string> artifact_to_media_external_id = 1;
+}
+
+message EnrichApplyRequest {
+  string run_id = 1;
+  bool pure_meta_only = 2;
+  bool resume = 3;
+  bool dry_run = 4;
+  EnrichAcceptThreshold accept_threshold = 5;
+  map<string, PromotionArtifactMap> promotion_artifact_maps = 6;
+}
+
+enum EnrichApplyOutcomeKind {
+  ENRICH_APPLY_OUTCOME_KIND_UNSPECIFIED = 0;
+  ENRICH_APPLY_OUTCOME_KIND_APPLIED = 1;
+  ENRICH_APPLY_OUTCOME_KIND_PROMOTED = 2;
+  ENRICH_APPLY_OUTCOME_KIND_SUPPRESSED_BY_DELETION = 3;
+  ENRICH_APPLY_OUTCOME_KIND_CONFLICTED = 4;
+}
+
+message EnrichApplyWorkOutcome {
+  EnrichApplyOutcomeKind kind = 1;
+  string work_item_id = 2;
+  optional string canonical_work_id = 3;
+  repeated string applied_fields = 4;
+  optional string reason = 5;
+}
+
+message EnrichApplyResponse {
+  string run_id = 1;
+  bool dry_run = 2;
+  uint64 lane_a_batches_committed = 3;
+  uint64 lane_b_batches_committed = 4;
+  uint64 applied_works = 5;
+  uint64 promoted_works = 6;
+  uint64 suppressed_promotions = 7;
+  uint64 conflicted_works = 8;
+  uint64 locked_fields_skipped = 9;
+  uint64 resumed_intents_completed = 10;
+  bool cancelled = 11;
+  repeated EnrichApplyWorkOutcome work_outcomes = 12;
+  EnrichPreviewResponse dry_run_preview = 13;
+}
+
+message EnrichStatusRequest {
+  string run_id = 1;
+}
+
+message EnrichStatusResponse {
+  string run_id = 1;
+  string library_id = 2;
+  string state = 3;
+  string mode = 4;
+  int64 scanned_count = 5;
+  int64 fetched_count = 6;
+  int64 cache_hit_count = 7;
+  int64 cache_miss_count = 8;
+  int64 negative_cache_hit_count = 9;
+  int64 candidate_count = 10;
+  int64 applied_count = 11;
+  int64 skipped_locked_count = 12;
+  int64 conflict_count = 13;
+  uint64 pending_resume_intents = 14;
+  optional string last_error = 15;
+  int64 created_at_ms = 16;
+  int64 updated_at_ms = 17;
+}
+
+message EnrichCancelRequest {
+  string run_id = 1;
+}
+
+message EnrichCancelResponse {
+  EnrichStatusResponse status = 1;
+}
+
+// --- Cross-provider Person and Tag taxonomy graph ---
+
+message LinkPersonIdentityRequest {
+  string workspace_id = 1;
+  string person_id = 2;
+  string identity_id = 3;
+  string source = 4;
+  bool confirmed = 5;
+  optional double confidence = 6;
+}
+
+message UnlinkPersonIdentityRequest {
+  string workspace_id = 1;
+  string person_id = 2;
+  string identity_id = 3;
+  optional string source = 4;
+}
+
+message MergePersonsRequest {
+  string workspace_id = 1;
+  string source_person_id = 2;
+  string target_person_id = 3;
+}
+
+message PersonMutationResponse {
+  optional string edge_id = 1;
+  repeated string removed_edge_ids = 2;
+  optional string target_person_id = 3;
+  optional string retired_person_id = 4;
+  repeated string migrated_identity_ids = 5;
+  repeated string deduplicated_identity_ids = 6;
+  repeated string migrated_authored_work_ids = 7;
+  repeated string merged_aliases = 8;
+}
+
+message SetTagAliasRequest {
+  string workspace_id = 1;
+  string alias_tag_id = 2;
+  string canonical_tag_id = 3;
+  string source = 4;
+  bool confirmed = 5;
+  optional double confidence = 6;
+}
+
+message RemoveTagAliasRequest {
+  string workspace_id = 1;
+  string alias_tag_id = 2;
+  optional string canonical_tag_id = 3;
+  optional string source = 4;
+}
+
+message SetTagParentRequest {
+  string workspace_id = 1;
+  string child_tag_id = 2;
+  string parent_tag_id = 3;
+  string source = 4;
+  bool confirmed = 5;
+  optional double confidence = 6;
+}
+
+message RemoveTagParentRequest {
+  string workspace_id = 1;
+  string child_tag_id = 2;
+  string parent_tag_id = 3;
+  optional string source = 4;
+}
+
+message TagTaxonomyMutationResponse {
+  optional string edge_id = 1;
+  repeated string removed_edge_ids = 2;
+}
+
+message ListTagTaxonomyConflictsRequest {
+  string workspace_id = 1;
+}
+
+enum TagTaxonomyConflictKind {
+  TAG_TAXONOMY_CONFLICT_KIND_UNSPECIFIED = 0;
+  TAG_TAXONOMY_CONFLICT_KIND_MULTIPLE_ALIAS_TARGETS = 1;
+  TAG_TAXONOMY_CONFLICT_KIND_CYCLE_BROKEN = 2;
+}
+
+enum TagTaxonomyRelationKind {
+  TAG_TAXONOMY_RELATION_KIND_UNSPECIFIED = 0;
+  TAG_TAXONOMY_RELATION_KIND_ALIAS = 1;
+  TAG_TAXONOMY_RELATION_KIND_PARENT = 2;
+}
+
+message TagTaxonomyConflict {
+  TagTaxonomyConflictKind kind = 1;
+  TagTaxonomyRelationKind relation = 2;
+  optional string alias_tag_id = 3;
+  optional string winning_edge_id = 4;
+  optional string winning_target_tag_id = 5;
+  string dropped_edge_id = 6;
+  optional string dropped_target_tag_id = 7;
+  optional string from_tag_id = 8;
+  optional string to_tag_id = 9;
+}
+
+message ListTagTaxonomyConflictsResponse {
+  repeated TagTaxonomyConflict conflicts = 1;
+  uint64 resolved_alias_count = 2;
+  uint64 resolved_parent_node_count = 3;
 }

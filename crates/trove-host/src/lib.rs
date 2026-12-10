@@ -262,6 +262,7 @@ impl TroveHost {
                     None,
                     scratch_admission,
                 );
+                management.set_enrichment_data_root(files.root().to_owned());
                 execution_placement::ExecutionPlacement::new(
                     management.clone(),
                     files.owner(),

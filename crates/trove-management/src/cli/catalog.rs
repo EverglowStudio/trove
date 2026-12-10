@@ -1,5 +1,6 @@
 use super::{Failure, connection::Connection, output, stdin_bytes, stdin_json};
 use clap::{Args, Subcommand};
+use connectrpc::{client::ClientTransport, http_body::Body};
 use std::path::{Path, PathBuf};
 use trove_core::library::{
     ItemMutation, ItemQuery, ItemRef, Library,
@@ -8,11 +9,13 @@ use trove_core::library::{
 };
 use trove_management::{
     api::{CatalogRelationsRequest, Empty, ManagementServiceClient},
-    provider_views_from_plugins,
+    provider_views_from_plugins, rpc,
 };
 use weft_core::client::Client;
 use weft_core::transport::Transport;
 
+#[path = "catalog/management.rs"]
+mod management;
 #[path = "catalog/search.rs"]
 mod search;
 
@@ -20,7 +23,11 @@ mod search;
 pub(super) struct CatalogArgs {
     #[arg(long, global = true, help = "库的 workspace ID")]
     workspace: Option<String>,
-    #[arg(long, help = "可选 management.sock 路径，用于发现已注册插件的视图定义")]
+    #[arg(
+        long,
+        global = true,
+        help = "可选 management.sock 路径，用于发现已注册插件的视图定义或管理型 Catalog RPC"
+    )]
     management_socket: Option<PathBuf>,
     #[command(subcommand)]
     command: CatalogCommand,
@@ -135,6 +142,62 @@ enum CatalogCommand {
         #[arg(long)]
         command_id: String,
     },
+    #[command(about = "将未定型来源作品受控晋升至规范 Provider 身份（支持 --dry-run）")]
+    Promote {
+        work_id: String,
+        #[arg(long)]
+        provider: String,
+        #[arg(long = "external-id")]
+        external_id: String,
+        #[arg(long = "artifact-map", value_name = "JSON")]
+        artifact_map: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long = "patch-json", value_name = "FILE")]
+        patch_json: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    #[command(about = "按子键修补 trove:ext（支持单作品与 --json 批量 JSONL/stdin）")]
+    PatchExt {
+        item_id: Option<String>,
+        #[arg(long = "set", value_name = "KEY=VALUE")]
+        set: Vec<String>,
+        #[arg(long = "unset", value_name = "KEY")]
+        unset: Vec<String>,
+        #[arg(long = "json", visible_alias = "from-json", value_name = "FILE|-")]
+        json: Option<PathBuf>,
+        #[arg(long = "expected-version", value_name = "JSON")]
+        expected_version: Option<String>,
+        #[arg(long = "lock-fields")]
+        lock_fields: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    #[command(about = "应用结构化元数据补全补丁（支持单作品与 --from-json 批量 JSONL/stdin）")]
+    ApplyEnrichment {
+        work_id: Option<String>,
+        #[arg(long = "from-json", value_name = "FILE|-")]
+        from_json: PathBuf,
+        #[arg(long = "body-file", value_name = "FILE")]
+        body_file: Option<PathBuf>,
+        #[arg(long = "lock-fields")]
+        lock_fields: bool,
+        #[arg(long = "force-locked")]
+        force_locked: bool,
+        #[arg(long = "expected-version", value_name = "JSON")]
+        expected_version: Option<String>,
+        #[arg(long = "expected-body-version", value_name = "JSON")]
+        expected_body_version: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    #[command(subcommand, about = "管理跨站人物身份关联与合并")]
+    Person(management::PersonCommand),
+    #[command(subcommand, about = "管理标签同义词、层级关系与多副本冲突诊断")]
+    Tag(management::TagCommand),
 }
 
 #[derive(serde::Deserialize)]
@@ -156,6 +219,17 @@ impl CatalogArgs {
         matches!(self.command, CatalogCommand::Search(_))
     }
 
+    pub(super) fn uses_management_rpc(&self) -> bool {
+        matches!(
+            self.command,
+            CatalogCommand::Promote { .. }
+                | CatalogCommand::PatchExt { .. }
+                | CatalogCommand::ApplyEnrichment { .. }
+                | CatalogCommand::Person(_)
+                | CatalogCommand::Tag(_)
+        )
+    }
+
     pub(super) fn remote_readable(&self) -> bool {
         match self.command {
             CatalogCommand::Views
@@ -170,7 +244,12 @@ impl CatalogArgs {
             | CatalogCommand::Works { .. }
             | CatalogCommand::Query { .. }
             | CatalogCommand::Issues { .. }
-            | CatalogCommand::Stats { .. } => true,
+            | CatalogCommand::Stats { .. }
+            | CatalogCommand::Promote { .. }
+            | CatalogCommand::PatchExt { .. }
+            | CatalogCommand::ApplyEnrichment { .. }
+            | CatalogCommand::Person(_)
+            | CatalogCommand::Tag(_) => true,
             CatalogCommand::Init
             | CatalogCommand::ViewSave { .. }
             | CatalogCommand::Create { .. }
@@ -228,8 +307,35 @@ pub(super) async fn run(
     args: CatalogArgs,
     default: Option<String>,
 ) -> Result<(), Failure> {
+    let uses_management = args.uses_management_rpc();
     let library_only = args.is_search();
     let workspace = super::workspace(args.workspace, default)?;
+    if uses_management {
+        if let Some(socket) = args
+            .management_socket
+            .as_deref()
+            .or(connection.socket.as_deref())
+        {
+            let target = if args.management_socket.is_none()
+                && socket.file_name() == Some(std::ffi::OsStr::new("platform.sock"))
+            {
+                let sibling = socket.with_file_name("management.sock");
+                if sibling.exists() {
+                    sibling
+                } else {
+                    socket.to_path_buf()
+                }
+            } else {
+                socket.to_path_buf()
+            };
+            let client = rpc::connect(&target).await?;
+            return execute_management(&client, &workspace, args.command).await;
+        }
+        let (library_client, management_client) = connection.remote_clients()?;
+        let result = execute_management(&management_client, &workspace, args.command).await;
+        library_client.close().await;
+        return result;
+    }
     let (client, management) = if let Some(socket) = &connection.socket {
         (local_client(socket)?, None)
     } else if library_only {
@@ -430,6 +536,96 @@ async fn execute(
                 )
                 .await?,
         ),
+        CatalogCommand::Promote { .. }
+        | CatalogCommand::PatchExt { .. }
+        | CatalogCommand::ApplyEnrichment { .. }
+        | CatalogCommand::Person(_)
+        | CatalogCommand::Tag(_) => unreachable!("management catalog commands routed separately"),
+    }
+}
+
+async fn execute_management<T>(
+    client: &ManagementServiceClient<T>,
+    workspace_id: &str,
+    command: CatalogCommand,
+) -> Result<(), Failure>
+where
+    T: ClientTransport<ResponseBody: Body<Error: std::fmt::Display> + Unpin>,
+{
+    match command {
+        CatalogCommand::Promote {
+            work_id,
+            provider,
+            external_id,
+            artifact_map,
+            account,
+            title,
+            patch_json,
+            dry_run,
+        } => {
+            management::run_promote(
+                client,
+                workspace_id,
+                work_id,
+                provider,
+                external_id,
+                artifact_map,
+                account,
+                title,
+                patch_json,
+                dry_run,
+            )
+            .await
+        }
+        CatalogCommand::PatchExt {
+            item_id,
+            set,
+            unset,
+            json,
+            expected_version,
+            lock_fields,
+            dry_run,
+        } => {
+            management::run_patch_ext(
+                client,
+                workspace_id,
+                item_id,
+                set,
+                unset,
+                json,
+                expected_version,
+                lock_fields,
+                dry_run,
+            )
+            .await
+        }
+        CatalogCommand::ApplyEnrichment {
+            work_id,
+            from_json,
+            body_file,
+            lock_fields,
+            force_locked,
+            expected_version,
+            expected_body_version,
+            dry_run,
+        } => {
+            management::run_apply_enrichment(
+                client,
+                workspace_id,
+                work_id,
+                from_json,
+                body_file,
+                lock_fields,
+                force_locked,
+                expected_version,
+                expected_body_version,
+                dry_run,
+            )
+            .await
+        }
+        CatalogCommand::Person(cmd) => management::run_person(client, workspace_id, cmd).await,
+        CatalogCommand::Tag(cmd) => management::run_tag(client, workspace_id, cmd).await,
+        _ => unreachable!("non-management catalog command"),
     }
 }
 

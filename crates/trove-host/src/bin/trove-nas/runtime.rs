@@ -332,7 +332,7 @@ impl Services {
             Some(scratch_location),
             trove_management::scratch::resolve_db_volume_shared_path(),
         );
-        self.management = Some(Management::new_with_admissions(
+        let management = Management::new_with_admissions(
             store,
             platform.clone(),
             self.ingest.as_ref().expect("opened ingest").clone(),
@@ -341,7 +341,10 @@ impl Services {
             logging.clone(),
             Some(admission),
             Some(scratch_admission),
-        ));
+        );
+        management.set_enrichment_data_root(layout.root.clone());
+        management.set_promotion_policy(config.promotion_policy()?);
+        self.management = Some(management);
         if let Some(manifest) = manifest {
             manifest
                 .restore(self.management.as_ref().expect("opened management"))
