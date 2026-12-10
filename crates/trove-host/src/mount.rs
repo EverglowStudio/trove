@@ -198,6 +198,7 @@ impl Lifetime {
         files: Arc<FileHost>,
         management: Arc<trove_management::Management>,
         derived_activity: Arc<crate::search_warmup::DerivedActivity>,
+        startup_views: watch::Receiver<bool>,
         config: Config,
         initialize: bool,
     ) -> Self {
@@ -207,6 +208,7 @@ impl Lifetime {
                 &files,
                 management,
                 derived_activity,
+                startup_views,
                 config,
                 initialize,
                 signals,
@@ -289,7 +291,44 @@ struct AttachedMount {
     mount_id: Option<String>,
 }
 
+/// Guard that holds off background `rule_switch::maintain` initial
+/// reconciliation while CLI startup view publication (`views::publish`) runs,
+/// waking `rule_switch::maintain` immediately on drop.
+pub struct ViewPublicationWindow {
+    startup_views: watch::Sender<bool>,
+    notify_mount: Option<Arc<TroveHost>>,
+}
+
+impl Drop for ViewPublicationWindow {
+    fn drop(&mut self) {
+        let _ = self.startup_views.send(false);
+        if let Some(host) = &self.notify_mount {
+            host.notify_view_rule_change();
+        }
+    }
+}
+
 impl TroveHost {
+    /// Hold off background rule reconciliation until startup saved-view
+    /// publication completes, then wake rule reconciliation on drop.
+    pub fn begin_view_publication_window(self: &Arc<Self>) -> ViewPublicationWindow {
+        let _ = self.startup_views.send(true);
+        ViewPublicationWindow {
+            startup_views: self.startup_views.clone(),
+            notify_mount: Some(self.clone()),
+        }
+    }
+
+    /// Wake background rule reconciliation on the attached mount without
+    /// blocking the caller.
+    pub fn notify_view_rule_change(&self) {
+        if let Ok(attached) = self.attached_mount_context()
+            && let Some(namespace) = attached.namespace
+        {
+            namespace.notify_rule_change();
+        }
+    }
+
     /// Publish one saved derived boundary through the attached shared host.
     /// Expected stamps and retained-input lifetime are checked by that host.
     pub async fn publish_view(
@@ -350,17 +389,11 @@ impl TroveHost {
     /// other boundary or active compilation.
     pub async fn cleanup_orphan_view_preparations(&self, boundary_id: &str) -> Result<usize> {
         let attached = self.attached_mount_context()?;
-        let mount_id = attached
-            .mount_id
-            .ok_or(Error::Invalid("mount identifier is unavailable"))?;
-        derived::rule_switch::cleanup_orphan_preparing_for_boundary(
-            &self.files,
-            &mount_id,
-            boundary_id,
-            None,
-            attached.namespace.as_deref(),
-        )
-        .await
+        attached
+            .host
+            .cleanup_orphan_derived_preparations(boundary_id.to_owned(), None)
+            .await
+            .map_err(Error::from)
     }
 
     /// Observe failed derived candidates while the last published generation
@@ -421,6 +454,7 @@ impl TroveHost {
                 self.files.clone(),
                 self.management(),
                 self.derived_activity.clone(),
+                self.startup_views.subscribe(),
                 config,
                 initialize,
             );
@@ -461,6 +495,7 @@ async fn run<M, U, R>(
     files: &FileHost,
     management: Arc<trove_management::Management>,
     derived_activity: Arc<crate::search_warmup::DerivedActivity>,
+    startup_views: watch::Receiver<bool>,
     config: Config,
     initialize: bool,
     signals: Signals,
@@ -576,6 +611,7 @@ where
                 mounted,
                 &namespace,
                 &config.mount_id,
+                startup_views,
                 stop.clone(),
             );
             tokio::pin!(private_directory);
@@ -587,8 +623,9 @@ where
                     // A rejected candidate leaves the published generation open;
                     // emit full structured diagnostics and reclaim orphaned
                     // `phase='preparing'` rows.
-                    let _ = report_and_cleanup_derived_failure(
+                    let _ = report_and_cleanup_derived_failure_inner(
                         files,
+                        Some(mounted),
                         &config.mount_id,
                         &namespace,
                         &error,
@@ -687,8 +724,19 @@ fn retain_failure(failure: &watch::Sender<Option<Error>>, result: &Result<()>) {
 /// the `weft_file_host::Error` payload) and reclaim orphaned `phase='preparing'`
 /// rows strictly scoped to the specific failed boundary without ever touching
 /// another boundary's live preparation.
+#[cfg(test)]
 pub(crate) async fn report_and_cleanup_derived_failure(
     files: &FileHost,
+    mount_id: &str,
+    namespace: &derived::Namespace,
+    error: &weft_file_host::Error,
+) -> usize {
+    report_and_cleanup_derived_failure_inner(files, None, mount_id, namespace, error).await
+}
+
+async fn report_and_cleanup_derived_failure_inner(
+    files: &FileHost,
+    mounted: Option<&MountHost>,
     mount_id: &str,
     namespace: &derived::Namespace,
     error: &weft_file_host::Error,
@@ -772,15 +820,25 @@ pub(crate) async fn report_and_cleanup_derived_failure(
         let Some(failed_boundary_id) = boundary_id else {
             continue;
         };
-        match derived::rule_switch::cleanup_orphan_preparing_for_boundary(
-            files,
-            mount_id,
-            &failed_boundary_id,
-            expected_preparing_gen.as_deref(),
-            Some(namespace),
-        )
-        .await
-        {
+        let cleanup_result = if let Some(mounted) = mounted {
+            mounted
+                .cleanup_orphan_derived_preparations(
+                    failed_boundary_id.clone(),
+                    expected_preparing_gen,
+                )
+                .await
+                .map_err(Error::from)
+        } else {
+            derived::rule_switch::cleanup_orphan_preparing_for_boundary(
+                files,
+                mount_id,
+                &failed_boundary_id,
+                expected_preparing_gen.as_deref(),
+                Some(namespace),
+            )
+            .await
+        };
+        match cleanup_result {
             Ok(cleaned) => total_cleaned += cleaned,
             Err(cleanup_error) => {
                 tracing::warn!(

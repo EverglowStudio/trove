@@ -1431,3 +1431,362 @@ async fn exercise_restart_drops_removed_runtime_provider() {
     live_mount.close().await.unwrap();
     live_host.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preset_tree_upgrade_migrates_old_native_generation_with_branch_cow_and_orphan_cleanup() {
+    Box::pin(exercise_preset_tree_upgrade_migration()).await;
+}
+
+async fn exercise_preset_tree_upgrade_migration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = crate::TroveHost::initialize(mount_tests::library(&tmp.path().join("library")))
+        .await
+        .unwrap();
+    let config = mount_tests::config(&host, tmp.path().join("unused")).await;
+    let owner = host.files().owner();
+    let library = Library::local(owner.clone(), &config.workspace_id);
+    library.catalog().initialize().await.unwrap();
+    library.saved_views().initialize().await.unwrap();
+
+    for (provider, creator, work, filename) in [
+        ("alpha", "Creator Alpha", "Alpha Video", "alpha.mp4"),
+        ("beta", "Creator Beta", "Beta Work", "beta.mp4"),
+    ] {
+        let input = tmp.path().join(filename);
+        std::fs::write(&input, PAYLOAD).unwrap();
+        let manifest = owner.files().unwrap().import_file(&input).await.unwrap();
+        let file_meta = ItemFile {
+            hash: manifest.hash,
+            size: manifest.size,
+            media_type: "video/mp4".into(),
+        };
+        let file_id = library
+            .apply(
+                id(),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: "file".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![],
+                    title: filename.into(),
+                    properties: Default::default(),
+                    file: Some(file_meta.clone()),
+                }],
+            )
+            .await
+            .unwrap()
+            .created_items["file"]
+            .clone();
+        let payload = serde_json::json!({
+            "author": {
+                "external_id": { "namespace": provider, "value": format!("creator-{provider}") },
+                "title": creator,
+                "role": "creator"
+            },
+            "work": {
+                "external_id": { "namespace": provider, "value": format!("work-{provider}") },
+                "title": work
+            },
+            "media": {
+                "external_id": { "namespace": provider, "value": format!("media-{provider}") },
+                "name": filename,
+                "kind": "video"
+            }
+        });
+        let facts = PublicationMetadata::parse(&serde_json::to_vec(&payload).unwrap()).unwrap();
+        library
+            .catalog()
+            .project_metadata(
+                provider,
+                PublishedFile {
+                    item_id: &file_id,
+                    file: Some(&file_meta),
+                    first_published_at_ms: Some(JULY_01),
+                    ..Default::default()
+                },
+                &facts,
+            )
+            .await
+            .unwrap();
+    }
+
+    let make_spec = |prov_id: &str, label: &str, layout: NativeViewLayout| ProviderViewSpec {
+        id: prov_id.into(),
+        label: label.into(),
+        short_code: Some(prov_id[..2].into()),
+        layout,
+        creator_role: None,
+        group_as_work_in_date_type: false,
+        date_keep_videos_flat: false,
+        date_source_label: None,
+        date_creator_split_at: None,
+    };
+    let runtime_v1 = vec![
+        make_spec("alpha", "Alpha", NativeViewLayout::CreatorMediaHybrid),
+        make_spec("beta", "Beta", NativeViewLayout::CreatorWorks),
+    ];
+    let runtime_v2 = vec![
+        make_spec("alpha", "Alpha", NativeViewLayout::CreatorMediaHybrid),
+        make_spec("beta", "Beta", NativeViewLayout::CreatorWorks),
+        make_spec("gamma", "Gamma", NativeViewLayout::FlatWorks),
+    ];
+
+    let saved = library.saved_views();
+    let registry = presets::registry().unwrap();
+    let native_def = presets::native();
+    let native_view_id = saved
+        .create(
+            id(),
+            None,
+            native_def.clone(),
+            registry.compile(&native_def.query).unwrap(),
+            true,
+        )
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+    let native_plan_v1 = saved
+        .open_with_runtime_providers(native_view_id.clone(), &runtime_v1)
+        .await
+        .unwrap();
+
+    // Simulate a persisted `native` plan compiled by an older binary where
+    // `alpha`'s compiled `Branch` differed (e.g. pre-upgrade `CreatorMediaHybrid`
+    // tree) while its `generation.plan` and `DerivedPlan.digest` carry the REAL
+    // pre-upgrade legacy `"preset"` hashes (without `definition.tree`), with
+    // UNCHANGED `runtime_v1` providers (`[alpha, beta]`).
+    let mut legacy_plan = native_plan_v1.clone();
+    if let trove_core::library::views::Operation::Branch { branches, .. } =
+        &mut legacy_plan.definition.tree.operation
+        && let Some(registered) = branches.iter_mut().find(|b| b.id == "registered")
+        && let trove_core::library::views::Operation::Branch {
+            branches: providers,
+            ..
+        } = &mut registered.next.operation
+        && let Some(alpha_branch) = providers.iter_mut().find(|b| b.id == "alpha")
+    {
+        alpha_branch.label = "AlphaLegacyTree".into();
+    }
+    let legacy_def_bytes = serde_json::to_vec(&(
+        "preset",
+        trove_core::library::views::saved::SavedPresetKind::Native,
+        &legacy_plan.definition.identity,
+        &legacy_plan.definition.query,
+        &legacy_plan.definition.unit,
+        &legacy_plan.definition.dates,
+        &legacy_plan.definition.minimum_date,
+        &legacy_plan.definition.order,
+        &legacy_plan.matching,
+    ))
+    .unwrap();
+    let legacy_components: Vec<(String, Vec<u8>)> = {
+        let mut sorted = legacy_plan.definition.providers.clone();
+        sorted.sort_by(|a, b| a.id.cmp(&b.id));
+        sorted
+            .iter()
+            .map(|spec| (format!("provider:{}", spec.id), serde_json::to_vec(spec).unwrap()))
+            .collect()
+    };
+    let legacy_comp_refs: Vec<(&str, &[u8])> = legacy_components
+        .iter()
+        .map(|(id, bytes)| (id.as_str(), bytes.as_slice()))
+        .collect();
+    let renderer_ver = trove_core::library::views::renderer_version_tag();
+    let legacy_root_key = encode(&legacy_plan.root, MAX_DERIVED_KEY_BYTES).unwrap();
+    legacy_plan.generation.plan = compute_derived_plan_digest(
+        1,
+        &DerivedDirectory {
+            key: b"trove:plan".to_vec(),
+        },
+        &legacy_def_bytes,
+        &renderer_ver,
+        &legacy_comp_refs,
+    )
+    .unwrap();
+    let legacy_digest = compute_derived_plan_digest(
+        FORMAT,
+        &DerivedDirectory {
+            key: legacy_root_key.clone(),
+        },
+        &legacy_def_bytes,
+        &renderer_ver,
+        &legacy_comp_refs,
+    )
+    .unwrap();
+    let legacy_encoded_plan = DerivedPlan {
+        format: FORMAT,
+        bytes: encode(&legacy_plan, MAX_DERIVED_PLAN_BYTES).unwrap(),
+        digest: legacy_digest,
+        root: DerivedDirectory {
+            key: legacy_root_key.clone(),
+        },
+    };
+    let new_encoded_v1 = saved_plan(&native_plan_v1, &native_plan_v1.root).unwrap();
+    assert_ne!(
+        legacy_encoded_plan.digest, new_encoded_v1.digest,
+        "built-in preset tree upgrade must produce a distinct DerivedPlan::digest even with unchanged providers"
+    );
+    assert!(
+        decode_plan(&legacy_encoded_plan).is_err(),
+        "pre-upgrade preset tree must fail strict decode_plan"
+    );
+    let (migrated_decoded, migrated_root, migrated_kind) =
+        decode_stored_plan_for_migration(&legacy_encoded_plan).unwrap();
+    assert_eq!(migrated_root, legacy_plan.root);
+    assert_eq!(
+        migrated_kind,
+        trove_core::library::views::saved::SavedPresetKind::Native
+    );
+
+    // Tampered digest must be rejected by migration fallback and live_directories.
+    let mut tampered_legacy = legacy_encoded_plan.clone();
+    tampered_legacy.digest = "a".repeat(64);
+    assert!(decode_stored_plan_for_migration(&tampered_legacy).is_err());
+
+    // `can_defer_startup_rule_switch` defers preset-tree/provider switches, but
+    // refuses to defer when user overrides (e.g. `minimum_date`) changed.
+    assert!(rule_switch::can_defer_startup_rule_switch(
+        &legacy_encoded_plan,
+        &native_plan_v1
+    ));
+    let mut override_changed_plan = native_plan_v1.clone();
+    override_changed_plan.definition.identity.version += 1;
+    assert!(!rule_switch::can_defer_startup_rule_switch(
+        &legacy_encoded_plan,
+        &override_changed_plan
+    ));
+
+    // Even with identical ProviderViewSpecs, branch diff detects `alpha` changed
+    // and leaves untouched `beta` eligible for CoW reuse!
+    let reuse_same_specs = rule_switch::native_rule_switch_reuse(
+        &migrated_decoded,
+        &native_plan_v1,
+        &native_plan_v1.root,
+        &legacy_encoded_plan.root.key,
+    )
+    .unwrap()
+    .expect("branch tree upgrade must produce CoW reuse sets");
+    let has_provider = |set: &BTreeSet<Vec<u8>>, name: &str| {
+        set.iter()
+            .any(|raw| std::str::from_utf8(raw).is_ok_and(|s| s.contains(name)))
+    };
+    assert!(has_provider(&reuse_same_specs.dirty_subtrees, "alpha"));
+    assert!(!has_provider(&reuse_same_specs.dirty_subtrees, "beta"));
+
+    // Install current v1 generation, then patch its persisted `plan` column in
+    // SQLite to the legacy pre-upgrade plan AND seed an orphaned `preparing` row!
+    let namespace = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
+    assert!(namespace.live_directories(&legacy_encoded_plan));
+    assert!(!namespace.live_directories(&tampered_legacy));
+    let mut options = config.options();
+    options.derived_namespace = Some(namespace.clone());
+    let mount = host.files().initialize_mount(options).await.unwrap();
+    let catalog = CatalogStore::open(&host.files().platform())
+        .await
+        .unwrap()
+        .with_derived_namespace(Some(namespace.clone()));
+    let mount_id = &config.mount_id;
+    let native_boundary_id = id();
+    let initial_req = DerivedMount {
+        boundary_id: native_boundary_id.clone(),
+        parent: OccurrenceId::ROOT,
+        name: "native".into(),
+        plan: new_encoded_v1.clone(),
+    };
+    let _ = generation::install_generation(
+        &catalog,
+        mount.prepare_derived(initial_req).await.unwrap(),
+        None,
+    )
+    .await;
+
+    // Persist the pre-upgrade plan JSON onto the current row (exact on-disk state
+    // after upgrading the binary without changing any runtime plugin manifests).
+    let legacy_plan_json = serde_json::to_string(&legacy_encoded_plan).unwrap();
+    {
+        use weft_storage::sea_orm::{ConnectionTrait, Statement};
+        let db = host.files().platform().connection().clone();
+        db.execute_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "UPDATE weft_mount_derived SET plan = ? WHERE mount_id = ? AND boundary_id = ? AND phase = 'current'",
+            vec![
+                legacy_plan_json.into(),
+                mount_id.clone().into(),
+                native_boundary_id.clone().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+    }
+
+    // Seed an orphaned `preparing` row alongside the live `current` row.
+    let orphan_req = DerivedMount {
+        boundary_id: native_boundary_id.clone(),
+        parent: OccurrenceId::ROOT,
+        name: "native".into(),
+        plan: new_encoded_v1.clone(),
+    };
+    let orphan = catalog
+        .begin_derived_using(mount_id, &orphan_req, None)
+        .await
+        .unwrap();
+    assert_eq!(orphan.phase, DerivedPhase::Preparing);
+
+    // Reconcile with UNCHANGED `runtime_v1` providers!
+    let crdt_before = ItemReadVersion::from(&library.state().await.unwrap());
+    let mat_before = namespace.materialization_count();
+    let switched = rule_switch::reconcile_mounted_rules_with_providers(
+        &host.files(),
+        &mount,
+        &namespace,
+        mount_id,
+        &runtime_v1,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let mat_after = namespace.materialization_count();
+    assert_eq!(
+        switched, 1,
+        "legacy native preset must hot-switch cleanly even with unchanged runtime providers"
+    );
+    assert_eq!(
+        crdt_before,
+        ItemReadVersion::from(&library.state().await.unwrap()),
+        "preset migration must perform zero CRDT writes"
+    );
+    // Root + Alpha + Alpha/Creator Alpha — untouched Beta MUST NOT rematerialize!
+    let rematerialized = mat_after - mat_before;
+    assert!(
+        rematerialized <= 4,
+        "expected CoW reuse of untouched Beta branch (<= 4 dir materializations), got {rematerialized}"
+    );
+
+    let rows = catalog.derived_generations(mount_id).await.unwrap();
+    assert!(
+        !rows.iter().any(|row| row.phase == DerivedPhase::Preparing),
+        "orphaned preparing row must be reclaimed"
+    );
+    let upgraded = catalog
+        .current_derived_generation(mount_id, &native_boundary_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let upgraded_plan = decode_plan(&upgraded.binding.plan)
+        .expect("upgraded native generation must pass strict decode_plan");
+    assert_eq!(upgraded.binding.plan.digest, new_encoded_v1.digest);
+    assert_eq!(
+        upgraded_plan
+            .definition
+            .providers
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha", "beta"]
+    );
+    let _ = runtime_v2;
+
+    mount.close().await.unwrap();
+    host.close().await.unwrap();
+}

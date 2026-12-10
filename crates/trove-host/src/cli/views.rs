@@ -372,18 +372,13 @@ pub(super) async fn publish(
                 &selection.item_id,
             ))
             .await?;
-        // Only clean up orphaned `phase='preparing'` rows strictly for this
-        // boundary when it has no active `Current` generation yet.
-        let has_current = generations
-            .iter()
-            .any(|row| row.boundary_id == boundary_id && row.phase == DerivedPhase::Current);
+        // Clean up any orphaned `phase='preparing'` rows strictly scoped to this
+        // boundary (safe even when `Current` exists because `MountHost` holds the
+        // per-boundary lock non-blockingly and skips active compilations).
         let has_preparing = generations
             .iter()
             .any(|row| row.boundary_id == boundary_id && row.phase == DerivedPhase::Preparing);
-        if !has_current
-            && has_preparing
-            && host.cleanup_orphan_view_preparations(&boundary_id).await? > 0
-        {
+        if has_preparing && host.cleanup_orphan_view_preparations(&boundary_id).await? > 0 {
             generations = catalog
                 .derived_generations(mount_id)
                 .await
@@ -395,6 +390,12 @@ pub(super) async fn publish(
             name: selection.name.clone(),
             plan: encoded.clone(),
         };
+        let can_defer = generations
+            .iter()
+            .find(|row| row.boundary_id == boundary_id && row.phase == DerivedPhase::Current)
+            .is_some_and(|current| {
+                derived::can_defer_startup_rule_switch(&current.binding.plan, &plan)
+            });
         let action_label = match classify_boundary(
             &generations,
             &boundary_id,
@@ -412,6 +413,14 @@ pub(super) async fn publish(
                     .map_err(weft_file_host::Error::from)?
                 {
                     "keep_current"
+                } else if can_defer {
+                    // Preset views (`native`, `date-type`) whose user overrides
+                    // and matching query are unchanged already have a live,
+                    // readable `Current` generation on disk; let background
+                    // `rule_switch::maintain` hot-swap them asynchronously with
+                    // CoW subtree reuse so mount startup never blocks or races.
+                    host.notify_view_rule_change();
+                    "defer_rule_switch"
                 } else {
                     let existing = catalog
                         .applied_lookup(mount_id, parent, &selection.name)

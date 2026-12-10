@@ -156,6 +156,35 @@ impl Namespace {
         })
     }
 
+    pub(super) async fn native_data_dirty_sets(
+        &self,
+        new_plan: &ViewPlan,
+        root: &DirectoryKey,
+        target: &DerivedInputVersion,
+        from: ItemReadVersion,
+    ) -> CatalogResult<Option<(BTreeSet<Vec<u8>>, BTreeSet<Vec<u8>>)>> {
+        if !new_plan.has_partitioned_native(root) {
+            return Ok(None);
+        }
+        let footprint = Arc::new(ViewFootprint::of(new_plan, root).map_err(catalog_error)?);
+        let Some((dirs, subtrees, _)) =
+            Box::pin(self.partitioned_changes(new_plan, root, footprint, target, None, from))
+                .await?
+        else {
+            return Ok(None);
+        };
+        let mut dirty_dirs = dirs
+            .into_iter()
+            .map(|key| encode(&key, MAX_DERIVED_KEY_BYTES))
+            .collect::<CatalogResult<BTreeSet<_>>>()?;
+        let dirty_subtrees = subtrees
+            .into_iter()
+            .map(|key| encode(&key, MAX_DERIVED_KEY_BYTES))
+            .collect::<CatalogResult<BTreeSet<_>>>()?;
+        dirty_dirs.extend(dirty_subtrees.iter().cloned());
+        Ok(Some((dirty_dirs, dirty_subtrees)))
+    }
+
     async fn read_refresh<T, F>(
         &self,
         snapshot: Option<&ItemReadSnapshot>,

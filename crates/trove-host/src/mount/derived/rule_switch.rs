@@ -14,14 +14,22 @@ use tokio_util::sync::CancellationToken;
 use trove_core::library::{
     ItemScalar,
     views::{
-        GroupBinding, GroupValue, Operation, ProviderViewSpec, SavedView, read::ViewReadState,
+        GroupBinding, GroupValue, Operation, ProviderViewSpec, SavedView,
+        presets::{self, NATIVE_VIEW},
+        read::ViewReadState,
+        saved::SavedPresetKind,
     },
 };
-use weft_file_host::{FileHost, mount::MountHost};
+use weft_file_host::{
+    FileHost,
+    mount::{DerivedRuleSwitchReuse, MountHost},
+};
 use weft_mount_catalog::{
     CatalogError, CatalogResult, CatalogStore, DerivedGeneration, DerivedMount, DerivedPhase,
-    DerivedReuse, GenerationRootRef, OccurrenceId,
+    OccurrenceId,
 };
+#[cfg(test)]
+use weft_mount_catalog::{DerivedReuse, GenerationRootRef};
 use weft_storage::items::ItemReadVersion;
 
 const MAX_RULE_SWITCH_RETRIES: usize = 3;
@@ -49,25 +57,69 @@ pub fn overlay_runtime_providers(
     merged.into_values().collect()
 }
 
+/// Decide whether a startup `BoundaryAction::HotSwap` on a saved preset view
+/// can be safely deferred to background `rule_switch::maintain` (which keeps
+/// the live `Current` generation readable and uses CoW reuse).
+///
+/// Only returns `true` when the active `Current` generation decodes as a
+/// preset (current or cryptographically verified legacy preset) whose user
+/// overrides (`identity`, `query`, `unit`, `dates`, `minimum_date`, `order`)
+/// and compiled `matching` query are identical to the newly opened `plan`.
+/// Any CRDT user-override or matching edit stays on the synchronous hot-swap
+/// path so edits are never stranded.
+pub fn can_defer_startup_rule_switch(
+    current_encoded: &DerivedPlan,
+    opened_plan: &ViewPlan,
+) -> bool {
+    let opened_saved = SavedView {
+        item_id: String::new(),
+        definition: opened_plan.definition.clone(),
+        matching: opened_plan.matching.clone(),
+        enabled: true,
+    };
+    let Some(opened_kind) = opened_saved.preset_kind() else {
+        return false;
+    };
+    let (old_plan, old_kind) = match decode_plan(current_encoded) {
+        Ok(plan) => {
+            let saved = SavedView {
+                item_id: String::new(),
+                definition: plan.definition.clone(),
+                matching: plan.matching.clone(),
+                enabled: true,
+            };
+            let Some(kind) = saved.preset_kind() else {
+                return false;
+            };
+            (plan, kind)
+        }
+        Err(_) => match decode_stored_plan_for_migration(current_encoded) {
+            Ok((plan, _, kind)) => (plan, kind),
+            Err(_) => return false,
+        },
+    };
+    old_kind == opened_kind
+        && old_plan.definition.identity == opened_plan.definition.identity
+        && old_plan.definition.query == opened_plan.definition.query
+        && old_plan.definition.unit == opened_plan.definition.unit
+        && old_plan.definition.dates == opened_plan.definition.dates
+        && old_plan.definition.minimum_date == opened_plan.definition.minimum_date
+        && old_plan.definition.order == opened_plan.definition.order
+        && old_plan.matching == opened_plan.matching
+}
+
 /// Resolve the authoritative CRDT base `ProviderViewSpec` list for a mounted
 /// preset view by reading its matching `SavedView` from CRDT storage.
 ///
-/// Returns `Ok(None)` for inline (non-preset) views so runtime plugin updates
-/// never disturb inline views.
-async fn resolve_preset_base_providers(
+/// When `require_saved_match` is `true` (cross-upgrade migration), returns
+/// `Ok(None)` if no matching CRDT `SavedView` with `preset_kind() == Some(kind)`
+/// exists so a non-preset or orphaned boundary is never overwritten.
+async fn resolve_preset_base_providers_for_kind(
     files: &FileHost,
     old_plan: &ViewPlan,
+    kind: SavedPresetKind,
+    require_saved_match: bool,
 ) -> std::result::Result<Option<Vec<ProviderViewSpec>>, ConnectError> {
-    let as_saved = SavedView {
-        item_id: String::new(),
-        definition: old_plan.definition.clone(),
-        matching: old_plan.matching.clone(),
-        enabled: true,
-    };
-    let Some(kind) = as_saved.preset_kind() else {
-        return Ok(None);
-    };
-
     let library =
         trove_core::library::Library::local(files.owner(), &old_plan.root.library.workspace_id);
     let saved_views = library.saved_views();
@@ -101,7 +153,7 @@ async fn resolve_preset_base_providers(
                     break;
                 }
                 Err(error) if error.code == ErrorCode::NotFound => {
-                    return Ok(Some(Vec::new()));
+                    return Ok((!require_saved_match).then(Vec::new));
                 }
                 Err(error) => return Err(error),
             }
@@ -115,11 +167,45 @@ async fn resolve_preset_base_providers(
         {
             return Ok(Some(matches.remove(0)));
         }
-        return Ok(Some(Vec::new()));
+        return Ok((!require_saved_match).then(Vec::new));
     }
     Err(ConnectError::aborted(
         "saved view listing contended during rule reconciliation",
     ))
+}
+
+fn compile_preset_with_runtime_providers(
+    old_plan: &ViewPlan,
+    kind: SavedPresetKind,
+    providers: &[ProviderViewSpec],
+) -> CatalogResult<ViewPlan> {
+    let mut seen = BTreeSet::new();
+    for spec in providers {
+        spec.validate().map_err(catalog_error)?;
+        if !seen.insert(spec.id.as_str()) {
+            return Err(CatalogError::Invalid);
+        }
+    }
+    let mut canonical = providers.to_vec();
+    canonical.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut definition = match kind {
+        SavedPresetKind::Native => presets::native_with_providers(&canonical),
+        SavedPresetKind::DateType => presets::date_type_with_providers(&canonical),
+    };
+    definition.identity = old_plan.definition.identity.clone();
+    definition.query = old_plan.definition.query.clone();
+    definition.unit = old_plan.definition.unit.clone();
+    definition.dates = old_plan.definition.dates.clone();
+    definition.minimum_date = old_plan.definition.minimum_date.clone();
+    definition.order = old_plan.definition.order.clone();
+    let state = ViewReadState {
+        space: old_plan.root.library.clone(),
+        version: ItemReadVersion {
+            epoch: old_plan.generation.epoch.clone(),
+            change_head: old_plan.generation.change_head,
+        },
+    };
+    ViewPlan::from_compiled(definition, old_plan.matching.clone(), &state).map_err(catalog_error)
 }
 
 /// Rebuild a `ViewPlan` against runtime plugin manifest specs via
@@ -162,10 +248,37 @@ pub(crate) fn native_rule_switch_reuse(
     root: &DirectoryKey,
     encoded_root_key: &[u8],
 ) -> CatalogResult<Option<RuleSwitchReuse>> {
-    if !old_plan.has_partitioned_native(root)
-        || !new_plan.has_partitioned_native(root)
+    if !new_plan.has_partitioned_native(root)
         || *root != old_plan.root
         || *root != new_plan.root
+        || old_plan.definition.identity != new_plan.definition.identity
+        || old_plan.definition.query != new_plan.definition.query
+        || old_plan.definition.unit != new_plan.definition.unit
+        || old_plan.definition.dates != new_plan.definition.dates
+        || old_plan.definition.minimum_date != new_plan.definition.minimum_date
+        || old_plan.definition.order != new_plan.definition.order
+        || old_plan.matching != new_plan.matching
+    {
+        return Ok(None);
+    }
+
+    let Some(old_layout) = native_branch_layout(old_plan) else {
+        return Ok(None);
+    };
+    let Some(new_layout) = native_branch_layout(new_plan) else {
+        return Ok(None);
+    };
+    let expected_old_def = presets::native_with_providers(&old_plan.definition.providers);
+    let Some(expected_old_layout) = native_branch_layout_from_tree(&expected_old_def.tree) else {
+        return Ok(None);
+    };
+    if old_plan.definition.tree.id != new_plan.definition.tree.id
+        || old_layout.reg_node_id != new_layout.reg_node_id
+        || !branch_headers_equal(old_layout.reg_arm, new_layout.reg_arm)
+        || !branch_non_predicate_headers_equal(old_layout.unreg_arm, new_layout.unreg_arm)
+        || old_layout.unreg_arm.predicate != expected_old_layout.unreg_arm.predicate
+        || old_layout.unreg_arm.next != new_layout.unreg_arm.next
+        || old_layout.unreg_next_id != new_layout.unreg_next_id
     {
         return Ok(None);
     }
@@ -182,6 +295,16 @@ pub(crate) fn native_rule_switch_reuse(
         .iter()
         .map(|spec| (spec.id.as_str(), spec))
         .collect();
+    let old_branches: BTreeMap<&str, &trove_core::library::views::Branch> = old_layout
+        .reg_branches
+        .iter()
+        .map(|branch| (branch.id.as_str(), branch))
+        .collect();
+    let new_branches: BTreeMap<&str, &trove_core::library::views::Branch> = new_layout
+        .reg_branches
+        .iter()
+        .map(|branch| (branch.id.as_str(), branch))
+        .collect();
 
     let mut changed_providers = BTreeSet::new();
     for (&id, &spec) in &old_specs {
@@ -194,6 +317,18 @@ pub(crate) fn native_rule_switch_reuse(
             changed_providers.insert(id.to_owned());
         }
     }
+    // Also detect preset tree upgrades (e.g., CreatorMediaHybrid layout refinements)
+    // where a provider's compiled Branch changed even if its ProviderViewSpec did not.
+    for (&id, &branch) in &old_branches {
+        if new_branches.get(id) != Some(&branch) {
+            changed_providers.insert(id.to_owned());
+        }
+    }
+    for (&id, &branch) in &new_branches {
+        if old_branches.get(id) != Some(&branch) {
+            changed_providers.insert(id.to_owned());
+        }
+    }
     if changed_providers.is_empty() {
         return Ok(None);
     }
@@ -202,12 +337,11 @@ pub(crate) fn native_rule_switch_reuse(
     let mut dirty_subtrees = BTreeSet::new();
     dirty_directories.insert(encoded_root_key.to_vec());
 
-    for plan in [old_plan, new_plan] {
-        let Some((reg_node_id, reg_branches, unreg_node_id, unreg_next_id)) =
-            native_branch_layout(plan)
-        else {
-            return Ok(None);
-        };
+    for (plan, layout) in [(old_plan, old_layout), (new_plan, new_layout)] {
+        let reg_node_id = layout.reg_node_id;
+        let reg_branches = layout.reg_branches;
+        let unreg_node_id = layout.unreg_arm.next.id.as_str();
+        let unreg_next_id = layout.unreg_next_id;
         let root_node_id = &plan.definition.tree.id;
         for provider in &changed_providers {
             if let Some(branch) = reg_branches.iter().find(|b| b.id == *provider) {
@@ -265,16 +399,58 @@ pub(crate) fn native_rule_switch_reuse(
     }))
 }
 
-fn native_branch_layout(
-    plan: &ViewPlan,
-) -> Option<(&str, &[trove_core::library::views::Branch], &str, &str)> {
+struct NativeBranchLayout<'a> {
+    reg_arm: &'a trove_core::library::views::Branch,
+    reg_node_id: &'a str,
+    reg_branches: &'a [trove_core::library::views::Branch],
+    unreg_arm: &'a trove_core::library::views::Branch,
+    unreg_next_id: &'a str,
+}
+
+fn branch_headers_equal(
+    a: &trove_core::library::views::Branch,
+    b: &trove_core::library::views::Branch,
+) -> bool {
+    a.id == b.id
+        && a.label == b.label
+        && a.predicate == b.predicate
+        && a.date_sources == b.date_sources
+        && a.independent == b.independent
+        && a.omit_if_empty == b.omit_if_empty
+}
+
+fn branch_non_predicate_headers_equal(
+    a: &trove_core::library::views::Branch,
+    b: &trove_core::library::views::Branch,
+) -> bool {
+    a.id == b.id
+        && a.label == b.label
+        && a.date_sources == b.date_sources
+        && a.independent == b.independent
+        && a.omit_if_empty == b.omit_if_empty
+}
+
+pub(super) fn has_native_branch_layout(plan: &ViewPlan) -> bool {
+    native_branch_layout(plan).is_some()
+}
+
+fn native_branch_layout(plan: &ViewPlan) -> Option<NativeBranchLayout<'_>> {
+    native_branch_layout_from_tree(&plan.definition.tree)
+}
+
+fn native_branch_layout_from_tree(
+    tree: &trove_core::library::views::Node,
+) -> Option<NativeBranchLayout<'_>> {
     let Operation::Branch {
         branches: root_arms,
         directories: false,
-    } = &plan.definition.tree.operation
+    } = &tree.operation
     else {
         return None;
     };
+    if root_arms.len() != 2 {
+        return None;
+    }
     let registered_arm = root_arms.iter().find(|b| b.id == "registered")?;
     let unregistered_arm = root_arms.iter().find(|b| b.id == "unregistered")?;
     let Operation::Branch {
@@ -290,12 +466,13 @@ fn native_branch_layout(
     else {
         return None;
     };
-    Some((
-        registered_arm.next.id.as_str(),
-        provider_branches.as_slice(),
-        unregistered_arm.next.id.as_str(),
-        unknown_next.id.as_str(),
-    ))
+    Some(NativeBranchLayout {
+        reg_arm: registered_arm,
+        reg_node_id: registered_arm.next.id.as_str(),
+        reg_branches: provider_branches.as_slice(),
+        unreg_arm: unregistered_arm,
+        unreg_next_id: unknown_next.id.as_str(),
+    })
 }
 
 /// Clean up orphaned `phase='preparing'` derived generations strictly scoped to
@@ -377,6 +554,7 @@ pub(crate) async fn cleanup_orphan_preparing_for_boundary(
     Ok(cleaned)
 }
 
+#[cfg(test)]
 async fn release_and_prune_preparation(
     files: &FileHost,
     catalog: &CatalogStore,
@@ -401,6 +579,7 @@ async fn release_and_prune_preparation(
 /// Any compilation failure or cancellation immediately releases and prunes the
 /// `phase='preparing'` generation so orphaned preparations never accumulate and
 /// the existing `Current` generation stays untouched.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_rule_switch_candidate(
     catalog: &CatalogStore,
@@ -423,8 +602,16 @@ pub(crate) async fn prepare_rule_switch_candidate(
         return Ok(None);
     }
 
-    let old_plan = decode_plan(&current.binding.plan)?;
-    let root: DirectoryKey = decode(&current.binding.plan.root.key, MAX_DERIVED_KEY_BYTES)?;
+    let (old_plan, root) = match decode_plan(&current.binding.plan) {
+        Ok(plan) => (
+            plan,
+            decode::<DirectoryKey>(&current.binding.plan.root.key, MAX_DERIVED_KEY_BYTES)?,
+        ),
+        Err(_) => {
+            let (plan, root, _) = decode_stored_plan_for_migration(&current.binding.plan)?;
+            (plan, root)
+        }
+    };
     let reuse_sets = native_rule_switch_reuse(&old_plan, new_plan, &root, &desired.plan.root.key)?;
 
     let _use = files
@@ -432,9 +619,13 @@ pub(crate) async fn prepare_rule_switch_candidate(
         .acquire_use()
         .await
         .map_err(|_| CatalogError::Closed)?;
-    let snapshot = namespace
-        .pin(&desired.plan, &current.binding.input.space)
-        .await?;
+    let snapshot = if reuse_sets.is_some() {
+        namespace
+            .pin(&desired.plan, &current.binding.input.space)
+            .await?
+    } else {
+        None
+    };
     let preparing = catalog
         .begin_derived_using(mount_id, desired, snapshot.as_ref())
         .await?;
@@ -592,10 +783,20 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
         .into_iter()
         .filter(|row| row.phase == DerivedPhase::Current && row.binding.plan.format == FORMAT)
         .collect();
-    // Foreground views (`rated`, `date-type`, `native`) hot-switch before heavy background views.
+    // Switch CoW-reusable `native` first, then other Foreground views (`date-type`,
+    // `rated`, `similar-media`), then Background views.
+    let rule_switch_priority = |plan: &DerivedPlan| -> u8 {
+        if plan_view_id(plan).as_deref() == Some(NATIVE_VIEW) {
+            0
+        } else if view_refresh_priority(plan) == pacing::ViewRefreshPriority::Foreground {
+            1
+        } else {
+            2
+        }
+    };
     current_boundaries.sort_by_key(|row| {
         (
-            view_refresh_priority(&row.binding.plan),
+            rule_switch_priority(&row.binding.plan),
             row.name.clone(),
             row.boundary_id.clone(),
         )
@@ -618,15 +819,38 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
             else {
                 break;
             };
-            let Ok(old_plan) = decode_plan(&current.binding.plan) else {
-                break;
+            let (old_plan, root, preset_kind, migrated) = match decode_plan(&current.binding.plan) {
+                Ok(plan) => {
+                    let Ok(root) = decode::<DirectoryKey>(
+                        &current.binding.plan.root.key,
+                        MAX_DERIVED_KEY_BYTES,
+                    ) else {
+                        break;
+                    };
+                    let as_saved = SavedView {
+                        item_id: String::new(),
+                        definition: plan.definition.clone(),
+                        matching: plan.matching.clone(),
+                        enabled: true,
+                    };
+                    let Some(kind) = as_saved.preset_kind() else {
+                        break;
+                    };
+                    (plan, root, kind, false)
+                }
+                Err(_) => match decode_stored_plan_for_migration(&current.binding.plan) {
+                    Ok((plan, root, kind)) => (plan, root, kind, true),
+                    Err(_) => break,
+                },
             };
-            let Ok(root) =
-                decode::<DirectoryKey>(&current.binding.plan.root.key, MAX_DERIVED_KEY_BYTES)
-            else {
-                break;
-            };
-            let base_providers = match resolve_preset_base_providers(files, &old_plan).await {
+            let base_providers = match resolve_preset_base_providers_for_kind(
+                files,
+                &old_plan,
+                preset_kind,
+                migrated,
+            )
+            .await
+            {
                 Ok(Some(base)) => base,
                 Ok(None) => break,
                 Err(error) => {
@@ -644,22 +868,23 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                 }
             };
             let effective = overlay_runtime_providers(&base_providers, runtime_providers);
-            let new_plan = match with_runtime_providers(&old_plan, &effective) {
-                Ok(plan) => plan,
-                Err(error) => {
-                    tracing::warn!(
-                        target: "trove::views",
-                        category = "derived_candidate_failed",
-                        view_name = %current.name,
-                        boundary_id = %current.boundary_id,
-                        generation = %current.binding.generation_id,
-                        stage = "rule_switch_plan",
-                        error = %error,
-                        "runtime provider view plan compilation failed; keeping active generation"
-                    );
-                    break;
-                }
-            };
+            let new_plan =
+                match compile_preset_with_runtime_providers(&old_plan, preset_kind, &effective) {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "trove::views",
+                            category = "derived_candidate_failed",
+                            view_name = %current.name,
+                            boundary_id = %current.boundary_id,
+                            generation = %current.binding.generation_id,
+                            stage = "rule_switch_plan",
+                            error = %error,
+                            "runtime provider view plan compilation failed; keeping active generation"
+                        );
+                        break;
+                    }
+                };
             if new_plan.node(&root).is_err() {
                 tracing::warn!(
                     target: "trove::views",
@@ -713,11 +938,49 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                 }
             }
 
+            let reuse = match native_rule_switch_reuse(
+                &old_plan,
+                &new_plan,
+                &root,
+                &desired.plan.root.key,
+            ) {
+                Ok(Some(mut sets)) => {
+                    let target = catalog
+                        .derived_input(&current.binding.input.space)
+                        .await
+                        .map_err(weft_file_host::Error::from)?;
+                    let mut sound = true;
+                    if target.version != current.binding.input.version {
+                        match namespace
+                            .native_data_dirty_sets(
+                                &new_plan,
+                                &root,
+                                &target,
+                                current.binding.input.version.clone(),
+                            )
+                            .await
+                        {
+                            Ok(Some((data_dirs, data_subtrees))) => {
+                                sets.dirty_directories.extend(data_dirs);
+                                sets.dirty_subtrees.extend(data_subtrees);
+                            }
+                            Ok(None) | Err(_) => sound = false,
+                        }
+                    }
+                    sound.then_some(DerivedRuleSwitchReuse {
+                        expected_previous: current.binding.clone(),
+                        expected_input: target,
+                        dirty_directories: sets.dirty_directories,
+                        dirty_subtrees: sets.dirty_subtrees,
+                    })
+                }
+                Ok(None) | Err(_) => None,
+            };
+
             last_desired = Some((current.clone(), desired.clone()));
-            match prepare_rule_switch_candidate(
-                &catalog, files, namespace, mount_id, &current, &desired, &new_plan, stop,
-            )
-            .await
+            match mounted
+                .prepare_derived_rule_switch(desired.clone(), reuse, stop.clone())
+                .await
             {
                 Ok(None) => break,
                 Ok(Some(_root_ref)) => {
@@ -736,16 +999,24 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                             view_name = %current.name,
                             boundary_id = %current.boundary_id,
                             digest = %desired.plan.digest,
+                            migrated,
                             "hot-switched derived view rules with zero CRDT writes"
                         );
                     }
                     break;
                 }
-                Err(CatalogError::Conflict | CatalogError::StaleDirectory) => {
+                Err(weft_file_host::Error::Catalog(
+                    CatalogError::Conflict | CatalogError::StaleDirectory,
+                )) => {
                     contended = true;
                     tokio::task::yield_now().await;
                 }
-                Err(CatalogError::Closed) if stop.is_cancelled() => break,
+                Err(weft_file_host::Error::Closed)
+                | Err(weft_file_host::Error::Catalog(CatalogError::Closed))
+                    if stop.is_cancelled() =>
+                {
+                    break;
+                }
                 Err(error) => {
                     tracing::warn!(
                         target: "trove::views",
@@ -833,8 +1104,20 @@ pub(crate) async fn maintain(
     mounted: &MountHost,
     namespace: &Arc<Namespace>,
     mount_id: &str,
+    mut startup_views: tokio::sync::watch::Receiver<bool>,
     stop: CancellationToken,
 ) -> crate::Result<()> {
+    while *startup_views.borrow_and_update() {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Ok(()),
+            changed = startup_views.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+        }
+    }
     let mut changes = files.owner().changes();
     let mut last_providers = canonical_provider_specs(management.provider_views().await);
     let _ = reconcile_mounted_rules_with_providers(

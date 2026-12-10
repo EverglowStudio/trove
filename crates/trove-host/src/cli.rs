@@ -700,6 +700,7 @@ async fn run(
                         metadata_session = peer.start_metadata(&host.files().owner()).await?;
                     }
                     let volume = remote.as_ref().map(|peer| &peer.volume);
+                    let startup_views = host.begin_view_publication_window();
                     let mounted = tokio::select! {
                         result = async {
                             if metadata_session.is_some() {
@@ -743,6 +744,7 @@ async fn run(
                             return Ok(());
                         }
                     }
+                    drop(startup_views);
                     Some(mounted)
                 } else { None };
                 let endpoints = host.listen()?;

@@ -163,6 +163,72 @@ impl ViewPlan {
         Ok(())
     }
 
+    /// Cryptographically verify whether a persisted pre-upgrade `ViewPlan`
+    /// (whose compiled preset tree predates the current binary and therefore
+    /// fails strict `validate_saved`) matches the legacy built-in preset hash
+    /// formula (without `definition.tree`) on both `generation.plan` and
+    /// `expected_digest`. Inline views and tampered bytes always return `None`.
+    pub fn legacy_preset_kind_for_migration(
+        &self,
+        format: u32,
+        root: &DirectoryKey,
+        expected_digest: &str,
+    ) -> Option<saved::SavedPresetKind> {
+        if self.root.view != self.definition.identity.id
+            || self.root.node != self.definition.tree.id
+            || !self.root.groups.is_empty()
+            || self.node(root).is_err()
+            || validate(&self.definition).is_err()
+            || self.matching.validate().is_err()
+        {
+            return None;
+        }
+        let root_key = serde_json::to_vec(root).ok()?;
+        if root_key.is_empty() || root_key.len() > MAX_DERIVED_KEY_BYTES {
+            return None;
+        }
+        let mut sorted_providers = self.definition.providers.clone();
+        sorted_providers.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut runtime_components = Vec::with_capacity(sorted_providers.len());
+        for spec in &sorted_providers {
+            let id = format!("provider:{}", spec.id);
+            let bytes = serde_json::to_vec(spec).ok()?;
+            runtime_components.push((id, bytes));
+        }
+        let renderer_version = renderer_version_tag();
+        for kind in [saved::SavedPresetKind::Native, saved::SavedPresetKind::DateType] {
+            let definition_bytes = serde_json::to_vec(&(
+                "preset",
+                kind,
+                &self.definition.identity,
+                &self.definition.query,
+                &self.definition.unit,
+                &self.definition.dates,
+                &self.definition.minimum_date,
+                &self.definition.order,
+                &self.matching,
+            ))
+            .ok()?;
+            if definition_bytes.len() > MAX_DERIVED_PLAN_BYTES {
+                continue;
+            }
+            let inputs = PlanDigestInputs {
+                definition_bytes,
+                renderer_version: renderer_version.clone(),
+                runtime_components: runtime_components.clone(),
+            };
+            let legacy_plan_hash =
+                compute_derived_plan_digest_raw(PLAN_INTERNAL_FORMAT, PLAN_INTERNAL_ROOT, &inputs)
+                    .ok()?;
+            let legacy_digest =
+                compute_derived_plan_digest_raw(format, &root_key, &inputs).ok()?;
+            if self.generation.plan == legacy_plan_hash && expected_digest == legacy_digest {
+                return Some(kind);
+            }
+        }
+        None
+    }
+
     /// Revalidate a persisted bounded plan without consulting the live registry.
     pub(crate) fn validate_saved(&self) -> Result<(), ConnectError> {
         if self.generation.plan != Self::compiled_hash(&self.definition, &self.matching)?
@@ -249,9 +315,11 @@ impl ViewPlan {
             return Err(invalid("invalid compiled query references"));
         }
 
-        // Freeze template + persisted user overrides independently of runtime
-        // plugin load order, and emit every active provider rule as an
-        // order-independent runtime component.
+        // Freeze template (including the canonical provider-id-sorted preset tree
+        // so built-in preset layout upgrades automatically produce a distinct
+        // digest even when runtime manifests stay unchanged) plus persisted user
+        // overrides, and emit every active provider rule as an order-independent
+        // runtime component.
         let definition_bytes = if let Some(preset_kind) = detect_preset_kind(definition) {
             serde_json::to_vec(&(
                 "preset",
@@ -262,6 +330,7 @@ impl ViewPlan {
                 &definition.dates,
                 &definition.minimum_date,
                 &definition.order,
+                &definition.tree,
                 matching,
             ))
             .map_err(|_| invalid("view encoding"))?

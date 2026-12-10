@@ -15,6 +15,7 @@ use trove_core::library::views::{
     MaterializedDirectory, ViewCompilationCache, ViewCompiler, ViewEntry, ViewGeneration, ViewPlan,
     ViewReadSnapshot, ViewTarget,
     presets::{DATE_TYPE_VIEW, SIMILAR_MEDIA_VIEW},
+    saved::SavedPresetKind,
 };
 use weft_core::{ConnectError, ErrorCode, service::Owner};
 use weft_mount_catalog::{
@@ -35,7 +36,9 @@ pub(super) mod rule_switch;
 #[cfg(test)]
 mod tests;
 
-pub use rule_switch::{overlay_runtime_providers, with_runtime_providers};
+pub use rule_switch::{
+    can_defer_startup_rule_switch, overlay_runtime_providers, with_runtime_providers,
+};
 
 pub const FORMAT: u32 = 1;
 const RATED_VIEW_ID: &str = "trove:rated";
@@ -1170,7 +1173,16 @@ pub fn saved_plan(plan: &ViewPlan, root: &DirectoryKey) -> CatalogResult<Derived
 
 impl DerivedNamespace for Namespace {
     fn live_directories(&self, encoded: &DerivedPlan) -> bool {
-        cached_plan_hints(encoded).is_some_and(|hints| hints.live_directories)
+        if let Some(hints) = cached_plan_hints(encoded) {
+            return hints.live_directories;
+        }
+        decode_stored_plan_for_migration(encoded).is_ok_and(|(plan, root, kind)| {
+            root == plan.root
+                && match kind {
+                    SavedPresetKind::Native => rule_switch::has_native_branch_layout(&plan),
+                    SavedPresetKind::DateType => true,
+                }
+        })
     }
 
     fn foreground_refresh(&self, encoded: &DerivedPlan) -> bool {
@@ -1483,6 +1495,26 @@ fn decode_plan(encoded: &DerivedPlan) -> CatalogResult<ViewPlan> {
         return Err(CatalogError::Conflict);
     }
     Ok(plan)
+}
+
+/// Decode a previously persisted `Current` generation's `ViewPlan` for
+/// cross-upgrade preset migration when a newer binary evolved a built-in
+/// preset's compiled tree. Cryptographically verifies that both the persisted
+/// `generation.plan` and `encoded.digest` match the exact legacy built-in
+/// `"preset"` hash formula so inline views and tampered bytes are rejected.
+pub(super) fn decode_stored_plan_for_migration(
+    encoded: &DerivedPlan,
+) -> CatalogResult<(ViewPlan, DirectoryKey, SavedPresetKind)> {
+    encoded.validate()?;
+    if encoded.format != FORMAT {
+        return Err(CatalogError::Unsupported);
+    }
+    let plan: ViewPlan = decode(&encoded.bytes, MAX_DERIVED_PLAN_BYTES)?;
+    let root: DirectoryKey = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES)?;
+    let kind = plan
+        .legacy_preset_kind_for_migration(FORMAT, &root, &encoded.digest)
+        .ok_or(CatalogError::Invalid)?;
+    Ok((plan, root, kind))
 }
 
 fn directory_key(

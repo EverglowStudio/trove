@@ -61,6 +61,8 @@ pub struct TroveHost {
     management: Arc<Management>,
     cas_origin: execution_placement::CasOrigin,
     derived_activity: Arc<search_warmup::DerivedActivity>,
+    #[cfg(target_os = "macos")]
+    startup_views: tokio::sync::watch::Sender<bool>,
     local_stop: tokio_util::sync::CancellationToken,
     platform_stop: weft_core::CancellationToken,
     admission: Mutex<Admission>,
@@ -297,6 +299,8 @@ impl TroveHost {
                         management,
                         cas_origin,
                         derived_activity,
+                        #[cfg(target_os = "macos")]
+                        startup_views: tokio::sync::watch::channel(false).0,
                         local_stop: tokio_util::sync::CancellationToken::new(),
                         platform_stop: weft_core::CancellationToken::new(),
                         admission: Mutex::new(Admission {
