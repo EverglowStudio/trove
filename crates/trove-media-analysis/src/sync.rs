@@ -5,7 +5,7 @@
 use crate::{
     cluster::{build_byte_exact_clusters, build_clusters},
     contract::{
-        ALGO_VERSION, ANALYSIS_VERSION, MediaKind, PROP_MEDIA_ANALYSIS_VERSION,
+        ALGO_VERSION, MediaKind, PROP_MEDIA_ANALYSIS_VERSION,
         PROP_MEDIA_ANALYZED_HASH, PROP_MEDIA_BITRATE_BPS, PROP_MEDIA_CLARITY_FLAGS,
         PROP_MEDIA_CLARITY_GRADE, PROP_MEDIA_CLARITY_SCORE, PROP_MEDIA_CODEC,
         PROP_MEDIA_EFFECTIVE_RESOLUTION, PROP_MEDIA_FP_ALGO, PROP_MEDIA_FP_DIGEST,
@@ -35,12 +35,11 @@ use tokio::sync::{Mutex, mpsc, watch};
 use trove_core::library::{
     ItemContentKind, ItemEdge, ItemEdgePredicate, ItemFilter, ItemMutation, ItemOrderTarget,
     ItemPredicate, ItemProperties, ItemPropertyFilter, ItemPropertyOperator, ItemQuery,
-    ItemQueryPageRequest, ItemQueryScope, ItemRef, ItemRelationDirection, ItemScalar, Library,
+    ItemQueryScope, ItemRef, ItemRelationDirection, ItemScalar, Library,
     catalog::{
         ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, CATALOG_TYPE, CONFIRMED_PROPERTY,
         ChangeSummaryBatchPacker, ChangeSummaryBudgetLimits, EXTERNAL_ID_PROPERTY, ExternalId,
-        FILE_TYPE, SOURCE_PROPERTY,
-        facts::{MEDIA_KIND, MEDIA_MIME},
+        FILE_TYPE, SOURCE_PROPERTY, facts::MEDIA_KIND,
     },
 };
 use weft_core::{
@@ -260,123 +259,114 @@ pub fn validate_cas_object_path(cas_root: &Path, cas_hash: &str) -> Result<PathB
 }
 
 /// Discover all live represented `trove:file` items matching `media_kind_filter`
-/// via paginated `query_page`.
+/// via keyset-paginated `Library::query` (O(N), avoiding `query_page`'s per-page
+/// materialized `COUNT(*)` CTE across the full catalog).
 ///
-/// Files without at least one visible incoming `trove:representation` edge from an
-/// alive `trove:artifact` (for example, files soft-deleted into Recently Deleted
-/// whose `trove:representation` edge is hidden while the canonical `trove:file`
-/// item remains alive) are excluded directly in SQL.
+/// Matches files that have at least one visible incoming `trove:representation` edge
+/// from an alive `trove:artifact` carrying `trove:media_kind = <kind>` (the indexed
+/// catalog edge property used by Trove for all cataloged media). Soft-deleted files
+/// in Recently Deleted whose `trove:representation` edge is hidden are excluded in SQL.
 pub async fn discover_files(
     library: &Library,
     filter: MediaKindFilter,
 ) -> Result<Vec<DiscoveredFile>, SyncError> {
     let mut discovered = Vec::new();
-    let mut after = String::new();
-    let paths = vec![
-        vec![MEDIA_KIND.into()],
-        vec![MEDIA_MIME.into()],
-        vec![PROP_MEDIA_ANALYZED_HASH.into()],
-        vec![PROP_MEDIA_ANALYSIS_VERSION.into()],
-    ];
-    let predicate = ItemPredicate::And {
-        predicates: vec![
-            ItemFilter {
-                types: vec![FILE_TYPE.into()],
-                properties: Vec::new(),
-            }
-            .into(),
-            ItemPredicate::Exists {
-                relation: ARTIFACT_FILE_RELATION.into(),
-                direction: ItemRelationDirection::Incoming,
-                edge_predicate: ItemEdgePredicate::default(),
-                target_predicate: Box::new(
-                    ItemFilter {
-                        types: vec![ARTIFACT_TYPE.into()],
-                        properties: Vec::new(),
-                    }
-                    .into(),
-                ),
-            },
-        ],
-    };
+    let mut seen_ids = BTreeSet::new();
 
-    loop {
-        let page = library
-            .query_page(ItemQueryPageRequest {
-                query: ItemQuery {
-                    scope: ItemQueryScope::All,
-                    predicate: predicate.clone(),
-                    order: Vec::new(),
+    for &kind in filter.kinds() {
+        let predicate = ItemPredicate::And {
+            predicates: vec![
+                ItemFilter {
+                    types: vec![FILE_TYPE.into()],
+                    properties: Vec::new(),
+                }
+                .into(),
+                ItemPredicate::Exists {
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    direction: ItemRelationDirection::Incoming,
+                    edge_predicate: ItemEdgePredicate::Filter {
+                        filter: ItemFilter {
+                            types: Vec::new(),
+                            properties: vec![ItemPropertyFilter {
+                                path: vec![MEDIA_KIND.into()],
+                                operator: ItemPropertyOperator::Eq,
+                                value: ItemScalar::String(kind.as_str().into()),
+                            }],
+                        },
+                    },
+                    target_predicate: Box::new(
+                        ItemFilter {
+                            types: vec![ARTIFACT_TYPE.into()],
+                            properties: Vec::new(),
+                        }
+                        .into(),
+                    ),
                 },
-                after,
-                limit: 128,
-                paths: paths.clone(),
-            })
-            .await?;
+            ],
+        };
 
-        for (entry, props) in page.page.entries.iter().zip(&page.properties) {
-            if !entry.item.alive || entry.item.kind != ItemContentKind::File {
-                continue;
-            }
-            let Some(file) = &entry.item.file else {
-                continue;
-            };
-            if file.hash.is_empty() {
-                continue;
-            }
+        let mut after = String::new();
+        let mut pages = 0usize;
+        let kind_start = Instant::now();
+        let kind_before = discovered.len();
 
-            let prop_kind = props
-                .values
-                .first()
-                .and_then(|v| v.value.as_ref())
-                .and_then(Value::as_str);
-            let prop_mime = props
-                .values
-                .get(1)
-                .and_then(|v| v.value.as_ref())
-                .and_then(Value::as_str);
-            let analyzed_hash = props
-                .values
-                .get(2)
-                .and_then(|v| v.value.as_ref())
-                .and_then(Value::as_str);
-            let analysis_ver = props
-                .values
-                .get(3)
-                .and_then(|v| v.value.as_ref())
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
+        loop {
+            let page = library
+                .query(
+                    ItemQuery {
+                        scope: ItemQueryScope::All,
+                        predicate: predicate.clone(),
+                        order: Vec::new(),
+                    },
+                    after,
+                    128,
+                )
+                .await?;
+            pages += 1;
 
-            let Some(kind) =
-                classify_media_kind(prop_kind, prop_mime, &file.media_type, &entry.item.title)
-            else {
-                continue;
-            };
-            if !filter.matches(kind) {
-                continue;
-            }
-
-            let observed_synced_version =
-                if analyzed_hash == Some(file.hash.as_str()) && analysis_ver >= ANALYSIS_VERSION {
-                    analysis_ver
-                } else {
-                    0
+            for entry in &page.entries {
+                if !entry.item.alive || entry.item.kind != ItemContentKind::File {
+                    continue;
+                }
+                let Some(file) = &entry.item.file else {
+                    continue;
                 };
+                if file.hash.is_empty() || !seen_ids.insert(entry.item.id.clone()) {
+                    continue;
+                }
+                discovered.push(DiscoveredFile {
+                    file_item_id: entry.item.id.clone(),
+                    cas_hash: file.hash.clone(),
+                    file_size: file.size,
+                    media_kind: kind,
+                    title: entry.item.title.clone(),
+                    observed_synced_version: 0,
+                });
+            }
 
-            discovered.push(DiscoveredFile {
-                file_item_id: entry.item.id.clone(),
-                cas_hash: file.hash.clone(),
-                file_size: file.size,
-                media_kind: kind,
-                title: entry.item.title.clone(),
-                observed_synced_version,
-            });
+            if pages.is_multiple_of(100) {
+                tracing::info!(
+                    media_kind = kind.as_str(),
+                    pages,
+                    discovered_kind = discovered.len() - kind_before,
+                    elapsed_ms = kind_start.elapsed().as_millis() as u64,
+                    "discovering catalog media files"
+                );
+            }
+
+            if !page.has_more || page.through.is_empty() {
+                break;
+            }
+            after = page.through;
         }
 
-        if !page.page.has_more || page.page.through.is_empty() {
-            break;
-        }
-        after = page.page.through;
+        tracing::info!(
+            media_kind = kind.as_str(),
+            pages,
+            discovered_kind = discovered.len() - kind_before,
+            elapsed_ms = kind_start.elapsed().as_millis() as u64,
+            "completed media file discovery for kind"
+        );
     }
 
     Ok(discovered)
@@ -527,41 +517,6 @@ fn parse_cluster_num(cluster_key: &str) -> Option<i64> {
     let digits = cluster_key.strip_prefix('G')?;
     let num = digits.parse::<i64>().ok()?;
     (num > 0).then_some(num)
-}
-
-fn classify_media_kind(
-    prop_kind: Option<&str>,
-    prop_mime: Option<&str>,
-    file_mime: &str,
-    title: &str,
-) -> Option<MediaKind> {
-    if let Some(k) = prop_kind.and_then(MediaKind::parse) {
-        return Some(k);
-    }
-    for mime in [prop_mime, Some(file_mime)].into_iter().flatten() {
-        let lower = mime.trim().to_ascii_lowercase();
-        if lower.starts_with("video/") {
-            return Some(MediaKind::Video);
-        }
-        if lower.starts_with("image/") {
-            return Some(MediaKind::Image);
-        }
-    }
-    let ext = Path::new(title)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    match ext.as_deref() {
-        Some(
-            "mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v" | "flv" | "ts" | "mts" | "m2ts" | "wmv"
-            | "mpg" | "mpeg" | "3gp" | "ogv",
-        ) => Some(MediaKind::Video),
-        Some(
-            "jpg" | "jpeg" | "png" | "webp" | "avif" | "heic" | "heif" | "gif" | "bmp" | "tif"
-            | "tiff" | "jxl",
-        ) => Some(MediaKind::Image),
-        _ => None,
-    }
 }
 
 /// Bounded worker pool helper with shutdown-safe `tx.send()` and explicit receiver drop

@@ -1069,6 +1069,8 @@ fn push_represented_file(
             media_type: media_type.into(),
         }),
     });
+    let mut edge_props = ItemProperties::new();
+    edge_props.insert(MEDIA_KIND.into(), media_kind.into());
     out.push(ItemMutation::Link {
         temp_id: format!("rep_{file_temp_id}"),
         parent: ItemRef::Temp(art_temp_id),
@@ -1077,7 +1079,7 @@ fn push_represented_file(
         types: Vec::new(),
         name: title.into(),
         order: ItemOrderTarget::End,
-        properties: ItemProperties::new(),
+        properties: edge_props,
     });
 }
 
