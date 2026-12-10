@@ -14,28 +14,35 @@ use trove_core::library::{
 };
 use trove_media_analysis::{
     clarity::{GrayFrame, MediaTechMeta, compare_aligned_clarity, detect_crop, score_frames},
-    cluster::{ClusterInputItem, ComputedCluster, RankedClusterMember, build_clusters},
+    cluster::{
+        ClusterInputItem, ComputedCluster, RankedClusterMember, build_byte_exact_clusters,
+        build_clusters,
+    },
     contract::{
         ANALYSIS_VERSION, CLARITY_FLAG_HEAVILY_BLOCKED, CLARITY_FLAG_HIGH_NOISE,
-        CLARITY_FLAG_UPSCALE_SUSPECTED, MAX_VPDQ_SUMMARY_BYTES, MEDIA_SIMILARITY_SCHEMA_ID,
-        MediaKind, PROP_MEDIA_ANALYSIS_VERSION, PROP_MEDIA_ANALYZED_HASH, PROP_MEDIA_BITRATE_BPS,
-        PROP_MEDIA_CLARITY_FLAGS, PROP_MEDIA_CLARITY_GRADE, PROP_MEDIA_CLARITY_SCORE,
-        PROP_MEDIA_CODEC, PROP_MEDIA_EFFECTIVE_RESOLUTION, PROP_MEDIA_FP_ALGO,
-        PROP_MEDIA_FP_DIGEST, PROP_MEDIA_FPS_MILLI, PROP_MEDIA_PDQ_HEX, PROP_MEDIA_VPDQ_SUMMARY,
-        PROP_SIM_ALGO_VERSION, PROP_SIM_CLARITY_GRADE, PROP_SIM_CLARITY_SCORE,
-        PROP_SIM_CLUSTER_KEY, PROP_SIM_EFFECTIVE_RESOLUTION, PROP_SIM_MATCH_NOTE,
-        PROP_SIM_MEDIA_KIND, PROP_SIM_MEMBER_COUNT, PROP_SIM_OVERLAP_MS, PROP_SIM_RANK,
-        PROP_SIM_SIMILARITY_BPS, PROP_SIM_SORT_ORDINAL, PROP_SIM_TIER, SIMILARITY_CLUSTER_TYPE,
-        SIMILARITY_MEMBER_RELATION, SIMILARITY_SOURCE, SimilarityTier, clarity_grade,
-        ensure_similarity_schema, media_similarity_schema, sort_ordinal,
+        CLARITY_FLAG_UPSCALE_SUSPECTED, EMPTY_BLAKE3_HASH, MAX_VPDQ_SUMMARY_BYTES,
+        MEDIA_SIMILARITY_SCHEMA_ID, MediaKind, PROP_MEDIA_ANALYSIS_VERSION,
+        PROP_MEDIA_ANALYZED_HASH, PROP_MEDIA_BITRATE_BPS, PROP_MEDIA_CLARITY_FLAGS,
+        PROP_MEDIA_CLARITY_GRADE, PROP_MEDIA_CLARITY_SCORE, PROP_MEDIA_CODEC,
+        PROP_MEDIA_EFFECTIVE_RESOLUTION, PROP_MEDIA_FP_ALGO, PROP_MEDIA_FP_DIGEST,
+        PROP_MEDIA_FPS_MILLI, PROP_MEDIA_PDQ_HEX, PROP_MEDIA_VPDQ_SUMMARY, PROP_SIM_ALGO_VERSION,
+        PROP_SIM_CLARITY_GRADE, PROP_SIM_CLARITY_SCORE, PROP_SIM_CLUSTER_KEY,
+        PROP_SIM_EFFECTIVE_RESOLUTION, PROP_SIM_MATCH_NOTE, PROP_SIM_MEDIA_KIND,
+        PROP_SIM_MEMBER_COUNT, PROP_SIM_OVERLAP_MS, PROP_SIM_RANK, PROP_SIM_SIMILARITY_BPS,
+        PROP_SIM_SORT_ORDINAL, PROP_SIM_TIER, SIMILARITY_CLUSTER_TYPE, SIMILARITY_MEMBER_RELATION,
+        SIMILARITY_SOURCE, SimilarityTier, clarity_grade, ensure_similarity_schema,
+        is_empty_media_file, media_similarity_schema, sort_ordinal,
     },
     extract::{
         AnalyzedMedia, ExtractConfig, VpdqFrame, VpdqTrack, analyze_video, build_vpdq_summary_json,
         compute_pass2_dims, decode_vpdq_blob, encode_vpdq_blob, probe_video,
     },
-    index::{IndexedMedia, MIH_MAX_HAMMING, MihConfig, MihIndex},
+    index::{IndexedMedia, MIH_MAX_HAMMING, MihConfig, MihIndex, PairMatch},
     pdq::{PdqHash, hash_luma_u8, hash_rgb_u8},
-    state::{DiscoveredFile, MAX_EXTRACTION_RETRIES, StateDb, StateError},
+    state::{
+        DiscoveredFile, HydratedCrdtCluster, MAX_EXTRACTION_RETRIES, StateDb, StateError,
+        StoredClusterMember,
+    },
     sync::{
         AdaptivePacer, AnalyzerConfig, MediaKindFilter, SyncError, deterministic_command_id,
         discover_files, flush_lane1_files, flush_lane2_clusters, resolve_cas_path,
@@ -2891,4 +2898,756 @@ async fn cross_branch_p1_02_discover_skips_soft_deleted_unrepresented_files() {
 
     drop(library);
     owner.close().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 8. Zero-Byte / Empty-BLAKE3 Exclusion, G00001 Dissolution, & Phase 1 Priority
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn zero_byte_and_empty_blake3_files_are_strictly_excluded_everywhere() {
+    assert_eq!(blake3::hash(b"").to_hex().as_str(), EMPTY_BLAKE3_HASH);
+    assert_eq!(ExtractConfig::default().timeout_secs, 240);
+
+    let real_hash = "1".repeat(64);
+    let other_real_hash = "2".repeat(64);
+    let upper_empty_hash = EMPTY_BLAKE3_HASH.to_ascii_uppercase();
+
+    assert!(is_empty_media_file(0, &real_hash));
+    assert!(is_empty_media_file(4096, EMPTY_BLAKE3_HASH));
+    assert!(is_empty_media_file(4096, &upper_empty_hash));
+    assert!(!is_empty_media_file(4096, &real_hash));
+
+    // 1. `build_byte_exact_clusters` and `build_clusters` strictly exclude 0-byte / empty-hash items.
+    let mk_input = |id: &str, cas_hash: &str, size: u64| ClusterInputItem {
+        file_item_id: id.into(),
+        cas_hash: cas_hash.into(),
+        media_kind: MediaKind::Video,
+        file_size: size,
+        duration_ms: 10_000,
+        clarity_score: 7000,
+        clarity_grade: "A".into(),
+        clarity_flags: 0,
+        effective_resolution: 1080,
+        bitrate_bps: 4_000_000,
+    };
+    let inputs = vec![
+        mk_input("empty_1", EMPTY_BLAKE3_HASH, 0),
+        mk_input("empty_2", EMPTY_BLAKE3_HASH, 0),
+        mk_input("empty_hash_nonzero_1", EMPTY_BLAKE3_HASH, 1234),
+        mk_input("empty_hash_nonzero_2", &upper_empty_hash, 1234),
+        mk_input("zero_size_real_hash_1", &real_hash, 0),
+        mk_input("zero_size_real_hash_2", &real_hash, 0),
+        mk_input("valid_1", &other_real_hash, 5_000_000),
+        mk_input("valid_2", &other_real_hash, 5_000_000),
+    ];
+
+    let exact_clusters = build_byte_exact_clusters(&inputs);
+    assert_eq!(exact_clusters.len(), 1);
+    let exact_ids: BTreeSet<&str> = exact_clusters[0]
+        .members
+        .iter()
+        .map(|m| m.file_item_id.as_str())
+        .collect();
+    assert_eq!(exact_ids, BTreeSet::from(["valid_1", "valid_2"]));
+
+    // Even if `cas_matches` tries to link an empty hash to a real hash, `build_clusters` ignores it.
+    let bad_match = PairMatch {
+        idx_a: 0,
+        idx_b: 1,
+        id_a: EMPTY_BLAKE3_HASH.into(),
+        id_b: other_real_hash.clone(),
+        tier: SimilarityTier::HighSimilar,
+        media_kind: MediaKind::Video,
+        similarity_bps: 9900,
+        overlap_ms: Some(10_000),
+        match_note: None,
+        a_is_longer_hub: false,
+        flipped: false,
+        mean_hamming_x10: 50,
+    };
+    let full_clusters = build_clusters(&inputs, &[bad_match]);
+    assert_eq!(full_clusters.len(), 1);
+    let full_ids: BTreeSet<&str> = full_clusters[0]
+        .members
+        .iter()
+        .map(|m| m.file_item_id.as_str())
+        .collect();
+    assert_eq!(full_ids, BTreeSet::from(["valid_1", "valid_2"]));
+
+    // 2. Legacy `discovered_files` rows with `alive = 1` + `file_size = 0` or `EMPTY_BLAKE3_HASH`
+    //    are excluded directly by SQL in `load_cluster_inputs` and `list_pending_cas` (Some & None).
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("legacy_empty.sqlite");
+    {
+        let _init = StateDb::open(&db_path).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        for (id, hash, size, title) in [
+            ("legacy_zero_1", EMPTY_BLAKE3_HASH, 0i64, "zero1.mp4"),
+            ("legacy_zero_2", EMPTY_BLAKE3_HASH, 0i64, "zero2.mp4"),
+            (
+                "legacy_empty_hash_upper",
+                upper_empty_hash.as_str(),
+                2048i64,
+                "upper.mp4",
+            ),
+            ("legacy_zero_size", real_hash.as_str(), 0i64, "zerosize.mp4"),
+            (
+                "legacy_valid",
+                other_real_hash.as_str(),
+                10_000_000i64,
+                "valid.mp4",
+            ),
+        ] {
+            conn.execute(
+                r#"
+                INSERT INTO discovered_files (
+                    file_item_id, cas_hash, file_size, media_kind, title, alive
+                ) VALUES (?1, ?2, ?3, 'video', ?4, 1)
+                "#,
+                rusqlite::params![id, hash, size, title],
+            )
+            .unwrap();
+        }
+    }
+
+    let state = StateDb::open(&db_path).unwrap();
+    for filter in [Some(MediaKind::Video), None] {
+        let loaded = state.load_cluster_inputs(filter).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].file_item_id, "legacy_valid");
+
+        let pending = state.list_pending_cas(filter, 1_000_000).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].cas_hash, other_real_hash);
+    }
+    drop(state);
+
+    // 3. `discover_files` skips represented 0-byte & empty-BLAKE3 files in real Weft CRDT.
+    let weft_url = format!("sqlite:{}", tmp.path().join("weft_zero.sqlite").display());
+    let owner = Owner::open(&weft_url).await.unwrap();
+    let library = Library::local(owner.clone(), "zero-byte-test");
+    library.catalog().initialize().await.unwrap();
+
+    let mut seed = Vec::new();
+    push_represented_file(
+        &mut seed,
+        "f_empty_1",
+        "stub_1.mp4",
+        EMPTY_BLAKE3_HASH,
+        0,
+        "video",
+        "video/mp4",
+    );
+    push_represented_file(
+        &mut seed,
+        "f_empty_2",
+        "stub_2.mp4",
+        EMPTY_BLAKE3_HASH,
+        512,
+        "video",
+        "video/mp4",
+    );
+    push_represented_file(
+        &mut seed,
+        "f_zero_size",
+        "zero_size.mp4",
+        &real_hash,
+        0,
+        "video",
+        "video/mp4",
+    );
+    push_represented_file(
+        &mut seed,
+        "f_real",
+        "real.mp4",
+        &other_real_hash,
+        8_000_000,
+        "video",
+        "video/mp4",
+    );
+    let seeded = library
+        .apply("seed-zero-and-real".into(), None, seed)
+        .await
+        .unwrap();
+    let id_empty_1 = seeded.created_items["f_empty_1"].clone();
+    let id_empty_2 = seeded.created_items["f_empty_2"].clone();
+    let id_real = seeded.created_items["f_real"].clone();
+
+    let discovered = discover_files(&library, MediaKindFilter::Video)
+        .await
+        .unwrap();
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].file_item_id, id_real);
+
+    // 4. End-to-end CRDT remediation: a pre-existing CRDT G00001 cluster of 0-byte files is
+    //    hydrated into a fresh StateDb and immediately dissolved & deleted from CRDT in Phase 0.
+    let mut legacy_state = StateDb::open_in_memory().unwrap();
+    let legacy_g1 = ComputedCluster {
+        tier: SimilarityTier::Exact,
+        media_kind: MediaKind::Video,
+        signature: trove_media_analysis::cluster::compute_cluster_signature(
+            SimilarityTier::Exact,
+            MediaKind::Video,
+            [id_empty_1.as_str(), id_empty_2.as_str()],
+        ),
+        members: vec![
+            RankedClusterMember {
+                file_item_id: id_empty_1.clone(),
+                rank: 1,
+                clarity_score: 0,
+                clarity_grade: "D".into(),
+                effective_resolution: 0,
+                similarity_bps: 10_000,
+                overlap_ms: None,
+                match_note: Some("BYTE".into()),
+            },
+            RankedClusterMember {
+                file_item_id: id_empty_2.clone(),
+                rank: 2,
+                clarity_score: 0,
+                clarity_grade: "D".into(),
+                effective_resolution: 0,
+                similarity_bps: 10_000,
+                overlap_ms: None,
+                match_note: Some("BYTE".into()),
+            },
+        ],
+    };
+    legacy_state
+        .reconcile_clusters(&[legacy_g1], &[MediaKind::Video], true)
+        .unwrap();
+    let mut pacer = AdaptivePacer::new(0);
+    let (_tx, mut rx) = watch::channel(false);
+    assert_eq!(
+        flush_lane2_clusters(&library, &mut legacy_state, &mut pacer, &mut rx)
+            .await
+            .unwrap(),
+        1
+    );
+
+    let cas_root = tmp.path().join("cas_empty_remediation");
+    std::fs::create_dir_all(&cas_root).unwrap();
+    let mut fresh_state = StateDb::open_in_memory().unwrap();
+    let cfg = AnalyzerConfig {
+        cas_root,
+        media_kind_filter: MediaKindFilter::Video,
+        workers: 1,
+        batch_interval_ms: 0,
+        cluster_every: 10,
+        extract: ExtractConfig::default(),
+        dry_run: false,
+    };
+    let report = run_analysis_cycle(&library, &mut fresh_state, &cfg, &mut rx)
+        .await
+        .unwrap();
+    assert_eq!(report.hydrated_clusters, 1);
+    assert_eq!(report.discovered_files, 1);
+    assert_eq!(
+        report.phase0_clusters_flushed, 1,
+        "pre-existing 0-byte G00001 must dissolve and flush deletion in Phase 0"
+    );
+    assert!(fresh_state.list_active_clusters().unwrap().is_empty());
+
+    let crdt_clusters = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::All,
+                predicate: ItemFilter {
+                    types: vec![SIMILARITY_CLUSTER_TYPE.into()],
+                    properties: Vec::new(),
+                }
+                .into(),
+                order: Vec::new(),
+            },
+            String::new(),
+            16,
+        )
+        .await
+        .unwrap();
+    assert!(
+        crdt_clusters.entries.is_empty(),
+        "dissolved 0-byte G00001 must be removed from CRDT"
+    );
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[test]
+fn persisted_zero_byte_cluster_dissolves_cleanly_on_reconcile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("dissolve_g00001.sqlite");
+    let valid_hash_a = "a".repeat(64);
+    let valid_hash_b = "b".repeat(64);
+
+    // Seed a pre-upgrade SQLite DB with legacy 0-byte `G00001` plus an active valid perceptual
+    // cluster `G00002` whose members are real unanalyzed videos.
+    let mut state = StateDb::open(&db_path).unwrap();
+    let mk_cluster = |tier: SimilarityTier, ids: &[&str]| ComputedCluster {
+        tier,
+        media_kind: MediaKind::Video,
+        signature: trove_media_analysis::cluster::compute_cluster_signature(
+            tier,
+            MediaKind::Video,
+            ids.iter().copied(),
+        ),
+        members: ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| RankedClusterMember {
+                file_item_id: (*id).into(),
+                rank: (i + 1) as i64,
+                clarity_score: 5000,
+                clarity_grade: "C".into(),
+                effective_resolution: 720,
+                similarity_bps: 10_000,
+                overlap_ms: None,
+                match_note: Some("BYTE".into()),
+            })
+            .collect(),
+    };
+
+    state
+        .reconcile_clusters(
+            &[
+                mk_cluster(SimilarityTier::Exact, &["z1", "z2", "z3"]),
+                mk_cluster(SimilarityTier::HighSimilar, &["v1", "v2"]),
+            ],
+            &[MediaKind::Video],
+            true,
+        )
+        .unwrap();
+    for c in state.list_dirty_clusters().unwrap() {
+        state
+            .mark_cluster_synced(
+                c.cluster_num,
+                Some(&format!("crdt-{}", c.cluster_key)),
+                Some(&c.desired_digest),
+            )
+            .unwrap();
+    }
+    assert_eq!(state.list_active_clusters().unwrap().len(), 2);
+    drop(state);
+
+    // Simulate legacy pre-upgrade `discovered_files` rows containing the 3 0-byte members.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        for id in ["z1", "z2", "z3"] {
+            conn.execute(
+                r#"
+                INSERT INTO discovered_files (
+                    file_item_id, cas_hash, file_size, media_kind, title, alive
+                ) VALUES (?1, ?2, 0, 'video', 'stub.mp4', 1)
+                "#,
+                rusqlite::params![id, EMPTY_BLAKE3_HASH],
+            )
+            .unwrap();
+        }
+    }
+
+    let mut state = StateDb::open(&db_path).unwrap();
+
+    // Next run discovers only valid non-empty videos (0-byte files are skipped -> `alive` flips to 0).
+    let upserted = state
+        .upsert_discovered_files(
+            &[
+                DiscoveredFile {
+                    file_item_id: "v1".into(),
+                    cas_hash: valid_hash_a.clone(),
+                    file_size: 20_000_000,
+                    media_kind: MediaKind::Video,
+                    title: "movie_1080p.mp4".into(),
+                    observed_synced_version: 0,
+                },
+                DiscoveredFile {
+                    file_item_id: "v2".into(),
+                    cas_hash: valid_hash_b.clone(),
+                    file_size: 12_000_000,
+                    media_kind: MediaKind::Video,
+                    title: "movie_720p.mp4".into(),
+                    observed_synced_version: 0,
+                },
+                // Even if passed directly, 0-byte files must not be re-activated.
+                DiscoveredFile {
+                    file_item_id: "z1".into(),
+                    cas_hash: EMPTY_BLAKE3_HASH.into(),
+                    file_size: 0,
+                    media_kind: MediaKind::Video,
+                    title: "stub.mp4".into(),
+                    observed_synced_version: 0,
+                },
+            ],
+            &[MediaKind::Video],
+        )
+        .unwrap();
+    assert_eq!(upserted, 2);
+
+    let inputs = state.load_cluster_inputs(Some(MediaKind::Video)).unwrap();
+    assert_eq!(inputs.len(), 2);
+    let phase0_clusters = build_byte_exact_clusters(&inputs);
+    assert!(phase0_clusters.is_empty());
+
+    // Partial Phase-0 reconcile (`dissolve_unclaimed = false`):
+    // - G00001 (all 0-byte / dead members) MUST dissolve immediately (`active = 0, dirty = 1`)!
+    // - G00002 (live valid perceptual members awaiting Phase 1) MUST remain active!
+    let stats_phase0 = state
+        .reconcile_clusters(&phase0_clusters, &[MediaKind::Video], false)
+        .unwrap();
+    assert_eq!(stats_phase0.dissolved, 1);
+
+    let dirty = state.list_dirty_clusters().unwrap();
+    assert_eq!(dirty.len(), 1);
+    assert_eq!(dirty[0].cluster_key, "G00001");
+    assert!(!dirty[0].active);
+    assert!(dirty[0].dirty);
+    assert_eq!(dirty[0].crdt_item_id.as_deref(), Some("crdt-G00001"));
+
+    let active = state.list_active_clusters().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].cluster_key, "G00002");
+
+    // Full reconcile (`dissolve_unclaimed = true`) with no computed clusters also dissolves G00002.
+    let stats_full = state
+        .reconcile_clusters(&[], &[MediaKind::Video], true)
+        .unwrap();
+    assert_eq!(stats_full.dissolved, 1);
+    assert!(state.list_active_clusters().unwrap().is_empty());
+}
+
+#[test]
+fn list_pending_cas_prioritizes_small_files_and_adjacent_normalized_titles() {
+    let mut state = StateDb::open_in_memory().unwrap();
+
+    // Assign deliberately adversarial `cas_hash` values so alphabetical `cas_hash ASC`
+    // would scatter small/large files and similar titles completely out of order.
+    let h_large_000 = "0".repeat(64); // > 200 MiB, lowest hash & lowest title
+    let h_large_edge = "1".repeat(64); // 200 MiB + 1 byte (> 200 MiB)
+    let h_small_edge = "f".repeat(64); // exact 200 MiB (<= 200 MiB)
+    let h_concert_1080 = "e".repeat(64); // <= 200 MiB, "  Concert_2024_1080p.mp4 "
+    let h_concert_720 = "2".repeat(64); // <= 200 MiB, "concert_2024_720p.mp4"
+    let h_clip_big = "3".repeat(64); // <= 200 MiB, same title "clip.mp4", larger size
+    let h_clip_small = "d".repeat(64); // <= 200 MiB, same title "clip.mp4", smaller size
+    let h_zebra = "4".repeat(64); // <= 200 MiB, "zebra.mp4"
+    let h_large_mid = "5".repeat(64); // > 200 MiB, "bbb_4k.mp4"
+
+    let boundary_200_mib: u64 = 209_715_200;
+
+    state
+        .upsert_discovered_files(
+            &[
+                DiscoveredFile {
+                    file_item_id: "f_large_000".into(),
+                    cas_hash: h_large_000.clone(),
+                    file_size: 3_000_000_000,
+                    media_kind: MediaKind::Video,
+                    title: "000_huge_4k.mp4".into(),
+                    observed_synced_version: 0,
+                },
+                DiscoveredFile {
+                    file_item_id: "f_large_edge".into(),
+                    cas_hash: h_large_edge.clone(),
+                    file_size: boundary_200_mib + 1,
+                    media_kind: MediaKind::Video,
+                    title: "alpha_over_200mib.mp4".into(),
+                    observed_synced_version: 0,
+                },
+                DiscoveredFile {
+                    file_item_id: "f_large_mid".into(),
+                    cas_hash: h_large_mid.clone(),
+                    file_size: 1_500_000_000,
+                    media_kind: MediaKind::Video,
+                    title: "bbb_4k.mp4".into(),
+                    observed_synced_version: 0,
+                },
+                DiscoveredFile {
+                    file_item_id: "f_small_edge".into(),
+                    cas_hash: h_small_edge.clone(),
+                    file_size: boundary_200_mib,
+                    media_kind: MediaKind::Video,
+                    title: "alpha_exact_200mib.mp4".into(),
+                    observed_synced_version: 0,
+                },
+                DiscoveredFile {
+                    file_item_id: "f_concert_1080".into(),
+                    cas_hash: h_concert_1080.clone(),
+                    file_size: 120_000_000,
+                    media_kind: MediaKind::Video,
+                    title: "  Concert_2024_1080p.mp4 ".into(),
+                    observed_synced_version: 0,
+                },
+                // Duplicate file pointing at the same CAS hash must collapse to one entry.
+                DiscoveredFile {
+                    file_item_id: "f_concert_1080_dup".into(),
+                    cas_hash: h_concert_1080.clone(),
+                    file_size: 120_000_000,
+                    media_kind: MediaKind::Video,
+                    title: "zzz_copy_of_concert.mp4".into(),
+                    observed_synced_version: 0,
+                },
+                DiscoveredFile {
+                    file_item_id: "f_concert_720".into(),
+                    cas_hash: h_concert_720.clone(),
+                    file_size: 40_000_000,
+                    media_kind: MediaKind::Video,
+                    title: "concert_2024_720p.mp4".into(),
+                    observed_synced_version: 0,
+                },
+                DiscoveredFile {
+                    file_item_id: "f_clip_big".into(),
+                    cas_hash: h_clip_big.clone(),
+                    file_size: 80_000_000,
+                    media_kind: MediaKind::Video,
+                    title: "clip.mp4".into(),
+                    observed_synced_version: 0,
+                },
+                DiscoveredFile {
+                    file_item_id: "f_clip_small".into(),
+                    cas_hash: h_clip_small.clone(),
+                    file_size: 20_000_000,
+                    media_kind: MediaKind::Video,
+                    title: "CLIP.MP4".into(),
+                    observed_synced_version: 0,
+                },
+                DiscoveredFile {
+                    file_item_id: "f_zebra".into(),
+                    cas_hash: h_zebra.clone(),
+                    file_size: 5_000_000,
+                    media_kind: MediaKind::Video,
+                    title: "zebra.mp4".into(),
+                    observed_synced_version: 0,
+                },
+            ],
+            &[MediaKind::Video],
+        )
+        .unwrap();
+
+    let expected_order = vec![
+        // Bucket 0: <= 200 MiB, ordered by LOWER(TRIM(MIN(title))), MIN(file_size), cas_hash
+        h_small_edge.clone(),   // "alpha_exact_200mib.mp4" (exact 200 MiB)
+        h_clip_small.clone(), // "clip.mp4" (20 MB, ahead of 80 MB despite hash "ddd..." > "333...")
+        h_clip_big.clone(),   // "clip.mp4" (80 MB)
+        h_concert_1080.clone(), // "concert_2024_1080p.mp4" (adjacent to concert_720!)
+        h_concert_720.clone(), // "concert_2024_720p.mp4" (immediately adjacent!)
+        h_zebra.clone(),      // "zebra.mp4"
+        // Bucket 1: > 200 MiB, ordered by LOWER(TRIM(MIN(title))), MIN(file_size), cas_hash
+        h_large_000.clone(),  // "000_huge_4k.mp4"
+        h_large_edge.clone(), // "alpha_over_200mib.mp4" (200 MiB + 1 byte)
+        h_large_mid.clone(),  // "bbb_4k.mp4"
+    ];
+
+    for filter in [Some(MediaKind::Video), None] {
+        let pending = state.list_pending_cas(filter, 1_000_000).unwrap();
+        let got: Vec<String> = pending.into_iter().map(|p| p.cas_hash).collect();
+        assert_eq!(
+            got, expected_order,
+            "unexpected list_pending_cas priority order for filter {filter:?}"
+        );
+    }
+}
+
+/// Codex P1 #1: In `All` mode, `discover_files` scans `Video` before `Image` and deduplicates
+/// `file_item_id` across kinds, so files with both representations are stored under `video`.
+/// Pass D (`dissolve_unclaimed = false`) MUST NOT falsely dissolve a valid `Image` perceptual
+/// cluster whose alive non-empty members are stored under `video`.
+#[test]
+fn pass_d_preserves_mixed_kind_image_cluster_when_members_deduped_as_video() {
+    let mut state = StateDb::open_in_memory().unwrap();
+    let hash_a = "a".repeat(64);
+    let hash_b = "b".repeat(64);
+
+    // Hydrate a valid pre-existing `02-high-similar` Image cluster `G00001`.
+    let hydrated = vec![HydratedCrdtCluster {
+        cluster_num: 1,
+        cluster_key: "G00001".into(),
+        crdt_item_id: "crdt-G00001".into(),
+        tier: SimilarityTier::HighSimilar,
+        media_kind: MediaKind::Image,
+        members: vec![
+            StoredClusterMember {
+                file_item_id: "dual_rep_1".into(),
+                rank: 1,
+                sort_ordinal: sort_ordinal(1, 1),
+                clarity_score: 8200,
+                clarity_grade: "A".into(),
+                effective_resolution: 1080,
+                similarity_bps: 9400,
+                overlap_ms: None,
+                match_note: None,
+            },
+            StoredClusterMember {
+                file_item_id: "dual_rep_2".into(),
+                rank: 2,
+                sort_ordinal: sort_ordinal(1, 2),
+                clarity_score: 7600,
+                clarity_grade: "A".into(),
+                effective_resolution: 720,
+                similarity_bps: 9400,
+                overlap_ms: None,
+                match_note: None,
+            },
+        ],
+    }];
+    assert_eq!(state.hydrate_crdt_clusters(&hydrated).unwrap(), 1);
+
+    // Simulate `All`-mode discovery where `Video` ran first and claimed `dual_rep_1`/`dual_rep_2`.
+    let upserted = state
+        .upsert_discovered_files(
+            &[
+                DiscoveredFile {
+                    file_item_id: "dual_rep_1".into(),
+                    cas_hash: hash_a,
+                    file_size: 4_000_000,
+                    media_kind: MediaKind::Video,
+                    title: "clip_1.mp4".into(),
+                    observed_synced_version: 0,
+                },
+                DiscoveredFile {
+                    file_item_id: "dual_rep_2".into(),
+                    cas_hash: hash_b,
+                    file_size: 3_500_000,
+                    media_kind: MediaKind::Video,
+                    title: "clip_2.mp4".into(),
+                    observed_synced_version: 0,
+                },
+            ],
+            &[MediaKind::Video, MediaKind::Image],
+        )
+        .unwrap();
+    assert_eq!(upserted, 2);
+
+    // Partial Phase-0 reconcile (`dissolve_unclaimed = false`) MUST preserve `G00001`!
+    let stats = state
+        .reconcile_clusters(&[], &[MediaKind::Video, MediaKind::Image], false)
+        .unwrap();
+    assert_eq!(
+        stats.dissolved, 0,
+        "valid Image cluster whose alive non-empty members are deduped under Video must not dissolve"
+    );
+    let active = state.list_active_clusters().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].cluster_key, "G00001");
+    assert!(state.list_dirty_clusters().unwrap().is_empty());
+}
+
+/// Codex P1 #2: On a fresh state DB where discovery for a scanned kind finds ONLY 0-byte stubs
+/// (inserting 0 rows into `discovered_files` for that kind), Pass D (`dissolve_unclaimed = false`)
+/// MUST still dissolve a hydrated legacy 0-byte cluster (`G00001`) immediately in Phase 0.
+#[test]
+fn pass_d_fresh_state_db_with_only_zero_byte_stubs_dissolves_hydrated_g00001_in_phase0() {
+    let mk_hydrated_zero_g1 = || {
+        vec![HydratedCrdtCluster {
+            cluster_num: 1,
+            cluster_key: "G00001".into(),
+            crdt_item_id: "crdt-G00001".into(),
+            tier: SimilarityTier::Exact,
+            media_kind: MediaKind::Video,
+            members: vec![
+                StoredClusterMember {
+                    file_item_id: "stub_1".into(),
+                    rank: 1,
+                    sort_ordinal: sort_ordinal(1, 1),
+                    clarity_score: 0,
+                    clarity_grade: "D".into(),
+                    effective_resolution: 0,
+                    similarity_bps: 10_000,
+                    overlap_ms: None,
+                    match_note: Some("BYTE".into()),
+                },
+                StoredClusterMember {
+                    file_item_id: "stub_2".into(),
+                    rank: 2,
+                    sort_ordinal: sort_ordinal(1, 2),
+                    clarity_score: 0,
+                    clarity_grade: "D".into(),
+                    effective_resolution: 0,
+                    similarity_bps: 10_000,
+                    overlap_ms: None,
+                    match_note: Some("BYTE".into()),
+                },
+            ],
+        }]
+    };
+
+    // Case A: Video-only scan discovers only 0-byte stubs -> 0 rows in `discovered_files`.
+    let mut state_video_only = StateDb::open_in_memory().unwrap();
+    assert_eq!(
+        state_video_only
+            .hydrate_crdt_clusters(&mk_hydrated_zero_g1())
+            .unwrap(),
+        1
+    );
+    let upserted = state_video_only
+        .upsert_discovered_files(
+            &[
+                DiscoveredFile {
+                    file_item_id: "stub_1".into(),
+                    cas_hash: EMPTY_BLAKE3_HASH.into(),
+                    file_size: 0,
+                    media_kind: MediaKind::Video,
+                    title: "stub_1.mp4".into(),
+                    observed_synced_version: 0,
+                },
+                DiscoveredFile {
+                    file_item_id: "stub_2".into(),
+                    cas_hash: EMPTY_BLAKE3_HASH.into(),
+                    file_size: 0,
+                    media_kind: MediaKind::Video,
+                    title: "stub_2.mp4".into(),
+                    observed_synced_version: 0,
+                },
+            ],
+            &[MediaKind::Video],
+        )
+        .unwrap();
+    assert_eq!(upserted, 0);
+
+    let stats_a = state_video_only
+        .reconcile_clusters(&[], &[MediaKind::Video], false)
+        .unwrap();
+    assert_eq!(
+        stats_a.dissolved, 1,
+        "hydrated 0-byte G00001 must dissolve in Phase 0 even with 0 rows in discovered_files"
+    );
+    assert!(state_video_only.list_active_clusters().unwrap().is_empty());
+    let dirty_a = state_video_only.list_dirty_clusters().unwrap();
+    assert_eq!(dirty_a.len(), 1);
+    assert_eq!(dirty_a[0].cluster_key, "G00001");
+    assert!(!dirty_a[0].active);
+    assert!(dirty_a[0].dirty);
+
+    // Case B: `All`-mode scan finds 0 valid videos (only stubs) + 1 valid image -> `discovered_files`
+    // has only `image` rows, yet hydrated 0-byte `Video` cluster `G00001` still dissolves in Phase 0!
+    let mut state_all = StateDb::open_in_memory().unwrap();
+    assert_eq!(
+        state_all
+            .hydrate_crdt_clusters(&mk_hydrated_zero_g1())
+            .unwrap(),
+        1
+    );
+    let upserted_all = state_all
+        .upsert_discovered_files(
+            &[DiscoveredFile {
+                file_item_id: "img_valid".into(),
+                cas_hash: "c".repeat(64),
+                file_size: 500_000,
+                media_kind: MediaKind::Image,
+                title: "photo.png".into(),
+                observed_synced_version: 0,
+            }],
+            &[MediaKind::Video, MediaKind::Image],
+        )
+        .unwrap();
+    assert_eq!(upserted_all, 1);
+
+    let stats_b = state_all
+        .reconcile_clusters(&[], &[MediaKind::Video, MediaKind::Image], false)
+        .unwrap();
+    assert_eq!(
+        stats_b.dissolved, 1,
+        "hydrated 0-byte Video G00001 must dissolve in Phase 0 even when only Image rows exist"
+    );
+    assert!(state_all.list_active_clusters().unwrap().is_empty());
 }

@@ -5,17 +5,17 @@
 use crate::{
     cluster::{build_byte_exact_clusters, build_clusters},
     contract::{
-        ALGO_VERSION, MediaKind, PROP_MEDIA_ANALYSIS_VERSION,
-        PROP_MEDIA_ANALYZED_HASH, PROP_MEDIA_BITRATE_BPS, PROP_MEDIA_CLARITY_FLAGS,
-        PROP_MEDIA_CLARITY_GRADE, PROP_MEDIA_CLARITY_SCORE, PROP_MEDIA_CODEC,
-        PROP_MEDIA_EFFECTIVE_RESOLUTION, PROP_MEDIA_FP_ALGO, PROP_MEDIA_FP_DIGEST,
-        PROP_MEDIA_FPS_MILLI, PROP_MEDIA_PDQ_HEX, PROP_MEDIA_VPDQ_SUMMARY, PROP_SIM_ALGO_VERSION,
-        PROP_SIM_CLARITY_GRADE, PROP_SIM_CLARITY_SCORE, PROP_SIM_CLUSTER_KEY,
-        PROP_SIM_EFFECTIVE_RESOLUTION, PROP_SIM_MATCH_NOTE, PROP_SIM_MEDIA_KIND,
-        PROP_SIM_MEMBER_COUNT, PROP_SIM_OVERLAP_MS, PROP_SIM_RANK, PROP_SIM_SIMILARITY_BPS,
-        PROP_SIM_SORT_ORDINAL, PROP_SIM_TIER, SIMILARITY_CLUSTER_EXT_NS, SIMILARITY_CLUSTER_TYPE,
-        SIMILARITY_MEMBER_RELATION, SIMILARITY_SOURCE, SimilarityTier, clarity_grade,
-        ensure_similarity_schema, similarity_cluster_types, sort_ordinal,
+        ALGO_VERSION, MediaKind, PROP_MEDIA_ANALYSIS_VERSION, PROP_MEDIA_ANALYZED_HASH,
+        PROP_MEDIA_BITRATE_BPS, PROP_MEDIA_CLARITY_FLAGS, PROP_MEDIA_CLARITY_GRADE,
+        PROP_MEDIA_CLARITY_SCORE, PROP_MEDIA_CODEC, PROP_MEDIA_EFFECTIVE_RESOLUTION,
+        PROP_MEDIA_FP_ALGO, PROP_MEDIA_FP_DIGEST, PROP_MEDIA_FPS_MILLI, PROP_MEDIA_PDQ_HEX,
+        PROP_MEDIA_VPDQ_SUMMARY, PROP_SIM_ALGO_VERSION, PROP_SIM_CLARITY_GRADE,
+        PROP_SIM_CLARITY_SCORE, PROP_SIM_CLUSTER_KEY, PROP_SIM_EFFECTIVE_RESOLUTION,
+        PROP_SIM_MATCH_NOTE, PROP_SIM_MEDIA_KIND, PROP_SIM_MEMBER_COUNT, PROP_SIM_OVERLAP_MS,
+        PROP_SIM_RANK, PROP_SIM_SIMILARITY_BPS, PROP_SIM_SORT_ORDINAL, PROP_SIM_TIER,
+        SIMILARITY_CLUSTER_EXT_NS, SIMILARITY_CLUSTER_TYPE, SIMILARITY_MEMBER_RELATION,
+        SIMILARITY_SOURCE, SimilarityTier, clarity_grade, ensure_similarity_schema,
+        is_empty_media_file, similarity_cluster_types, sort_ordinal,
     },
     extract::{AnalyzedMedia, ExtractConfig, ExtractError, analyze_media},
     index::{MihConfig, MihIndex},
@@ -331,7 +331,10 @@ pub async fn discover_files(
                 let Some(file) = &entry.item.file else {
                     continue;
                 };
-                if file.hash.is_empty() || !seen_ids.insert(entry.item.id.clone()) {
+                if file.hash.is_empty()
+                    || is_empty_media_file(file.size, &file.hash)
+                    || !seen_ids.insert(entry.item.id.clone())
+                {
                     continue;
                 }
                 discovered.push(DiscoveredFile {
@@ -660,7 +663,7 @@ pub async fn run_analysis_cycle(
 
     let phase0_inputs = state.load_cluster_inputs(config.media_kind_filter.single())?;
     let phase0_clusters = build_byte_exact_clusters(&phase0_inputs);
-    if !phase0_clusters.is_empty() {
+    if !phase0_clusters.is_empty() || state.has_any_clusters()? {
         let existing_tracks = state.load_indexed_media(config.media_kind_filter.single())?;
         let initial_clusters = if existing_tracks.len() >= 2 {
             let mih = MihIndex::build(&existing_tracks, &MihConfig::default());

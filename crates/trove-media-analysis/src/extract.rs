@@ -52,7 +52,7 @@ impl Default for ExtractConfig {
             vaapi_device: None,
             ffmpeg_bin: PathBuf::from("ffmpeg"),
             ffprobe_bin: PathBuf::from("ffprobe"),
-            timeout_secs: 60,
+            timeout_secs: 240,
             cpu_threads: 2,
         }
     }
@@ -601,7 +601,7 @@ struct FfprobeFormat {
 
 /// Probe stream metadata using `ffprobe` with strict timeout and bounded stdout/stderr.
 pub async fn probe_video(path: &Path, config: &ExtractConfig) -> Result<VideoProbe, ExtractError> {
-    let timeout_secs = config.timeout_secs.clamp(5, 25);
+    let timeout_secs = config.timeout_secs.clamp(5, 30);
     let mut cmd = Command::new(&config.ffprobe_bin);
     cmd.args([
         "-v",

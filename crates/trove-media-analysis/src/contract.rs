@@ -87,6 +87,15 @@ pub const MAX_VPDQ_SUMMARY_BYTES: usize = 2048;
 /// Maximum number of keyframes stored in `trove:media:vpdq_summary`.
 pub const MAX_VPDQ_SUMMARY_FRAMES: usize = 24;
 
+/// Canonical lowercase BLAKE3 hex digest of an empty 0-byte payload (`blake3::hash(b"")`).
+pub const EMPTY_BLAKE3_HASH: &str =
+    "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
+
+/// Return whether a media file is an unplayable 0-byte stub (zero byte size or empty BLAKE3 hash).
+pub fn is_empty_media_file(file_size: u64, cas_hash: &str) -> bool {
+    file_size == 0 || cas_hash.eq_ignore_ascii_case(EMPTY_BLAKE3_HASH)
+}
+
 /// Media category supported by the analyzer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -325,4 +334,21 @@ async fn query_schema_definition_names(
         after = page.through;
     }
     Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_blake3_hash_matches_blake3_of_empty_slice() {
+        assert_eq!(blake3::hash(b"").to_hex().as_str(), EMPTY_BLAKE3_HASH);
+        assert!(is_empty_media_file(0, &"a".repeat(64)));
+        assert!(is_empty_media_file(1024, EMPTY_BLAKE3_HASH));
+        assert!(is_empty_media_file(
+            1024,
+            &EMPTY_BLAKE3_HASH.to_ascii_uppercase()
+        ));
+        assert!(!is_empty_media_file(1024, &"a".repeat(64)));
+    }
 }

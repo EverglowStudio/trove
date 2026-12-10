@@ -75,7 +75,7 @@ struct Cli {
     cluster_every: usize,
 
     /// Per-file FFmpeg / ffprobe subprocess timeout in seconds.
-    #[arg(long, default_value_t = 60)]
+    #[arg(long, default_value_t = 240)]
     ffmpeg_timeout_secs: u64,
 
     /// Path to `ffmpeg` executable.

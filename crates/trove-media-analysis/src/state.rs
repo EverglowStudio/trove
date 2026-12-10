@@ -5,8 +5,8 @@
 use crate::{
     cluster::{ClusterInputItem, ComputedCluster, compute_cluster_signature},
     contract::{
-        ANALYSIS_VERSION, MediaKind, SimilarityTier, clarity_grade, format_cluster_key,
-        sort_ordinal,
+        ANALYSIS_VERSION, EMPTY_BLAKE3_HASH, MediaKind, SimilarityTier, clarity_grade,
+        format_cluster_key, is_empty_media_file, sort_ordinal,
     },
     extract::{AnalyzedMedia, decode_vpdq_blob},
     index::IndexedMedia,
@@ -142,11 +142,21 @@ pub struct ReconcileStats {
     pub marked_dirty: usize,
 }
 
+/// RAII guard for the exclusive OS lock file that explicitly calls `unlock()` on drop
+/// after `Connection` closes, preventing transient `fork`/`exec` fd inheritance races.
+struct ExclusiveLockFile(File);
+
+impl Drop for ExclusiveLockFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Handle wrapping the isolated WAL-mode SQLite state store with an OS exclusive file lock.
 pub struct StateDb {
     conn: Connection,
     /// Held open for the lifetime of `StateDb` so concurrent processes fail fast.
-    _lock_file: Option<File>,
+    _lock_file: Option<ExclusiveLockFile>,
 }
 
 impl StateDb {
@@ -173,7 +183,7 @@ impl StateDb {
 
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
-        Self::init_connection(conn, Some(lock_file))
+        Self::init_connection(conn, Some(ExclusiveLockFile(lock_file)))
     }
 
     /// Open an in-memory SQLite state store for tests.
@@ -182,7 +192,10 @@ impl StateDb {
         Self::init_connection(conn, None)
     }
 
-    fn init_connection(conn: Connection, lock_file: Option<File>) -> Result<Self, StateError> {
+    fn init_connection(
+        conn: Connection,
+        lock_file: Option<ExclusiveLockFile>,
+    ) -> Result<Self, StateError> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -190,6 +203,11 @@ impl StateDb {
 
         conn.execute_batch(
             r#"
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS discovered_files (
                 file_item_id TEXT PRIMARY KEY,
                 cas_hash TEXT NOT NULL,
@@ -393,6 +411,10 @@ impl StateDb {
                 "UPDATE discovered_files SET alive = 0 WHERE media_kind = ?1",
                 params![kind.as_str()],
             )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '1')",
+                params![format!("discovered_kind:{}", kind.as_str())],
+            )?;
         }
 
         let mut stmt = tx.prepare(
@@ -430,7 +452,11 @@ impl StateDb {
             "#,
         )?;
 
+        let mut upserted = 0usize;
         for f in files {
+            if is_empty_media_file(f.file_size, &f.cas_hash) {
+                continue;
+            }
             stmt.execute(params![
                 f.file_item_id,
                 f.cas_hash,
@@ -439,14 +465,18 @@ impl StateDb {
                 f.title,
                 f.observed_synced_version,
             ])?;
+            upserted += 1;
         }
         drop(stmt);
         tx.commit()?;
-        Ok(files.len())
+        Ok(upserted)
     }
 
-    /// List unique CAS hashes belonging to alive discovered files that have not yet
+    /// List unique CAS hashes belonging to alive non-empty discovered files that have not yet
     /// been analyzed at `ANALYSIS_VERSION`, OR have a `retryable_error` due at `now_ms`.
+    ///
+    /// Prioritizes smaller files (`<= 200 MiB`) first and orders by normalized title so
+    /// re-encodes, resolution variants, and clips surface quickly during Phase 1.
     pub fn list_pending_cas(
         &self,
         media_kind: Option<MediaKind>,
@@ -456,31 +486,45 @@ impl StateDb {
         let sql = match media_kind {
             Some(_) => {
                 r#"
-                SELECT DISTINCT d.cas_hash, d.media_kind
+                SELECT d.cas_hash, d.media_kind
                 FROM discovered_files d
                 LEFT JOIN cas_analysis a ON a.cas_hash = d.cas_hash
                 WHERE d.alive = 1
-                  AND d.media_kind = ?1
+                  AND d.file_size > 0
+                  AND LOWER(d.cas_hash) != ?1
+                  AND d.media_kind = ?2
+                  AND (
+                      a.cas_hash IS NULL
+                      OR a.analysis_version < ?3
+                      OR (a.status = 'retryable_error' AND a.next_retry_at_ms <= ?4)
+                  )
+                GROUP BY d.cas_hash, d.media_kind
+                ORDER BY
+                  CASE WHEN MIN(d.file_size) <= 209715200 THEN 0 ELSE 1 END ASC,
+                  LOWER(TRIM(MIN(d.title))) ASC,
+                  MIN(d.file_size) ASC,
+                  d.cas_hash ASC
+                "#
+            }
+            None => {
+                r#"
+                SELECT d.cas_hash, d.media_kind
+                FROM discovered_files d
+                LEFT JOIN cas_analysis a ON a.cas_hash = d.cas_hash
+                WHERE d.alive = 1
+                  AND d.file_size > 0
+                  AND LOWER(d.cas_hash) != ?1
                   AND (
                       a.cas_hash IS NULL
                       OR a.analysis_version < ?2
                       OR (a.status = 'retryable_error' AND a.next_retry_at_ms <= ?3)
                   )
-                ORDER BY d.cas_hash ASC
-                "#
-            }
-            None => {
-                r#"
-                SELECT DISTINCT d.cas_hash, d.media_kind
-                FROM discovered_files d
-                LEFT JOIN cas_analysis a ON a.cas_hash = d.cas_hash
-                WHERE d.alive = 1
-                  AND (
-                      a.cas_hash IS NULL
-                      OR a.analysis_version < ?1
-                      OR (a.status = 'retryable_error' AND a.next_retry_at_ms <= ?2)
-                  )
-                ORDER BY d.cas_hash ASC
+                GROUP BY d.cas_hash, d.media_kind
+                ORDER BY
+                  CASE WHEN MIN(d.file_size) <= 209715200 THEN 0 ELSE 1 END ASC,
+                  LOWER(TRIM(MIN(d.title))) ASC,
+                  MIN(d.file_size) ASC,
+                  d.cas_hash ASC
                 "#
             }
         };
@@ -489,10 +533,14 @@ impl StateDb {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         };
         let rows = match media_kind {
-            Some(kind) => {
-                stmt.query_map(params![kind.as_str(), ANALYSIS_VERSION, now_ms], map_row)?
-            }
-            None => stmt.query_map(params![ANALYSIS_VERSION, now_ms], map_row)?,
+            Some(kind) => stmt.query_map(
+                params![EMPTY_BLAKE3_HASH, kind.as_str(), ANALYSIS_VERSION, now_ms],
+                map_row,
+            )?,
+            None => stmt.query_map(
+                params![EMPTY_BLAKE3_HASH, ANALYSIS_VERSION, now_ms],
+                map_row,
+            )?,
         };
         for row in rows {
             let (cas_hash, kind_s) = row?;
@@ -656,7 +704,7 @@ impl StateDb {
         Ok(status)
     }
 
-    /// Load all alive discovered files joined with any completed `cas_analysis`
+    /// Load all alive non-empty discovered files joined with any completed `cas_analysis`
     /// metrics for clustering (Phase 0 and Phase 1).
     pub fn load_cluster_inputs(
         &self,
@@ -676,7 +724,10 @@ impl StateDb {
                 FROM discovered_files d
                 LEFT JOIN cas_analysis a
                     ON a.cas_hash = d.cas_hash AND a.status = 'ok'
-                WHERE d.alive = 1 AND d.media_kind = ?1
+                WHERE d.alive = 1
+                  AND d.file_size > 0
+                  AND LOWER(d.cas_hash) != ?1
+                  AND d.media_kind = ?2
                 ORDER BY d.file_item_id ASC
                 "#
             }
@@ -694,6 +745,8 @@ impl StateDb {
                 LEFT JOIN cas_analysis a
                     ON a.cas_hash = d.cas_hash AND a.status = 'ok'
                 WHERE d.alive = 1
+                  AND d.file_size > 0
+                  AND LOWER(d.cas_hash) != ?1
                 ORDER BY d.file_item_id ASC
                 "#
             }
@@ -726,8 +779,8 @@ impl StateDb {
 
         let mut out = Vec::new();
         let rows = match media_kind {
-            Some(k) => stmt.query_map(params![k.as_str()], map_row)?,
-            None => stmt.query_map([], map_row)?,
+            Some(k) => stmt.query_map(params![EMPTY_BLAKE3_HASH, k.as_str()], map_row)?,
+            None => stmt.query_map(params![EMPTY_BLAKE3_HASH], map_row)?,
         };
         for row in rows {
             let (mut item, kind_s) = row?;
@@ -738,7 +791,7 @@ impl StateDb {
         Ok(out)
     }
 
-    /// Load all analyzed `vpdq_blob` tracks belonging to currently alive files for MIH matching.
+    /// Load all analyzed `vpdq_blob` tracks belonging to currently alive non-empty files for MIH matching.
     pub fn load_indexed_media(
         &self,
         media_kind: Option<MediaKind>,
@@ -748,8 +801,12 @@ impl StateDb {
                 r#"
                 SELECT DISTINCT a.cas_hash, a.vpdq_blob
                 FROM cas_analysis a
-                INNER JOIN discovered_files d ON d.cas_hash = a.cas_hash AND d.alive = 1
-                WHERE a.status = 'ok' AND a.vpdq_blob IS NOT NULL AND a.media_kind = ?1
+                INNER JOIN discovered_files d
+                    ON d.cas_hash = a.cas_hash
+                   AND d.alive = 1
+                   AND d.file_size > 0
+                   AND LOWER(d.cas_hash) != ?1
+                WHERE a.status = 'ok' AND a.vpdq_blob IS NOT NULL AND a.media_kind = ?2
                 ORDER BY a.cas_hash ASC
                 "#
             }
@@ -757,7 +814,11 @@ impl StateDb {
                 r#"
                 SELECT DISTINCT a.cas_hash, a.vpdq_blob
                 FROM cas_analysis a
-                INNER JOIN discovered_files d ON d.cas_hash = a.cas_hash AND d.alive = 1
+                INNER JOIN discovered_files d
+                    ON d.cas_hash = a.cas_hash
+                   AND d.alive = 1
+                   AND d.file_size > 0
+                   AND LOWER(d.cas_hash) != ?1
                 WHERE a.status = 'ok' AND a.vpdq_blob IS NOT NULL
                 ORDER BY a.cas_hash ASC
                 "#
@@ -769,8 +830,8 @@ impl StateDb {
             Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
         };
         let rows = match media_kind {
-            Some(k) => stmt.query_map(params![k.as_str()], map_row)?,
-            None => stmt.query_map([], map_row)?,
+            Some(k) => stmt.query_map(params![EMPTY_BLAKE3_HASH, k.as_str()], map_row)?,
+            None => stmt.query_map(params![EMPTY_BLAKE3_HASH], map_row)?,
         };
         for row in rows {
             let (cas_hash, blob) = row?;
@@ -1037,37 +1098,102 @@ impl StateDb {
         }
 
         // Pass D: mark unclaimed active clusters as dissolved (`active = 0, dirty = 1`)
-        // and advance `sync_revision` ONLY on complete (non-partial) reconciliation passes.
-        if dissolve_unclaimed {
-            for (ex_idx, ex) in existing.iter().enumerate() {
-                if claimed_existing[ex_idx] {
-                    continue;
+        // and advance `sync_revision`.
+        //
+        // On complete passes (`dissolve_unclaimed = true`), every unclaimed active cluster
+        // in scope dissolves. On partial/Phase-0 passes (`dissolve_unclaimed = false`),
+        // still dissolve unclaimed clusters for any already-discovered media kind that no
+        // longer have at least 2 live non-empty discovered members (checking across all
+        // kinds so files deduplicated under another kind in `All` mode are never falsely
+        // dissolved, while legacy 0-byte clusters dissolve immediately even if 0 non-empty
+        // rows were inserted for that kind).
+        let mut discovered_kinds: HashSet<MediaKind> = HashSet::new();
+        let mut valid_alive_ids: HashSet<String> = HashSet::new();
+        if !dissolve_unclaimed {
+            {
+                let mut m_stmt = tx.prepare(
+                    "SELECT key FROM meta WHERE key LIKE 'discovered_kind:%' AND value = '1'",
+                )?;
+                let rows = m_stmt.query_map([], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    let key = row?;
+                    if let Some(kind_s) = key.strip_prefix("discovered_kind:")
+                        && let Some(kind) = MediaKind::parse(kind_s)
+                    {
+                        discovered_kinds.insert(kind);
+                    }
                 }
-                tx.execute(
-                    r#"
-                    UPDATE clusters
-                    SET active = 0,
-                        dirty = 1,
-                        dirty_digest = '__dissolved__',
-                        sync_revision = sync_revision + 1
-                    WHERE cluster_num = ?1
-                    "#,
-                    params![ex.cluster_num],
-                )?;
-                tx.execute(
-                    "DELETE FROM cluster_members WHERE cluster_num = ?1",
-                    params![ex.cluster_num],
-                )?;
-                stats.dissolved += 1;
-                stats.marked_dirty += 1;
             }
+            {
+                let mut k_stmt = tx.prepare("SELECT DISTINCT media_kind FROM discovered_files")?;
+                let rows = k_stmt.query_map([], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    if let Some(kind) = MediaKind::parse(&row?) {
+                        discovered_kinds.insert(kind);
+                    }
+                }
+            }
+            if !discovered_kinds.is_empty() {
+                let mut v_stmt = tx.prepare(
+                    r#"
+                    SELECT file_item_id
+                    FROM discovered_files
+                    WHERE alive = 1
+                      AND file_size > 0
+                      AND LOWER(cas_hash) != ?1
+                    "#,
+                )?;
+                let rows =
+                    v_stmt.query_map(params![EMPTY_BLAKE3_HASH], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    valid_alive_ids.insert(row?);
+                }
+            }
+        }
+
+        for (ex_idx, ex) in existing.iter().enumerate() {
+            if claimed_existing[ex_idx] {
+                continue;
+            }
+            let should_dissolve = if dissolve_unclaimed {
+                true
+            } else if discovered_kinds.contains(&ex.media_kind) {
+                let alive_valid_members = ex
+                    .member_ids
+                    .iter()
+                    .filter(|id| valid_alive_ids.contains(id.as_str()))
+                    .count();
+                alive_valid_members < 2
+            } else {
+                false
+            };
+            if !should_dissolve {
+                continue;
+            }
+            tx.execute(
+                r#"
+                UPDATE clusters
+                SET active = 0,
+                    dirty = 1,
+                    dirty_digest = '__dissolved__',
+                    sync_revision = sync_revision + 1
+                WHERE cluster_num = ?1
+                "#,
+                params![ex.cluster_num],
+            )?;
+            tx.execute(
+                "DELETE FROM cluster_members WHERE cluster_num = ?1",
+                params![ex.cluster_num],
+            )?;
+            stats.dissolved += 1;
+            stats.marked_dirty += 1;
         }
 
         tx.commit()?;
         Ok(stats)
     }
 
-    /// List files with completed `cas_analysis` that have not yet been synced to CRDT (Lane 1).
+    /// List live non-empty files with completed `cas_analysis` that have not yet been synced to CRDT (Lane 1).
     pub fn list_pending_lane1_files(
         &self,
         media_kind: Option<MediaKind>,
@@ -1084,7 +1210,9 @@ impl StateDb {
                 FROM discovered_files d
                 INNER JOIN cas_analysis a ON a.cas_hash = d.cas_hash AND a.status = 'ok'
                 WHERE d.alive = 1
-                  AND d.media_kind = ?1
+                  AND d.file_size > 0
+                  AND LOWER(d.cas_hash) != ?1
+                  AND d.media_kind = ?2
                   AND (
                       d.synced_analysis_version < a.analysis_version
                       OR d.synced_hash IS NULL
@@ -1105,6 +1233,8 @@ impl StateDb {
                 FROM discovered_files d
                 INNER JOIN cas_analysis a ON a.cas_hash = d.cas_hash AND a.status = 'ok'
                 WHERE d.alive = 1
+                  AND d.file_size > 0
+                  AND LOWER(d.cas_hash) != ?1
                   AND (
                       d.synced_analysis_version < a.analysis_version
                       OR d.synced_hash IS NULL
@@ -1143,8 +1273,8 @@ impl StateDb {
 
         let mut out = Vec::new();
         let rows = match media_kind {
-            Some(k) => stmt.query_map(params![k.as_str()], map_row)?,
-            None => stmt.query_map([], map_row)?,
+            Some(k) => stmt.query_map(params![EMPTY_BLAKE3_HASH, k.as_str()], map_row)?,
+            None => stmt.query_map(params![EMPTY_BLAKE3_HASH], map_row)?,
         };
         for row in rows {
             let (mut item, kind_s) = row?;

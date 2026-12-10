@@ -14,7 +14,7 @@
 //!   `(clarity_score DESC, effective_resolution DESC, bitrate_bps DESC, file_size DESC, file_item_id ASC)`.
 
 use crate::{
-    contract::{CLARITY_FLAG_UPSCALE_SUSPECTED, MediaKind, SimilarityTier},
+    contract::{CLARITY_FLAG_UPSCALE_SUSPECTED, MediaKind, SimilarityTier, is_empty_media_file},
     index::PairMatch,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -95,12 +95,16 @@ pub fn build_clusters(
         return Vec::new();
     }
 
-    // 1. Group files by unique `(media_kind, cas_hash)` in O(N).
+    // 1. Group files by unique `(media_kind, cas_hash)` in O(N), strictly excluding
+    //    0-byte and empty-BLAKE3 stubs.
     let mut group_id_by_key: HashMap<(MediaKind, String), usize> = HashMap::new();
     let mut groups: Vec<CasGroup> = Vec::new();
-    let mut file_to_group: Vec<usize> = vec![0; items.len()];
+    let mut file_to_group: Vec<usize> = vec![usize::MAX; items.len()];
 
     for (f_idx, item) in items.iter().enumerate() {
+        if is_empty_media_file(item.file_size, &item.cas_hash) {
+            continue;
+        }
         let key = (item.media_kind, item.cas_hash.clone());
         let g_idx = if let Some(&existing) = group_id_by_key.get(&key) {
             groups[existing].file_indices.push(f_idx);
