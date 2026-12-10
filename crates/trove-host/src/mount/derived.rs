@@ -1060,7 +1060,9 @@ fn is_rated_view_id(view_id: &str) -> bool {
 
 #[derive(Clone, Copy, Debug)]
 struct CachedPlanHints {
+    #[cfg(test)]
     is_partitioned: bool,
+    live_directories: bool,
     priority: pacing::ViewRefreshPriority,
 }
 
@@ -1095,13 +1097,21 @@ fn cached_plan_hints(encoded: &DerivedPlan) -> Option<CachedPlanHints> {
     let plan = decode_plan(encoded).ok()?;
     let root: DirectoryKey = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES).ok()?;
     let is_partitioned = plan.is_partitioned(&root);
+    // Flat similarity tier folders can hold tens of thousands of entries and
+    // absorb large analyzer batches; keep CoW tier-scoped partial refreshes
+    // and Foreground priority, but use atomic generation switches instead of
+    // per-entry live FSKit mutations.
+    let live_directories =
+        plan.has_partitioned_import_days(&root) || plan.has_partitioned_native(&root);
     let priority = if is_partitioned || is_rated_view_id(&plan.definition.identity.id) {
         pacing::ViewRefreshPriority::Foreground
     } else {
         pacing::ViewRefreshPriority::Background
     };
     let hints = CachedPlanHints {
+        #[cfg(test)]
         is_partitioned,
+        live_directories,
         priority,
     };
     if let Ok(mut guard) = cache.lock()
@@ -1115,6 +1125,7 @@ fn cached_plan_hints(encoded: &DerivedPlan) -> Option<CachedPlanHints> {
     Some(hints)
 }
 
+#[cfg(test)]
 pub(super) fn is_partitioned_plan(encoded: &DerivedPlan) -> bool {
     cached_plan_hints(encoded).is_some_and(|hints| hints.is_partitioned)
 }
@@ -1159,7 +1170,7 @@ pub fn saved_plan(plan: &ViewPlan, root: &DirectoryKey) -> CatalogResult<Derived
 
 impl DerivedNamespace for Namespace {
     fn live_directories(&self, encoded: &DerivedPlan) -> bool {
-        is_partitioned_plan(encoded)
+        cached_plan_hints(encoded).is_some_and(|hints| hints.live_directories)
     }
 
     fn foreground_refresh(&self, encoded: &DerivedPlan) -> bool {

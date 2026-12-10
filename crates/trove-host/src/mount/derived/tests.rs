@@ -615,12 +615,13 @@ async fn view_priority_classification_and_entry_guardrail_separate_foreground_fr
     assert!(!ns.foreground_refresh(&enc_imported));
     assert!(!ns.foreground_refresh(&enc_objects));
 
-    // Only partitioned views (`date-type`, `native`, `similar-media`) enable live
-    // directories; `rated` keeps `discard_equivalent_derived`.
+    // Only deep partitioned views (`date-type`, `native`) enable per-entry live
+    // directories; flat `similar-media` tiers and `rated` use atomic generation
+    // switches and keep `discard_equivalent_derived`.
     assert!(!ns.live_directories(&enc_rated));
     assert!(ns.live_directories(&enc_date));
     assert!(ns.live_directories(&enc_native));
-    assert!(ns.live_directories(&enc_similar));
+    assert!(!ns.live_directories(&enc_similar));
     assert!(!ns.live_directories(&enc_imported));
     assert!(!ns.live_directories(&enc_objects));
 
