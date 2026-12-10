@@ -6,10 +6,11 @@ use std::process::Command;
 use tokio::sync::watch;
 use trove_core::library::{
     ItemContentKind, ItemFile, ItemFilter, ItemMutation, ItemOrderTarget, ItemProperties,
-    ItemQuery, ItemQueryScope, ItemRef, Library,
+    ItemPropertyFilter, ItemPropertyOperator, ItemQuery, ItemQueryScope, ItemRef, ItemScalar,
+    Library,
     catalog::{
-        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, CATALOG_TYPE, FILE_TYPE, SOURCE_PROPERTY,
-        facts::MEDIA_KIND,
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, CATALOG_TYPE, EXTERNAL_ID_PROPERTY, ExternalId,
+        FILE_TYPE, SOURCE_PROPERTY, facts::MEDIA_KIND,
     },
 };
 use trove_media_analysis::{
@@ -19,19 +20,21 @@ use trove_media_analysis::{
         build_clusters,
     },
     contract::{
-        ANALYSIS_VERSION, CLARITY_FLAG_HEAVILY_BLOCKED, CLARITY_FLAG_HIGH_NOISE,
+        ALGO_VERSION, ANALYSIS_VERSION, CLARITY_FLAG_HEAVILY_BLOCKED, CLARITY_FLAG_HIGH_NOISE,
         CLARITY_FLAG_UPSCALE_SUSPECTED, EMPTY_BLAKE3_HASH, MAX_VPDQ_SUMMARY_BYTES,
-        MEDIA_SIMILARITY_SCHEMA_ID, MediaKind, PROP_MEDIA_ANALYSIS_VERSION,
-        PROP_MEDIA_ANALYZED_HASH, PROP_MEDIA_BITRATE_BPS, PROP_MEDIA_CLARITY_FLAGS,
-        PROP_MEDIA_CLARITY_GRADE, PROP_MEDIA_CLARITY_SCORE, PROP_MEDIA_CODEC,
-        PROP_MEDIA_EFFECTIVE_RESOLUTION, PROP_MEDIA_FP_ALGO, PROP_MEDIA_FP_DIGEST,
-        PROP_MEDIA_FPS_MILLI, PROP_MEDIA_PDQ_HEX, PROP_MEDIA_VPDQ_SUMMARY, PROP_SIM_ALGO_VERSION,
-        PROP_SIM_CLARITY_GRADE, PROP_SIM_CLARITY_SCORE, PROP_SIM_CLUSTER_KEY,
-        PROP_SIM_EFFECTIVE_RESOLUTION, PROP_SIM_MATCH_NOTE, PROP_SIM_MEDIA_KIND,
-        PROP_SIM_MEMBER_COUNT, PROP_SIM_OVERLAP_MS, PROP_SIM_RANK, PROP_SIM_SIMILARITY_BPS,
-        PROP_SIM_SORT_ORDINAL, PROP_SIM_TIER, SIMILARITY_CLUSTER_TYPE, SIMILARITY_MEMBER_RELATION,
-        SIMILARITY_SOURCE, SimilarityTier, clarity_grade, ensure_similarity_schema,
-        is_empty_media_file, media_similarity_schema, sort_ordinal,
+        MEDIA_SIMILARITY_SCHEMA_ID, MEDIA_SIMILARITY_SCHEMA_V2_ID, MediaKind,
+        PROP_MEDIA_ANALYSIS_VERSION, PROP_MEDIA_ANALYZED_HASH, PROP_MEDIA_BITRATE_BPS,
+        PROP_MEDIA_CLARITY_FLAGS, PROP_MEDIA_CLARITY_GRADE, PROP_MEDIA_CLARITY_SCORE,
+        PROP_MEDIA_CODEC, PROP_MEDIA_EFFECTIVE_RESOLUTION, PROP_MEDIA_FP_ALGO,
+        PROP_MEDIA_FP_DIGEST, PROP_MEDIA_FPS_MILLI, PROP_MEDIA_PDQ_HEX, PROP_MEDIA_VPDQ_SUMMARY,
+        PROP_SIM_ALGO_VERSION, PROP_SIM_CLARITY_GRADE, PROP_SIM_CLARITY_SCORE,
+        PROP_SIM_CLUSTER_KEY, PROP_SIM_CLUSTER_NUM, PROP_SIM_EFFECTIVE_RESOLUTION,
+        PROP_SIM_MATCH_NOTE, PROP_SIM_MEDIA_KIND, PROP_SIM_MEMBER_COUNT, PROP_SIM_OVERLAP_MS,
+        PROP_SIM_RANK, PROP_SIM_SIMILARITY_BPS, PROP_SIM_SORT_ORDINAL, PROP_SIM_TIER,
+        SIM_CLUSTER_NUM, SIMILARITY_CLUSTER_EXT_NS, SIMILARITY_CLUSTER_TYPE,
+        SIMILARITY_MEMBER_RELATION, SIMILARITY_SOURCE, SimilarityTier, clarity_grade,
+        ensure_similarity_schema, format_cluster_key, is_empty_media_file, media_similarity_schema,
+        media_similarity_schema_v2, similarity_cluster_types, sort_ordinal,
     },
     extract::{
         AnalyzedMedia, ExtractConfig, VpdqFrame, VpdqTrack, analyze_video, build_vpdq_summary_json,
@@ -44,9 +47,9 @@ use trove_media_analysis::{
         StoredClusterMember,
     },
     sync::{
-        AdaptivePacer, AnalyzerConfig, MediaKindFilter, SyncError, deterministic_command_id,
-        discover_files, flush_lane1_files, flush_lane2_clusters, resolve_cas_path,
-        run_analysis_cycle, run_bounded_worker_pool, validate_cas_object_path,
+        AdaptivePacer, AnalyzerConfig, MediaKindFilter, SyncError, backfill_existing_cluster_nums,
+        deterministic_command_id, discover_files, flush_lane1_files, flush_lane2_clusters,
+        resolve_cas_path, run_analysis_cycle, run_bounded_worker_pool, validate_cas_object_path,
     },
 };
 use weft_core::{
@@ -1232,8 +1235,9 @@ async fn end_to_end_synthetic_ffmpeg_and_weft_crdt_sync() {
     let owner = Owner::open(&db_url).await.unwrap();
     let library = Library::local(owner.clone(), "media-sim-test");
     library.catalog().initialize().await.unwrap();
-    // `Catalog::initialize()` already installed `trove:catalog:media-similarity-schema:v1`
-    // with the exact same payload; `ensure_similarity_schema` must replay idempotently.
+    // Ensure additive media similarity schemas (v1 + v2 `trove:sim:cluster_num`) are installed,
+    // and verify a second call is a 100% idempotent no-op.
+    ensure_similarity_schema(&library).await.unwrap();
     assert!(!ensure_similarity_schema(&library).await.unwrap());
 
     // Create 5 represented `trove:file` items in the Weft CRDT graph.
@@ -1437,6 +1441,12 @@ async fn end_to_end_synthetic_ffmpeg_and_weft_crdt_sync() {
         let cluster_key = cluster_item.properties[PROP_SIM_CLUSTER_KEY]
             .as_str()
             .unwrap();
+        let expected_num: i64 = cluster_key.strip_prefix('G').unwrap().parse().unwrap();
+        assert_eq!(
+            cluster_item.properties[PROP_SIM_CLUSTER_NUM].as_i64(),
+            Some(expected_num),
+            "every created cluster must set trove:sim:cluster_num matching trove:sim:cluster_key"
+        );
         let member_count = cluster_item.properties[PROP_SIM_MEMBER_COUNT]
             .as_i64()
             .unwrap();
@@ -2625,12 +2635,22 @@ async fn cross_branch_p1_01_media_similarity_schema_matches_catalog_v4_flags() {
     let owner = Owner::open(&db_url).await.unwrap();
     let library = Library::local(owner.clone(), "schema-parity-test");
     library.catalog().initialize().await.unwrap();
+    ensure_similarity_schema(&library).await.unwrap();
     assert!(!ensure_similarity_schema(&library).await.unwrap());
     let replay = library
         .apply(MEDIA_SIMILARITY_SCHEMA_ID.into(), None, mutations.clone())
         .await
         .unwrap();
     assert!(replay.receipt.applied && replay.receipt.durable);
+    let replay_v2 = library
+        .apply(
+            MEDIA_SIMILARITY_SCHEMA_V2_ID.into(),
+            None,
+            media_similarity_schema_v2().mutations().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(replay_v2.receipt.applied && replay_v2.receipt.durable);
     let issues = library.schema_issues(String::new(), 128).await.unwrap();
     assert!(issues.entries.is_empty());
 
@@ -3650,4 +3670,608 @@ fn pass_d_fresh_state_db_with_only_zero_byte_stubs_dissolves_hydrated_g00001_in_
         "hydrated 0-byte Video G00001 must dissolve in Phase 0 even when only Image rows exist"
     );
     assert!(state_all.list_active_clusters().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 9. Indexed Integer `trove:sim:cluster_num` Creation, 6-Digit Keys, & Backfill
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cluster_num_written_on_create_supports_six_digits_and_numeric_range_queries() {
+    assert_eq!(PROP_SIM_CLUSTER_NUM, "trove:sim:cluster_num");
+    assert_eq!(SIM_CLUSTER_NUM, "trove:sim:cluster_num");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_url = format!(
+        "sqlite:{}",
+        tmp.path().join("cluster_num_create.sqlite").display()
+    );
+    let owner = Owner::open(&db_url).await.unwrap();
+    let library = Library::local(owner.clone(), "cluster-num-create");
+    library.catalog().initialize().await.unwrap();
+    ensure_similarity_schema(&library).await.unwrap();
+
+    // Seed 6 dummy represented files so we can build clusters at numbers 1, 10005, and 100010.
+    let mut seed = Vec::new();
+    for i in 0..6usize {
+        push_represented_file(
+            &mut seed,
+            &format!("f{i}"),
+            &format!("f{i}.mp4"),
+            &format!("{i:064x}"),
+            4_000_000,
+            "video",
+            "video/mp4",
+        );
+    }
+    let seeded = library
+        .apply("seed-cluster-num-files".into(), None, seed)
+        .await
+        .unwrap();
+    let f = |i: usize| seeded.created_items[&format!("f{i}")].clone();
+
+    // Create G00001 via StateDb + flush_lane2_clusters, then advance sqlite_sequence so the next
+    // clusters allocate G10005 (5-digit) and G100010 (6-digit)!
+    let state_path = tmp.path().join("cluster_num_state.sqlite");
+    let mut state = StateDb::open(&state_path).unwrap();
+    let mk_cluster = |ids: &[String]| ComputedCluster {
+        tier: SimilarityTier::Exact,
+        media_kind: MediaKind::Video,
+        signature: trove_media_analysis::cluster::compute_cluster_signature(
+            SimilarityTier::Exact,
+            MediaKind::Video,
+            ids.iter().map(String::as_str),
+        ),
+        members: ids
+            .iter()
+            .enumerate()
+            .map(|(idx, id)| RankedClusterMember {
+                file_item_id: id.clone(),
+                rank: (idx + 1) as i64,
+                clarity_score: 8000,
+                clarity_grade: "A".into(),
+                effective_resolution: 1080,
+                similarity_bps: 10_000,
+                overlap_ms: None,
+                match_note: Some("BYTE".into()),
+            })
+            .collect(),
+    };
+
+    let c1 = mk_cluster(&[f(0), f(1)]);
+    state
+        .reconcile_clusters(std::slice::from_ref(&c1), &[MediaKind::Video], false)
+        .unwrap();
+    let mut pacer = AdaptivePacer::new(0);
+    let (_tx, mut rx) = watch::channel(false);
+    assert_eq!(
+        flush_lane2_clusters(&library, &mut state, &mut pacer, &mut rx)
+            .await
+            .unwrap(),
+        1
+    );
+    drop(state);
+
+    // Advance sqlite_sequence to 10004 so the next newly created cluster gets 10005 (`G10005`).
+    {
+        let conn = rusqlite::Connection::open(&state_path).unwrap();
+        conn.execute(
+            "UPDATE sqlite_sequence SET seq = 10004 WHERE name = 'clusters'",
+            [],
+        )
+        .unwrap();
+    }
+    let mut state = StateDb::open(&state_path).unwrap();
+    let c2 = mk_cluster(&[f(2), f(3)]);
+    state
+        .reconcile_clusters(&[c1.clone(), c2.clone()], &[MediaKind::Video], false)
+        .unwrap();
+    assert_eq!(
+        flush_lane2_clusters(&library, &mut state, &mut pacer, &mut rx)
+            .await
+            .unwrap(),
+        1
+    );
+    drop(state);
+
+    // Advance sqlite_sequence to 100009 so the next newly created cluster gets 100010 (`G100010`).
+    {
+        let conn = rusqlite::Connection::open(&state_path).unwrap();
+        conn.execute(
+            "UPDATE sqlite_sequence SET seq = 100009 WHERE name = 'clusters'",
+            [],
+        )
+        .unwrap();
+    }
+    let mut state = StateDb::open(&state_path).unwrap();
+    let c3 = mk_cluster(&[f(4), f(5)]);
+    state
+        .reconcile_clusters(&[c1, c2, c3], &[MediaKind::Video], false)
+        .unwrap();
+    assert_eq!(
+        flush_lane2_clusters(&library, &mut state, &mut pacer, &mut rx)
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Verify all 3 newly created CRDT clusters carry exact matching `cluster_key` & integer `cluster_num`.
+    let active = state.list_active_clusters().unwrap();
+    assert_eq!(active.len(), 3);
+    for (cluster, expected_num, expected_key) in [
+        (&active[0], 1i64, "G00001"),
+        (&active[1], 10_005i64, "G10005"),
+        (&active[2], 100_010i64, "G100010"),
+    ] {
+        assert_eq!(cluster.cluster_num, expected_num);
+        assert_eq!(cluster.cluster_key, expected_key);
+        let item = library
+            .get(cluster.crdt_item_id.clone().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            item.properties[PROP_SIM_CLUSTER_KEY].as_str(),
+            Some(expected_key)
+        );
+        assert_eq!(
+            item.properties[PROP_SIM_CLUSTER_NUM].as_i64(),
+            Some(expected_num)
+        );
+    }
+
+    // Verify indexed integer range query `10001..=10100` matches ONLY `G10005` (NOT `G100010`!).
+    let bucket_10001 = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::All,
+                predicate: ItemFilter {
+                    types: vec![SIMILARITY_CLUSTER_TYPE.into()],
+                    properties: vec![
+                        ItemPropertyFilter {
+                            path: vec![PROP_SIM_CLUSTER_NUM.into()],
+                            operator: ItemPropertyOperator::Gte,
+                            value: ItemScalar::Integer(10_001),
+                        },
+                        ItemPropertyFilter {
+                            path: vec![PROP_SIM_CLUSTER_NUM.into()],
+                            operator: ItemPropertyOperator::Lte,
+                            value: ItemScalar::Integer(10_100),
+                        },
+                    ],
+                }
+                .into(),
+                order: Vec::new(),
+            },
+            String::new(),
+            32,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bucket_10001.entries.len(), 1);
+    assert_eq!(bucket_10001.entries[0].item.title, "G10005");
+
+    // Verify indexed integer range query `100001..=100100` matches ONLY `G100010`.
+    let bucket_100001 = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::All,
+                predicate: ItemFilter {
+                    types: vec![SIMILARITY_CLUSTER_TYPE.into()],
+                    properties: vec![
+                        ItemPropertyFilter {
+                            path: vec![PROP_SIM_CLUSTER_NUM.into()],
+                            operator: ItemPropertyOperator::Gte,
+                            value: ItemScalar::Integer(100_001),
+                        },
+                        ItemPropertyFilter {
+                            path: vec![PROP_SIM_CLUSTER_NUM.into()],
+                            operator: ItemPropertyOperator::Lte,
+                            value: ItemScalar::Integer(100_100),
+                        },
+                    ],
+                }
+                .into(),
+                order: Vec::new(),
+            },
+            String::new(),
+            32,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bucket_100001.entries.len(), 1);
+    assert_eq!(bucket_100001.entries[0].item.title, "G100010");
+
+    let issues = library.schema_issues(String::new(), 128).await.unwrap();
+    assert!(
+        issues.entries.is_empty(),
+        "expected zero Weft schema issues with trove:sim:cluster_num, got {:?}",
+        issues.entries
+    );
+
+    drop(state);
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_clusters_missing_or_mismatched_cluster_num_backfill_idempotently() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_url = format!(
+        "sqlite:{}",
+        tmp.path().join("cluster_num_backfill.sqlite").display()
+    );
+    let owner = Owner::open(&db_url).await.unwrap();
+    let library = Library::local(owner.clone(), "cluster-num-backfill");
+    library.catalog().initialize().await.unwrap();
+    ensure_similarity_schema(&library).await.unwrap();
+
+    // Seed 4 legacy CRDT `trove:similarity_cluster` items simulating pre-upgrade `trove-prod`:
+    // 1. G00001: missing `trove:sim:cluster_num`
+    // 2. G00002: mismatched `trove:sim:cluster_num = 999`
+    // 3. G100010: 6-digit cluster missing `trove:sim:cluster_num`
+    // 4. G00003: already up-to-date (`trove:sim:cluster_num = 3`) -> must not be touched!
+    let mk_legacy_cluster = |temp_id: &str, num: i64, wrong_num: Option<i64>| {
+        let key = format_cluster_key(num);
+        let ext = ExternalId {
+            namespace: SIMILARITY_CLUSTER_EXT_NS.into(),
+            value: key.clone(),
+        };
+        let mut props = ItemProperties::new();
+        props.insert(EXTERNAL_ID_PROPERTY.into(), ext.key().unwrap().into());
+        props.insert(PROP_SIM_TIER.into(), "01-exact".into());
+        props.insert(PROP_SIM_MEDIA_KIND.into(), "video".into());
+        props.insert(PROP_SIM_CLUSTER_KEY.into(), key.clone().into());
+        props.insert(PROP_SIM_MEMBER_COUNT.into(), 2i64.into());
+        props.insert(PROP_SIM_ALGO_VERSION.into(), ALGO_VERSION.into());
+        if let Some(n) = wrong_num {
+            props.insert(PROP_SIM_CLUSTER_NUM.into(), n.into());
+        }
+        ItemMutation::Create {
+            temp_id: temp_id.into(),
+            kind: ItemContentKind::Metadata,
+            types: similarity_cluster_types(),
+            title: key,
+            properties: props,
+            file: None,
+        }
+    };
+
+    let seeded = library
+        .apply(
+            "seed-legacy-clusters".into(),
+            None,
+            vec![
+                mk_legacy_cluster("legacy_1", 1, None),
+                mk_legacy_cluster("legacy_2", 2, Some(999)),
+                mk_legacy_cluster("legacy_100010", 100_010, None),
+                mk_legacy_cluster("current_3", 3, Some(3)),
+            ],
+        )
+        .await
+        .unwrap();
+    let id_1 = seeded.created_items["legacy_1"].clone();
+    let id_2 = seeded.created_items["legacy_2"].clone();
+    let id_100010 = seeded.created_items["legacy_100010"].clone();
+    let id_3 = seeded.created_items["current_3"].clone();
+
+    let mut pacer = AdaptivePacer::new(0);
+    let (_tx, mut rx) = watch::channel(false);
+
+    // First backfill pass repairs exactly the 3 missing/mismatched clusters.
+    let backfilled_1 = backfill_existing_cluster_nums(&library, &mut pacer, &mut rx)
+        .await
+        .unwrap();
+    assert_eq!(backfilled_1, 3);
+
+    for (id, expected_key, expected_num) in [
+        (&id_1, "G00001", 1i64),
+        (&id_2, "G00002", 2i64),
+        (&id_100010, "G100010", 100_010i64),
+        (&id_3, "G00003", 3i64),
+    ] {
+        let item = library.get(id.clone()).await.unwrap();
+        assert_eq!(
+            item.properties[PROP_SIM_CLUSTER_KEY].as_str(),
+            Some(expected_key)
+        );
+        assert_eq!(
+            item.properties[PROP_SIM_CLUSTER_NUM].as_i64(),
+            Some(expected_num)
+        );
+    }
+
+    // Second backfill pass MUST emit 0 redundant mutations and leave Weft `applied_version` unchanged!
+    let version_before = library.state().await.unwrap().applied_version;
+    let backfilled_2 = backfill_existing_cluster_nums(&library, &mut pacer, &mut rx)
+        .await
+        .unwrap();
+    assert_eq!(backfilled_2, 0);
+    let version_after = library.state().await.unwrap().applied_version;
+    assert_eq!(
+        version_before, version_after,
+        "idempotent second backfill pass must emit zero CRDT mutations"
+    );
+
+    let issues = library.schema_issues(String::new(), 128).await.unwrap();
+    assert!(issues.entries.is_empty());
+
+    // Also verify end-to-end through `run_analysis_cycle` with an existing `StateDb` whose cluster
+    // membership did NOT change (`dirty = 0`), simulating live `trove-prod` after upgrade!
+    let cycle_library = Library::local(owner.clone(), "cluster-num-backfill-cycle");
+    cycle_library.catalog().initialize().await.unwrap();
+    let cas_root = tmp.path().join("cas_backfill_cycle");
+    std::fs::create_dir_all(&cas_root).unwrap();
+    let img_path = tmp.path().join("dup.png");
+    let mut pixels = vec![0u8; 64 * 64];
+    for (idx, px) in pixels.iter_mut().enumerate() {
+        *px = ((idx as u32 * 17 + 11) % 240 + 8) as u8;
+    }
+    image::GrayImage::from_raw(64, 64, pixels)
+        .unwrap()
+        .save(&img_path)
+        .unwrap();
+    let (img_hash, img_size) = write_cas_object(&cas_root, &img_path);
+
+    let mut img_seed = Vec::new();
+    push_represented_file(
+        &mut img_seed,
+        "bf_1",
+        "bf_1.png",
+        &img_hash,
+        img_size,
+        "image",
+        "image/png",
+    );
+    push_represented_file(
+        &mut img_seed,
+        "bf_2",
+        "bf_2.png",
+        &img_hash,
+        img_size,
+        "image",
+        "image/png",
+    );
+    cycle_library
+        .apply("seed-bf-images".into(), None, img_seed)
+        .await
+        .unwrap();
+
+    let mut cycle_state = StateDb::open_in_memory().unwrap();
+    let cfg = AnalyzerConfig {
+        cas_root,
+        media_kind_filter: MediaKindFilter::Image,
+        workers: 1,
+        batch_interval_ms: 0,
+        cluster_every: 10,
+        extract: ExtractConfig::default(),
+        dry_run: false,
+    };
+    let r1 = run_analysis_cycle(&cycle_library, &mut cycle_state, &cfg, &mut rx)
+        .await
+        .unwrap();
+    assert_eq!(r1.phase0_clusters_flushed, 1);
+    assert!(r1.lane2_clusters_flushed >= 1);
+    assert_eq!(r1.backfilled_cluster_nums, 0);
+
+    // Strip `trove:sim:cluster_num` from the synced CRDT cluster while `StateDb` stays clean (`dirty = 0`).
+    let cluster_crdt_id = cycle_state.list_active_clusters().unwrap()[0]
+        .crdt_item_id
+        .clone()
+        .unwrap();
+    cycle_library
+        .apply(
+            "strip-cluster-num-simulating-legacy".into(),
+            None,
+            vec![ItemMutation::EditProperties {
+                item: ItemRef::Id(cluster_crdt_id.clone()),
+                mutations: vec![weft_core::items::ItemPropertyMutation::MapDelete {
+                    path: Vec::new(),
+                    key: PROP_SIM_CLUSTER_NUM.into(),
+                }],
+            }],
+        )
+        .await
+        .unwrap();
+    assert!(
+        !cycle_library
+            .get(cluster_crdt_id.clone())
+            .await
+            .unwrap()
+            .properties
+            .contains_key(PROP_SIM_CLUSTER_NUM)
+    );
+
+    // Next `run_analysis_cycle` backfills `trove:sim:cluster_num = 1` without touching cluster edges!
+    let r2 = run_analysis_cycle(&cycle_library, &mut cycle_state, &cfg, &mut rx)
+        .await
+        .unwrap();
+    assert_eq!(r2.lane2_clusters_flushed, 0);
+    assert_eq!(r2.backfilled_cluster_nums, 1);
+    assert_eq!(
+        cycle_library.get(cluster_crdt_id).await.unwrap().properties[PROP_SIM_CLUSTER_NUM].as_i64(),
+        Some(1)
+    );
+
+    // Third cycle is a complete zero-mutation no-op.
+    let cycle_version_before = cycle_library.state().await.unwrap().applied_version;
+    let r3 = run_analysis_cycle(&cycle_library, &mut cycle_state, &cfg, &mut rx)
+        .await
+        .unwrap();
+    assert_eq!(r3.backfilled_cluster_nums, 0);
+    assert_eq!(r3.lane2_clusters_flushed, 0);
+    assert_eq!(
+        cycle_library.state().await.unwrap().applied_version,
+        cycle_version_before
+    );
+    assert!(
+        cycle_library
+            .schema_issues(String::new(), 128)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+
+    drop(cycle_library);
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+/// Codex P1 regressions for `backfill_existing_cluster_nums`:
+/// 1. Deleting/regressing `trove:sim:cluster_num` after an earlier backfill MUST re-apply
+///    using a fresh snapshot-version-scoped `command_id` instead of replaying a stale receipt.
+/// 2. A malformed `trove:sim:cluster_key` (e.g. `"Gbad"`) MUST fall back to parsing `item.title`
+///    (e.g. `"G100010"`) and rewrite BOTH canonical `trove:sim:cluster_key` and `trove:sim:cluster_num`.
+#[tokio::test]
+async fn backfill_cluster_num_repairs_after_regression_and_malformed_cluster_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_url = format!(
+        "sqlite:{}",
+        tmp.path().join("cluster_num_p1.sqlite").display()
+    );
+    let owner = Owner::open(&db_url).await.unwrap();
+    let library = Library::local(owner.clone(), "cluster-num-p1");
+    library.catalog().initialize().await.unwrap();
+    ensure_similarity_schema(&library).await.unwrap();
+
+    // Cluster 1: normal missing `cluster_num`, which we'll repair, then regress back to missing, then re-repair!
+    let ext_1 = ExternalId {
+        namespace: SIMILARITY_CLUSTER_EXT_NS.into(),
+        value: "G00001".into(),
+    };
+    let mut props_1 = ItemProperties::new();
+    props_1.insert(EXTERNAL_ID_PROPERTY.into(), ext_1.key().unwrap().into());
+    props_1.insert(PROP_SIM_TIER.into(), "01-exact".into());
+    props_1.insert(PROP_SIM_MEDIA_KIND.into(), "video".into());
+    props_1.insert(PROP_SIM_CLUSTER_KEY.into(), "G00001".into());
+    props_1.insert(PROP_SIM_MEMBER_COUNT.into(), 2i64.into());
+    props_1.insert(PROP_SIM_ALGO_VERSION.into(), ALGO_VERSION.into());
+
+    // Cluster 2: malformed `trove:sim:cluster_key = "Gbad"` with valid 6-digit title `"G100010"`.
+    let ext_bad = ExternalId {
+        namespace: SIMILARITY_CLUSTER_EXT_NS.into(),
+        value: "G100010".into(),
+    };
+    let mut props_bad = ItemProperties::new();
+    props_bad.insert(EXTERNAL_ID_PROPERTY.into(), ext_bad.key().unwrap().into());
+    props_bad.insert(PROP_SIM_TIER.into(), "01-exact".into());
+    props_bad.insert(PROP_SIM_MEDIA_KIND.into(), "video".into());
+    props_bad.insert(PROP_SIM_CLUSTER_KEY.into(), "Gbad".into());
+    props_bad.insert(PROP_SIM_MEMBER_COUNT.into(), 2i64.into());
+    props_bad.insert(PROP_SIM_ALGO_VERSION.into(), ALGO_VERSION.into());
+
+    let seeded = library
+        .apply(
+            "seed-p1-backfill-cases".into(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "c1".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: similarity_cluster_types(),
+                    title: "G00001".into(),
+                    properties: props_1,
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "c_bad".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: similarity_cluster_types(),
+                    title: "G100010".into(),
+                    properties: props_bad,
+                    file: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let id_1 = seeded.created_items["c1"].clone();
+    let id_bad = seeded.created_items["c_bad"].clone();
+
+    let mut pacer = AdaptivePacer::new(0);
+    let (_tx, mut rx) = watch::channel(false);
+
+    // Pass 1 repairs BOTH `c1` (missing cluster_num) and `c_bad` (malformed cluster_key -> title fallback).
+    assert_eq!(
+        backfill_existing_cluster_nums(&library, &mut pacer, &mut rx)
+            .await
+            .unwrap(),
+        2
+    );
+    let item_1 = library.get(id_1.clone()).await.unwrap();
+    assert_eq!(
+        item_1.properties[PROP_SIM_CLUSTER_KEY].as_str(),
+        Some("G00001")
+    );
+    assert_eq!(item_1.properties[PROP_SIM_CLUSTER_NUM].as_i64(), Some(1));
+
+    let item_bad = library.get(id_bad.clone()).await.unwrap();
+    assert_eq!(
+        item_bad.properties[PROP_SIM_CLUSTER_KEY].as_str(),
+        Some("G100010"),
+        "malformed cluster_key must fall back to title and be rewritten canonically"
+    );
+    assert_eq!(
+        item_bad.properties[PROP_SIM_CLUSTER_NUM].as_i64(),
+        Some(100_010)
+    );
+
+    // Regress `c1` back to missing `trove:sim:cluster_num` (identical observed property state as Pass 1!).
+    library
+        .apply(
+            "regress-c1-delete-cluster-num".into(),
+            None,
+            vec![ItemMutation::EditProperties {
+                item: ItemRef::Id(id_1.clone()),
+                mutations: vec![weft_core::items::ItemPropertyMutation::MapDelete {
+                    path: Vec::new(),
+                    key: PROP_SIM_CLUSTER_NUM.into(),
+                }],
+            }],
+        )
+        .await
+        .unwrap();
+    assert!(
+        !library
+            .get(id_1.clone())
+            .await
+            .unwrap()
+            .properties
+            .contains_key(PROP_SIM_CLUSTER_NUM)
+    );
+
+    // Pass 2 MUST use a fresh command_id (from the new read version) and actually re-apply `cluster_num = 1`!
+    assert_eq!(
+        backfill_existing_cluster_nums(&library, &mut pacer, &mut rx)
+            .await
+            .unwrap(),
+        1
+    );
+    let item_1_repaired = library.get(id_1.clone()).await.unwrap();
+    assert_eq!(
+        item_1_repaired.properties[PROP_SIM_CLUSTER_NUM].as_i64(),
+        Some(1),
+        "re-repair after regression must not silently replay the prior durable receipt"
+    );
+
+    // Pass 3 is a zero-mutation no-op.
+    let ver_before = library.state().await.unwrap().applied_version;
+    assert_eq!(
+        backfill_existing_cluster_nums(&library, &mut pacer, &mut rx)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(library.state().await.unwrap().applied_version, ver_before);
+    assert!(
+        library
+            .schema_issues(String::new(), 128)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+
+    drop(library);
+    owner.close().await.unwrap();
 }

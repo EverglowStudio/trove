@@ -10,12 +10,13 @@ use crate::{
         PROP_MEDIA_CLARITY_SCORE, PROP_MEDIA_CODEC, PROP_MEDIA_EFFECTIVE_RESOLUTION,
         PROP_MEDIA_FP_ALGO, PROP_MEDIA_FP_DIGEST, PROP_MEDIA_FPS_MILLI, PROP_MEDIA_PDQ_HEX,
         PROP_MEDIA_VPDQ_SUMMARY, PROP_SIM_ALGO_VERSION, PROP_SIM_CLARITY_GRADE,
-        PROP_SIM_CLARITY_SCORE, PROP_SIM_CLUSTER_KEY, PROP_SIM_EFFECTIVE_RESOLUTION,
-        PROP_SIM_MATCH_NOTE, PROP_SIM_MEDIA_KIND, PROP_SIM_MEMBER_COUNT, PROP_SIM_OVERLAP_MS,
-        PROP_SIM_RANK, PROP_SIM_SIMILARITY_BPS, PROP_SIM_SORT_ORDINAL, PROP_SIM_TIER,
-        SIMILARITY_CLUSTER_EXT_NS, SIMILARITY_CLUSTER_TYPE, SIMILARITY_MEMBER_RELATION,
-        SIMILARITY_SOURCE, SimilarityTier, clarity_grade, ensure_similarity_schema,
-        is_empty_media_file, similarity_cluster_types, sort_ordinal,
+        PROP_SIM_CLARITY_SCORE, PROP_SIM_CLUSTER_KEY, PROP_SIM_CLUSTER_NUM,
+        PROP_SIM_EFFECTIVE_RESOLUTION, PROP_SIM_MATCH_NOTE, PROP_SIM_MEDIA_KIND,
+        PROP_SIM_MEMBER_COUNT, PROP_SIM_OVERLAP_MS, PROP_SIM_RANK, PROP_SIM_SIMILARITY_BPS,
+        PROP_SIM_SORT_ORDINAL, PROP_SIM_TIER, SIMILARITY_CLUSTER_EXT_NS, SIMILARITY_CLUSTER_TYPE,
+        SIMILARITY_MEMBER_RELATION, SIMILARITY_SOURCE, SimilarityTier, clarity_grade,
+        ensure_similarity_schema, format_cluster_key, is_empty_media_file,
+        similarity_cluster_types, sort_ordinal,
     },
     extract::{AnalyzedMedia, ExtractConfig, ExtractError, analyze_media},
     index::{MihConfig, MihIndex},
@@ -35,7 +36,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 use trove_core::library::{
     ItemContentKind, ItemEdge, ItemEdgePredicate, ItemFilter, ItemMutation, ItemOrderTarget,
     ItemPredicate, ItemProperties, ItemPropertyFilter, ItemPropertyOperator, ItemQuery,
-    ItemQueryScope, ItemRef, ItemRelationDirection, ItemScalar, Library,
+    ItemQueryPageRequest, ItemQueryScope, ItemRef, ItemRelationDirection, ItemScalar, Library,
     catalog::{
         ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, CATALOG_TYPE, CONFIRMED_PROPERTY,
         ChangeSummaryBatchPacker, ChangeSummaryBudgetLimits, EXTERNAL_ID_PROPERTY, ExternalId,
@@ -126,6 +127,7 @@ pub struct CycleReport {
     pub discovered_files: usize,
     pub hydrated_clusters: usize,
     pub phase0_clusters_flushed: usize,
+    pub backfilled_cluster_nums: usize,
     pub analyzed_ok: usize,
     pub analyzed_errors: usize,
     pub lane1_files_flushed: usize,
@@ -407,18 +409,22 @@ pub async fn hydrate_existing_clusters_from_crdt(
                 continue;
             }
             let item = library.get(entry.item.id.clone()).await?;
-            let Some(cluster_key) = item
+            let Some(cluster_num) = item
                 .properties
                 .get(PROP_SIM_CLUSTER_KEY)
                 .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| (!item.summary.title.is_empty()).then(|| item.summary.title.clone()))
+                .and_then(parse_cluster_num)
+                .or_else(|| parse_cluster_num(&item.summary.title))
+                .or_else(|| {
+                    item.properties
+                        .get(PROP_SIM_CLUSTER_NUM)
+                        .and_then(Value::as_i64)
+                        .filter(|&n| n > 0)
+                })
             else {
                 continue;
             };
-            let Some(cluster_num) = parse_cluster_num(&cluster_key) else {
-                continue;
-            };
+            let cluster_key = format_cluster_key(cluster_num);
             let Some(tier) = item
                 .properties
                 .get(PROP_SIM_TIER)
@@ -683,6 +689,14 @@ pub async fn run_analysis_cycle(
     }
 
     if !config.dry_run {
+        report.backfilled_cluster_nums =
+            backfill_existing_cluster_nums(library, &mut pacer, shutdown).await?;
+        if report.backfilled_cluster_nums > 0 {
+            tracing::info!(
+                backfilled_cluster_nums = report.backfilled_cluster_nums,
+                "backfilled indexed trove:sim:cluster_num on existing CRDT similarity clusters"
+            );
+        }
         report.lane1_files_flushed += flush_lane1_files(
             library,
             state,
@@ -1531,6 +1545,159 @@ async fn delete_cluster_in_crdt(
     Ok(())
 }
 
+/// Scan all live `trove:similarity_cluster` items in CRDT and idempotently backfill or
+/// repair `trove:sim:cluster_num` (and keep `trove:sim:cluster_key` in lockstep) inside
+/// `ChangeSummaryBatchPacker`-bounded single-flight batches.
+pub async fn backfill_existing_cluster_nums(
+    library: &Library,
+    pacer: &mut AdaptivePacer,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<usize, SyncError> {
+    let mut to_update: Vec<(String, i64, String, bool, String)> = Vec::new();
+    let mut after = String::new();
+    let paths = vec![
+        vec![PROP_SIM_CLUSTER_KEY.to_owned()],
+        vec![PROP_SIM_CLUSTER_NUM.to_owned()],
+    ];
+
+    loop {
+        if *shutdown.borrow() {
+            return Err(SyncError::Cancelled);
+        }
+        let page = library
+            .query_page(ItemQueryPageRequest {
+                query: ItemQuery {
+                    scope: ItemQueryScope::All,
+                    predicate: ItemFilter {
+                        types: vec![SIMILARITY_CLUSTER_TYPE.into()],
+                        properties: Vec::new(),
+                    }
+                    .into(),
+                    order: Vec::new(),
+                },
+                after,
+                limit: 128,
+                paths: paths.clone(),
+            })
+            .await?;
+
+        let page_ver = format!("{}@{}", page.version.epoch, page.version.change_head);
+        for (entry, prop_entry) in page.page.entries.iter().zip(&page.properties) {
+            if !entry.item.alive {
+                continue;
+            }
+            let mut prop_key: Option<&str> = None;
+            let mut prop_num: Option<i64> = None;
+            let mut prop_num_present = false;
+            for rv in &prop_entry.values {
+                if rv.path.len() == 1 {
+                    if rv.path[0] == PROP_SIM_CLUSTER_KEY {
+                        prop_key = rv.value.as_ref().and_then(Value::as_str);
+                    } else if rv.path[0] == PROP_SIM_CLUSTER_NUM {
+                        prop_num_present = rv.value.is_some();
+                        prop_num = rv.value.as_ref().and_then(Value::as_i64);
+                    }
+                }
+            }
+
+            let Some(cluster_num) = prop_key
+                .and_then(parse_cluster_num)
+                .or_else(|| parse_cluster_num(&entry.item.title))
+            else {
+                continue;
+            };
+            let canonical_key = format_cluster_key(cluster_num);
+            let needs_num = prop_num != Some(cluster_num);
+            let needs_key = prop_key != Some(canonical_key.as_str());
+            if !needs_num && !needs_key {
+                continue;
+            }
+
+            let observed_key = prop_key.unwrap_or("missing");
+            let observed_num = if let Some(n) = prop_num {
+                n.to_string()
+            } else if prop_num_present {
+                "invalid".to_owned()
+            } else {
+                "missing".to_owned()
+            };
+            let observed_tag = format!("{page_ver}:{observed_key}:{observed_num}");
+            to_update.push((
+                entry.item.id.clone(),
+                cluster_num,
+                canonical_key,
+                needs_key,
+                observed_tag,
+            ));
+        }
+
+        if !page.page.has_more || page.page.through.is_empty() {
+            break;
+        }
+        after = page.page.through;
+    }
+
+    if to_update.is_empty() {
+        return Ok(0);
+    }
+
+    let mut packer: ChangeSummaryBatchPacker<(String, i64)> =
+        ChangeSummaryBatchPacker::new(ChangeSummaryBudgetLimits::default())?;
+    for (item_id, cluster_num, canonical_key, needs_key, observed_tag) in to_update {
+        let mut prop_muts = Vec::with_capacity(if needs_key { 2 } else { 1 });
+        if needs_key {
+            prop_muts.push(ItemPropertyMutation::MapSet {
+                path: Vec::new(),
+                key: PROP_SIM_CLUSTER_KEY.into(),
+                value: ItemPropertyValue::Json(Value::from(canonical_key)),
+            });
+        }
+        prop_muts.push(ItemPropertyMutation::MapSet {
+            path: Vec::new(),
+            key: PROP_SIM_CLUSTER_NUM.into(),
+            value: ItemPropertyValue::Json(Value::from(cluster_num)),
+        });
+        let scope_key = format!("{item_id}:{observed_tag}");
+        packer.push(
+            (scope_key, cluster_num),
+            vec![ItemMutation::EditProperties {
+                item: ItemRef::Id(item_id),
+                mutations: prop_muts,
+            }],
+        )?;
+    }
+
+    let mut backfilled = 0usize;
+    for batch in packer.finish() {
+        if *shutdown.borrow() {
+            return Err(SyncError::Cancelled);
+        }
+        let mutations = batch.flattened_mutations();
+        let revisions: Vec<(&str, i64)> = batch
+            .units
+            .iter()
+            .map(|((scope_key, num), _)| (scope_key.as_str(), *num))
+            .collect();
+        let command_id = deterministic_command_id(
+            "trove:media-analysis:cluster-num-v1",
+            &revisions,
+            &mutations,
+        )?;
+        let started = Instant::now();
+        let result = library.apply(command_id, None, mutations).await?;
+        let rtt = started.elapsed();
+        if !result.receipt.applied || !result.receipt.durable {
+            return Err(SyncError::Connect(ConnectError::internal(
+                "cluster_num backfill Apply was not durably acknowledged",
+            )));
+        }
+        backfilled += batch.units.len();
+        pacer.pace_after_apply(rtt, shutdown).await?;
+    }
+
+    Ok(backfilled)
+}
+
 fn build_cluster_properties(cluster: &StoredCluster) -> Result<ItemProperties, ConnectError> {
     let ext = ExternalId {
         namespace: SIMILARITY_CLUSTER_EXT_NS.into(),
@@ -1547,6 +1714,7 @@ fn build_cluster_properties(cluster: &StoredCluster) -> Result<ItemProperties, C
         PROP_SIM_CLUSTER_KEY.into(),
         cluster.cluster_key.clone().into(),
     );
+    props.insert(PROP_SIM_CLUSTER_NUM.into(), cluster.cluster_num.into());
     props.insert(
         PROP_SIM_MEMBER_COUNT.into(),
         (cluster.members.len() as i64).into(),

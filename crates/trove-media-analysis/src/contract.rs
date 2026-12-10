@@ -16,8 +16,10 @@ use weft_core::{
     },
 };
 
-/// Additive SchemaSet command ID for media similarity declarations.
+/// Additive SchemaSet command ID for media similarity declarations (v1, immutable once applied).
 pub const MEDIA_SIMILARITY_SCHEMA_ID: &str = "trove:catalog:media-similarity-schema:v1";
+/// Additive SchemaSet v2 command ID declaring indexed integer `trove:sim:cluster_num`.
+pub const MEDIA_SIMILARITY_SCHEMA_V2_ID: &str = "trove:catalog:media-similarity-schema:v2";
 
 /// Cluster item type (`types: ["trove:catalog", "trove:similarity_cluster"]`).
 pub const SIMILARITY_CLUSTER_TYPE: &str = "trove:similarity_cluster";
@@ -57,6 +59,9 @@ pub const PROP_MEDIA_FPS_MILLI: &str = "trove:media:fps_milli";
 pub const PROP_SIM_TIER: &str = "trove:sim:tier";
 pub const PROP_SIM_MEDIA_KIND: &str = "trove:sim:media_kind";
 pub const PROP_SIM_CLUSTER_KEY: &str = "trove:sim:cluster_key";
+pub const PROP_SIM_CLUSTER_NUM: &str = "trove:sim:cluster_num";
+/// Alias matching `trove_core::library::catalog::facts::SIM_CLUSTER_NUM`.
+pub const SIM_CLUSTER_NUM: &str = PROP_SIM_CLUSTER_NUM;
 pub const PROP_SIM_MEMBER_COUNT: &str = "trove:sim:member_count";
 pub const PROP_SIM_ALGO_VERSION: &str = "trove:sim:algo_version";
 
@@ -247,28 +252,70 @@ pub fn media_similarity_schema() -> SchemaSet {
     set
 }
 
-/// Idempotently install `trove:catalog:media-similarity-schema:v1` if it is not
-/// already present in the workspace.
+/// Build the additive v2 `SchemaSet` declaring indexed integer `trove:sim:cluster_num`
+/// for exact O(log N) numeric range bucketing without mutating immutable v1.
+pub fn media_similarity_schema_v2() -> SchemaSet {
+    let mut set = SchemaSet::new(MEDIA_SIMILARITY_SCHEMA_V2_ID);
+    set.property(
+        PROP_SIM_CLUSTER_NUM,
+        ItemSchemaValueType::Integer,
+        ItemSchemaCardinality::One,
+        true,
+    );
+    set
+}
+
+/// Idempotently install `trove:catalog:media-similarity-schema:v1` and additive v2
+/// (`trove:catalog:media-similarity-schema:v2` declaring indexed integer `trove:sim:cluster_num`)
+/// if either is not already present in the workspace.
 pub async fn ensure_similarity_schema(library: &Library) -> Result<bool, ConnectError> {
-    if is_similarity_schema_installed(library).await? {
-        return Ok(false);
-    }
-    let mutations = media_similarity_schema().mutations()?;
-    match library
-        .apply(MEDIA_SIMILARITY_SCHEMA_ID.into(), None, mutations)
-        .await
-    {
+    let installed_v1 = if is_similarity_schema_installed(library).await? {
+        false
+    } else {
+        apply_schema_set_idempotent(
+            library,
+            MEDIA_SIMILARITY_SCHEMA_ID,
+            media_similarity_schema(),
+            is_similarity_schema_installed(library),
+        )
+        .await?
+    };
+    let installed_v2 = if is_cluster_num_schema_installed(library).await? {
+        false
+    } else {
+        apply_schema_set_idempotent(
+            library,
+            MEDIA_SIMILARITY_SCHEMA_V2_ID,
+            media_similarity_schema_v2(),
+            is_cluster_num_schema_installed(library),
+        )
+        .await?
+    };
+    Ok(installed_v1 || installed_v2)
+}
+
+async fn apply_schema_set_idempotent<F>(
+    library: &Library,
+    schema_id: &str,
+    schema: SchemaSet,
+    verify_installed: F,
+) -> Result<bool, ConnectError>
+where
+    F: std::future::Future<Output = Result<bool, ConnectError>>,
+{
+    let mutations = schema.mutations()?;
+    match library.apply(schema_id.into(), None, mutations).await {
         Ok(result) if result.receipt.applied && result.receipt.durable => Ok(true),
-        Ok(_) => Err(ConnectError::internal(
-            "media similarity schema command was not durably applied",
-        )),
+        Ok(_) => Err(ConnectError::internal(format!(
+            "media similarity schema command {schema_id} was not durably applied"
+        ))),
         Err(err)
             if matches!(
                 err.code,
                 connectrpc::ErrorCode::Aborted | connectrpc::ErrorCode::AlreadyExists
             ) =>
         {
-            if is_similarity_schema_installed(library).await? {
+            if verify_installed.await? {
                 Ok(false)
             } else {
                 Err(err)
@@ -291,6 +338,11 @@ async fn is_similarity_schema_installed(library: &Library) -> Result<bool, Conne
     Ok(prop_names.contains(PROP_MEDIA_ANALYZED_HASH)
         && prop_names.contains(PROP_SIM_CLUSTER_KEY)
         && prop_names.contains(PROP_SIM_SORT_ORDINAL))
+}
+
+async fn is_cluster_num_schema_installed(library: &Library) -> Result<bool, ConnectError> {
+    let prop_names = query_schema_definition_names(library, PROPERTY_SCHEMA_TYPE).await?;
+    Ok(prop_names.contains(PROP_SIM_CLUSTER_NUM))
 }
 
 async fn query_schema_definition_names(
