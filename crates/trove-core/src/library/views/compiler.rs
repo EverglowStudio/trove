@@ -37,14 +37,14 @@ pub struct ViewCompilationCache {
 /// Adaptive parent counts and repeated work/creator hydration reads are shared
 /// across descendants compiled from one immutable pinned Item snapshot.
 pub struct ViewReadSnapshot {
-    reads: ItemReadSnapshot,
+    reads: Arc<ItemReadSnapshot>,
     cache: ViewCompilationCache,
 }
 
 impl ViewReadSnapshot {
     pub fn new(reads: ItemReadSnapshot) -> Self {
         Self {
-            reads,
+            reads: Arc::new(reads),
             cache: ViewCompilationCache::default(),
         }
     }
@@ -64,6 +64,7 @@ pub struct ViewCompiler<'a> {
 enum ReadFrom<'a> {
     Owner(Arc<Owner>),
     Snapshot(&'a ItemReadSnapshot),
+    Pinned(Arc<ItemReadSnapshot>),
 }
 
 impl<'a> ViewCompiler<'a> {
@@ -106,9 +107,13 @@ impl<'a> ViewCompiler<'a> {
 
     pub fn pinned_for_compilation(snapshot: &'a ViewReadSnapshot, space: ItemSpaceKey) -> Self {
         Self {
+            source: ReadFrom::Pinned(Arc::clone(&snapshot.reads)),
+            state: ViewReadState {
+                space,
+                version: snapshot.reads.version().clone(),
+            },
             counts: Some(&snapshot.cache.counts),
             hydration: Some(&snapshot.cache.hydration),
-            ..Self::pinned(snapshot.items(), space)
         }
     }
 
@@ -126,6 +131,21 @@ impl<'a> ViewCompiler<'a> {
             ReadFrom::Owner(owner) => owner.storage(operation).await,
             ReadFrom::Snapshot(reads) => {
                 reads.read(async move |store| operation(store).await).await
+            }
+            ReadFrom::Pinned(reads) => {
+                // Run pinned SQLite planning on a fresh task stack (matching `Owner::storage`)
+                // so deep derived-catalog compilation stacks never overflow 2 MiB debug stacks.
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let reads = Arc::clone(reads);
+                    handle
+                        .spawn(async move {
+                            reads.read(async move |store| operation(store).await).await
+                        })
+                        .await
+                        .map_err(|_| ConnectError::internal("pinned view read task failed"))?
+                } else {
+                    reads.read(async move |store| operation(store).await).await
+                }
             }
         }
     }

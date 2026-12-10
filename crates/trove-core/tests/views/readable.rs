@@ -801,6 +801,7 @@ async fn mixed_file_directory_fixture() {
         },
         date_sources: Vec::new(),
         independent: false,
+        omit_if_empty: false,
         next: definition.tree.clone(),
     };
     let branch = |next, selected: Vec<String>| Node {
@@ -816,6 +817,7 @@ async fn mixed_file_directory_fixture() {
                     predicate: ItemPredicate::Ids { ids: selected },
                     date_sources: Vec::new(),
                     independent: false,
+                    omit_if_empty: false,
                     next,
                 },
                 member_branch.clone(),

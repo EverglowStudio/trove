@@ -731,26 +731,27 @@ impl<R: ViewRead> Views<'_, R> {
                 directories: true,
             } => {
                 let inherited_mtime = inherited_calendar_mtime(directory);
-                let mut entries = branches
-                    .iter()
-                    .map(|branch| {
-                        Ok(ExecutedEntry::plain(
-                            directory_entry_with_mtime(
-                                plan::child_key(
-                                    directory,
-                                    node,
-                                    GroupValue::Branch {
-                                        id: branch.id.clone(),
-                                    },
-                                    &branch.next,
-                                ),
-                                date_layout::clean_directory_component(&branch.label)?,
-                                inherited_mtime,
+                let mut entries = Vec::new();
+                for (index, branch) in branches.iter().enumerate() {
+                    if !Box::pin(self.branch_directory_visible(selection, branches, index)).await? {
+                        continue;
+                    }
+                    entries.push(ExecutedEntry::plain(
+                        directory_entry_with_mtime(
+                            plan::child_key(
+                                directory,
+                                node,
+                                GroupValue::Branch {
+                                    id: branch.id.clone(),
+                                },
+                                &branch.next,
                             ),
-                            false,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, ConnectError>>()?;
+                            date_layout::clean_directory_component(&branch.label)?,
+                            inherited_mtime,
+                        ),
+                        false,
+                    ));
+                }
                 assign_materialized(&mut entries)?;
                 return Ok(entries
                     .into_iter()

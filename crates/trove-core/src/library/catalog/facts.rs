@@ -46,7 +46,7 @@ pub const DATE_FACTS: &str = "trove:date_facts";
 pub const PRESENTATION_FACTS: &str = "trove:presentation_facts";
 
 // Media analysis and similarity CRDT contract constants.
-pub use super::schema::MEDIA_SIMILARITY_SCHEMA_ID;
+pub use super::schema::{MEDIA_SIMILARITY_SCHEMA_ID, MEDIA_SIMILARITY_SCHEMA_V2_ID};
 pub use super::{
     SIMILARITY_CLUSTER_NAMESPACE, SIMILARITY_CLUSTER_TYPE, SIMILARITY_MEMBER_RELATION,
 };
@@ -70,6 +70,7 @@ pub const MEDIA_FPS_MILLI: &str = "trove:media:fps_milli";
 pub const SIM_TIER: &str = "trove:sim:tier";
 pub const SIM_MEDIA_KIND: &str = "trove:sim:media_kind";
 pub const SIM_CLUSTER_KEY: &str = "trove:sim:cluster_key";
+pub const SIM_CLUSTER_NUM: &str = "trove:sim:cluster_num";
 pub const SIM_MEMBER_COUNT: &str = "trove:sim:member_count";
 pub const SIM_ALGO_VERSION: &str = "trove:sim:algo_version";
 pub const SIM_RANK: &str = "trove:sim:rank";

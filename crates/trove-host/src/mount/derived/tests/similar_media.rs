@@ -12,9 +12,9 @@ use trove_core::library::{
             MEDIA_CLARITY_GRADE, MEDIA_CLARITY_SCORE, MEDIA_CODEC, MEDIA_EFFECTIVE_RESOLUTION,
             MEDIA_FP_ALGO, MEDIA_FP_DIGEST, MEDIA_FPS_MILLI, MEDIA_PDQ_HEX, MEDIA_VPDQ_SUMMARY,
             SIM_ALGO_VERSION, SIM_CLARITY_GRADE, SIM_CLARITY_SCORE, SIM_CLUSTER_KEY,
-            SIM_EFFECTIVE_RESOLUTION, SIM_MATCH_NOTE, SIM_MEDIA_KIND, SIM_MEMBER_COUNT,
-            SIM_OVERLAP_MS, SIM_RANK, SIM_SIMILARITY_BPS, SIM_SORT_ORDINAL, SIM_TIER,
-            SIM_TIER_CLIP_OVERLAP, SIM_TIER_EXACT,
+            SIM_CLUSTER_NUM, SIM_EFFECTIVE_RESOLUTION, SIM_MATCH_NOTE, SIM_MEDIA_KIND,
+            SIM_MEMBER_COUNT, SIM_OVERLAP_MS, SIM_RANK, SIM_SIMILARITY_BPS, SIM_SORT_ORDINAL,
+            SIM_TIER, SIM_TIER_CLIP_OVERLAP, SIM_TIER_EXACT,
         },
         projection::{PublicationMetadata, PublishedFile},
         record_mutation,
@@ -105,6 +105,8 @@ async fn create_pair_cluster(
     base_ordinal: i64,
     match_note: Option<&str>,
 ) -> String {
+    let cluster_num =
+        trove_core::library::views::parse_cluster_key_num(cluster_key).unwrap() as i64;
     let mut mutations = vec![
         record_mutation(
             "cluster".into(),
@@ -119,6 +121,7 @@ async fn create_pair_cluster(
                     (SIM_TIER.into(), tier.into()),
                     (SIM_MEDIA_KIND.into(), "video".into()),
                     (SIM_CLUSTER_KEY.into(), cluster_key.into()),
+                    (SIM_CLUSTER_NUM.into(), cluster_num.into()),
                     (SIM_MEMBER_COUNT.into(), 2.into()),
                     (SIM_ALGO_VERSION.into(), 1.into()),
                 ]
@@ -655,8 +658,75 @@ async fn run_partial_similar_media(
     .await
 }
 
+async fn run_tier_fallback_similar_media(
+    store: &CatalogStore,
+    ns: &Namespace,
+    mount_id: &str,
+    request: &DerivedMount,
+    space: &trove_core::library::ItemSpaceKey,
+    old: Entry,
+    expected_tier: &str,
+) -> Entry {
+    let prev = store
+        .derived_generations(mount_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| {
+            row.boundary_id == request.boundary_id
+                && row.phase == weft_mount_catalog::DerivedPhase::Current
+        })
+        .unwrap()
+        .binding;
+    let snap = ns.pin(&request.plan, space).await.unwrap().unwrap();
+    let DerivedRefresh::Partial {
+        plan: move_plan,
+        dirty_directories: move_dirs,
+        dirty_subtrees: move_subs,
+        ..
+    } = snap.reader.plan_refresh(&prev, &snap.input).await.unwrap()
+    else {
+        panic!("expected tier-level Partial refresh for {expected_tier}");
+    };
+    assert_eq!(move_subs.len(), 1);
+    assert_eq!(move_dirs.len(), 2); // boundary root + affected tier
+    let move_tier_key: DirectoryKey =
+        decode(move_subs.iter().next().unwrap(), MAX_DERIVED_KEY_BYTES).unwrap();
+    assert_eq!(
+        move_tier_key.node,
+        format!("similar_media:{expected_tier}:buckets")
+    );
+    let candidate = Box::pin(store.begin_derived_using(mount_id, request, Some(&snap)))
+        .await
+        .unwrap();
+    let next_ref = Box::pin(store.complete_derived_using(
+        mount_id,
+        &candidate.binding,
+        &move_plan,
+        Some(DerivedReuse {
+            previous: &prev,
+            dirty_directories: &move_dirs,
+            dirty_subtrees: &move_subs,
+            root_append: None,
+        }),
+        Some(&snap),
+    ))
+    .await
+    .unwrap();
+    Box::pin(generation::install_generation(
+        store,
+        next_ref,
+        Some(old.stamp()),
+    ))
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn similar_media_bucket_cow_refresh_shares_untouched_sibling_buckets_and_tiers() {
+    Box::pin(exercise_similar_media_bucket_cow_refresh()).await;
+}
+
+async fn exercise_similar_media_bucket_cow_refresh() {
     let tmp = tempfile::tempdir().unwrap();
     let host = Box::pin(crate::TroveHost::initialize(mount_tests::library(
         &tmp.path().join("library"),
@@ -753,7 +823,8 @@ async fn similar_media_bucket_cow_refresh_shares_untouched_sibling_buckets_and_t
 
     // 1. Add cluster `G00050` in `01-exact` -> must dirty ONLY `01-exact/G00001-G00100`
     //    and re-list `01-exact`, CoW-sharing `01-exact/G00101-G00200` AND `03-clip-overlap`!
-    create_pair_cluster(&library, SIM_TIER_EXACT, "G00050", &f7, &f8, 50_000, None).await;
+    let added_cluster =
+        create_pair_cluster(&library, SIM_TIER_EXACT, "G00050", &f7, &f8, 50_000, None).await;
     root = Box::pin(run_partial_similar_media(
         &store,
         &ns,
@@ -869,6 +940,126 @@ async fn similar_media_bucket_cow_refresh_shares_untouched_sibling_buckets_and_t
     assert_eq!(
         b1_child_after_del.native_incarnation,
         b1_child_before_del.native_incarnation
+    );
+
+    // 3. Regression: moving `added_cluster` (`50` -> `150`) AND editing its member edge in
+    //    ONE commit while `G00001` keeps bucket 1 alive MUST dirty the whole `01-exact` tier
+    //    (evicting stale `G00050` from bucket 1) while STILL CoW-sharing `03-clip-overlap`!
+    let moved_edges = library
+        .query(
+            trove_core::library::ItemQuery {
+                scope: trove_core::library::ItemQueryScope::Children {
+                    parent: added_cluster.clone(),
+                    relation: SIMILARITY_MEMBER_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            16,
+        )
+        .await
+        .unwrap();
+    let moved_edge_id = moved_edges.entries[0].edge.as_ref().unwrap().id.clone();
+    library
+        .apply(
+            new_id(),
+            None,
+            vec![
+                ItemMutation::EditProperties {
+                    item: ItemRef::Id(added_cluster),
+                    mutations: vec![
+                        ItemPropertyMutation::MapSet {
+                            path: Vec::new(),
+                            key: SIM_CLUSTER_KEY.into(),
+                            value: ItemPropertyValue::Atomic("G00150".into()),
+                        },
+                        ItemPropertyMutation::MapSet {
+                            path: Vec::new(),
+                            key: SIM_CLUSTER_NUM.into(),
+                            value: ItemPropertyValue::Atomic(150.into()),
+                        },
+                    ],
+                },
+                ItemMutation::EditEdgeProperties {
+                    edge_id: moved_edge_id,
+                    mutations: vec![ItemPropertyMutation::MapSet {
+                        path: Vec::new(),
+                        key: SIM_CLUSTER_KEY.into(),
+                        value: ItemPropertyValue::Atomic("G00150".into()),
+                    }],
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    root = Box::pin(run_tier_fallback_similar_media(
+        &store,
+        &ns,
+        mount_id,
+        &request,
+        &space,
+        root,
+        SIM_TIER_EXACT,
+    ))
+    .await;
+
+    let b1_after_move =
+        lookup_catalog_path(&store, mount_id, &root, "01-exact/G00001-G00100").await;
+    let b1_after_move_names: Vec<String> = store
+        .page(mount_id, b1_after_move.occurrence_id, "", 32)
+        .await
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(
+        b1_after_move_names,
+        vec![
+            "G00001 #01 [S 2160p Q96] First A.mp4",
+            "G00001 #02 [A 1080p Q81] First B.mp4",
+            "G00100 #01 [S 2160p Q96] Boundary A.mp4",
+            "G00100 #02 [A 1080p Q81] Boundary B.mp4",
+        ]
+    );
+    let b2_after_move =
+        lookup_catalog_path(&store, mount_id, &root, "01-exact/G00101-G00200").await;
+    let b2_after_move_names: Vec<String> = store
+        .page(mount_id, b2_after_move.occurrence_id, "", 32)
+        .await
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(b2_after_move_names.len(), 2);
+    assert!(
+        b2_after_move_names
+            .iter()
+            .any(|n| n.contains("Added A.mp4"))
+            && b2_after_move_names
+                .iter()
+                .any(|n| n.contains("Added B.mp4")),
+        "moved cluster members must land in G00101-G00200: {b2_after_move_names:?}"
+    );
+    let clip_child_after_move = store
+        .page(
+            mount_id,
+            lookup_catalog_path(&store, mount_id, &root, "03-clip-overlap/G00001-G00100")
+                .await
+                .occurrence_id,
+            "",
+            16,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .clone();
+    assert_eq!(clip_child_after_move.file_id, clip_child_before.file_id);
+    assert_eq!(
+        clip_child_after_move.native_incarnation,
+        clip_child_before.native_incarnation
     );
 
     mount.close().await.unwrap();

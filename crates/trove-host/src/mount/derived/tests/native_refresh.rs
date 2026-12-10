@@ -992,9 +992,32 @@ async fn exercise_native_hybrid_rename_and_visibility() {
     let mut h = Box::pin(NativeHarness::new()).await;
     let owner = h.host.files().owner();
 
-    // 1. CreatorMediaHybrid: adding an image to the existing single-video Work in `alpha`
-    // transitions it from flat video -> multi-file work folder via Partial refresh!
-    Box::pin(publish_work_media(
+    // 1. CreatorMediaHybrid: initially Creator A has ONLY a flat video and NO `other/` folder.
+    let (_, initial_tree) = Box::pin(snapshot_tree(
+        &h.catalog,
+        &h.mount_id,
+        h.root.occurrence_id,
+        h.compile_floor_ns,
+    ))
+    .await;
+    assert!(
+        !initial_tree
+            .keys()
+            .any(|p| p.starts_with("Alpha/Creator A/other")),
+        "pure-video hybrid creator must omit empty `other/` folder: {initial_tree:?}"
+    );
+    assert!(
+        initial_tree
+            .keys()
+            .any(|p| p.starts_with("Alpha/Creator A/")
+                && !p.contains("/other")
+                && p.ends_with(".mp4")),
+        "expected flat video directly under Alpha/Creator A/: {initial_tree:?}"
+    );
+
+    // Adding an image to `Solo Clip` creates `Alpha/Creator A/other/<pub> Solo Clip/still.jpg`
+    // while keeping the flat `.mp4` directly under `Alpha/Creator A/` with zero duplication!
+    let (_, still_file_id) = Box::pin(publish_work_media(
         &h.library,
         &owner,
         &h.scratch,
@@ -1039,12 +1062,121 @@ async fn exercise_native_hybrid_rename_and_visibility() {
         h.compile_floor_ns,
     ))
     .await;
-    // Both `solo.mp4` and `still.jpg` now live inside a Work directory under `Alpha/Creator A/`.
     assert!(
         hybrid_tree.keys().any(|p| p.starts_with("Alpha/Creator A/")
-            && p.contains("Solo Clip")
-            && p.ends_with("/still.jpg")),
-        "expected hybrid work directory containing still.jpg in {hybrid_tree:?}"
+            && !p.contains("/other")
+            && p.ends_with(".mp4")),
+        "flat video must remain directly under Alpha/Creator A/ in {hybrid_tree:?}"
+    );
+    assert!(
+        hybrid_tree
+            .keys()
+            .any(|p| p.starts_with("Alpha/Creator A/other/")
+                && p.contains("Solo Clip")
+                && p.ends_with("/still.jpg")),
+        "expected still.jpg inside Alpha/Creator A/other/<work>/ in {hybrid_tree:?}"
+    );
+    assert!(
+        !hybrid_tree
+            .keys()
+            .any(|p| p.starts_with("Alpha/Creator A/other/") && p.ends_with(".mp4")),
+        "video must not duplicate inside Alpha/Creator A/other/ in {hybrid_tree:?}"
+    );
+    h.root = Box::pin(assert_matches_full(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        h.compile_floor_ns,
+    ))
+    .await;
+    drop(snapshot);
+
+    // 1b. Deleting the added image artifact/file removes the now-empty `other/` folder cleanly
+    // while keeping the flat `.mp4` intact and CoW-sharing Beta/Creator B!
+    let still_artifact_id = h
+        .library
+        .query(
+            ItemQuery {
+                scope: trove_core::library::ItemQueryScope::Parents {
+                    child: still_file_id.clone(),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            4,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    h.library
+        .apply(
+            id(),
+            None,
+            vec![
+                ItemMutation::Delete {
+                    item: ItemRef::Id(still_artifact_id),
+                },
+                ItemMutation::Delete {
+                    item: ItemRef::Id(still_file_id),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let snapshot = h
+        .namespace
+        .pin(&h.request.plan, &h.space)
+        .await
+        .unwrap()
+        .unwrap();
+    let beta_creator_before_rm =
+        lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
+    h.root = Box::pin(complete_partial_native(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        &["alpha"],
+    ))
+    .await;
+    let beta_creator_after_rm =
+        lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
+    assert_eq!(
+        beta_creator_after_rm.file_id,
+        beta_creator_before_rm.file_id
+    );
+    assert_eq!(
+        beta_creator_after_rm.native_incarnation,
+        beta_creator_before_rm.native_incarnation
+    );
+    let (_, after_rm_tree) = Box::pin(snapshot_tree(
+        &h.catalog,
+        &h.mount_id,
+        h.root.occurrence_id,
+        h.compile_floor_ns,
+    ))
+    .await;
+    assert!(
+        !after_rm_tree
+            .keys()
+            .any(|p| p.starts_with("Alpha/Creator A/other")),
+        "emptied `other/` folder must disappear after deleting its last image: {after_rm_tree:?}"
+    );
+    assert!(
+        after_rm_tree
+            .keys()
+            .any(|p| p.starts_with("Alpha/Creator A/")
+                && !p.contains("/other")
+                && p.ends_with(".mp4")),
+        "flat video must remain directly under Alpha/Creator A/: {after_rm_tree:?}"
     );
     h.root = Box::pin(assert_matches_full(
         &h.catalog,

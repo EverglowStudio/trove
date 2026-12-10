@@ -1388,6 +1388,7 @@ async fn daily_unknown_calendar_fixture() {
                     predicate: presets::property(MEDIA_KIND, "video"),
                     date_sources: Vec::new(),
                     independent: false,
+                    omit_if_empty: false,
                     next: Node {
                         id: "daily:video".into(),
                         operation: Operation::ExpandWork {
@@ -1405,6 +1406,7 @@ async fn daily_unknown_calendar_fixture() {
                     predicate: ItemPredicate::default(),
                     date_sources: Vec::new(),
                     independent: false,
+                    omit_if_empty: false,
                     next: Node {
                         id: "daily:other:works".into(),
                         operation: Operation::Members {

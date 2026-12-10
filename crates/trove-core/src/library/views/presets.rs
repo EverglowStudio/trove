@@ -577,9 +577,40 @@ pub fn primary_representations() -> RepresentationPolicy {
     }
 }
 
+fn content_media_role_predicate() -> ItemPredicate {
+    plan::predicate_or(vec![
+        property(MEDIA_ROLE, "primary"),
+        property(MEDIA_ROLE, "attachment"),
+        property(MEDIA_ROLE, "ugoira"),
+    ])
+}
+
+fn content_video_artifact_predicate() -> ItemPredicate {
+    plan::predicate_and(
+        property(MEDIA_KIND, "video"),
+        content_media_role_predicate(),
+    )
+}
+
 pub fn primary_video_representations() -> RepresentationPolicy {
     RepresentationPolicy {
         roles: vec![MediaRole::Primary, MediaRole::Attachment, MediaRole::Ugoira],
+        artifact_predicate: Some(content_video_artifact_predicate()),
+        ..representations()
+    }
+}
+
+pub fn non_video_representations() -> RepresentationPolicy {
+    RepresentationPolicy {
+        roles: vec![
+            MediaRole::Primary,
+            MediaRole::Cover,
+            MediaRole::Attachment,
+            MediaRole::Ugoira,
+        ],
+        artifact_predicate: Some(ItemPredicate::Not {
+            predicate: Box::new(content_video_artifact_predicate()),
+        }),
         ..representations()
     }
 }
@@ -659,6 +690,7 @@ fn source_tree_node(prefix: &str) -> Node {
                     predicate: has_location,
                     date_sources: Vec::new(),
                     independent: false,
+                    omit_if_empty: false,
                     next: node(
                         &format!("{prefix}:locations"),
                         Operation::LocationTree {
@@ -673,6 +705,7 @@ fn source_tree_node(prefix: &str) -> Node {
                     predicate: unlocated_or_empty,
                     date_sources: Vec::new(),
                     independent: true,
+                    omit_if_empty: false,
                     next: work_members_with_policy(
                         &format!("{prefix}:works"),
                         false,
@@ -685,7 +718,9 @@ fn source_tree_node(prefix: &str) -> Node {
 }
 
 fn has_non_video_artifact_predicate() -> ItemPredicate {
-    // Catches any work with non-video primary/attachment/ugoira media (covers excluded).
+    // Catches any work with non-video content media (`primary`, `attachment`, or
+    // `ugoira`), excluding auxiliary artifacts (`cover`, `thumbnail`, `subtitle`,
+    // `preview`, `metadata`, `appledouble`, `sidecar`).
     ItemPredicate::Exists {
         relation: ARTIFACT_RELATION.into(),
         direction: ItemRelationDirection::Outgoing,
@@ -694,26 +729,19 @@ fn has_non_video_artifact_predicate() -> ItemPredicate {
             ItemPredicate::Not {
                 predicate: Box::new(property(MEDIA_KIND, "video")),
             },
-            ItemPredicate::Not {
-                predicate: Box::new(property(MEDIA_ROLE, "cover")),
-            },
+            content_media_role_predicate(),
         )),
     }
 }
 
 fn has_video_artifact_predicate() -> ItemPredicate {
-    // Catches any work with non-cover video media (primary, attachment, or ugoira).
-    // Cover-only video works fall through to `other-works` so they stay visible.
+    // Catches any work with content video media (`primary`, `attachment`, or
+    // `ugoira`); cover-only video works stay in the fallback arm.
     ItemPredicate::Exists {
         relation: ARTIFACT_RELATION.into(),
         direction: ItemRelationDirection::Outgoing,
         edge_predicate: ItemEdgePredicate::default(),
-        target_predicate: Box::new(plan::predicate_and(
-            property(MEDIA_KIND, "video"),
-            ItemPredicate::Not {
-                predicate: Box::new(property(MEDIA_ROLE, "cover")),
-            },
-        )),
+        target_predicate: Box::new(content_video_artifact_predicate()),
     }
 }
 
@@ -730,19 +758,12 @@ fn creator_media_hybrid_node(provider: &str, role: &str) -> Node {
                     directories: false,
                     branches: vec![
                         Branch {
-                            id: "works".into(),
-                            label: "works".into(),
-                            predicate: has_non_video,
-                            date_sources: Vec::new(),
-                            independent: false,
-                            next: work_members(&format!("{provider}:works"), false),
-                        },
-                        Branch {
                             id: "flat-video".into(),
                             label: "flat-video".into(),
-                            predicate: has_video,
+                            predicate: has_video.clone(),
                             date_sources: Vec::new(),
-                            independent: false,
+                            independent: true,
+                            omit_if_empty: false,
                             next: node(
                                 &format!("{provider}:videos"),
                                 Operation::ExpandWork {
@@ -755,12 +776,36 @@ fn creator_media_hybrid_node(provider: &str, role: &str) -> Node {
                             ),
                         },
                         Branch {
-                            id: "other-works".into(),
-                            label: "other-works".into(),
-                            predicate: ItemPredicate::default(),
+                            id: "other-root".into(),
+                            label: "other-root".into(),
+                            predicate: plan::predicate_or(vec![
+                                has_non_video,
+                                ItemPredicate::Not {
+                                    predicate: Box::new(has_video),
+                                },
+                            ]),
                             date_sources: Vec::new(),
-                            independent: false,
-                            next: work_members(&format!("{provider}:other_works"), false),
+                            independent: true,
+                            omit_if_empty: false,
+                            next: node(
+                                &format!("{provider}:other_dir"),
+                                Operation::Branch {
+                                    directories: true,
+                                    branches: vec![Branch {
+                                        id: "other".into(),
+                                        label: "other".into(),
+                                        predicate: ItemPredicate::default(),
+                                        date_sources: Vec::new(),
+                                        independent: false,
+                                        omit_if_empty: true,
+                                        next: work_members_with_policy(
+                                            &format!("{provider}:works"),
+                                            false,
+                                            non_video_representations(),
+                                        ),
+                                    }],
+                                },
+                            ),
                         },
                     ],
                 },
@@ -805,6 +850,7 @@ fn channel_date_flat_node(provider: &str, role: &str) -> Node {
                     predicate: has_collection,
                     date_sources: Vec::new(),
                     independent: false,
+                    omit_if_empty: false,
                     next: node(
                         &format!("{provider}:collections"),
                         Operation::Group {
@@ -820,6 +866,7 @@ fn channel_date_flat_node(provider: &str, role: &str) -> Node {
                     predicate: ItemPredicate::default(),
                     date_sources: Vec::new(),
                     independent: false,
+                    omit_if_empty: false,
                     next: node(
                         &format!("{provider}:creators"),
                         Operation::OptionalLevel {
@@ -898,6 +945,7 @@ pub fn native_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
             // `trove:source_provider` is single-valued and provider IDs are
             // strictly unique, so sibling provider branches are disjoint.
             independent: true,
+            omit_if_empty: false,
             next,
         });
     }
@@ -910,6 +958,7 @@ pub fn native_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
         predicate: local_predicate,
         date_sources: vec![provider_dates("local")],
         independent: true,
+        omit_if_empty: false,
         next: source_tree_node("local"),
     });
 
@@ -930,6 +979,7 @@ pub fn native_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
                         predicate: ItemPredicate::default(),
                         date_sources: Vec::new(),
                         independent: true,
+                        omit_if_empty: false,
                         next: node(
                             "native:providers",
                             Operation::Branch {
@@ -946,6 +996,7 @@ pub fn native_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
                         },
                         date_sources: Vec::new(),
                         independent: true,
+                        omit_if_empty: false,
                         next: node(
                             "native:unknown_providers",
                             Operation::Group {
@@ -1023,6 +1074,7 @@ fn rated_hybrid_node() -> Node {
                     predicate: has_non_video_artifact_predicate(),
                     date_sources: Vec::new(),
                     independent: false,
+                    omit_if_empty: false,
                     next: rated_work_folder_node("rated:works"),
                 },
                 Branch {
@@ -1031,6 +1083,7 @@ fn rated_hybrid_node() -> Node {
                     predicate: has_video_artifact_predicate(),
                     date_sources: Vec::new(),
                     independent: false,
+                    omit_if_empty: false,
                     next: node(
                         "rated:videos",
                         Operation::ExpandWork {
@@ -1045,6 +1098,7 @@ fn rated_hybrid_node() -> Node {
                     predicate: ItemPredicate::default(),
                     date_sources: Vec::new(),
                     independent: false,
+                    omit_if_empty: false,
                     next: rated_work_folder_node("rated:other_works"),
                 },
             ],
@@ -1124,10 +1178,11 @@ pub fn similar_media() -> ViewDefinition {
             predicate: property(SIM_TIER, tier),
             date_sources: Vec::new(),
             independent: true,
+            omit_if_empty: false,
             next: node(
                 &format!("similar_media:{tier}:buckets"),
                 Operation::ClusterBuckets {
-                    key_path: vec![SIM_CLUSTER_KEY.into()],
+                    key_path: vec![SIM_CLUSTER_NUM.into()],
                     bucket_size: plan::SIMILAR_MEDIA_BUCKET_SIZE,
                     next: Box::new(node(
                         &format!("similar_media:{tier}:members"),
@@ -1323,6 +1378,7 @@ fn date_creator_branches(providers: &[ProviderViewSpec], type_group: &str) -> Ve
                 // `trove:source_provider` IDs; downstream `work`/`files`
                 // branches keep `independent: false` to exclude all of them.
                 independent: true,
+                omit_if_empty: false,
                 next: tree,
             })
         })
@@ -1336,6 +1392,7 @@ fn flat_files(type_group: &str, id: &str, predicate: ItemPredicate) -> Branch {
         predicate,
         date_sources: Vec::new(),
         independent: false,
+        omit_if_empty: false,
         next: date_type_flat_files(
             &format!("date_type:{type_group}:{id}"),
             date_layout::flat_template(),
@@ -1384,6 +1441,7 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
             id: "work".into(),
             date_sources: Vec::new(),
             independent: false,
+            omit_if_empty: false,
             label: "works".into(),
             predicate: plan::predicate_or(work_predicates),
             next: node(
@@ -1435,6 +1493,7 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
                                 id: "video".into(),
                                 date_sources: Vec::new(),
                                 independent: false,
+                                omit_if_empty: false,
                                 label: "video".into(),
                                 predicate: video,
                                 next: video_files,
@@ -1443,6 +1502,7 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
                                 id: "other".into(),
                                 date_sources: Vec::new(),
                                 independent: false,
+                                omit_if_empty: false,
                                 label: "other".into(),
                                 predicate: ItemPredicate::default(),
                                 next: node(

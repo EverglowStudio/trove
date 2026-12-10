@@ -114,8 +114,8 @@ pub enum Operation {
         name: NameTemplate,
     },
     /// Partition `trove:similarity_cluster` units into aligned range directories
-    /// (`G00001-G00100`, `G00101-G00200`, ...) derived from the indexed string
-    /// property at `key_path`.
+    /// (`G00001-G00100`, `G00101-G00200`, ...) derived from the indexed positive
+    /// integer cluster-number property at `key_path`.
     ClusterBuckets {
         key_path: Vec<String>,
         bucket_size: u32,
@@ -141,6 +141,10 @@ pub struct Branch {
     /// When `true`, apply only `self.predicate` without negating earlier branches.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub independent: bool,
+    /// When `true` on a directory branch (`directories: true`), omit the
+    /// directory entry when no selected units match this branch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub omit_if_empty: bool,
     pub next: Node,
 }
 

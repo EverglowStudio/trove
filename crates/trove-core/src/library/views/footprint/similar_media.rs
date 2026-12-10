@@ -13,7 +13,7 @@ use super::*;
 use crate::library::catalog::{
     ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, FILE_TYPE, SIMILARITY_CLUSTER_TYPE,
     SIMILARITY_MEMBER_RELATION, WORK_ARTIFACT_RELATION, WORK_TYPE,
-    facts::{IS_PREFERRED, MEDIA_MIME, MEDIA_ROLE, PRESENTATION_FACTS, SIM_CLUSTER_KEY, SIM_TIER},
+    facts::{IS_PREFERRED, MEDIA_MIME, MEDIA_ROLE, PRESENTATION_FACTS, SIM_CLUSTER_NUM, SIM_TIER},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -56,13 +56,13 @@ pub enum SimilarMediaRefreshPlan {
 }
 
 impl ViewPlan {
-    /// Map affected `(tier, cluster_key)` pairs and full-tier fallbacks to
+    /// Map affected `(tier, cluster_num)` pairs and full-tier fallbacks to
     /// exact ancestor `dirty_directories` (affected tier folders) and
     /// `dirty_subtrees` (affected bucket folders, or the whole tier folder when
-    /// a cluster's bucket key could not be narrowed locally).
+    /// a cluster's bucket number could not be proven unchanged/local).
     pub fn similar_media_partitions(
         &self,
-        buckets_by_tier: &BTreeMap<String, BTreeSet<String>>,
+        buckets_by_tier: &BTreeMap<String, BTreeSet<u64>>,
         full_tiers: &BTreeSet<String>,
     ) -> Option<SimilarMediaPartitionedRefresh> {
         if !self.has_partitioned_similar_media(&self.root) {
@@ -106,16 +106,16 @@ impl ViewPlan {
                 dirty_subtrees.entry(encoded_tier).or_insert(tier_key);
                 continue;
             }
-            let Some(cluster_keys) = buckets_by_tier.get(tier) else {
+            let Some(cluster_nums) = buckets_by_tier.get(tier) else {
                 continue;
             };
             let mut added_bucket = false;
             let mut fallback_to_tier = false;
-            for cluster_key in cluster_keys {
-                let Some(cluster_num) = plan::parse_cluster_key_num(cluster_key) else {
+            for &cluster_num in cluster_nums {
+                if cluster_num == 0 || cluster_num > i64::MAX as u64 {
                     fallback_to_tier = true;
                     break;
-                };
+                }
                 let label = plan::cluster_bucket_label(cluster_num, *bucket_size);
                 let bucket_key = plan::child_key(
                     &tier_key,
@@ -156,8 +156,9 @@ impl ViewPlan {
 /// - Bucket-scoped `Partial` re-listing ONLY affected tier ancestors
 ///   (`dirty_directories`) and recompiling ONLY touched 100-cluster buckets
 ///   (`dirty_subtrees`) while CoW-sharing every untouched bucket and tier.
-/// - Safe tier-level `dirty_subtrees` fallback when an affected cluster's
-///   `trove:sim:cluster_key` is unavailable or edited directly, and `Full`
+/// - Safe tier-level `dirty_subtrees` fallback whenever an affected existing
+///   cluster's `trove:sim:cluster_num` is unavailable or may have changed
+///   (even when member edges were edited in the same change summary), and `Full`
 ///   fallback on overflow, `definitions_changed`, reparented
 ///   `trove:similarity_member` edges, or `trove:sim:tier` edits on existing clusters.
 #[cfg(not(target_arch = "wasm32"))]
@@ -231,8 +232,7 @@ async fn localize_similar_media_in_tx(
             .contains(SIMILARITY_CLUSTER_TYPE)
     };
     let sim_tier_changed = summary.properties.contains(SIM_TIER);
-    let sim_cluster_key_changed = summary.properties.contains(SIM_CLUSTER_KEY);
-    let sim_member_edges_touched = summary.relations.contains(SIMILARITY_MEMBER_RELATION);
+    let sim_cluster_num_changed = summary.properties.contains(SIM_CLUSTER_NUM);
     let artifact_display_props_changed = [PRESENTATION_FACTS, MEDIA_MIME, MEDIA_ROLE, IS_PREFERRED]
         .iter()
         .any(|prop| summary.properties.contains(*prop));
@@ -258,10 +258,12 @@ async fn localize_similar_media_in_tx(
             if existing_touched && sim_tier_changed {
                 return Ok(SimilarMediaRefreshPlan::Full);
             }
-            // When `trove:sim:cluster_key` changed without any `trove:similarity_member`
-            // edge changes, the existing cluster item itself may have changed bucket;
-            // recompile its tier so the old bucket cannot retain stale entries.
-            if existing_touched && sim_cluster_key_changed && !sim_member_edges_touched {
+            // Whenever `trove:sim:cluster_num` changed in this summary and an
+            // existing cluster item was touched, its previous bucket is not
+            // provably unchanged (even if member edges were also edited in the
+            // same summary); recompile its whole tier so the source bucket
+            // cannot retain stale CoW entries.
+            if existing_touched && sim_cluster_num_changed {
                 tier_fallback_clusters.insert(id.clone());
             }
             candidate_clusters.insert(id.clone());
@@ -361,7 +363,7 @@ async fn localize_similar_media_in_tx(
         return Ok(SimilarMediaRefreshPlan::Unchanged);
     }
 
-    let mut buckets_by_tier = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut buckets_by_tier = BTreeMap::<String, BTreeSet<u64>>::new();
     let mut full_tiers = BTreeSet::<String>::new();
     for cluster_id in candidate_clusters {
         let item = match cached_items.get(&cluster_id) {
@@ -380,16 +382,17 @@ async fn localize_similar_media_in_tx(
             full_tiers.insert(tier);
             continue;
         }
-        match item.properties.get(SIM_CLUSTER_KEY) {
-            Some(serde_json::Value::String(cluster_key))
-                if plan::parse_cluster_key_num(cluster_key).is_some() =>
-            {
-                buckets_by_tier
-                    .entry(tier)
-                    .or_default()
-                    .insert(cluster_key.clone());
+        match item.properties.get(SIM_CLUSTER_NUM).and_then(|value| {
+            value
+                .as_i64()
+                .filter(|&n| n >= 1)
+                .map(|n| n as u64)
+                .or_else(|| value.as_u64().filter(|&n| n >= 1 && n <= i64::MAX as u64))
+        }) {
+            Some(cluster_num) => {
+                buckets_by_tier.entry(tier).or_default().insert(cluster_num);
             }
-            _ => {
+            None => {
                 full_tiers.insert(tier);
             }
         }

@@ -12,11 +12,11 @@ use crate::library::{
             MEDIA_FP_ALGO, MEDIA_FP_DIGEST, MEDIA_FPS_MILLI, MEDIA_KIND, MEDIA_MIME, MEDIA_PDQ_HEX,
             MEDIA_ROLE, PAGE_ORDINAL, PROVIDER_TAG_KEY, PROVIDER_TAG_REF, RATING100,
             SIM_ALGO_VERSION, SIM_CLARITY_GRADE, SIM_CLARITY_SCORE, SIM_CLUSTER_KEY,
-            SIM_EFFECTIVE_RESOLUTION, SIM_MATCH_NOTE, SIM_MEDIA_KIND, SIM_MEMBER_COUNT,
-            SIM_OVERLAP_MS, SIM_RANK, SIM_SIMILARITY_BPS, SIM_SORT_ORDINAL, SIM_TIER, SOURCE_HOST,
-            SOURCE_KEY, SOURCE_PARENT_DIR, SOURCE_PROVIDER, SOURCE_REL_PATH, SOURCE_ROOT_ID,
-            SOURCE_URL, SUMMARY_PROPERTY, TAG_SCOPE_REF, TimeField, USER_NOTE_PROPERTY,
-            VARIANT_KEY, VISIBILITY, WIDTH,
+            SIM_CLUSTER_NUM, SIM_EFFECTIVE_RESOLUTION, SIM_MATCH_NOTE, SIM_MEDIA_KIND,
+            SIM_MEMBER_COUNT, SIM_OVERLAP_MS, SIM_RANK, SIM_SIMILARITY_BPS, SIM_SORT_ORDINAL,
+            SIM_TIER, SOURCE_HOST, SOURCE_KEY, SOURCE_PARENT_DIR, SOURCE_PROVIDER, SOURCE_REL_PATH,
+            SOURCE_ROOT_ID, SOURCE_URL, SUMMARY_PROPERTY, TAG_SCOPE_REF, TimeField,
+            USER_NOTE_PROPERTY, VARIANT_KEY, VISIBILITY, WIDTH,
         },
     },
 };
@@ -514,7 +514,7 @@ pub(crate) fn parse_cluster_bucket_range(label: &str, bucket_size: u32) -> Optio
         return None;
     }
     let expected_end = start.checked_add(size - 1)?;
-    if end != expected_end {
+    if end != expected_end || end > i64::MAX as u64 {
         return None;
     }
     if label != cluster_bucket_label(start, bucket_size) {
@@ -531,47 +531,38 @@ pub fn parse_cluster_bucket_bounds(label: &str, bucket_size: u32) -> Option<(Str
     Some((format!("G{start:05}"), format!("G{end:05}")))
 }
 
-fn property_string_bound(
+fn property_int_bound(
     key_path: &[String],
     operator: ItemPropertyOperator,
-    value: String,
+    value: i64,
 ) -> ItemPredicate {
     ItemFilter {
         types: Vec::new(),
         properties: vec![ItemPropertyFilter {
             path: key_path.to_vec(),
             operator,
-            value: ItemScalar::String(value),
+            value: ItemScalar::Integer(value),
         }],
     }
     .into()
 }
 
-/// Build an indexed `Gte`/`Lte` string range predicate covering the canonical
-/// `format!("G{n:05}")` cluster keys in `start..=end`, splitting at digit-width
-/// boundaries (such as `99_999 -> 100_000`) so every segment satisfies
-/// lexicographical string ordering.
+/// Build an exact indexed integer range predicate (`Gte(start) AND Lte(end)`)
+/// on `key_path` (`trove:sim:cluster_num`).
 pub(crate) fn cluster_bucket_predicate(key_path: &[String], start: u64, end: u64) -> ItemPredicate {
-    let mut ranges = Vec::new();
-    let mut cursor = start;
-    while cursor <= end {
-        let width = cluster_key_digit_width(cursor);
-        let max_for_width = 10u64.checked_pow(width as u32).map_or(u64::MAX, |p| p - 1);
-        let seg_end = end.min(max_for_width);
-        ranges.push(predicate_and(
-            property_string_bound(key_path, ItemPropertyOperator::Gte, format!("G{cursor:05}")),
-            property_string_bound(
-                key_path,
-                ItemPropertyOperator::Lte,
-                format!("G{seg_end:05}"),
-            ),
-        ));
-        if seg_end == u64::MAX {
-            break;
-        }
-        cursor = seg_end + 1;
-    }
-    predicate_or(ranges)
+    predicate_and(
+        property_int_bound(key_path, ItemPropertyOperator::Gte, start as i64),
+        property_int_bound(key_path, ItemPropertyOperator::Lte, end as i64),
+    )
+}
+
+/// Build a strict lower-bound integer predicate (`Gt(min_exclusive)`) on
+/// `key_path` (`trove:sim:cluster_num`) for O(log N) bucket-by-bucket seeking.
+pub(crate) fn cluster_bucket_gt_predicate(
+    key_path: &[String],
+    min_exclusive: u64,
+) -> ItemPredicate {
+    property_int_bound(key_path, ItemPropertyOperator::Gt, min_exclusive as i64)
 }
 
 fn validate(view: &ViewDefinition) -> Result<(), ConnectError> {
@@ -630,6 +621,7 @@ fn validate_node(
                     || branch.label.contains(['/', '\0'])
                     || branch.label == "."
                     || branch.label == ".."
+                    || (branch.omit_if_empty && !*directories)
                 {
                     return Err(invalid("invalid branch identity/label"));
                 }
@@ -1120,6 +1112,7 @@ fn is_single_valued_property(key: &str) -> bool {
             | SIM_TIER
             | SIM_MEDIA_KIND
             | SIM_CLUSTER_KEY
+            | SIM_CLUSTER_NUM
             | SIM_MEMBER_COUNT
             | SIM_ALGO_VERSION
             | SIM_RANK
@@ -1334,12 +1327,27 @@ fn predicate_implies(premise: &ItemPredicate, conclusion: &ItemPredicate, depth:
     false
 }
 
-/// Proof 3 (for inline `directories: false` branches like `source_tree_node`):
-/// `LocationTree` emits only artifacts matching its terminal location step,
-/// while a sibling `Members { Directory { ExpandWork { artifact_predicate } } }`
-/// emits only artifacts satisfying `Not(Exists(location_step))`.
+/// Proof 3 (for inline `directories: false` branches like `source_tree_node`
+/// and `creator_media_hybrid_node`):
+/// - `LocationTree` emits only artifacts matching its terminal location step,
+///   while a sibling `Members { Directory { ExpandWork { artifact_predicate } } }`
+///   emits only artifacts satisfying `Not(Exists(location_step))`.
+/// - `ExpandWork { policy: p1 }` vs `Members { Directory { ExpandWork { policy: p2 } } }`
+///   (optionally wrapped in a single-arm `Branch { directories: true }`) emit
+///   provably disjoint artifact sets whenever `p1.artifact_predicate` and
+///   `p2.artifact_predicate` are provably disjoint.
+fn unwrap_single_dir_branch(node: &Node) -> &Node {
+    match &node.operation {
+        Operation::Branch {
+            branches,
+            directories: true,
+        } if branches.len() == 1 => &branches[0].next,
+        _ => node,
+    }
+}
+
 fn branch_artifact_disjoint(prior: &Branch, current: &Branch) -> bool {
-    let check_pair = |loc_branch: &Branch, work_branch: &Branch| -> bool {
+    let check_location_pair = |loc_branch: &Branch, work_branch: &Branch| -> bool {
         let Operation::LocationTree { tree, .. } = &loc_branch.next.operation else {
             return false;
         };
@@ -1349,7 +1357,7 @@ fn branch_artifact_disjoint(prior: &Branch, current: &Branch) -> bool {
         let Operation::Members {
             open: MemberOpen::Directory { next },
             ..
-        } = &work_branch.next.operation
+        } = &unwrap_single_dir_branch(&work_branch.next).operation
         else {
             return false;
         };
@@ -1373,7 +1381,31 @@ fn branch_artifact_disjoint(prior: &Branch, current: &Branch) -> bool {
             && *edge_predicate == location_step.edge_predicate
             && **target_predicate == location_step.target_predicate
     };
-    check_pair(prior, current) || check_pair(current, prior)
+    let check_expand_pair = |flat_branch: &Branch, work_branch: &Branch| -> bool {
+        let Operation::ExpandWork { policy: flat_p, .. } =
+            &unwrap_single_dir_branch(&flat_branch.next).operation
+        else {
+            return false;
+        };
+        let Operation::Members {
+            open: MemberOpen::Directory { next },
+            ..
+        } = &unwrap_single_dir_branch(&work_branch.next).operation
+        else {
+            return false;
+        };
+        let Operation::ExpandWork { policy: work_p, .. } = &next.operation else {
+            return false;
+        };
+        match (&flat_p.artifact_predicate, &work_p.artifact_predicate) {
+            (Some(p1), Some(p2)) => predicates_disjoint(p1, p2, 0),
+            _ => false,
+        }
+    };
+    check_location_pair(prior, current)
+        || check_location_pair(current, prior)
+        || check_expand_pair(prior, current)
+        || check_expand_pair(current, prior)
 }
 
 #[cfg(test)]
@@ -1428,6 +1460,7 @@ mod tests {
             predicate,
             date_sources: Vec::new(),
             independent,
+            omit_if_empty: false,
             next: Node {
                 id: format!("leaf:{id}"),
                 operation: Operation::Members {
@@ -1452,11 +1485,19 @@ mod tests {
                 Some(25),
             ),
             test_provider("beta", "Beta", "bt", NativeViewLayout::SourceTree, Some(30)),
+            test_provider(
+                "gamma",
+                "Gamma",
+                "gm",
+                NativeViewLayout::CreatorMediaHybrid,
+                None,
+            ),
         ];
         validate(&presets::native_with_providers(&providers)).unwrap();
         validate(&presets::date_type_with_providers(&providers)).unwrap();
         validate(&presets::native()).unwrap();
         validate(&presets::date_type()).unwrap();
+        validate(&presets::rated()).unwrap();
         validate(&presets::similar_media()).unwrap();
 
         // Proof 1a: distinct `Eq` values on known single-valued property.

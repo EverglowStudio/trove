@@ -6,19 +6,19 @@ use trove_core::library::{
     Library,
     catalog::{
         self, ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, Assertion, CONFIRMED_PROPERTY, ExternalId,
-        FILE_TYPE, MEDIA_SIMILARITY_SCHEMA_ID, Record, SIMILARITY_CLUSTER_NAMESPACE,
-        SIMILARITY_CLUSTER_TYPE, SIMILARITY_MEMBER_RELATION, SOURCE_PROPERTY,
-        WORK_ARTIFACT_RELATION, WORK_TYPE, assertion_mutation,
+        FILE_TYPE, MEDIA_SIMILARITY_SCHEMA_ID, MEDIA_SIMILARITY_SCHEMA_V2_ID, Record,
+        SIMILARITY_CLUSTER_NAMESPACE, SIMILARITY_CLUSTER_TYPE, SIMILARITY_MEMBER_RELATION,
+        SOURCE_PROPERTY, WORK_ARTIFACT_RELATION, WORK_TYPE, assertion_mutation,
         facts::{
             self, MEDIA_ANALYSIS_VERSION, MEDIA_ANALYZED_HASH, MEDIA_BITRATE_BPS,
             MEDIA_CLARITY_FLAGS, MEDIA_CLARITY_GRADE, MEDIA_CLARITY_SCORE, MEDIA_CODEC,
             MEDIA_EFFECTIVE_RESOLUTION, MEDIA_FP_ALGO, MEDIA_FP_DIGEST, MEDIA_FPS_MILLI,
             MEDIA_MIME, MEDIA_PDQ_HEX, MEDIA_ROLE, MEDIA_VPDQ_SUMMARY, MediaRole,
             PRESENTATION_FACTS, PresentationFacts, SIM_ALGO_VERSION, SIM_CLARITY_GRADE,
-            SIM_CLARITY_SCORE, SIM_CLUSTER_KEY, SIM_EFFECTIVE_RESOLUTION, SIM_MATCH_NOTE,
-            SIM_MEDIA_KIND, SIM_MEMBER_COUNT, SIM_OVERLAP_MS, SIM_RANK, SIM_SIMILARITY_BPS,
-            SIM_SORT_ORDINAL, SIM_TIER, SIM_TIER_CLIP_OVERLAP, SIM_TIER_EDIT_MATCH, SIM_TIER_EXACT,
-            SIM_TIER_HIGH_SIMILAR, SIM_TIERS,
+            SIM_CLARITY_SCORE, SIM_CLUSTER_KEY, SIM_CLUSTER_NUM, SIM_EFFECTIVE_RESOLUTION,
+            SIM_MATCH_NOTE, SIM_MEDIA_KIND, SIM_MEMBER_COUNT, SIM_OVERLAP_MS, SIM_RANK,
+            SIM_SIMILARITY_BPS, SIM_SORT_ORDINAL, SIM_TIER, SIM_TIER_CLIP_OVERLAP,
+            SIM_TIER_EDIT_MATCH, SIM_TIER_EXACT, SIM_TIER_HIGH_SIMILAR, SIM_TIERS,
         },
         record_mutation, schema,
     },
@@ -26,7 +26,7 @@ use trove_core::library::{
         EntryIdentity, GroupValue, QueryRegistry, RENDERER_VERSION, SimilarMediaRefreshPlan,
         ViewFootprint, ViewLookupRequest, ViewPageRequest, ViewTarget, Views,
         date_layout::{self, SimilarMediaNameInputs},
-        localize_similar_media_refresh,
+        localize_similar_media_refresh, parse_cluster_key_num,
         presets::{self, SIMILAR_MEDIA_QUERY, SIMILAR_MEDIA_VIEW, SIMILAR_MEDIA_VIEW_VERSION},
     },
 };
@@ -216,10 +216,12 @@ async fn create_cluster(
     member_count: i64,
     members: &[MemberSpec<'_>],
 ) -> (String, Vec<String>) {
+    let cluster_num = parse_cluster_key_num(cluster_key).expect("canonical cluster key") as i64;
     let mut cluster_props = ItemProperties::new();
     cluster_props.insert(SIM_TIER.into(), tier.into());
     cluster_props.insert(SIM_MEDIA_KIND.into(), media_kind.into());
     cluster_props.insert(SIM_CLUSTER_KEY.into(), cluster_key.into());
+    cluster_props.insert(SIM_CLUSTER_NUM.into(), cluster_num.into());
     cluster_props.insert(SIM_MEMBER_COUNT.into(), member_count.into());
     cluster_props.insert(SIM_ALGO_VERSION.into(), 1.into());
 
@@ -294,6 +296,14 @@ async fn media_similarity_schema_is_additive_v4_compatible_and_isolated_from_hyd
         MEDIA_SIMILARITY_SCHEMA_ID,
         facts::MEDIA_SIMILARITY_SCHEMA_ID
     );
+    assert_eq!(
+        MEDIA_SIMILARITY_SCHEMA_V2_ID,
+        schema::MEDIA_SIMILARITY_SCHEMA_V2_ID
+    );
+    assert_eq!(
+        MEDIA_SIMILARITY_SCHEMA_V2_ID,
+        facts::MEDIA_SIMILARITY_SCHEMA_V2_ID
+    );
     assert_eq!(SIMILARITY_CLUSTER_TYPE, schema::SIMILARITY_CLUSTER_TYPE);
     assert_eq!(SIMILARITY_CLUSTER_TYPE, facts::SIMILARITY_CLUSTER_TYPE);
     assert_eq!(
@@ -306,6 +316,7 @@ async fn media_similarity_schema_is_additive_v4_compatible_and_isolated_from_hyd
     );
     assert_eq!(MEDIA_VPDQ_SUMMARY, schema::MEDIA_VPDQ_SUMMARY);
     assert_eq!(SIM_SORT_ORDINAL, schema::SIM_SORT_ORDINAL);
+    assert_eq!(SIM_CLUSTER_NUM, schema::SIM_CLUSTER_NUM);
 
     // 2. Base Catalog v4 schema and RENDERER_VERSION remain untouched, while
     //    `trove:similar_media` bumps only its own view version to v2.
@@ -333,6 +344,16 @@ async fn media_similarity_schema_is_additive_v4_compatible_and_isolated_from_hyd
             .mutations()
             .unwrap()
     );
+    assert_eq!(
+        catalog::media_similarity_v2().mutations().unwrap(),
+        catalog::media_similarity_schema_v2().mutations().unwrap()
+    );
+    assert_eq!(
+        catalog::media_similarity_v2().mutations().unwrap(),
+        trove_core::library::catalog::Catalog::media_similarity_schema_v2()
+            .mutations()
+            .unwrap()
+    );
     let mut unindexed_checked = 0usize;
     let mut pdq_hex_checked = false;
     for mutation in catalog::schema::media_similarity().mutations().unwrap() {
@@ -344,6 +365,10 @@ async fn media_similarity_schema_is_additive_v4_compatible_and_isolated_from_hyd
             let def: ItemPropertyDefinition =
                 serde_json::from_value(properties[SCHEMA_DEFINITION_PROPERTY].clone()).unwrap();
             assert_eq!(def.cardinality, ItemSchemaCardinality::One);
+            assert_ne!(
+                def.name, SIM_CLUSTER_NUM,
+                "immutable media-similarity-schema:v1 must not contain v2 trove:sim:cluster_num"
+            );
             match def.name.as_str() {
                 MEDIA_PDQ_HEX => {
                     assert_eq!(def.value_type, ItemSchemaValueType::String);
@@ -380,6 +405,25 @@ async fn media_similarity_schema_is_additive_v4_compatible_and_isolated_from_hyd
     }
     assert!(pdq_hex_checked);
     assert_eq!(unindexed_checked, 3);
+
+    let v2_defs: Vec<ItemPropertyDefinition> = catalog::schema::media_similarity_v2()
+        .mutations()
+        .unwrap()
+        .into_iter()
+        .filter_map(|mutation| match mutation {
+            ItemMutation::Create {
+                types, properties, ..
+            } if types.iter().any(|ty| ty == PROPERTY_SCHEMA_TYPE) => Some(
+                serde_json::from_value(properties[SCHEMA_DEFINITION_PROPERTY].clone()).unwrap(),
+            ),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(v2_defs.len(), 1);
+    assert_eq!(v2_defs[0].name, SIM_CLUSTER_NUM);
+    assert_eq!(v2_defs[0].value_type, ItemSchemaValueType::Integer);
+    assert_eq!(v2_defs[0].cardinality, ItemSchemaCardinality::One);
+    assert!(v2_defs[0].value_index);
 
     // 4. Edge allowlist accepts all similarity member properties and rejects foreign keys.
     let mut allowed = ItemProperties::new();
@@ -1053,8 +1097,14 @@ async fn similar_media_cluster_buckets_partition_ranges_and_filter_zero_byte_fil
     let c2 = seed_work_file(&library, "Next Bucket B", "c2.mp4", "video/mp4", b"c2").await;
     let d1 = seed_work_file(&library, "Five Digit A", "d1.mp4", "video/mp4", b"d1").await;
     let d2 = seed_work_file(&library, "Five Digit B", "d2.mp4", "video/mp4", b"d2").await;
+    let f1 = seed_work_file(&library, "Width 99999 A", "f1.mp4", "video/mp4", b"f1").await;
+    let f2 = seed_work_file(&library, "Width 99999 B", "f2.mp4", "video/mp4", b"f2").await;
+    let g1 = seed_work_file(&library, "Width 100000 A", "g1.mp4", "video/mp4", b"g1").await;
+    let g2 = seed_work_file(&library, "Width 100000 B", "g2.mp4", "video/mp4", b"g2").await;
     let e1 = seed_work_file(&library, "Six Digit A", "e1.mp4", "video/mp4", b"e1").await;
     let e2 = seed_work_file(&library, "Six Digit B", "e2.mp4", "video/mp4", b"e2").await;
+    let m1 = seed_work_file(&library, "Moved A", "m1.mp4", "video/mp4", b"m1").await;
+    let m2 = seed_work_file(&library, "Moved B", "m2.mp4", "video/mp4", b"m2").await;
 
     // G00001: 2 real videos + 1 represented 0-byte empty stub (stub MUST be filtered out).
     create_cluster(
@@ -1220,6 +1270,79 @@ async fn similar_media_cluster_buckets_partition_ranges_and_filter_zero_byte_fil
         ],
     )
     .await;
+    // Boundary straddling 5-digit `99999` and 6-digit `100000` both land in `G099901-G100000`.
+    create_cluster(
+        &library,
+        SIM_TIER_EXACT,
+        "video",
+        "G99999",
+        2,
+        &[
+            MemberSpec {
+                file_id: &f1.file_id,
+                cluster_key: "G99999",
+                rank: 1,
+                sort_ordinal: 99_999_001,
+                clarity_score: 9000,
+                clarity_grade: "S",
+                effective_resolution: 2160,
+                similarity_bps: 10_000,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+            MemberSpec {
+                file_id: &f2.file_id,
+                cluster_key: "G99999",
+                rank: 2,
+                sort_ordinal: 99_999_002,
+                clarity_score: 8000,
+                clarity_grade: "A",
+                effective_resolution: 1080,
+                similarity_bps: 10_000,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+        ],
+    )
+    .await;
+    create_cluster(
+        &library,
+        SIM_TIER_EXACT,
+        "video",
+        "G100000",
+        2,
+        &[
+            MemberSpec {
+                file_id: &g1.file_id,
+                cluster_key: "G100000",
+                rank: 1,
+                sort_ordinal: 100_000_001,
+                clarity_score: 9000,
+                clarity_grade: "S",
+                effective_resolution: 2160,
+                similarity_bps: 10_000,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+            MemberSpec {
+                file_id: &g2.file_id,
+                cluster_key: "G100000",
+                rank: 2,
+                sort_ordinal: 100_000_002,
+                clarity_score: 8000,
+                clarity_grade: "A",
+                effective_resolution: 1080,
+                similarity_bps: 10_000,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+        ],
+    )
+    .await;
     create_cluster(
         &library,
         SIM_TIER_EXACT,
@@ -1322,38 +1445,50 @@ async fn similar_media_cluster_buckets_partition_ranges_and_filter_zero_byte_fil
         key.clone()
     };
 
-    // Paginate `01-exact` buckets with `limit = 2` to verify cursor pagination and numeric bucket order.
+    // Paginate `01-exact` buckets with BOTH `limit = 1` and `limit = 2` to verify O(log N)
+    // integer cursor seeking, exact numeric bucket order, `through`, and `has_more`.
     let exact_dir = tier_dir(SIM_TIER_EXACT);
+    let expected_buckets = vec![
+        "G00001-G00100",
+        "G00101-G00200",
+        "G10001-G10100",
+        "G099901-G100000",
+        "G100001-G100100",
+    ];
     let mut bucket_entries = Vec::new();
-    let mut after = String::new();
-    loop {
-        let page = views
-            .page(ViewPageRequest {
-                view: plan.definition.identity.clone(),
-                directory: exact_dir.clone(),
-                generation: Some(plan.generation.clone()),
-                after: after.clone(),
-                limit: 2,
-            })
-            .await
-            .unwrap();
-        bucket_entries.extend(page.entries);
-        if !page.has_more {
-            break;
+    for page_limit in [1u32, 2u32] {
+        let mut collected = Vec::new();
+        let mut after = String::new();
+        let mut pages_seen = 0usize;
+        loop {
+            let page = views
+                .page(ViewPageRequest {
+                    view: plan.definition.identity.clone(),
+                    directory: exact_dir.clone(),
+                    generation: Some(plan.generation.clone()),
+                    after: after.clone(),
+                    limit: page_limit,
+                })
+                .await
+                .unwrap();
+            pages_seen += 1;
+            assert!(page.entries.len() <= page_limit as usize);
+            collected.extend(page.entries);
+            if !page.has_more {
+                assert!(page.through.is_empty());
+                break;
+            }
+            assert!(!page.through.is_empty());
+            after = page.through;
         }
-        assert!(!page.through.is_empty());
-        after = page.through;
+        let names: Vec<&str> = collected.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, expected_buckets);
+        assert_eq!(
+            pages_seen,
+            expected_buckets.len().div_ceil(page_limit as usize)
+        );
+        bucket_entries = collected;
     }
-    let bucket_names: Vec<&str> = bucket_entries.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(
-        bucket_names,
-        vec![
-            "G00001-G00100",
-            "G00101-G00200",
-            "G10001-G10100",
-            "G100001-G100100",
-        ]
-    );
 
     let bucket_members = |label: &str| {
         let entry = bucket_entries
@@ -1432,6 +1567,32 @@ async fn similar_media_cluster_buckets_partition_ranges_and_filter_zero_byte_fil
         ]
     );
 
+    // Bucket `G099901-G100000` contains both `99999` and `100000` cleanly.
+    let b_boundary_page = views
+        .page(ViewPageRequest {
+            view: plan.definition.identity.clone(),
+            directory: bucket_members("G099901-G100000"),
+            generation: Some(plan.generation.clone()),
+            after: String::new(),
+            limit: 16,
+        })
+        .await
+        .unwrap();
+    let b_boundary_names: Vec<&str> = b_boundary_page
+        .entries
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(
+        b_boundary_names,
+        vec![
+            "G99999 #01 [S 2160p Q90] Width 99999 A.mp4",
+            "G99999 #02 [A 1080p Q80] Width 99999 B.mp4",
+            "G100000 #01 [S 2160p Q90] Width 100000 A.mp4",
+            "G100000 #02 [A 1080p Q80] Width 100000 B.mp4",
+        ]
+    );
+
     // Bucket `G100001-G100100` contains ONLY 6-digit G100010.
     let b6_page = views
         .page(ViewPageRequest {
@@ -1452,12 +1613,113 @@ async fn similar_media_cluster_buckets_partition_ranges_and_filter_zero_byte_fil
         ]
     );
 
+    // Regression: editing ONLY parent cluster's `SIM_CLUSTER_NUM` (10 -> 150) without touching
+    // member edge `SIM_CLUSTER_KEY` moves BOTH live members cleanly into `G00101-G00200` and
+    // removes them from `G00001-G00100` (no stale edge-key filter drops them!).
+    let (moved_cluster_id, _) = create_cluster(
+        &library,
+        SIM_TIER_EXACT,
+        "video",
+        "G00010",
+        2,
+        &[
+            MemberSpec {
+                file_id: &m1.file_id,
+                cluster_key: "G00010",
+                rank: 1,
+                sort_ordinal: 10_001,
+                clarity_score: 9000,
+                clarity_grade: "S",
+                effective_resolution: 2160,
+                similarity_bps: 10_000,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+            MemberSpec {
+                file_id: &m2.file_id,
+                cluster_key: "G00010",
+                rank: 2,
+                sort_ordinal: 10_002,
+                clarity_score: 8000,
+                clarity_grade: "A",
+                effective_resolution: 1080,
+                similarity_bps: 10_000,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+        ],
+    )
+    .await;
+    library
+        .apply(
+            new_id(),
+            None,
+            vec![ItemMutation::EditProperties {
+                item: ItemRef::Id(moved_cluster_id),
+                mutations: vec![ItemPropertyMutation::MapSet {
+                    path: Vec::new(),
+                    key: SIM_CLUSTER_NUM.into(),
+                    value: ItemPropertyValue::Atomic(150.into()),
+                }],
+            }],
+        )
+        .await
+        .unwrap();
+    let moved_plan = views
+        .open(&presets::similar_media().identity)
+        .await
+        .unwrap();
+    let b1_after_move = views
+        .page(ViewPageRequest {
+            view: moved_plan.definition.identity.clone(),
+            directory: bucket_members("G00001-G00100"),
+            generation: Some(moved_plan.generation.clone()),
+            after: String::new(),
+            limit: 16,
+        })
+        .await
+        .unwrap();
+    assert!(
+        b1_after_move
+            .entries
+            .iter()
+            .all(|e| !e.name.contains("Moved")),
+        "moved cluster must vanish from source bucket G00001-G00100: {:?}",
+        b1_after_move
+            .entries
+            .iter()
+            .map(|e| &e.name)
+            .collect::<Vec<_>>()
+    );
+    let b2_after_move = views
+        .page(ViewPageRequest {
+            view: moved_plan.definition.identity.clone(),
+            directory: bucket_members("G00101-G00200"),
+            generation: Some(moved_plan.generation.clone()),
+            after: String::new(),
+            limit: 16,
+        })
+        .await
+        .unwrap();
+    let b2_after_move_names: Vec<&str> = b2_after_move
+        .entries
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert!(
+        b2_after_move_names.contains(&"G00010 #01 [S 2160p Q90] Moved A.mp4")
+            && b2_after_move_names.contains(&"G00010 #02 [A 1080p Q80] Moved B.mp4"),
+        "both moved cluster members must appear in destination bucket G00101-G00200: {b2_after_move_names:?}"
+    );
+
     // Bucket `02-high-similar/G00201-G00300` has only 0-byte stubs -> opens cleanly with 0 files.
     let high_buckets = views
         .page(ViewPageRequest {
-            view: plan.definition.identity.clone(),
+            view: moved_plan.definition.identity.clone(),
             directory: tier_dir(SIM_TIER_HIGH_SIMILAR),
-            generation: Some(plan.generation.clone()),
+            generation: Some(moved_plan.generation.clone()),
             after: String::new(),
             limit: 16,
         })
@@ -1473,9 +1735,9 @@ async fn similar_media_cluster_buckets_partition_ranges_and_filter_zero_byte_fil
     };
     let zero_only_page = views
         .page(ViewPageRequest {
-            view: plan.definition.identity.clone(),
+            view: moved_plan.definition.identity.clone(),
             directory: zero_only_bucket,
-            generation: Some(plan.generation),
+            generation: Some(moved_plan.generation),
             after: String::new(),
             limit: 16,
         })
@@ -1942,20 +2204,39 @@ async fn similar_media_refresh_localization_is_tier_scoped_and_isolated_from_med
     };
     assert_bucket_partial(&partial, SIM_TIER_EXACT, "G00001-G00100");
 
-    // 7. Directly mutating `trove:sim:cluster_key` on an existing cluster (without member
-    //    edge changes) safely falls back to recompiling the cluster's tier directory.
+    // 7. Regression: moving an existing cluster's `trove:sim:cluster_num` from bucket 1
+    //    to bucket 2 AND editing a member edge in the SAME commit MUST still fall back to
+    //    recompiling the cluster's whole tier (dirty_subtrees = [tier], dirty_directories = [])
+    //    so bucket 1 cannot retain stale CoW entries!
     library
         .apply(
             new_id(),
             None,
-            vec![ItemMutation::EditProperties {
-                item: ItemRef::Id(cluster_id.clone()),
-                mutations: vec![ItemPropertyMutation::MapSet {
-                    path: Vec::new(),
-                    key: SIM_CLUSTER_KEY.into(),
-                    value: ItemPropertyValue::Atomic("G00150".into()),
-                }],
-            }],
+            vec![
+                ItemMutation::EditProperties {
+                    item: ItemRef::Id(cluster_id.clone()),
+                    mutations: vec![
+                        ItemPropertyMutation::MapSet {
+                            path: Vec::new(),
+                            key: SIM_CLUSTER_KEY.into(),
+                            value: ItemPropertyValue::Atomic("G00150".into()),
+                        },
+                        ItemPropertyMutation::MapSet {
+                            path: Vec::new(),
+                            key: SIM_CLUSTER_NUM.into(),
+                            value: ItemPropertyValue::Atomic(150.into()),
+                        },
+                    ],
+                },
+                ItemMutation::EditEdgeProperties {
+                    edge_id: edges[0].clone(),
+                    mutations: vec![ItemPropertyMutation::MapSet {
+                        path: Vec::new(),
+                        key: SIM_CLUSTER_KEY.into(),
+                        value: ItemPropertyValue::Atomic("G00150".into()),
+                    }],
+                },
+            ],
         )
         .await
         .unwrap();
@@ -1969,7 +2250,7 @@ async fn similar_media_refresh_localization_is_tier_scoped_and_isolated_from_med
     )
     .await;
     let SimilarMediaRefreshPlan::Partial(tier_fallback) = res else {
-        panic!("expected tier-level Partial on direct cluster_key change, got {res:?}");
+        panic!("expected tier-level Partial on cluster_num move + edge edit, got {res:?}");
     };
     assert!(tier_fallback.dirty_directories.is_empty());
     assert_eq!(tier_fallback.dirty_subtrees.len(), 1);

@@ -549,7 +549,7 @@ impl ViewPlan {
     }
 
     /// True when this view matches the canonical `trove:similar_media` layout
-    /// partitioned by `trove:sim:tier` and `trove:sim:cluster_key` buckets,
+    /// partitioned by `trove:sim:tier` and `trove:sim:cluster_num` buckets,
     /// enabling bucket-scoped CoW incremental refresh.
     pub fn has_partitioned_similar_media(&self, root: &DirectoryKey) -> bool {
         let mut expected = presets::similar_media();

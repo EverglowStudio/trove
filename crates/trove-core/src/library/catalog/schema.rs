@@ -8,12 +8,13 @@ use weft_core::items::{
 };
 
 pub const MEDIA_SIMILARITY_SCHEMA_ID: &str = "trove:catalog:media-similarity-schema:v1";
+pub const MEDIA_SIMILARITY_SCHEMA_V2_ID: &str = "trove:catalog:media-similarity-schema:v2";
 
 pub use super::facts::{
     MEDIA_ANALYSIS_VERSION, MEDIA_ANALYZED_HASH, MEDIA_BITRATE_BPS, MEDIA_CLARITY_FLAGS,
     MEDIA_CLARITY_GRADE, MEDIA_CLARITY_SCORE, MEDIA_CODEC, MEDIA_EFFECTIVE_RESOLUTION,
     MEDIA_FP_ALGO, MEDIA_FP_DIGEST, MEDIA_FPS_MILLI, MEDIA_PDQ_HEX, MEDIA_VPDQ_SUMMARY,
-    SIM_ALGO_VERSION, SIM_CLARITY_GRADE, SIM_CLARITY_SCORE, SIM_CLUSTER_KEY,
+    SIM_ALGO_VERSION, SIM_CLARITY_GRADE, SIM_CLARITY_SCORE, SIM_CLUSTER_KEY, SIM_CLUSTER_NUM,
     SIM_EFFECTIVE_RESOLUTION, SIM_MATCH_NOTE, SIM_MEDIA_KIND, SIM_MEMBER_COUNT, SIM_OVERLAP_MS,
     SIM_RANK, SIM_SIMILARITY_BPS, SIM_SORT_ORDINAL, SIM_TIER, SIM_TIER_CLIP_OVERLAP,
     SIM_TIER_EDIT_MATCH, SIM_TIER_EXACT, SIM_TIER_HIGH_SIMILAR, SIM_TIERS,
@@ -249,6 +250,19 @@ pub fn media_similarity() -> SchemaSet {
     ] {
         set.property(name, value_type, ItemSchemaCardinality::One, indexed);
     }
+    set
+}
+
+/// Additive media-similarity v2 schema declarations declaring indexed integer
+/// `trove:sim:cluster_num` without mutating immutable `media-similarity-schema:v1`.
+pub fn media_similarity_v2() -> SchemaSet {
+    let mut set = SchemaSet::new(MEDIA_SIMILARITY_SCHEMA_V2_ID);
+    set.property(
+        SIM_CLUSTER_NUM,
+        ItemSchemaValueType::Integer,
+        ItemSchemaCardinality::One,
+        true,
+    );
     set
 }
 

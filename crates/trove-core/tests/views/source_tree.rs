@@ -744,7 +744,8 @@ async fn all_native_layouts_fixture() {
     assert!(root_names.contains("custom_feed"));
     assert!(!root_names.contains("other"));
 
-    // Verify CreatorMediaHybrid: under Alice, Photo Set is a directory AND Solo Clip is a flat file!
+    // Verify CreatorMediaHybrid: under Alice, Solo Clip is a flat file AND Photo Set
+    // lives inside `Alice/other/<pub> Photo Set/` (never directly under `Alice/`).
     let p_hybrid = directory(
         root_entries
             .entries
@@ -756,18 +757,22 @@ async fn all_native_layouts_fixture() {
     assert!(alice_entry.mtime_ns.is_some());
     let hybrid_items = page(&views, &plan, directory(&alice_entry), String::new(), 128).await;
     assert_eq!(hybrid_items.entries.len(), 2);
-    assert!(
-        hybrid_items
-            .entries
-            .iter()
-            .any(|e| matches!(e.target, ViewTarget::Directory { .. })
-                && e.name.contains("Photo Set"))
-    );
+    let other_entry = hybrid_items
+        .entries
+        .iter()
+        .find(|e| matches!(e.target, ViewTarget::Directory { .. }) && e.name == "other")
+        .expect("expected `other` directory under Alice for non-video works");
     assert!(
         hybrid_items
             .entries
             .iter()
             .any(|e| matches!(e.target, ViewTarget::File { .. }) && e.name.ends_with(".mp4"))
+    );
+    let other_items = page(&views, &plan, directory(other_entry), String::new(), 128).await;
+    assert_eq!(other_items.entries.len(), 1);
+    assert!(
+        matches!(other_items.entries[0].target, ViewTarget::Directory { .. })
+            && other_items.entries[0].name.contains("Photo Set")
     );
 
     // Verify CreatorFlat: under Alice, Flat Reel is a flat file.
@@ -1719,6 +1724,796 @@ async fn custom_native_mtimes_and_partitions_fixture() {
     );
 
     drop(date_views);
+    drop(views);
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn creator_media_hybrid_renders_flat_videos_and_omits_empty_other_directory() {
+    boxed_fixture(creator_media_hybrid_fixture).await;
+}
+
+async fn creator_media_hybrid_fixture() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("creator-hybrid.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let library = Library::new(Client::direct(owner.clone()), "creator-hybrid");
+    initialize(&library).await;
+
+    let providers = vec![ProviderViewSpec {
+        id: "p_hyb".into(),
+        label: "p_hyb".into(),
+        short_code: Some("ph".into()),
+        layout: NativeViewLayout::CreatorMediaHybrid,
+        creator_role: Some("creator".into()),
+        group_as_work_in_date_type: true,
+        date_keep_videos_flat: true,
+        date_creator_split_at: None,
+        date_source_label: None,
+    }];
+
+    let work_props = |pub_date: &str| {
+        fact_properties(&Facts {
+            source: Some(SourceFacts {
+                provider: Some("p_hyb".into()),
+                key: "fixture-work".into(),
+            }),
+            times: vec![publication(pub_date)],
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let art_props = |kind: MediaKind, role: MediaRole, page_ordinal: Option<i64>| {
+        fact_properties(&Facts {
+            source: Some(SourceFacts {
+                provider: Some("p_hyb".into()),
+                key: "a".into(),
+            }),
+            media: Some(MediaFacts {
+                kind,
+                mime: None,
+                role,
+                display_unit_ref: None,
+                page_ordinal,
+            }),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let rep_props = |kind: MediaKind,
+                     role: MediaRole,
+                     mime: &str,
+                     original: &str,
+                     page_ordinal: Option<i64>| {
+        fact_properties(&Facts {
+            source: Some(SourceFacts {
+                provider: Some("p_hyb".into()),
+                key: "r".into(),
+            }),
+            media: Some(MediaFacts {
+                kind,
+                mime: Some(mime.into()),
+                role,
+                display_unit_ref: None,
+                page_ordinal,
+            }),
+            presentation: Some(PresentationFacts {
+                original_name: Some(original.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let file_item = |temp_id: &str, name: &str, byte: u8, mime: &str| ItemMutation::Create {
+        temp_id: temp_id.into(),
+        kind: ItemContentKind::File,
+        types: vec![FILE_TYPE.into()],
+        title: name.into(),
+        properties: ItemProperties::new(),
+        file: Some(ItemFile {
+            hash: format!("{byte:02x}").repeat(32),
+            size: 1024,
+            media_type: mime.into(),
+        }),
+    };
+
+    let records = vec![
+        // Creators covering all 5 layout scenarios:
+        item(
+            "PureVidCreator",
+            ItemProperties::new(),
+            vec![AUTHOR_TYPE.into()],
+            "c_pure",
+        ),
+        item(
+            "MultiVidCreator",
+            ItemProperties::new(),
+            vec![AUTHOR_TYPE.into()],
+            "c_multi",
+        ),
+        item(
+            "MixedCreator",
+            ItemProperties::new(),
+            vec![AUTHOR_TYPE.into()],
+            "c_mixed",
+        ),
+        item(
+            "ThumbCreator",
+            ItemProperties::new(),
+            vec![AUTHOR_TYPE.into()],
+            "c_thumb",
+        ),
+        item(
+            "CoverOnlyCreator",
+            ItemProperties::new(),
+            vec![AUTHOR_TYPE.into()],
+            "c_cover",
+        ),
+        // Files
+        file_item("f_pure", "pure.mp4", 0x11, "video/mp4"),
+        file_item("f_multi_1", "part1.mp4", 0x21, "video/mp4"),
+        file_item("f_multi_2", "part2.mp4", 0x22, "video/mp4"),
+        file_item("f_mix_vid", "clip.mp4", 0x31, "video/mp4"),
+        file_item("f_mix_img1", "photo1.jpg", 0x32, "image/jpeg"),
+        file_item("f_mix_img2", "photo2.png", 0x33, "image/png"),
+        file_item("f_thumb_vid", "main.mp4", 0x41, "video/mp4"),
+        file_item("f_thumb_img", "thumb.jpg", 0x42, "image/jpeg"),
+        file_item("f_cover_only", "poster.jpg", 0x51, "image/jpeg"),
+        // 1. Pure-video work
+        item(
+            "Pure Clip",
+            work_props("2026-04-01T10:00:00Z"),
+            vec![WORK_TYPE.into()],
+            "w_pure",
+        ),
+        item(
+            "a_pure",
+            art_props(MediaKind::Video, MediaRole::Primary, None),
+            vec![ARTIFACT_TYPE.into()],
+            "a_pure",
+        ),
+        // 2. Multi-video work (2 primary videos on one work)
+        item(
+            "Double Reel",
+            work_props("2026-04-02T10:00:00Z"),
+            vec![WORK_TYPE.into()],
+            "w_multi",
+        ),
+        item(
+            "a_multi_1",
+            art_props(MediaKind::Video, MediaRole::Primary, Some(1)),
+            vec![ARTIFACT_TYPE.into()],
+            "a_multi_1",
+        ),
+        item(
+            "a_multi_2",
+            art_props(MediaKind::Video, MediaRole::Primary, Some(2)),
+            vec![ARTIFACT_TYPE.into()],
+            "a_multi_2",
+        ),
+        // 3. Mixed video + 2 images on one work
+        item(
+            "Mixed Post",
+            work_props("2026-04-03T10:00:00Z"),
+            vec![WORK_TYPE.into()],
+            "w_mixed",
+        ),
+        item(
+            "a_mix_vid",
+            art_props(MediaKind::Video, MediaRole::Primary, Some(1)),
+            vec![ARTIFACT_TYPE.into()],
+            "a_mix_vid",
+        ),
+        item(
+            "a_mix_img1",
+            art_props(MediaKind::Image, MediaRole::Primary, Some(2)),
+            vec![ARTIFACT_TYPE.into()],
+            "a_mix_img1",
+        ),
+        item(
+            "a_mix_img2",
+            art_props(MediaKind::Image, MediaRole::Attachment, Some(3)),
+            vec![ARTIFACT_TYPE.into()],
+            "a_mix_img2",
+        ),
+        // 4. Video + thumbnail image work (must NOT create `other/`)
+        item(
+            "Thumb Clip",
+            work_props("2026-04-04T10:00:00Z"),
+            vec![WORK_TYPE.into()],
+            "w_thumb",
+        ),
+        item(
+            "a_thumb_vid",
+            art_props(MediaKind::Video, MediaRole::Primary, None),
+            vec![ARTIFACT_TYPE.into()],
+            "a_thumb_vid",
+        ),
+        item(
+            "a_thumb_img",
+            art_props(MediaKind::Image, MediaRole::Thumbnail, None),
+            vec![ARTIFACT_TYPE.into()],
+            "a_thumb_img",
+        ),
+        // 5. Cover-only fallback work (must render inside `other/`)
+        item(
+            "Poster Only",
+            work_props("2026-04-05T10:00:00Z"),
+            vec![WORK_TYPE.into()],
+            "w_cover",
+        ),
+        item(
+            "a_cover_only",
+            art_props(MediaKind::Image, MediaRole::Cover, None),
+            vec![ARTIFACT_TYPE.into()],
+            "a_cover_only",
+        ),
+    ];
+    let ids = library
+        .apply("hybrid-records".into(), None, records)
+        .await
+        .unwrap()
+        .created_items;
+
+    let creator_edge = [(ROLE_PROPERTY.into(), serde_json::json!("creator"))]
+        .into_iter()
+        .collect::<ItemProperties>();
+    let links = vec![
+        link(
+            "au1",
+            &ids["c_pure"],
+            &ids["w_pure"],
+            AUTHORED_RELATION,
+            creator_edge.clone(),
+        ),
+        link(
+            "au2",
+            &ids["c_multi"],
+            &ids["w_multi"],
+            AUTHORED_RELATION,
+            creator_edge.clone(),
+        ),
+        link(
+            "au3",
+            &ids["c_mixed"],
+            &ids["w_mixed"],
+            AUTHORED_RELATION,
+            creator_edge.clone(),
+        ),
+        link(
+            "au4",
+            &ids["c_thumb"],
+            &ids["w_thumb"],
+            AUTHORED_RELATION,
+            creator_edge.clone(),
+        ),
+        link(
+            "au5",
+            &ids["c_cover"],
+            &ids["w_cover"],
+            AUTHORED_RELATION,
+            creator_edge,
+        ),
+        // Work -> Artifact
+        link(
+            "wa1",
+            &ids["w_pure"],
+            &ids["a_pure"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "wa2",
+            &ids["w_multi"],
+            &ids["a_multi_1"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "wa3",
+            &ids["w_multi"],
+            &ids["a_multi_2"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "wa4",
+            &ids["w_mixed"],
+            &ids["a_mix_vid"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "wa5",
+            &ids["w_mixed"],
+            &ids["a_mix_img1"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "wa6",
+            &ids["w_mixed"],
+            &ids["a_mix_img2"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "wa7",
+            &ids["w_thumb"],
+            &ids["a_thumb_vid"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "wa8",
+            &ids["w_thumb"],
+            &ids["a_thumb_img"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "wa9",
+            &ids["w_cover"],
+            &ids["a_cover_only"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+        // Artifact -> File
+        link(
+            "af1",
+            &ids["a_pure"],
+            &ids["f_pure"],
+            presets::FILE_RELATION,
+            rep_props(
+                MediaKind::Video,
+                MediaRole::Primary,
+                "video/mp4",
+                "pure.mp4",
+                None,
+            ),
+        ),
+        link(
+            "af2",
+            &ids["a_multi_1"],
+            &ids["f_multi_1"],
+            presets::FILE_RELATION,
+            rep_props(
+                MediaKind::Video,
+                MediaRole::Primary,
+                "video/mp4",
+                "part1.mp4",
+                Some(1),
+            ),
+        ),
+        link(
+            "af3",
+            &ids["a_multi_2"],
+            &ids["f_multi_2"],
+            presets::FILE_RELATION,
+            rep_props(
+                MediaKind::Video,
+                MediaRole::Primary,
+                "video/mp4",
+                "part2.mp4",
+                Some(2),
+            ),
+        ),
+        link(
+            "af4",
+            &ids["a_mix_vid"],
+            &ids["f_mix_vid"],
+            presets::FILE_RELATION,
+            rep_props(
+                MediaKind::Video,
+                MediaRole::Primary,
+                "video/mp4",
+                "clip.mp4",
+                Some(1),
+            ),
+        ),
+        link(
+            "af5",
+            &ids["a_mix_img1"],
+            &ids["f_mix_img1"],
+            presets::FILE_RELATION,
+            rep_props(
+                MediaKind::Image,
+                MediaRole::Primary,
+                "image/jpeg",
+                "photo1.jpg",
+                Some(2),
+            ),
+        ),
+        link(
+            "af6",
+            &ids["a_mix_img2"],
+            &ids["f_mix_img2"],
+            presets::FILE_RELATION,
+            rep_props(
+                MediaKind::Image,
+                MediaRole::Attachment,
+                "image/png",
+                "photo2.png",
+                Some(3),
+            ),
+        ),
+        link(
+            "af7",
+            &ids["a_thumb_vid"],
+            &ids["f_thumb_vid"],
+            presets::FILE_RELATION,
+            rep_props(
+                MediaKind::Video,
+                MediaRole::Primary,
+                "video/mp4",
+                "main.mp4",
+                None,
+            ),
+        ),
+        link(
+            "af8",
+            &ids["a_thumb_img"],
+            &ids["f_thumb_img"],
+            presets::FILE_RELATION,
+            rep_props(
+                MediaKind::Image,
+                MediaRole::Thumbnail,
+                "image/jpeg",
+                "thumb.jpg",
+                None,
+            ),
+        ),
+        link(
+            "af9",
+            &ids["a_cover_only"],
+            &ids["f_cover_only"],
+            presets::FILE_RELATION,
+            rep_props(
+                MediaKind::Image,
+                MediaRole::Cover,
+                "image/jpeg",
+                "poster.jpg",
+                None,
+            ),
+        ),
+    ];
+    library
+        .apply("hybrid-links".into(), None, links)
+        .await
+        .unwrap();
+
+    let views = library.views_with_providers(&providers).unwrap();
+    let plan = views
+        .open(&ViewRef {
+            id: presets::NATIVE_VIEW.into(),
+            version: 1,
+        })
+        .await
+        .unwrap();
+    let root = page(&views, &plan, plan.root.clone(), String::new(), 128).await;
+    let p_hyb = directory(root.entries.iter().find(|e| e.name == "p_hyb").unwrap());
+
+    // 1. Pure-video creator: flat .mp4 directly under creator, NO `other/` folder (page & lookup).
+    let pure_dir =
+        directory(&readable::lookup(&views, &plan, p_hyb.clone(), "PureVidCreator").await);
+    let pure_entries = page(&views, &plan, pure_dir.clone(), String::new(), 128).await;
+    assert_eq!(pure_entries.entries.len(), 1);
+    assert!(matches!(
+        pure_entries.entries[0].target,
+        ViewTarget::File { .. }
+    ));
+    assert!(pure_entries.entries[0].name.ends_with(".mp4"));
+    assert!(
+        views
+            .lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: pure_dir,
+                generation: plan.generation.clone(),
+                name: "other".into(),
+            })
+            .await
+            .unwrap()
+            .entry
+            .is_none(),
+        "empty `other/` directory must be omitted from lookup too"
+    );
+
+    // 2. Multi-video work: both videos flat under creator with deterministic `(2)` suffix, NO `other/`.
+    let multi_dir =
+        directory(&readable::lookup(&views, &plan, p_hyb.clone(), "MultiVidCreator").await);
+    let multi_entries = page(&views, &plan, multi_dir.clone(), String::new(), 128).await;
+    assert_eq!(multi_entries.entries.len(), 2);
+    assert!(
+        multi_entries
+            .entries
+            .iter()
+            .all(|e| matches!(e.target, ViewTarget::File { .. }))
+    );
+    let multi_names: Vec<&str> = multi_entries
+        .entries
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(
+        multi_names,
+        vec![
+            "26-04-02 10:00 Double Reel.mp4",
+            "26-04-02 10:00 Double Reel (2).mp4",
+        ]
+    );
+    assert!(
+        views
+            .lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: multi_dir,
+                generation: plan.generation.clone(),
+                name: "other".into(),
+            })
+            .await
+            .unwrap()
+            .entry
+            .is_none()
+    );
+
+    // 3. Mixed video+image work: video flat under creator, ONLY images inside `other/<work>/`.
+    let mixed_dir =
+        directory(&readable::lookup(&views, &plan, p_hyb.clone(), "MixedCreator").await);
+    let mixed_entries = page(&views, &plan, mixed_dir.clone(), String::new(), 128).await;
+    assert_eq!(mixed_entries.entries.len(), 2);
+    assert!(
+        mixed_entries
+            .entries
+            .iter()
+            .any(|e| matches!(e.target, ViewTarget::File { .. })
+                && e.name == "26-04-03 10:00 Mixed Post.mp4"),
+        "expected flat video under MixedCreator, got {:?}",
+        mixed_entries.entries
+    );
+    let mixed_other = readable::lookup(&views, &plan, mixed_dir, "other").await;
+    let mixed_other_works = page(&views, &plan, directory(&mixed_other), String::new(), 128).await;
+    assert_eq!(mixed_other_works.entries.len(), 1);
+    assert!(mixed_other_works.entries[0].name.contains("Mixed Post"));
+    let mixed_other_files = page(
+        &views,
+        &plan,
+        directory(&mixed_other_works.entries[0]),
+        String::new(),
+        128,
+    )
+    .await;
+    let mixed_other_names: BTreeSet<&str> = mixed_other_files
+        .entries
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(
+        mixed_other_names,
+        BTreeSet::from(["0002.jpg", "photo2.png"]),
+        "video must not duplicate inside `other/`"
+    );
+
+    // 4. Video + thumbnail work: flat video ONLY, NO `other/` folder.
+    let thumb_dir =
+        directory(&readable::lookup(&views, &plan, p_hyb.clone(), "ThumbCreator").await);
+    let thumb_entries = page(&views, &plan, thumb_dir.clone(), String::new(), 128).await;
+    assert_eq!(thumb_entries.entries.len(), 1);
+    assert!(matches!(
+        thumb_entries.entries[0].target,
+        ViewTarget::File { .. }
+    ));
+    assert!(thumb_entries.entries[0].name.ends_with(".mp4"));
+    assert!(
+        views
+            .lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: thumb_dir,
+                generation: plan.generation.clone(),
+                name: "other".into(),
+            })
+            .await
+            .unwrap()
+            .entry
+            .is_none()
+    );
+
+    // 5. Cover-only fallback work: renders inside `other/<work>/`, never vanishes.
+    let cover_dir = directory(&readable::lookup(&views, &plan, p_hyb, "CoverOnlyCreator").await);
+    let cover_entries = page(&views, &plan, cover_dir.clone(), String::new(), 128).await;
+    assert_eq!(cover_entries.entries.len(), 1);
+    assert_eq!(cover_entries.entries[0].name, "other");
+    let cover_works = page(
+        &views,
+        &plan,
+        directory(&cover_entries.entries[0]),
+        String::new(),
+        128,
+    )
+    .await;
+    assert_eq!(cover_works.entries.len(), 1);
+    assert!(cover_works.entries[0].name.contains("Poster Only"));
+    let cover_files = page(
+        &views,
+        &plan,
+        directory(&cover_works.entries[0]),
+        String::new(),
+        128,
+    )
+    .await;
+    assert_eq!(cover_files.entries.len(), 1);
+    assert_eq!(cover_files.entries[0].name, "cover.jpg");
+
+    // 6. `omit_if_empty: true` multi-branch pagination with `limit = 1` skips empty branches
+    //    and reports exact `through`, `has_more`, and `lookup` parity.
+    let make_work_branch_node = |id: &str| Node {
+        id: id.into(),
+        operation: Operation::Members {
+            name: NameTemplate {
+                tokens: vec![NameToken::Title],
+                separator: " ".into(),
+            },
+            open: MemberOpen::Directory {
+                next: Box::new(Node {
+                    id: format!("{id}:f"),
+                    operation: Operation::ExpandWork {
+                        policy: RepresentationPolicy {
+                            roles: vec![MediaRole::Primary],
+                            artifacts: presets::ARTIFACT_RELATION.into(),
+                            files: presets::FILE_RELATION.into(),
+                            order: Vec::new(),
+                            artifact_predicate: None,
+                        },
+                        name: NameTemplate {
+                            tokens: vec![NameToken::WorkLeaf],
+                            separator: " ".into(),
+                        },
+                    },
+                }),
+            },
+        },
+    };
+    let branch_def = ViewDefinition {
+        identity: ViewRef {
+            id: "test:omit_empty_branches".into(),
+            version: 1,
+        },
+        query: presets::native().query,
+        unit: DateUnitSelector::Identity,
+        dates: presets::native().dates,
+        minimum_date: None,
+        order: Vec::new(),
+        providers: Vec::new(),
+        tree: Node {
+            id: "root".into(),
+            operation: Operation::Branch {
+                directories: true,
+                branches: vec![
+                    Branch {
+                        id: "b1_empty".into(),
+                        label: "a-empty".into(),
+                        predicate: ItemPredicate::from(ItemFilter {
+                            types: Vec::new(),
+                            properties: vec![ItemPropertyFilter {
+                                path: vec![SOURCE_PROVIDER.into()],
+                                operator: ItemPropertyOperator::Eq,
+                                value: ItemScalar::String("no_such_provider_1".into()),
+                            }],
+                        }),
+                        date_sources: Vec::new(),
+                        independent: true,
+                        omit_if_empty: true,
+                        next: make_work_branch_node("n1"),
+                    },
+                    Branch {
+                        id: "b2_live".into(),
+                        label: "b-live".into(),
+                        predicate: ItemPredicate::from(ItemFilter {
+                            types: Vec::new(),
+                            properties: vec![ItemPropertyFilter {
+                                path: vec![SOURCE_PROVIDER.into()],
+                                operator: ItemPropertyOperator::Eq,
+                                value: ItemScalar::String("p_hyb".into()),
+                            }],
+                        }),
+                        date_sources: Vec::new(),
+                        independent: true,
+                        omit_if_empty: true,
+                        next: make_work_branch_node("n2"),
+                    },
+                    Branch {
+                        id: "b3_empty".into(),
+                        label: "c-empty".into(),
+                        predicate: ItemPredicate::from(ItemFilter {
+                            types: Vec::new(),
+                            properties: vec![ItemPropertyFilter {
+                                path: vec![SOURCE_PROVIDER.into()],
+                                operator: ItemPropertyOperator::Eq,
+                                value: ItemScalar::String("no_such_provider_2".into()),
+                            }],
+                        }),
+                        date_sources: Vec::new(),
+                        independent: true,
+                        omit_if_empty: true,
+                        next: make_work_branch_node("n3"),
+                    },
+                    Branch {
+                        id: "b4_keep".into(),
+                        label: "d-keep-even-empty".into(),
+                        predicate: ItemPredicate::from(ItemFilter {
+                            types: Vec::new(),
+                            properties: vec![ItemPropertyFilter {
+                                path: vec![SOURCE_PROVIDER.into()],
+                                operator: ItemPropertyOperator::Eq,
+                                value: ItemScalar::String("no_such_provider_3".into()),
+                            }],
+                        }),
+                        date_sources: Vec::new(),
+                        independent: true,
+                        omit_if_empty: false,
+                        next: make_work_branch_node("n4"),
+                    },
+                ],
+            },
+        },
+    };
+    let branch_views = Views::new(
+        &library,
+        presets::registry().unwrap(),
+        vec![branch_def.clone()],
+    )
+    .unwrap();
+    let branch_plan = branch_views.open(&branch_def.identity).await.unwrap();
+    let p1 = page(
+        &branch_views,
+        &branch_plan,
+        branch_plan.root.clone(),
+        String::new(),
+        1,
+    )
+    .await;
+    assert_eq!(p1.entries.len(), 1);
+    assert_eq!(p1.entries[0].name, "b-live");
+    assert!(p1.has_more);
+    let p2 = page(
+        &branch_views,
+        &branch_plan,
+        branch_plan.root.clone(),
+        p1.through,
+        1,
+    )
+    .await;
+    assert_eq!(p2.entries.len(), 1);
+    assert_eq!(p2.entries[0].name, "d-keep-even-empty");
+    assert!(!p2.has_more);
+    assert!(
+        branch_views
+            .lookup(ViewLookupRequest {
+                view: branch_def.identity.clone(),
+                directory: branch_plan.root.clone(),
+                generation: branch_plan.generation.clone(),
+                name: "a-empty".into(),
+            })
+            .await
+            .unwrap()
+            .entry
+            .is_none()
+    );
+    assert!(
+        branch_views
+            .lookup(ViewLookupRequest {
+                view: branch_def.identity,
+                directory: branch_plan.root,
+                generation: branch_plan.generation,
+                name: "b-live".into(),
+            })
+            .await
+            .unwrap()
+            .entry
+            .is_some()
+    );
+
+    drop(branch_views);
     drop(views);
     drop(library);
     owner.close().await.unwrap();

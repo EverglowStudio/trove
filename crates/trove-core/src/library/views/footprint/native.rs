@@ -301,26 +301,45 @@ fn mark_registered_provider_subtrees(
                         directories: false,
                     } => {
                         for arm in hybrid_arms {
-                            if let Operation::Members {
-                                open: MemberOpen::Directory { next: files_node },
-                                ..
-                            } = &arm.next.operation
-                            {
-                                let arm_virtual = plan::child_key(
-                                    &missing_virtual,
-                                    opt_next,
-                                    GroupValue::Branch { id: arm.id.clone() },
-                                    &arm.next,
-                                );
-                                let work_dir = plan::child_key(
-                                    &arm_virtual,
-                                    &arm.next,
-                                    GroupValue::Item {
-                                        id: owner.work_id.clone(),
-                                    },
-                                    files_node,
-                                );
-                                push_subtree(work_dir)?;
+                            let arm_virtual = plan::child_key(
+                                &missing_virtual,
+                                opt_next,
+                                GroupValue::Branch { id: arm.id.clone() },
+                                &arm.next,
+                            );
+                            match &arm.next.operation {
+                                Operation::Members {
+                                    open: MemberOpen::Directory { next: files_node },
+                                    ..
+                                } => {
+                                    let work_dir = plan::child_key(
+                                        &arm_virtual,
+                                        &arm.next,
+                                        GroupValue::Item {
+                                            id: owner.work_id.clone(),
+                                        },
+                                        files_node,
+                                    );
+                                    push_subtree(work_dir)?;
+                                }
+                                Operation::Branch {
+                                    branches: dir_branches,
+                                    directories: true,
+                                } => {
+                                    for dir_branch in dir_branches {
+                                        let dir_key = plan::child_key(
+                                            &arm_virtual,
+                                            &arm.next,
+                                            GroupValue::Branch {
+                                                id: dir_branch.id.clone(),
+                                            },
+                                            &dir_branch.next,
+                                        );
+                                        push_subtree(dir_key)?;
+                                    }
+                                }
+                                Operation::ExpandWork { .. } => {}
+                                _ => push_subtree(provider_dir.clone())?,
                             }
                         }
                     }

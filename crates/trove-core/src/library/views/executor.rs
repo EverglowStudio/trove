@@ -1101,8 +1101,11 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 } => {
                     let inherited_mtime = inherited_calendar_mtime(directory);
                     let mut entries = Vec::new();
-                    for branch in branches {
-                        if readable_names::component(&branch.label)? == base {
+                    for (index, branch) in branches.iter().enumerate() {
+                        if readable_names::component(&branch.label)? == base
+                            && Box::pin(self.branch_directory_visible(&selection, branches, index))
+                                .await?
+                        {
                             entries.push(directory_entry_with_mtime(
                                 plan::child_key(
                                     directory,
@@ -1200,7 +1203,6 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     relation,
                     order_path,
                 } => {
-                    let bucket_range = active_cluster_bucket_range(plan, directory);
                     let mut after = String::new();
                     let mut out = Vec::new();
                     loop {
@@ -1212,7 +1214,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                             128,
                         ))
                         .await?;
-                        for item in cluster_member_entries(page.entries, bucket_range)? {
+                        for item in cluster_member_entries(page.entries)? {
                             if item.entry.name == base {
                                 out.push(item.entry);
                                 if out.len() > readable_names::BUCKET_LIMIT as usize {
@@ -1924,7 +1926,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
         };
         match &node.operation {
             Operation::Branch { branches, .. } => {
-                Self::node_page_branch(context, branches, &after, limit)
+                Box::pin(self.node_page_branch(context, &selection, branches, &after, limit)).await
             }
             Operation::Group {
                 key,
@@ -1984,15 +1986,9 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 relation,
                 order_path,
             } => {
-                let bucket_range = active_cluster_bucket_range(plan, directory);
-                Box::pin(self.node_page_cluster_members(
-                    selection,
-                    relation,
-                    order_path,
-                    bucket_range,
-                    after,
-                    limit,
-                ))
+                Box::pin(
+                    self.node_page_cluster_members(selection, relation, order_path, after, limit),
+                )
                 .await
             }
             Operation::Adaptive {
@@ -2016,8 +2012,31 @@ impl<'a, R: ViewRead> Views<'a, R> {
         }
     }
 
-    fn node_page_branch(
+    pub(super) async fn branch_directory_visible(
+        &self,
+        selection: &Selection,
+        branches: &[Branch],
+        index: usize,
+    ) -> Result<bool, ConnectError> {
+        let branch = &branches[index];
+        if !branch.omit_if_empty {
+            return Ok(true);
+        }
+        let mut child_selection = selection.clone();
+        child_selection
+            .date_sources
+            .extend(branch.date_sources.clone());
+        if child_selection.date_sources.len() > 8 {
+            return Err(plan::invalid("date source constraint budget exceeded"));
+        }
+        child_selection.narrow_units(branch_predicate(branches, index));
+        Ok(self.reader.count(child_selection, 1).await?.value > 0)
+    }
+
+    async fn node_page_branch(
+        &self,
         context: DirectoryRead<'_>,
+        selection: &Selection,
         branches: &[Branch],
         after: &str,
         limit: u32,
@@ -2036,46 +2055,44 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 .ok_or_else(|| plan::invalid("invalid branch cursor"))?
                 + 1
         };
-        // Fixed configured branches are not dynamic SQL groups and do not
-        // run an N+1 existence/count query merely to render a directory.
+        // Fixed configured branches without `omit_if_empty` are not dynamic SQL
+        // groups and do not run existence/count queries merely to render a directory.
         let inherited_mtime = inherited_calendar_mtime(directory);
-        let selected = branches
-            .iter()
-            .skip(start)
-            .take(limit as usize)
-            .collect::<Vec<_>>();
         let clean_nfc = date_names::clean_nfc_enabled(plan);
-        let entries = selected
-            .iter()
-            .map(|branch| {
-                let label = if clean_nfc {
-                    date_layout::clean_directory_component(&branch.label)?
-                } else {
-                    readable_names::component(&branch.label)?
-                };
-                Ok(ExecutedEntry::plain(
-                    directory_entry_with_mtime(
-                        plan::child_key(
-                            directory,
-                            node,
-                            GroupValue::Branch {
-                                id: branch.id.clone(),
-                            },
-                            &branch.next,
-                        ),
-                        label,
-                        inherited_mtime,
+        let mut entries = Vec::new();
+        let mut last_id = String::new();
+        let mut has_more = false;
+        for (index, branch) in branches.iter().enumerate().skip(start) {
+            if !Box::pin(self.branch_directory_visible(selection, branches, index)).await? {
+                continue;
+            }
+            if entries.len() >= limit as usize {
+                has_more = true;
+                break;
+            }
+            let label = if clean_nfc {
+                date_layout::clean_directory_component(&branch.label)?
+            } else {
+                readable_names::component(&branch.label)?
+            };
+            entries.push(ExecutedEntry::plain(
+                directory_entry_with_mtime(
+                    plan::child_key(
+                        directory,
+                        node,
+                        GroupValue::Branch {
+                            id: branch.id.clone(),
+                        },
+                        &branch.next,
                     ),
-                    !clean_nfc,
-                ))
-            })
-            .collect::<Result<Vec<_>, ConnectError>>()?;
-        let more = start + selected.len() < branches.len();
-        Ok((
-            entries,
-            selected.last().map_or(String::new(), |b| b.id.clone()),
-            more,
-        ))
+                    label,
+                    inherited_mtime,
+                ),
+                !clean_nfc,
+            ));
+            last_id = branch.id.clone();
+        }
+        Ok((entries, last_id, has_more))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2409,41 +2426,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
     ) -> Result<bool, ConnectError> {
         let mut narrowed = selection.clone();
         narrowed.narrow_units(plan::cluster_bucket_predicate(key_path, start, end));
-        let grouping = Grouping::Property {
-            source: DateSourceSelector::Unit,
-            path: key_path.to_vec(),
-        };
-        let mut after = String::new();
-        loop {
-            let page = Box::pin(self.reader.groups(
-                narrowed.clone(),
-                grouping.clone(),
-                None,
-                crate::library::ItemSortDirection::Asc,
-                after.clone(),
-                128,
-            ))
-            .await?;
-            for row in page.entries {
-                if let GroupValue::Scalar {
-                    value: crate::library::ItemScalar::String(key),
-                } = row.key
-                    && plan::parse_cluster_key_num(&key)
-                        .is_some_and(|num| (start..=end).contains(&num))
-                {
-                    return Ok(true);
-                }
-            }
-            if !page.has_more {
-                return Ok(false);
-            }
-            if page.through.is_empty() || page.through == after {
-                return Err(plan::invalid(
-                    "cluster bucket lookup cursor did not advance",
-                ));
-            }
-            after = page.through;
-        }
+        Ok(self.reader.count(narrowed, 1).await?.value > 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2460,79 +2443,87 @@ impl<'a, R: ViewRead> Views<'a, R> {
         let DirectoryRead {
             directory, node, ..
         } = context;
-        let after_bucket = if after.is_empty() {
-            None
+        let mut min_exclusive: u64 = if after.is_empty() {
+            0
         } else {
-            let (start, _) = plan::parse_cluster_bucket_range(after, bucket_size)
+            let (_, end) = plan::parse_cluster_bucket_range(after, bucket_size)
                 .ok_or_else(|| plan::invalid("invalid cluster bucket cursor"))?;
-            Some((start - 1) / u64::from(bucket_size))
+            end
         };
         let grouping = Grouping::Property {
             source: DateSourceSelector::Unit,
             path: key_path.to_vec(),
         };
-        let mut buckets = BTreeSet::<u64>::new();
-        let mut group_after = String::new();
+        let inherited_mtime = inherited_calendar_mtime(directory);
+        let size = u64::from(bucket_size);
+        let mut entries = Vec::with_capacity((limit as usize).min(128));
+        let mut has_more = false;
+
+        // Seek bucket-by-bucket over the indexed integer property in exact
+        // numeric ASC order (`Gt(min_exclusive)`, `limit = 1`), performing at
+        // most `limit + 1` O(log N) seeks instead of rescanning the entire tier.
         loop {
+            if min_exclusive >= i64::MAX as u64 {
+                break;
+            }
+            let mut narrowed = selection.clone();
+            narrowed.narrow_units(plan::cluster_bucket_gt_predicate(key_path, min_exclusive));
             let page = Box::pin(self.reader.groups(
-                selection.clone(),
+                narrowed,
                 grouping.clone(),
                 None,
                 crate::library::ItemSortDirection::Asc,
-                group_after.clone(),
-                128,
+                String::new(),
+                1,
             ))
             .await?;
-            for row in page.entries {
-                if let GroupValue::Scalar {
-                    value: crate::library::ItemScalar::String(key),
-                } = row.key
-                    && let Some(num) = plan::parse_cluster_key_num(&key)
-                {
-                    buckets.insert((num - 1) / u64::from(bucket_size));
+            let Some(row) = page.entries.into_iter().next() else {
+                break;
+            };
+            let num = match row.key {
+                GroupValue::Scalar {
+                    value: crate::library::ItemScalar::Integer(n),
+                } if n >= 1 => n as u64,
+                GroupValue::Scalar {
+                    value: crate::library::ItemScalar::Unsigned(n),
+                } if n >= 1 && n <= i64::MAX as u64 => n,
+                _ => {
+                    return Err(plan::invalid(
+                        "cluster bucket key must be a positive integer",
+                    ));
                 }
-            }
-            if !page.has_more {
+            };
+            let bucket_index = (num - 1) / size;
+            let start = bucket_index
+                .checked_mul(size)
+                .and_then(|v| v.checked_add(1))
+                .ok_or_else(|| plan::invalid("cluster bucket range overflow"))?;
+            let end = start
+                .checked_add(size - 1)
+                .filter(|&v| v <= i64::MAX as u64)
+                .ok_or_else(|| plan::invalid("cluster bucket range overflow"))?;
+            if entries.len() >= limit as usize {
+                has_more = true;
                 break;
             }
-            if page.through.is_empty() || page.through == group_after {
-                return Err(plan::invalid("cluster bucket cursor did not advance"));
-            }
-            group_after = page.through;
-        }
-        let mut selected: Vec<u64> = match after_bucket {
-            Some(prev) => buckets
-                .range((std::ops::Bound::Excluded(prev), std::ops::Bound::Unbounded))
-                .copied()
-                .take(limit as usize + 1)
-                .collect(),
-            None => buckets.iter().copied().take(limit as usize + 1).collect(),
-        };
-        let has_more = selected.len() > limit as usize;
-        selected.truncate(limit as usize);
-        let inherited_mtime = inherited_calendar_mtime(directory);
-        let entries: Vec<ExecutedEntry> = selected
-            .into_iter()
-            .map(|bucket_index| {
-                let start = bucket_index * u64::from(bucket_size) + 1;
-                let label = plan::cluster_bucket_label(start, bucket_size);
-                ExecutedEntry::plain(
-                    directory_entry_with_mtime(
-                        plan::child_key(
-                            directory,
-                            node,
-                            GroupValue::Scalar {
-                                value: crate::library::ItemScalar::String(label.clone()),
-                            },
-                            next,
-                        ),
-                        label,
-                        inherited_mtime,
+            let label = plan::cluster_bucket_label(start, bucket_size);
+            entries.push(ExecutedEntry::plain(
+                directory_entry_with_mtime(
+                    plan::child_key(
+                        directory,
+                        node,
+                        GroupValue::Scalar {
+                            value: crate::library::ItemScalar::String(label.clone()),
+                        },
+                        next,
                     ),
-                    false,
-                )
-            })
-            .collect();
+                    label,
+                    inherited_mtime,
+                ),
+                false,
+            ));
+            min_exclusive = end;
+        }
         let through = entries
             .last()
             .map_or(String::new(), |item| item.entry.name.clone());
@@ -2544,7 +2535,6 @@ impl<'a, R: ViewRead> Views<'a, R> {
         selection: Selection,
         relation: &str,
         order_path: &[String],
-        bucket_range: Option<(u64, u64)>,
         after: String,
         limit: u32,
     ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
@@ -2558,7 +2548,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 limit,
             ))
             .await?;
-            let entries = cluster_member_entries(page.entries, bucket_range)?;
+            let entries = cluster_member_entries(page.entries)?;
             if !entries.is_empty() || !page.has_more || page.through.is_empty() {
                 return Ok((entries, page.through, page.has_more));
             }
@@ -3229,26 +3219,7 @@ impl<R: ViewRead> Views<'_, R> {
     }
 }
 
-fn active_cluster_bucket_range(plan: &ViewPlan, directory: &DirectoryKey) -> Option<(u64, u64)> {
-    directory.groups.iter().rev().find_map(|binding| {
-        let GroupValue::Scalar {
-            value: crate::library::ItemScalar::String(label),
-        } = &binding.value
-        else {
-            return None;
-        };
-        let node = plan::find_node(&plan.definition.tree, &binding.node)?;
-        let Operation::ClusterBuckets { bucket_size, .. } = &node.operation else {
-            return None;
-        };
-        plan::parse_cluster_bucket_range(label, *bucket_size)
-    })
-}
-
-fn cluster_member_entries(
-    rows: Vec<ClusterMemberRow>,
-    bucket_range: Option<(u64, u64)>,
-) -> Result<Vec<ExecutedEntry>, ConnectError> {
+fn cluster_member_entries(rows: Vec<ClusterMemberRow>) -> Result<Vec<ExecutedEntry>, ConnectError> {
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
         names::canonical_uuid(&row.cluster)?;
@@ -3264,12 +3235,6 @@ fn cluster_member_entries(
             .get(SIM_CLUSTER_KEY)
             .and_then(serde_json::Value::as_str)
             .unwrap_or("G00000");
-        if let Some((start, end)) = bucket_range
-            && let Some(num) = plan::parse_cluster_key_num(cluster_key)
-            && !(start..=end).contains(&num)
-        {
-            continue;
-        }
         let rank = row
             .edge_properties
             .get(SIM_RANK)
