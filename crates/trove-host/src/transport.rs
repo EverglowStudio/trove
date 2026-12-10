@@ -112,6 +112,7 @@ impl TroveHost {
                     self.files.owner(),
                     self.files.logging().dispatch(),
                     Vec::new(),
+                    self.derived_activity.clone(),
                 )));
         }
         Ok(endpoints)

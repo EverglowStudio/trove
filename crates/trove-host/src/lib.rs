@@ -60,6 +60,7 @@ pub struct TroveHost {
     files: Arc<FileHost>,
     management: Arc<Management>,
     cas_origin: execution_placement::CasOrigin,
+    derived_activity: Arc<search_warmup::DerivedActivity>,
     local_stop: tokio_util::sync::CancellationToken,
     platform_stop: weft_core::CancellationToken,
     admission: Mutex<Admission>,
@@ -275,17 +276,20 @@ impl TroveHost {
             .await;
             match opened {
                 Ok(management) => {
+                    let derived_activity = Arc::new(search_warmup::DerivedActivity::default());
                     let search_warmup = start_search_warmup.then(|| {
                         Arc::new(search_warmup::SearchWarmupWorker::start(
                             files.owner(),
                             files.logging().dispatch(),
                             Vec::new(),
+                            derived_activity.clone(),
                         ))
                     });
                     Ok(Arc::new(Self {
                         files,
                         management,
                         cas_origin,
+                        derived_activity,
                         local_stop: tokio_util::sync::CancellationToken::new(),
                         platform_stop: weft_core::CancellationToken::new(),
                         admission: Mutex::new(Admission {
@@ -323,6 +327,7 @@ impl TroveHost {
             self.files.owner(),
             self.files.logging().dispatch(),
             initial,
+            self.derived_activity.clone(),
         )));
         Ok(())
     }

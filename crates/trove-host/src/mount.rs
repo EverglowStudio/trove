@@ -197,6 +197,7 @@ impl Lifetime {
     fn start(
         files: Arc<FileHost>,
         management: Arc<trove_management::Management>,
+        derived_activity: Arc<crate::search_warmup::DerivedActivity>,
         config: Config,
         initialize: bool,
     ) -> Self {
@@ -205,6 +206,7 @@ impl Lifetime {
             run(
                 &files,
                 management,
+                derived_activity,
                 config,
                 initialize,
                 signals,
@@ -415,7 +417,13 @@ impl TroveHost {
             if admission.close.is_some() || admission.mount.is_some() {
                 return Err(Error::Invalid("mount already started or host closing"));
             }
-            let mount = Lifetime::start(self.files.clone(), self.management(), config, initialize);
+            let mount = Lifetime::start(
+                self.files.clone(),
+                self.management(),
+                self.derived_activity.clone(),
+                config,
+                initialize,
+            );
             let opening = mount.opening.clone();
             admission.mount = Some(mount);
             opening
@@ -448,9 +456,11 @@ fn cancelled(stop: &CancellationToken) -> Result<()> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run<M, U, R>(
     files: &FileHost,
     management: Arc<trove_management::Management>,
+    derived_activity: Arc<crate::search_warmup::DerivedActivity>,
     config: Config,
     initialize: bool,
     signals: Signals,
@@ -483,7 +493,8 @@ where
     );
     let namespace = Arc::new(
         derived::Namespace::for_mount(files.owner(), management.clone(), config.remote.as_ref())
-            .with_pacer(Arc::new(pacer)),
+            .with_pacer(Arc::new(pacer))
+            .with_derived_activity(derived_activity),
     );
     let result = async {
         cancelled(&stop)?;

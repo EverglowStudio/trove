@@ -12,8 +12,8 @@ use std::{
 };
 use trove_core::library::views::{
     DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES, DirectoryKey, EntryIdentity, MaterializeBudget,
-    MaterializedDirectory, ViewCompiler, ViewEntry, ViewGeneration, ViewPlan, ViewReadSnapshot,
-    ViewTarget, presets::DATE_TYPE_VIEW,
+    MaterializedDirectory, ViewCompilationCache, ViewCompiler, ViewEntry, ViewGeneration, ViewPlan,
+    ViewReadSnapshot, ViewTarget, presets::DATE_TYPE_VIEW,
 };
 use weft_core::{ConnectError, ErrorCode, service::Owner};
 use weft_mount_catalog::{
@@ -24,7 +24,7 @@ use weft_mount_catalog::{
 };
 use weft_storage::{
     ItemReadSnapshot,
-    items::{ItemError, ItemSpaceKey},
+    items::{ItemError, ItemReadVersion, ItemSpaceKey},
 };
 
 pub(super) mod pacing;
@@ -600,14 +600,23 @@ impl Drop for ActiveGenerationGuard<'_> {
     }
 }
 
+struct UnpinnedCompilationCache {
+    generation_id: String,
+    space: ItemSpaceKey,
+    version: ItemReadVersion,
+    cache: Arc<ViewCompilationCache>,
+}
+
 /// The caller already owns this Owner. No Store, task, token or registry is opened.
 pub struct Namespace {
     owner: Arc<Owner>,
     authority: Option<Authority>,
     pacer: Option<Arc<pacing::RefreshPacer>>,
+    derived_activity: Option<Arc<crate::search_warmup::DerivedActivity>>,
     pub(super) recent_changes: tokio::sync::Notify,
     pub(super) rule_changes: tokio::sync::Notify,
     pending_pages: Mutex<PendingPages>,
+    unpinned_cache: Mutex<Option<UnpinnedCompilationCache>>,
     active_generations: Mutex<BTreeSet<String>>,
     boundary_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pending_failures: Mutex<VecDeque<DerivedFailureContext>>,
@@ -644,9 +653,11 @@ impl Namespace {
             owner,
             authority,
             pacer: None,
+            derived_activity: None,
             recent_changes: tokio::sync::Notify::new(),
             rule_changes: tokio::sync::Notify::new(),
             pending_pages: Mutex::default(),
+            unpinned_cache: Mutex::default(),
             active_generations: Mutex::default(),
             boundary_locks: Mutex::default(),
             pending_failures: Mutex::default(),
@@ -663,6 +674,54 @@ impl Namespace {
     pub(super) fn with_pacer(mut self, pacer: Arc<pacing::RefreshPacer>) -> Self {
         self.pacer = Some(pacer);
         self
+    }
+
+    pub(super) fn with_derived_activity(
+        mut self,
+        activity: Arc<crate::search_warmup::DerivedActivity>,
+    ) -> Self {
+        self.derived_activity = Some(activity);
+        self
+    }
+
+    pub(super) fn begin_derived_activity(
+        &self,
+    ) -> Option<crate::search_warmup::DerivedActivityGuard<'_>> {
+        self.derived_activity
+            .as_deref()
+            .map(crate::search_warmup::DerivedActivity::begin)
+    }
+
+    fn unpinned_cache_for(&self, binding: &DerivedBinding) -> Arc<ViewCompilationCache> {
+        let mut slot = self
+            .unpinned_cache
+            .lock()
+            .expect("derived unpinned compilation cache");
+        if let Some(existing) = slot.as_ref()
+            && existing.generation_id == binding.generation_id
+            && existing.space == binding.input.space
+            && existing.version == binding.input.version
+        {
+            return existing.cache.clone();
+        }
+        let cache = Arc::new(ViewCompilationCache::default());
+        *slot = Some(UnpinnedCompilationCache {
+            generation_id: binding.generation_id.clone(),
+            space: binding.input.space.clone(),
+            version: binding.input.version.clone(),
+            cache: cache.clone(),
+        });
+        cache
+    }
+
+    fn clear_unpinned_cache_for(&self, generation_id: &str) {
+        if let Ok(mut slot) = self.unpinned_cache.lock()
+            && slot
+                .as_ref()
+                .is_some_and(|existing| existing.generation_id == generation_id)
+        {
+            *slot = None;
+        }
     }
 
     pub(super) fn notify_immediate_flush(&self) {
@@ -760,6 +819,7 @@ impl Namespace {
         input: &DerivedInputVersion,
         snapshot: Option<&ItemReadSnapshot>,
     ) -> CatalogResult<DerivedPlan> {
+        let _activity = self.begin_derived_activity();
         let result = async {
             let plan = decode_plan(encoded)?
                 .with_input_version(&input.space, &input.version)
@@ -792,10 +852,12 @@ impl Namespace {
         limit: u32,
         snapshot: Option<&ViewReadSnapshot>,
     ) -> CatalogResult<DerivedPage> {
+        let _activity = self.begin_derived_activity();
         let _active = self.track_active_generation(binding.generation_id.clone());
-        let result = self
-            .directory_page_inner(binding, directory, after, limit, snapshot)
-            .await;
+        let result = Box::pin(self.directory_page_inner(
+            binding, directory, after, limit, snapshot,
+        ))
+        .await;
         if let Err(error) = &result {
             self.record_failure(
                 "page",
@@ -823,9 +885,18 @@ impl Namespace {
         let plan = decode_plan(&binding.plan)?;
         let key = directory_key(&plan, &binding.plan.root, directory)?;
         let offset = PageCursor::offset(after, binding, &plan, directory)?;
-        let compiler = match snapshot {
-            Some(reads) => ViewCompiler::pinned_for_compilation(reads, binding.input.space.clone()),
-            None => self.compiler(&binding.input, None),
+        let unpinned = snapshot
+            .is_none()
+            .then(|| self.unpinned_cache_for(binding));
+        let compiler = match (snapshot, unpinned.as_deref()) {
+            (Some(reads), _) => ViewCompiler::pinned_for_compilation(reads, binding.input.space.clone()),
+            (None, Some(cache)) => ViewCompiler::with_cache(
+                self.owner.clone(),
+                binding.input.space.clone(),
+                binding.input.version.clone(),
+                cache,
+            ),
+            (None, None) => self.compiler(&binding.input, None),
         };
         let views = compiler.views(&plan).map_err(catalog_error)?;
         let cache = || {
@@ -1103,6 +1174,7 @@ impl DerivedNamespace for Namespace {
             if encoded.format != FORMAT {
                 return Ok(None);
             }
+            let _activity = self.begin_derived_activity();
             let priority = view_refresh_priority(encoded);
             if let Some(pacer) = &self.pacer {
                 pacer
@@ -1236,6 +1308,7 @@ impl DerivedNamespace for Namespace {
                     .lock()
                     .map_err(|_| CatalogError::Conflict)?
                     .retain(|row| row.generation_id != binding.generation_id);
+                self.clear_unpinned_cache_for(&binding.generation_id);
             }
             result
         })

@@ -4,8 +4,11 @@
 use crate::{Completion, Error, Result};
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
@@ -24,8 +27,73 @@ use weft_storage::sea_orm::{
 pub use trove_core::library::catalog::search::{SearchReadiness, SearchWarmupStep};
 
 const SYNC_PENDING_RECHECK: Duration = Duration::from_millis(500);
+const DERIVED_QUIET_WINDOW: Duration = Duration::from_secs(3);
+const DERIVED_MAX_DEFERRAL: Duration = Duration::from_secs(15);
 const ERROR_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_STEP_RESTARTS: usize = 3;
+
+/// Tracks active derived-view compilation so background search warmup yields
+/// single-writer SQLite `Owner` priority until derived view compilation goes quiet.
+#[derive(Default)]
+pub(crate) struct DerivedActivity {
+    active: AtomicUsize,
+    last_activity: Mutex<Option<Instant>>,
+}
+
+pub(crate) struct DerivedActivityGuard<'a> {
+    activity: &'a DerivedActivity,
+}
+
+impl DerivedActivity {
+    pub(crate) fn begin(&self) -> DerivedActivityGuard<'_> {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut last) = self.last_activity.lock() {
+            *last = Some(Instant::now());
+        }
+        DerivedActivityGuard { activity: self }
+    }
+
+    pub(crate) fn is_busy(&self, quiet_window: Duration) -> bool {
+        if self.active.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        self.last_activity
+            .lock()
+            .ok()
+            .and_then(|last| *last)
+            .is_some_and(|at| at.elapsed() < quiet_window)
+    }
+
+    /// Decide whether search warmup should defer (`None`), run one bounded
+    /// anti-starvation step (`Some(Some(1))`), or run unbounded catch-up
+    /// (`Some(None)`).
+    fn warmup_step_budget(
+        &self,
+        quiet_window: Duration,
+        max_deferral: Duration,
+        deferred_since: &mut Option<Instant>,
+    ) -> Option<Option<usize>> {
+        if !self.is_busy(quiet_window) {
+            *deferred_since = None;
+            return Some(None);
+        }
+        let started = *deferred_since.get_or_insert_with(Instant::now);
+        if started.elapsed() >= max_deferral {
+            *deferred_since = None;
+            return Some(Some(1));
+        }
+        None
+    }
+}
+
+impl Drop for DerivedActivityGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut last) = self.activity.last_activity.lock() {
+            *last = Some(Instant::now());
+        }
+        self.activity.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Automatic body selection policy for Trove libraries: replicate every alive
 /// `trove:work_body` document and unselect deleted/stale tombstones.
@@ -114,6 +182,7 @@ impl SearchWarmupWorker {
         owner: Arc<Owner>,
         dispatch: tracing::Dispatch,
         initial_workspaces: Vec<String>,
+        derived_activity: Arc<DerivedActivity>,
     ) -> Self {
         let stop = CancellationToken::new();
         let wake = Arc::new(Notify::new());
@@ -130,7 +199,15 @@ impl SearchWarmupWorker {
         let worker_extra = extra_workspaces.clone();
         let task = tokio::spawn(
             async move {
-                run_warmup_loop(owner, worker_stop, worker_wake, worker_extra, status_tx).await;
+                run_warmup_loop(
+                    owner,
+                    worker_stop,
+                    worker_wake,
+                    worker_extra,
+                    derived_activity,
+                    status_tx,
+                )
+                .await;
                 Ok(())
             }
             .with_subscriber(dispatch),
@@ -177,9 +254,14 @@ enum StepOutcome {
 async fn step_workspace_until_caught_up(
     owner: &Arc<Owner>,
     workspace_id: &str,
+    derived_activity: &DerivedActivity,
+    max_steps: Option<usize>,
     stop: &CancellationToken,
     owner_lifetime: &weft_core::CancellationToken,
 ) -> StepOutcome {
+    if max_steps.is_none() && derived_activity.is_busy(DERIVED_QUIET_WINDOW) {
+        return StepOutcome::Deferred;
+    }
     let space = ItemSpaceKey {
         app_id: "trove".into(),
         workspace_id: workspace_id.to_owned(),
@@ -213,10 +295,14 @@ async fn step_workspace_until_caught_up(
     }
 
     let mut restarts = 0usize;
+    let mut steps_taken = 0usize;
     let mut previous_incarnation: Option<String> = None;
     loop {
         if stop.is_cancelled() || owner_lifetime.is_cancelled() {
             return StepOutcome::Closed;
+        }
+        if max_steps.is_none() && derived_activity.is_busy(DERIVED_QUIET_WINDOW) {
+            return StepOutcome::Deferred;
         }
         let state = tokio::select! {
             biased;
@@ -245,6 +331,10 @@ async fn step_workspace_until_caught_up(
         match step {
             Ok(step) if step.ready => return StepOutcome::CaughtUp,
             Ok(step) => {
+                steps_taken += 1;
+                if max_steps.is_some_and(|limit| steps_taken >= limit) {
+                    return StepOutcome::Deferred;
+                }
                 if previous_incarnation
                     .as_deref()
                     .is_some_and(|id| id != step.incarnation)
@@ -273,15 +363,35 @@ async fn run_warmup_loop(
     stop: CancellationToken,
     wake: Arc<Notify>,
     extra_workspaces: Arc<Mutex<BTreeSet<String>>>,
+    derived_activity: Arc<DerivedActivity>,
     status_tx: watch::Sender<SearchWarmupSnapshot>,
 ) {
     let mut changes = owner.changes();
     let owner_lifetime = owner.lifetime();
+    let mut derived_deferred_since: Option<Instant> = None;
     loop {
         if stop.is_cancelled() || owner_lifetime.is_cancelled() {
             break;
         }
         let _ = changes.borrow_and_update();
+        let Some(max_steps) = derived_activity.warmup_step_budget(
+            DERIVED_QUIET_WINDOW,
+            DERIVED_MAX_DEFERRAL,
+            &mut derived_deferred_since,
+        ) else {
+            if !wait_next(
+                &stop,
+                &owner_lifetime,
+                &wake,
+                &mut changes,
+                Some(SYNC_PENDING_RECHECK),
+            )
+            .await
+            {
+                break;
+            }
+            continue;
+        };
 
         let mut workspaces = match tokio::select! {
             biased;
@@ -331,8 +441,15 @@ async fn run_warmup_loop(
                 closed = true;
                 break;
             }
-            match step_workspace_until_caught_up(&owner, &workspace_id, &stop, &owner_lifetime)
-                .await
+            match step_workspace_until_caught_up(
+                &owner,
+                &workspace_id,
+                &derived_activity,
+                max_steps,
+                &stop,
+                &owner_lifetime,
+            )
+            .await
             {
                 StepOutcome::CaughtUp => {
                     warmed_this_pass.insert(workspace_id);
@@ -419,4 +536,56 @@ fn is_closed_connect_error(connect: &ConnectError) -> bool {
 
 fn is_closed_error(error: &Error) -> bool {
     matches!(error, Error::Core(connect) if is_closed_connect_error(connect))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derived_activity_tracks_active_guards_and_quiet_window() {
+        let activity = DerivedActivity::default();
+        assert!(!activity.is_busy(Duration::from_secs(3)));
+        {
+            let _guard = activity.begin();
+            assert!(activity.is_busy(Duration::ZERO));
+            assert!(activity.is_busy(Duration::from_secs(3)));
+        }
+        assert!(activity.is_busy(Duration::from_secs(3)));
+        assert!(!activity.is_busy(Duration::ZERO));
+    }
+
+    #[test]
+    fn warmup_step_budget_grants_bounded_progress_after_max_deferral() {
+        let activity = DerivedActivity::default();
+        let mut deferred_since = None;
+        assert_eq!(
+            activity.warmup_step_budget(
+                Duration::from_secs(3),
+                Duration::from_secs(15),
+                &mut deferred_since,
+            ),
+            Some(None)
+        );
+        let _guard = activity.begin();
+        assert_eq!(
+            activity.warmup_step_budget(
+                Duration::from_secs(3),
+                Duration::from_secs(15),
+                &mut deferred_since,
+            ),
+            None
+        );
+        assert!(deferred_since.is_some());
+        deferred_since = Some(Instant::now() - Duration::from_secs(16));
+        assert_eq!(
+            activity.warmup_step_budget(
+                Duration::from_secs(3),
+                Duration::from_secs(15),
+                &mut deferred_since,
+            ),
+            Some(Some(1))
+        );
+        assert!(deferred_since.is_none());
+    }
 }

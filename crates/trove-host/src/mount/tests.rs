@@ -271,6 +271,7 @@ async fn standalone_route_exit_cancels_unmounts_and_drains_the_mount() {
         run(
             &files,
             management,
+            Arc::new(crate::search_warmup::DerivedActivity::default()),
             config,
             true,
             signals,
@@ -444,6 +445,7 @@ async fn busy_shutdown_unmount_retries_concurrently_during_close_drain_and_prese
             run(
                 &files,
                 management,
+                Arc::new(crate::search_warmup::DerivedActivity::default()),
                 config,
                 true,
                 signals,

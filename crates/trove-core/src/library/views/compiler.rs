@@ -26,20 +26,26 @@ struct HydrationCache {
     related: Mutex<HashMap<RelatedCacheKey, ItemFirstRelated>>,
 }
 
+/// Reusable per-generation count and hydration cache shared across directory
+/// pages compiled for one `(space, ItemReadVersion)` input.
+#[derive(Default)]
+pub struct ViewCompilationCache {
+    counts: Mutex<HashMap<[u8; 32], DateCount>>,
+    hydration: HydrationCache,
+}
+
 /// Adaptive parent counts and repeated work/creator hydration reads are shared
 /// across descendants compiled from one immutable pinned Item snapshot.
 pub struct ViewReadSnapshot {
     reads: ItemReadSnapshot,
-    counts: Mutex<HashMap<[u8; 32], DateCount>>,
-    hydration: HydrationCache,
+    cache: ViewCompilationCache,
 }
 
 impl ViewReadSnapshot {
     pub fn new(reads: ItemReadSnapshot) -> Self {
         Self {
             reads,
-            counts: Mutex::default(),
-            hydration: HydrationCache::default(),
+            cache: ViewCompilationCache::default(),
         }
     }
 
@@ -70,6 +76,22 @@ impl<'a> ViewCompiler<'a> {
         }
     }
 
+    /// Compile against live `Owner` reads (no pinned SQLite read transaction)
+    /// while sharing in-memory parent-count and work/author hydration caches
+    /// across directories of one `(space, version)` generation.
+    pub fn with_cache(
+        owner: Arc<Owner>,
+        space: ItemSpaceKey,
+        version: ItemReadVersion,
+        cache: &'a ViewCompilationCache,
+    ) -> Self {
+        Self {
+            counts: Some(&cache.counts),
+            hydration: Some(&cache.hydration),
+            ..Self::new(owner, space, version)
+        }
+    }
+
     pub fn pinned(reads: &'a ItemReadSnapshot, space: ItemSpaceKey) -> Self {
         Self {
             source: ReadFrom::Snapshot(reads),
@@ -84,8 +106,8 @@ impl<'a> ViewCompiler<'a> {
 
     pub fn pinned_for_compilation(snapshot: &'a ViewReadSnapshot, space: ItemSpaceKey) -> Self {
         Self {
-            counts: Some(&snapshot.counts),
-            hydration: Some(&snapshot.hydration),
+            counts: Some(&snapshot.cache.counts),
+            hydration: Some(&snapshot.cache.hydration),
             ..Self::pinned(snapshot.items(), space)
         }
     }
@@ -629,6 +651,62 @@ mod tests {
                 .await;
             assert_eq!(result.unwrap_err().code, ErrorCode::Aborted);
         }
+        owner.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn with_cache_serves_repeated_id_queries_and_rejects_stale_uncached_version_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("library.sqlite").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let library = Library::local(owner.clone(), "ws");
+        let made = library
+            .apply(
+                uuid::Uuid::now_v7().to_string(),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: "work".into(),
+                    title: "cached-title".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![],
+                    properties: Default::default(),
+                    file: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let id = made.created_items["work"].clone();
+        let version: ItemReadVersion = (&library.state().await.unwrap()).into();
+        let cache = ViewCompilationCache::default();
+        let compiler = ViewCompiler::with_cache(owner.clone(), library.space(), version, &cache);
+        let query = ItemQuery {
+            scope: ItemQueryScope::All,
+            predicate: ItemPredicate::Ids {
+                ids: vec![id.clone()],
+            },
+            order: Vec::new(),
+        };
+        let first = compiler
+            .query_items(query.clone(), String::new(), 4)
+            .await
+            .unwrap();
+        assert_eq!(first.entries[0].item.title, "cached-title");
+        let second = compiler.query_items(query, String::new(), 4).await.unwrap();
+        assert_eq!(second.entries[0].item.title, "cached-title");
+
+        library
+            .apply(
+                uuid::Uuid::now_v7().to_string(),
+                None,
+                vec![ItemMutation::SetTitle {
+                    item: ItemRef::Id(id),
+                    title: "updated-title".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        let err = compiler.read_state().await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Aborted);
         owner.close().await.unwrap();
     }
 }

@@ -45,6 +45,7 @@ impl Namespace {
         target: &DerivedInputVersion,
         snapshot: Option<&ItemReadSnapshot>,
     ) -> CatalogResult<DerivedRefresh> {
+        let _activity = self.begin_derived_activity();
         let _fg_guard = if snapshot.is_none()
             && view_refresh_priority(&current.plan) == pacing::ViewRefreshPriority::Foreground
         {
@@ -52,7 +53,7 @@ impl Namespace {
         } else {
             None
         };
-        let result = self.refresh_plan_inner(current, target, snapshot).await;
+        let result = Box::pin(self.refresh_plan_inner(current, target, snapshot)).await;
         if let Err(error) = &result {
             self.record_failure(
                 "plan_refresh",

@@ -28,7 +28,7 @@ mod readable_names;
 pub mod saved;
 mod types;
 #[cfg(not(target_arch = "wasm32"))]
-pub use compiler::{ViewCompiler, ViewReadSnapshot};
+pub use compiler::{ViewCompilationCache, ViewCompiler, ViewReadSnapshot};
 
 pub use executor::{
     DEFAULT_MATERIALIZE_MAX_ENTRIES, DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES, ImportDayPartitions,
