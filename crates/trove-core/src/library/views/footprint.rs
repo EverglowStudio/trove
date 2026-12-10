@@ -98,6 +98,64 @@ impl ViewFootprint {
         f.node(&plan.definition.tree);
         Ok(f)
     }
+
+    /// Conservative, pure check for whether `summary` can affect this view's
+    /// footprint without querying graph incidence.
+    ///
+    /// Returns `false` when the change is provably disjoint — including when
+    /// `trove:work_body` items are created, linked (`trove:has_body`), edited,
+    /// or retired alongside non-view properties (`trove:ext`, `trove:summary`,
+    /// `trove:body_format`, `trove:user_note`, `trove:locked_fields`).
+    pub fn matches_change_summary(&self, summary: &ItemChangeSummary) -> bool {
+        if summary.definitions_changed
+            || summary.sets_overflow
+            || summary.items_overflow
+            || summary.edges_overflow
+            || self.reads_all_items
+            || self.indirect_owners
+        {
+            return true;
+        }
+        if !summary.relations.is_disjoint(&self.relations) {
+            return true;
+        }
+        let body_only_types = |types: &BTreeSet<String>| {
+            !types.is_empty()
+                && types.iter().all(|ty| {
+                    ty == crate::library::catalog::CATALOG_TYPE
+                        || ty == crate::library::catalog::WORK_BODY_TYPE
+                })
+                && !self.types.contains(crate::library::catalog::CATALOG_TYPE)
+                && !self.types.contains(crate::library::catalog::WORK_BODY_TYPE)
+        };
+        if !summary.membership_item_ids.is_empty() {
+            let touches_type_or_id = !summary.membership_types.is_disjoint(&self.types)
+                || !summary.membership_item_ids.is_disjoint(&self.item_ids);
+            let touches_lifecycle = summary.lifecycle_membership
+                && (summary.untyped_membership || !body_only_types(&summary.membership_types));
+            if touches_type_or_id || touches_lifecycle {
+                return true;
+            }
+        }
+        if !summary.title_item_ids.is_empty()
+            && (self.reads_work_titles || self.related_titles || self.reads_namespace_titles)
+        {
+            let touches_title = summary.untyped_titles
+                || !summary.title_types.is_disjoint(&self.types)
+                || !summary.title_item_ids.is_disjoint(&self.item_ids)
+                || !body_only_types(&summary.title_types);
+            if touches_title {
+                return true;
+            }
+        }
+        if self.reads_files && summary.files_changed {
+            return true;
+        }
+        if !summary.properties.is_disjoint(&self.properties) {
+            return true;
+        }
+        false
+    }
     fn path(&mut self, path: &[String]) {
         if let Some(key) = path.first() {
             self.properties.insert(key.clone());
@@ -266,8 +324,9 @@ impl ViewFootprint {
     fn name(&mut self, name: &NameTemplate) {
         // Even a literal name goes through typed fact hydration and validation.
         // Non-view properties (`trove:ext`, `trove:summary`, `trove:user_note`,
-        // `trove:body_format`) are intentionally absent from HYDRATION_PATHS so
-        // slow-batch metadata enrichment hits Scope::Unchanged.
+        // `trove:body_format`, `trove:locked_fields`) are intentionally absent
+        // from HYDRATION_PATHS so slow-batch metadata enrichment hits
+        // Scope::Unchanged.
         self.properties
             .extend(read::HYDRATION_PATHS.into_iter().map(str::to_owned));
         for token in &name.tokens {

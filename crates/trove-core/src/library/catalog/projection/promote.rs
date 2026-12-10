@@ -133,8 +133,164 @@ pub fn resolve_promotion_variants(
     Ok(resolved)
 }
 
-/// Input for promoting a `local` logical member (`trove:artifact`) into a
-/// canonical provider entity inside one optimistic-concurrency transaction.
+/// Derived source-provider class authorized for member promotion (Codex P1-3).
+///
+/// Promotion is restricted to unattributed local imports (`Local`), the built-in
+/// generic web capture provider (`GenericWebPage` = `browser` / `trove.browser`),
+/// or explicit host-registered legacy import shells (`LegacyImportShell`).
+/// Concrete legacy shell slugs are registered solely through a host-owned
+/// [`PromotionSourcePolicy`]; `trove-core` never hardcodes site names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "class", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PromotionSourceClass {
+    /// Local unattributed imports (`local`, `trove.local`, `weft.local-import`,
+    /// `local-member:<uuid>`, or local `single-file:*` targets).
+    #[default]
+    Local,
+    /// Host-registered legacy import shell provider slug awaiting attribution
+    /// to a canonical provider.
+    LegacyImportShell { provider: String },
+    /// Built-in generic web page capture (`browser` / `trove.browser`).
+    GenericWebPage,
+}
+
+impl PromotionSourceClass {
+    pub fn canonical_source_provider(&self) -> &str {
+        match self {
+            Self::Local => identity::LOCAL_PROVIDER_SLUG,
+            Self::LegacyImportShell { provider } => provider.as_str(),
+            Self::GenericWebPage => identity::BROWSER_PROVIDER_SLUG,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ConnectError> {
+        if let Self::LegacyImportShell { provider } = self {
+            validate_legacy_import_shell_slug(provider)?;
+        }
+        Ok(())
+    }
+}
+
+/// Host-owned authorization policy governing which stored source item classes
+/// are eligible for member promotion into a canonical provider identity.
+///
+/// Defaults strictly to [`Self::local_only`]. Callers cannot relabel arbitrary
+/// canonical providers as promotable shells; only `Local`, the built-in
+/// `GenericWebPage` (`browser` / `trove.browser`) when opted in via
+/// [`Self::standard`], and explicit host-registered legacy import shells are
+/// permitted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromotionSourcePolicy {
+    allow_local: bool,
+    allow_generic_web_page: bool,
+    legacy_import_shells: BTreeSet<String>,
+}
+
+impl Default for PromotionSourcePolicy {
+    fn default() -> Self {
+        Self::local_only()
+    }
+}
+
+impl PromotionSourcePolicy {
+    /// Default restrictive policy permitting only `Local` unattributed sources.
+    pub fn local_only() -> Self {
+        Self {
+            allow_local: true,
+            allow_generic_web_page: false,
+            legacy_import_shells: BTreeSet::new(),
+        }
+    }
+
+    /// Standard policy permitting `Local` and built-in `GenericWebPage`
+    /// (`browser` / `trove.browser`) sources.
+    pub fn standard() -> Self {
+        Self {
+            allow_local: true,
+            allow_generic_web_page: true,
+            legacy_import_shells: BTreeSet::new(),
+        }
+    }
+
+    /// Register an explicit host-trusted legacy import shell provider slug.
+    ///
+    /// Rejects empty/invalid slugs, reserved `trove:*` namespaces, `local`, and
+    /// `browser` (which are governed by their dedicated classes).
+    pub fn with_legacy_import_shell(
+        mut self,
+        provider: impl AsRef<str>,
+    ) -> Result<Self, ConnectError> {
+        let slug = validate_legacy_import_shell_slug(provider.as_ref())?;
+        self.legacy_import_shells.insert(slug);
+        Ok(self)
+    }
+
+    pub fn allows_local(&self) -> bool {
+        self.allow_local
+    }
+
+    pub fn allows_generic_web_page(&self) -> bool {
+        self.allow_generic_web_page
+    }
+
+    pub fn legacy_import_shells(&self) -> &BTreeSet<String> {
+        &self.legacy_import_shells
+    }
+
+    /// Classify a canonical provider slug under this host policy.
+    pub fn authorize_provider_slug(
+        &self,
+        provider_slug: &str,
+    ) -> Result<PromotionSourceClass, ConnectError> {
+        let slug = identity::canonical_provider_slug(provider_slug)?;
+        if identity::is_local_provider(&slug) {
+            if self.allow_local {
+                return Ok(PromotionSourceClass::Local);
+            }
+            return Err(ConnectError::failed_precondition(
+                "local promotion sources are not enabled by promotion policy",
+            ));
+        }
+        if identity::is_browser_provider(&slug) {
+            if self.allow_generic_web_page {
+                return Ok(PromotionSourceClass::GenericWebPage);
+            }
+            return Err(ConnectError::failed_precondition(
+                "generic web page promotion sources are not enabled by promotion policy",
+            ));
+        }
+        if self.legacy_import_shells.contains(&slug) {
+            return Ok(PromotionSourceClass::LegacyImportShell { provider: slug });
+        }
+        Err(ConnectError::failed_precondition(
+            "promotion source provider is not authorized by promotion policy",
+        ))
+    }
+}
+
+fn validate_legacy_import_shell_slug(provider: &str) -> Result<String, ConnectError> {
+    if provider.starts_with("trove:") {
+        return Err(ConnectError::invalid_argument(
+            "legacy import shell cannot use reserved trove: namespace",
+        ));
+    }
+    let slug = identity::canonical_provider_slug(provider)?;
+    if identity::is_local_provider(&slug) {
+        return Err(ConnectError::invalid_argument(
+            "local providers must use PromotionSourceClass::Local",
+        ));
+    }
+    if identity::is_browser_provider(&slug) {
+        return Err(ConnectError::invalid_argument(
+            "browser providers must use PromotionSourceClass::GenericWebPage",
+        ));
+    }
+    Ok(slug)
+}
+
+/// Input for promoting a logical member (`trove:artifact`) from an authorized
+/// `PromotionSourceClass` into a canonical provider entity inside one
+/// optimistic-concurrency transaction.
 pub struct PromotionRequest<'a> {
     pub source_artifact_id: &'a str,
     pub provider: &'a str,
@@ -193,24 +349,57 @@ pub enum PromotionOutcome {
 }
 
 impl Catalog<'_> {
-    /// Inspect a live local `trove:artifact` prior to promotion so callers can
-    /// verify deletion-fence preconditions for its parent Work and bindings.
-    pub async fn inspect_local_promotion_source(
+    /// Derive and authorize the stored `PromotionSourceClass` of `source_artifact_id`
+    /// and its live parent `trove:work` strictly against `policy`.
+    pub async fn classify_promotion_source(
         &self,
         source_artifact_id: &str,
+        policy: &PromotionSourcePolicy,
+    ) -> Result<PromotionSourceClass, ConnectError> {
+        let source_artifact = self.library.get(source_artifact_id.to_owned()).await?;
+        let source_parents = self
+            .parents_all(source_artifact_id, WORK_ARTIFACT_RELATION)
+            .await?;
+        let source_locations = self
+            .children_all(source_artifact_id, LOCATED_AT_RELATION)
+            .await?;
+        let source_work = load_unambiguous_source_work(self, &source_parents).await?;
+        let source_location_items = load_source_location_items(self, &source_locations).await?;
+        derive_and_authorize_source_class(
+            &source_artifact,
+            source_work.as_ref(),
+            &source_location_items,
+            policy,
+        )
+    }
+
+    /// Inspect a live `trove:artifact` authorized by `policy` prior to promotion
+    /// so callers can verify deletion-fence preconditions for its parent Work
+    /// and bindings.
+    pub async fn inspect_promotion_source(
+        &self,
+        source_artifact_id: &str,
+        policy: &PromotionSourcePolicy,
     ) -> Result<LocalPromotionSource, ConnectError> {
         let source_artifact = self.library.get(source_artifact_id.to_owned()).await?;
-        validate_local_source_artifact(&source_artifact)?;
         let source_reps = self
             .children_all(source_artifact_id, ARTIFACT_FILE_RELATION)
+            .await?;
+        let source_locations = self
+            .children_all(source_artifact_id, LOCATED_AT_RELATION)
             .await?;
         let source_parents = self
             .parents_all(source_artifact_id, WORK_ARTIFACT_RELATION)
             .await?;
-        let work_id = match source_parents.as_slice() {
-            [entry] => Some(entry.item.id.clone()),
-            _ => None,
-        };
+        let source_work = load_unambiguous_source_work(self, &source_parents).await?;
+        let source_location_items = load_source_location_items(self, &source_locations).await?;
+        derive_and_authorize_source_class(
+            &source_artifact,
+            source_work.as_ref(),
+            &source_location_items,
+            policy,
+        )?;
+        let work_id = source_work.map(|work| work.summary.id);
         let mut binding_edge_ids: Vec<String> = source_reps
             .iter()
             .filter_map(|entry| entry.edge.as_ref().map(|edge| edge.id.clone()))
@@ -232,6 +421,30 @@ impl Catalog<'_> {
         })
     }
 
+    /// Inspect a live local `trove:artifact` prior to promotion so callers can
+    /// verify deletion-fence preconditions for its parent Work and bindings.
+    pub async fn inspect_local_promotion_source(
+        &self,
+        source_artifact_id: &str,
+    ) -> Result<LocalPromotionSource, ConnectError> {
+        self.inspect_promotion_source(source_artifact_id, &PromotionSourcePolicy::local_only())
+            .await
+    }
+
+    /// Inspect a live `trove:artifact` authorized by `policy` and deterministically
+    /// resolve every resulting target variant binding prior to promotion admission.
+    pub async fn resolve_promotion_variants_for_source(
+        &self,
+        source_artifact_id: &str,
+        policy: &PromotionSourcePolicy,
+        metadata: &PublicationMetadata,
+    ) -> Result<Vec<PromotedVariantBinding>, ConnectError> {
+        let source = self
+            .inspect_promotion_source(source_artifact_id, policy)
+            .await?;
+        source.resolve_variants(metadata)
+    }
+
     /// Inspect a live local `trove:artifact` and deterministically resolve every
     /// resulting target variant binding prior to promotion admission.
     pub async fn resolve_local_promotion_variants(
@@ -239,10 +452,12 @@ impl Catalog<'_> {
         source_artifact_id: &str,
         metadata: &PublicationMetadata,
     ) -> Result<Vec<PromotedVariantBinding>, ConnectError> {
-        let source = self
-            .inspect_local_promotion_source(source_artifact_id)
-            .await?;
-        source.resolve_variants(metadata)
+        self.resolve_promotion_variants_for_source(
+            source_artifact_id,
+            &PromotionSourcePolicy::local_only(),
+            metadata,
+        )
+        .await
     }
 
     /// Promote a local `trove:artifact` to a canonical provider identity using
@@ -250,6 +465,20 @@ impl Catalog<'_> {
     pub async fn promote_local_member(
         &self,
         request: PromotionRequest<'_>,
+    ) -> Result<PromotionOutcome, ConnectError> {
+        self.promote_member(request, &PromotionSourcePolicy::local_only())
+            .await
+    }
+
+    /// Promote a `trove:artifact` whose stored provider identity is authorized by
+    /// the host-owned `policy` (`Local`, built-in `GenericWebPage`, or registered
+    /// `LegacyImportShell`) into a distinct canonical provider identity using the
+    /// 3-branch atomic protocol. Strictly rejects unauthorized canonical providers,
+    /// account-scoped sources, same-provider promotions, and ambiguous parentage.
+    pub async fn promote_member(
+        &self,
+        request: PromotionRequest<'_>,
+        policy: &PromotionSourcePolicy,
     ) -> Result<PromotionOutcome, ConnectError> {
         nonempty(request.provider, 1024, "promotion provider")?;
         let explicit_scope = AccountScope::from_optional(request.account_scope)?;
@@ -277,7 +506,6 @@ impl Catalog<'_> {
             .library
             .get(request.source_artifact_id.to_owned())
             .await?;
-        validate_local_source_artifact(&source_artifact)?;
 
         if !request.retained_source_bindings.is_empty() {
             return Ok(PromotionOutcome::Conflict {
@@ -289,31 +517,35 @@ impl Catalog<'_> {
         let source_reps = self
             .children_all(request.source_artifact_id, ARTIFACT_FILE_RELATION)
             .await?;
+        let source_locations = self
+            .children_all(request.source_artifact_id, LOCATED_AT_RELATION)
+            .await?;
+        let source_parents = self
+            .parents_all(request.source_artifact_id, WORK_ARTIFACT_RELATION)
+            .await?;
+        let source_work = load_unambiguous_source_work(self, &source_parents).await?;
+        let source_location_items = load_source_location_items(self, &source_locations).await?;
+        let source_class = derive_and_authorize_source_class(
+            &source_artifact,
+            source_work.as_ref(),
+            &source_location_items,
+            policy,
+        )?;
+        if identity::providers_equivalent(source_class.canonical_source_provider(), request.provider)
+        {
+            return Err(ConnectError::failed_precondition(
+                "promotion target provider must differ from source provider",
+            ));
+        }
+
         if source_reps.is_empty() {
             return Err(ConnectError::failed_precondition(
                 "promotion source artifact has no file representation",
             ));
         }
-        let source_locations = self
-            .children_all(request.source_artifact_id, LOCATED_AT_RELATION)
-            .await?;
         let source_artifact_tags = self
             .children_all(request.source_artifact_id, WORK_TAG_RELATION)
             .await?;
-        let source_parents = self
-            .parents_all(request.source_artifact_id, WORK_ARTIFACT_RELATION)
-            .await?;
-        let source_work = match source_parents.as_slice() {
-            [entry] => Some(self.library.get(entry.item.id.clone()).await?),
-            _ => None,
-        };
-        if let Some(work) = &source_work
-            && !is_trusted_local_item(work)
-        {
-            return Err(ConnectError::failed_precondition(
-                "promotion source work is not local",
-            ));
-        }
         let source_work_tags = if let Some(work) = &source_work {
             self.children_all(&work.summary.id, WORK_TAG_RELATION)
                 .await?
@@ -453,27 +685,30 @@ impl Catalog<'_> {
             let target_parents = self
                 .parents_all(&target_artifact.summary.id, WORK_ARTIFACT_RELATION)
                 .await?;
-            let lookup_work_id = target_works
-                .entries
-                .first()
-                .map(|entry| entry.item.id.clone());
-            let parent_work_id = target_parents.first().map(|entry| entry.item.id.clone());
-            if let (Some(lookup_id), Some(parent_id)) = (&lookup_work_id, &parent_work_id)
-                && lookup_id != parent_id
+            let expected_work_key = work_ext.key()?;
+            let parent_work_entry = match target_parents.as_slice() {
+                [entry] => entry,
+                [] => {
+                    return Err(ConnectError::failed_precondition(
+                        "existing canonical artifact has no parent work",
+                    ));
+                }
+                _ => {
+                    return Ok(PromotionOutcome::Conflict {
+                        reason: "existing canonical artifact has ambiguous multiple parent works"
+                            .into(),
+                    });
+                }
+            };
+            let target_work_id = parent_work_entry.item.id.clone();
+            if let Some(lookup_entry) = target_works.entries.first()
+                && lookup_entry.item.id != target_work_id
             {
                 return Ok(PromotionOutcome::Conflict {
                     reason: "existing canonical artifact parent work conflicts with target work"
                         .into(),
                 });
             }
-            let target_work_id = lookup_work_id
-                .or(parent_work_id)
-                .or_else(|| retained_work.as_ref().map(|item| item.summary.id.clone()))
-                .ok_or_else(|| {
-                    ConnectError::failed_precondition(
-                        "existing canonical artifact has no parent work",
-                    )
-                })?;
             if let Some(retained) = &retained_work
                 && retained.summary.id != target_work_id
             {
@@ -482,6 +717,20 @@ impl Catalog<'_> {
                 });
             }
             let target_work = self.library.get(target_work_id.clone()).await?;
+            if !target_work.summary.alive
+                || !target_work.summary.types.iter().any(|ty| ty == WORK_TYPE)
+                || target_work
+                    .properties
+                    .get(EXTERNAL_ID_PROPERTY)
+                    .and_then(Value::as_str)
+                    != Some(expected_work_key.as_str())
+            {
+                return Ok(PromotionOutcome::Conflict {
+                    reason:
+                        "existing canonical artifact parent work does not match requested target work"
+                            .into(),
+                });
+            }
             let target_reps = self
                 .children_all(&target_artifact.summary.id, ARTIFACT_FILE_RELATION)
                 .await?;
@@ -933,7 +1182,7 @@ impl Catalog<'_> {
         })
     }
 
-    pub(super) async fn children_all(
+    pub(crate) async fn children_all(
         &self,
         parent: &str,
         relation: &str,
@@ -1026,16 +1275,33 @@ fn transfer_promoted_file_claim(
     allowed_transfer_file_keys: &BTreeSet<String>,
     mutations: &mut Vec<ItemMutation>,
 ) -> Result<(), ConnectError> {
+    // Only `identity::FILE_NAMESPACE` ("trove:member-file") claims on `trove:file`
+    // items may ever be transferred during promotion; Work and Artifact
+    // `trove:external_id` values are never rewritten in place.
+    let target_ns = serde_json::from_str::<(String, String)>(target_file_key)
+        .map(|(ns, _)| ns)
+        .map_err(|_| ConnectError::internal("invalid target file claim key"))?;
+    if target_ns != identity::FILE_NAMESPACE {
+        return Err(ConnectError::failed_precondition(
+            "promoted file claim target must reside in trove:member-file namespace",
+        ));
+    }
     if let Some(stored) = file
         .properties
         .get(EXTERNAL_ID_PROPERTY)
         .and_then(Value::as_str)
         && stored != target_file_key
-        && !allowed_transfer_file_keys.contains(stored)
     {
-        return Err(ConnectError::failed_precondition(
-            "promoted file item is already claimed by a different member or variant",
-        ));
+        let stored_ns = serde_json::from_str::<(String, String)>(stored)
+            .ok()
+            .map(|(ns, _)| ns);
+        if stored_ns.as_deref() != Some(identity::FILE_NAMESPACE)
+            || !allowed_transfer_file_keys.contains(stored)
+        {
+            return Err(ConnectError::failed_precondition(
+                "promoted file item is already claimed by a different member, variant, or namespace",
+            ));
+        }
     }
     if !file.summary.types.iter().any(|ty| ty == CATALOG_TYPE) {
         mutations.push(ItemMutation::AddType {
@@ -1064,49 +1330,158 @@ fn transfer_promoted_file_claim(
     Ok(())
 }
 
-fn is_trusted_local_provider(value: &str) -> bool {
-    identity::is_local_provider(value)
+async fn load_unambiguous_source_work(
+    catalog: &Catalog<'_>,
+    source_parents: &[crate::library::ItemEntry],
+) -> Result<Option<Item>, ConnectError> {
+    match source_parents {
+        [] => Ok(None),
+        [entry] => Ok(Some(catalog.library.get(entry.item.id.clone()).await?)),
+        _ => Err(ConnectError::failed_precondition(
+            "promotion source artifact has ambiguous multiple parent works",
+        )),
+    }
 }
 
-fn is_trusted_local_item(item: &Item) -> bool {
-    if let Some(provider) = item
-        .properties
-        .get(facts::SOURCE_PROVIDER)
-        .and_then(Value::as_str)
-        && !is_trusted_local_provider(provider)
-    {
-        return false;
+fn derive_item_promotion_source_class(
+    item: &Item,
+    policy: &PromotionSourcePolicy,
+) -> Result<(PromotionSourceClass, bool), ConnectError> {
+    let mut derived_slug: Option<String> = None;
+    let mut is_platform_member_key = false;
+
+    for prop_key in [facts::SOURCE_PROVIDER, PUBLICATION_PROVIDER] {
+        if let Some(raw) = item.properties.get(prop_key).and_then(Value::as_str) {
+            if raw.contains(':') {
+                return Err(ConnectError::failed_precondition(
+                    "account-scoped promotion source items cannot be promoted",
+                ));
+            }
+            let slug = identity::canonical_provider_slug(raw).map_err(|_| {
+                ConnectError::failed_precondition("invalid provider on promotion source item")
+            })?;
+            if let Some(prev) = &derived_slug {
+                if prev != &slug {
+                    return Err(ConnectError::failed_precondition(
+                        "conflicting provider ownership on promotion source item",
+                    ));
+                }
+            } else {
+                derived_slug = Some(slug);
+            }
+        }
     }
-    if let Some(provider) = item
-        .properties
-        .get(PUBLICATION_PROVIDER)
-        .and_then(Value::as_str)
-        && !is_trusted_local_provider(provider)
-    {
-        return false;
-    }
+
     if let Some(ext_key) = item
         .properties
         .get(EXTERNAL_ID_PROPERTY)
         .and_then(Value::as_str)
     {
         if let Some(class) = identity::parse_member_key_class(ext_key) {
-            return matches!(
-                class,
-                identity::MemberIdentityClass::Local { .. }
-                    | identity::MemberIdentityClass::SingleFileTarget
-            );
-        }
-        if let Ok((namespace, _)) = serde_json::from_str::<(String, String)>(ext_key)
-            && !is_trusted_local_provider(&namespace)
-        {
-            return false;
+            match class {
+                identity::MemberIdentityClass::Local { .. } => {
+                    if let Some(prev) = &derived_slug
+                        && !identity::is_local_provider(prev)
+                    {
+                        return Err(ConnectError::failed_precondition(
+                            "local member key conflicts with non-local provider ownership",
+                        ));
+                    }
+                    derived_slug = Some(identity::LOCAL_PROVIDER_SLUG.to_owned());
+                }
+                identity::MemberIdentityClass::SingleFileTarget => {
+                    if derived_slug.is_none() {
+                        return Err(ConnectError::failed_precondition(
+                            "single-file promotion source requires explicit provider ownership",
+                        ));
+                    }
+                }
+                identity::MemberIdentityClass::Platform => {
+                    is_platform_member_key = true;
+                    match &derived_slug {
+                        None => {
+                            return Err(ConnectError::failed_precondition(
+                                "platform promotion source requires explicit provider ownership",
+                            ));
+                        }
+                        Some(slug) if identity::is_local_provider(slug) => {
+                            return Err(ConnectError::failed_precondition(
+                                "platform member key cannot belong to local provider",
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        } else if let Ok((namespace, _)) = serde_json::from_str::<(String, String)>(ext_key) {
+            if namespace.starts_with("trove:") {
+                return Err(ConnectError::failed_precondition(
+                    "reserved trove: external_id namespace cannot be promoted",
+                ));
+            }
+            if namespace.contains(':') {
+                return Err(ConnectError::failed_precondition(
+                    "account-scoped promotion source items cannot be promoted",
+                ));
+            }
+            let ns_slug = identity::canonical_provider_slug(&namespace).map_err(|_| {
+                ConnectError::failed_precondition(
+                    "invalid external_id namespace on promotion source item",
+                )
+            })?;
+            if let Some(prev) = &derived_slug {
+                if prev != &ns_slug {
+                    return Err(ConnectError::failed_precondition(
+                        "promotion source external_id namespace conflicts with provider ownership",
+                    ));
+                }
+            } else {
+                derived_slug = Some(ns_slug);
+            }
+        } else {
+            return Err(ConnectError::failed_precondition(
+                "malformed trove:external_id on promotion source item",
+            ));
         }
     }
-    true
+
+    let slug = derived_slug.unwrap_or_else(|| identity::LOCAL_PROVIDER_SLUG.to_owned());
+    let class = policy.authorize_provider_slug(&slug)?;
+    Ok((class, is_platform_member_key))
 }
 
-fn validate_local_source_artifact(source_artifact: &Item) -> Result<(), ConnectError> {
+async fn load_source_location_items(
+    catalog: &Catalog<'_>,
+    source_locations: &[crate::library::ItemEntry],
+) -> Result<Vec<Item>, ConnectError> {
+    let mut items = Vec::with_capacity(source_locations.len());
+    for entry in source_locations {
+        items.push(catalog.library.get(entry.item.id.clone()).await?);
+    }
+    Ok(items)
+}
+
+fn source_location_is_account_scoped(loc: &Item) -> bool {
+    let Some(ext_key) = loc
+        .properties
+        .get(EXTERNAL_ID_PROPERTY)
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    let Ok((namespace, value)) = serde_json::from_str::<(String, String)>(ext_key) else {
+        return false;
+    };
+    namespace == identity::SOURCE_LOCATION_NAMESPACE
+        && value.starts_with(&format!("{}acct:", identity::SOURCE_LOCATION_PREFIX))
+}
+
+fn derive_and_authorize_source_class(
+    source_artifact: &Item,
+    source_work: Option<&Item>,
+    source_locations: &[Item],
+    policy: &PromotionSourcePolicy,
+) -> Result<PromotionSourceClass, ConnectError> {
     if !source_artifact.summary.alive
         || source_artifact.summary.kind != ItemContentKind::Metadata
         || !source_artifact
@@ -1119,12 +1494,37 @@ fn validate_local_source_artifact(source_artifact: &Item) -> Result<(), ConnectE
             "promotion source must be a live trove:artifact",
         ));
     }
-    if !is_trusted_local_item(source_artifact) {
+    if source_locations
+        .iter()
+        .any(source_location_is_account_scoped)
+    {
         return Err(ConnectError::failed_precondition(
-            "promotion source artifact is not local",
+            "account-scoped promotion source locations cannot be promoted",
         ));
     }
-    Ok(())
+
+    let (artifact_class, is_platform_member) =
+        derive_item_promotion_source_class(source_artifact, policy)?;
+    if let Some(work) = source_work {
+        if !work.summary.alive || !work.summary.types.iter().any(|ty| ty == WORK_TYPE) {
+            return Err(ConnectError::failed_precondition(
+                "promotion source parent work is not an alive trove:work",
+            ));
+        }
+        let (work_class, _) = derive_item_promotion_source_class(work, policy)?;
+        if work_class != artifact_class {
+            return Err(ConnectError::failed_precondition(
+                "promotion source parent work does not match artifact promotion source class",
+            ));
+        }
+    } else if is_platform_member {
+        // Non-local platform member keys hash AccountScope inside the member ID;
+        // without a live parent Work we cannot positively confirm AccountScope::Shared.
+        return Err(ConnectError::failed_precondition(
+            "non-local platform promotion source requires a live parent work to verify shared scope",
+        ));
+    }
+    Ok(artifact_class)
 }
 
 fn non_empty_curation_value<'a>(item: &'a Item, key: &str) -> Option<&'a Value> {

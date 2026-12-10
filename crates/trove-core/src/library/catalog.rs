@@ -3,16 +3,31 @@
 //! Public identities are authors in their own right. A person can group identities,
 //! but catalog operations never read Management accounts or their private credentials.
 
+pub mod batch_budget;
 pub mod facts;
 pub mod identity;
 pub mod normalize;
+pub mod person;
 pub mod projection;
 mod schema;
 pub mod search;
+pub mod sidecar;
 mod subscription;
+pub mod taxonomy;
 
+pub use batch_budget::{
+    ChangeSummaryBatchPacker, ChangeSummaryBudget, ChangeSummaryBudgetLimits,
+    DEFAULT_MAX_DISTINCT_IDS, DEFAULT_MAX_ESTIMATED_BYTES, DEFAULT_MAX_PROPERTY_PATHS,
+    PackedMutationBatch, pack_mutation_units, pack_mutation_units_with_snapshots,
+};
+pub use facts::LOCKED_FIELDS_PROPERTY;
+pub use person::{CONFIDENCE_PROPERTY, MergePersonsResult, PersonIdentityLink};
 pub use schema::schema;
 pub use subscription::*;
+pub use taxonomy::{
+    ResolvedTagTaxonomy, TagRelationAssertion, TagTaxonomyEdge, TagTaxonomyRelation,
+    TaxonomyConflict, resolve_tag_taxonomy,
+};
 
 use super::{
     Item, ItemList, ItemMutation, ItemMutationResult, ItemProperties, ItemQueryPage,
@@ -365,6 +380,10 @@ impl<'a> Catalog<'a> {
         self.library
             .client
             .item_apply(schema::subscriptions().command(space.clone())?)
+            .await?;
+        self.library
+            .client
+            .item_apply(schema::enrichment_properties().command(space.clone())?)
             .await?;
         let installed = self
             .library

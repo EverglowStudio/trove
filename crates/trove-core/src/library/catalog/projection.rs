@@ -1,16 +1,21 @@
 //! Project a provider's public metadata onto a published File or zero-media Work.
 mod members;
+mod patch;
 mod promote;
 
-pub use super::facts::{MAX_EXT_BYTES, MAX_SUMMARY_BYTES, SUMMARY_PROPERTY};
+pub use super::facts::{LOCKED_FIELDS_PROPERTY, MAX_EXT_BYTES, MAX_SUMMARY_BYTES, SUMMARY_PROPERTY};
 pub use super::identity::{
     AccountScope, LocalMemberIdentity, LocalPromotionEvidence,
     MEMBER_NAMESPACE as PUBLICATION_MEMBER_NAMESPACE, MemberIdentity, NormalizedSourcePath,
     ProviderScopeMode, SOURCE_LOCATION_NAMESPACE as PUBLICATION_LOCATION_NAMESPACE,
 };
+pub use patch::{
+    PlannedWorkMetadataPatch, WorkBodyPatch, WorkBodyVersion, WorkMetadataPatch,
+    WorkMetadataPatchResult,
+};
 pub use promote::{
     LocalPromotionRepresentation, LocalPromotionSource, PromotedVariantBinding, PromotionOutcome,
-    PromotionRequest, resolve_promotion_variants,
+    PromotionRequest, PromotionSourceClass, PromotionSourcePolicy, resolve_promotion_variants,
 };
 
 use super::{
@@ -1883,6 +1888,33 @@ impl Catalog<'_> {
         created_work_body_id: Option<&str>,
         expected_graph_version: &ItemVersion,
     ) -> Result<(), ConnectError> {
+        self.finalize_publication_body_with_hook(
+            provider,
+            account_scope,
+            metadata,
+            work_id,
+            created_work_body_id,
+            expected_graph_version,
+            || async {},
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_publication_body_with_hook<F, Fut>(
+        &self,
+        provider: Option<&str>,
+        account_scope: Option<&str>,
+        metadata: &PublicationMetadata,
+        work_id: Option<&str>,
+        created_work_body_id: Option<&str>,
+        expected_graph_version: &ItemVersion,
+        before_body_edit: F,
+    ) -> Result<(), ConnectError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let Some(body_text) = metadata.0.work.body_document() else {
             return Ok(());
         };
@@ -1892,29 +1924,38 @@ impl Catalog<'_> {
                 "catalog changed before finalizing publication work body",
             ));
         }
+
+        // Always resolve the parent Work so the `body` lock is verified even
+        // when `created_work_body_id` was supplied.
+        let resolved_work_id = if let Some(id) = work_id {
+            id.to_owned()
+        } else {
+            let lookup_work_ext = match provider {
+                Some(provider) => {
+                    let scope = AccountScope::from_optional(account_scope)?;
+                    metadata.work_external_id_scoped(provider, &scope)?
+                }
+                None => metadata.0.work.external_id.clone(),
+            };
+            let works = self
+                .lookup(Some(WORK_TYPE.into()), lookup_work_ext, String::new(), 2)
+                .await?;
+            let [work] = works.entries.as_slice() else {
+                return Err(ConnectError::failed_precondition(
+                    "work missing after publication",
+                ));
+            };
+            work.item.id.clone()
+        };
+
+        let work_item = self.library.get(resolved_work_id.clone()).await?;
+        if facts::is_field_locked(&facts::read_locked_fields(&work_item), "body") {
+            return Ok(());
+        }
+
         let body_id = if let Some(id) = created_work_body_id {
             id.to_owned()
         } else {
-            let resolved_work_id = if let Some(id) = work_id {
-                id.to_owned()
-            } else {
-                let lookup_work_ext = match provider {
-                    Some(provider) => {
-                        let scope = AccountScope::from_optional(account_scope)?;
-                        metadata.work_external_id_scoped(provider, &scope)?
-                    }
-                    None => metadata.0.work.external_id.clone(),
-                };
-                let works = self
-                    .lookup(Some(WORK_TYPE.into()), lookup_work_ext, String::new(), 2)
-                    .await?;
-                let [work] = works.entries.as_slice() else {
-                    return Err(ConnectError::failed_precondition(
-                        "work missing after publication",
-                    ));
-                };
-                work.item.id.clone()
-            };
             self.find_work_body(&resolved_work_id)
                 .await?
                 .map(|item| item.summary.id)
@@ -1926,15 +1967,17 @@ impl Catalog<'_> {
             space: self.library.space(),
             item_id: body_id.clone(),
         };
-        let current = self.library.client.item_body_get(key).await?;
+        let current = self.library.client.item_body_get(key.clone()).await?;
+        let prev_text = current.text.clone();
+        let prev_version = current.state.applied_version.clone();
+
         if self.library.state().await?.applied_version != *expected_graph_version {
             return Err(ConnectError::aborted(
                 "catalog changed while reading publication work body",
             ));
         }
         if created_work_body_id.is_some()
-            && current
-                .text
+            && prev_text
                 .as_deref()
                 .is_some_and(|existing| !existing.is_empty() && existing != body_text)
         {
@@ -1942,8 +1985,36 @@ impl Catalog<'_> {
                 "newly created work body was concurrently modified",
             ));
         }
-        self.write_work_body_text(&body_id, body_text, Some(&current.state.applied_version))
-            .await
+        if prev_text.as_deref() == Some(body_text) {
+            return Ok(());
+        }
+
+        before_body_edit().await;
+
+        let after_version = self
+            .write_work_body_text(&body_id, body_text, Some(&prev_version))
+            .await?;
+
+        // Post-write linearizability guard (Codex P1-9): if a concurrent graph
+        // commit locked `body` while `item_body_edit` was in flight, roll the
+        // body back to its exact prior content (CAS-guarded on `after_version`
+        // so any newer user body edit is preserved) and abort cleanly.
+        if self.library.state().await?.applied_version != *expected_graph_version {
+            let work_after = self.library.get(resolved_work_id).await?;
+            if facts::is_field_locked(&facts::read_locked_fields(&work_after), "body") {
+                if let Some(old_text) = prev_text.as_deref()
+                    && let Some(applied_ver) = after_version.as_ref()
+                {
+                    let _ = self
+                        .write_work_body_text(&body_id, old_text, Some(applied_ver))
+                        .await;
+                }
+                return Err(ConnectError::aborted(
+                    "work body became locked concurrently during publication body write",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Lazily create, update, or retire a `trove:work`'s body.
@@ -1962,113 +2033,8 @@ impl Catalog<'_> {
         text: &str,
         format: Option<&str>,
     ) -> Result<Option<String>, ConnectError> {
-        if text.len() > MAX_ITEM_BODY_BYTES {
-            return Err(ConnectError::invalid_argument("invalid work body text"));
-        }
-        facts::validate_public_text(text, "work body")?;
-        if let Some(format) = format {
-            facts::validate_body_format(format)?;
-        }
-        let observed_version = self.library.state().await?.applied_version;
-        let work = self.get(work_id.to_owned()).await?;
-        if !work.summary.types.iter().any(|ty| ty == WORK_TYPE) {
-            return Err(ConnectError::invalid_argument("item is not a trove:work"));
-        }
-        let summary = facts::truncate_summary(text);
-        let mut mutations = Vec::new();
-        if work
-            .properties
-            .get(SUMMARY_PROPERTY)
-            .and_then(Value::as_str)
-            != Some(summary)
-        {
-            mutations.push(ItemMutation::SetProperty {
-                item: ItemRef::Id(work_id.to_owned()),
-                key: SUMMARY_PROPERTY.into(),
-                value: Some(summary.into()),
-            });
-        }
-        let existing_body = self.find_work_body_with_edge(work_id).await?;
-        if text.len() <= MAX_SUMMARY_BYTES {
-            if let Some((edge_id, body)) = existing_body {
-                mutations.push(ItemMutation::Unlink { edge_id });
-                mutations.push(ItemMutation::Delete {
-                    item: ItemRef::Id(body.summary.id),
-                });
-            }
-            if !mutations.is_empty() {
-                let payload = serde_json::to_vec(&(&observed_version, work_id, &mutations))
-                    .map_err(|_| ConnectError::internal("invalid work summary command"))?;
-                let cmd = format!("trove:catalog:work-summary:{}", blake3::hash(&payload));
-                self.library
-                    .apply(cmd, Some(observed_version), mutations)
-                    .await?;
-            }
-            return Ok(None);
-        }
-        let existing_id = existing_body
-            .as_ref()
-            .map(|(_, item)| item.summary.id.clone());
-        match existing_body {
-            Some((_, body)) => {
-                if let Some(format) = format
-                    && body
-                        .properties
-                        .get(facts::BODY_FORMAT_PROPERTY)
-                        .and_then(Value::as_str)
-                        != Some(format)
-                {
-                    mutations.push(ItemMutation::SetProperty {
-                        item: ItemRef::Id(body.summary.id),
-                        key: facts::BODY_FORMAT_PROPERTY.into(),
-                        value: Some(format.into()),
-                    });
-                }
-            }
-            None => {
-                mutations.push(work_body_mutation(
-                    WORK_BODY_TEMP_ID.into(),
-                    work.summary.title.clone(),
-                    format,
-                )?);
-                mutations.push(assertion_mutation(
-                    "work-body-edge".into(),
-                    HAS_BODY_RELATION.into(),
-                    ItemRef::Id(work_id.to_owned()),
-                    ItemRef::Temp(WORK_BODY_TEMP_ID.into()),
-                    Assertion {
-                        source: "trove:work_body".into(),
-                        confirmed: true,
-                        role: None,
-                        properties: Default::default(),
-                    },
-                )?);
-            }
-        }
-        let (body_id, post_apply_version) = if !mutations.is_empty() {
-            let payload = serde_json::to_vec(&(&observed_version, work_id, &mutations))
-                .map_err(|_| ConnectError::internal("invalid work body command"))?;
-            let cmd = format!("trove:catalog:work-body-link:{}", blake3::hash(&payload));
-            let applied = self
-                .library
-                .apply(cmd, Some(observed_version), mutations)
-                .await?;
-            let id = existing_id
-                .or_else(|| applied.created_items.get(WORK_BODY_TEMP_ID).cloned())
-                .ok_or_else(|| ConnectError::internal("missing created work body item"))?;
-            (id, applied.state.applied_version)
-        } else {
-            let id = existing_id
-                .ok_or_else(|| ConnectError::internal("missing existing work body item"))?;
-            (id, observed_version)
-        };
-        if self.library.state().await?.applied_version != post_apply_version {
-            return Err(ConnectError::aborted(
-                "catalog changed before writing work body text",
-            ));
-        }
-        self.write_work_body_text(&body_id, text, None).await?;
-        Ok(Some(body_id))
+        self.upsert_work_body_checked(work_id, text, format, None, None)
+            .await
     }
 
     async fn find_work_body(&self, work_id: &str) -> Result<Option<Item>, ConnectError> {
@@ -2123,7 +2089,7 @@ impl Catalog<'_> {
         body_item_id: &str,
         text: &str,
         expected_body_version: Option<&ItemVersion>,
-    ) -> Result<(), ConnectError> {
+    ) -> Result<Option<ItemVersion>, ConnectError> {
         facts::validate_public_text(text, "work body")?;
         let key = ItemBodyKey {
             space: self.library.space(),
@@ -2136,12 +2102,13 @@ impl Catalog<'_> {
             return Err(ConnectError::aborted("work body changed before write"));
         }
         if current.text.as_deref() == Some(text) {
-            return Ok(());
+            return Ok(None);
         }
         let payload = serde_json::to_vec(&(body_item_id, &current.state.applied_version, text))
             .map_err(|_| ConnectError::internal("invalid work body edit command"))?;
         let command_id = format!("trove:catalog:work-body:{}", blake3::hash(&payload));
-        self.library
+        let edited = self
+            .library
             .client
             .item_body_edit(EditItemBody {
                 key,
@@ -2150,7 +2117,7 @@ impl Catalog<'_> {
                 text: text.to_owned(),
             })
             .await?;
-        Ok(())
+        Ok(Some(edited.snapshot.state.applied_version))
     }
 
     /// Plan graph mutations for a zero-media work publication (Work + optional
@@ -2388,14 +2355,31 @@ impl Catalog<'_> {
             .await?
         };
 
-        if public.work.body_document().is_some() {
+        let existing_work_locked = match &work {
+            ItemRef::Id(work_id) => {
+                let existing = match retained_work {
+                    Some(item) if item.summary.id == *work_id => item.clone(),
+                    _ => self.library.get(work_id.clone()).await?,
+                };
+                facts::read_locked_fields(&existing)
+            }
+            ItemRef::Temp(_) => BTreeSet::new(),
+        };
+        let body_locked = facts::is_field_locked(&existing_work_locked, "body");
+        let body_format_locked = facts::is_field_locked(&existing_work_locked, "body_format");
+        let authors_locked = facts::is_field_locked(&existing_work_locked, "authors");
+        let tags_locked = facts::is_field_locked(&existing_work_locked, "tags");
+
+        if !body_locked && public.work.body_document().is_some() {
             let existing_body = match &work {
                 ItemRef::Id(work_id) => self.find_work_body(work_id).await?,
                 ItemRef::Temp(_) => None,
             };
             match existing_body {
                 Some(body) => {
-                    if let Some(format) = public.work.body_format.as_deref() {
+                    if !body_format_locked
+                        && let Some(format) = public.work.body_format.as_deref()
+                    {
                         facts::validate_body_format(format)?;
                         if body
                             .properties
@@ -2415,7 +2399,9 @@ impl Catalog<'_> {
                     mutations.push(work_body_mutation(
                         WORK_BODY_TEMP_ID.into(),
                         public.work.title.clone(),
-                        public.work.body_format.as_deref(),
+                        (!body_format_locked)
+                            .then_some(public.work.body_format.as_deref())
+                            .flatten(),
                     )?);
                     self.publication_edge(
                         HAS_BODY_RELATION,
@@ -2428,7 +2414,8 @@ impl Catalog<'_> {
                     .await?;
                 }
             }
-        } else if public.work.replaces_body_text()
+        } else if !body_locked
+            && public.work.replaces_body_text()
             && let ItemRef::Id(work_id) = &work
             && let Some((edge_id, body)) = self.find_work_body_with_edge(work_id).await?
         {
@@ -2438,16 +2425,18 @@ impl Catalog<'_> {
             });
         }
 
-        for (author_ref, role) in &author_edges {
-            self.publication_edge(
-                AUTHORED_RELATION,
-                author_ref,
-                &work,
-                provider,
-                EdgePresentation::CreatorRole(role),
-                mutations,
-            )
-            .await?;
+        if !authors_locked {
+            for (author_ref, role) in &author_edges {
+                self.publication_edge(
+                    AUTHORED_RELATION,
+                    author_ref,
+                    &work,
+                    provider,
+                    EdgePresentation::CreatorRole(role),
+                    mutations,
+                )
+                .await?;
+            }
         }
 
         let tag_namespace =
@@ -2459,52 +2448,54 @@ impl Catalog<'_> {
                     AccountScope::Account(acct) => format!("{provider}:{acct}"),
                 }
             };
-        for (index, tag) in public.tags.iter().enumerate() {
-            let external_id = ExternalId {
-                namespace: tag_namespace.clone(),
-                value: tag.canonical_value(),
-            };
-            let mut tag_props =
-                ItemProperties::from([(facts::SOURCE_PROVIDER.into(), source_provider.into())]);
-            if record_pub_provider {
-                tag_props.insert(PUBLICATION_PROVIDER.into(), provider.into());
-            }
-            if tag.structured || tag.namespace.is_some() {
-                let provider_tag = facts::ProviderTagIdentity {
-                    provider: source_provider.to_owned(),
-                    namespace: tag.namespace.clone().unwrap_or_default(),
-                    normalized_name: tag.name.clone(),
+        if !tags_locked {
+            for (index, tag) in public.tags.iter().enumerate() {
+                let external_id = ExternalId {
+                    namespace: tag_namespace.clone(),
+                    value: tag.canonical_value(),
                 };
-                tag_props.insert(facts::PROVIDER_TAG_KEY.into(), provider_tag.key()?.into());
-            }
-            let aliases = tag.effective_aliases();
-            if !aliases.is_empty() {
-                tag_props.insert(facts::ALIASES_PROPERTY.into(), serde_json::json!(aliases));
-            }
-            if let Some(ext) = &tag.ext
-                && !ext.is_empty()
-            {
-                tag_props.insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
-            }
-            let target = self
-                .publication_record(
-                    format!("tag-{index}"),
-                    TAG_TYPE,
-                    &external_id,
-                    Some(&tag.name),
-                    tag_props,
+                let mut tag_props =
+                    ItemProperties::from([(facts::SOURCE_PROVIDER.into(), source_provider.into())]);
+                if record_pub_provider {
+                    tag_props.insert(PUBLICATION_PROVIDER.into(), provider.into());
+                }
+                if tag.structured || tag.namespace.is_some() {
+                    let provider_tag = facts::ProviderTagIdentity {
+                        provider: source_provider.to_owned(),
+                        namespace: tag.namespace.clone().unwrap_or_default(),
+                        normalized_name: tag.name.clone(),
+                    };
+                    tag_props.insert(facts::PROVIDER_TAG_KEY.into(), provider_tag.key()?.into());
+                }
+                let aliases = tag.effective_aliases();
+                if !aliases.is_empty() {
+                    tag_props.insert(facts::ALIASES_PROPERTY.into(), serde_json::json!(aliases));
+                }
+                if let Some(ext) = &tag.ext
+                    && !ext.is_empty()
+                {
+                    tag_props.insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
+                }
+                let target = self
+                    .publication_record(
+                        format!("tag-{index}"),
+                        TAG_TYPE,
+                        &external_id,
+                        Some(&tag.name),
+                        tag_props,
+                        mutations,
+                    )
+                    .await?;
+                self.publication_edge(
+                    WORK_TAG_RELATION,
+                    &work,
+                    &target,
+                    provider,
+                    EdgePresentation::Plain,
                     mutations,
                 )
                 .await?;
-            self.publication_edge(
-                WORK_TAG_RELATION,
-                &work,
-                &target,
-                provider,
-                EdgePresentation::Plain,
-                mutations,
-            )
-            .await?;
+            }
         }
 
         Ok(work)
@@ -2682,10 +2673,17 @@ fn update_publication_record(
             check_binding(item, facts::SOURCE_PROVIDER, source)?;
         }
     }
+    let locked = if type_id == WORK_TYPE {
+        patch::filter_locked_publication_properties(item, &mut properties);
+        facts::read_locked_fields(item)
+    } else {
+        BTreeSet::new()
+    };
     update_properties(item, properties, mutations)?;
     let id = ItemRef::Id(item.summary.id.clone());
     if let Some(title) = title
         && type_id == WORK_TYPE
+        && !facts::is_field_locked(&locked, "title")
         && item.summary.title != title
     {
         facts::validate_public_text(title, "catalog record title")?;
@@ -2797,5 +2795,110 @@ mod tests {
                 "expected InvalidArgument for {rejected:?}"
             );
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn finalize_publication_body_rolls_back_and_aborts_if_body_lock_races_mid_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = weft_core::service::Owner::open(&format!(
+            "sqlite:{}",
+            dir.path().join("pub-body-lock-race.sqlite").display()
+        ))
+        .await
+        .unwrap();
+        let library = Library::local(owner.clone(), "pub-lock-race-space");
+        let catalog = library.catalog();
+        catalog.initialize().await.unwrap();
+
+        let original_body = format!("Locked user body. {}", "Keep this prose. ".repeat(180));
+        let incoming_body = format!("Incoming live overwrite. {}", "Should not persist. ".repeat(180));
+
+        let initial_meta = PublicationMetadata::parse(
+            &serde_json::to_vec(&serde_json::json!({
+                "work": {
+                    "external_id": {"namespace": "trove.alpha", "value": "work:lockrace"},
+                    "title": "Race Work",
+                    "body": original_body
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (work_ref, muts) = catalog
+            .work_publication_mutations("trove.alpha", None, None, &initial_meta, None)
+            .await
+            .unwrap();
+        let applied = library.apply("seed-work-pub".into(), None, muts).await.unwrap();
+        let work_id = match work_ref {
+            ItemRef::Id(id) => id,
+            ItemRef::Temp(temp) => applied.created_items[&temp].clone(),
+        };
+        let body_id = applied.created_items[WORK_BODY_TEMP_ID].clone();
+        catalog
+            .finalize_publication_body_scoped(
+                "trove.alpha",
+                None,
+                &initial_meta,
+                Some(&work_id),
+                Some(&body_id),
+                &applied.state.applied_version,
+            )
+            .await
+            .unwrap();
+
+        let incoming_meta = PublicationMetadata::parse(
+            &serde_json::to_vec(&serde_json::json!({
+                "work": {
+                    "external_id": {"namespace": "trove.alpha", "value": "work:lockrace"},
+                    "title": "Race Work",
+                    "body": incoming_body
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let pinned_graph_ver = library.state().await.unwrap().applied_version;
+
+        // Simulate a concurrent `body` lock landing RIGHT BETWEEN pre-check and `item_body_edit`!
+        let err = catalog
+            .finalize_publication_body_with_hook(
+                Some("trove.alpha"),
+                None,
+                &incoming_meta,
+                Some(&work_id),
+                None,
+                &pinned_graph_ver,
+                || async {
+                    catalog
+                        .patch_work_metadata(
+                            &work_id,
+                            &WorkMetadataPatch {
+                                lock_fields: vec!["body".into()],
+                                ..WorkMetadataPatch::default()
+                            },
+                            None,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Aborted);
+
+        // The locked body text MUST be preserved (rolled back cleanly)!
+        let body_snap = weft_core::client::Client::direct(owner.clone())
+            .item_body_get(ItemBodyKey {
+                space: library.space(),
+                item_id: body_id,
+            })
+            .await
+            .unwrap();
+        assert_eq!(body_snap.text.as_deref(), Some(original_body.as_str()));
+
+        drop(library);
+        owner.close().await.unwrap();
     }
 }

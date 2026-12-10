@@ -40,6 +40,7 @@ pub const EXT_PROPERTY: &str = "trove:ext";
 pub const SUMMARY_PROPERTY: &str = "trove:summary";
 pub const BODY_FORMAT_PROPERTY: &str = "trove:body_format";
 pub const USER_NOTE_PROPERTY: &str = "trove:user_note";
+pub const LOCKED_FIELDS_PROPERTY: &str = "trove:locked_fields";
 pub const MOVED_FROM_BINDINGS_PROPERTY: &str = "trove:moved_from_bindings";
 pub const DATE_FACTS: &str = "trove:date_facts";
 pub const PRESENTATION_FACTS: &str = "trove:presentation_facts";
@@ -47,6 +48,30 @@ pub const PRESENTATION_FACTS: &str = "trove:presentation_facts";
 /// Allowed `trove:body_format` values (lowercase ASCII format identifiers).
 pub const ALLOWED_BODY_FORMATS: &[&str] =
     &["plain", "markdown", "html", "bbcode", "richtext", "json"];
+
+/// Allowlisted top-level field names permitted in CRDT `properties["trove:locked_fields"]`.
+/// Sub-key locks of the form `"ext.<key>"` are also permitted for safe non-secret keys.
+pub const ALLOWED_LOCKED_FIELDS: &[&str] = &[
+    "title",
+    "summary",
+    "body",
+    "body_format",
+    "published_at",
+    "source_url",
+    "source_host",
+    "collection",
+    "is_paid",
+    "visibility",
+    "authors",
+    "tags",
+    "aliases",
+    "rating100",
+    "user_note",
+    "ext",
+];
+
+/// Hard cap on the number of entries stored in `properties["trove:locked_fields"]`.
+pub const MAX_LOCKED_FIELDS: usize = 128;
 
 /// Default variant key when a provider publishes a single representation.
 pub const DEFAULT_VARIANT_KEY: &str = "original";
@@ -506,11 +531,28 @@ pub fn fact_property_mutations(
 }
 
 /// Validate a canonical public `http`/`https` URL and reject credential-bearing,
-/// userinfo-bearing, IP-bearing signed path, or expiring-signature download URLs.
+/// userinfo-bearing, IP-bearing signed path, expiring-signature download URLs,
+/// multi-layer percent-encoded secrets, or embedded local paths.
 ///
 /// Shared across live catalog projection, historical `native_import`, and public
 /// property/text validation.
 pub fn validate_public_url(raw: &str, field: &str) -> Result<(), ConnectError> {
+    validate_public_url_at_depth(raw, field, 0)
+}
+
+const MAX_PERCENT_DECODE_LAYERS: usize = 3;
+const MAX_NESTED_URL_VALIDATION_DEPTH: usize = 3;
+
+fn validate_public_url_at_depth(
+    raw: &str,
+    field: &str,
+    depth: usize,
+) -> Result<(), ConnectError> {
+    if depth > MAX_NESTED_URL_VALIDATION_DEPTH {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} exceeds maximum nested URL validation depth"
+        )));
+    }
     super::nonempty(raw, 4096, field)?;
     let parsed = url::Url::parse(raw)
         .map_err(|_| ConnectError::invalid_argument(format!("invalid {field}")))?;
@@ -523,99 +565,80 @@ pub fn validate_public_url(raw: &str, field: &str) -> Result<(), ConnectError> {
             "{field} must be a public http(s) URL without credentials"
         )));
     }
+
     let mut has_expiry_param = false;
     let mut has_signing_pair_param = false;
+
+    let mut inspect_query_pair = |raw_key: &str, raw_val: &str| -> Result<(), ConnectError> {
+        let (key_layers, key_nul) = bounded_percent_decode_layers(raw_key, true);
+        let (val_layers, val_nul) = bounded_percent_decode_layers(raw_val, true);
+        if key_nul || val_nul {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} must not contain encoded NUL bytes"
+            )));
+        }
+        for key_layer in &key_layers {
+            let lower = key_layer.trim().to_ascii_lowercase();
+            if is_forbidden_url_query_key(&lower) {
+                return Err(ConnectError::invalid_argument(format!(
+                    "{field} must not contain credentials or signed query parameters"
+                )));
+            }
+            if is_expiry_query_key(&lower) {
+                has_expiry_param = true;
+            }
+            if is_signing_pair_query_key(&lower) {
+                has_signing_pair_param = true;
+            }
+            if contains_jwt(key_layer)
+                || contains_bearer_token(key_layer)
+                || contains_credential_header(key_layer)
+                || contains_embedded_local_path_raw(key_layer)
+            {
+                return Err(ConnectError::invalid_argument(format!(
+                    "{field} must not contain credentials or local paths in query keys"
+                )));
+            }
+        }
+        for val_layer in &val_layers {
+            if contains_jwt(val_layer)
+                || contains_bearer_token(val_layer)
+                || contains_credential_header(val_layer)
+            {
+                return Err(ConnectError::invalid_argument(format!(
+                    "{field} must not contain credential tokens in query values"
+                )));
+            }
+            if contains_disallowed_scheme(val_layer)
+                || contains_embedded_local_path_in_prose(val_layer)
+            {
+                return Err(ConnectError::invalid_argument(format!(
+                    "{field} must not contain private URLs or local paths in query values"
+                )));
+            }
+            validate_inline_urls_single_layer(val_layer, field, depth + 1)?;
+        }
+        Ok(())
+    };
+
     for (key, value) in parsed.query_pairs() {
-        let lower = key.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "signature"
-                | "sig"
-                | "key-pair-id"
-                | "policy"
-                | "x-amz-signature"
-                | "x-amz-credential"
-                | "x-amz-security-token"
-                | "x-amz-expires"
-                | "x-goog-signature"
-                | "x-goog-credential"
-                | "x-oss-signature"
-                | "x-signature"
-                | "x-token"
-                | "x-auth-token"
-                | "auth_key"
-                | "access_token"
-                | "refresh_token"
-                | "id_token"
-                | "auth_token"
-                | "session_token"
-                | "global_file_token"
-                | "token"
-                | "cookie"
-                | "expires"
-                | "session"
-                | "session_id"
-                | "sessionid"
-                | "auth"
-                | "authorization"
-                | "api_key"
-                | "apikey"
-                | "secret"
-                | "password"
-                | "passwd"
-                | "pwd"
-                | "jwt"
-                | "hdnea"
-                | "hdnts"
-                | "cf_chl_tk"
-                | "__cf_chl_tk"
-                | "__cf_chl_rt_tk"
-                | "__cf_chl_f_tk"
-                | "client_ip"
-                | "ip_address"
-        ) {
+        inspect_query_pair(&key, &value)?;
+    }
+    if let Some(raw_query) = parsed.query() {
+        let (query_layers, query_nul) = bounded_percent_decode_layers(raw_query, false);
+        if query_nul {
             return Err(ConnectError::invalid_argument(format!(
-                "{field} must not contain credentials or signed query parameters"
+                "{field} must not contain encoded NUL bytes"
             )));
         }
-        if contains_jwt(&value) || contains_bearer_token(&value) {
-            return Err(ConnectError::invalid_argument(format!(
-                "{field} must not contain credential tokens in query values"
-            )));
-        }
-        if matches!(
-            lower.as_str(),
-            "exp"
-                | "expire"
-                | "e"
-                | "ttl"
-                | "validto"
-                | "valid_to"
-                | "validuntil"
-                | "valid_until"
-                | "deadline"
-                | "ts"
-                | "t"
-        ) {
-            has_expiry_param = true;
-        }
-        if matches!(
-            lower.as_str(),
-            "key"
-                | "hash"
-                | "h"
-                | "sign"
-                | "s"
-                | "k"
-                | "st"
-                | "hmac"
-                | "md5"
-                | "digest"
-                | "verify"
-                | "sec"
-                | "mac"
-        ) {
-            has_signing_pair_param = true;
+        for layer in query_layers.iter().skip(1) {
+            for pair in layer.split('&') {
+                if pair.is_empty() {
+                    continue;
+                }
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                inspect_query_pair(k, v)?;
+            }
         }
     }
     if has_expiry_param && has_signing_pair_param {
@@ -623,83 +646,214 @@ pub fn validate_public_url(raw: &str, field: &str) -> Result<(), ConnectError> {
             "{field} must not contain expiring signed download parameters"
         )));
     }
-    let path_lower = parsed.path().to_ascii_lowercase();
-    for pattern in [
-        "~hmac=",
-        "~exp=",
-        "token=",
-        "expires=",
-        "signature=",
-        "x-amz-signature=",
-        "auth_key=",
-        "hdnea=",
-        "hdnts=",
-    ] {
-        if path_lower.contains(pattern) {
-            return Err(ConnectError::invalid_argument(format!(
-                "{field} must not contain signed CDN path tokens"
-            )));
-        }
-    }
-    let mut path_has_key_seg = false;
-    let mut path_has_ip_or_exp_seg = false;
-    for segment in path_lower.split('/') {
-        if segment.starts_with("key=") && segment.len() > 4 {
-            path_has_key_seg = true;
-        }
-        if let Some(val) = segment
-            .strip_prefix("data=")
-            .or_else(|| segment.strip_prefix("ip="))
-            .or_else(|| segment.strip_prefix("client_ip="))
-            && (val.parse::<std::net::IpAddr>().is_ok() || contains_ipv4_literal(val))
-        {
-            path_has_ip_or_exp_seg = true;
-        }
-        if segment.starts_with("exp=")
-            || segment.starts_with("expire=")
-            || segment.starts_with("ttl=")
-        {
-            path_has_ip_or_exp_seg = true;
-        }
-    }
-    if path_has_key_seg && path_has_ip_or_exp_seg {
+
+    let (path_layers, path_nul) = bounded_percent_decode_layers(parsed.path(), false);
+    if path_nul {
         return Err(ConnectError::invalid_argument(format!(
-            "{field} must not contain IP-bound or expiring signed path tokens"
+            "{field} must not contain encoded NUL bytes in path"
         )));
     }
-    if let Some(fragment) = parsed.fragment() {
-        let frag_lower = fragment.to_ascii_lowercase();
+    for path_layer in &path_layers {
+        let path_lower = path_layer.to_ascii_lowercase();
         for pattern in [
-            "access_token=",
-            "refresh_token=",
-            "id_token=",
+            "~hmac=",
+            "~exp=",
             "token=",
+            "expires=",
             "signature=",
-            "cookie=",
+            "x-amz-signature=",
             "auth_key=",
-            "session=",
-            "jwt=",
-            "authorization=",
-            "secret=",
+            "hdnea=",
+            "hdnts=",
         ] {
-            if frag_lower.contains(pattern) {
+            if path_lower.contains(pattern) {
                 return Err(ConnectError::invalid_argument(format!(
-                    "{field} must not contain credential fragments"
+                    "{field} must not contain signed CDN path tokens"
                 )));
             }
         }
-        if contains_jwt(fragment) {
+        if contains_jwt(path_layer)
+            || contains_bearer_token(path_layer)
+            || contains_credential_header(path_layer)
+        {
             return Err(ConnectError::invalid_argument(format!(
-                "{field} must not contain JWT fragments"
+                "{field} must not contain credentials in URL path"
             )));
+        }
+        if contains_disallowed_scheme(path_layer) || contains_local_filesystem_path_in_url_path(path_layer)
+        {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} must not contain private or local filesystem paths in URL path"
+            )));
+        }
+        let mut path_has_key_seg = false;
+        let mut path_has_ip_or_exp_seg = false;
+        for segment in path_lower.split('/') {
+            if segment.starts_with("key=") && segment.len() > 4 {
+                path_has_key_seg = true;
+            }
+            if let Some(val) = segment
+                .strip_prefix("data=")
+                .or_else(|| segment.strip_prefix("ip="))
+                .or_else(|| segment.strip_prefix("client_ip="))
+                && (val.parse::<std::net::IpAddr>().is_ok() || contains_ipv4_literal(val))
+            {
+                path_has_ip_or_exp_seg = true;
+            }
+            if segment.starts_with("exp=")
+                || segment.starts_with("expire=")
+                || segment.starts_with("ttl=")
+            {
+                path_has_ip_or_exp_seg = true;
+            }
+        }
+        if path_has_key_seg && path_has_ip_or_exp_seg {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} must not contain IP-bound or expiring signed path tokens"
+            )));
+        }
+    }
+
+    if let Some(fragment) = parsed.fragment() {
+        let (frag_layers, frag_nul) = bounded_percent_decode_layers(fragment, false);
+        if frag_nul {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} must not contain encoded NUL bytes in fragment"
+            )));
+        }
+        for frag_layer in &frag_layers {
+            let frag_lower = frag_layer.to_ascii_lowercase();
+            for pattern in [
+                "access_token=",
+                "refresh_token=",
+                "id_token=",
+                "token=",
+                "signature=",
+                "cookie=",
+                "auth_key=",
+                "session=",
+                "jwt=",
+                "authorization=",
+                "secret=",
+            ] {
+                if frag_lower.contains(pattern) {
+                    return Err(ConnectError::invalid_argument(format!(
+                        "{field} must not contain credential fragments"
+                    )));
+                }
+            }
+            if contains_jwt(frag_layer)
+                || contains_bearer_token(frag_layer)
+                || contains_credential_header(frag_layer)
+            {
+                return Err(ConnectError::invalid_argument(format!(
+                    "{field} must not contain credential or JWT fragments"
+                )));
+            }
+            if contains_disallowed_scheme(frag_layer)
+                || contains_embedded_local_path_in_prose(frag_layer)
+            {
+                return Err(ConnectError::invalid_argument(format!(
+                    "{field} must not contain private URLs or local paths in fragment"
+                )));
+            }
+            validate_inline_urls_single_layer(frag_layer, field, depth + 1)?;
         }
     }
     Ok(())
 }
 
+fn is_forbidden_url_query_key(lower: &str) -> bool {
+    matches!(
+        lower,
+        "signature"
+            | "sig"
+            | "key-pair-id"
+            | "policy"
+            | "x-amz-signature"
+            | "x-amz-credential"
+            | "x-amz-security-token"
+            | "x-amz-expires"
+            | "x-goog-signature"
+            | "x-goog-credential"
+            | "x-oss-signature"
+            | "x-signature"
+            | "x-token"
+            | "x-auth-token"
+            | "auth_key"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "auth_token"
+            | "session_token"
+            | "global_file_token"
+            | "token"
+            | "cookie"
+            | "expires"
+            | "session"
+            | "session_id"
+            | "sessionid"
+            | "auth"
+            | "authorization"
+            | "api_key"
+            | "apikey"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "jwt"
+            | "hdnea"
+            | "hdnts"
+            | "cf_chl_tk"
+            | "__cf_chl_tk"
+            | "__cf_chl_rt_tk"
+            | "__cf_chl_f_tk"
+            | "client_ip"
+            | "ip_address"
+    )
+}
+
+fn is_expiry_query_key(lower: &str) -> bool {
+    matches!(
+        lower,
+        "exp"
+            | "expire"
+            | "e"
+            | "ttl"
+            | "validto"
+            | "valid_to"
+            | "validuntil"
+            | "valid_until"
+            | "deadline"
+            | "ts"
+            | "t"
+    )
+}
+
+fn is_signing_pair_query_key(lower: &str) -> bool {
+    matches!(
+        lower,
+        "key"
+            | "hash"
+            | "h"
+            | "sign"
+            | "s"
+            | "k"
+            | "st"
+            | "hmac"
+            | "md5"
+            | "digest"
+            | "verify"
+            | "sec"
+            | "mac"
+    )
+}
+
 /// Validate public text (`title`, `summary`, `work_body`, `user_note`, string values
-/// inside `trove:ext`, etc.): rejects NUL bytes, inline private/signed/credentialed
-/// URLs (`file://`, userinfo, expiring signatures, etc.), inline JWTs, and raw HTTP
+/// inside `trove:ext`, etc.): rejects NUL bytes (raw or percent-encoded), embedded
+/// absolute local filesystem paths (`/Users/...`, `/home/...`, `/var/...`, `/tmp/...`,
+/// `C:\...`, `\\server\...`, `~/...`), inline private/signed/credentialed URLs
+/// (including multi-layer percent-encoded variants), inline JWTs, and raw HTTP
 /// authorization/cookie headers while preserving canonical public URLs and legitimate
 /// private-library relative paths.
 pub fn validate_public_text(text: &str, field: &str) -> Result<(), ConnectError> {
@@ -708,17 +862,30 @@ pub fn validate_public_text(text: &str, field: &str) -> Result<(), ConnectError>
             "{field} must not contain NUL bytes"
         )));
     }
-    if contains_jwt(text) {
+    let (layers, saw_nul) = bounded_percent_decode_layers(text, false);
+    if saw_nul {
         return Err(ConnectError::invalid_argument(format!(
-            "{field} must not contain embedded JWT tokens"
+            "{field} must not contain percent-encoded NUL bytes"
         )));
     }
-    if contains_credential_header(text) {
-        return Err(ConnectError::invalid_argument(format!(
-            "{field} must not contain embedded HTTP authorization or cookie headers"
-        )));
+    for layer in &layers {
+        if contains_jwt(layer) {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} must not contain embedded JWT tokens"
+            )));
+        }
+        if contains_credential_header(layer) {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} must not contain embedded HTTP authorization or cookie headers"
+            )));
+        }
+        validate_inline_urls_single_layer(layer, field, 0)?;
+        if contains_embedded_local_path_in_prose(layer) {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} must not contain embedded local filesystem paths"
+            )));
+        }
     }
-    validate_inline_urls(text, field)?;
     Ok(())
 }
 
@@ -730,6 +897,74 @@ pub fn validate_body_format(format: &str) -> Result<(), ConnectError> {
     Err(ConnectError::invalid_argument(format!(
         "unsupported body_format '{format}'"
     )))
+}
+
+/// Validate a single field name for CRDT `properties["trove:locked_fields"]`.
+///
+/// Accepts any exact name in `ALLOWED_LOCKED_FIELDS` or an `"ext.<key>"` sub-key
+/// where `<key>` is non-empty ASCII (`[a-zA-Z0-9_.-]`, `<= 128` bytes) and not a
+/// forbidden secret key.
+pub fn validate_locked_field_name(field: &str) -> Result<(), ConnectError> {
+    if ALLOWED_LOCKED_FIELDS.contains(&field) {
+        return Ok(());
+    }
+    if let Some(subkey) = field.strip_prefix("ext.")
+        && !subkey.is_empty()
+        && subkey.len() <= 128
+        && !subkey.starts_with('.')
+        && !subkey.ends_with('.')
+        && !subkey.contains("..")
+        && subkey
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && !is_forbidden_secret_key(subkey)
+    {
+        return Ok(());
+    }
+    Err(ConnectError::invalid_argument(format!(
+        "unsupported locked field name '{field}'"
+    )))
+}
+
+/// Validate, deduplicate, and canonically sort a `trove:locked_fields` list.
+pub fn validate_locked_fields(fields: &[String]) -> Result<Vec<String>, ConnectError> {
+    let mut set = std::collections::BTreeSet::new();
+    for field in fields {
+        validate_locked_field_name(field)?;
+        set.insert(field.clone());
+    }
+    if set.len() > MAX_LOCKED_FIELDS {
+        return Err(ConnectError::invalid_argument(format!(
+            "trove:locked_fields exceeds maximum of {MAX_LOCKED_FIELDS} entries"
+        )));
+    }
+    Ok(set.into_iter().collect())
+}
+
+/// Read the active set of locked field names from an Item's properties.
+pub fn read_locked_fields(item: &super::super::Item) -> std::collections::BTreeSet<String> {
+    item.properties
+        .get(LOCKED_FIELDS_PROPERTY)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|name| validate_locked_field_name(name).is_ok())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Returns `true` when `field` (or its parent `"ext"` for `"ext.<subkey>"`) is locked.
+pub fn is_field_locked(locked: &std::collections::BTreeSet<String>, field: &str) -> bool {
+    if locked.contains(field) {
+        return true;
+    }
+    if field.starts_with("ext.") && locked.contains("ext") {
+        return true;
+    }
+    false
 }
 
 /// Validate a private-library relative path coordinate (`trove:source_rel_path` or
@@ -795,12 +1030,7 @@ pub fn validate_ext(ext: &Map<String, Value>) -> Result<(), ConnectError> {
 /// credentialed/signed URLs, and disallowed nested `trove:ext` fields.
 pub fn validate_public_properties(properties: &ItemProperties) -> Result<(), ConnectError> {
     for (key, value) in properties {
-        super::nonempty(key, 256, "catalog property key")?;
-        if is_forbidden_secret_key(key) {
-            return Err(ConnectError::invalid_argument(format!(
-                "property '{key}' is forbidden in public catalog records"
-            )));
-        }
+        validate_public_map_key(key, "catalog property key")?;
         match key.as_str() {
             EXT_PROPERTY => {
                 let obj = value.as_object().ok_or_else(|| {
@@ -831,6 +1061,23 @@ pub fn validate_public_properties(properties: &ItemProperties) -> Result<(), Con
                     ConnectError::invalid_argument("trove:user_note must be a string")
                 })?;
                 validate_public_text(raw, USER_NOTE_PROPERTY)?;
+            }
+            LOCKED_FIELDS_PROPERTY => {
+                let arr = value.as_array().ok_or_else(|| {
+                    ConnectError::invalid_argument(
+                        "trove:locked_fields must be a JSON array of strings",
+                    )
+                })?;
+                let mut names = Vec::with_capacity(arr.len());
+                for entry in arr {
+                    let name = entry.as_str().ok_or_else(|| {
+                        ConnectError::invalid_argument(
+                            "trove:locked_fields entries must be strings",
+                        )
+                    })?;
+                    names.push(name.to_owned());
+                }
+                validate_locked_fields(&names)?;
             }
             SOURCE_ROOT_ID => {
                 let raw = value.as_str().ok_or_else(|| {
@@ -1063,6 +1310,34 @@ fn allowed_edge_properties_for_trove_relation(relation: &str) -> Option<&'static
     })
 }
 
+fn validate_public_map_key(key: &str, field: &str) -> Result<(), ConnectError> {
+    super::nonempty(key, 256, field)?;
+    if key.contains('\0') || key.chars().any(char::is_control) {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} must not contain control or NUL characters"
+        )));
+    }
+    let (layers, saw_nul) = bounded_percent_decode_layers(key, false);
+    if saw_nul {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} must not contain encoded NUL bytes"
+        )));
+    }
+    for layer in &layers {
+        if is_forbidden_secret_key(layer) {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} must not contain secret or private key '{key}'"
+            )));
+        }
+        let trimmed = layer.trim();
+        if has_any_url_scheme_prefix(trimmed) {
+            validate_public_url(trimmed, field)?;
+        }
+        validate_public_text(layer, field)?;
+    }
+    Ok(())
+}
+
 fn validate_public_map_recursive(
     map: &Map<String, Value>,
     depth: usize,
@@ -1074,12 +1349,7 @@ fn validate_public_map_recursive(
         )));
     }
     for (key, value) in map {
-        super::nonempty(key, 256, "ext property key")?;
-        if is_forbidden_secret_key(key) {
-            return Err(ConnectError::invalid_argument(format!(
-                "{field} must not contain secret or private key '{key}'"
-            )));
-        }
+        validate_public_map_key(key, field)?;
         if matches!(key.as_str(), "source_rel_path" | "source_relative_path")
             && let Some(raw) = value.as_str()
         {
@@ -1268,7 +1538,11 @@ fn find_scheme_occurrence(lower: &str, scheme: &str) -> Option<usize> {
     None
 }
 
-fn validate_inline_urls(text: &str, field: &str) -> Result<(), ConnectError> {
+fn validate_inline_urls_single_layer(
+    text: &str,
+    field: &str,
+    depth: usize,
+) -> Result<(), ConnectError> {
     let lower = text.to_ascii_lowercase();
     for disallowed in [
         "file://",
@@ -1285,6 +1559,22 @@ fn validate_inline_urls(text: &str, field: &str) -> Result<(), ConnectError> {
             )));
         }
     }
+    for (start, end) in find_http_url_spans(text) {
+        let mut candidate = &text[start..end];
+        while candidate.ends_with(['.', ',', ';', '!', '?']) && !candidate.contains('?') {
+            candidate = &candidate[..candidate.len() - 1];
+        }
+        if candidate.ends_with(['.', ',', ';']) {
+            candidate = &candidate[..candidate.len() - 1];
+        }
+        validate_public_url_at_depth(candidate, field, depth)?;
+    }
+    Ok(())
+}
+
+fn find_http_url_spans(text: &str) -> Vec<(usize, usize)> {
+    let lower = text.to_ascii_lowercase();
+    let mut spans = Vec::new();
     for scheme in ["https://", "http://"] {
         let mut cursor = 0;
         while let Some(rel) = lower[cursor..].find(scheme) {
@@ -1304,18 +1594,197 @@ fn validate_inline_urls(text: &str, field: &str) -> Result<(), ConnectError> {
                         || matches!(ch, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | '`')
                 })
                 .unwrap_or(rest.len());
-            let mut candidate = &rest[..end_offset];
-            while candidate.ends_with(['.', ',', ';', '!', '?']) && !candidate.contains('?') {
-                candidate = &candidate[..candidate.len() - 1];
-            }
-            if candidate.ends_with(['.', ',', ';']) {
-                candidate = &candidate[..candidate.len() - 1];
-            }
-            validate_public_url(candidate, field)?;
+            spans.push((start, start + end_offset));
             cursor = start + end_offset.max(scheme.len());
         }
     }
-    Ok(())
+    spans.sort_unstable();
+    spans
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_once(input: &str, decode_plus: bool) -> (String, bool, bool) {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut changed = false;
+    let mut saw_nul = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 {
+                saw_nul = true;
+            }
+            out.push(decoded);
+            changed = true;
+            i += 3;
+            continue;
+        }
+        if decode_plus && bytes[i] == b'+' {
+            out.push(b' ');
+            changed = true;
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    (String::from_utf8_lossy(&out).into_owned(), changed, saw_nul)
+}
+
+fn bounded_percent_decode_layers(input: &str, decode_plus: bool) -> (Vec<String>, bool) {
+    let mut layers = Vec::with_capacity(MAX_PERCENT_DECODE_LAYERS + 1);
+    layers.push(input.to_owned());
+    let mut saw_nul = false;
+    for _ in 0..MAX_PERCENT_DECODE_LAYERS {
+        let prev = layers.last().expect("layers non-empty");
+        let (next, changed, nul) = percent_decode_once(prev, decode_plus);
+        saw_nul |= nul;
+        if !changed || next == *prev {
+            break;
+        }
+        layers.push(next);
+    }
+    (layers, saw_nul)
+}
+
+fn contains_embedded_local_path_in_prose(text: &str) -> bool {
+    let spans = find_http_url_spans(text);
+    if spans.is_empty() {
+        return contains_embedded_local_path_raw(text);
+    }
+    let mut cursor = 0;
+    for (start, end) in spans {
+        if start > cursor && contains_embedded_local_path_raw(&text[cursor..start]) {
+            return true;
+        }
+        cursor = cursor.max(end);
+    }
+    cursor < text.len() && contains_embedded_local_path_raw(&text[cursor..])
+}
+
+fn contains_embedded_local_path_raw(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let lower = text.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+
+    // 1. Windows drive paths (`C:\...` or `C:/...`) at token boundaries.
+    for i in 0..bytes.len().saturating_sub(2) {
+        if bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && matches!(bytes[i + 2], b'\\' | b'/')
+        {
+            let boundary_ok = i == 0 || is_path_start_boundary(bytes[i - 1]);
+            if boundary_ok {
+                return true;
+            }
+        }
+    }
+
+    // 2. Windows UNC paths (`\\server\share...`).
+    for i in 0..bytes.len().saturating_sub(3) {
+        if bytes[i] == b'\\' && bytes[i + 1] == b'\\' {
+            let boundary_ok = i == 0 || is_path_start_boundary(bytes[i - 1]);
+            if boundary_ok {
+                let tail = &text[i + 2..];
+                let host_len = tail
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                    .count();
+                if host_len > 0 && tail.as_bytes().get(host_len) == Some(&b'\\') {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 3. Home shorthand (`~/...`) at token boundary.
+    for i in 0..bytes.len().saturating_sub(2) {
+        if bytes[i] == b'~'
+            && bytes[i + 1] == b'/'
+            && (i == 0 || is_path_start_boundary(bytes[i - 1]))
+            && !bytes[i + 2].is_ascii_whitespace()
+        {
+            return true;
+        }
+    }
+
+    // 4. Unix absolute filesystem root prefixes at token boundary.
+    for prefix in [
+        "/users/",
+        "/home/",
+        "/var/",
+        "/tmp/",
+        "/private/",
+        "/volumes/",
+        "/etc/",
+        "/root/",
+        "/opt/",
+        "/srv/",
+        "/mnt/",
+        "/proc/",
+        "/library/",
+        "/applications/",
+    ] {
+        let mut offset = 0;
+        while let Some(rel) = lower[offset..].find(prefix) {
+            let abs = offset + rel;
+            let boundary_ok = abs == 0 || is_path_start_boundary(lower_bytes[abs - 1]);
+            if boundary_ok {
+                return true;
+            }
+            offset = abs + prefix.len();
+        }
+    }
+    false
+}
+
+fn contains_local_filesystem_path_in_url_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    // Reject Windows drive or UNC paths embedded inside URL path.
+    for i in 0..bytes.len().saturating_sub(2) {
+        if bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && matches!(bytes[i + 2], b'\\' | b'/')
+            && (i == 0 || is_path_start_boundary(bytes[i - 1]) || bytes[i - 1] == b'/')
+        {
+            return true;
+        }
+        if bytes[i] == b'\\' && bytes[i + 1] == b'\\' {
+            return true;
+        }
+    }
+    let lower = path.to_ascii_lowercase();
+    for sensitive in [
+        "/etc/passwd",
+        "/etc/shadow",
+        "/private/var/",
+        "/private/tmp/",
+        "/var/folders/",
+        "/volumes/",
+        "/library/application support/",
+        "/proc/self/",
+    ] {
+        if lower.contains(sensitive) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_path_start_boundary(byte: u8) -> bool {
+    !byte.is_ascii_alphanumeric() && !matches!(byte, b'/' | b'\\' | b'.' | b'-' | b'_' | b'~')
 }
 
 fn contains_jwt(text: &str) -> bool {
@@ -1420,11 +1889,34 @@ pub fn ext_patch_mutations(
     existing: Option<&Map<String, Value>>,
     patch: &Map<String, Value>,
 ) -> Result<Vec<ItemMutation>, ConnectError> {
-    if patch.is_empty() {
+    ext_patch_and_unset_mutations(item, existing, patch, &[])
+}
+
+/// Build field-level `MapSet` and `MapDelete` patch mutations for `properties["trove:ext"]`
+/// so concurrent writers on separate keys merge cleanly without clobbering sibling keys.
+/// Validates that the merged object passes `validate_ext` and stays within `MAX_EXT_BYTES`.
+pub fn ext_patch_and_unset_mutations(
+    item: ItemRef,
+    existing: Option<&Map<String, Value>>,
+    patch: &Map<String, Value>,
+    unset_keys: &[String],
+) -> Result<Vec<ItemMutation>, ConnectError> {
+    if patch.is_empty() && unset_keys.is_empty() {
         return Ok(Vec::new());
     }
-    validate_ext(patch)?;
+    if !patch.is_empty() {
+        validate_ext(patch)?;
+    }
+    for key in unset_keys {
+        validate_public_map_key(key, "ext unset key")?;
+    }
     let mut merged = existing.cloned().unwrap_or_default();
+    let mut removed = Vec::new();
+    for key in unset_keys {
+        if !patch.contains_key(key) && merged.remove(key).is_some() {
+            removed.push(key.clone());
+        }
+    }
     let mut changed = Vec::new();
     for (key, value) in patch {
         if merged.get(key) != Some(value) {
@@ -1432,11 +1924,16 @@ pub fn ext_patch_mutations(
             changed.push((key.clone(), value.clone()));
         }
     }
-    validate_ext(&merged)?;
-    if changed.is_empty() {
+    if !merged.is_empty() {
+        validate_ext(&merged)?;
+    }
+    if changed.is_empty() && removed.is_empty() {
         return Ok(Vec::new());
     }
     let property_mutations = if existing.is_none() {
+        if merged.is_empty() {
+            return Ok(Vec::new());
+        }
         // Initialize as an editable LoroMap container so subsequent updates
         // can patch individual sub-keys concurrently.
         vec![ItemPropertyMutation::MapSet {
@@ -1446,14 +1943,21 @@ pub fn ext_patch_mutations(
         }]
     } else {
         let path = vec![ItemPropertyPathSegment::Key(EXT_PROPERTY.into())];
-        changed
-            .into_iter()
-            .map(|(key, value)| ItemPropertyMutation::MapSet {
+        let mut ops = Vec::with_capacity(removed.len() + changed.len());
+        for key in removed {
+            ops.push(ItemPropertyMutation::MapDelete {
+                path: path.clone(),
+                key,
+            });
+        }
+        for (key, value) in changed {
+            ops.push(ItemPropertyMutation::MapSet {
                 path: path.clone(),
                 key,
                 value: ItemPropertyValue::Atomic(value),
-            })
-            .collect()
+            });
+        }
+        ops
     };
     Ok(vec![ItemMutation::EditProperties {
         item,
@@ -1621,6 +2125,88 @@ mod privacy_tests {
             assert!(
                 validate_body_format(bad_fmt).is_err(),
                 "expected validate_body_format to reject {bad_fmt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn privacy_guard_rejects_multilayer_encoded_secrets_embedded_local_paths_and_malicious_ext_keys()
+    {
+        // Safe public URLs (including `/users/42` and `/home/feed`) and relative library paths MUST pass.
+        for safe_url in [
+            "https://example.org/users/42/posts",
+            "https://example.org/home/feed?page=2&lang=en",
+            "https://example.org/search?q=hello%20world",
+        ] {
+            validate_public_url(safe_url, "url")
+                .unwrap_or_else(|e| panic!("expected safe url {safe_url:?} to pass: {e}"));
+        }
+        for safe_text in [
+            "Profile: https://example.org/users/42 and relative albums/2026/spring/clip.mp4",
+            "Nested relative foo/Users/bar.jpg and 2026/05/12 note",
+            "A/B test with https://example.org/home/feed",
+        ] {
+            validate_public_text(safe_text, "text")
+                .unwrap_or_else(|e| panic!("expected safe text {safe_text:?} to pass: {e}"));
+        }
+
+        // Multi-layer percent-encoded URL secrets, embedded credentials, and local paths MUST fail.
+        for bad_url in [
+            "https://cdn.example.org/v.mp4?%73ignature=deadbeef",
+            "https://cdn.example.org/v.mp4?%2573ignature=deadbeef",
+            "https://cdn.example.org/v.mp4?%252574oken=secret123",
+            "https://cdn.example.org/%257E%2568%256D%2561%2563=deadbeef/v.mp4",
+            "https://example.org/go?next=https%253A%252F%252Fcdn.example.org%252Fv.mp4%253Ftoken%253Dsecret",
+            "https://example.org/open?path=%2FUsers%2Falice%2Fsecret.mp4",
+            "https://example.org/open?path=%252FUsers%252Falice%252Fsecret.mp4",
+            "https://example.org/open?path=C%3A%5CUsers%5Calice%5Csecret.mp4",
+            "https://example.org/view#%2561ccess_token=secret123",
+            "https://example.org/v.mp4?a=b%2500c",
+            "https://example.org/open?hdr=Bearer%2520supersecrettoken123",
+            "https://example.org/etc/passwd",
+        ] {
+            assert!(
+                validate_public_url(bad_url, "url").is_err(),
+                "expected validate_public_url to reject {bad_url:?}"
+            );
+        }
+
+        // Embedded absolute local paths and multi-layer encoded URLs in prose MUST fail.
+        for bad_text in [
+            "Exported from /Users/alice/Downloads/clip.mp4",
+            "Home dir /home/bob/.config/secret.json",
+            "Temp /var/folders/ab/cd/T/file.tmp",
+            "Temp /tmp/private.log",
+            "Win path C:\\Users\\alice\\Desktop\\clip.mp4",
+            "Win slash path C:/Users/alice/Desktop/clip.mp4",
+            "UNC path \\\\fileserver\\share\\private.mkv",
+            "Home shorthand ~/Downloads/private.mkv",
+            "Encoded local %2FUsers%2Falice%2Fsecret.mp4",
+            "Double encoded %252FUsers%252Falice%252Fsecret.mp4",
+            "Encoded file scheme file%253A%252F%252F%252Fetc%252Fpasswd",
+            "Encoded signed url https%253A%252F%252Fcdn.example.org%252Fv.mp4%253Ftoken%253Dsecret",
+            "Encoded NUL hello%2500world",
+        ] {
+            assert!(
+                validate_public_text(bad_text, "text").is_err(),
+                "expected validate_public_text to reject {bad_text:?}"
+            );
+        }
+
+        // Malicious `trove:ext` map keys MUST be rejected (not just values).
+        for bad_ext in [
+            json!({"%63ookie": "val"}),
+            json!({"%2561uthorization": "val"}),
+            json!({"/Users/alice/secret": "val"}),
+            json!({"C:\\Users\\alice\\secret": "val"}),
+            json!({"https://cdn.example.org/a?token=secret": "val"}),
+            json!({"file:///etc/passwd": "val"}),
+            json!({"nested": {"%2573ecret": "val"}}),
+            json!({"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturevalue": "val"}),
+        ] {
+            assert!(
+                validate_ext(bad_ext.as_object().unwrap()).is_err(),
+                "expected validate_ext to reject malicious key in {bad_ext}"
             );
         }
     }

@@ -87,9 +87,9 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
     let catalog = library.catalog();
     let initialized = catalog.initialize().await.unwrap();
     // The receipt preserves the base Catalog v4 schema IDs. Its state also
-    // includes the directory and subscription schema declarations.
+    // includes the directory, subscription, and additive enrichment declarations.
     assert_eq!(initialized.created_items.len(), 82);
-    assert_eq!(initialized.state.item_count, 86);
+    assert_eq!(initialized.state.item_count, 87);
     let registered_types = library
         .query(
             query(ItemQueryScope::All, TYPE_SCHEMA_TYPE),
@@ -151,6 +151,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
                     | facts::SUMMARY_PROPERTY
                     | facts::BODY_FORMAT_PROPERTY
                     | facts::USER_NOTE_PROPERTY
+                    | facts::LOCKED_FIELDS_PROPERTY
                     | facts::MOVED_FROM_BINDINGS_PROPERTY
                     | SUBSCRIPTION_CONFIG_PROPERTY
             )
@@ -163,6 +164,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             definition.name.as_str(),
             facts::SOURCE_DIR_COMPONENTS
                 | facts::ALIASES_PROPERTY
+                | facts::LOCKED_FIELDS_PROPERTY
                 | facts::MOVED_FROM_BINDINGS_PROPERTY
         ) {
             assert_eq!(definition.value_type, ItemSchemaValueType::String);
@@ -208,6 +210,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             facts::SUMMARY_PROPERTY,
             facts::BODY_FORMAT_PROPERTY,
             facts::USER_NOTE_PROPERTY,
+            facts::LOCKED_FIELDS_PROPERTY,
             facts::MOVED_FROM_BINDINGS_PROPERTY,
             facts::DATE_FACTS,
             facts::PRESENTATION_FACTS,

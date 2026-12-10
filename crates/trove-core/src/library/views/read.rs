@@ -364,8 +364,9 @@ pub trait ViewRead {
 
 /// Narrow property set hydrated by view templates and collision sorting.
 /// Deliberately excludes non-view properties (`trove:ext`, `trove:summary`,
-/// `trove:body_format`, `trove:user_note`) so slow-batch metadata enrichment
-/// stays outside `ViewFootprint.properties` and hits `Scope::Unchanged`.
+/// `trove:body_format`, `trove:user_note`, `trove:locked_fields`) so slow-batch
+/// metadata enrichment stays outside `ViewFootprint.properties` and hits
+/// `Scope::Unchanged`.
 pub const HYDRATION_PATHS: [&str; 24] = [
     "trove:source_rel_path",
     "trove:source_parent_dir",

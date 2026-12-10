@@ -37,6 +37,9 @@ pub const LOCAL_PROVIDER_SLUG: &str = "local";
 pub const LOCAL_PUBLICATION_PROVIDER: &str = "trove.local";
 pub const LOCAL_IMPORT_PLUGIN_ID: &str = "weft.local-import";
 
+pub const BROWSER_PROVIDER_SLUG: &str = "browser";
+pub const BROWSER_PUBLICATION_PROVIDER: &str = "trove.browser";
+
 const MAX_ACCOUNT_SCOPE_BYTES: usize = 256;
 const MAX_SOURCE_REL_PATH_BYTES: usize = 4096;
 const MAX_SOURCE_REL_PATH_DEPTH: usize = 256;
@@ -138,6 +141,14 @@ pub fn is_local_provider(provider: &str) -> bool {
     matches!(
         provider,
         LOCAL_PROVIDER_SLUG | LOCAL_PUBLICATION_PROVIDER | LOCAL_IMPORT_PLUGIN_ID
+    )
+}
+
+/// Returns `true` when `provider` denotes the built-in generic browser capture family.
+pub fn is_browser_provider(provider: &str) -> bool {
+    matches!(
+        provider,
+        BROWSER_PROVIDER_SLUG | BROWSER_PUBLICATION_PROVIDER
     )
 }
 

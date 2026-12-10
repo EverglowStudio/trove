@@ -173,6 +173,20 @@ pub(super) fn subscriptions() -> SchemaSet {
     set
 }
 
+/// Additive enrichment property declarations installed alongside base Catalog v4
+/// so existing v4 workspaces upgrade idempotently without mutating the immutable
+/// `trove:catalog:schema:v4` seed command.
+pub(super) fn enrichment_properties() -> SchemaSet {
+    let mut set = SchemaSet::new("trove:catalog:enrichment-schema:v1");
+    set.property(
+        LOCKED_FIELDS_PROPERTY,
+        ItemSchemaValueType::String,
+        ItemSchemaCardinality::Many,
+        false,
+    );
+    set
+}
+
 /// The seed command's immutable payload and identities are independent of the
 /// current index policy. A normal schema edit projects existing owners through
 /// the same storage contract used for later property writes.

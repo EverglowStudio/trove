@@ -589,18 +589,33 @@ pub async fn localize_native_refresh(
         return Ok(NativeRefreshPlan::Full);
     }
 
-    // Fast path: pure metadata writes outside the view's footprint (e.g.
-    // `trove:ext`, `trove:summary`, `trove:user_note`, `trove:rating100`)
-    // never affect `native`.
+    // Fast path: pure metadata writes and `trove:work_body` lifecycle/edge changes
+    // outside the view's footprint (e.g. `trove:ext`, `trove:summary`,
+    // `trove:body_format`, `trove:user_note`, `trove:rating100`,
+    // `trove:locked_fields`, `trove:has_body`) never affect `native`.
     let Ok(footprint) = ViewFootprint::of(plan, root) else {
         return Ok(NativeRefreshPlan::Full);
     };
+    let mut relevant_types = footprint.types.clone();
+    relevant_types.extend([
+        WORK_TYPE.to_owned(),
+        ARTIFACT_TYPE.to_owned(),
+        AUTHOR_TYPE.to_owned(),
+        COLLECTION_TYPE.to_owned(),
+        SOURCE_LOCATION_TYPE.to_owned(),
+        crate::library::catalog::FILE_TYPE.to_owned(),
+    ]);
+    let relevant_membership = !summary.membership_item_ids.is_empty()
+        && (summary.untyped_membership
+            || !summary.membership_types.is_disjoint(&relevant_types)
+            || !summary.membership_item_ids.is_disjoint(&footprint.item_ids));
+    let relevant_titles = !summary.title_item_ids.is_empty()
+        && (summary.untyped_titles
+            || !summary.title_types.is_disjoint(&relevant_types)
+            || !summary.title_item_ids.is_disjoint(&footprint.item_ids));
     let touches_footprint = !summary.relations.is_disjoint(&footprint.relations)
-        || (!summary.membership_item_ids.is_empty()
-            && (summary.lifecycle_membership
-                || !summary.membership_types.is_disjoint(&footprint.types)
-                || !summary.membership_item_ids.is_disjoint(&footprint.item_ids)))
-        || !summary.title_item_ids.is_empty()
+        || relevant_membership
+        || relevant_titles
         || (footprint.reads_files && summary.files_changed)
         || !summary.properties.is_disjoint(&footprint.properties);
     if !touches_footprint && old_ownership.is_none_or(|o| o.is_empty()) {
