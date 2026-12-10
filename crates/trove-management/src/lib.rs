@@ -65,7 +65,8 @@ pub use recently_deleted::{
     ExportedMemberClass, ExportedTrashMember, ExportedTrashOrigin, LocalPromotion,
     PromotionSourceClass, PromotionSourcePolicy, SUPPRESSION_EXPORT_FORMAT_VERSION,
     SuppressionMismatch, SuppressionReplayReport, SuppressionScope, SuppressionVerificationReport,
-    UnmappedDeletionEntry, WorkMemberPromotionResult, WorkPromotionOutcome, WorkPromotionRequest,
+    UnmappedDeletionEntry, WorkMemberPromotionResult, WorkPromotionCrashPoint,
+    WorkPromotionOutcome, WorkPromotionRequest,
 };
 #[cfg(unix)]
 pub use runtime::scheduler::publications::{

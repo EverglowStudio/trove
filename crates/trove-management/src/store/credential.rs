@@ -849,6 +849,25 @@ impl ManagementStore {
         credential_payload(&view)
     }
 
+    /// Read a validated, ready account record + credential snapshot + revision for
+    /// host-bound authenticated `LookupMetadata` execution.
+    pub(crate) async fn account_lookup_snapshot(
+        &self,
+        account_id: &str,
+        provider: &str,
+    ) -> Result<(u64, Account, u64, Vec<u8>)> {
+        let tx = self.begin().await?;
+        let res = async {
+            Self::lock(&tx).await?;
+            let (account_revision, account, view) =
+                self.credential_view_in(&tx, account_id, provider).await?;
+            let payload = credential_payload(&view)?;
+            Ok((account_revision, account, view.revision, payload))
+        }
+        .await;
+        finish(tx, res).await
+    }
+
     #[cfg(test)]
     pub(crate) async fn credentials(&self, account_id: &str, provider: &str) -> Result<Vec<u8>> {
         Ok(self

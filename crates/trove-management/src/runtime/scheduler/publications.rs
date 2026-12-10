@@ -983,9 +983,27 @@ impl LocalObservation {
 
     /// Build a validated `trove:ext` map entry (`{"local_observation": ...}`) suitable
     /// for persisting non-secret clues onto the projected `trove:work`.
-    pub fn to_work_ext(&self) -> Result<serde_json::Map<String, serde_json::Value>> {
+    ///
+    /// Only preserves `sidecar_blake3` when `verified_companion_hash` is `true`
+    /// (i.e. the ingested file itself is a verified metadata companion whose CAS
+    /// BLAKE3 hash matched `sidecar_blake3`), preventing unverified media-level
+    /// observations from planting arbitrary CAS blob pointers.
+    pub fn to_work_ext(
+        &self,
+        verified_companion_hash: bool,
+    ) -> Result<serde_json::Map<String, serde_json::Value>> {
         self.validate()?;
-        let val = serde_json::to_value(self).map_err(|_| Error::Schema)?;
+        let mut sanitized = self.clone();
+        if !verified_companion_hash {
+            sanitized.sidecar_blake3 = None;
+        }
+        let mut val = serde_json::to_value(&sanitized).map_err(|_| Error::Schema)?;
+        if verified_companion_hash
+            && sanitized.sidecar_blake3.is_some()
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert("sidecar_verified".into(), serde_json::Value::Bool(true));
+        }
         let mut ext = serde_json::Map::new();
         ext.insert("local_observation".into(), val);
         facts::validate_ext(&ext).map_err(super::super::subscriptions::catalog_error)?;
@@ -1320,7 +1338,9 @@ async fn resolve_target_publication_live<'a>(
         )
         .map_err(super::super::subscriptions::catalog_error)?;
         if let Some(obs) = observation {
-            let obs_ext = obs.to_work_ext()?;
+            let verified_companion = local_target.companion == Some(LocalCompanionRole::Metadata)
+                && obs.sidecar_blake3.as_deref() == Some(file.hash.as_str());
+            let obs_ext = obs.to_work_ext(verified_companion)?;
             metadata = metadata
                 .with_work_ext(obs_ext)
                 .map_err(super::super::subscriptions::catalog_error)?;
@@ -4778,6 +4798,87 @@ mod tests {
         assert_eq!(
             work.properties[facts::EXT_PROPERTY]["local_observation"]["download_client"],
             "example-downloader"
+        );
+        assert_eq!(
+            work.properties[facts::EXT_PROPERTY]["local_observation"]["sidecar_verified"],
+            true
+        );
+
+        // 5. Non-companion media item carrying an unverified `sidecar_blake3` MUST NOT
+        //    persist `sidecar_blake3` into `trove:ext.local_observation` (P1-3).
+        let unverified_media_payload = serde_json::to_vec(&serde_json::json!({
+            "local_observation": {
+                "schema_version": 1,
+                "sidecar_format": "nfo",
+                "sidecar_blake3": manifest.hash,
+                "source_urls": ["https://provider-a.example/works/555"]
+            }
+        }))
+        .unwrap();
+        let media_source = SourceTarget {
+            id: "local:v1:abc:media-only.mp4".into(),
+            name: "media-only.mp4".into(),
+            version: "v1".into(),
+            size: Some(128),
+            directory: false,
+            public_metadata: unverified_media_payload,
+        };
+        let media_file = ItemFile {
+            hash: blake3::hash(b"media-bytes").to_hex().to_string(),
+            size: 128,
+            media_type: "video/mp4".into(),
+        };
+        let (_, media_meta) = resolve_target_publication_live(
+            &store,
+            workspace,
+            "weft.local-import",
+            None,
+            &media_source,
+            &media_file,
+            None,
+        )
+        .await
+        .unwrap();
+        let media_file_id = library
+            .apply(
+                id(),
+                None,
+                vec![trove_core::library::ItemMutation::Create {
+                    temp_id: "fm".into(),
+                    kind: trove_core::library::ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "media-only.mp4".into(),
+                    properties: Default::default(),
+                    file: Some(media_file.clone()),
+                }],
+            )
+            .await
+            .unwrap()
+            .created_items["fm"]
+            .clone();
+        library
+            .catalog()
+            .project_metadata(
+                "weft.local-import",
+                PublishedFile {
+                    item_id: &media_file_id,
+                    file: Some(&media_file),
+                    ..PublishedFile::default()
+                },
+                &media_meta,
+            )
+            .await
+            .unwrap();
+        let media_works = library.catalog().works_for_file(&media_file_id).await.unwrap();
+        assert_eq!(media_works.len(), 1);
+        let media_obs = &media_works[0].properties[facts::EXT_PROPERTY]["local_observation"];
+        assert!(
+            media_obs.get("sidecar_blake3").is_none(),
+            "unverified non-companion media must NOT persist sidecar_blake3: {media_obs:?}"
+        );
+        assert_eq!(
+            media_obs["source_urls"],
+            serde_json::json!(["https://provider-a.example/works/555"])
         );
 
         drop((library, store));

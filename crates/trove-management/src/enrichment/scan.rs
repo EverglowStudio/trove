@@ -143,7 +143,8 @@ impl EnrichmentEngine {
             let mut parsed_archive_sidecars: Vec<(String, SidecarFormat, ParsedSidecarMetadata)> =
                 Vec::new();
 
-            // Extract expected sidecar_blake3 from `trove:ext.local_observation` if present.
+            // Extract expected sidecar_blake3 from `trove:ext.local_observation` if present
+            // so attached companion sidecar files are cross-checked against it.
             let expected_obs_blake3 = work
                 .properties
                 .get(facts::EXT_PROPERTY)
@@ -153,17 +154,9 @@ impl EnrichmentEngine {
                 .and_then(|obs| obs.get("sidecar_blake3"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let expected_obs_format = work
-                .properties
-                .get(facts::EXT_PROPERTY)
-                .and_then(Value::as_object)
-                .and_then(|ext| ext.get("local_observation"))
-                .and_then(Value::as_object)
-                .and_then(|obs| obs.get("sidecar_format"))
-                .and_then(Value::as_str)
-                .and_then(sidecar_format_from_tag);
 
-            // 1. Inspect companion CAS sidecars attached to this Work or referenced by `sidecar_blake3`.
+            // 1. Inspect ONLY companion sidecars and archives actually attached to this Work.
+            //    NEVER read an unbound CAS blob directly from an unverified `sidecar_blake3`!
             if let Some(cas) = &self.file_store {
                 let mut seen_sidecar_hashes = BTreeSet::new();
                 for file in &attached.files {
@@ -199,21 +192,6 @@ impl EnrichmentEngine {
                             parsed,
                         ));
                     }
-                }
-
-                // Also resolve a paired companion sidecar blob directly by verified `sidecar_blake3`
-                // from `local_observation` when present in CAS.
-                if let (Some(hash), Some(fmt)) =
-                    (expected_obs_blake3.as_deref(), expected_obs_format)
-                    && seen_sidecar_hashes.insert(hash.to_owned())
-                    && let Ok(bytes) = read_cas_bounded(cas, hash, sidecar_max_bytes(fmt)).await
-                    && let Ok(parsed) = parse_sidecar(fmt, &bytes)
-                {
-                    parsed_sidecars.push((
-                        format!("sidecar:{}", sidecar_format_tag(fmt)),
-                        fmt,
-                        parsed,
-                    ));
                 }
             }
 
@@ -291,11 +269,14 @@ impl EnrichmentEngine {
                         &work_id,
                         "local_sidecar",
                         &source_id,
+                        "local",
                         MetadataSourceTier::PreferredIndex,
                         "sidecar",
                         None,
+                        9_200,
                         score.distance_bps,
                         score.confidence_bps,
+                        false,
                         score.recommendation.as_str(),
                         &penalty_json,
                         &patch_json,
@@ -333,11 +314,14 @@ impl EnrichmentEngine {
                         &work_id,
                         "archive_sidecar",
                         &source_id,
+                        "local",
                         MetadataSourceTier::PreferredIndex,
                         "sidecar",
                         None,
+                        9_100,
                         score.distance_bps,
                         score.confidence_bps,
+                        false,
                         score.recommendation.as_str(),
                         &penalty_json,
                         &patch_json,
@@ -384,11 +368,14 @@ impl EnrichmentEngine {
                         &work_id,
                         "local_xattr",
                         "sidecar:local_observation",
+                        "local",
                         MetadataSourceTier::Fallback,
                         "sidecar",
                         None,
+                        8_600,
                         score.distance_bps,
                         score.confidence_bps,
+                        false,
                         score.recommendation.as_str(),
                         &penalty_json,
                         &patch_json,
@@ -618,12 +605,16 @@ fn derive_keys_for_work(
     out: &mut Vec<DerivedLookupKey>,
 ) {
     let mut dedup = BTreeSet::new();
-    let mut push_key = |provider: Option<String>, origin: &str, key: MetadataLookupKey| {
-        if let Ok(canonical) = serde_json::to_string(&(&provider, &key))
+    let mut push_key_scoped = |provider: Option<String>,
+                               required_account_scope: Option<String>,
+                               origin: &str,
+                               key: MetadataLookupKey| {
+        if let Ok(canonical) = serde_json::to_string(&(&provider, &required_account_scope, &key))
             && dedup.insert(canonical)
         {
             out.push(DerivedLookupKey {
                 target_provider: provider,
+                required_account_scope,
                 origin: origin.to_owned(),
                 key,
             });
@@ -631,6 +622,9 @@ fn derive_keys_for_work(
     };
 
     // 1. Existing canonical external_id (for non-local works that want metadata refresh).
+    //    Preserve any account scope suffix (`trove.provider:account_id`) so account-scoped
+    //    works NEVER fall back to anonymous or cross-account lookups!
+    let mut work_required_account_scope: Option<String> = None;
     if let Some(ext_raw) = work
         .properties
         .get(EXTERNAL_ID_PROPERTY)
@@ -640,8 +634,16 @@ fn derive_keys_for_work(
         && !trove_core::library::catalog::identity::is_browser_provider(&ns)
     {
         let base_provider = ns.split(':').next().unwrap_or(&ns).to_owned();
-        push_key(
+        let account_scope = trove_core::library::catalog::identity::resolve_namespace_account_scope(
+            &base_provider,
+            &ns,
+        )
+        .ok()
+        .and_then(|(_, scope)| scope.as_str().map(str::to_owned));
+        work_required_account_scope = account_scope.clone();
+        push_key_scoped(
             Some(base_provider.clone()),
+            account_scope,
             "work_external_id",
             MetadataLookupKey::CanonicalExternalId {
                 provider: base_provider,
@@ -649,6 +651,10 @@ fn derive_keys_for_work(
             },
         );
     }
+
+    let mut push_key = |provider: Option<String>, origin: &str, key: MetadataLookupKey| {
+        push_key_scoped(provider, work_required_account_scope.clone(), origin, key);
+    };
 
     // 2. Structured clues from `trove:ext.clues` (map of `"<provider>:<clue_kind>" -> value`
     //    or array of `{ "provider", "key_kind", "value" }`).
@@ -739,9 +745,14 @@ fn derive_keys_for_work(
         }
     }
 
-    // 6. Title hints (fallback fuzzy search key).
+    // 6. Title hints (fallback fuzzy search key) — NEVER send private local directory
+    //    paths; only emit sanitized public basename validated via `validate_public_text`!
     let title = work.summary.title.trim();
-    if !title.is_empty() {
+    if !title.is_empty() && facts::validate_public_text(title, "title hint").is_ok() {
+        let safe_basename = attached
+            .rel_paths
+            .iter()
+            .find_map(|rel| sanitized_public_basename(rel));
         push_key(
             None,
             "work_title",
@@ -761,12 +772,26 @@ fn derive_keys_for_work(
                         .properties
                         .get(facts::DURATION_MS)
                         .and_then(Value::as_u64),
-                    filename: attached.rel_paths.first().cloned(),
+                    filename: safe_basename,
                     language: None,
                 },
             },
         );
     }
+}
+
+/// Extract ONLY the sanitized basename from a relative path, omitting all parent
+/// directory segments and validating through `facts::validate_public_text`.
+fn sanitized_public_basename(raw_path: &str) -> Option<String> {
+    let leaf = raw_path
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.trim().is_empty())?
+        .trim();
+    if leaf.is_empty() || leaf == "." || leaf == ".." || leaf.len() > 255 {
+        return None;
+    }
+    facts::validate_public_text(leaf, "hint filename").ok()?;
+    Some(leaf.to_owned())
 }
 
 fn extract_keys_from_clues<F>(clues: &Value, push: &mut F)
@@ -1030,17 +1055,6 @@ fn detect_sidecar_format(name: &str) -> Option<SidecarFormat> {
     None
 }
 
-fn sidecar_format_from_tag(tag: &str) -> Option<SidecarFormat> {
-    match tag {
-        "nfo" => Some(SidecarFormat::Nfo),
-        "comic_info" => Some(SidecarFormat::ComicInfo),
-        "gallery_info_txt" => Some(SidecarFormat::GalleryInfoTxt),
-        "info_json" => Some(SidecarFormat::DownloaderInfoJson),
-        "json_sidecar" => Some(SidecarFormat::GenericJson),
-        _ => None,
-    }
-}
-
 fn sidecar_format_tag(fmt: SidecarFormat) -> &'static str {
     match fmt {
         SidecarFormat::Nfo => "nfo",
@@ -1103,22 +1117,82 @@ async fn read_cas_bounded(cas: &FileStore, hash: &str, max_bytes: usize) -> Resu
     .map_err(|err| Error::Worker(std::sync::Arc::new(err)))?
 }
 
-fn read_reader_exact(reader: &mut FileReader, mut offset: u64, count: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(count);
-    let end = offset
-        .checked_add(count as u64)
-        .ok_or(Error::Invalid("archive range overflow"))?;
-    while offset < end {
-        let chunk = reader
-            .read_at(offset, end)
-            .map_err(|_| Error::Evidence("CAS archive read failed"))?;
-        if chunk.is_empty() {
+const ARCHIVE_CACHE_BLOCK_BYTES: u64 = 256 * 1024;
+const MAX_CACHED_ARCHIVE_BLOCKS: usize = 8;
+const MAX_ZIP_ENTRY_COMPRESSED_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Bounded per-archive CAS chunk cache preventing repeated full-chunk re-hashing
+/// across adjacent small reads during ZIP central directory & sidecar entry scans.
+struct CachedArchiveReader {
+    reader: FileReader,
+    total_size: u64,
+    blocks: Vec<(u64, Vec<u8>)>,
+}
+
+impl CachedArchiveReader {
+    fn new(reader: FileReader) -> Self {
+        let total_size = reader.manifest().size;
+        Self {
+            reader,
+            total_size,
+            blocks: Vec::with_capacity(MAX_CACHED_ARCHIVE_BLOCKS),
+        }
+    }
+
+    fn read_exact(&mut self, mut offset: u64, count: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(count);
+        let end = offset
+            .checked_add(count as u64)
+            .ok_or(Error::Invalid("archive range overflow"))?;
+        if end > self.total_size {
             return Err(Error::Evidence("unexpected EOF reading CAS archive"));
         }
-        out.extend_from_slice(&chunk);
-        offset += chunk.len() as u64;
+        while offset < end {
+            let block_idx = offset / ARCHIVE_CACHE_BLOCK_BYTES;
+            let block_start = block_idx * ARCHIVE_CACHE_BLOCK_BYTES;
+            let block_pos = if let Some(pos) =
+                self.blocks.iter().position(|(idx, _)| *idx == block_idx)
+            {
+                pos
+            } else {
+                let block_end = (block_start + ARCHIVE_CACHE_BLOCK_BYTES).min(self.total_size);
+                let mut buf = Vec::with_capacity((block_end - block_start) as usize);
+                let mut cursor = block_start;
+                while cursor < block_end {
+                    let chunk = self
+                        .reader
+                        .read_at(cursor, block_end)
+                        .map_err(|_| Error::Evidence("CAS archive read failed"))?;
+                    if chunk.is_empty() {
+                        return Err(Error::Evidence("unexpected EOF reading CAS archive"));
+                    }
+                    buf.extend_from_slice(&chunk);
+                    cursor += chunk.len() as u64;
+                }
+                if self.blocks.len() >= MAX_CACHED_ARCHIVE_BLOCKS {
+                    self.blocks.remove(0);
+                }
+                self.blocks.push((block_idx, buf));
+                self.blocks.len() - 1
+            };
+            let block = &self.blocks[block_pos].1;
+            let in_block = (offset - block_start) as usize;
+            let avail = block.len().saturating_sub(in_block);
+            if avail == 0 {
+                return Err(Error::Evidence("unexpected EOF reading CAS archive"));
+            }
+            let take = avail.min((end - offset) as usize);
+            out.extend_from_slice(&block[in_block..in_block + take]);
+            offset += take as u64;
+        }
+        Ok(out)
     }
-    Ok(out)
+}
+
+fn max_compressed_bytes_for_sidecar(fmt: SidecarFormat) -> u64 {
+    (sidecar_max_bytes(fmt) as u64)
+        .saturating_mul(4)
+        .min(MAX_ZIP_ENTRY_COMPRESSED_BYTES)
 }
 
 /// Zero-extraction bounded reader for embedded `ComicInfo.xml`, `info.txt`, or `info.json`
@@ -1130,9 +1204,10 @@ async fn read_embedded_zip_sidecar(
     let cas = cas.clone();
     let hash = hash.to_owned();
     tokio::task::spawn_blocking(move || {
-        let mut reader = cas.open_reader(&hash).map_err(|_| Error::NotFound)?;
-        let total_size = reader.manifest().size;
-        let archive = parse_zip_directory(&mut reader, total_size)?;
+        let reader = cas.open_reader(&hash).map_err(|_| Error::NotFound)?;
+        let mut cached = CachedArchiveReader::new(reader);
+        let total_size = cached.total_size;
+        let archive = parse_zip_directory(&mut cached, total_size)?;
 
         let mut selected: Option<(SidecarFormat, Entry)> = None;
         for (idx, entry) in archive.entries().enumerate() {
@@ -1155,27 +1230,31 @@ async fn read_embedded_zip_sidecar(
             } else {
                 None
             };
-            if let Some(fmt) = fmt
-                && entry.uncompressed_size <= sidecar_max_bytes(fmt) as u64
-            {
-                selected = Some((fmt, entry.clone()));
-                // Prefer ComicInfo.xml over info.txt/info.json when multiple exist.
-                if fmt == SidecarFormat::ComicInfo {
-                    break;
+            if let Some(fmt) = fmt {
+                let max_uncompressed = sidecar_max_bytes(fmt) as u64;
+                let max_compressed = max_compressed_bytes_for_sidecar(fmt);
+                if entry.uncompressed_size <= max_uncompressed
+                    && entry.compressed_size <= max_compressed
+                {
+                    selected = Some((fmt, entry.clone()));
+                    // Prefer ComicInfo.xml over info.txt/info.json when multiple exist.
+                    if fmt == SidecarFormat::ComicInfo {
+                        break;
+                    }
                 }
             }
         }
         let Some((fmt, entry)) = selected else {
             return Ok(None);
         };
-        let bytes = read_zip_entry(&mut reader, total_size, entry)?;
+        let bytes = read_zip_entry(&mut cached, total_size, fmt, entry)?;
         Ok(Some((fmt, bytes)))
     })
     .await
     .map_err(|err| Error::Worker(std::sync::Arc::new(err)))?
 }
 
-fn parse_zip_directory(reader: &mut FileReader, total_size: u64) -> Result<Archive> {
+fn parse_zip_directory(reader: &mut CachedArchiveReader, total_size: u64) -> Result<Archive> {
     let mut fsm = ArchiveFsm::new(total_size);
     let mut read_bytes = 0u64;
     for _ in 0..1024 {
@@ -1195,7 +1274,7 @@ fn parse_zip_directory(reader: &mut FileReader, total_size: u64) -> Result<Archi
             if read_bytes > MAX_ARCHIVE_INDEX_BYTES {
                 return Err(Error::Evidence("zip directory exceeded byte limit"));
             }
-            let bytes = read_reader_exact(reader, offset, count)?;
+            let bytes = reader.read_exact(offset, count)?;
             fsm.space()[..count].copy_from_slice(&bytes);
             fsm.fill(count);
         }
@@ -1209,9 +1288,26 @@ fn parse_zip_directory(reader: &mut FileReader, total_size: u64) -> Result<Archi
     Err(Error::Evidence("zip directory parsing exceeded step limit"))
 }
 
-fn read_zip_entry(reader: &mut FileReader, total_size: u64, entry: Entry) -> Result<Vec<u8>> {
+fn read_zip_entry(
+    reader: &mut CachedArchiveReader,
+    total_size: u64,
+    fmt: SidecarFormat,
+    entry: Entry,
+) -> Result<Vec<u8>> {
+    let max_uncompressed = sidecar_max_bytes(fmt) as u64;
+    let max_compressed = max_compressed_bytes_for_sidecar(fmt);
+    if entry.uncompressed_size > max_uncompressed || entry.compressed_size > max_compressed {
+        return Err(Error::Evidence(
+            "zip sidecar entry exceeded compressed/uncompressed cap",
+        ));
+    }
     let expected = entry.uncompressed_size as usize;
-    let read_limit = entry.compressed_size.saturating_add(256 * 1024);
+    // Enforce hard compressed input cap (<= 4 * max_uncompressed, max 8 MiB) to
+    // bound decompression work against crafted deflate streams.
+    let read_limit = entry
+        .compressed_size
+        .saturating_add(4 * 1024)
+        .min(max_compressed);
     let mut offset = entry.header_offset;
     let mut fsm = EntryFsm::new(Some(entry), None);
     let mut output = vec![0u8; expected + 1];
@@ -1232,7 +1328,7 @@ fn read_zip_entry(reader: &mut FileReader, total_size: u64, entry: Entry) -> Res
                 .min(available.min(usize::MAX as u64) as usize)
                 .min((read_limit.saturating_sub(input_bytes)) as usize);
             if count > 0 {
-                let bytes = read_reader_exact(reader, offset, count)?;
+                let bytes = reader.read_exact(offset, count)?;
                 fsm.space()[..count].copy_from_slice(&bytes);
                 fsm.fill(count);
                 offset += count as u64;

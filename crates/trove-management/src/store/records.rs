@@ -22,6 +22,7 @@ pub(crate) const KIND_INVENTORY_PENDING_EFFECT: &str = "inventory-pending-effect
 pub(crate) const KIND_ACCOUNT_IDENTITY_STATE: &str = "account-identity-state";
 pub const KIND_LOCAL_MEMBER_IDENTITY: &str = "local-member-identity";
 pub const KIND_SUBSCRIPTION_PROJECTION_QUARANTINE: &str = "subscription-projection-quarantine";
+pub const KIND_WORK_PROMOTION_PLAN: &str = "work-promotion-plan";
 
 const MAX_EXT_RECORD_BYTES: usize = 64 * 1024;
 const EXT_VERSION: u32 = 1;
@@ -76,6 +77,70 @@ pub struct QuarantinedTarget {
     pub diagnostic_label: String,
     pub command_id: String,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedWorkPromotionMember {
+    pub source_artifact_id: String,
+    pub target_media_external_id: String,
+    pub metadata_json: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedWorkPromotionPlan {
+    pub version: u32,
+    pub workspace_id: String,
+    pub source_work_id: String,
+    pub target_provider: String,
+    pub target_work_external_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_scope: Option<String>,
+    pub command_digest: String,
+    pub members: Vec<PersistedWorkPromotionMember>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_work_id: Option<String>,
+    #[serde(default)]
+    pub retired_source_work: bool,
+    #[serde(default)]
+    pub metadata_landed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metadata_applied_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metadata_skipped_locked_fields: Vec<String>,
+}
+
+impl PersistedWorkPromotionPlan {
+    pub fn validate(&self) -> Result<()> {
+        if self.version != EXT_VERSION {
+            return Err(Error::Schema);
+        }
+        text(&self.workspace_id, 256)?;
+        uuid(&self.source_work_id)?;
+        text(&self.target_provider, 128)?;
+        text(&self.target_work_external_id, 2048)?;
+        text(&self.command_digest, 128)?;
+        if let Some(scope) = self.account_scope.as_deref() {
+            text(scope, 256)?;
+        }
+        if let Some(canon_id) = self.canonical_work_id.as_deref() {
+            uuid(canon_id)?;
+        }
+        if self.members.is_empty() || self.members.len() > 256 {
+            return Err(Error::Schema);
+        }
+        for member in &self.members {
+            uuid(&member.source_artifact_id)?;
+            text(&member.target_media_external_id, 2048)?;
+            if member.metadata_json.is_empty() {
+                return Err(Error::Schema);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) const WORK_PROMOTION_PLAN_PROVIDER_SCOPE: &str = "__work_promotion__";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -830,6 +895,7 @@ pub(crate) fn is_internal_kind(kind: &str) -> bool {
             | KIND_ACCOUNT_IDENTITY_STATE
             | KIND_LOCAL_MEMBER_IDENTITY
             | KIND_SUBSCRIPTION_PROJECTION_QUARANTINE
+            | KIND_WORK_PROMOTION_PLAN
     )
 }
 
@@ -1719,6 +1785,73 @@ pub(crate) async fn upsert_projection_quarantine_in(
     .await
 }
 
+pub(crate) async fn read_work_promotion_plan_in(
+    db: &impl ConnectionTrait,
+    workspace_id: &str,
+    source_work_id: &str,
+) -> Result<Option<PersistedWorkPromotionPlan>> {
+    let value: Option<PersistedWorkPromotionPlan> = read_ext_in(
+        db,
+        KIND_WORK_PROMOTION_PLAN,
+        workspace_id,
+        WORK_PROMOTION_PLAN_PROVIDER_SCOPE,
+        source_work_id,
+    )
+    .await?;
+    if let Some(plan) = &value {
+        plan.validate()?;
+        if plan.workspace_id != workspace_id || plan.source_work_id != source_work_id {
+            return Err(Error::Schema);
+        }
+    }
+    Ok(value)
+}
+
+pub(crate) async fn admit_work_promotion_plan_in(
+    tx: &DatabaseTransaction,
+    plan: &PersistedWorkPromotionPlan,
+) -> Result<PersistedWorkPromotionPlan> {
+    plan.validate()?;
+    let id = row_id(
+        KIND_WORK_PROMOTION_PLAN,
+        &plan.workspace_id,
+        WORK_PROMOTION_PLAN_PROVIDER_SCOPE,
+        &plan.source_work_id,
+    );
+    let model = rows::ActiveModel {
+        id: Set(id),
+        kind: Set(KIND_WORK_PROMOTION_PLAN.into()),
+        workspace: Set(plan.workspace_id.clone()),
+        provider: Set(WORK_PROMOTION_PLAN_PROVIDER_SCOPE.into()),
+        remote_key: Set(plan.source_work_id.clone()),
+        revision: Set(1),
+        payload: Set(encode_ext(plan)?),
+    };
+    rows::Entity::insert(model)
+        .on_conflict(OnConflict::column(rows::Column::Id).do_nothing().to_owned())
+        .exec_without_returning(tx)
+        .await?;
+    read_work_promotion_plan_in(tx, &plan.workspace_id, &plan.source_work_id)
+        .await?
+        .ok_or(Error::Schema)
+}
+
+pub(crate) async fn upsert_work_promotion_plan_in(
+    tx: &DatabaseTransaction,
+    plan: &PersistedWorkPromotionPlan,
+) -> Result<()> {
+    plan.validate()?;
+    upsert_ext_in(
+        tx,
+        KIND_WORK_PROMOTION_PLAN,
+        &plan.workspace_id,
+        WORK_PROMOTION_PLAN_PROVIDER_SCOPE,
+        &plan.source_work_id,
+        plan,
+    )
+    .await
+}
+
 pub(crate) async fn list_projection_quarantines_for_command_in(
     db: &impl ConnectionTrait,
     workspace_id: &str,
@@ -2094,6 +2227,17 @@ pub(super) async fn validate_offline_row(
             if record.workspace_id != row.workspace
                 || record.provider_id != row.provider
                 || expected_remote != row.remote_key
+            {
+                return Err(Error::Schema);
+            }
+            Ok(())
+        }
+        KIND_WORK_PROMOTION_PLAN => {
+            let plan: PersistedWorkPromotionPlan = decode_ext(&row.payload)?;
+            plan.validate()?;
+            if plan.workspace_id != row.workspace
+                || row.provider != WORK_PROMOTION_PLAN_PROVIDER_SCOPE
+                || plan.source_work_id != row.remote_key
             {
                 return Err(Error::Schema);
             }

@@ -1,56 +1,63 @@
-//! Stage 4 (`apply`): Live re-read, per-work concurrent drift detection,
-//! `trove_enrich_apply_intent` crash-resumable ledger, `ChangeSummaryBudget`
-//! dual-lane batch packing (Lane A pure-meta `Scope::Unchanged` + Lane B view/promotion),
-//! and idempotent `--resume` recovery.
+//! Stage 4 (`apply`): Live re-read, pinned pre-plan graph CAS with per-work drift
+//! isolation, `trove_enrich_apply_intent` crash-resumable ledger (recovering BOTH
+//! `pending` and `graph_committed` intents), guarded `work_body` writes with
+//! post-write lock/detachment rollback, `ChangeSummaryBudget` dual-lane batch
+//! packing with single-work overflow splitting & isolation, and canonical-UUID
+//! ownership ledger recording.
 
 use super::{
     ApplyReport, ApplyRequest, ApplyWorkOutcome, EnrichmentAuthor, EnrichmentEngine, EnrichmentTag,
     PromotionProposal,
-    entities::decision,
+    entities::{candidate, decision},
     preview::read_live_scalar_value,
-    store::{RunStatsDelta, parse_source_tier},
+    store::{FieldOwnerWrite, RunStatsDelta, parse_source_tier},
 };
 use crate::{
     Error, Management, Result,
     recently_deleted::{WorkPromotionOutcome, WorkPromotionRequest},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
     Item, ItemMutation, ItemProperties, ItemRef, Library,
     catalog::{
-        AUTHORED_RELATION, Assertion, ChangeSummaryBatchPacker, ChangeSummaryBudget, ExternalId,
-        PUBLIC_IDENTITY_TYPE, Record, TAG_TYPE, WORK_TAG_RELATION, assertion_mutation, facts,
-        identity,
+        AUTHORED_RELATION, Assertion, ChangeSummaryBatchPacker, ChangeSummaryBudget,
+        ChangeSummaryBudgetLimits, EXTERNAL_ID_PROPERTY, ExternalId, PUBLIC_IDENTITY_TYPE, Record,
+        TAG_TYPE, WORK_TAG_RELATION, assertion_mutation, facts, identity,
         projection::{PlannedWorkMetadataPatch, WorkBodyPatch, WorkBodyVersion, WorkMetadataPatch},
         record_mutation,
     },
 };
 use trove_integration_protocol::MetadataSourceTier;
+use weft_core::items::ItemVersion;
+
+const MAX_CAS_REPLAN_ATTEMPTS: usize = 3;
 
 fn catalog_err(err: connectrpc::ConnectError) -> Error {
     Error::Catalog(std::sync::Arc::new(err))
 }
 
-#[derive(Clone)]
-struct DecisionMeta {
-    field_path: String,
-    owner: String,
-    tier: MetadataSourceTier,
-    confidence_bps: u16,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct LaneAPendingPlan {
+    mutations: Vec<ItemMutation>,
+    created_body_temp_id: Option<String>,
+    existing_body_id: Option<String>,
+    applied_fields: Vec<String>,
 }
 
 struct LaneAUnit {
     work_id: String,
     planned: PlannedWorkMetadataPatch,
     expected_body_version: WorkBodyVersion,
-    body_format: Option<String>,
-    decisions: Vec<DecisionMeta>,
+    all_decision_paths: Vec<String>,
+    landed_owner_writes: Vec<FieldOwnerWrite>,
 }
 
 struct LaneBUnit {
     work_id: String,
-    decisions: Vec<DecisionMeta>,
+    all_decision_paths: Vec<String>,
+    landed_owner_writes: Vec<FieldOwnerWrite>,
 }
 
 impl EnrichmentEngine {
@@ -73,7 +80,7 @@ impl EnrichmentEngine {
         management: Option<&Management>,
         request: ApplyRequest,
     ) -> Result<ApplyReport> {
-        let _run = self.store.require_run(&request.run_id).await?;
+        let run = self.store.require_run(&request.run_id).await?;
         let limits = request.budget_limits.unwrap_or_default();
         limits.validate().map_err(catalog_err)?;
 
@@ -82,14 +89,20 @@ impl EnrichmentEngine {
             ..Default::default()
         };
 
-        // Step 0: Crash resume (`resume = true`) — recover `graph_committed` intents!
+        // Step 0: Crash resume (`resume = true`) — recover BOTH `pending` and
+        // `graph_committed` intents before planning any remaining unapplied works!
         if request.resume {
+            Box::pin(self.apply_resume_pending_intents(library, &request, &mut report)).await?;
             Box::pin(self.apply_resume_graph_committed(library, &request, &mut report)).await?;
         }
 
-        // Step 1: Load unapplied actionable decisions and group by work_item_id.
-        let all_decisions = self.store.list_decisions(&request.run_id).await?;
-        let candidates_by_id: BTreeMap<String, super::entities::candidate::Model> = self
+        // Step 1: Load ONLY unapplied actionable decisions belonging to the run's
+        // current active `preview_generation` (P1-8) and skip works in `conflict_pending`.
+        let all_decisions = self
+            .store
+            .list_decisions_for_generation(&request.run_id, run.preview_generation)
+            .await?;
+        let candidates_by_id: BTreeMap<String, candidate::Model> = self
             .store
             .list_candidates_for_run(&request.run_id)
             .await?
@@ -112,6 +125,12 @@ impl EnrichmentEngine {
             if !matches!(dec.action.as_str(), "auto_apply" | "manual_apply") {
                 continue;
             }
+            if targets_by_work
+                .get(&dec.work_item_id)
+                .is_some_and(|t| t.status == "conflict_pending")
+            {
+                continue;
+            }
             decisions_by_work
                 .entry(dec.work_item_id.clone())
                 .or_default()
@@ -123,8 +142,8 @@ impl EnrichmentEngine {
         let mut promote_work_ids = Vec::new();
 
         for (work_id, decs) in &decisions_by_work {
-            let has_promote = !request.pure_meta_only
-                && decs.iter().any(|d| d.field_path == "promote");
+            let has_promote =
+                !request.pure_meta_only && decs.iter().any(|d| d.field_path == "promote");
             if has_promote {
                 promote_work_ids.push(work_id.clone());
                 continue;
@@ -211,6 +230,162 @@ impl EnrichmentEngine {
         Ok(report)
     }
 
+    /// P1-12: Recover `phase = "pending"` Lane A intents by replaying their exact
+    /// deterministic `command_id` + `expected_graph_version` + `mutations` through Weft's
+    /// idempotent `Library::apply`. If the graph commit already landed before the crash,
+    /// Weft returns the exact original `AppliedItems` (including `created_items`),
+    /// advancing the intent cleanly to `graph_committed` (or `completed` if no body write).
+    async fn apply_resume_pending_intents(
+        &self,
+        library: &Library,
+        request: &ApplyRequest,
+        report: &mut ApplyReport,
+    ) -> Result<()> {
+        let pending = self
+            .store
+            .list_apply_intents_by_phase(&request.run_id, "pending")
+            .await?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+
+        // Preserve exact batch order grouped by `command_id`.
+        let mut command_order: Vec<String> = Vec::new();
+        let mut groups: BTreeMap<String, Vec<super::entities::apply_intent::Model>> =
+            BTreeMap::new();
+        for intent in pending {
+            if intent.intent_kind != "lane_a" {
+                continue;
+            }
+            if !groups.contains_key(&intent.command_id) {
+                command_order.push(intent.command_id.clone());
+            }
+            groups
+                .entry(intent.command_id.clone())
+                .or_default()
+                .push(intent);
+        }
+
+        for command_id in command_order {
+            let Some(intents) = groups.remove(&command_id) else {
+                continue;
+            };
+            let expected_ver: ItemVersion =
+                serde_json::from_str(&intents[0].expected_graph_version_json)
+                    .map_err(|_| Error::Schema)?;
+            let mut batch_mutations = Vec::new();
+            let mut decoded_plans = Vec::with_capacity(intents.len());
+            let mut plan_valid = true;
+            for intent in &intents {
+                let Some(raw) = intent.plan_json.as_deref() else {
+                    plan_valid = false;
+                    break;
+                };
+                let plan: LaneAPendingPlan =
+                    serde_json::from_str(raw).map_err(|_| Error::Schema)?;
+                batch_mutations.extend(plan.mutations.iter().cloned());
+                decoded_plans.push(plan);
+            }
+            if !plan_valid || batch_mutations.is_empty() {
+                for intent in intents {
+                    self.store
+                        .update_apply_intent_phase(
+                            &intent.intent_id,
+                            "superseded",
+                            None,
+                            Some(Some("pending intent lacked replayable plan".into())),
+                        )
+                        .await?;
+                }
+                continue;
+            }
+
+            match library
+                .apply(command_id.clone(), Some(expected_ver), batch_mutations)
+                .await
+            {
+                Ok(applied) if applied.receipt.applied && applied.receipt.durable => {
+                    for (intent, plan) in intents.into_iter().zip(decoded_plans) {
+                        let resolved_body_id = plan
+                            .created_body_temp_id
+                            .as_deref()
+                            .and_then(|tmp| applied.created_items.get(tmp).cloned())
+                            .or(plan.existing_body_id);
+                        let owner_writes: Vec<FieldOwnerWrite> =
+                            serde_json::from_str(&intent.decision_metas_json).unwrap_or_default();
+                        let non_body_writes: Vec<FieldOwnerWrite> = owner_writes
+                            .iter()
+                            .filter(|w| w.field_path != "body")
+                            .cloned()
+                            .collect();
+                        let non_body_paths: Vec<String> = plan
+                            .applied_fields
+                            .iter()
+                            .filter(|f| f.as_str() != "body")
+                            .cloned()
+                            .collect();
+                        let has_pending_body = intent.body_text.is_some();
+                        let next_phase = if has_pending_body {
+                            "graph_committed"
+                        } else {
+                            "completed"
+                        };
+                        let target_status = (!has_pending_body).then_some("applied");
+                        self.store
+                            .finalize_apply_intent_tx(
+                                &intent.intent_id,
+                                next_phase,
+                                Some(resolved_body_id),
+                                &request.run_id,
+                                &intent.work_item_id,
+                                &non_body_paths,
+                                &intent.work_item_id,
+                                &non_body_writes,
+                                target_status,
+                            )
+                            .await?;
+                        if !has_pending_body {
+                            report.resumed_intents_completed += 1;
+                            report.applied_works += 1;
+                            report.work_outcomes.push(ApplyWorkOutcome::Applied {
+                                work_item_id: intent.work_item_id,
+                                applied_fields: plan.applied_fields,
+                            });
+                        }
+                    }
+                }
+                Ok(_) => {
+                    for intent in intents {
+                        self.store
+                            .update_apply_intent_phase(
+                                &intent.intent_id,
+                                "superseded",
+                                None,
+                                Some(Some("pending graph command was not applied".into())),
+                            )
+                            .await?;
+                    }
+                }
+                Err(err) if err.code == connectrpc::ErrorCode::Aborted => {
+                    // The graph command never landed before the crash and the graph moved;
+                    // supersede these pending intents so Step 2 replans against live state!
+                    for intent in intents {
+                        self.store
+                            .update_apply_intent_phase(
+                                &intent.intent_id,
+                                "superseded",
+                                None,
+                                Some(Some(err.to_string())),
+                            )
+                            .await?;
+                    }
+                }
+                Err(err) => return Err(catalog_err(err)),
+            }
+        }
+        Ok(())
+    }
+
     async fn apply_resume_graph_committed(
         &self,
         library: &Library,
@@ -218,159 +393,240 @@ impl EnrichmentEngine {
         report: &mut ApplyReport,
     ) -> Result<()> {
         let catalog = library.catalog();
-        {
-            let pending_resume = self
-                .store
-                .list_apply_intents_by_phase(&request.run_id, "graph_committed")
+        let pending_resume = self
+            .store
+            .list_apply_intents_by_phase(&request.run_id, "graph_committed")
+            .await?;
+        for intent in pending_resume {
+            let owner_writes: Vec<FieldOwnerWrite> =
+                serde_json::from_str(&intent.decision_metas_json).unwrap_or_default();
+            let all_lane_a_paths: Vec<String> = self
+                .lane_a_unapplied_paths_for_work(&request.run_id, &intent.work_item_id)
                 .await?;
-            for intent in pending_resume {
-                if let (Some(text), Some(expected_hash)) = (
-                    intent.body_text.as_deref(),
-                    intent.body_payload_blake3.as_deref(),
-                ) {
-                    let actual_hash = blake3::hash(text.as_bytes()).to_hex().to_string();
-                    if actual_hash != expected_hash {
+
+            if let (Some(text), Some(expected_hash)) = (
+                intent.body_text.as_deref(),
+                intent.body_payload_blake3.as_deref(),
+            ) {
+                let actual_hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+                if actual_hash != expected_hash {
+                    self.store
+                        .update_apply_intent_phase(
+                            &intent.intent_id,
+                            "conflicted",
+                            None,
+                            Some(Some("body_payload_blake3 integrity check failed".into())),
+                        )
+                        .await?;
+                    self.store
+                        .set_target_status(&request.run_id, &intent.work_item_id, "conflict_pending")
+                        .await?;
+                    report.conflicted_works += 1;
+                    report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
+                        work_item_id: intent.work_item_id,
+                        reason: "body_payload_blake3 integrity check failed".into(),
+                    });
+                    continue;
+                }
+
+                let expected_body: WorkBodyVersion =
+                    serde_json::from_str(&intent.expected_body_version_json)
+                        .map_err(|_| Error::Schema)?;
+                let live_body = match catalog.work_body_version(&intent.work_item_id).await {
+                    Ok(v) => v,
+                    Err(err) => {
                         self.store
                             .update_apply_intent_phase(
                                 &intent.intent_id,
                                 "conflicted",
                                 None,
-                                Some(Some("body_payload_blake3 integrity check failed".into())),
+                                Some(Some(err.to_string())),
+                            )
+                            .await?;
+                        self.store
+                            .set_target_status(
+                                &request.run_id,
+                                &intent.work_item_id,
+                                "conflict_pending",
                             )
                             .await?;
                         report.conflicted_works += 1;
                         report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
                             work_item_id: intent.work_item_id,
-                            reason: "body_payload_blake3 integrity check failed".into(),
+                            reason: err.to_string(),
                         });
                         continue;
                     }
+                };
 
-                    let expected_body: WorkBodyVersion =
-                        serde_json::from_str(&intent.expected_body_version_json)
-                            .map_err(|_| Error::Schema)?;
-                    let live_body = catalog
-                        .work_body_version(&intent.work_item_id)
-                        .await
-                        .map_err(catalog_err)?;
+                let Some(target_body_id) = intent
+                    .target_body_item_id
+                    .as_deref()
+                    .or(live_body.body_item_id.as_deref())
+                else {
+                    self.store
+                        .update_apply_intent_phase(
+                            &intent.intent_id,
+                            "conflicted",
+                            None,
+                            Some(Some("missing work_body item on resume".into())),
+                        )
+                        .await?;
+                    self.store
+                        .set_target_status(&request.run_id, &intent.work_item_id, "conflict_pending")
+                        .await?;
+                    report.conflicted_works += 1;
+                    continue;
+                };
 
-                    if live_body.content_blake3 == expected_hash {
-                        // Already landed before crash — mark completed idempotently.
+                // P1-11: Even if content already matches or is about to be written, verify
+                // parent Work liveness, `trove:has_body` attachment, and `"body"` lock!
+                if live_body.body_item_id.as_deref() != Some(target_body_id) {
+                    self.store
+                        .update_apply_intent_phase(
+                            &intent.intent_id,
+                            "conflicted",
+                            None,
+                            Some(Some("work_body detached from parent work before resume".into())),
+                        )
+                        .await?;
+                    self.store
+                        .set_target_status(&request.run_id, &intent.work_item_id, "conflict_pending")
+                        .await?;
+                    report.conflicted_works += 1;
+                    report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
+                        work_item_id: intent.work_item_id,
+                        reason: "work_body detached from parent work before resume".into(),
+                    });
+                    continue;
+                }
+
+                if live_body.content_blake3 == expected_hash {
+                    // Already landed before crash — commit intent + decisions + owners atomically!
+                    self.store
+                        .finalize_apply_intent_tx(
+                            &intent.intent_id,
+                            "completed",
+                            Some(Some(target_body_id.to_owned())),
+                            &request.run_id,
+                            &intent.work_item_id,
+                            &all_lane_a_paths,
+                            &intent.work_item_id,
+                            &owner_writes,
+                            Some("applied"),
+                        )
+                        .await?;
+                    report.resumed_intents_completed += 1;
+                    report.applied_works += 1;
+                    continue;
+                }
+
+                // Positive CAS check on resume:
+                let empty_hash = blake3::hash(b"").to_hex().to_string();
+                let cas_ok = match expected_body.body_item_id.as_deref() {
+                    None => {
+                        live_body.body_item_id.as_deref() == Some(target_body_id)
+                            && live_body.content_blake3 == empty_hash
+                    }
+                    Some(prior_id) => {
+                        live_body.body_item_id.as_deref() == Some(prior_id)
+                            && live_body.body_version == expected_body.body_version
+                            && live_body.content_blake3 == expected_body.content_blake3
+                    }
+                };
+                if !cas_ok {
+                    self.store
+                        .update_apply_intent_phase(
+                            &intent.intent_id,
+                            "conflicted",
+                            None,
+                            Some(Some(
+                                "concurrent work_body edit detected during resume".into(),
+                            )),
+                        )
+                        .await?;
+                    self.store
+                        .set_target_status(&request.run_id, &intent.work_item_id, "conflict_pending")
+                        .await?;
+                    report.conflicted_works += 1;
+                    report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
+                        work_item_id: intent.work_item_id,
+                        reason: "concurrent work_body edit detected during resume".into(),
+                    });
+                    continue;
+                }
+
+                // P1-11: Guarded body write checking live `"body"` lock, `has_body` attachment,
+                // positive CAS, AND post-write linearizable rollback-on-race!
+                match catalog
+                    .write_work_body_guarded(
+                        &intent.work_item_id,
+                        target_body_id,
+                        text,
+                        live_body.body_version.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(_) => {
                         self.store
-                            .update_apply_intent_phase(&intent.intent_id, "completed", None, Some(None))
-                            .await?;
-                        self.mark_all_lane_a_decisions_applied(&request.run_id, &intent.work_item_id)
-                            .await?;
-                        self.store
-                            .set_target_status(&request.run_id, &intent.work_item_id, "applied")
+                            .finalize_apply_intent_tx(
+                                &intent.intent_id,
+                                "completed",
+                                Some(Some(target_body_id.to_owned())),
+                                &request.run_id,
+                                &intent.work_item_id,
+                                &all_lane_a_paths,
+                                &intent.work_item_id,
+                                &owner_writes,
+                                Some("applied"),
+                            )
                             .await?;
                         report.resumed_intents_completed += 1;
                         report.applied_works += 1;
-                        continue;
+                        report.work_outcomes.push(ApplyWorkOutcome::Applied {
+                            work_item_id: intent.work_item_id,
+                            applied_fields: vec!["body".to_owned()],
+                        });
                     }
-
-                    let Some(target_body_id) = intent
-                        .target_body_item_id
-                        .as_deref()
-                        .or(live_body.body_item_id.as_deref())
-                    else {
+                    Err(err) if err.code == connectrpc::ErrorCode::Aborted => {
                         self.store
                             .update_apply_intent_phase(
                                 &intent.intent_id,
                                 "conflicted",
                                 None,
-                                Some(Some("missing work_body item on resume".into())),
+                                Some(Some(err.to_string())),
                             )
                             .await?;
-                        report.conflicted_works += 1;
-                        continue;
-                    };
-
-                    // Positive CAS check on resume:
-                    // - If the body was newly created in the committed graph batch, it must still be empty.
-                    // - If the body existed prior to this run, its frontier & digest must still match `expected_body`.
-                    let empty_hash = blake3::hash(b"").to_hex().to_string();
-                    let cas_ok = match expected_body.body_item_id.as_deref() {
-                        None => {
-                            live_body.body_item_id.as_deref() == Some(target_body_id)
-                                && live_body.content_blake3 == empty_hash
-                        }
-                        Some(prior_id) => {
-                            live_body.body_item_id.as_deref() == Some(prior_id)
-                                && live_body.body_version == expected_body.body_version
-                                && live_body.content_blake3 == expected_body.content_blake3
-                        }
-                    };
-                    if !cas_ok {
                         self.store
-                            .update_apply_intent_phase(
-                                &intent.intent_id,
-                                "conflicted",
-                                None,
-                                Some(Some(
-                                    "concurrent work_body edit detected during resume".into(),
-                                )),
+                            .set_target_status(
+                                &request.run_id,
+                                &intent.work_item_id,
+                                "conflict_pending",
                             )
                             .await?;
                         report.conflicted_works += 1;
                         report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
                             work_item_id: intent.work_item_id,
-                            reason: "concurrent work_body edit detected during resume".into(),
+                            reason: err.to_string(),
                         });
-                        continue;
                     }
-
-                    match catalog
-                        .write_work_body_text(target_body_id, text, live_body.body_version.as_ref())
-                        .await
-                    {
-                        Ok(_) => {
-                            self.store
-                                .update_apply_intent_phase(
-                                    &intent.intent_id,
-                                    "completed",
-                                    Some(Some(target_body_id.to_owned())),
-                                    Some(None),
-                                )
-                                .await?;
-                            self.mark_all_lane_a_decisions_applied(
-                                &request.run_id,
-                                &intent.work_item_id,
-                            )
-                            .await?;
-                            self.store
-                                .set_target_status(&request.run_id, &intent.work_item_id, "applied")
-                                .await?;
-                            report.resumed_intents_completed += 1;
-                            report.applied_works += 1;
-                            report.work_outcomes.push(ApplyWorkOutcome::Applied {
-                                work_item_id: intent.work_item_id,
-                                applied_fields: vec!["body".to_owned()],
-                            });
-                        }
-                        Err(err) if err.code == connectrpc::ErrorCode::Aborted => {
-                            self.store
-                                .update_apply_intent_phase(
-                                    &intent.intent_id,
-                                    "conflicted",
-                                    None,
-                                    Some(Some(err.to_string())),
-                                )
-                                .await?;
-                            report.conflicted_works += 1;
-                            report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
-                                work_item_id: intent.work_item_id,
-                                reason: err.to_string(),
-                            });
-                        }
-                        Err(err) => return Err(catalog_err(err)),
-                    }
-                } else {
-                    self.store
-                        .update_apply_intent_phase(&intent.intent_id, "completed", None, Some(None))
-                        .await?;
-                    report.resumed_intents_completed += 1;
+                    Err(err) => return Err(catalog_err(err)),
                 }
+            } else {
+                self.store
+                    .finalize_apply_intent_tx(
+                        &intent.intent_id,
+                        "completed",
+                        None,
+                        &request.run_id,
+                        &intent.work_item_id,
+                        &all_lane_a_paths,
+                        &intent.work_item_id,
+                        &owner_writes,
+                        Some("applied"),
+                    )
+                    .await?;
+                report.resumed_intents_completed += 1;
             }
         }
         Ok(())
@@ -381,20 +637,29 @@ impl EnrichmentEngine {
         &self,
         library: &Library,
         request: &ApplyRequest,
-        limits: trove_core::library::catalog::ChangeSummaryBudgetLimits,
+        limits: ChangeSummaryBudgetLimits,
         lane_a_work_ids: &[String],
         decisions_by_work: &BTreeMap<String, Vec<decision::Model>>,
-        candidates_by_id: &BTreeMap<String, super::entities::candidate::Model>,
+        candidates_by_id: &BTreeMap<String, candidate::Model>,
         targets_by_work: &BTreeMap<String, super::entities::target::Model>,
         report: &mut ApplyReport,
     ) -> Result<bool> {
         let catalog = library.catalog();
-        {
+        let mut remaining_work_ids: Vec<String> = lane_a_work_ids.to_vec();
+        let mut batch_seq = 0usize;
+
+        for cas_attempt in 0..MAX_CAS_REPLAN_ATTEMPTS {
+            if remaining_work_ids.is_empty() || report.cancelled {
+                break;
+            }
+            // P1-10: Pin `expected_graph_version` BEFORE reading Work snapshots & planning!
+            let mut pinned_graph_ver = library.state().await.map_err(catalog_err)?.applied_version;
             let mut snapshots_items: Vec<Item> = Vec::new();
-            let mut lane_a_units: Vec<LaneAUnit> = Vec::new();
+            let mut prepared_units: Vec<(LaneAUnit, WorkMetadataPatch, Vec<FieldOwnerWrite>)> =
+                Vec::new();
             let mut body_only_units: Vec<LaneAUnit> = Vec::new();
 
-            for (idx, work_id) in lane_a_work_ids.iter().enumerate() {
+            for (idx, work_id) in remaining_work_ids.iter().enumerate() {
                 let Some(decs) = decisions_by_work.get(work_id) else {
                     continue;
                 };
@@ -402,6 +667,9 @@ impl EnrichmentEngine {
                     .iter()
                     .filter(|d| is_lane_a_field(&d.field_path))
                     .collect();
+                if lane_a_decs.is_empty() {
+                    continue;
+                }
                 let Ok(work) = catalog.get(work_id.clone()).await else {
                     report.conflicted_works += 1;
                     report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
@@ -419,7 +687,24 @@ impl EnrichmentEngine {
                     continue;
                 }
 
-                // Live re-read + per-work drift check against base_value_json and base_body_clock_json.
+                // P1-9: Verify canonical Work identity matches candidate's scoped canonical ID!
+                if let Some(mismatch) = self.verify_canonical_work_identity_match(
+                    &work,
+                    &lane_a_decs,
+                    candidates_by_id,
+                ) {
+                    self.store
+                        .set_target_status(&request.run_id, work_id, "conflict_pending")
+                        .await?;
+                    report.conflicted_works += 1;
+                    report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
+                        work_item_id: work_id.clone(),
+                        reason: mismatch,
+                    });
+                    continue;
+                }
+
+                // Live re-read + per-work drift check against base_value_json & base_body_clock_json.
                 let live_body_text = catalog
                     .read_work_body_text(work_id)
                     .await
@@ -436,15 +721,17 @@ impl EnrichmentEngine {
                 if let Some(drift_reason) =
                     detect_scalar_drift(&work, live_body_text.as_deref(), &lane_a_decs)
                 {
-                    let live_graph_ver = library.state().await.map_err(catalog_err)?.applied_version;
                     let intent = self
                         .store
                         .create_apply_intent(
                             &request.run_id,
                             work_id,
+                            "lane_a",
                             &format!("trove:enrich:drift:{}:{work_id}", request.run_id),
-                            &serde_json::to_string(&live_graph_ver).unwrap_or_default(),
+                            &serde_json::to_string(&pinned_graph_ver).unwrap_or_default(),
                             &serde_json::to_string(&expected_body_version).unwrap_or_default(),
+                            "[]",
+                            None,
                             None,
                             None,
                         )
@@ -468,8 +755,8 @@ impl EnrichmentEngine {
                     continue;
                 }
 
-                let (patch, dec_metas) = build_lane_a_patch(&lane_a_decs, candidates_by_id)?;
-                let temp_prefix = format!("ea-{idx}");
+                let (patch, dec_writes) = build_lane_a_patch(&lane_a_decs, candidates_by_id)?;
+                let temp_prefix = format!("ea-{cas_attempt}-{idx}");
                 let planned = match catalog
                     .plan_work_metadata_patch(
                         work_id,
@@ -481,16 +768,17 @@ impl EnrichmentEngine {
                 {
                     Ok(p) => p,
                     Err(err) if err.code == connectrpc::ErrorCode::Aborted => {
-                        let live_graph_ver =
-                            library.state().await.map_err(catalog_err)?.applied_version;
                         let intent = self
                             .store
                             .create_apply_intent(
                                 &request.run_id,
                                 work_id,
+                                "lane_a",
                                 &format!("trove:enrich:body-cas:{}:{work_id}", request.run_id),
-                                &serde_json::to_string(&live_graph_ver).unwrap_or_default(),
+                                &serde_json::to_string(&pinned_graph_ver).unwrap_or_default(),
                                 &serde_json::to_string(&expected_body_version).unwrap_or_default(),
+                                "[]",
+                                None,
                                 None,
                                 None,
                             )
@@ -517,12 +805,19 @@ impl EnrichmentEngine {
                 };
 
                 report.locked_fields_skipped += planned.skipped_locked_fields.len();
+                let all_decision_paths: Vec<String> =
+                    dec_writes.iter().map(|w| w.field_path.clone()).collect();
+                let landed_owner_writes = filter_landed_owner_writes(
+                    &dec_writes,
+                    &planned.applied_fields,
+                    &planned.skipped_locked_fields,
+                );
                 let unit = LaneAUnit {
                     work_id: work_id.clone(),
                     planned,
                     expected_body_version,
-                    body_format: patch.body_format.clone(),
-                    decisions: dec_metas,
+                    all_decision_paths,
+                    landed_owner_writes,
                 };
                 if unit.planned.mutations.is_empty() {
                     if unit.planned.pending_body_text.is_some() {
@@ -530,43 +825,122 @@ impl EnrichmentEngine {
                     }
                 } else {
                     snapshots_items.push(work);
-                    lane_a_units.push(unit);
+                    prepared_units.push((unit, patch, dec_writes));
                 }
             }
 
-            // Pack all Lane A mutation units through `ChangeSummaryBudget`!
+            // P1-13: Pack Lane A units through `ChangeSummaryBudget`, splitting oversized
+            // single Works across independent field sub-patches and isolating indivisible
+            // oversized Works as per-work `Conflicted` without aborting the batch!
             let snapshots = ChangeSummaryBudget::snapshots_from_items(snapshots_items.iter());
-            let mut packer = ChangeSummaryBatchPacker::new(limits).map_err(catalog_err)?;
-            for unit in lane_a_units {
+            let mut packer: ChangeSummaryBatchPacker<LaneAUnit> =
+                ChangeSummaryBatchPacker::new(limits).map_err(catalog_err)?;
+            for (unit_idx, (unit, patch, dec_writes)) in prepared_units.into_iter().enumerate() {
                 let muts = unit.planned.mutations.clone();
-                packer
-                    .push_with_snapshots(unit, muts, &snapshots)
-                    .map_err(catalog_err)?;
+                let work_id = unit.work_id.clone();
+                let expected_body_ver = unit.expected_body_version.clone();
+                if packer.push_with_snapshots(unit, muts, &snapshots).is_ok() {
+                    continue;
+                }
+                // Try splitting this Work's independent field mutations across smaller sub-units.
+                let sub_patches = split_lane_a_patch(&patch);
+                let mut split_units = Vec::new();
+                let mut all_sub_fit = sub_patches.len() > 1;
+                if all_sub_fit {
+                    for (sub_idx, (sub_fields, sub_patch)) in sub_patches.into_iter().enumerate() {
+                        let sub_prefix = format!("ea-{cas_attempt}-{unit_idx}-s{sub_idx}");
+                        let sub_planned = catalog
+                            .plan_work_metadata_patch(
+                                &work_id,
+                                &sub_patch,
+                                Some(&expected_body_ver),
+                                Some(&sub_prefix),
+                            )
+                            .await
+                            .map_err(catalog_err)?;
+                        if sub_planned.mutations.is_empty() {
+                            continue;
+                        }
+                        let mut probe = ChangeSummaryBatchPacker::new(limits).map_err(catalog_err)?;
+                        if probe
+                            .push_with_snapshots((), sub_planned.mutations.clone(), &snapshots)
+                            .is_err()
+                        {
+                            all_sub_fit = false;
+                            break;
+                        }
+                        let sub_writes: Vec<FieldOwnerWrite> = dec_writes
+                            .iter()
+                            .filter(|w| sub_fields.contains(&w.field_path))
+                            .cloned()
+                            .collect();
+                        let sub_landed = filter_landed_owner_writes(
+                            &sub_writes,
+                            &sub_planned.applied_fields,
+                            &sub_planned.skipped_locked_fields,
+                        );
+                        split_units.push(LaneAUnit {
+                            work_id: work_id.clone(),
+                            planned: sub_planned,
+                            expected_body_version: expected_body_ver.clone(),
+                            all_decision_paths: sub_fields,
+                            landed_owner_writes: sub_landed,
+                        });
+                    }
+                }
+                if all_sub_fit && !split_units.is_empty() {
+                    for sub_unit in split_units {
+                        let sub_muts = sub_unit.planned.mutations.clone();
+                        packer
+                            .push_with_snapshots(sub_unit, sub_muts, &snapshots)
+                            .map_err(catalog_err)?;
+                    }
+                } else {
+                    // Indivisible single mutation exceeds ChangeSummaryBudget: isolate ONLY this Work!
+                    self.store
+                        .set_target_status(&request.run_id, &work_id, "conflict_pending")
+                        .await?;
+                    report.conflicted_works += 1;
+                    report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
+                        work_item_id: work_id,
+                        reason: "single work mutation exceeds ChangeSummaryBudget limits".into(),
+                    });
+                }
             }
             let batches = packer.finish();
 
-            for (batch_idx, batch) in batches.into_iter().enumerate() {
+            let mut aborted_remaining: Vec<String> = Vec::new();
+            let mut committed_works_this_round: BTreeSet<String> = BTreeSet::new();
+
+            for (idx, batch) in batches.into_iter().enumerate() {
                 if self.stop.is_cancelled() {
                     report.cancelled = true;
                     break;
                 }
-                let batch_observed_version =
-                    library.state().await.map_err(catalog_err)?.applied_version;
+                if !aborted_remaining.is_empty() {
+                    for (unit, _) in batch.units {
+                        aborted_remaining.push(unit.work_id);
+                    }
+                    continue;
+                }
+                let current_batch_seq = batch_seq;
+                batch_seq += 1;
                 let graph_ver_json =
-                    serde_json::to_string(&batch_observed_version).map_err(|_| Error::Schema)?;
+                    serde_json::to_string(&pinned_graph_ver).map_err(|_| Error::Schema)?;
                 let flattened = batch.flattened_mutations();
                 let cmd_payload =
-                    serde_json::to_vec(&(&request.run_id, batch_idx, &flattened))
+                    serde_json::to_vec(&(&request.run_id, current_batch_seq, &flattened))
                         .map_err(|_| Error::Schema)?;
                 let command_id = format!(
-                    "trove:enrich:lane-a:{}:{batch_idx}:{}",
+                    "trove:enrich:lane-a:{}:{current_batch_seq}:{}",
                     request.run_id,
                     blake3::hash(&cmd_payload).to_hex()
                 );
 
-                // Persist `trove_enrich_apply_intent` (`phase = "pending"`) BEFORE `Library::apply`.
+                // P1-12: Persist full replayable `LaneAPendingPlan` + `FieldOwnerWrite`s in
+                // `trove_enrich_apply_intent` (`phase = "pending"`) BEFORE `Library::apply`!
                 let mut intent_ids = Vec::with_capacity(batch.units.len());
-                for (unit, _) in &batch.units {
+                for (unit, unit_muts) in &batch.units {
                     let body_hash = unit
                         .planned
                         .pending_body_text
@@ -574,14 +948,26 @@ impl EnrichmentEngine {
                         .map(|t| blake3::hash(t.as_bytes()).to_hex().to_string());
                     let body_ver_json = serde_json::to_string(&unit.expected_body_version)
                         .map_err(|_| Error::Schema)?;
+                    let metas_json = serde_json::to_string(&unit.landed_owner_writes)
+                        .map_err(|_| Error::Schema)?;
+                    let plan_json = serde_json::to_string(&LaneAPendingPlan {
+                        mutations: unit_muts.clone(),
+                        created_body_temp_id: unit.planned.created_body_temp_id.clone(),
+                        existing_body_id: unit.planned.existing_body_id.clone(),
+                        applied_fields: unit.planned.applied_fields.clone(),
+                    })
+                    .map_err(|_| Error::Schema)?;
                     let intent = self
                         .store
                         .create_apply_intent(
                             &request.run_id,
                             &unit.work_id,
+                            "lane_a",
                             &command_id,
                             &graph_ver_json,
                             &body_ver_json,
+                            &metas_json,
+                            Some(&plan_json),
                             body_hash.as_deref(),
                             unit.planned.pending_body_text.as_deref(),
                         )
@@ -589,19 +975,56 @@ impl EnrichmentEngine {
                     intent_ids.push(intent.intent_id);
                 }
 
-                // Commit graph mutations atomically via `Library::apply`.
-                let applied = library
-                    .apply(command_id, Some(batch_observed_version), flattened)
+                // P1-10: Commit graph mutations atomically against the PRE-PLAN pinned version!
+                let applied = match library
+                    .apply(command_id, Some(pinned_graph_ver.clone()), flattened)
                     .await
-                    .map_err(catalog_err)?;
+                {
+                    Ok(a) => a,
+                    Err(err) if err.code == connectrpc::ErrorCode::Aborted => {
+                        for intent_id in &intent_ids {
+                            self.store
+                                .update_apply_intent_phase(
+                                    intent_id,
+                                    "superseded",
+                                    None,
+                                    Some(Some(err.to_string())),
+                                )
+                                .await?;
+                        }
+                        for (unit, _) in batch.units {
+                            aborted_remaining.push(unit.work_id);
+                        }
+                        continue;
+                    }
+                    Err(err) => return Err(catalog_err(err)),
+                };
                 if !applied.receipt.applied || !applied.receipt.durable {
                     return Err(Error::Conflict);
                 }
+                pinned_graph_ver = applied.state.applied_version.clone();
                 report.lane_a_batches_committed += 1;
 
-                // Transition all intents in this batch to `graph_committed`, and mark all
-                // graph-only (non-body) Lane A decisions as applied immediately because their
-                // graph mutations are already durable in the catalog!
+                // P1-12 test hook: simulate crash AFTER `Library::apply` landed while
+                // `trove_enrich_apply_intent` is STILL in `phase = "pending"`!
+                if request.simulate_crash_after_graph_apply_before_intent_update && idx == 0 {
+                    report.simulated_crash = true;
+                    self.store
+                        .update_run_state(
+                            &request.run_id,
+                            "applying",
+                            None,
+                            Some(Some(
+                                "simulated crash after Library::apply while intent pending".into(),
+                            )),
+                            &RunStatsDelta::default(),
+                        )
+                        .await?;
+                    return Ok(true);
+                }
+
+                // Transition all intents in this batch to `graph_committed` atomically
+                // marking non-body decisions applied & recording non-body landed owners!
                 let mut resolved_body_ids = Vec::with_capacity(batch.units.len());
                 let mut batch_has_pending_body = false;
                 for ((unit, _), intent_id) in batch.units.iter().zip(&intent_ids) {
@@ -614,33 +1037,34 @@ impl EnrichmentEngine {
                     if unit.planned.pending_body_text.is_some() {
                         batch_has_pending_body = true;
                     }
+                    let non_body_paths: Vec<String> = unit
+                        .all_decision_paths
+                        .iter()
+                        .filter(|p| p.as_str() != "body")
+                        .cloned()
+                        .collect();
+                    let non_body_writes: Vec<FieldOwnerWrite> = unit
+                        .landed_owner_writes
+                        .iter()
+                        .filter(|w| w.field_path != "body")
+                        .cloned()
+                        .collect();
                     self.store
-                        .update_apply_intent_phase(
+                        .finalize_apply_intent_tx(
                             intent_id,
                             "graph_committed",
                             Some(body_id.clone()),
+                            &request.run_id,
+                            &unit.work_id,
+                            &non_body_paths,
+                            &unit.work_id,
+                            &non_body_writes,
                             None,
                         )
                         .await?;
-                    let non_body_metas: Vec<DecisionMeta> = unit
-                        .decisions
-                        .iter()
-                        .filter(|m| m.field_path != "body")
-                        .cloned()
-                        .collect();
-                    if !non_body_metas.is_empty() {
-                        self.record_applied_ownership(
-                            &request.run_id,
-                            &unit.work_id,
-                            &non_body_metas,
-                        )
-                        .await?;
-                    }
                     resolved_body_ids.push(body_id);
                 }
 
-                // Deterministic crash-injection point for crash-resume contract tests:
-                // stops AFTER `graph_committed` BEFORE writing `work_body` text!
                 if request.simulate_crash_after_graph_commit && batch_has_pending_body {
                     report.simulated_crash = true;
                     self.store
@@ -655,7 +1079,7 @@ impl EnrichmentEngine {
                     return Ok(true);
                 }
 
-                // Finalize any pending `work_body` text writes with positive CAS!
+                // Finalize any pending `work_body` text writes with guarded lock/detach/CAS!
                 for (((unit, _), intent_id), body_id_opt) in batch
                     .units
                     .into_iter()
@@ -663,10 +1087,9 @@ impl EnrichmentEngine {
                     .zip(resolved_body_ids)
                 {
                     let mut body_conflicted = false;
+                    let mut conflict_reason = "work_body CAS conflict".to_owned();
                     if let Some(body_text) = unit.planned.pending_body_text.as_deref() {
-                        let target_body_id = body_id_opt
-                            .as_deref()
-                            .ok_or(Error::Schema)?;
+                        let target_body_id = body_id_opt.as_deref().ok_or(Error::Schema)?;
                         let expected_ver = if unit.planned.created_body_temp_id.is_some() {
                             let live = catalog
                                 .work_body_version(&unit.work_id)
@@ -674,14 +1097,14 @@ impl EnrichmentEngine {
                                 .map_err(catalog_err)?;
                             let empty_hash = blake3::hash(b"").to_hex().to_string();
                             if live.content_blake3 != empty_hash {
+                                conflict_reason =
+                                    "newly created work_body concurrently modified".into();
                                 self.store
                                     .update_apply_intent_phase(
                                         &intent_id,
                                         "conflicted",
                                         None,
-                                        Some(Some(
-                                            "newly created work_body concurrently modified".into(),
-                                        )),
+                                        Some(Some(conflict_reason.clone())),
                                     )
                                     .await?;
                                 body_conflicted = true;
@@ -695,7 +1118,8 @@ impl EnrichmentEngine {
 
                         if !body_conflicted {
                             match catalog
-                                .write_work_body_text(
+                                .write_work_body_guarded(
+                                    &unit.work_id,
                                     target_body_id,
                                     body_text,
                                     expected_ver.as_ref(),
@@ -704,12 +1128,13 @@ impl EnrichmentEngine {
                             {
                                 Ok(_) => {}
                                 Err(err) if err.code == connectrpc::ErrorCode::Aborted => {
+                                    conflict_reason = err.to_string();
                                     self.store
                                         .update_apply_intent_phase(
                                             &intent_id,
                                             "conflicted",
                                             None,
-                                            Some(Some(err.to_string())),
+                                            Some(Some(conflict_reason.clone())),
                                         )
                                         .await?;
                                     body_conflicted = true;
@@ -720,21 +1145,43 @@ impl EnrichmentEngine {
                     }
 
                     if body_conflicted {
+                        self.store
+                            .set_target_status(&request.run_id, &unit.work_id, "conflict_pending")
+                            .await?;
                         report.conflicted_works += 1;
                         report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
                             work_item_id: unit.work_id,
-                            reason: "work_body CAS conflict".into(),
+                            reason: conflict_reason,
                         });
                     } else {
+                        let body_only_writes: Vec<FieldOwnerWrite> = unit
+                            .landed_owner_writes
+                            .iter()
+                            .filter(|w| w.field_path == "body")
+                            .cloned()
+                            .collect();
+                        let body_only_paths: Vec<String> = unit
+                            .all_decision_paths
+                            .iter()
+                            .filter(|p| p.as_str() == "body")
+                            .cloned()
+                            .collect();
                         self.store
-                            .update_apply_intent_phase(&intent_id, "completed", None, Some(None))
+                            .finalize_apply_intent_tx(
+                                &intent_id,
+                                "completed",
+                                None,
+                                &request.run_id,
+                                &unit.work_id,
+                                &body_only_paths,
+                                &unit.work_id,
+                                &body_only_writes,
+                                Some("applied"),
+                            )
                             .await?;
-                        self.record_applied_ownership(&request.run_id, &unit.work_id, &unit.decisions)
-                            .await?;
-                        self.store
-                            .set_target_status(&request.run_id, &unit.work_id, "applied")
-                            .await?;
-                        report.applied_works += 1;
+                        if committed_works_this_round.insert(unit.work_id.clone()) {
+                            report.applied_works += 1;
+                        }
                         report.work_outcomes.push(ApplyWorkOutcome::Applied {
                             work_item_id: unit.work_id,
                             applied_fields: unit.planned.applied_fields,
@@ -743,87 +1190,128 @@ impl EnrichmentEngine {
                 }
             }
 
-            // Handle body-only updates where no graph mutation was needed (pre-existing body item).
-            for unit in body_only_units {
-                if self.stop.is_cancelled() {
-                    report.cancelled = true;
-                    break;
-                }
-                let Some(body_text) = unit.planned.pending_body_text.as_deref() else {
-                    continue;
-                };
-                let Some(target_body_id) = unit.planned.existing_body_id.as_deref() else {
-                    continue;
-                };
-                let body_hash = blake3::hash(body_text.as_bytes()).to_hex().to_string();
-                let graph_ver_json = serde_json::to_string(
-                    &library.state().await.map_err(catalog_err)?.applied_version,
-                )
-                .map_err(|_| Error::Schema)?;
-                let body_ver_json =
-                    serde_json::to_string(&unit.expected_body_version).map_err(|_| Error::Schema)?;
-                let intent = self
-                    .store
-                    .create_apply_intent(
-                        &request.run_id,
-                        &unit.work_id,
-                        &format!("trove:enrich:body-only:{}:{}", request.run_id, unit.work_id),
-                        &graph_ver_json,
-                        &body_ver_json,
-                        Some(&body_hash),
-                        Some(body_text),
-                    )
-                    .await?;
-                self.store
-                    .update_apply_intent_phase(
-                        &intent.intent_id,
-                        "graph_committed",
-                        Some(Some(target_body_id.to_owned())),
-                        None,
-                    )
-                    .await?;
-                if request.simulate_crash_after_graph_commit {
-                    report.simulated_crash = true;
-                    return Ok(true);
-                }
-                match catalog
-                    .write_work_body_text(
-                        target_body_id,
-                        body_text,
-                        unit.planned.verified_body_version.as_ref(),
-                    )
-                    .await
-                {
-                    Ok(_) => {
-                        self.store
-                            .update_apply_intent_phase(&intent.intent_id, "completed", None, Some(None))
-                            .await?;
-                        self.record_applied_ownership(&request.run_id, &unit.work_id, &unit.decisions)
-                            .await?;
-                        self.store
-                            .set_target_status(&request.run_id, &unit.work_id, "applied")
-                            .await?;
-                        report.applied_works += 1;
-                        report.work_outcomes.push(ApplyWorkOutcome::Applied {
-                            work_item_id: unit.work_id,
-                            applied_fields: unit.planned.applied_fields,
-                        });
+            // Handle body-only updates (pre-existing body item, no graph mutations needed).
+            if aborted_remaining.is_empty() {
+                for unit in body_only_units {
+                    if self.stop.is_cancelled() {
+                        report.cancelled = true;
+                        break;
                     }
-                    Err(err) if err.code == connectrpc::ErrorCode::Aborted => {
-                        self.store
-                            .update_apply_intent_phase(
-                                &intent.intent_id,
-                                "conflicted",
-                                None,
-                                Some(Some(err.to_string())),
-                            )
-                            .await?;
-                        report.conflicted_works += 1;
+                    let Some(body_text) = unit.planned.pending_body_text.as_deref() else {
+                        continue;
+                    };
+                    let Some(target_body_id) = unit.planned.existing_body_id.as_deref() else {
+                        continue;
+                    };
+                    let body_hash = blake3::hash(body_text.as_bytes()).to_hex().to_string();
+                    let graph_ver_json =
+                        serde_json::to_string(&pinned_graph_ver).map_err(|_| Error::Schema)?;
+                    let body_ver_json = serde_json::to_string(&unit.expected_body_version)
+                        .map_err(|_| Error::Schema)?;
+                    let metas_json = serde_json::to_string(&unit.landed_owner_writes)
+                        .map_err(|_| Error::Schema)?;
+                    let intent = self
+                        .store
+                        .create_apply_intent(
+                            &request.run_id,
+                            &unit.work_id,
+                            "lane_a",
+                            &format!("trove:enrich:body-only:{}:{}", request.run_id, unit.work_id),
+                            &graph_ver_json,
+                            &body_ver_json,
+                            &metas_json,
+                            None,
+                            Some(&body_hash),
+                            Some(body_text),
+                        )
+                        .await?;
+                    self.store
+                        .update_apply_intent_phase(
+                            &intent.intent_id,
+                            "graph_committed",
+                            Some(Some(target_body_id.to_owned())),
+                            None,
+                        )
+                        .await?;
+                    if request.simulate_crash_after_graph_commit {
+                        report.simulated_crash = true;
+                        return Ok(true);
                     }
-                    Err(err) => return Err(catalog_err(err)),
+                    match catalog
+                        .write_work_body_guarded(
+                            &unit.work_id,
+                            target_body_id,
+                            body_text,
+                            unit.planned.verified_body_version.as_ref(),
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            self.store
+                                .finalize_apply_intent_tx(
+                                    &intent.intent_id,
+                                    "completed",
+                                    None,
+                                    &request.run_id,
+                                    &unit.work_id,
+                                    &unit.all_decision_paths,
+                                    &unit.work_id,
+                                    &unit.landed_owner_writes,
+                                    Some("applied"),
+                                )
+                                .await?;
+                            report.applied_works += 1;
+                            report.work_outcomes.push(ApplyWorkOutcome::Applied {
+                                work_item_id: unit.work_id,
+                                applied_fields: unit.planned.applied_fields,
+                            });
+                        }
+                        Err(err) if err.code == connectrpc::ErrorCode::Aborted => {
+                            self.store
+                                .update_apply_intent_phase(
+                                    &intent.intent_id,
+                                    "conflicted",
+                                    None,
+                                    Some(Some(err.to_string())),
+                                )
+                                .await?;
+                            self.store
+                                .set_target_status(
+                                    &request.run_id,
+                                    &unit.work_id,
+                                    "conflict_pending",
+                                )
+                                .await?;
+                            report.conflicted_works += 1;
+                            report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
+                                work_item_id: unit.work_id,
+                                reason: err.to_string(),
+                            });
+                        }
+                        Err(err) => return Err(catalog_err(err)),
+                    }
                 }
-                let _ = unit.body_format;
             }
+
+            if aborted_remaining.is_empty() {
+                break;
+            }
+            aborted_remaining.sort();
+            aborted_remaining.dedup();
+            if cas_attempt + 1 == MAX_CAS_REPLAN_ATTEMPTS {
+                for work_id in aborted_remaining {
+                    self.store
+                        .set_target_status(&request.run_id, &work_id, "conflict_pending")
+                        .await?;
+                    report.conflicted_works += 1;
+                    report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
+                        work_item_id: work_id,
+                        reason: "concurrent graph CAS conflict exceeded retry limit".into(),
+                    });
+                }
+                break;
+            }
+            remaining_work_ids = aborted_remaining;
         }
         Ok(false)
     }
@@ -833,20 +1321,28 @@ impl EnrichmentEngine {
         &self,
         library: &Library,
         request: &ApplyRequest,
-        limits: trove_core::library::catalog::ChangeSummaryBudgetLimits,
+        limits: ChangeSummaryBudgetLimits,
         lane_b_work_ids: &[String],
         decisions_by_work: &BTreeMap<String, Vec<decision::Model>>,
-        candidates_by_id: &BTreeMap<String, super::entities::candidate::Model>,
+        candidates_by_id: &BTreeMap<String, candidate::Model>,
         report: &mut ApplyReport,
     ) -> Result<()> {
         let catalog = library.catalog();
-        {
+        let mut remaining_work_ids: Vec<String> = lane_b_work_ids.to_vec();
+        let mut batch_seq = 0usize;
+
+        for cas_attempt in 0..MAX_CAS_REPLAN_ATTEMPTS {
+            if remaining_work_ids.is_empty() || report.cancelled {
+                break;
+            }
+            // P1-10: Pin `expected_graph_version` BEFORE reading Work snapshots & planning!
+            let mut pinned_graph_ver = library.state().await.map_err(catalog_err)?.applied_version;
             let mut snapshots_items: Vec<Item> = Vec::new();
             let mut packer: ChangeSummaryBatchPacker<LaneBUnit> =
                 ChangeSummaryBatchPacker::new(limits).map_err(catalog_err)?;
             let mut prepared_units: Vec<(LaneBUnit, Vec<ItemMutation>)> = Vec::new();
 
-            for (idx, work_id) in lane_b_work_ids.iter().enumerate() {
+            for (idx, work_id) in remaining_work_ids.iter().enumerate() {
                 let Some(decs) = decisions_by_work.get(work_id) else {
                     continue;
                 };
@@ -854,12 +1350,31 @@ impl EnrichmentEngine {
                     .iter()
                     .filter(|d| !is_lane_a_field(&d.field_path) && d.field_path != "promote")
                     .collect();
+                if lane_b_decs.is_empty() {
+                    continue;
+                }
                 let Ok(work) = catalog.get(work_id.clone()).await else {
                     report.conflicted_works += 1;
                     continue;
                 };
                 if !work.summary.alive {
                     report.conflicted_works += 1;
+                    continue;
+                }
+                // P1-9: Verify canonical Work identity matches candidate!
+                if let Some(mismatch) = self.verify_canonical_work_identity_match(
+                    &work,
+                    &lane_b_decs,
+                    candidates_by_id,
+                ) {
+                    self.store
+                        .set_target_status(&request.run_id, work_id, "conflict_pending")
+                        .await?;
+                    report.conflicted_works += 1;
+                    report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
+                        work_item_id: work_id.clone(),
+                        reason: mismatch,
+                    });
                     continue;
                 }
                 if let Some(drift_reason) = detect_scalar_drift(&work, None, &lane_b_decs) {
@@ -875,9 +1390,9 @@ impl EnrichmentEngine {
                 }
 
                 let locked = facts::read_locked_fields(&work);
-                let (patch, dec_metas, tags, authors) =
+                let (patch, dec_writes, tags, authors) =
                     build_lane_b_patch(&lane_b_decs, candidates_by_id)?;
-                let temp_prefix = format!("eb-{idx}");
+                let temp_prefix = format!("eb-{cas_attempt}-{idx}");
                 let planned = catalog
                     .plan_work_metadata_patch(work_id, &patch, None, Some(&temp_prefix))
                     .await
@@ -891,9 +1406,13 @@ impl EnrichmentEngine {
                     .and_then(Value::as_str)
                     .unwrap_or("local");
 
+                let mut applied_fields = planned.applied_fields;
+                let mut skipped_fields = planned.skipped_locked_fields;
+
                 if !tags.is_empty() {
                     if facts::is_field_locked(&locked, "tags") {
                         report.locked_fields_skipped += 1;
+                        skipped_fields.push("tags".into());
                     } else {
                         append_tag_mutations(
                             library,
@@ -904,11 +1423,13 @@ impl EnrichmentEngine {
                             &mut muts,
                         )
                         .await?;
+                        applied_fields.push("tags".into());
                     }
                 }
                 if !authors.is_empty() {
                     if facts::is_field_locked(&locked, "authors") {
                         report.locked_fields_skipped += 1;
+                        skipped_fields.push("authors".into());
                     } else {
                         append_author_mutations(
                             library,
@@ -919,14 +1440,23 @@ impl EnrichmentEngine {
                             &mut muts,
                         )
                         .await?;
+                        applied_fields.push("authors".into());
                     }
                 }
                 if !muts.is_empty() {
+                    let all_decision_paths: Vec<String> =
+                        dec_writes.iter().map(|w| w.field_path.clone()).collect();
+                    let landed_owner_writes = filter_landed_owner_writes(
+                        &dec_writes,
+                        &applied_fields,
+                        &skipped_fields,
+                    );
                     snapshots_items.push(work);
                     prepared_units.push((
                         LaneBUnit {
                             work_id: work_id.clone(),
-                            decisions: dec_metas,
+                            all_decision_paths,
+                            landed_owner_writes,
                         },
                         muts,
                     ));
@@ -935,49 +1465,105 @@ impl EnrichmentEngine {
 
             let snapshots = ChangeSummaryBudget::snapshots_from_items(snapshots_items.iter());
             for (unit, muts) in prepared_units {
-                packer
-                    .push_with_snapshots(unit, muts, &snapshots)
-                    .map_err(catalog_err)?;
+                let work_id = unit.work_id.clone();
+                if packer.push_with_snapshots(unit, muts, &snapshots).is_err() {
+                    self.store
+                        .set_target_status(&request.run_id, &work_id, "conflict_pending")
+                        .await?;
+                    report.conflicted_works += 1;
+                    report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
+                        work_item_id: work_id,
+                        reason: "single Lane B work mutation exceeds ChangeSummaryBudget limits"
+                            .into(),
+                    });
+                }
             }
             let batches = packer.finish();
+            let mut aborted_remaining: Vec<String> = Vec::new();
 
-            for (batch_idx, batch) in batches.into_iter().enumerate() {
+            for batch in batches {
                 if self.stop.is_cancelled() {
                     report.cancelled = true;
                     break;
                 }
-                let batch_ver = library.state().await.map_err(catalog_err)?.applied_version;
+                if !aborted_remaining.is_empty() {
+                    for (unit, _) in batch.units {
+                        aborted_remaining.push(unit.work_id);
+                    }
+                    continue;
+                }
+                let current_seq = batch_seq;
+                batch_seq += 1;
                 let flattened = batch.flattened_mutations();
-                let payload = serde_json::to_vec(&(&request.run_id, "lane-b", batch_idx, &flattened))
-                    .map_err(|_| Error::Schema)?;
+                let payload =
+                    serde_json::to_vec(&(&request.run_id, "lane-b", current_seq, &flattened))
+                        .map_err(|_| Error::Schema)?;
                 let command_id = format!(
-                    "trove:enrich:lane-b:{}:{batch_idx}:{}",
+                    "trove:enrich:lane-b:{}:{current_seq}:{}",
                     request.run_id,
                     blake3::hash(&payload).to_hex()
                 );
-                let applied = library
-                    .apply(command_id, Some(batch_ver), flattened)
+                let applied = match library
+                    .apply(command_id, Some(pinned_graph_ver.clone()), flattened)
                     .await
-                    .map_err(catalog_err)?;
+                {
+                    Ok(a) => a,
+                    Err(err) if err.code == connectrpc::ErrorCode::Aborted => {
+                        for (unit, _) in batch.units {
+                            aborted_remaining.push(unit.work_id);
+                        }
+                        continue;
+                    }
+                    Err(err) => return Err(catalog_err(err)),
+                };
                 if !applied.receipt.applied || !applied.receipt.durable {
                     return Err(Error::Conflict);
                 }
+                pinned_graph_ver = applied.state.applied_version;
                 report.lane_b_batches_committed += 1;
                 for (unit, _) in batch.units {
-                    let fields: Vec<String> =
-                        unit.decisions.iter().map(|d| d.field_path.clone()).collect();
-                    self.record_applied_ownership(&request.run_id, &unit.work_id, &unit.decisions)
-                        .await?;
+                    let landed_fields: Vec<String> = unit
+                        .landed_owner_writes
+                        .iter()
+                        .map(|w| w.field_path.clone())
+                        .collect();
                     self.store
-                        .set_target_status(&request.run_id, &unit.work_id, "applied")
+                        .record_landed_decisions_tx(
+                            &request.run_id,
+                            &unit.work_id,
+                            &unit.all_decision_paths,
+                            &unit.work_id,
+                            &unit.landed_owner_writes,
+                            "applied",
+                        )
                         .await?;
                     report.applied_works += 1;
                     report.work_outcomes.push(ApplyWorkOutcome::Applied {
                         work_item_id: unit.work_id,
-                        applied_fields: fields,
+                        applied_fields: landed_fields,
                     });
                 }
             }
+
+            if aborted_remaining.is_empty() {
+                break;
+            }
+            aborted_remaining.sort();
+            aborted_remaining.dedup();
+            if cas_attempt + 1 == MAX_CAS_REPLAN_ATTEMPTS {
+                for work_id in aborted_remaining {
+                    self.store
+                        .set_target_status(&request.run_id, &work_id, "conflict_pending")
+                        .await?;
+                    report.conflicted_works += 1;
+                    report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
+                        work_item_id: work_id,
+                        reason: "concurrent Lane B graph CAS conflict exceeded retry limit".into(),
+                    });
+                }
+                break;
+            }
+            remaining_work_ids = aborted_remaining;
         }
         Ok(())
     }
@@ -990,81 +1576,88 @@ impl EnrichmentEngine {
         request: &ApplyRequest,
         promote_work_ids: &[String],
         decisions_by_work: &BTreeMap<String, Vec<decision::Model>>,
-        candidates_by_id: &BTreeMap<String, super::entities::candidate::Model>,
+        candidates_by_id: &BTreeMap<String, candidate::Model>,
         report: &mut ApplyReport,
     ) -> Result<()> {
         let catalog = library.catalog();
-        {
-            let empty_map = BTreeMap::new();
-            for work_id in promote_work_ids {
-                if self.stop.is_cancelled() {
-                    report.cancelled = true;
-                    break;
-                }
-                let Some(mgmt) = management else {
-                    report.conflicted_works += 1;
-                    report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
-                        work_item_id: work_id.clone(),
-                        reason: "Management runtime required for work promotion".into(),
-                    });
-                    continue;
-                };
-                let Some(decs) = decisions_by_work.get(work_id) else {
-                    continue;
-                };
-                let Some(promo_dec) = decs.iter().find(|d| d.field_path == "promote") else {
-                    continue;
-                };
-                let proposal: PromotionProposal =
-                    serde_json::from_str(&promo_dec.proposed_value_json)
-                        .map_err(|_| Error::Schema)?;
+        let empty_map = BTreeMap::new();
+        for work_id in promote_work_ids {
+            if self.stop.is_cancelled() {
+                report.cancelled = true;
+                break;
+            }
+            let Some(mgmt) = management else {
+                report.conflicted_works += 1;
+                report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
+                    work_item_id: work_id.clone(),
+                    reason: "Management runtime required for work promotion".into(),
+                });
+                continue;
+            };
+            let Some(decs) = decisions_by_work.get(work_id) else {
+                continue;
+            };
+            let Some(promo_dec) = decs.iter().find(|d| d.field_path == "promote") else {
+                continue;
+            };
+            let proposal: PromotionProposal =
+                serde_json::from_str(&promo_dec.proposed_value_json).map_err(|_| Error::Schema)?;
 
-                // Combine ALL winning Lane A + Lane B scalar/ext/body/aliases decisions for
-                // post-promotion metadata landing (covering BOTH Branch 2 & Branch 3!).
-                let non_promo_decs: Vec<&decision::Model> = decs
-                    .iter()
-                    .filter(|d| d.field_path != "promote")
-                    .collect();
-                let (post_patch, mut dec_metas, tags, authors) =
-                    build_combined_patch(&non_promo_decs, candidates_by_id)?;
-                let artifact_map = request
-                    .promotion_artifact_maps
-                    .get(work_id)
-                    .unwrap_or(&empty_map);
+            // Combine ALL winning Lane A + Lane B scalar/ext/body/aliases decisions for
+            // post-promotion metadata landing (covering BOTH Branch 2 & Branch 3!).
+            let non_promo_decs: Vec<&decision::Model> = decs
+                .iter()
+                .filter(|d| d.field_path != "promote")
+                .collect();
+            let (post_patch, dec_writes, tags, authors) =
+                build_combined_patch(&non_promo_decs, candidates_by_id)?;
+            let artifact_map = request
+                .promotion_artifact_maps
+                .get(work_id)
+                .unwrap_or(&empty_map);
 
-                let promo_outcome = Box::pin(mgmt.promote_work(WorkPromotionRequest {
-                    workspace_id: &library.space().workspace_id,
-                    source_work_id: work_id,
-                    provider: &proposal.provider_id,
-                    target_work_external_id: &proposal.target_work_external_id,
-                    artifact_media_map: artifact_map,
-                    work_title: post_patch.title.as_deref(),
-                    artifact_metadata_json: None,
-                    post_promotion_patch: Some(&post_patch),
-                    view: None,
-                    account_scope: proposal.account_scope.as_deref(),
-                    policy: &self.promotion_policy,
-                    dry_run: false,
-                }))
-                .await?;
+            let promo_outcome = Box::pin(mgmt.promote_work(WorkPromotionRequest {
+                workspace_id: &library.space().workspace_id,
+                source_work_id: work_id,
+                provider: &proposal.provider_id,
+                target_work_external_id: &proposal.target_work_external_id,
+                artifact_media_map: artifact_map,
+                work_title: post_patch.title.as_deref(),
+                artifact_metadata_json: None,
+                post_promotion_patch: Some(&post_patch),
+                view: None,
+                account_scope: proposal.account_scope.as_deref(),
+                policy: &self.promotion_policy,
+                dry_run: false,
+            }))
+            .await?;
 
-                match promo_outcome {
-                    WorkPromotionOutcome::Promoted {
-                        canonical_work_id,
-                        metadata_applied_fields,
-                        metadata_skipped_locked_fields,
-                        ..
-                    } => {
-                        report.locked_fields_skipped += metadata_skipped_locked_fields.len();
+            match promo_outcome {
+                WorkPromotionOutcome::Promoted {
+                    canonical_work_id,
+                    metadata_applied_fields,
+                    metadata_skipped_locked_fields,
+                    ..
+                } => {
+                    report.locked_fields_skipped += metadata_skipped_locked_fields.len();
+                    let mut all_applied_fields = metadata_applied_fields.clone();
+                    let mut all_skipped_fields = metadata_skipped_locked_fields;
 
-                        // Also land winning tags & authors onto the surviving canonical Work UUID
-                        // (respecting CRDT `trove:locked_fields`).
-                        if !tags.is_empty() || !authors.is_empty() {
-                            let canonical_work =
-                                catalog.get(canonical_work_id.clone()).await.map_err(catalog_err)?;
-                            let locked = facts::read_locked_fields(&canonical_work);
-                            let mut rel_muts = Vec::new();
-                            if !tags.is_empty() && !facts::is_field_locked(&locked, "tags") {
+                    // Also land winning tags & authors onto the surviving canonical Work UUID
+                    // (respecting CRDT `trove:locked_fields`!).
+                    if !tags.is_empty() || !authors.is_empty() {
+                        let pinned_ver = library.state().await.map_err(catalog_err)?.applied_version;
+                        let canonical_work = catalog
+                            .get(canonical_work_id.clone())
+                            .await
+                            .map_err(catalog_err)?;
+                        let locked = facts::read_locked_fields(&canonical_work);
+                        let mut rel_muts = Vec::new();
+                        if !tags.is_empty() {
+                            if facts::is_field_locked(&locked, "tags") {
+                                report.locked_fields_skipped += 1;
+                                all_skipped_fields.push("tags".into());
+                            } else {
                                 append_tag_mutations(
                                     library,
                                     &canonical_work_id,
@@ -1074,8 +1667,14 @@ impl EnrichmentEngine {
                                     &mut rel_muts,
                                 )
                                 .await?;
+                                all_applied_fields.push("tags".into());
                             }
-                            if !authors.is_empty() && !facts::is_field_locked(&locked, "authors") {
+                        }
+                        if !authors.is_empty() {
+                            if facts::is_field_locked(&locked, "authors") {
+                                report.locked_fields_skipped += 1;
+                                all_skipped_fields.push("authors".into());
+                            } else {
                                 append_author_mutations(
                                     library,
                                     &canonical_work_id,
@@ -1085,80 +1684,183 @@ impl EnrichmentEngine {
                                     &mut rel_muts,
                                 )
                                 .await?;
-                            }
-                            if !rel_muts.is_empty() {
-                                let ver =
-                                    library.state().await.map_err(catalog_err)?.applied_version;
-                                let cmd = format!(
-                                    "trove:enrich:promo-rels:{}:{canonical_work_id}",
-                                    request.run_id
-                                );
-                                library
-                                    .apply(cmd, Some(ver), rel_muts)
-                                    .await
-                                    .map_err(catalog_err)?;
+                                all_applied_fields.push("authors".into());
                             }
                         }
+                        if !rel_muts.is_empty() {
+                            let cmd = format!(
+                                "trove:enrich:promo-rels:{}:{canonical_work_id}",
+                                request.run_id
+                            );
+                            library
+                                .apply(cmd, Some(pinned_ver), rel_muts)
+                                .await
+                                .map_err(catalog_err)?;
+                        }
+                    }
 
-                        dec_metas.push(DecisionMeta {
-                            field_path: "promote".into(),
-                            owner: format!("provider:{}", proposal.provider_id),
-                            tier: MetadataSourceTier::Official,
-                            confidence_bps: proposal.confidence_bps,
-                        });
-                        self.record_applied_ownership(&request.run_id, work_id, &dec_metas)
-                            .await?;
-                        self.store
-                            .set_target_status(&request.run_id, work_id, "applied")
-                            .await?;
-                        report.promoted_works += 1;
-                        report.applied_works += 1;
-                        report.work_outcomes.push(ApplyWorkOutcome::Promoted {
-                            source_work_id: work_id.clone(),
-                            canonical_work_id,
-                            metadata_applied_fields,
-                        });
-                    }
-                    WorkPromotionOutcome::SuppressedByDeletion { .. } => {
-                        self.store
-                            .mark_decisions_applied(
-                                &request.run_id,
-                                work_id,
-                                &["promote".to_owned()],
-                            )
-                            .await?;
-                        self.store
-                            .set_target_status(&request.run_id, work_id, "skipped")
-                            .await?;
-                        report.suppressed_promotions += 1;
-                        report.work_outcomes.push(ApplyWorkOutcome::SuppressedByDeletion {
-                            work_item_id: work_id.clone(),
-                        });
-                    }
-                    WorkPromotionOutcome::Conflict { reason, .. } => {
-                        self.store
-                            .set_target_status(&request.run_id, work_id, "conflict_pending")
-                            .await?;
-                        report.conflicted_works += 1;
-                        report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
-                            work_item_id: work_id.clone(),
-                            reason,
-                        });
-                    }
-                    WorkPromotionOutcome::DryRun { .. } => {}
+                    // P1-16: Record `trove_enrich_field_owner` strictly on the SURVIVING
+                    // `canonical_work_id` UUID (NOT retired `work_id`) AND ONLY for fields
+                    // that actually landed (excluding all locked/skipped fields), while
+                    // marking all decision rows on `work_id` applied in ONE transaction!
+                    let mut all_decision_paths: Vec<String> =
+                        dec_writes.iter().map(|w| w.field_path.clone()).collect();
+                    all_decision_paths.push("promote".into());
+
+                    let mut landed_owner_writes = filter_landed_owner_writes(
+                        &dec_writes,
+                        &all_applied_fields,
+                        &all_skipped_fields,
+                    );
+                    landed_owner_writes.push(FieldOwnerWrite {
+                        field_path: "promote".into(),
+                        owner: format!("provider:{}", proposal.provider_id),
+                        source_tier: MetadataSourceTier::Official,
+                        confidence_bps: proposal.confidence_bps,
+                    });
+
+                    self.store
+                        .record_landed_decisions_tx(
+                            &request.run_id,
+                            work_id,
+                            &all_decision_paths,
+                            &canonical_work_id,
+                            &landed_owner_writes,
+                            "applied",
+                        )
+                        .await?;
+                    report.promoted_works += 1;
+                    report.applied_works += 1;
+                    report.work_outcomes.push(ApplyWorkOutcome::Promoted {
+                        source_work_id: work_id.clone(),
+                        canonical_work_id,
+                        metadata_applied_fields,
+                    });
                 }
+                WorkPromotionOutcome::SuppressedByDeletion { .. } => {
+                    self.store
+                        .record_landed_decisions_tx(
+                            &request.run_id,
+                            work_id,
+                            &["promote".to_owned()],
+                            work_id,
+                            &[],
+                            "skipped",
+                        )
+                        .await?;
+                    report.suppressed_promotions += 1;
+                    report.work_outcomes.push(ApplyWorkOutcome::SuppressedByDeletion {
+                        work_item_id: work_id.clone(),
+                    });
+                }
+                WorkPromotionOutcome::Conflict { reason, .. } => {
+                    self.store
+                        .set_target_status(&request.run_id, work_id, "conflict_pending")
+                        .await?;
+                    report.conflicted_works += 1;
+                    report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
+                        work_item_id: work_id.clone(),
+                        reason,
+                    });
+                }
+                WorkPromotionOutcome::DryRun { .. } => {}
             }
         }
         Ok(())
     }
 
-    async fn mark_all_lane_a_decisions_applied(
+    /// P1-9: Before applying an in-place refresh onto an existing canonical Work, verify
+    /// that every winning `provider_lookup` candidate's scoped canonical Work external ID
+    /// matches the live Work's `trove:external_id`.
+    fn verify_canonical_work_identity_match(
+        &self,
+        work: &Item,
+        decisions: &[&decision::Model],
+        candidates: &BTreeMap<String, candidate::Model>,
+    ) -> Option<String> {
+        let ext_raw = work
+            .properties
+            .get(EXTERNAL_ID_PROPERTY)
+            .and_then(Value::as_str)?;
+        let Ok((live_ns, live_val)) = serde_json::from_str::<(String, String)>(ext_raw) else {
+            return None;
+        };
+        let base_provider = live_ns.split(':').next().unwrap_or(&live_ns);
+        // Non-canonical local/browser/legacy-shell works can still receive in-place metadata
+        // enrichment (e.g. `pure_meta_only = true`); only enforce canonical equality on
+        // genuine canonical provider Works.
+        if identity::is_local_provider(base_provider)
+            || identity::is_browser_provider(base_provider)
+            || identity::canonical_provider_slug(base_provider)
+                .ok()
+                .is_some_and(|slug| self.promotion_policy.legacy_import_shells().contains(&slug))
+        {
+            return None;
+        }
+        let Ok(live_key) = (ExternalId {
+            namespace: live_ns,
+            value: live_val,
+        })
+        .key() else {
+            return None;
+        };
+
+        for dec in decisions {
+            let Some(cand) = dec
+                .chosen_candidate_id
+                .as_deref()
+                .and_then(|id| candidates.get(id))
+            else {
+                continue;
+            };
+            if cand.source_kind != "provider_lookup" {
+                continue;
+            }
+            let Ok(patch) = serde_json::from_str::<super::EnrichmentCandidatePatch>(&cand.patch_json)
+            else {
+                return Some("invalid candidate patch on canonical work refresh".into());
+            };
+            let (Some(cand_prov), Some(cand_ext_val)) = (
+                patch.provider_id.as_deref(),
+                patch.canonical_work_external_id.as_deref(),
+            ) else {
+                continue;
+            };
+            let Ok(scope) = identity::AccountScope::from_optional(patch.account_scope.as_deref())
+            else {
+                return Some("invalid candidate account scope on canonical work refresh".into());
+            };
+            let Ok(cand_ns) = identity::canonical_publication_provider(cand_prov) else {
+                return Some("invalid candidate provider on canonical work refresh".into());
+            };
+            let Ok(cand_key) = identity::scoped_work_external_id(
+                cand_prov,
+                &scope,
+                &ExternalId {
+                    namespace: cand_ns,
+                    value: cand_ext_val.to_owned(),
+                },
+            )
+            .and_then(|ext| ext.key()) else {
+                return Some("invalid candidate canonical identity on canonical work refresh".into());
+            };
+            if cand_key != live_key {
+                return Some(format!(
+                    "candidate canonical identity does not match live canonical work on field '{}'",
+                    dec.field_path
+                ));
+            }
+        }
+        None
+    }
+
+    async fn lane_a_unapplied_paths_for_work(
         &self,
         run_id: &str,
         work_id: &str,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let decs = self.store.list_decisions(run_id).await?;
-        let lane_a_paths: Vec<String> = decs
+        Ok(decs
             .into_iter()
             .filter(|d| {
                 d.work_item_id == work_id
@@ -1167,38 +1869,93 @@ impl EnrichmentEngine {
                     && matches!(d.action.as_str(), "auto_apply" | "manual_apply")
             })
             .map(|d| d.field_path)
-            .collect();
-        if !lane_a_paths.is_empty() {
-            self.store
-                .mark_decisions_applied(run_id, work_id, &lane_a_paths)
-                .await?;
-        }
-        Ok(())
+            .collect())
     }
+}
 
-    async fn record_applied_ownership(
-        &self,
-        run_id: &str,
-        work_id: &str,
-        metas: &[DecisionMeta],
-    ) -> Result<()> {
-        let mut paths = Vec::with_capacity(metas.len());
-        for meta in metas {
-            paths.push(meta.field_path.clone());
-            self.store
-                .upsert_field_owner(
-                    work_id,
-                    &meta.field_path,
-                    &meta.owner,
-                    meta.tier,
-                    meta.confidence_bps,
-                )
-                .await?;
-        }
-        self.store
-            .mark_decisions_applied(run_id, work_id, &paths)
-            .await
+/// P1-16: Keep ONLY `FieldOwnerWrite` entries for fields that ACTUALLY landed in
+/// the live catalog (strictly excluding every locked/skipped field!).
+fn filter_landed_owner_writes(
+    writes: &[FieldOwnerWrite],
+    applied_fields: &[String],
+    skipped_locked_fields: &[String],
+) -> Vec<FieldOwnerWrite> {
+    let applied: BTreeSet<&str> = applied_fields.iter().map(String::as_str).collect();
+    let skipped: BTreeSet<&str> = skipped_locked_fields.iter().map(String::as_str).collect();
+    writes
+        .iter()
+        .filter(|w| {
+            let p = w.field_path.as_str();
+            if skipped.contains(p) {
+                return false;
+            }
+            if let Some(ext_key) = p.strip_prefix("ext.") {
+                if skipped.contains("ext") || skipped.contains(p) {
+                    return false;
+                }
+                return applied.contains(p)
+                    || applied.contains("ext")
+                    || applied.contains(ext_key);
+            }
+            applied.contains(p)
+        })
+        .cloned()
+        .collect()
+}
+
+/// P1-13: Split a single Work's Lane A `WorkMetadataPatch` into independent
+/// field sub-patches so an oversized Work can still pack cleanly across multiple
+/// `ChangeSummaryBudget` batches whenever each individual field mutation fits.
+fn split_lane_a_patch(patch: &WorkMetadataPatch) -> Vec<(Vec<String>, WorkMetadataPatch)> {
+    let mut out = Vec::new();
+    if let Some(summary) = &patch.summary {
+        out.push((
+            vec!["summary".into()],
+            WorkMetadataPatch {
+                summary: Some(summary.clone()),
+                ..Default::default()
+            },
+        ));
     }
+    if let Some(note) = &patch.user_note {
+        out.push((
+            vec!["user_note".into()],
+            WorkMetadataPatch {
+                user_note: Some(note.clone()),
+                ..Default::default()
+            },
+        ));
+    }
+    for (k, v) in &patch.ext_set {
+        let mut ext_set = serde_json::Map::new();
+        ext_set.insert(k.clone(), v.clone());
+        out.push((
+            vec![format!("ext.{k}")],
+            WorkMetadataPatch {
+                ext_set,
+                ..Default::default()
+            },
+        ));
+    }
+    let has_body = !matches!(patch.body, WorkBodyPatch::Unchanged);
+    if has_body || patch.body_format.is_some() {
+        let mut fields = Vec::new();
+        if patch.body_format.is_some() {
+            fields.push("body_format".into());
+        }
+        if has_body {
+            fields.push("body".into());
+        }
+        out.push((
+            fields,
+            WorkMetadataPatch {
+                body: patch.body.clone(),
+                body_format: patch.body_format.clone(),
+                ..Default::default()
+            },
+        ));
+    }
+    out
 }
 
 pub(crate) fn is_lane_a_field(field_path: &str) -> bool {
@@ -1232,10 +1989,10 @@ fn detect_scalar_drift(
     None
 }
 
-fn decision_owner_meta(
+fn decision_owner_write(
     dec: &decision::Model,
-    candidates: &BTreeMap<String, super::entities::candidate::Model>,
-) -> Result<DecisionMeta> {
+    candidates: &BTreeMap<String, candidate::Model>,
+) -> Result<FieldOwnerWrite> {
     let (owner, tier, conf) = match dec
         .chosen_candidate_id
         .as_deref()
@@ -1248,22 +2005,23 @@ fn decision_owner_meta(
         ),
         None => ("enrichment".to_owned(), MetadataSourceTier::Fallback, 8_500),
     };
-    Ok(DecisionMeta {
+    Ok(FieldOwnerWrite {
         field_path: dec.field_path.clone(),
         owner,
-        tier,
+        source_tier: tier,
         confidence_bps: conf,
     })
 }
 
 fn build_lane_a_patch(
     decisions: &[&decision::Model],
-    candidates: &BTreeMap<String, super::entities::candidate::Model>,
-) -> Result<(WorkMetadataPatch, Vec<DecisionMeta>)> {
+    candidates: &BTreeMap<String, candidate::Model>,
+) -> Result<(WorkMetadataPatch, Vec<FieldOwnerWrite>)> {
     let mut patch = WorkMetadataPatch::default();
-    let mut metas = Vec::new();
+    let mut writes = Vec::new();
     for dec in decisions {
-        let val: Value = serde_json::from_str(&dec.proposed_value_json).map_err(|_| Error::Schema)?;
+        let val: Value =
+            serde_json::from_str(&dec.proposed_value_json).map_err(|_| Error::Schema)?;
         if let Some(ext_key) = dec.field_path.strip_prefix("ext.") {
             patch.ext_set.insert(ext_key.to_owned(), val);
         } else {
@@ -1291,28 +2049,29 @@ fn build_lane_a_patch(
                 _ => continue,
             }
         }
-        metas.push(decision_owner_meta(dec, candidates)?);
+        writes.push(decision_owner_write(dec, candidates)?);
     }
-    Ok((patch, metas))
+    Ok((patch, writes))
 }
 
 type PatchBundle = (
     WorkMetadataPatch,
-    Vec<DecisionMeta>,
+    Vec<FieldOwnerWrite>,
     Vec<EnrichmentTag>,
     Vec<EnrichmentAuthor>,
 );
 
 fn build_lane_b_patch(
     decisions: &[&decision::Model],
-    candidates: &BTreeMap<String, super::entities::candidate::Model>,
+    candidates: &BTreeMap<String, candidate::Model>,
 ) -> Result<PatchBundle> {
     let mut patch = WorkMetadataPatch::default();
-    let mut metas = Vec::new();
+    let mut writes = Vec::new();
     let mut tags = Vec::new();
     let mut authors = Vec::new();
     for dec in decisions {
-        let val: Value = serde_json::from_str(&dec.proposed_value_json).map_err(|_| Error::Schema)?;
+        let val: Value =
+            serde_json::from_str(&dec.proposed_value_json).map_err(|_| Error::Schema)?;
         match dec.field_path.as_str() {
             "title" => {
                 if let Some(s) = val.as_str() {
@@ -1343,14 +2102,14 @@ fn build_lane_b_patch(
             }
             _ => continue,
         }
-        metas.push(decision_owner_meta(dec, candidates)?);
+        writes.push(decision_owner_write(dec, candidates)?);
     }
-    Ok((patch, metas, tags, authors))
+    Ok((patch, writes, tags, authors))
 }
 
 fn build_combined_patch(
     decisions: &[&decision::Model],
-    candidates: &BTreeMap<String, super::entities::candidate::Model>,
+    candidates: &BTreeMap<String, candidate::Model>,
 ) -> Result<PatchBundle> {
     let lane_a_decs: Vec<&decision::Model> = decisions
         .iter()
@@ -1362,15 +2121,15 @@ fn build_combined_patch(
         .copied()
         .filter(|d| !is_lane_a_field(&d.field_path) && d.field_path != "promote")
         .collect();
-    let (mut combined, mut metas) = build_lane_a_patch(&lane_a_decs, candidates)?;
-    let (b_patch, b_metas, tags, authors) = build_lane_b_patch(&lane_b_decs, candidates)?;
+    let (mut combined, mut writes) = build_lane_a_patch(&lane_a_decs, candidates)?;
+    let (b_patch, b_writes, tags, authors) = build_lane_b_patch(&lane_b_decs, candidates)?;
     combined.title = b_patch.title;
     combined.published_at = b_patch.published_at;
     combined.published_at_ms = b_patch.published_at_ms;
     combined.source_url = b_patch.source_url;
     combined.aliases = b_patch.aliases;
-    metas.extend(b_metas);
-    Ok((combined, metas, tags, authors))
+    writes.extend(b_writes);
+    Ok((combined, writes, tags, authors))
 }
 
 async fn append_tag_mutations(
@@ -1382,10 +2141,11 @@ async fn append_tag_mutations(
     mutations: &mut Vec<ItemMutation>,
 ) -> Result<()> {
     let catalog = library.catalog();
-    let source_provider = identity::canonical_provider_slug(provider).unwrap_or_else(|_| provider.to_owned());
-    let namespace = identity::canonical_publication_provider(provider).unwrap_or_else(|_| provider.to_owned());
+    let source_provider =
+        identity::canonical_provider_slug(provider).unwrap_or_else(|_| provider.to_owned());
+    let namespace =
+        identity::canonical_publication_provider(provider).unwrap_or_else(|_| provider.to_owned());
 
-    // Read existing tag targets on this work so we never emit duplicate edges.
     let existing_edges = library
         .query(
             trove_core::library::ItemQuery {
@@ -1484,8 +2244,10 @@ async fn append_author_mutations(
     mutations: &mut Vec<ItemMutation>,
 ) -> Result<()> {
     let catalog = library.catalog();
-    let source_provider = identity::canonical_provider_slug(provider).unwrap_or_else(|_| provider.to_owned());
-    let namespace = identity::canonical_publication_provider(provider).unwrap_or_else(|_| provider.to_owned());
+    let source_provider =
+        identity::canonical_provider_slug(provider).unwrap_or_else(|_| provider.to_owned());
+    let namespace =
+        identity::canonical_publication_provider(provider).unwrap_or_else(|_| provider.to_owned());
 
     let existing_edges = library
         .query(

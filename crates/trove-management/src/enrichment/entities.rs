@@ -34,6 +34,8 @@ pub mod run {
         pub mode: String,
         pub route_policy_json: String,
         pub options_json: String,
+        pub active_auth_scopes_json: String,
+        pub preview_generation: i64,
         pub cursor_json: Option<String>,
         pub scanned_count: i64,
         pub fetched_count: i64,
@@ -93,6 +95,7 @@ pub mod fetch_cache {
         pub auth_scope: String,
         pub canonical_key: String,
         pub covered_fields_json: String,
+        pub lossy: bool,
         pub status: String,
         pub payload_json: String,
         pub fetched_at_ms: i64,
@@ -120,11 +123,14 @@ pub mod candidate {
         pub work_item_id: String,
         pub source_kind: String,
         pub source_id: String,
+        pub auth_scope: String,
         pub source_tier: String,
         pub matched_key_kind: String,
         pub canonical_external_id: Option<String>,
+        pub raw_confidence_bps: i32,
         pub distance_bps: i32,
         pub confidence_bps: i32,
+        pub lossy: bool,
         pub recommendation: String,
         pub penalty_breakdown_json: String,
         pub patch_json: String,
@@ -147,8 +153,10 @@ pub mod decision {
         #[sea_orm(primary_key, auto_increment = false)]
         pub decision_id: String,
         pub run_id: String,
+        pub preview_generation: i64,
         pub work_item_id: String,
         pub field_path: String,
+        pub auth_scope: String,
         pub action: String,
         pub chosen_candidate_id: Option<String>,
         pub chosen_candidate_digest: Option<String>,
@@ -158,6 +166,28 @@ pub mod decision {
         pub decided_by: String,
         pub applied_run_id: Option<String>,
         pub updated_at_ms: i64,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod rejected_digest {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "trove_enrich_rejected_digest")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub work_item_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub field_path: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub candidate_digest: String,
+        pub run_id: String,
+        pub rejected_at_ms: i64,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -198,9 +228,12 @@ pub mod apply_intent {
         pub intent_id: String,
         pub run_id: String,
         pub work_item_id: String,
+        pub intent_kind: String,
         pub command_id: String,
         pub expected_graph_version_json: String,
         pub expected_body_version_json: String,
+        pub decision_metas_json: String,
+        pub plan_json: Option<String>,
         pub body_payload_blake3: Option<String>,
         pub body_text: Option<String>,
         pub target_body_item_id: Option<String>,

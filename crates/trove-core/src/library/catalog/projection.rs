@@ -2149,6 +2149,118 @@ impl Catalog<'_> {
         Ok(Some(edited.snapshot.state.applied_version))
     }
 
+    /// Write validated public text to a `trove:work_body` item while enforcing
+    /// parent Work liveness, `trove:has_body` attachment, CRDT `"body"` lock checks,
+    /// positive `ItemVersion` CAS, and post-write linearizable rollback if a concurrent
+    /// `"body"` lock or `has_body` detachment raced mid-flight.
+    pub async fn write_work_body_guarded(
+        &self,
+        work_id: &str,
+        body_item_id: &str,
+        text: &str,
+        expected_body_version: Option<&ItemVersion>,
+    ) -> Result<Option<ItemVersion>, ConnectError> {
+        self.write_work_body_guarded_with_hook(
+            work_id,
+            body_item_id,
+            text,
+            expected_body_version,
+            || async {},
+        )
+        .await
+    }
+
+    /// Hooked variant of [`Self::write_work_body_guarded`] allowing deterministic
+    /// mid-flight race testing between pre-write verification and `item_body_edit`.
+    pub async fn write_work_body_guarded_with_hook<F, Fut>(
+        &self,
+        work_id: &str,
+        body_item_id: &str,
+        text: &str,
+        expected_body_version: Option<&ItemVersion>,
+        before_body_edit: F,
+    ) -> Result<Option<ItemVersion>, ConnectError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        facts::validate_public_text(text, "work body")?;
+        let graph_ver_before = self.library.state().await?.applied_version;
+
+        let work = self.library.get(work_id.to_owned()).await?;
+        if !work.summary.alive {
+            return Err(ConnectError::aborted(
+                "parent work is no longer alive before body write",
+            ));
+        }
+        if facts::is_field_locked(&facts::read_locked_fields(&work), "body") {
+            return Err(ConnectError::aborted(
+                "work body is locked by trove:locked_fields",
+            ));
+        }
+        let attached_body = self.find_work_body(work_id).await?;
+        if !attached_body
+            .as_ref()
+            .is_some_and(|b| b.summary.alive && b.summary.id == body_item_id)
+        {
+            return Err(ConnectError::aborted(
+                "work body is detached or replaced on parent work",
+            ));
+        }
+
+        let key = ItemBodyKey {
+            space: self.library.space(),
+            item_id: body_item_id.to_owned(),
+        };
+        let current = self.library.client.item_body_get(key).await?;
+        let prev_text = current.text.clone();
+        let prev_version = current.state.applied_version.clone();
+        if let Some(expected) = expected_body_version
+            && prev_version != *expected
+        {
+            return Err(ConnectError::aborted("work body changed before write"));
+        }
+        if prev_text.as_deref() == Some(text) {
+            return Ok(None);
+        }
+
+        before_body_edit().await;
+
+        let after_version = self
+            .write_work_body_text(body_item_id, text, Some(&prev_version))
+            .await?;
+
+        // Post-write linearizability check: if the graph advanced while the body edit
+        // was in flight, re-verify parent liveness, `"body"` lock, and `trove:has_body`
+        // attachment; roll back CAS-guarded on `after_version` if any invariant broke!
+        if self.library.state().await?.applied_version != graph_ver_before {
+            let work_after = self.library.get(work_id.to_owned()).await.ok();
+            let still_attached = self
+                .find_work_body(work_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|b| b.summary.alive && b.summary.id == body_item_id);
+            let raced = !still_attached
+                || work_after.as_ref().is_none_or(|w| {
+                    !w.summary.alive
+                        || facts::is_field_locked(&facts::read_locked_fields(w), "body")
+                });
+            if raced {
+                if let Some(applied_ver) = after_version.as_ref() {
+                    let rollback_text = prev_text.as_deref().unwrap_or("");
+                    let _ = self
+                        .write_work_body_text(body_item_id, rollback_text, Some(applied_ver))
+                        .await;
+                }
+                return Err(ConnectError::aborted(
+                    "work body lock or attachment raced during guarded body write",
+                ));
+            }
+        }
+        Ok(after_version)
+    }
+
     /// Plan graph mutations for a zero-media work publication (Work + optional
     /// `trove:work_body` + multi-author + structured tags, without any File/Artifact).
     pub async fn work_publication_mutations(

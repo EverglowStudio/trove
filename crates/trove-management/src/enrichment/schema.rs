@@ -1,7 +1,8 @@
 //! Schema creation and fail-closed version validation for `<data_root>/enrichment.sqlite`.
 
 use super::entities::{
-    apply_intent, candidate, decision, fetch_cache, field_owner, metadata, run, target,
+    apply_intent, candidate, decision, fetch_cache, field_owner, metadata, rejected_digest, run,
+    target,
 };
 use crate::{Error, Result};
 use sea_orm::{
@@ -17,13 +18,14 @@ pub const ENRICHMENT_SCHEMA_VERSION: i32 = 1;
 /// Filename placed under `<data_root>` for local enrichment state.
 pub const ENRICHMENT_DB_FILENAME: &str = "enrichment.sqlite";
 
-const ALL_TABLES: [&str; 8] = [
+const ALL_TABLES: [&str; 9] = [
     "trove_enrich_metadata",
     "trove_enrich_run",
     "trove_enrich_target",
     "trove_enrich_fetch_cache",
     "trove_enrich_candidate",
     "trove_enrich_decision",
+    "trove_enrich_rejected_digest",
     "trove_enrich_field_owner",
     "trove_enrich_apply_intent",
 ];
@@ -62,6 +64,7 @@ pub(crate) async fn open_and_validate(conn: &DatabaseConnection, now_ms: i64) ->
                 schema.create_table_from_entity(fetch_cache::Entity),
                 schema.create_table_from_entity(candidate::Entity),
                 schema.create_table_from_entity(decision::Entity),
+                schema.create_table_from_entity(rejected_digest::Entity),
                 schema.create_table_from_entity(field_owner::Entity),
                 schema.create_table_from_entity(apply_intent::Entity),
             ] {
@@ -122,7 +125,8 @@ pub(crate) async fn open_and_validate(conn: &DatabaseConnection, now_ms: i64) ->
                     .name("trove_enrich_candidate_run_work_idx")
                     .table(candidate::Entity)
                     .col(candidate::Column::RunId)
-                    .col(candidate::Column::WorkItemId),
+                    .col(candidate::Column::WorkItemId)
+                    .col(candidate::Column::AuthScope),
             )
             .await?;
 
@@ -134,6 +138,15 @@ pub(crate) async fn open_and_validate(conn: &DatabaseConnection, now_ms: i64) ->
                     .col(decision::Column::WorkItemId)
                     .col(decision::Column::FieldPath)
                     .unique(),
+            )
+            .await?;
+
+            tx.execute(
+                Index::create()
+                    .name("trove_enrich_decision_gen_idx")
+                    .table(decision::Entity)
+                    .col(decision::Column::RunId)
+                    .col(decision::Column::PreviewGeneration),
             )
             .await?;
 
@@ -192,6 +205,7 @@ pub(crate) async fn open_and_validate(conn: &DatabaseConnection, now_ms: i64) ->
         fetch_cache::Entity::find().limit(0).all(&tx).await?;
         candidate::Entity::find().limit(0).all(&tx).await?;
         decision::Entity::find().limit(0).all(&tx).await?;
+        rejected_digest::Entity::find().limit(0).all(&tx).await?;
         field_owner::Entity::find().limit(0).all(&tx).await?;
         apply_intent::Entity::find().limit(0).all(&tx).await?;
         Ok(())

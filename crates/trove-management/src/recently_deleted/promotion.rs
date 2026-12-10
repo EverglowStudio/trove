@@ -399,6 +399,16 @@ pub struct WorkMemberPromotionResult {
     pub outcome: PromotionOutcome,
 }
 
+/// Deterministic crash-injection points for verifying crash-resumable
+/// [`Management::promote_work`] recovery across partial member moves and
+/// post-promotion metadata landing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkPromotionCrashPoint {
+    None,
+    AfterFirstMember,
+    BeforePostPromotionPatch,
+}
+
 /// Deterministic outcome of [`Management::promote_work`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkPromotionOutcome {
@@ -474,6 +484,27 @@ impl Management {
         };
         Box::pin(self.store.promote_work(&self.platform, effective)).await
     }
+
+    #[doc(hidden)]
+    pub async fn promote_work_with_crash_for_test(
+        &self,
+        request: WorkPromotionRequest<'_>,
+        crash: WorkPromotionCrashPoint,
+    ) -> Result<WorkPromotionOutcome> {
+        let resolved_view = match request.view {
+            Some(_) => None,
+            None => self.provider_view(request.provider).await,
+        };
+        let effective = WorkPromotionRequest {
+            view: request.view.or(resolved_view.as_ref()),
+            ..request
+        };
+        Box::pin(
+            self.store
+                .promote_work_with_crash(&self.platform, effective, crash),
+        )
+        .await
+    }
 }
 
 impl ManagementStore {
@@ -520,14 +551,30 @@ impl ManagementStore {
         platform: &weft_storage::Store,
         request: WorkPromotionRequest<'_>,
     ) -> Result<WorkPromotionOutcome> {
-        Box::pin(self.promote_work_inner(platform, request)).await
+        Box::pin(self.promote_work_inner(platform, request, WorkPromotionCrashPoint::None)).await
+    }
+
+    #[doc(hidden)]
+    pub async fn promote_work_with_crash(
+        &self,
+        platform: &weft_storage::Store,
+        request: WorkPromotionRequest<'_>,
+        crash: WorkPromotionCrashPoint,
+    ) -> Result<WorkPromotionOutcome> {
+        Box::pin(self.promote_work_inner(platform, request, crash)).await
     }
 
     async fn promote_work_inner(
         &self,
         platform: &weft_storage::Store,
         request: WorkPromotionRequest<'_>,
+        crash: WorkPromotionCrashPoint,
     ) -> Result<WorkPromotionOutcome> {
+        use crate::store::records::{
+            PersistedWorkPromotionMember, PersistedWorkPromotionPlan, admit_work_promotion_plan_in,
+            read_work_promotion_plan_in, upsert_work_promotion_plan_in,
+        };
+
         store::text(request.workspace_id, 256)?;
         store::uuid(request.source_work_id)?;
         store::text(request.provider, 128)?;
@@ -535,221 +582,443 @@ impl ManagementStore {
         if let Some(view) = request.view {
             view.validate().map_err(catalog_error)?;
         }
-        if let Some(scope) = request.account_scope {
-            identity::AccountScope::account(scope).map_err(catalog_error)?;
-        }
+        let requested_scope =
+            identity::AccountScope::from_optional(request.account_scope).map_err(catalog_error)?;
+        let canonical_provider =
+            identity::canonical_publication_provider(request.provider).map_err(catalog_error)?;
+        let expected_work_ext = identity::scoped_work_external_id(
+            request.provider,
+            &requested_scope,
+            &trove_core::library::catalog::ExternalId {
+                namespace: canonical_provider.clone(),
+                value: request.target_work_external_id.to_owned(),
+            },
+        )
+        .map_err(catalog_error)?;
+        let expected_work_key = expected_work_ext.key().map_err(catalog_error)?;
+
+        let canonical_explicit_meta: Option<BTreeMap<String, String>> = match request
+            .artifact_metadata_json
+        {
+            Some(map) => {
+                let mut out = BTreeMap::new();
+                for (art_id, raw) in map {
+                    out.insert(art_id.clone(), canonicalize_metadata_json(raw)?);
+                }
+                Some(out)
+            }
+            None => None,
+        };
+        let caller_digest = {
+            let payload = serde_json::to_vec(&(
+                "trove:work-promote:v1",
+                request.workspace_id,
+                request.source_work_id,
+                &canonical_provider,
+                request.target_work_external_id,
+                requested_scope.as_str(),
+                request.artifact_media_map,
+                request.work_title,
+                &canonical_explicit_meta,
+                request.post_promotion_patch,
+                request.view,
+            ))
+            .map_err(|_| Error::Schema)?;
+            blake3::hash(&payload).to_hex().to_string()
+        };
 
         let library = self.library(request.workspace_id)?;
         let catalog = library.catalog();
-        let source_work = catalog
-            .get(request.source_work_id.to_owned())
-            .await
-            .map_err(catalog_error)?;
-        if !source_work.summary.alive
-            || !source_work.summary.types.iter().any(|ty| ty == WORK_TYPE)
-        {
-            return Err(Error::Invalid("promotion source work must be an alive trove:work"));
-        }
 
-        // Enumerate all alive child Artifacts under `source_work_id` deterministically.
-        let mut artifact_ids = Vec::new();
-        let mut after = String::new();
-        loop {
-            let page = library
-                .query(
-                    trove_core::library::ItemQuery {
-                        scope: trove_core::library::ItemQueryScope::Children {
-                            parent: request.source_work_id.to_owned(),
-                            relation: WORK_ARTIFACT_RELATION.into(),
-                        },
-                        predicate: trove_core::library::ItemFilter {
-                            types: vec![ARTIFACT_TYPE.into()],
-                            properties: Vec::new(),
-                        }
-                        .into(),
-                        order: Vec::new(),
-                    },
-                    after,
-                    128,
-                )
-                .await
-                .map_err(catalog_error)?;
-            for entry in page.entries {
-                if entry.item.alive {
-                    artifact_ids.push(entry.item.id);
-                }
-            }
-            if !page.has_more {
-                break;
-            }
-            after = page.through;
-        }
-        artifact_ids.sort();
-        artifact_ids.dedup();
-
-        if artifact_ids.is_empty() {
-            return Ok(WorkPromotionOutcome::Conflict {
-                reason: "source work has no live artifacts to promote".into(),
-                member_results: Vec::new(),
-            });
-        }
-
-        // Authorize EVERY alive artifact strictly against `request.policy` before doing anything.
-        let mut resolved_source_class: Option<PromotionSourceClass> = None;
-        for artifact_id in &artifact_ids {
-            let class = catalog
-                .classify_promotion_source(artifact_id, request.policy)
-                .await
-                .map_err(catalog_error)?;
-            if identity::providers_equivalent(class.canonical_source_provider(), request.provider) {
-                return Err(catalog_error(connectrpc::ConnectError::failed_precondition(
-                    "promotion target provider must differ from source provider",
-                )));
-            }
-            if let Some(prev) = &resolved_source_class {
-                if prev != &class {
-                    return Ok(WorkPromotionOutcome::Conflict {
-                        reason: "source work artifacts have mixed promotion source classes".into(),
-                        member_results: Vec::new(),
-                    });
-                }
-            } else {
-                resolved_source_class = Some(class);
-            }
-        }
-        let source_class = resolved_source_class.expect("non-empty artifacts");
-
-        // Construct explicit, deterministic `(source_artifact_id -> target_media_external_id)` mapping.
-        let mut planned_members: Vec<(String, String)> = Vec::with_capacity(artifact_ids.len());
-        if !request.artifact_media_map.is_empty() {
-            let alive_set: BTreeSet<&str> = artifact_ids.iter().map(String::as_str).collect();
-            for key in request.artifact_media_map.keys() {
-                if !alive_set.contains(key.as_str()) {
-                    return Ok(WorkPromotionOutcome::Conflict {
-                        reason: format!(
-                            "artifact_media_map references unknown or inactive artifact '{key}'"
-                        ),
-                        member_results: Vec::new(),
-                    });
-                }
-            }
-            let mut used_targets = BTreeSet::new();
-            for artifact_id in &artifact_ids {
-                let Some(media_ext) = request.artifact_media_map.get(artifact_id) else {
-                    return Ok(WorkPromotionOutcome::Conflict {
-                        reason: format!(
-                            "artifact_media_map is missing mapping for artifact '{artifact_id}'"
-                        ),
-                        member_results: Vec::new(),
-                    });
-                };
-                if media_ext.trim().is_empty() {
-                    return Ok(WorkPromotionOutcome::Conflict {
-                        reason: format!(
-                            "artifact_media_map has empty media external_id for artifact '{artifact_id}'"
-                        ),
-                        member_results: Vec::new(),
-                    });
-                }
-                if !used_targets.insert(media_ext.clone()) {
-                    return Ok(WorkPromotionOutcome::Conflict {
-                        reason: format!(
-                            "duplicate target media external_id '{media_ext}' in artifact_media_map"
-                        ),
-                        member_results: Vec::new(),
-                    });
-                }
-                planned_members.push((artifact_id.clone(), media_ext.clone()));
-            }
-        } else if let Some(explicit_meta) = request.artifact_metadata_json
-            && artifact_ids
-                .iter()
-                .all(|id| explicit_meta.contains_key(id.as_str()))
-        {
-            let mut used_targets = BTreeSet::new();
-            let requested_scope = identity::AccountScope::from_optional(request.account_scope)
-                .map_err(catalog_error)?;
-            for artifact_id in &artifact_ids {
-                let raw = &explicit_meta[artifact_id];
-                let parsed = PublicationMetadata::parse(raw).map_err(catalog_error)?;
-                let effective_scope = parsed
-                    .effective_account_scope(request.provider, &requested_scope)
-                    .map_err(catalog_error)?;
-                let member_key = parsed
-                    .member_external_id_scoped(request.provider, &effective_scope)
-                    .and_then(|ext| ext.key())
-                    .map_err(catalog_error)?;
-                if !used_targets.insert(member_key.clone()) {
-                    return Ok(WorkPromotionOutcome::Conflict {
-                        reason: "duplicate canonical target media identity across work artifacts"
-                            .into(),
-                        member_results: Vec::new(),
-                    });
-                }
-                planned_members.push((artifact_id.clone(), member_key));
-            }
-        } else if artifact_ids.len() == 1 {
-            planned_members.push((
-                artifact_ids[0].clone(),
-                request.target_work_external_id.to_owned(),
-            ));
+        // Check for a previously admitted frozen WorkPromotionPlan BEFORE requiring
+        // `source_work` to be alive so retries after partial member moves or a crash
+        // right after retiring `source_work` (before post-promotion metadata landing)
+        // replay committed member receipts and finish cleanly on `canonical_work_id`!
+        let existing_plan = if request.dry_run {
+            None
         } else {
-            return Ok(WorkPromotionOutcome::Conflict {
-                reason: format!(
-                    "source work '{}' has {} live artifacts; explicit artifact_media_map is required",
-                    request.source_work_id,
-                    artifact_ids.len()
-                ),
-                member_results: Vec::new(),
-            });
-        }
+            read_work_promotion_plan_in(
+                &self.connection,
+                request.workspace_id,
+                request.source_work_id,
+            )
+            .await?
+        };
 
-        if request.dry_run {
-            return Ok(WorkPromotionOutcome::DryRun {
+        let mut frozen_plan = if let Some(plan) = existing_plan {
+            if plan.target_provider != canonical_provider
+                || plan.target_work_external_id != request.target_work_external_id
+                || plan.account_scope.as_deref() != requested_scope.as_str()
+            {
+                return Ok(WorkPromotionOutcome::Conflict {
+                    reason:
+                        "source work already has a promotion plan for a different canonical identity"
+                            .into(),
+                    member_results: Vec::new(),
+                });
+            }
+            if plan.command_digest != caller_digest {
+                return Ok(WorkPromotionOutcome::Conflict {
+                    reason: "work promotion retry payload does not match admitted plan digest"
+                        .into(),
+                    member_results: Vec::new(),
+                });
+            }
+            plan
+        } else {
+            let source_work = catalog
+                .get(request.source_work_id.to_owned())
+                .await
+                .map_err(catalog_error)?;
+            if !source_work.summary.alive
+                || !source_work.summary.types.iter().any(|ty| ty == WORK_TYPE)
+            {
+                return Err(Error::Invalid(
+                    "promotion source work must be an alive trove:work",
+                ));
+            }
+
+            // Enumerate all alive child Artifacts under `source_work_id` deterministically.
+            let mut artifact_ids = Vec::new();
+            let mut after = String::new();
+            loop {
+                let page = library
+                    .query(
+                        trove_core::library::ItemQuery {
+                            scope: trove_core::library::ItemQueryScope::Children {
+                                parent: request.source_work_id.to_owned(),
+                                relation: WORK_ARTIFACT_RELATION.into(),
+                            },
+                            predicate: trove_core::library::ItemFilter {
+                                types: vec![ARTIFACT_TYPE.into()],
+                                properties: Vec::new(),
+                            }
+                            .into(),
+                            order: Vec::new(),
+                        },
+                        after,
+                        128,
+                    )
+                    .await
+                    .map_err(catalog_error)?;
+                for entry in page.entries {
+                    if entry.item.alive {
+                        artifact_ids.push(entry.item.id);
+                    }
+                }
+                if !page.has_more {
+                    break;
+                }
+                after = page.through;
+            }
+            artifact_ids.sort();
+            artifact_ids.dedup();
+
+            if artifact_ids.is_empty() {
+                return Ok(WorkPromotionOutcome::Conflict {
+                    reason: "source work has no live artifacts to promote".into(),
+                    member_results: Vec::new(),
+                });
+            }
+
+            // Authorize EVERY alive artifact strictly against `request.policy` before doing anything.
+            let mut resolved_source_class: Option<PromotionSourceClass> = None;
+            for artifact_id in &artifact_ids {
+                let class = catalog
+                    .classify_promotion_source(artifact_id, request.policy)
+                    .await
+                    .map_err(catalog_error)?;
+                if identity::providers_equivalent(
+                    class.canonical_source_provider(),
+                    request.provider,
+                ) {
+                    return Err(catalog_error(connectrpc::ConnectError::failed_precondition(
+                        "promotion target provider must differ from source provider",
+                    )));
+                }
+                if let Some(prev) = &resolved_source_class {
+                    if prev != &class {
+                        return Ok(WorkPromotionOutcome::Conflict {
+                            reason: "source work artifacts have mixed promotion source classes"
+                                .into(),
+                            member_results: Vec::new(),
+                        });
+                    }
+                } else {
+                    resolved_source_class = Some(class);
+                }
+            }
+            let source_class = resolved_source_class.expect("non-empty artifacts");
+            let alive_set: BTreeSet<&str> = artifact_ids.iter().map(String::as_str).collect();
+
+            // Validate that any supplied `artifact_metadata_json` ONLY references alive artifacts.
+            if let Some(explicit_meta) = request.artifact_metadata_json {
+                for key in explicit_meta.keys() {
+                    if !alive_set.contains(key.as_str()) {
+                        return Ok(WorkPromotionOutcome::Conflict {
+                            reason: format!(
+                                "artifact_metadata_json references unknown or inactive artifact '{key}'"
+                            ),
+                            member_results: Vec::new(),
+                        });
+                    }
+                }
+            }
+
+            // Construct explicit, deterministic `(source_artifact_id -> target_media_external_id)` mapping.
+            let mut planned_members: Vec<(String, String)> =
+                Vec::with_capacity(artifact_ids.len());
+            if !request.artifact_media_map.is_empty() {
+                for key in request.artifact_media_map.keys() {
+                    if !alive_set.contains(key.as_str()) {
+                        return Ok(WorkPromotionOutcome::Conflict {
+                            reason: format!(
+                                "artifact_media_map references unknown or inactive artifact '{key}'"
+                            ),
+                            member_results: Vec::new(),
+                        });
+                    }
+                }
+                let mut used_targets = BTreeSet::new();
+                for artifact_id in &artifact_ids {
+                    let Some(media_ext) = request.artifact_media_map.get(artifact_id) else {
+                        return Ok(WorkPromotionOutcome::Conflict {
+                            reason: format!(
+                                "artifact_media_map is missing mapping for artifact '{artifact_id}'"
+                            ),
+                            member_results: Vec::new(),
+                        });
+                    };
+                    if media_ext.trim().is_empty() {
+                        return Ok(WorkPromotionOutcome::Conflict {
+                            reason: format!(
+                                "artifact_media_map has empty media external_id for artifact '{artifact_id}'"
+                            ),
+                            member_results: Vec::new(),
+                        });
+                    }
+                    if !used_targets.insert(media_ext.clone()) {
+                        return Ok(WorkPromotionOutcome::Conflict {
+                            reason: format!(
+                                "duplicate target media external_id '{media_ext}' in artifact_media_map"
+                            ),
+                            member_results: Vec::new(),
+                        });
+                    }
+                    planned_members.push((artifact_id.clone(), media_ext.clone()));
+                }
+            } else if let Some(explicit_meta) = request.artifact_metadata_json
+                && artifact_ids
+                    .iter()
+                    .all(|id| explicit_meta.contains_key(id.as_str()))
+            {
+                let mut used_targets = BTreeSet::new();
+                for artifact_id in &artifact_ids {
+                    let raw = &explicit_meta[artifact_id];
+                    let parsed = PublicationMetadata::parse(raw).map_err(catalog_error)?;
+                    let effective_scope = parsed
+                        .effective_account_scope(request.provider, &requested_scope)
+                        .map_err(catalog_error)?;
+                    if effective_scope != requested_scope {
+                        return Ok(WorkPromotionOutcome::Conflict {
+                            reason: format!(
+                                "artifact_metadata_json for '{artifact_id}' conflicts with requested account_scope"
+                            ),
+                            member_results: Vec::new(),
+                        });
+                    }
+                    let member_ext = parsed
+                        .member_external_id_scoped(request.provider, &effective_scope)
+                        .map_err(catalog_error)?;
+                    let member_key = member_ext.key().map_err(catalog_error)?;
+                    if !used_targets.insert(member_key) {
+                        return Ok(WorkPromotionOutcome::Conflict {
+                            reason:
+                                "duplicate canonical target media identity across work artifacts"
+                                    .into(),
+                            member_results: Vec::new(),
+                        });
+                    }
+                    planned_members.push((artifact_id.clone(), member_ext.value));
+                }
+            } else if artifact_ids.len() == 1 {
+                planned_members.push((
+                    artifact_ids[0].clone(),
+                    request.target_work_external_id.to_owned(),
+                ));
+            } else {
+                return Ok(WorkPromotionOutcome::Conflict {
+                    reason: format!(
+                        "source work '{}' has {} live artifacts; explicit artifact_media_map is required",
+                        request.source_work_id,
+                        artifact_ids.len()
+                    ),
+                    member_results: Vec::new(),
+                });
+            }
+
+            // Upfront cross-validation of EVERY `artifact_metadata_json` envelope against
+            // BOTH the single canonical target Work AND `artifact_media_map` (P1-14)
+            // BEFORE mutating a single artifact or admitting the frozen plan!
+            let effective_title = request
+                .work_title
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(&source_work.summary.title);
+            let mut validated_member_keys = BTreeSet::new();
+            let mut frozen_members = Vec::with_capacity(planned_members.len());
+            for (artifact_id, target_media_ext) in &planned_members {
+                let meta_bytes = if let Some(explicit) = request
+                    .artifact_metadata_json
+                    .and_then(|map| map.get(artifact_id))
+                {
+                    let parsed = PublicationMetadata::parse(explicit).map_err(catalog_error)?;
+                    let effective_scope = parsed
+                        .effective_account_scope(request.provider, &requested_scope)
+                        .map_err(catalog_error)?;
+                    if effective_scope != requested_scope {
+                        return Ok(WorkPromotionOutcome::Conflict {
+                            reason: format!(
+                                "artifact_metadata_json for '{artifact_id}' conflicts with requested account_scope"
+                            ),
+                            member_results: Vec::new(),
+                        });
+                    }
+                    parsed
+                        .validate_namespaces(request.provider, &effective_scope)
+                        .map_err(catalog_error)?;
+                    let parsed_work_key = parsed
+                        .work_external_id_scoped(request.provider, &effective_scope)
+                        .and_then(|ext| ext.key())
+                        .map_err(catalog_error)?;
+                    if parsed_work_key != expected_work_key {
+                        return Ok(WorkPromotionOutcome::Conflict {
+                            reason: format!(
+                                "artifact_metadata_json for '{artifact_id}' targets a different canonical work than '{target_work}'",
+                                target_work = request.target_work_external_id
+                            ),
+                            member_results: Vec::new(),
+                        });
+                    }
+                    let parsed_member_ext = parsed
+                        .member_external_id_scoped(request.provider, &effective_scope)
+                        .map_err(catalog_error)?;
+                    let parsed_member_key = parsed_member_ext.key().map_err(catalog_error)?;
+                    if parsed_member_ext.value != *target_media_ext
+                        && parsed_member_key != *target_media_ext
+                    {
+                        return Ok(WorkPromotionOutcome::Conflict {
+                            reason: format!(
+                                "artifact_metadata_json for '{artifact_id}' has media external_id '{}' which conflicts with mapped '{target_media_ext}'",
+                                parsed_member_ext.value
+                            ),
+                            member_results: Vec::new(),
+                        });
+                    }
+                    if !validated_member_keys.insert(parsed_member_key) {
+                        return Ok(WorkPromotionOutcome::Conflict {
+                            reason:
+                                "duplicate canonical target media identity across work artifacts"
+                                    .into(),
+                            member_results: Vec::new(),
+                        });
+                    }
+                    canonicalize_metadata_json(explicit)?
+                } else {
+                    let synthesized = synthesize_work_member_promotion_metadata(
+                        &library,
+                        artifact_id,
+                        &canonical_provider,
+                        request.target_work_external_id,
+                        target_media_ext,
+                        effective_title,
+                        request.account_scope,
+                    )
+                    .await?;
+                    let parsed = PublicationMetadata::parse(&synthesized).map_err(catalog_error)?;
+                    let member_key = parsed
+                        .member_external_id_scoped(request.provider, &requested_scope)
+                        .and_then(|ext| ext.key())
+                        .map_err(catalog_error)?;
+                    if !validated_member_keys.insert(member_key) {
+                        return Ok(WorkPromotionOutcome::Conflict {
+                            reason:
+                                "duplicate canonical target media identity across work artifacts"
+                                    .into(),
+                            member_results: Vec::new(),
+                        });
+                    }
+                    canonicalize_metadata_json(&synthesized)?
+                };
+                frozen_members.push(PersistedWorkPromotionMember {
+                    source_artifact_id: artifact_id.clone(),
+                    target_media_external_id: target_media_ext.clone(),
+                    metadata_json: meta_bytes,
+                });
+            }
+
+            if request.dry_run {
+                return Ok(WorkPromotionOutcome::DryRun {
+                    source_work_id: request.source_work_id.to_owned(),
+                    source_class,
+                    planned_members,
+                });
+            }
+
+            // Persist the frozen WorkPromotionPlan BEFORE moving the first member so
+            // retries after partial move or post-retirement crash replay receipts cleanly!
+            let candidate_plan = PersistedWorkPromotionPlan {
+                version: 1,
+                workspace_id: request.workspace_id.to_owned(),
                 source_work_id: request.source_work_id.to_owned(),
-                source_class,
-                planned_members,
-            });
-        }
+                target_provider: canonical_provider.clone(),
+                target_work_external_id: request.target_work_external_id.to_owned(),
+                account_scope: requested_scope.as_str().map(str::to_owned),
+                command_digest: caller_digest.clone(),
+                members: frozen_members,
+                canonical_work_id: None,
+                retired_source_work: false,
+                metadata_landed: false,
+                metadata_applied_fields: Vec::new(),
+                metadata_skipped_locked_fields: Vec::new(),
+            };
+            let tx = self.begin().await?;
+            let admit_res = admit_work_promotion_plan_in(&tx, &candidate_plan).await;
+            let admitted = store::finish(tx, admit_res).await?;
+            if admitted.target_provider != canonical_provider
+                || admitted.target_work_external_id != request.target_work_external_id
+                || admitted.account_scope.as_deref() != requested_scope.as_str()
+            {
+                return Ok(WorkPromotionOutcome::Conflict {
+                    reason:
+                        "source work already has a promotion plan for a different canonical identity"
+                            .into(),
+                    member_results: Vec::new(),
+                });
+            }
+            if admitted.command_digest != caller_digest {
+                return Ok(WorkPromotionOutcome::Conflict {
+                    reason: "work promotion retry payload does not match admitted plan digest"
+                        .into(),
+                    member_results: Vec::new(),
+                });
+            }
+            admitted
+        };
 
-        let canonical_provider =
-            identity::canonical_publication_provider(request.provider).map_err(catalog_error)?;
-        let effective_title = request
-            .work_title
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or(&source_work.summary.title);
-
-        let mut member_results = Vec::with_capacity(planned_members.len());
-        let mut canonical_work_id: Option<String> = None;
-        let mut retired_source_work = false;
+        let mut member_results = Vec::with_capacity(frozen_plan.members.len());
+        let mut canonical_work_id: Option<String> = frozen_plan.canonical_work_id.clone();
+        let mut retired_source_work = frozen_plan.retired_source_work;
         let mut all_suppressed = true;
         let mut first_conflict: Option<String> = None;
 
-        for (artifact_id, target_media_ext) in planned_members {
-            let meta_bytes = if let Some(explicit) = request
-                .artifact_metadata_json
-                .and_then(|map| map.get(&artifact_id))
-            {
-                explicit.clone()
-            } else {
-                synthesize_work_member_promotion_metadata(
-                    &library,
-                    &artifact_id,
-                    &canonical_provider,
-                    request.target_work_external_id,
-                    &target_media_ext,
-                    effective_title,
-                    request.account_scope,
-                )
-                .await?
-            };
+        for (idx, member) in frozen_plan.members.iter().enumerate() {
             let outcome = Box::pin(self.promote_member_with_policy(
                 platform,
                 LocalPromotion {
                     workspace_id: request.workspace_id,
-                    source_artifact_id: &artifact_id,
+                    source_artifact_id: &member.source_artifact_id,
                     provider: request.provider,
-                    metadata_json: &meta_bytes,
+                    metadata_json: member.metadata_json.as_bytes(),
                     view: request.view,
                     account_scope: request.account_scope,
                 },
@@ -789,12 +1058,28 @@ impl ManagementStore {
                 }
             }
             member_results.push(WorkMemberPromotionResult {
-                source_artifact_id: artifact_id,
-                target_media_external_id: target_media_ext,
+                source_artifact_id: member.source_artifact_id.clone(),
+                target_media_external_id: member.target_media_external_id.clone(),
                 outcome,
             });
+
+            if canonical_work_id != frozen_plan.canonical_work_id
+                || retired_source_work != frozen_plan.retired_source_work
+            {
+                frozen_plan.canonical_work_id = canonical_work_id.clone();
+                frozen_plan.retired_source_work = retired_source_work;
+                let tx = self.begin().await?;
+                let upsert_res = upsert_work_promotion_plan_in(&tx, &frozen_plan).await;
+                store::finish(tx, upsert_res).await?;
+            }
+
             if first_conflict.is_some() {
                 break;
+            }
+            if crash == WorkPromotionCrashPoint::AfterFirstMember && idx == 0 {
+                return Err(Error::Invalid(
+                    "injected crash after first work member promotion",
+                ));
             }
         }
 
@@ -809,10 +1094,24 @@ impl ManagementStore {
         }
         let canonical_work_id = canonical_work_id.ok_or(Error::Schema)?;
 
+        if crash == WorkPromotionCrashPoint::BeforePostPromotionPatch {
+            return Err(Error::Invalid(
+                "injected crash before post-promotion metadata landing",
+            ));
+        }
+
         // Post-promotion metadata landing step covering BOTH Branch 2 (`CreatedCanonical`)
-        // AND Branch 3 (`MergedIntoExisting`), strictly respecting CRDT `trove:locked_fields`.
-        let (metadata_applied_fields, metadata_skipped_locked_fields) =
-            if let Some(patch) = request.post_promotion_patch {
+        // AND Branch 3 (`MergedIntoExisting`), strictly respecting CRDT `trove:locked_fields`,
+        // and idempotently persisted on `frozen_plan` so retries never drop or duplicate it!
+        let (metadata_applied_fields, metadata_skipped_locked_fields) = if frozen_plan
+            .metadata_landed
+        {
+            (
+                frozen_plan.metadata_applied_fields.clone(),
+                frozen_plan.metadata_skipped_locked_fields.clone(),
+            )
+        } else {
+            let result = if let Some(patch) = request.post_promotion_patch {
                 let target_work = catalog
                     .get(canonical_work_id.clone())
                     .await
@@ -833,6 +1132,16 @@ impl ManagementStore {
             } else {
                 (Vec::new(), Vec::new())
             };
+            frozen_plan.canonical_work_id = Some(canonical_work_id.clone());
+            frozen_plan.retired_source_work = retired_source_work;
+            frozen_plan.metadata_landed = true;
+            frozen_plan.metadata_applied_fields = result.0.clone();
+            frozen_plan.metadata_skipped_locked_fields = result.1.clone();
+            let tx = self.begin().await?;
+            let upsert_res = upsert_work_promotion_plan_in(&tx, &frozen_plan).await;
+            store::finish(tx, upsert_res).await?;
+            result
+        };
 
         Ok(WorkPromotionOutcome::Promoted {
             canonical_work_id,

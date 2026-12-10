@@ -6,7 +6,10 @@
 //! identically to live out-of-process plugins.
 
 use super::{
-    fetch::{MetadataLookupBackend, MetadataLookupInvocation, MetadataLookupProviderInfo},
+    fetch::{
+        MetadataLookupBackend, MetadataLookupInvocation, MetadataLookupProviderInfo,
+        MetadataLookupResult,
+    },
     store::AuthScopeKey,
 };
 use crate::{Error, Result};
@@ -17,8 +20,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 use trove_integration_protocol::{
-    MetadataCandidate, MetadataLookupEntry, MetadataLookupKey, MetadataLookupResponse,
-    MetadataLookupStatus, NormalizedMetadataPatch,
+    MetadataCandidate, MetadataLookupEntry, MetadataLookupKey, MetadataLookupStatus,
+    NormalizedMetadataPatch,
 };
 
 /// Canonical matching key used to register deterministic fixture lookup entries.
@@ -212,8 +215,12 @@ impl MetadataLookupBackend for FixtureMetadataLookup {
     fn lookup_metadata(
         &self,
         invocation: MetadataLookupInvocation,
-    ) -> Pin<Box<dyn Future<Output = Result<MetadataLookupResponse>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<MetadataLookupResult>> + Send + '_>> {
         Box::pin(async move {
+            if invocation.cancel.is_cancelled() {
+                return Err(Error::Ingest(weft_ingest::Error::Cancelled));
+            }
+            let effective_auth_scope = invocation.auth_scope.clone();
             let auth_scope_str = invocation.auth_scope.canonical_string()?;
             let mut state = self.state.lock().expect("fixture lock");
             let provider = state
@@ -313,7 +320,12 @@ impl MetadataLookupBackend for FixtureMetadataLookup {
             });
             drop(state);
 
-            trove_integration_sdk::pack_lookup_response(entries, byte_cap).map_err(Error::from)
+            let response =
+                trove_integration_sdk::pack_lookup_response(entries, byte_cap).map_err(Error::from)?;
+            Ok(MetadataLookupResult {
+                response,
+                effective_auth_scope,
+            })
         })
     }
 }

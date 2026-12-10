@@ -9,6 +9,10 @@ use super::{
     PreviewPromotionItem, PreviewReport, PreviewRequest, PromotionProposal,
     ResolveDecisionRequest,
     entities::candidate,
+    fetch::{
+        candidate_matches_active_auth_scope, canonical_provider_scope_key,
+        validate_auth_scope_for_library,
+    },
     scan::year_from_epoch_ms,
     scoring::{
         CandidateScoringInput, DistanceScore, Recommendation, WorkScoringContext,
@@ -50,6 +54,24 @@ impl EnrichmentEngine {
         request: PreviewRequest,
     ) -> Result<PreviewReport> {
         let run = self.store.require_run(&request.run_id).await?;
+        let active_auth_scopes: BTreeMap<String, String> =
+            if let Some(explicit) = &request.active_auth_scopes {
+                let mut map = BTreeMap::new();
+                for (provider, scope) in explicit {
+                    validate_auth_scope_for_library(scope, &run.library_id)?;
+                    map.insert(
+                        canonical_provider_scope_key(provider),
+                        scope.canonical_string()?,
+                    );
+                }
+                self.store
+                    .set_run_active_auth_scopes(&request.run_id, &map)
+                    .await?;
+                map
+            } else {
+                serde_json::from_str(&run.active_auth_scopes_json).unwrap_or_default()
+            };
+        let next_gen = run.preview_generation.saturating_add(1);
         let catalog = library.catalog();
         let targets = self.store.list_targets(&request.run_id).await?;
         let min_rec = match request.accept_threshold {
@@ -57,7 +79,8 @@ impl EnrichmentEngine {
             AcceptThreshold::Medium => Recommendation::Medium,
         };
 
-        // 1. Score all candidates per work using live work context + dual-threshold gate.
+        // 1. Score all active-scope candidates per work from immutable `raw_confidence_bps`
+        //    so repeated `preview` runs are 100% idempotent and never leak cross-account data!
         let mut decoded_by_work: BTreeMap<String, Vec<DecodedCandidate>> = BTreeMap::new();
         let mut live_works: BTreeMap<String, Item> = BTreeMap::new();
         let mut live_body_texts: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -65,9 +88,15 @@ impl EnrichmentEngine {
 
         for target in &targets {
             let Ok(work) = catalog.get(target.work_item_id.clone()).await else {
+                self.store
+                    .clear_unapplied_decisions_for_work(&request.run_id, &target.work_item_id, next_gen)
+                    .await?;
                 continue;
             };
             if !work.summary.alive {
+                self.store
+                    .clear_unapplied_decisions_for_work(&request.run_id, &target.work_item_id, next_gen)
+                    .await?;
                 continue;
             }
             let body_text = catalog
@@ -97,20 +126,33 @@ impl EnrichmentEngine {
             };
             live_works.insert(target.work_item_id.clone(), work);
 
-            let rows = self
+            // P1-1: Filter candidates strictly to local observations + active `auth_scope`!
+            let rows: Vec<candidate::Model> = self
                 .store
                 .list_candidates_for_work(&request.run_id, &target.work_item_id)
-                .await?;
-            let mut scored_pairs: Vec<(Option<String>, DistanceScore)> = Vec::with_capacity(rows.len());
+                .await?
+                .into_iter()
+                .filter(|r| {
+                    candidate_matches_active_auth_scope(
+                        &r.source_kind,
+                        &r.source_id,
+                        &r.auth_scope,
+                        &active_auth_scopes,
+                    )
+                })
+                .collect();
+            let mut scored_pairs: Vec<(Option<String>, DistanceScore)> =
+                Vec::with_capacity(rows.len());
             let mut patches = Vec::with_capacity(rows.len());
             for row in &rows {
                 let patch: EnrichmentCandidatePatch =
                     serde_json::from_str(&row.patch_json).map_err(|_| Error::Schema)?;
+                // P1-8: Always score from immutable `raw_confidence_bps` (never `confidence_bps`)!
                 let score = score_candidate(
                     &ctx,
                     &CandidateScoringInput {
                         matched_key_kind: row.matched_key_kind.clone(),
-                        reported_confidence_bps: row.confidence_bps.clamp(0, 10_000) as u16,
+                        reported_confidence_bps: row.raw_confidence_bps.clamp(0, 10_000) as u16,
                         candidate_title: patch.title.clone(),
                         candidate_authors: patch
                             .authors
@@ -163,7 +205,8 @@ impl EnrichmentEngine {
             decoded_by_work.insert(target.work_item_id.clone(), decoded);
         }
 
-        // 2. Reverse-index collision detection using `(run_id, canonical_external_id)` index!
+        // 2. Reverse-index collision detection using `(run_id, canonical_external_id)` index
+        //    restricted strictly to active `auth_scope` candidates!
         let mut colliding_works: BTreeMap<String, Vec<String>> = BTreeMap::new(); // work_id -> colliding canonical IDs
         let mut conflicts: Vec<PreviewConflict> = Vec::new();
         for canon_id in &distinct_canonical_ids {
@@ -173,7 +216,15 @@ impl EnrichmentEngine {
                 .await?;
             let claiming_works: BTreeSet<String> = matches
                 .into_iter()
-                .filter(|c| Recommendation::parse(&c.recommendation) >= min_rec)
+                .filter(|c| {
+                    Recommendation::parse(&c.recommendation) >= min_rec
+                        && candidate_matches_active_auth_scope(
+                            &c.source_kind,
+                            &c.source_id,
+                            &c.auth_scope,
+                            &active_auth_scopes,
+                        )
+                })
                 .map(|c| c.work_item_id)
                 .collect();
             if claiming_works.len() >= 2 {
@@ -233,8 +284,10 @@ impl EnrichmentEngine {
                         .store
                         .upsert_decision(
                             &request.run_id,
+                            next_gen,
                             work_id,
                             "promote",
+                            "conflict",
                             "conflict_pending",
                             None,
                             None,
@@ -243,6 +296,11 @@ impl EnrichmentEngine {
                             "[]",
                             "auto",
                         )
+                        .await?;
+                    // P1-8: Clear all stale scalar/collection decisions from older generations
+                    // when a work enters reverse-index `conflict_pending`!
+                    self.store
+                        .clear_unapplied_decisions_for_work(&request.run_id, work_id, next_gen)
                         .await?;
                     all_decisions.push(decision_item_from_row(row));
                     continue;
@@ -254,6 +312,10 @@ impl EnrichmentEngine {
                 .filter(|c| c.score.recommendation >= min_rec)
                 .collect();
             if eligible.is_empty() {
+                // P1-8: Clear stale decisions from older generations when a work becomes ineligible.
+                self.store
+                    .clear_unapplied_decisions_for_work(&request.run_id, work_id, next_gen)
+                    .await?;
                 continue;
             }
 
@@ -282,6 +344,10 @@ impl EnrichmentEngine {
                 }
                 let mut field_cands: Vec<(&DecodedCandidate, Value)> = Vec::new();
                 for cand in &eligible {
+                    // P1-7: Never settle `body` automatically from a byte-trimmed/lossy candidate!
+                    if field_path == "body" && cand.row.lossy {
+                        continue;
+                    }
                     if let Some(val) = extract_scalar_value(&cand.patch, field_path) {
                         field_cands.push((cand, val));
                     }
@@ -293,12 +359,14 @@ impl EnrichmentEngine {
                 let outcome = self
                     .settle_scalar_field(
                         &request.run_id,
+                        next_gen,
                         work_id,
                         field_path,
                         &field_cands,
                         &base_val,
                         &locked,
                         &field_owners,
+                        &active_auth_scopes,
                     )
                     .await?;
                 if let Some(item) = outcome {
@@ -347,12 +415,14 @@ impl EnrichmentEngine {
                 let outcome = self
                     .settle_scalar_field(
                         &request.run_id,
+                        next_gen,
                         work_id,
                         &field_path,
                         &field_cands,
                         &base_val,
                         &locked,
                         &field_owners,
+                        &active_auth_scopes,
                     )
                     .await?;
                 if let Some(item) = outcome {
@@ -392,6 +462,7 @@ impl EnrichmentEngine {
                     let item = self
                         .settle_collection_field(
                             &request.run_id,
+                            next_gen,
                             work_id,
                             "aliases",
                             &alias_cands,
@@ -432,6 +503,7 @@ impl EnrichmentEngine {
                     let item = self
                         .settle_collection_field(
                             &request.run_id,
+                            next_gen,
                             work_id,
                             "tags",
                             &tag_cands,
@@ -476,6 +548,7 @@ impl EnrichmentEngine {
                     let item = self
                         .settle_collection_field(
                             &request.run_id,
+                            next_gen,
                             work_id,
                             "authors",
                             &author_cands,
@@ -498,6 +571,7 @@ impl EnrichmentEngine {
                     .evaluate_promotion_proposal(
                         library,
                         &request.run_id,
+                        next_gen,
                         work_id,
                         work,
                         &eligible,
@@ -522,6 +596,12 @@ impl EnrichmentEngine {
                 }
             }
 
+            // P1-8: Purge any stale unapplied decisions from prior preview generations
+            // for this work (e.g. fields dropped when switching to `pure_meta_only`).
+            self.store
+                .clear_unapplied_decisions_for_work(&request.run_id, work_id, next_gen)
+                .await?;
+
             if !work_lane_a_fields.is_empty() {
                 lane_a_pure_meta.push(PreviewLaneAItem {
                     work_item_id: work_id.clone(),
@@ -539,6 +619,10 @@ impl EnrichmentEngine {
                 .set_target_status(&request.run_id, work_id, "ready")
                 .await?;
         }
+
+        self.store
+            .set_run_preview_generation(&request.run_id, next_gen)
+            .await?;
 
         self.store
             .set_run_conflict_and_locked_counts(
@@ -583,13 +667,14 @@ impl EnrichmentEngine {
         &self,
         request: ResolveDecisionRequest,
     ) -> Result<PreviewDecisionItem> {
-        self.store.require_run(&request.run_id).await?;
+        let run = self.store.require_run(&request.run_id).await?;
+        let preview_gen = run.preview_generation.max(1);
         let existing = self
             .store
             .get_decision(&request.run_id, &request.work_item_id, &request.field_path)
             .await?;
 
-        let (chosen_id, chosen_digest, proposed_json, base_json, overruled_json) =
+        let (chosen_id, chosen_digest, auth_scope, proposed_json, base_json, overruled_json) =
             if let Some(cand_id) = request.candidate_id.as_deref() {
                 let cands = self
                     .store
@@ -627,6 +712,7 @@ impl EnrichmentEngine {
                 (
                     Some(found.candidate_id),
                     Some(found.candidate_digest),
+                    found.auth_scope,
                     proposed,
                     existing
                         .as_ref()
@@ -641,6 +727,7 @@ impl EnrichmentEngine {
                 (
                     prev.chosen_candidate_id,
                     prev.chosen_candidate_digest,
+                    prev.auth_scope,
                     prev.proposed_value_json,
                     prev.base_value_json,
                     prev.overruled_json,
@@ -654,12 +741,33 @@ impl EnrichmentEngine {
             ManualResolution::Reject => "manual_reject",
             ManualResolution::Skip => "manual_skip",
         };
+        if let Some(digest) = chosen_digest.as_deref() {
+            match request.resolution {
+                ManualResolution::Reject => {
+                    self.store
+                        .record_rejected_digest(
+                            &request.run_id,
+                            &request.work_item_id,
+                            &request.field_path,
+                            digest,
+                        )
+                        .await?;
+                }
+                ManualResolution::Apply | ManualResolution::Skip => {
+                    self.store
+                        .remove_rejected_digest(&request.work_item_id, &request.field_path, digest)
+                        .await?;
+                }
+            }
+        }
         let row = self
             .store
             .upsert_decision(
                 &request.run_id,
+                preview_gen,
                 &request.work_item_id,
                 &request.field_path,
+                &auth_scope,
                 action,
                 chosen_id.as_deref(),
                 chosen_digest.as_deref(),
@@ -676,18 +784,41 @@ impl EnrichmentEngine {
     async fn settle_scalar_field(
         &self,
         run_id: &str,
+        preview_generation: i64,
         work_id: &str,
         field_path: &str,
         candidates: &[(&DecodedCandidate, Value)],
         base_val: &Value,
         locked: &BTreeSet<String>,
         field_owners: &BTreeMap<String, super::entities::field_owner::Model>,
+        active_auth_scopes: &BTreeMap<String, String>,
     ) -> Result<Option<PreviewDecisionItem>> {
-        // Respect existing explicit manual decision in THIS run.
+        // Respect existing explicit manual decision in THIS run only if its auth_scope
+        // is still active (preventing cross-account reuse!).
         if let Some(existing) = self.store.get_decision(run_id, work_id, field_path).await?
             && existing.decided_by == "user"
+            && (existing.auth_scope == "local"
+                || existing.auth_scope == "conflict"
+                || active_auth_scopes.values().any(|s| s == &existing.auth_scope))
         {
-            return Ok(Some(decision_item_from_row(existing)));
+            let refreshed = self
+                .store
+                .upsert_decision(
+                    run_id,
+                    preview_generation,
+                    work_id,
+                    field_path,
+                    &existing.auth_scope,
+                    &existing.action,
+                    existing.chosen_candidate_id.as_deref(),
+                    existing.chosen_candidate_digest.as_deref(),
+                    &existing.proposed_value_json,
+                    &existing.base_value_json,
+                    &existing.overruled_json,
+                    "user",
+                )
+                .await?;
+            return Ok(Some(decision_item_from_row(refreshed)));
         }
 
         // Rank by (source_tier_rank DESC, field_priority DESC, field_confidence DESC,
@@ -735,6 +866,7 @@ impl EnrichmentEngine {
         let proposed_json = serde_json::to_string(winner_val).map_err(|_| Error::Schema)?;
         let base_json = serde_json::to_string(base_val).map_err(|_| Error::Schema)?;
         let overruled_json = serde_json::to_string(&overruled).map_err(|_| Error::Schema)?;
+        let winner_scope = winner.row.auth_scope.as_str();
 
         // 1. CRDT `trove:locked_fields` hard guard (user lock wins unconditionally!).
         if facts::is_field_locked(locked, field_path) {
@@ -742,8 +874,10 @@ impl EnrichmentEngine {
                 .store
                 .upsert_decision(
                     run_id,
+                    preview_generation,
                     work_id,
                     field_path,
+                    winner_scope,
                     "skip_locked",
                     Some(&winner.row.candidate_id),
                     Some(&winner.row.candidate_digest),
@@ -766,8 +900,10 @@ impl EnrichmentEngine {
                 .store
                 .upsert_decision(
                     run_id,
+                    preview_generation,
                     work_id,
                     field_path,
+                    winner_scope,
                     "manual_reject",
                     Some(&winner.row.candidate_id),
                     Some(&winner.row.candidate_digest),
@@ -797,8 +933,10 @@ impl EnrichmentEngine {
                     .store
                     .upsert_decision(
                         run_id,
+                        preview_generation,
                         work_id,
                         field_path,
+                        winner_scope,
                         "skip_owned",
                         Some(&winner.row.candidate_id),
                         Some(&winner.row.candidate_digest),
@@ -816,8 +954,10 @@ impl EnrichmentEngine {
             .store
             .upsert_decision(
                 run_id,
+                preview_generation,
                 work_id,
                 field_path,
+                winner_scope,
                 "auto_apply",
                 Some(&winner.row.candidate_id),
                 Some(&winner.row.candidate_digest),
@@ -834,6 +974,7 @@ impl EnrichmentEngine {
     async fn settle_collection_field(
         &self,
         run_id: &str,
+        preview_generation: i64,
         work_id: &str,
         field_path: &str,
         candidates: &[&DecodedCandidate],
@@ -841,12 +982,6 @@ impl EnrichmentEngine {
         base_val: &Value,
         locked: &BTreeSet<String>,
     ) -> Result<PreviewDecisionItem> {
-        if let Some(existing) = self.store.get_decision(run_id, work_id, field_path).await?
-            && existing.decided_by == "user"
-        {
-            return Ok(decision_item_from_row(existing));
-        }
-
         let primary = candidates
             .iter()
             .max_by(|a, b| {
@@ -856,13 +991,36 @@ impl EnrichmentEngine {
             })
             .copied()
             .expect("non-empty candidates");
+        if let Some(existing) = self.store.get_decision(run_id, work_id, field_path).await?
+            && existing.decided_by == "user"
+            && existing.auth_scope == primary.row.auth_scope
+        {
+            let refreshed = self
+                .store
+                .upsert_decision(
+                    run_id,
+                    preview_generation,
+                    work_id,
+                    field_path,
+                    &existing.auth_scope,
+                    &existing.action,
+                    existing.chosen_candidate_id.as_deref(),
+                    existing.chosen_candidate_digest.as_deref(),
+                    &existing.proposed_value_json,
+                    &existing.base_value_json,
+                    &existing.overruled_json,
+                    "user",
+                )
+                .await?;
+            return Ok(decision_item_from_row(refreshed));
+        }
+
         let proposed_json = serde_json::to_string(proposed_val).map_err(|_| Error::Schema)?;
         let base_json = serde_json::to_string(base_val).map_err(|_| Error::Schema)?;
-        let collection_digest = blake3::hash(
-            format!("{work_id}:{field_path}:{proposed_json}").as_bytes(),
-        )
-        .to_hex()
-        .to_string();
+        let collection_digest =
+            blake3::hash(format!("{work_id}:{field_path}:{proposed_json}").as_bytes())
+                .to_hex()
+                .to_string();
 
         let (action, decided_by) = if facts::is_field_locked(locked, field_path) {
             ("skip_locked", "auto")
@@ -880,8 +1038,10 @@ impl EnrichmentEngine {
             .store
             .upsert_decision(
                 run_id,
+                preview_generation,
                 work_id,
                 field_path,
+                &primary.row.auth_scope,
                 action,
                 Some(&primary.row.candidate_id),
                 Some(&collection_digest),
@@ -898,6 +1058,7 @@ impl EnrichmentEngine {
         &self,
         library: &Library,
         run_id: &str,
+        preview_generation: i64,
         work_id: &str,
         work: &Item,
         eligible: &[&DecodedCandidate],
@@ -905,8 +1066,27 @@ impl EnrichmentEngine {
         if let Some(existing) = self.store.get_decision(run_id, work_id, "promote").await?
             && existing.decided_by == "user"
         {
-            if let Ok(proposal) = serde_json::from_str::<PromotionProposal>(&existing.proposed_value_json) {
-                return Ok(Some((proposal, decision_item_from_row(existing))));
+            if let Ok(proposal) =
+                serde_json::from_str::<PromotionProposal>(&existing.proposed_value_json)
+            {
+                let refreshed = self
+                    .store
+                    .upsert_decision(
+                        run_id,
+                        preview_generation,
+                        work_id,
+                        "promote",
+                        &existing.auth_scope,
+                        &existing.action,
+                        existing.chosen_candidate_id.as_deref(),
+                        existing.chosen_candidate_digest.as_deref(),
+                        &existing.proposed_value_json,
+                        &existing.base_value_json,
+                        &existing.overruled_json,
+                        "user",
+                    )
+                    .await?;
+                return Ok(Some((proposal, decision_item_from_row(refreshed))));
             }
             return Ok(None);
         }
@@ -1013,8 +1193,10 @@ impl EnrichmentEngine {
             .store
             .upsert_decision(
                 run_id,
+                preview_generation,
                 work_id,
                 "promote",
+                &winner.row.auth_scope,
                 action,
                 Some(&winner.row.candidate_id),
                 Some(&winner.row.candidate_digest),

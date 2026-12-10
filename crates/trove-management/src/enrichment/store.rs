@@ -6,13 +6,15 @@
 //! and can be deleted or rebuilt independently at any time.
 
 use super::{
-    entities::{apply_intent, candidate, decision, fetch_cache, field_owner, run, target},
+    entities::{
+        apply_intent, candidate, decision, fetch_cache, field_owner, rejected_digest, run, target,
+    },
     schema::{self, ENRICHMENT_DB_FILENAME},
 };
 use crate::{Error, Result};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectOptions, Database, DatabaseConnection, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
     sea_query::OnConflict,
     sqlx::sqlite::{SqliteJournalMode, SqliteSynchronous},
 };
@@ -135,6 +137,7 @@ pub struct FetchCacheHit {
     pub status: MetadataLookupStatus,
     pub candidates: Vec<MetadataCandidate>,
     pub covered_fields: Vec<String>,
+    pub lossy: bool,
     pub fetched_at_ms: i64,
     pub expires_at_ms: i64,
     pub retry_after_ms: Option<i64>,
@@ -150,12 +153,22 @@ pub struct FetchCacheWrite {
     pub auth_scope: String,
     pub canonical_key: String,
     pub covered_fields: Vec<String>,
+    pub lossy: bool,
     pub status: MetadataLookupStatus,
     pub candidates: Vec<MetadataCandidate>,
     pub fetched_at_ms: i64,
     pub expires_at_ms: i64,
     pub retry_after_ms: Option<i64>,
     pub diagnostic: Option<String>,
+}
+
+/// Non-manual ownership entry written atomically inside `finalize_apply_intent_tx`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FieldOwnerWrite {
+    pub field_path: String,
+    pub owner: String,
+    pub source_tier: MetadataSourceTier,
+    pub confidence_bps: u16,
 }
 
 /// Stats increment delta applied atomically to `trove_enrich_run`.
@@ -275,6 +288,8 @@ impl EnrichmentStore {
             mode: Set(mode.to_owned()),
             route_policy_json: Set(route_policy_json.to_owned()),
             options_json: Set(options_json.to_owned()),
+            active_auth_scopes_json: Set("{}".to_owned()),
+            preview_generation: Set(0),
             cursor_json: Set(None),
             scanned_count: Set(0),
             fetched_count: Set(0),
@@ -363,6 +378,31 @@ impl EnrichmentStore {
         let mut active: run::ActiveModel = current.into();
         active.conflict_count = Set(conflict_count);
         active.skipped_locked_count = Set(skipped_locked_count);
+        active.updated_at_ms = Set(self.now_ms());
+        active.update(&self.connection).await.map_err(Error::from)
+    }
+
+    pub async fn set_run_active_auth_scopes(
+        &self,
+        run_id: &str,
+        active_scopes: &BTreeMap<String, String>,
+    ) -> Result<run::Model> {
+        let current = self.require_run(run_id).await?;
+        let json = serde_json::to_string(active_scopes).map_err(|_| Error::Schema)?;
+        let mut active: run::ActiveModel = current.into();
+        active.active_auth_scopes_json = Set(json);
+        active.updated_at_ms = Set(self.now_ms());
+        active.update(&self.connection).await.map_err(Error::from)
+    }
+
+    pub async fn set_run_preview_generation(
+        &self,
+        run_id: &str,
+        preview_generation: i64,
+    ) -> Result<run::Model> {
+        let current = self.require_run(run_id).await?;
+        let mut active: run::ActiveModel = current.into();
+        active.preview_generation = Set(preview_generation);
         active.updated_at_ms = Set(self.now_ms());
         active.update(&self.connection).await.map_err(Error::from)
     }
@@ -514,6 +554,7 @@ impl EnrichmentStore {
             status,
             candidates,
             covered_fields,
+            lossy: row.lossy,
             fetched_at_ms: row.fetched_at_ms,
             expires_at_ms: row.expires_at_ms,
             retry_after_ms: row.retry_after_ms,
@@ -540,6 +581,7 @@ impl EnrichmentStore {
             auth_scope: Set(write.auth_scope),
             canonical_key: Set(write.canonical_key),
             covered_fields_json: Set(covered_fields_json),
+            lossy: Set(write.lossy),
             status: Set(lookup_status_str(write.status).to_owned()),
             payload_json: Set(payload_json),
             fetched_at_ms: Set(write.fetched_at_ms),
@@ -552,6 +594,7 @@ impl EnrichmentStore {
                 OnConflict::column(fetch_cache::Column::CacheKey)
                     .update_columns([
                         fetch_cache::Column::CoveredFieldsJson,
+                        fetch_cache::Column::Lossy,
                         fetch_cache::Column::Status,
                         fetch_cache::Column::PayloadJson,
                         fetch_cache::Column::FetchedAtMs,
@@ -578,20 +621,24 @@ impl EnrichmentStore {
         work_item_id: &str,
         source_kind: &str,
         source_id: &str,
+        auth_scope: &str,
         source_tier: MetadataSourceTier,
         matched_key_kind: &str,
         canonical_external_id: Option<&str>,
+        raw_confidence_bps: u16,
         distance_bps: u16,
         confidence_bps: u16,
+        lossy: bool,
         recommendation: &str,
         penalty_breakdown_json: &str,
         patch_json: &str,
         candidate_digest: &str,
     ) -> Result<candidate::Model> {
-        // Deduplicate identical (run_id, work_item_id, candidate_digest) cleanly.
+        // Deduplicate identical `(run_id, work_item_id, auth_scope, candidate_digest)` cleanly.
         if let Some(existing) = candidate::Entity::find()
             .filter(candidate::Column::RunId.eq(run_id))
             .filter(candidate::Column::WorkItemId.eq(work_item_id))
+            .filter(candidate::Column::AuthScope.eq(auth_scope))
             .filter(candidate::Column::CandidateDigest.eq(candidate_digest))
             .one(&self.connection)
             .await?
@@ -605,11 +652,14 @@ impl EnrichmentStore {
             work_item_id: Set(work_item_id.to_owned()),
             source_kind: Set(source_kind.to_owned()),
             source_id: Set(source_id.to_owned()),
+            auth_scope: Set(auth_scope.to_owned()),
             source_tier: Set(source_tier_str(source_tier).to_owned()),
             matched_key_kind: Set(matched_key_kind.to_owned()),
             canonical_external_id: Set(canonical_external_id.map(str::to_owned)),
+            raw_confidence_bps: Set(i32::from(raw_confidence_bps)),
             distance_bps: Set(i32::from(distance_bps)),
             confidence_bps: Set(i32::from(confidence_bps)),
+            lossy: Set(lossy),
             recommendation: Set(recommendation.to_owned()),
             penalty_breakdown_json: Set(penalty_breakdown_json.to_owned()),
             patch_json: Set(patch_json.to_owned()),
@@ -692,8 +742,10 @@ impl EnrichmentStore {
     pub async fn upsert_decision(
         &self,
         run_id: &str,
+        preview_generation: i64,
         work_item_id: &str,
         field_path: &str,
+        auth_scope: &str,
         action: &str,
         chosen_candidate_id: Option<&str>,
         chosen_candidate_digest: Option<&str>,
@@ -711,6 +763,8 @@ impl EnrichmentStore {
             .await?
         {
             let mut active: decision::ActiveModel = existing.into();
+            active.preview_generation = Set(preview_generation);
+            active.auth_scope = Set(auth_scope.to_owned());
             active.action = Set(action.to_owned());
             active.chosen_candidate_id = Set(chosen_candidate_id.map(str::to_owned));
             active.chosen_candidate_digest = Set(chosen_candidate_digest.map(str::to_owned));
@@ -724,8 +778,10 @@ impl EnrichmentStore {
         let active = decision::ActiveModel {
             decision_id: Set(uuid::Uuid::now_v7().to_string()),
             run_id: Set(run_id.to_owned()),
+            preview_generation: Set(preview_generation),
             work_item_id: Set(work_item_id.to_owned()),
             field_path: Set(field_path.to_owned()),
+            auth_scope: Set(auth_scope.to_owned()),
             action: Set(action.to_owned()),
             chosen_candidate_id: Set(chosen_candidate_id.map(str::to_owned)),
             chosen_candidate_digest: Set(chosen_candidate_digest.map(str::to_owned)),
@@ -739,9 +795,43 @@ impl EnrichmentStore {
         active.insert(&self.connection).await.map_err(Error::from)
     }
 
+    /// Clear all unapplied active decisions for `(run_id, work_item_id)` belonging to
+    /// older preview generations (manual reject history lives permanently in
+    /// `trove_enrich_rejected_digest` and is never lost!).
+    pub async fn clear_unapplied_decisions_for_work(
+        &self,
+        run_id: &str,
+        work_item_id: &str,
+        before_generation: i64,
+    ) -> Result<()> {
+        decision::Entity::delete_many()
+            .filter(decision::Column::RunId.eq(run_id))
+            .filter(decision::Column::WorkItemId.eq(work_item_id))
+            .filter(decision::Column::AppliedRunId.is_null())
+            .filter(decision::Column::PreviewGeneration.lt(before_generation))
+            .exec(&self.connection)
+            .await?;
+        Ok(())
+    }
+
     pub async fn list_decisions(&self, run_id: &str) -> Result<Vec<decision::Model>> {
         decision::Entity::find()
             .filter(decision::Column::RunId.eq(run_id))
+            .order_by_asc(decision::Column::WorkItemId)
+            .order_by_asc(decision::Column::FieldPath)
+            .all(&self.connection)
+            .await
+            .map_err(Error::from)
+    }
+
+    pub async fn list_decisions_for_generation(
+        &self,
+        run_id: &str,
+        preview_generation: i64,
+    ) -> Result<Vec<decision::Model>> {
+        decision::Entity::find()
+            .filter(decision::Column::RunId.eq(run_id))
+            .filter(decision::Column::PreviewGeneration.eq(preview_generation))
             .order_by_asc(decision::Column::WorkItemId)
             .order_by_asc(decision::Column::FieldPath)
             .all(&self.connection)
@@ -764,6 +854,56 @@ impl EnrichmentStore {
             .map_err(Error::from)
     }
 
+    /// Record a permanent manual rejection for `(work_item_id, field_path, candidate_digest)`
+    /// in `trove_enrich_rejected_digest` so future previews/runs never re-prompt identical evidence.
+    pub async fn record_rejected_digest(
+        &self,
+        run_id: &str,
+        work_item_id: &str,
+        field_path: &str,
+        candidate_digest: &str,
+    ) -> Result<()> {
+        let model = rejected_digest::ActiveModel {
+            work_item_id: Set(work_item_id.to_owned()),
+            field_path: Set(field_path.to_owned()),
+            candidate_digest: Set(candidate_digest.to_owned()),
+            run_id: Set(run_id.to_owned()),
+            rejected_at_ms: Set(self.now_ms()),
+        };
+        rejected_digest::Entity::insert(model)
+            .on_conflict(
+                OnConflict::columns([
+                    rejected_digest::Column::WorkItemId,
+                    rejected_digest::Column::FieldPath,
+                    rejected_digest::Column::CandidateDigest,
+                ])
+                .update_columns([
+                    rejected_digest::Column::RunId,
+                    rejected_digest::Column::RejectedAtMs,
+                ])
+                .to_owned(),
+            )
+            .exec(&self.connection)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn remove_rejected_digest(
+        &self,
+        work_item_id: &str,
+        field_path: &str,
+        candidate_digest: &str,
+    ) -> Result<()> {
+        rejected_digest::Entity::delete_by_id((
+            work_item_id.to_owned(),
+            field_path.to_owned(),
+            candidate_digest.to_owned(),
+        ))
+        .exec(&self.connection)
+        .await?;
+        Ok(())
+    }
+
     /// Returns `true` if the user previously manually rejected the exact
     /// `(work_item_id, field_path, candidate_digest)` in any run.
     pub async fn is_manually_rejected(
@@ -772,13 +912,13 @@ impl EnrichmentStore {
         field_path: &str,
         candidate_digest: &str,
     ) -> Result<bool> {
-        let found = decision::Entity::find()
-            .filter(decision::Column::WorkItemId.eq(work_item_id))
-            .filter(decision::Column::FieldPath.eq(field_path))
-            .filter(decision::Column::ChosenCandidateDigest.eq(candidate_digest))
-            .filter(decision::Column::Action.eq("manual_reject"))
-            .one(&self.connection)
-            .await?;
+        let found = rejected_digest::Entity::find_by_id((
+            work_item_id.to_owned(),
+            field_path.to_owned(),
+            candidate_digest.to_owned(),
+        ))
+        .one(&self.connection)
+        .await?;
         Ok(found.is_some())
     }
 
@@ -863,9 +1003,12 @@ impl EnrichmentStore {
         &self,
         run_id: &str,
         work_item_id: &str,
+        intent_kind: &str,
         command_id: &str,
         expected_graph_version_json: &str,
         expected_body_version_json: &str,
+        decision_metas_json: &str,
+        plan_json: Option<&str>,
         body_payload_blake3: Option<&str>,
         body_text: Option<&str>,
     ) -> Result<apply_intent::Model> {
@@ -874,9 +1017,12 @@ impl EnrichmentStore {
             intent_id: Set(uuid::Uuid::now_v7().to_string()),
             run_id: Set(run_id.to_owned()),
             work_item_id: Set(work_item_id.to_owned()),
+            intent_kind: Set(intent_kind.to_owned()),
             command_id: Set(command_id.to_owned()),
             expected_graph_version_json: Set(expected_graph_version_json.to_owned()),
             expected_body_version_json: Set(expected_body_version_json.to_owned()),
+            decision_metas_json: Set(decision_metas_json.to_owned()),
+            plan_json: Set(plan_json.map(str::to_owned)),
             body_payload_blake3: Set(body_payload_blake3.map(str::to_owned)),
             body_text: Set(body_text.map(str::to_owned)),
             target_body_item_id: Set(None),
@@ -886,6 +1032,188 @@ impl EnrichmentStore {
             updated_at_ms: Set(now),
         };
         active.insert(&self.connection).await.map_err(Error::from)
+    }
+
+    /// Atomically finalize an apply intent in ONE SQLite transaction:
+    /// updates `apply_intent.phase` + `target_body_item_id`, marks the work's decision
+    /// rows applied, upserts `trove_enrich_field_owner` ONLY for actually landed non-locked
+    /// fields on `owner_work_id`, and updates `trove_enrich_target.status`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finalize_apply_intent_tx(
+        &self,
+        intent_id: &str,
+        phase: &str,
+        target_body_item_id: Option<Option<String>>,
+        run_id: &str,
+        decision_work_id: &str,
+        applied_decision_paths: &[String],
+        owner_work_id: &str,
+        owner_writes: &[FieldOwnerWrite],
+        target_status: Option<&str>,
+    ) -> Result<()> {
+        let now = self.now_ms();
+        let tx = self.connection.begin().await?;
+        let res: Result<()> = async {
+            let current = apply_intent::Entity::find_by_id(intent_id.to_owned())
+                .one(&tx)
+                .await?
+                .ok_or(Error::NotFound)?;
+            let mut active: apply_intent::ActiveModel = current.into();
+            active.phase = Set(phase.to_owned());
+            if let Some(body_id) = target_body_item_id {
+                active.target_body_item_id = Set(body_id);
+            }
+            active.last_error = Set(None);
+            active.updated_at_ms = Set(now);
+            active.update(&tx).await?;
+
+            for path in applied_decision_paths {
+                if let Some(row) = decision::Entity::find()
+                    .filter(decision::Column::RunId.eq(run_id))
+                    .filter(decision::Column::WorkItemId.eq(decision_work_id))
+                    .filter(decision::Column::FieldPath.eq(path))
+                    .one(&tx)
+                    .await?
+                {
+                    let mut dec_active: decision::ActiveModel = row.into();
+                    dec_active.applied_run_id = Set(Some(run_id.to_owned()));
+                    dec_active.updated_at_ms = Set(now);
+                    dec_active.update(&tx).await?;
+                }
+            }
+
+            for write in owner_writes {
+                let model = field_owner::ActiveModel {
+                    work_item_id: Set(owner_work_id.to_owned()),
+                    field_path: Set(write.field_path.clone()),
+                    owner: Set(write.owner.clone()),
+                    source_tier: Set(source_tier_str(write.source_tier).to_owned()),
+                    confidence_bps: Set(i32::from(write.confidence_bps)),
+                    updated_at_ms: Set(now),
+                };
+                field_owner::Entity::insert(model)
+                    .on_conflict(
+                        OnConflict::columns([
+                            field_owner::Column::WorkItemId,
+                            field_owner::Column::FieldPath,
+                        ])
+                        .update_columns([
+                            field_owner::Column::Owner,
+                            field_owner::Column::SourceTier,
+                            field_owner::Column::ConfidenceBps,
+                            field_owner::Column::UpdatedAtMs,
+                        ])
+                        .to_owned(),
+                    )
+                    .exec(&tx)
+                    .await?;
+            }
+
+            if let Some(status) = target_status
+                && let Some(target_row) = target::Entity::find()
+                    .filter(target::Column::RunId.eq(run_id))
+                    .filter(target::Column::WorkItemId.eq(decision_work_id))
+                    .one(&tx)
+                    .await?
+            {
+                let mut t_active: target::ActiveModel = target_row.into();
+                t_active.status = Set(status.to_owned());
+                t_active.updated_at_ms = Set(now);
+                t_active.update(&tx).await?;
+            }
+            Ok(())
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Atomically commit non-intent decision markers, landed ownership writes, and
+    /// target status in ONE SQLite transaction (used by Lane B fields & promotions).
+    pub async fn record_landed_decisions_tx(
+        &self,
+        run_id: &str,
+        decision_work_id: &str,
+        applied_decision_paths: &[String],
+        owner_work_id: &str,
+        owner_writes: &[FieldOwnerWrite],
+        target_status: &str,
+    ) -> Result<()> {
+        let now = self.now_ms();
+        let tx = self.connection.begin().await?;
+        let res: Result<()> = async {
+            for path in applied_decision_paths {
+                if let Some(row) = decision::Entity::find()
+                    .filter(decision::Column::RunId.eq(run_id))
+                    .filter(decision::Column::WorkItemId.eq(decision_work_id))
+                    .filter(decision::Column::FieldPath.eq(path))
+                    .one(&tx)
+                    .await?
+                {
+                    let mut dec_active: decision::ActiveModel = row.into();
+                    dec_active.applied_run_id = Set(Some(run_id.to_owned()));
+                    dec_active.updated_at_ms = Set(now);
+                    dec_active.update(&tx).await?;
+                }
+            }
+            for write in owner_writes {
+                let model = field_owner::ActiveModel {
+                    work_item_id: Set(owner_work_id.to_owned()),
+                    field_path: Set(write.field_path.clone()),
+                    owner: Set(write.owner.clone()),
+                    source_tier: Set(source_tier_str(write.source_tier).to_owned()),
+                    confidence_bps: Set(i32::from(write.confidence_bps)),
+                    updated_at_ms: Set(now),
+                };
+                field_owner::Entity::insert(model)
+                    .on_conflict(
+                        OnConflict::columns([
+                            field_owner::Column::WorkItemId,
+                            field_owner::Column::FieldPath,
+                        ])
+                        .update_columns([
+                            field_owner::Column::Owner,
+                            field_owner::Column::SourceTier,
+                            field_owner::Column::ConfidenceBps,
+                            field_owner::Column::UpdatedAtMs,
+                        ])
+                        .to_owned(),
+                    )
+                    .exec(&tx)
+                    .await?;
+            }
+            if let Some(target_row) = target::Entity::find()
+                .filter(target::Column::RunId.eq(run_id))
+                .filter(target::Column::WorkItemId.eq(decision_work_id))
+                .one(&tx)
+                .await?
+            {
+                let mut t_active: target::ActiveModel = target_row.into();
+                t_active.status = Set(target_status.to_owned());
+                t_active.updated_at_ms = Set(now);
+                t_active.update(&tx).await?;
+            }
+            Ok(())
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
     }
 
     pub async fn update_apply_intent_phase(

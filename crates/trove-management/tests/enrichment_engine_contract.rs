@@ -11,8 +11,8 @@ use trove_core::library::{
     ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemProperties, ItemQuery,
     ItemQueryScope, ItemReadVersion, ItemRef, Library,
     catalog::{
-        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, ExternalId, FILE_TYPE, LOCATED_AT_RELATION, Record,
-        SOURCE_LOCATION_TYPE, WORK_ARTIFACT_RELATION, WORK_TYPE,
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, ChangeSummaryBudgetLimits, ExternalId, FILE_TYPE,
+        LOCATED_AT_RELATION, Record, SOURCE_LOCATION_TYPE, WORK_ARTIFACT_RELATION, WORK_TYPE,
         facts::{
             self, IS_PREFERRED, MEDIA_KIND, MEDIA_MIME, MEDIA_ROLE, SOURCE_PARENT_DIR,
             SOURCE_PROVIDER, SOURCE_REL_PATH, VARIANT_KEY,
@@ -29,20 +29,24 @@ use trove_core::library::{
     },
 };
 use trove_integration_protocol::{
+    CapabilitySpec, DEFAULT_METADATA_RESPONSE_BYTES, Descriptor, ExecutionBinding, Format,
     MIN_METADATA_RESPONSE_BYTES, MetadataCandidate, MetadataEntityKind, MetadataLookupAuthMode,
-    MetadataLookupKey, MetadataLookupKeyKind, MetadataLookupStatus, MetadataProvenance,
-    MetadataSourceTier, NormalizedMetadataAuthor, NormalizedMetadataPatch, NormalizedMetadataTag,
+    MetadataLookupEntry, MetadataLookupKey, MetadataLookupKeyKind, MetadataLookupRequest,
+    MetadataLookupResponse, MetadataLookupStatus, MetadataProvenance, MetadataSourceTier,
+    NormalizedMetadataAuthor, NormalizedMetadataPatch, NormalizedMetadataTag, ProviderIdentity,
+    VERSION as INTEGRATION_VERSION,
 };
 use trove_management::{
     Error, LocalPublicMetadataInput, MAX_LOCAL_COMPANION_BYTES, Management, ManagementStore,
-    WorkPromotionOutcome, WorkPromotionRequest,
+    WorkPromotionCrashPoint, WorkPromotionOutcome, WorkPromotionRequest,
     api::*,
     enrichment::{
-        AcceptThreshold, ApplyRequest, ApplyWorkOutcome, AuthScopeKey, ENRICHMENT_DB_FILENAME,
-        ENRICHMENT_SCHEMA_VERSION, EnrichmentEngine, EnrichmentStore, FetchRequest,
-        FieldRoutingPolicy, FixtureLookupEntry, FixtureMetadataLookup, ManualResolution,
-        MetadataLookupProviderInfo, PreviewConflict, PreviewRequest, ResolveDecisionRequest,
-        ScanRequest,
+        AcceptThreshold, ApplyRequest, ApplyWorkOutcome, AuthScopeKey, DerivedLookupKey,
+        ENRICHMENT_DB_FILENAME, ENRICHMENT_SCHEMA_VERSION, EnrichmentEngine, EnrichmentStore,
+        FetchRequest, FieldRoutingPolicy, FixtureLookupEntry, FixtureMetadataLookup,
+        ManualResolution, MetadataLookupBackend, MetadataLookupInvocation,
+        MetadataLookupProviderInfo, MetadataLookupResult, PluginMetadataLookup, PreviewConflict,
+        PreviewRequest, ResolveDecisionRequest, ScanRequest,
     },
     parse_local_public_metadata,
     recently_deleted::TrashScope,
@@ -51,7 +55,12 @@ use trove_management::{
 use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
 use weft_host_logging::Logging;
 use weft_ingest::{Config, IngestRuntime};
-use weft_plugin_host::Host;
+use weft_plugin_host::{Endpoint, Host, Registration};
+use weft_plugin_sdk::{
+    ActionRequest, ActionResponse, Call, ConnectError, DiscoverRequest, DiscoveryStream, Manifest,
+    PROTOCOL_VERSION, Plugin, PluginStream, ReadRequest, Server as PluginServer,
+};
+use weft_route::{RouteRuntime, RouteSelection};
 use weft_storage::Store;
 
 const WORKSPACE: &str = "synthetic.enrichment-contract";
@@ -620,6 +629,7 @@ async fn management_store_v19_remains_untouched_alongside_independent_enrichment
             "trove_enrich_fetch_cache",
             "trove_enrich_field_owner",
             "trove_enrich_metadata",
+            "trove_enrich_rejected_digest",
             "trove_enrich_run",
             "trove_enrich_target",
         ]
@@ -1116,6 +1126,7 @@ async fn full_pipeline_sidecar_zip_continuation_and_fetch_cache_isolation() {
                 run_id: scan.run_id.clone(),
                 accept_threshold: AcceptThreshold::Strong,
                 pure_meta_only: false,
+                ..Default::default()
             },
         )
         .await
@@ -1310,6 +1321,7 @@ async fn lane_a_pure_meta_slow_batch_preserves_bounded_summary_and_unchanged_vie
                 run_id: scan.run_id.clone(),
                 accept_threshold: AcceptThreshold::Strong,
                 pure_meta_only: true,
+                ..Default::default()
             },
         )
         .await
@@ -1909,6 +1921,7 @@ async fn reverse_index_collision_marks_both_works_conflict_and_manual_reject_rem
                 run_id: scan.run_id.clone(),
                 accept_threshold: AcceptThreshold::Strong,
                 pure_meta_only: false,
+                ..Default::default()
             },
         )
         .await
@@ -2009,6 +2022,7 @@ async fn reverse_index_collision_marks_both_works_conflict_and_manual_reject_rem
                 run_id: scan_r1.run_id.clone(),
                 accept_threshold: AcceptThreshold::Strong,
                 pure_meta_only: true,
+                ..Default::default()
             },
         )
         .await
@@ -2050,6 +2064,7 @@ async fn reverse_index_collision_marks_both_works_conflict_and_manual_reject_rem
                 run_id: scan_r2.run_id.clone(),
                 accept_threshold: AcceptThreshold::Strong,
                 pure_meta_only: true,
+                ..Default::default()
             },
         )
         .await
@@ -2168,6 +2183,7 @@ async fn crdt_locked_fields_respected_by_both_enrichment_apply_and_live_publicat
                 run_id: scan.run_id.clone(),
                 accept_threshold: AcceptThreshold::Strong,
                 pure_meta_only: false,
+                ..Default::default()
             },
         )
         .await
@@ -2356,6 +2372,7 @@ async fn simulated_crash_after_graph_committed_resumes_work_body_write_idempoten
                 run_id: scan.run_id.clone(),
                 accept_threshold: AcceptThreshold::Strong,
                 pure_meta_only: true,
+                ..Default::default()
             },
         )
         .await
@@ -2462,6 +2479,2793 @@ async fn simulated_crash_after_graph_committed_resumes_work_body_write_idempoten
             .unwrap()
             .as_deref(),
         Some(expected_body.as_str())
+    );
+
+    harness.close().await;
+}
+
+
+// =============================================================================
+// P1-1: Account/library isolation across scan -> fetch -> preview
+// =============================================================================
+#[tokio::test]
+async fn p1_1_account_and_library_isolation_across_scan_fetch_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = TestHarness::open(dir.path()).await;
+    let library = harness.library();
+
+    // Seed an account-scoped canonical work (`trove.provider-a:acct-a` / `work:priv-1`).
+    let file_priv = harness
+        .import_bytes(dir.path(), "priv.mp4", "video/mp4", b"private-work-bytes")
+        .await;
+    let file_id = library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "f".into(),
+                kind: ItemContentKind::File,
+                types: vec![FILE_TYPE.into()],
+                title: "priv.mp4".into(),
+                properties: ItemProperties::new(),
+                file: Some(file_priv.clone()),
+            }],
+        )
+        .await
+        .unwrap()
+        .created_items["f"]
+        .clone();
+    let priv_meta_json = serde_json::to_vec(&json!({
+        "work": {
+            "external_id": { "namespace": PROVIDER_A, "value": "work:priv-1" },
+            "title": "Private Scoped Work"
+        },
+        "media": {
+            "external_id": { "namespace": PROVIDER_A, "value": "media:priv-1" },
+            "kind": "video",
+            "role": "primary",
+            "name": "priv.mp4",
+            "mime": "video/mp4"
+        }
+    }))
+    .unwrap();
+    let priv_meta = PublicationMetadata::parse(&priv_meta_json).unwrap();
+    library
+        .catalog()
+        .project_metadata(
+            PROVIDER_A,
+            PublishedFile {
+                item_id: &file_id,
+                file: Some(&file_priv),
+                account_scope: Some("acct-a"),
+                ..Default::default()
+            },
+            &priv_meta,
+        )
+        .await
+        .unwrap();
+    let priv_work_id = library.catalog().works_for_file(&file_id).await.unwrap()[0]
+        .summary
+        .id
+        .clone();
+
+    // Also seed a shared canonical work to test candidate auth_scope isolation in `preview`.
+    let file_shared = harness
+        .import_bytes(dir.path(), "shared.mp4", "video/mp4", b"shared-work-bytes")
+        .await;
+    let (shared_work_id, _, _) = seed_canonical_work(
+        &library,
+        PROVIDER_A,
+        "work:shared-1",
+        "media:shared-1",
+        "Shared Work",
+        "Author S",
+        "2026-05-01T00:00:00Z",
+        &file_shared,
+        "shared.mp4",
+        None,
+    )
+    .await;
+
+    let scope_a = AuthScopeKey::Account {
+        library_id: WORKSPACE.into(),
+        account_id: "acct-a".into(),
+        credential_revision: 1,
+    };
+    let scope_b = AuthScopeKey::Account {
+        library_id: WORKSPACE.into(),
+        account_id: "acct-b".into(),
+        credential_revision: 1,
+    };
+    let scope_wrong_lib = AuthScopeKey::Account {
+        library_id: "other.library".into(),
+        account_id: "acct-a".into(),
+        credential_revision: 1,
+    };
+
+    let fixture = Arc::new(FixtureMetadataLookup::new());
+    fixture.register_provider(provider_a_info(MetadataLookupAuthMode::OptionalAccount, 20));
+    fixture
+        .insert_response(
+            PROVIDER_A,
+            Some(scope_a.clone()),
+            &MetadataLookupKey::CanonicalExternalId {
+                provider: PROVIDER_A.into(),
+                key: "work:priv-1".into(),
+            },
+            FixtureLookupEntry {
+                status: MetadataLookupStatus::Verified,
+                candidates: vec![sample_candidate(
+                    PROVIDER_A,
+                    "work:priv-1",
+                    MetadataLookupKeyKind::CanonicalExternalId,
+                    MetadataSourceTier::Official,
+                    9_600,
+                    NormalizedMetadataPatch {
+                        summary: Some("Private Account A Summary".into()),
+                        ..Default::default()
+                    },
+                )],
+                retry_after_ms: None,
+                auth_required: false,
+                diagnostic: None,
+            },
+        )
+        .unwrap();
+    fixture
+        .insert_response(
+            PROVIDER_A,
+            Some(scope_a.clone()),
+            &MetadataLookupKey::CanonicalExternalId {
+                provider: PROVIDER_A.into(),
+                key: "work:shared-1".into(),
+            },
+            FixtureLookupEntry {
+                status: MetadataLookupStatus::Verified,
+                candidates: vec![sample_candidate(
+                    PROVIDER_A,
+                    "work:shared-1",
+                    MetadataLookupKeyKind::CanonicalExternalId,
+                    MetadataSourceTier::Official,
+                    9_600,
+                    NormalizedMetadataPatch {
+                        summary: Some("Account A Only Summary".into()),
+                        ..Default::default()
+                    },
+                )],
+                retry_after_ms: None,
+                auth_required: false,
+                diagnostic: None,
+            },
+        )
+        .unwrap();
+    fixture
+        .insert_response(
+            PROVIDER_A,
+            Some(scope_b.clone()),
+            &MetadataLookupKey::CanonicalExternalId {
+                provider: PROVIDER_A.into(),
+                key: "work:shared-1".into(),
+            },
+            FixtureLookupEntry {
+                status: MetadataLookupStatus::Verified,
+                candidates: vec![sample_candidate(
+                    PROVIDER_A,
+                    "work:shared-1",
+                    MetadataLookupKeyKind::CanonicalExternalId,
+                    MetadataSourceTier::Official,
+                    9_500,
+                    NormalizedMetadataPatch {
+                        summary: Some("Account B Summary".into()),
+                        ..Default::default()
+                    },
+                )],
+                retry_after_ms: None,
+                auth_required: false,
+                diagnostic: None,
+            },
+        )
+        .unwrap();
+
+    let engine = EnrichmentEngine::new(harness.enrichment_store.clone())
+        .with_lookup_backend(fixture.clone());
+    let scan = engine
+        .scan(
+            &library,
+            ScanRequest {
+                work_ids: vec![priv_work_id.clone(), shared_work_id.clone()],
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. Scan MUST preserve `required_account_scope = Some("acct-a")` on derived keys!
+    let target_priv = harness
+        .enrichment_store
+        .get_target(&scan.run_id, &priv_work_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let derived: Vec<DerivedLookupKey> =
+        serde_json::from_str(&target_priv.derived_keys_json).unwrap();
+    assert!(
+        derived
+            .iter()
+            .all(|dk| dk.required_account_scope.as_deref() == Some("acct-a")),
+        "account-scoped work keys must retain required_account_scope: {derived:?}"
+    );
+
+    // 2. Cross-library `AuthScopeKey::Account.library_id != run.library_id` MUST fail closed!
+    let bad_lib = engine
+        .fetch(FetchRequest {
+            run_id: scan.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            auth_scopes: BTreeMap::from([(PROVIDER_A.into(), scope_wrong_lib)]),
+            ..Default::default()
+        })
+        .await;
+    assert!(matches!(bad_lib, Err(Error::Invalid(_))));
+
+    // 3. Anonymous fetch MUST NOT query `work:priv-1` at all!
+    fixture.clear_recorded_calls();
+    engine
+        .fetch(FetchRequest {
+            run_id: scan.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for call in fixture.recorded_calls() {
+        assert!(
+            !call.lookup_keys.iter().any(|k| k.contains("work:priv-1")),
+            "anonymous fetch leaked account-scoped work key: {call:?}"
+        );
+    }
+
+    // 4. Fetch under Account A stages Account A candidates on BOTH works; then fetch under
+    //    Account B stages Account B on `shared_work_id` (and still never queries `work:priv-1`).
+    engine
+        .fetch(FetchRequest {
+            run_id: scan.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            auth_scopes: BTreeMap::from([(PROVIDER_A.into(), scope_a.clone())]),
+            short_circuit_settled_scalars: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    fixture.clear_recorded_calls();
+    engine
+        .fetch(FetchRequest {
+            run_id: scan.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            auth_scopes: BTreeMap::from([(PROVIDER_A.into(), scope_b.clone())]),
+            short_circuit_settled_scalars: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for call in fixture.recorded_calls() {
+        assert!(!call.lookup_keys.iter().any(|k| k.contains("work:priv-1")));
+    }
+
+    // 5. Preview (active scope is now Account B!) MUST NEVER reuse Account A's staged
+    //    candidates on EITHER `priv_work_id` or `shared_work_id`!
+    let preview_b = engine
+        .preview(
+            &library,
+            PreviewRequest {
+                run_id: scan.run_id.clone(),
+                accept_threshold: AcceptThreshold::Strong,
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !preview_b
+            .decisions
+            .iter()
+            .any(|d| d.work_item_id == priv_work_id),
+        "Account A's candidate leaked into Account B preview for priv_work_id!"
+    );
+    let shared_dec = preview_b
+        .decisions
+        .iter()
+        .find(|d| d.work_item_id == shared_work_id && d.field_path == "summary")
+        .expect("expected Account B summary decision");
+    assert_eq!(shared_dec.proposed_value_json, "\"Account B Summary\"");
+
+    // Switching preview explicitly to Anonymous MUST NOT see Account A or Account B!
+    let preview_anon = engine
+        .preview(
+            &library,
+            PreviewRequest {
+                run_id: scan.run_id.clone(),
+                accept_threshold: AcceptThreshold::Strong,
+                pure_meta_only: true,
+                active_auth_scopes: Some(BTreeMap::from([(
+                    PROVIDER_A.into(),
+                    AuthScopeKey::Anonymous,
+                )])),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        preview_anon.decisions.is_empty(),
+        "anonymous preview leaked account-scoped staged candidates: {:?}",
+        preview_anon.decisions
+    );
+
+    harness.close().await;
+}
+
+// =============================================================================
+// P1-2 (+ P1-6 cancel): Live authenticated `PluginMetadataLookup` over real
+// `PluginServer` + `RouteRuntime` + `ManagementStore` credentials + `ExecutionBinding::Account`!
+// =============================================================================
+type SeenBindings = Arc<std::sync::Mutex<Vec<(Option<String>, u64)>>>;
+
+struct LiveAuthLookupPlugin {
+    plugin_id: String,
+    artifact: String,
+    seen_bindings: SeenBindings,
+}
+
+impl Plugin for LiveAuthLookupPlugin {
+    fn manifest(&self) -> Manifest {
+        Manifest {
+            protocol_version: PROTOCOL_VERSION,
+            plugin_id: self.plugin_id.clone(),
+            artifact: self.artifact.clone(),
+            capabilities: vec!["discover".into(), "read".into(), "action".into()],
+            ..Default::default()
+        }
+    }
+
+    async fn discover_stream(
+        &self,
+        _call: Call,
+        _request: DiscoverRequest,
+    ) -> std::result::Result<DiscoveryStream, ConnectError> {
+        Err(ConnectError::unimplemented("discover unused"))
+    }
+
+    async fn read(
+        &self,
+        _call: Call,
+        _request: ReadRequest,
+    ) -> std::result::Result<PluginStream, ConnectError> {
+        Err(ConnectError::unimplemented("read unused"))
+    }
+
+    async fn action(
+        &self,
+        call: Call,
+        request: ActionRequest,
+    ) -> std::result::Result<ActionResponse, ConnectError> {
+        trove_integration_sdk::dispatch(self, call, request).await
+    }
+}
+
+impl trove_integration_sdk::Integration for LiveAuthLookupPlugin {
+    fn descriptor(&self) -> Descriptor {
+        let fmt = Format {
+            name: "fixture.v1".into(),
+            version: 1,
+        };
+        Descriptor {
+            version: INTEGRATION_VERSION,
+            provider: ProviderIdentity {
+                provider_id: self.plugin_id.clone(),
+                artifact: self.artifact.clone(),
+            },
+            identity_format: fmt.clone(),
+            account_format: fmt.clone(),
+            capabilities: vec![CapabilitySpec::MetadataLookup {
+                version: INTEGRATION_VERSION,
+                formats: vec![fmt],
+                key_kinds: vec![MetadataLookupKeyKind::CanonicalExternalId],
+                max_batch_size: 10,
+                url_patterns: Vec::new(),
+                auth_mode: MetadataLookupAuthMode::RequiredAccount,
+                rule_version: "2026.12.10".into(),
+            }],
+        }
+    }
+
+    async fn lookup_metadata(
+        &self,
+        call: Call,
+        request: MetadataLookupRequest,
+        context: Vec<u8>,
+    ) -> std::result::Result<MetadataLookupResponse, ConnectError> {
+        let ExecutionBinding::Account(frozen) = request.binding else {
+            return Err(ConnectError::unauthenticated("account binding required"));
+        };
+        let ctx_val: serde_json::Value = serde_json::from_slice(&context)
+            .map_err(|_| ConnectError::invalid_argument("bad context json"))?;
+        assert_eq!(
+            ctx_val.get("token").and_then(|v| v.as_str()),
+            Some("fixture-secret-token"),
+            "credential token missing"
+        );
+        assert!(ctx_val.get("route").is_some(), "route missing");
+        self.seen_bindings.lock().unwrap().push((
+            call.account_ref().map(str::to_owned),
+            frozen.credential_revision,
+        ));
+        let entries: Vec<MetadataLookupEntry> = request
+            .queries
+            .into_iter()
+            .map(|q| {
+                let key_val = match q.key {
+                    MetadataLookupKey::CanonicalExternalId { key, .. } => key,
+                    _ => "unknown".into(),
+                };
+                MetadataLookupEntry {
+                    query_id: q.query_id,
+                    status: MetadataLookupStatus::Verified,
+                    candidates: vec![sample_candidate(
+                        &self.plugin_id,
+                        &key_val,
+                        MetadataLookupKeyKind::CanonicalExternalId,
+                        MetadataSourceTier::Official,
+                        9_700,
+                        NormalizedMetadataPatch {
+                            summary: Some(format!(
+                                "Live Auth Summary rev={}",
+                                frozen.credential_revision
+                            )),
+                            ..Default::default()
+                        },
+                    )],
+                    retry_after_ms: None,
+                    auth_required: false,
+                    diagnostic: None,
+                    rule_version: "2026.12.10".into(),
+                }
+            })
+            .collect();
+        trove_integration_sdk::pack_lookup_response(entries, request.max_response_bytes)
+            .map_err(|_| ConnectError::internal("pack failed"))
+    }
+}
+
+#[tokio::test]
+async fn p1_2_plugin_metadata_lookup_executes_authenticated_binding_and_propagates_cancel() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path();
+    let db_url = format!("sqlite:{}", root.join("library.sqlite").display());
+    let owner = Owner::open(&db_url).await.unwrap();
+    let platform = Arc::new(Store::open(&db_url).await.unwrap());
+    let mut store = ManagementStore::open(&platform).await.unwrap();
+    store.attach_owner(&owner);
+    let file_store = FileStore::open(root.join("cas")).unwrap();
+    let files = Arc::new(ManagedFiles::new(file_store.clone()));
+    let host = Arc::new(Host::new());
+    let routes: Arc<RouteRuntime> = weft_route::attach_routes(&owner, None, host.capacity())
+        .await
+        .unwrap();
+    let ingest = Arc::new(
+        IngestRuntime::open(
+            platform.clone(),
+            files.clone(),
+            root.join("staging"),
+            Config {
+                provider_capacity: host.capacity(),
+                lease_ms: 3_000,
+                call_timeout: Duration::from_secs(15),
+                max_staging_bytes: 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let logging = Arc::new(Logging::open(root.join("logs"), "info").unwrap());
+    let management = Management::new(
+        store,
+        platform.clone(),
+        ingest.clone(),
+        host.clone(),
+        Some(routes.clone()),
+        logging.clone(),
+    );
+    management
+        .enable_route(RouteEnable {
+            node_id: "direct".into(),
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let enrichment_store = EnrichmentStore::open_in_data_root(root).await.unwrap();
+    let library = Library::local(owner.clone(), WORKSPACE);
+    library.catalog().initialize().await.unwrap();
+
+    // Launch real in-process integration plugin over Unix socket.
+    let socket = root.join("auth-meta.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let seen_bindings = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let plugin_stop = tokio_util::sync::CancellationToken::new();
+    let server = PluginServer::new(LiveAuthLookupPlugin {
+        plugin_id: PROVIDER_A.into(),
+        artifact: "v1".into(),
+        seen_bindings: seen_bindings.clone(),
+    })
+    .unwrap();
+    let stop_clone = plugin_stop.clone();
+    let plugin_task = tokio::spawn(async move { server.serve(listener, stop_clone).await });
+    management
+        .register(
+            Registration {
+                plugin_id: PROVIDER_A.into(),
+                artifact: "v1".into(),
+                endpoint: Endpoint::DevelopmentSocket(socket.clone()),
+                startup_timeout: Duration::from_secs(5),
+                shutdown_timeout: Duration::from_secs(2),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Provision a real ManagementStore account + credential (rev 1).
+    let account_id = uuid::Uuid::now_v7().to_string();
+    management
+        .store
+        .mutate(Mutation {
+            command_id: id(),
+            record: Some(trove_management::api::Record {
+                value: Some(record::Value::Account(
+                    Account {
+                        id: account_id.clone(),
+                        provider: PROVIDER_A.into(),
+                        remote_id: "remote-u1".into(),
+                        label: "Fixture Account 1".into(),
+                        enabled: true,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    management
+        .store
+        .put_credential(
+            &account_id,
+            0,
+            br#"{"version":1,"token":"fixture-secret-token"}"#.to_vec(),
+            &id(),
+        )
+        .await
+        .unwrap();
+
+    // Seed a local work pointing to `provider-a:work = "auth-77"`.
+    let media_path = root.join("auth.mp4");
+    std::fs::write(&media_path, b"auth-video-bytes").unwrap();
+    let mf = files.import_file(&media_path).await.unwrap();
+    let w = seed_source_work(
+        &library,
+        "local",
+        "trove.local",
+        "Local For Auth Lookup",
+        ItemProperties::from([(
+            facts::EXT_PROPERTY.into(),
+            json!({ "clues": { "provider-a:work": "auth-77" } }),
+        )]),
+        vec![(
+            "auth.mp4",
+            "video",
+            "primary",
+            ItemFile {
+                hash: mf.hash,
+                size: mf.size,
+                media_type: "video/mp4".into(),
+            },
+        )],
+    )
+    .await;
+
+    let plugin_backend = Arc::new(PluginMetadataLookup::new(
+        management.clone(),
+        RouteSelection::Direct,
+        Duration::from_secs(10),
+    ));
+    let providers = plugin_backend.list_providers().await.unwrap();
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0].auth_mode, MetadataLookupAuthMode::RequiredAccount);
+
+    let engine = EnrichmentEngine::new(enrichment_store.clone())
+        .with_lookup_backend(plugin_backend.clone());
+    let scan = engine
+        .scan(
+            &library,
+            ScanRequest {
+                work_ids: vec![w.work_id.clone()],
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Execute LIVE authenticated lookup with credential_revision = 1!
+    let live_scope = AuthScopeKey::Account {
+        library_id: WORKSPACE.into(),
+        account_id: account_id.clone(),
+        credential_revision: 1,
+    };
+    let fetched = engine
+        .fetch(FetchRequest {
+            run_id: scan.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            auth_scopes: BTreeMap::from([(PROVIDER_A.into(), live_scope.clone())]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(fetched.backend_calls, 1);
+    assert_eq!(fetched.verified_entries, 1);
+    assert_eq!(
+        seen_bindings.lock().unwrap().as_slice(),
+        &[(Some(account_id.clone()), 1)]
+    );
+
+    // Pre-cancelled token MUST cancel immediately without calling plugin or leaking permit!
+    let cancelled_token = tokio_util::sync::CancellationToken::new();
+    cancelled_token.cancel();
+    let cancel_res = plugin_backend
+        .lookup_metadata(MetadataLookupInvocation {
+            workspace_id: WORKSPACE.into(),
+            provider_id: PROVIDER_A.into(),
+            auth_scope: live_scope,
+            queries: Vec::new(),
+            max_response_bytes: MIN_METADATA_RESPONSE_BYTES,
+            cancel: cancelled_token,
+        })
+        .await;
+    assert!(matches!(
+        cancel_res,
+        Err(Error::Ingest(weft_ingest::Error::Cancelled))
+    ));
+
+    // Clean teardown.
+    drop(engine);
+    drop(plugin_backend);
+    plugin_stop.cancel();
+    let _ = plugin_task.await;
+    enrichment_store.close().await.unwrap();
+    management.close().await.unwrap();
+    drop(management);
+    drop(ingest);
+    drop(routes);
+    host.close().await.unwrap();
+    owner.close().await.unwrap();
+    files.close().await.unwrap();
+    logging.close().await.unwrap();
+    Arc::try_unwrap(platform).ok().unwrap().close().await.unwrap();
+}
+
+// =============================================================================
+// P1-3 + P1-4 + P1-5: Unverified sidecar CAS pointer ignored, private directory
+// paths stripped from outbound TitleHints, unvalidated payloads rejected before
+// cache write, and ZIP compressed-size DoS cap enforced!
+// =============================================================================
+#[tokio::test]
+async fn p1_3_p1_4_p1_5_sidecar_isolation_public_hints_cache_validation_and_zip_caps() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = TestHarness::open(dir.path()).await;
+    let library = harness.library();
+
+    // P1-3: Store an UNATTACHED sensitive `.nfo` blob in CAS, then plant its hash inside
+    // an unrelated Work's `trove:ext.local_observation.sidecar_blake3` WITHOUT attaching it.
+    let secret_nfo = br#"<movie><title>Unattached Secret NFO</title><plot>Must never be read!</plot></movie>"#;
+    let secret_nfo_file = harness
+        .import_bytes(dir.path(), "other.nfo", "application/xml", secret_nfo)
+        .await;
+    let media = harness
+        .import_bytes(dir.path(), "my-clip.mp4", "video/mp4", b"clip-bytes")
+        .await;
+    let work = seed_source_work(
+        &library,
+        "local",
+        "trove.local",
+        "Safe Public Title",
+        ItemProperties::from([(
+            facts::EXT_PROPERTY.into(),
+            json!({
+                "local_observation": {
+                    "schema_version": 1,
+                    "sidecar_format": "nfo",
+                    "sidecar_blake3": secret_nfo_file.hash
+                },
+                "clues": { "provider-a:work": "bad-cache-1" }
+            }),
+        )]),
+        vec![("my-clip.mp4", "video", "primary", media)],
+    )
+    .await;
+
+    // P1-4: Attach a `LOCATED_AT` node whose `trove:source_rel_path` contains private parent dirs!
+    let loc_muts = vec![
+        record_mutation(
+            "loc".into(),
+            Record {
+                type_id: SOURCE_LOCATION_TYPE.into(),
+                title: "my-clip.mp4".into(),
+                external_id: None,
+                properties: ItemProperties::from([
+                    (
+                        SOURCE_REL_PATH.into(),
+                        json!("PrivateUsers/Alice/SecretFolder/my-clip.mp4"),
+                    ),
+                    (
+                        SOURCE_PARENT_DIR.into(),
+                        json!("PrivateUsers/Alice/SecretFolder"),
+                    ),
+                ]),
+            },
+        )
+        .unwrap(),
+        ItemMutation::Link {
+            temp_id: "loc-edge".into(),
+            parent: ItemRef::Id(work.artifact_ids[0].clone()),
+            child: ItemRef::Temp("loc".into()),
+            relation: LOCATED_AT_RELATION.into(),
+            types: Vec::new(),
+            name: String::new(),
+            properties: ItemProperties::new(),
+            order: ItemOrderTarget::End,
+        },
+    ];
+    library.apply(id(), None, loc_muts).await.unwrap();
+
+    // P1-5: Build a crafted ZIP whose Central Directory claims `compressed_size` = 16 MiB
+    // (> 8 MiB hard cap) for `ComicInfo.xml`!
+    let mut bad_zip = build_store_zip(&[("ComicInfo.xml", b"<ComicInfo><Title>X</Title></ComicInfo>")]);
+    let spoofed_compressed: u32 = 16 * 1024 * 1024;
+    bad_zip[18..22].copy_from_slice(&spoofed_compressed.to_le_bytes());
+    if let Some(cd_pos) = bad_zip.windows(4).position(|w| w == b"PK\x01\x02") {
+        bad_zip[cd_pos + 20..cd_pos + 24].copy_from_slice(&spoofed_compressed.to_le_bytes());
+    }
+    let bad_zip_file = harness
+        .import_bytes(dir.path(), "crafted.cbz", "application/zip", &bad_zip)
+        .await;
+    let work_zip = seed_source_work(
+        &library,
+        "local",
+        "trove.local",
+        "Crafted Archive Work",
+        ItemProperties::new(),
+        vec![("crafted.cbz", "archive", "primary", bad_zip_file)],
+    )
+    .await;
+
+    let fixture = Arc::new(FixtureMetadataLookup::new());
+    fixture.register_provider(provider_a_info(MetadataLookupAuthMode::Anonymous, 20));
+    let mut bad_cand = sample_candidate(
+        PROVIDER_A,
+        "work:bad-cache-1",
+        MetadataLookupKeyKind::CanonicalExternalId,
+        MetadataSourceTier::Official,
+        9_500,
+        NormalizedMetadataPatch {
+            title: Some("Valid Title".into()),
+            source_url: Some("https://cdn.example/private.mp4?token=leak123".into()),
+            ..Default::default()
+        },
+    );
+    bad_cand.provenance.canonical_url = None;
+    fixture
+        .insert_response(
+            PROVIDER_A,
+            Some(AuthScopeKey::Anonymous),
+            &MetadataLookupKey::CanonicalExternalId {
+                provider: "provider-a".into(),
+                key: "work:bad-cache-1".into(),
+            },
+            FixtureLookupEntry {
+                status: MetadataLookupStatus::Verified,
+                candidates: vec![bad_cand],
+                retry_after_ms: None,
+                auth_required: false,
+                diagnostic: None,
+            },
+        )
+        .unwrap();
+
+    let engine = EnrichmentEngine::new(harness.enrichment_store.clone())
+        .with_lookup_backend(fixture)
+        .with_file_store(harness.file_store.clone());
+    let scan = engine
+        .scan(
+            &library,
+            ScanRequest {
+                work_ids: vec![work.work_id.clone(), work_zip.work_id.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // P1-3: Unattached CAS sidecar MUST NOT have been read!
+    assert_eq!(scan.sidecar_candidates, 0);
+    // P1-5: Crafted oversized-compressed ZIP sidecar MUST NOT have been parsed!
+    assert_eq!(scan.archive_sidecar_candidates, 0);
+
+    // P1-4: Outbound `TitleHints.filename` MUST contain ONLY basename `"my-clip.mp4"`!
+    let target = harness
+        .enrichment_store
+        .get_target(&scan.run_id, &work.work_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let derived: Vec<DerivedLookupKey> = serde_json::from_str(&target.derived_keys_json).unwrap();
+    let hint_filename = derived
+        .iter()
+        .find_map(|dk| match &dk.key {
+            MetadataLookupKey::TitleHints { hints } => hints.filename.clone(),
+            _ => None,
+        })
+        .expect("expected TitleHints filename");
+    assert_eq!(hint_filename, "my-clip.mp4");
+    assert!(!hint_filename.contains("PrivateUsers"));
+    assert!(!hint_filename.contains("SecretFolder"));
+
+    // P1-4: Fetch MUST reject the invalid private URL BEFORE writing `trove_enrich_fetch_cache`!
+    let fetch_err = engine
+        .fetch(FetchRequest {
+            run_id: scan.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            ..Default::default()
+        })
+        .await;
+    assert!(fetch_err.is_err());
+    let cached = harness
+        .enrichment_store
+        .lookup_fetch_cache(
+            PROVIDER_A,
+            1,
+            "2026.12.10",
+            &AuthScopeKey::Anonymous,
+            &serde_json::to_string(&MetadataLookupKey::CanonicalExternalId {
+                provider: "provider-a".into(),
+                key: "work:bad-cache-1".into(),
+            })
+            .unwrap(),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(
+        cached.is_none(),
+        "rejected payload MUST NOT be persisted into trove_enrich_fetch_cache!"
+    );
+
+    harness.close().await;
+}
+
+// =============================================================================
+// P1-6 + P1-7: Multi-provider fetch cancel + resume skips ZERO queries, AND
+// byte-trimmed / Phase-4 oversized responses NEVER poison wider fetch cache!
+// =============================================================================
+#[tokio::test]
+async fn p1_6_p1_7_fetch_resume_never_skips_unfinished_providers_and_lossy_packing_isolated() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = TestHarness::open(dir.path()).await;
+    let library = harness.library();
+
+    let f1 = harness
+        .import_bytes(dir.path(), "r1.mp4", "video/mp4", b"resume-1")
+        .await;
+    let f2 = harness
+        .import_bytes(dir.path(), "r2.mp4", "video/mp4", b"resume-2")
+        .await;
+    let w1 = seed_source_work(
+        &library,
+        "local",
+        "trove.local",
+        "Work One",
+        ItemProperties::from([(
+            facts::EXT_PROPERTY.into(),
+            json!({ "clues": { "provider-a:work": "1", "provider-b:work": "1" } }),
+        )]),
+        vec![("r1.mp4", "video", "primary", f1)],
+    )
+    .await;
+    let w2 = seed_source_work(
+        &library,
+        "local",
+        "trove.local",
+        "Work Two",
+        ItemProperties::from([(
+            facts::EXT_PROPERTY.into(),
+            json!({ "clues": { "provider-a:work": "2", "provider-b:work": "2" } }),
+        )]),
+        vec![("r2.mp4", "video", "primary", f2)],
+    )
+    .await;
+
+    struct CancelAfterFirstProvider {
+        inner: Arc<FixtureMetadataLookup>,
+        stop: tokio_util::sync::CancellationToken,
+        cancelled_once: std::sync::atomic::AtomicBool,
+    }
+    impl MetadataLookupBackend for CancelAfterFirstProvider {
+        fn list_providers(
+            &self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = trove_management::Result<Vec<MetadataLookupProviderInfo>>,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            self.inner.list_providers()
+        }
+        fn lookup_metadata(
+            &self,
+            invocation: MetadataLookupInvocation,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = trove_management::Result<MetadataLookupResult>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            let is_prov_a = invocation.provider_id == PROVIDER_A;
+            Box::pin(async move {
+                let res = self.inner.lookup_metadata(invocation).await?;
+                if is_prov_a
+                    && !self
+                        .cancelled_once
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.stop.cancel();
+                }
+                Ok(res)
+            })
+        }
+    }
+
+    let fixture = Arc::new(FixtureMetadataLookup::new());
+    fixture.register_provider(provider_a_info(MetadataLookupAuthMode::Anonymous, 20));
+    fixture.register_provider(MetadataLookupProviderInfo {
+        provider_id: PROVIDER_B.into(),
+        capability_version: 1,
+        rule_version: "2026.12.10".into(),
+        auth_mode: MetadataLookupAuthMode::Anonymous,
+        key_kinds: vec![MetadataLookupKeyKind::CanonicalExternalId],
+        max_batch_size: 20,
+        url_patterns: Vec::new(),
+    });
+    for code in ["work:1", "work:2"] {
+        fixture
+            .insert_response(
+                PROVIDER_A,
+                Some(AuthScopeKey::Anonymous),
+                &MetadataLookupKey::CanonicalExternalId {
+                    provider: "provider-a".into(),
+                    key: code.into(),
+                },
+                FixtureLookupEntry {
+                    status: MetadataLookupStatus::Verified,
+                    candidates: vec![sample_candidate(
+                        PROVIDER_A,
+                        code,
+                        MetadataLookupKeyKind::CanonicalExternalId,
+                        MetadataSourceTier::Community,
+                        9_000,
+                        NormalizedMetadataPatch {
+                            summary: Some(format!("ProvA {code}")),
+                            ..Default::default()
+                        },
+                    )],
+                    retry_after_ms: None,
+                    auth_required: false,
+                    diagnostic: None,
+                },
+            )
+            .unwrap();
+        fixture
+            .insert_response(
+                PROVIDER_B,
+                Some(AuthScopeKey::Anonymous),
+                &MetadataLookupKey::CanonicalExternalId {
+                    provider: "provider-b".into(),
+                    key: code.into(),
+                },
+                FixtureLookupEntry {
+                    status: MetadataLookupStatus::Verified,
+                    candidates: vec![sample_candidate(
+                        PROVIDER_B,
+                        code,
+                        MetadataLookupKeyKind::CanonicalExternalId,
+                        MetadataSourceTier::Official,
+                        9_500,
+                        NormalizedMetadataPatch {
+                            summary: Some(format!("ProvB {code}")),
+                            ..Default::default()
+                        },
+                    )],
+                    retry_after_ms: None,
+                    auth_required: false,
+                    diagnostic: None,
+                },
+            )
+            .unwrap();
+    }
+
+    let stop1 = tokio_util::sync::CancellationToken::new();
+    let cancel_backend = Arc::new(CancelAfterFirstProvider {
+        inner: fixture.clone(),
+        stop: stop1.clone(),
+        cancelled_once: std::sync::atomic::AtomicBool::new(false),
+    });
+    let engine1 = EnrichmentEngine::new(harness.enrichment_store.clone())
+        .with_lookup_backend(cancel_backend)
+        .with_cancellation(stop1);
+    let scan = engine1
+        .scan(
+            &library,
+            ScanRequest {
+                work_ids: vec![w1.work_id.clone(), w2.work_id.clone()],
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // First fetch finishes Provider A for w1 & w2, then cancels BEFORE Provider B!
+    let f_cancelled = engine1
+        .fetch(FetchRequest {
+            run_id: scan.run_id.clone(),
+            providers: vec![PROVIDER_A.into(), PROVIDER_B.into()],
+            short_circuit_settled_scalars: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(f_cancelled.cancelled);
+    assert_eq!(f_cancelled.backend_calls, 1);
+
+    // Resume with a fresh token: Provider B MUST run for BOTH w1 AND w2 (zero skipped!),
+    // while Provider A makes ZERO duplicate backend calls!
+    fixture.clear_recorded_calls();
+    let engine2 = EnrichmentEngine::new(harness.enrichment_store.clone())
+        .with_lookup_backend(fixture.clone());
+    let f_resumed = engine2
+        .fetch(FetchRequest {
+            run_id: scan.run_id.clone(),
+            providers: vec![PROVIDER_A.into(), PROVIDER_B.into()],
+            short_circuit_settled_scalars: false,
+            resume: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!f_resumed.cancelled);
+    assert_eq!(f_resumed.backend_calls, 1);
+    let calls = fixture.recorded_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].provider_id, PROVIDER_B);
+    assert_eq!(calls[0].lookup_keys.len(), 2);
+
+    // --- P1-7: Byte-trimmed 26 KiB body under 16 KiB budget MUST NOT poison wider cache! ---
+    let f_big = harness
+        .import_bytes(dir.path(), "big.mp4", "video/mp4", b"big-body-work")
+        .await;
+    let (big_work_id, _, _) = seed_canonical_work(
+        &library,
+        PROVIDER_A,
+        "work:huge-body",
+        "media:huge-body",
+        "Huge Body Work",
+        "Author H",
+        "2026-06-01T00:00:00Z",
+        &f_big,
+        "big.mp4",
+        None,
+    )
+    .await;
+    let full_body = format!("FULL_BODY_START: {}", "Long text segment. ".repeat(1400));
+    let huge_key = MetadataLookupKey::CanonicalExternalId {
+        provider: PROVIDER_A.into(),
+        key: "work:huge-body".into(),
+    };
+    fixture
+        .insert_response(
+            PROVIDER_A,
+            Some(AuthScopeKey::Anonymous),
+            &huge_key,
+            FixtureLookupEntry {
+                status: MetadataLookupStatus::Verified,
+                candidates: vec![sample_candidate(
+                    PROVIDER_A,
+                    "work:huge-body",
+                    MetadataLookupKeyKind::CanonicalExternalId,
+                    MetadataSourceTier::Official,
+                    9_600,
+                    NormalizedMetadataPatch {
+                        title: Some("Huge Body Work".into()),
+                        body_text: Some(full_body.clone()),
+                        body_format: Some("markdown".into()),
+                        ..Default::default()
+                    },
+                )],
+                retry_after_ms: None,
+                auth_required: false,
+                diagnostic: None,
+            },
+        )
+        .unwrap();
+
+    let scan_big = engine2
+        .scan(
+            &library,
+            ScanRequest {
+                work_ids: vec![big_work_id.clone()],
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Tight 16 KiB fetch forces `pack_lookup_response` to byte-trim `body_text`!
+    fixture.clear_recorded_calls();
+    engine2
+        .fetch(FetchRequest {
+            run_id: scan_big.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            max_response_bytes: Some(MIN_METADATA_RESPONSE_BYTES),
+            short_circuit_settled_scalars: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Lossy preview MUST NOT stage automatic `"body"` replacement!
+    let preview_lossy = engine2
+        .preview(
+            &library,
+            PreviewRequest {
+                run_id: scan_big.run_id.clone(),
+                accept_threshold: AcceptThreshold::Strong,
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !preview_lossy.decisions.iter().any(|d| d.field_path == "body"),
+        "lossy byte-trimmed entry must NEVER stage automatic body replacement!"
+    );
+
+    // Wider 384 KiB fetch MUST MISS the lossy cache and retrieve the full untrimmed body!
+    fixture.clear_recorded_calls();
+    let f_wide = engine2
+        .fetch(FetchRequest {
+            run_id: scan_big.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            max_response_bytes: Some(DEFAULT_METADATA_RESPONSE_BYTES),
+            short_circuit_settled_scalars: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(f_wide.cache_hits, 0, "wider fetch MUST miss lossy cache!");
+    assert_eq!(f_wide.backend_calls, 1);
+
+    let preview_full = engine2
+        .preview(
+            &library,
+            PreviewRequest {
+                run_id: scan_big.run_id.clone(),
+                accept_threshold: AcceptThreshold::Strong,
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let body_dec = preview_full
+        .decisions
+        .iter()
+        .find(|d| d.field_path == "body")
+        .expect("full untrimmed fetch must stage body decision");
+    let staged_body: String = serde_json::from_str(&body_dec.proposed_value_json).unwrap();
+    assert_eq!(staged_body, full_body);
+
+    // P1-7b: Phase-4 `OVERSIZED_ENTRY_DIAGNOSTIC` (an entry whose required non-trimmable fields
+    // exceed `max_response_bytes`) MUST NOT be persisted into `trove_enrich_fetch_cache`!
+    let f_over = harness
+        .import_bytes(dir.path(), "over.mp4", "video/mp4", b"over-entry-work")
+        .await;
+    let (over_work_id, _, _) = seed_canonical_work(
+        &library,
+        PROVIDER_A,
+        "work:oversized-entry",
+        "media:oversized-entry",
+        "Oversized Entry Work",
+        "Author O",
+        "2026-06-02T00:00:00Z",
+        &f_over,
+        "over.mp4",
+        None,
+    )
+    .await;
+    let over_key = MetadataLookupKey::CanonicalExternalId {
+        provider: PROVIDER_A.into(),
+        key: "work:oversized-entry".into(),
+    };
+    let mut over_cand = sample_candidate(
+        PROVIDER_A,
+        "work:oversized-entry",
+        MetadataLookupKeyKind::CanonicalExternalId,
+        MetadataSourceTier::Official,
+        9_500,
+        NormalizedMetadataPatch {
+            title: Some("X".repeat(20_000)),
+            ..Default::default()
+        },
+    );
+    over_cand.provenance.canonical_url = None;
+    fixture
+        .insert_response(
+            PROVIDER_A,
+            Some(AuthScopeKey::Anonymous),
+            &over_key,
+            FixtureLookupEntry {
+                status: MetadataLookupStatus::Verified,
+                candidates: vec![over_cand],
+                retry_after_ms: None,
+                auth_required: false,
+                diagnostic: None,
+            },
+        )
+        .unwrap();
+    let scan_over = engine2
+        .scan(
+            &library,
+            ScanRequest {
+                work_ids: vec![over_work_id],
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine2
+        .fetch(FetchRequest {
+            run_id: scan_over.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            max_response_bytes: Some(MIN_METADATA_RESPONSE_BYTES),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let over_cached = harness
+        .enrichment_store
+        .lookup_fetch_cache(
+            PROVIDER_A,
+            1,
+            "2026.12.10",
+            &AuthScopeKey::Anonymous,
+            &serde_json::to_string(&over_key).unwrap(),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(
+        over_cached.is_none(),
+        "Phase-4 oversized-entry diagnostic MUST NOT poison fetch cache!"
+    );
+
+    harness.close().await;
+}
+
+// =============================================================================
+// P1-8 + P1-9: Repeated preview is 100% idempotent (never double-penalizes),
+// stale decisions purged across generations & conflicts, and non-Work / wrong-ID
+// canonical candidates rejected in BOTH fetch and apply!
+// =============================================================================
+#[tokio::test]
+async fn p1_8_p1_9_idempotent_preview_generation_cleanup_and_canonical_identity_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = TestHarness::open(dir.path()).await;
+    let library = harness.library();
+
+    let f1 = harness
+        .import_bytes(dir.path(), "idemp.mp4", "video/mp4", b"idemp-bytes")
+        .await;
+    let (work_id, _, _) = seed_canonical_work(
+        &library,
+        PROVIDER_A,
+        "work:idemp-1",
+        "media:idemp-1",
+        "Original Title",
+        "Author I",
+        "2026-07-01T00:00:00Z",
+        &f1,
+        "idemp.mp4",
+        None,
+    )
+    .await;
+
+    let fixture = Arc::new(FixtureMetadataLookup::new());
+    fixture.register_provider(provider_a_info(MetadataLookupAuthMode::Anonymous, 20));
+    fixture
+        .insert_response(
+            PROVIDER_A,
+            Some(AuthScopeKey::Anonymous),
+            &MetadataLookupKey::CanonicalExternalId {
+                provider: PROVIDER_A.into(),
+                key: "work:idemp-1".into(),
+            },
+            FixtureLookupEntry {
+                status: MetadataLookupStatus::Verified,
+                candidates: vec![sample_candidate(
+                    PROVIDER_A,
+                    "work:idemp-1",
+                    MetadataLookupKeyKind::TitleHints,
+                    MetadataSourceTier::Official,
+                    9_300,
+                    NormalizedMetadataPatch {
+                        title: Some("Original Title".into()),
+                        summary: Some("Idempotent Summary".into()),
+                        source_url: Some("https://provider-a.example/works/idemp-1".into()),
+                        ..Default::default()
+                    },
+                )],
+                retry_after_ms: None,
+                auth_required: false,
+                diagnostic: None,
+            },
+        )
+        .unwrap();
+
+    let engine = EnrichmentEngine::new(harness.enrichment_store.clone())
+        .with_lookup_backend(fixture.clone());
+    let scan = engine
+        .scan(
+            &library,
+            ScanRequest {
+                work_ids: vec![work_id.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .fetch(FetchRequest {
+            run_id: scan.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // P1-8a: Preview 3 times -> confidence_bps MUST stay identical (no cumulative penalty)!
+    let p1 = engine
+        .preview(
+            &library,
+            PreviewRequest {
+                run_id: scan.run_id.clone(),
+                accept_threshold: AcceptThreshold::Strong,
+                pure_meta_only: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let conf_1 = harness
+        .enrichment_store
+        .list_candidates_for_work(&scan.run_id, &work_id)
+        .await
+        .unwrap()[0]
+        .confidence_bps;
+    assert_eq!(p1.lane_b_view_fields.len(), 1);
+
+    let _p2 = engine
+        .preview(
+            &library,
+            PreviewRequest {
+                run_id: scan.run_id.clone(),
+                accept_threshold: AcceptThreshold::Strong,
+                pure_meta_only: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let conf_2 = harness
+        .enrichment_store
+        .list_candidates_for_work(&scan.run_id, &work_id)
+        .await
+        .unwrap()[0]
+        .confidence_bps;
+    assert_eq!(conf_1, conf_2, "repeated preview double-penalized candidate!");
+
+    // P1-8b: Re-preview with `pure_meta_only = true` MUST purge old Lane B `source_url` decision!
+    let p3 = engine
+        .preview(
+            &library,
+            PreviewRequest {
+                run_id: scan.run_id.clone(),
+                accept_threshold: AcceptThreshold::Strong,
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(p3.lane_b_view_fields.is_empty());
+    let stored_decs = harness
+        .enrichment_store
+        .list_decisions(&scan.run_id)
+        .await
+        .unwrap();
+    assert!(
+        !stored_decs.iter().any(|d| d.field_path == "source_url"),
+        "stale Lane B decision survived pure_meta_only preview generation!"
+    );
+
+    // P1-8c: When a second work introduces a reverse-index collision on the same canonical ID,
+    // re-preview MUST clear the earlier work's active scalar decisions so `apply` executes ZERO
+    // stale decisions on colliding works!
+    let f_col_a = harness
+        .import_bytes(dir.path(), "col-a.mp4", "video/mp4", b"col-a-bytes")
+        .await;
+    let f_col_b = harness
+        .import_bytes(dir.path(), "col-b.mp4", "video/mp4", b"col-b-bytes")
+        .await;
+    let w_col_a = seed_source_work(
+        &library,
+        "local",
+        "trove.local",
+        "Collide A",
+        ItemProperties::from([(
+            facts::EXT_PROPERTY.into(),
+            json!({ "clues": { "provider-a:work": "gen-col-7" } }),
+        )]),
+        vec![("col-a.mp4", "video", "primary", f_col_a)],
+    )
+    .await;
+    let w_col_b = seed_source_work(
+        &library,
+        "local",
+        "trove.local",
+        "Collide B",
+        ItemProperties::new(),
+        vec![("col-b.mp4", "video", "primary", f_col_b)],
+    )
+    .await;
+    fixture
+        .insert_response(
+            PROVIDER_A,
+            Some(AuthScopeKey::Anonymous),
+            &MetadataLookupKey::CanonicalExternalId {
+                provider: "provider-a".into(),
+                key: "work:gen-col-7".into(),
+            },
+            FixtureLookupEntry {
+                status: MetadataLookupStatus::Verified,
+                candidates: vec![sample_candidate(
+                    PROVIDER_A,
+                    "work:gen-col-7",
+                    MetadataLookupKeyKind::CanonicalExternalId,
+                    MetadataSourceTier::Official,
+                    9_500,
+                    NormalizedMetadataPatch {
+                        summary: Some("Should be purged on collision".into()),
+                        ..Default::default()
+                    },
+                )],
+                retry_after_ms: None,
+                auth_required: false,
+                diagnostic: None,
+            },
+        )
+        .unwrap();
+    let scan_col = engine
+        .scan(
+            &library,
+            ScanRequest {
+                work_ids: vec![w_col_a.work_id.clone(), w_col_b.work_id.clone()],
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .fetch(FetchRequest {
+            run_id: scan_col.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let p_before_col = engine
+        .preview(
+            &library,
+            PreviewRequest {
+                run_id: scan_col.run_id.clone(),
+                accept_threshold: AcceptThreshold::Strong,
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(p_before_col.lane_a_pure_meta.len(), 1);
+    // Now stage a colliding candidate on `w_col_b` claiming the exact same canonical ID!
+    let target_col_b = harness
+        .enrichment_store
+        .get_target(&scan_col.run_id, &w_col_b.work_id)
+        .await
+        .unwrap()
+        .unwrap();
+    harness
+        .enrichment_store
+        .insert_candidate(
+            &scan_col.run_id,
+            &target_col_b.target_id,
+            &w_col_b.work_id,
+            "provider_lookup",
+            &format!("provider:{PROVIDER_A}"),
+            "anon",
+            MetadataSourceTier::Official,
+            "canonical_external_id",
+            Some("trove.provider-a::work:gen-col-7"),
+            9_500,
+            500,
+            9_500,
+            false,
+            "strong",
+            "{}",
+            &json!({ "summary": "Competing summary" }).to_string(),
+            "col-b-digest",
+        )
+        .await
+        .unwrap();
+    let p_after_col = engine
+        .preview(
+            &library,
+            PreviewRequest {
+                run_id: scan_col.run_id.clone(),
+                accept_threshold: AcceptThreshold::Strong,
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(p_after_col.lane_a_pure_meta.is_empty());
+    let applied_col = engine
+        .apply(
+            &library,
+            None,
+            ApplyRequest {
+                run_id: scan_col.run_id.clone(),
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied_col.applied_works, 0);
+    assert!(
+        !library
+            .get(w_col_a.work_id)
+            .await
+            .unwrap()
+            .properties
+            .contains_key(facts::SUMMARY_PROPERTY)
+    );
+
+    // P1-9a: Non-Work candidate (`MetadataEntityKind::Author`) rejected in `fetch`!
+    let f2 = harness
+        .import_bytes(dir.path(), "nonwork.mp4", "video/mp4", b"nonwork-bytes")
+        .await;
+    let (w_bad_kind, _, _) = seed_canonical_work(
+        &library,
+        PROVIDER_A,
+        "work:bad-kind",
+        "media:bad-kind",
+        "Bad Kind Work",
+        "Author K",
+        "2026-07-02T00:00:00Z",
+        &f2,
+        "nonwork.mp4",
+        None,
+    )
+    .await;
+    let mut author_cand = sample_candidate(
+        PROVIDER_A,
+        "work:bad-kind",
+        MetadataLookupKeyKind::CanonicalExternalId,
+        MetadataSourceTier::Official,
+        9_500,
+        NormalizedMetadataPatch {
+            summary: Some("Author bio pretending to be work".into()),
+            ..Default::default()
+        },
+    );
+    author_cand.entity_kind = MetadataEntityKind::Author;
+    fixture
+        .insert_response(
+            PROVIDER_A,
+            Some(AuthScopeKey::Anonymous),
+            &MetadataLookupKey::CanonicalExternalId {
+                provider: PROVIDER_A.into(),
+                key: "work:bad-kind".into(),
+            },
+            FixtureLookupEntry {
+                status: MetadataLookupStatus::Verified,
+                candidates: vec![author_cand],
+                retry_after_ms: None,
+                auth_required: false,
+                diagnostic: None,
+            },
+        )
+        .unwrap();
+    let scan_bad_kind = engine
+        .scan(
+            &library,
+            ScanRequest {
+                work_ids: vec![w_bad_kind.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        engine
+            .fetch(FetchRequest {
+                run_id: scan_bad_kind.run_id.clone(),
+                providers: vec![PROVIDER_A.into()],
+                ..Default::default()
+            })
+            .await
+            .is_err()
+    );
+
+    // P1-9b: Exact CanonicalExternalId query returning wrong canonical_external_id rejected in `fetch`!
+    let f3 = harness
+        .import_bytes(dir.path(), "mismatch.mp4", "video/mp4", b"mismatch-bytes")
+        .await;
+    let (w_mismatch, _, _) = seed_canonical_work(
+        &library,
+        PROVIDER_A,
+        "work:expected-10",
+        "media:expected-10",
+        "Expected Ten",
+        "Author M",
+        "2026-07-03T00:00:00Z",
+        &f3,
+        "mismatch.mp4",
+        None,
+    )
+    .await;
+    fixture
+        .insert_response(
+            PROVIDER_A,
+            Some(AuthScopeKey::Anonymous),
+            &MetadataLookupKey::CanonicalExternalId {
+                provider: PROVIDER_A.into(),
+                key: "work:expected-10".into(),
+            },
+            FixtureLookupEntry {
+                status: MetadataLookupStatus::Verified,
+                candidates: vec![sample_candidate(
+                    PROVIDER_A,
+                    "work:wrong-999",
+                    MetadataLookupKeyKind::CanonicalExternalId,
+                    MetadataSourceTier::Official,
+                    9_500,
+                    NormalizedMetadataPatch {
+                        summary: Some("Wrong Work Summary".into()),
+                        ..Default::default()
+                    },
+                )],
+                retry_after_ms: None,
+                auth_required: false,
+                diagnostic: None,
+            },
+        )
+        .unwrap();
+    let scan_mismatch = engine
+        .scan(
+            &library,
+            ScanRequest {
+                work_ids: vec![w_mismatch.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        engine
+            .fetch(FetchRequest {
+                run_id: scan_mismatch.run_id.clone(),
+                providers: vec![PROVIDER_A.into()],
+                ..Default::default()
+            })
+            .await
+            .is_err()
+    );
+
+    // P1-9c: In `apply`, a canonical Work with a staged candidate claiming a DIFFERENT canonical
+    // identity MUST be marked Conflicted and NOT mutated!
+    let f4 = harness
+        .import_bytes(dir.path(), "apply-id.mp4", "video/mp4", b"apply-id-bytes")
+        .await;
+    let (w_apply_id, _, _) = seed_canonical_work(
+        &library,
+        PROVIDER_A,
+        "work:real-canon",
+        "media:real-canon",
+        "Real Canonical Work",
+        "Author R",
+        "2026-07-04T00:00:00Z",
+        &f4,
+        "apply-id.mp4",
+        None,
+    )
+    .await;
+    let scan_apply_id = engine
+        .scan(
+            &library,
+            ScanRequest {
+                work_ids: vec![w_apply_id.clone()],
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let target_row = harness
+        .enrichment_store
+        .get_target(&scan_apply_id.run_id, &w_apply_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let foreign_patch = json!({
+        "provider_id": PROVIDER_A,
+        "canonical_work_external_id": "work:foreign-999",
+        "summary": "Foreign work summary that must be rejected"
+    });
+    harness
+        .enrichment_store
+        .insert_candidate(
+            &scan_apply_id.run_id,
+            &target_row.target_id,
+            &w_apply_id,
+            "provider_lookup",
+            &format!("provider:{PROVIDER_A}"),
+            "anon",
+            MetadataSourceTier::Official,
+            "canonical_external_id",
+            Some("trove.provider-a::work:foreign-999"),
+            9_600,
+            400,
+            9_600,
+            false,
+            "strong",
+            "{}",
+            &foreign_patch.to_string(),
+            "foreign-digest-1",
+        )
+        .await
+        .unwrap();
+    engine
+        .preview(
+            &library,
+            PreviewRequest {
+                run_id: scan_apply_id.run_id.clone(),
+                accept_threshold: AcceptThreshold::Strong,
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let applied = engine
+        .apply(
+            &library,
+            None,
+            ApplyRequest {
+                run_id: scan_apply_id.run_id.clone(),
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied.conflicted_works, 1);
+    assert_eq!(applied.applied_works, 0);
+    let live_after = library.get(w_apply_id).await.unwrap();
+    assert!(!live_after.properties.contains_key(facts::SUMMARY_PROPERTY));
+
+    harness.close().await;
+}
+
+// =============================================================================
+// P1-10 + P1-11 + P1-12 + P1-13: Guarded body writes (lock/detach/mid-flight race
+// rollback), `pending` intent recovery after crash before intent update, and
+// single oversized Work splitting/isolation without aborting sibling Works!
+// =============================================================================
+#[tokio::test]
+async fn p1_10_p1_11_p1_12_p1_13_pending_resume_guarded_body_race_and_oversized_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = TestHarness::open(dir.path()).await;
+    let library = harness.library();
+
+    // --- P1-12: Simulated crash AFTER Library::apply while intent is STILL `pending`! ---
+    let f1 = harness
+        .import_bytes(dir.path(), "pend.mp4", "video/mp4", b"pending-resume-bytes")
+        .await;
+    let (w_pend, _, _) = seed_canonical_work(
+        &library,
+        PROVIDER_A,
+        "work:pending-1",
+        "media:pending-1",
+        "Pending Crash Work",
+        "Author P",
+        "2026-08-01T00:00:00Z",
+        &f1,
+        "pend.mp4",
+        None,
+    )
+    .await;
+    let pend_body = format!("Pending Crash Body: {}", "Segment. ".repeat(300));
+    let fixture = Arc::new(FixtureMetadataLookup::new());
+    fixture.register_provider(provider_a_info(MetadataLookupAuthMode::Anonymous, 20));
+    fixture
+        .insert_response(
+            PROVIDER_A,
+            Some(AuthScopeKey::Anonymous),
+            &MetadataLookupKey::CanonicalExternalId {
+                provider: PROVIDER_A.into(),
+                key: "work:pending-1".into(),
+            },
+            FixtureLookupEntry {
+                status: MetadataLookupStatus::Verified,
+                candidates: vec![sample_candidate(
+                    PROVIDER_A,
+                    "work:pending-1",
+                    MetadataLookupKeyKind::CanonicalExternalId,
+                    MetadataSourceTier::Official,
+                    9_600,
+                    NormalizedMetadataPatch {
+                        summary: Some("Pending Crash Summary".into()),
+                        body_text: Some(pend_body.clone()),
+                        body_format: Some("markdown".into()),
+                        ext: Some(json!({ "pending_flag": true })),
+                        ..Default::default()
+                    },
+                )],
+                retry_after_ms: None,
+                auth_required: false,
+                diagnostic: None,
+            },
+        )
+        .unwrap();
+
+    let engine = EnrichmentEngine::new(harness.enrichment_store.clone())
+        .with_lookup_backend(fixture.clone());
+    let scan_p = engine
+        .scan(
+            &library,
+            ScanRequest {
+                work_ids: vec![w_pend.clone()],
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .fetch(FetchRequest {
+            run_id: scan_p.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    engine
+        .preview(
+            &library,
+            PreviewRequest {
+                run_id: scan_p.run_id.clone(),
+                accept_threshold: AcceptThreshold::Strong,
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Crash right AFTER `Library::apply` while intent is STILL `phase = "pending"`!
+    let crashed = engine
+        .apply(
+            &library,
+            None,
+            ApplyRequest {
+                run_id: scan_p.run_id.clone(),
+                pure_meta_only: true,
+                simulate_crash_after_graph_apply_before_intent_update: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(crashed.simulated_crash);
+    assert_eq!(
+        harness
+            .enrichment_store
+            .list_apply_intents_by_phase(&scan_p.run_id, "pending")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        library
+            .catalog()
+            .read_work_body_text(&w_pend)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("")
+    );
+
+    // Resume recovers `pending` -> replays `command_id` -> writes body -> completes atomically!
+    let resumed = engine
+        .apply(
+            &library,
+            None,
+            ApplyRequest {
+                run_id: scan_p.run_id.clone(),
+                pure_meta_only: true,
+                resume: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.resumed_intents_completed, 1);
+    assert_eq!(resumed.conflicted_works, 0);
+    assert_eq!(
+        library
+            .catalog()
+            .read_work_body_text(&w_pend)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(pend_body.as_str())
+    );
+    let owners = harness
+        .enrichment_store
+        .get_field_owners_for_work(&w_pend)
+        .await
+        .unwrap();
+    assert!(owners.contains_key("body"));
+    assert!(owners.contains_key("ext.pending_flag"));
+
+    // --- P1-11: Guarded body write rejects newly set `"body"` lock on resume AND
+    //     rolls back cleanly if `"body"` lock races mid-flight! ---
+    let f2 = harness
+        .import_bytes(dir.path(), "lockbody.mp4", "video/mp4", b"lock-body-bytes")
+        .await;
+    let (w_lock_body, _, _) = seed_canonical_work(
+        &library,
+        PROVIDER_A,
+        "work:lock-body-1",
+        "media:lock-body-1",
+        "Lock Body Work",
+        "Author L",
+        "2026-08-02T00:00:00Z",
+        &f2,
+        "lockbody.mp4",
+        None,
+    )
+    .await;
+    let locked_body_text = format!("Should NOT land when locked: {}", "X".repeat(2400));
+    fixture
+        .insert_response(
+            PROVIDER_A,
+            Some(AuthScopeKey::Anonymous),
+            &MetadataLookupKey::CanonicalExternalId {
+                provider: PROVIDER_A.into(),
+                key: "work:lock-body-1".into(),
+            },
+            FixtureLookupEntry {
+                status: MetadataLookupStatus::Verified,
+                candidates: vec![sample_candidate(
+                    PROVIDER_A,
+                    "work:lock-body-1",
+                    MetadataLookupKeyKind::CanonicalExternalId,
+                    MetadataSourceTier::Official,
+                    9_600,
+                    NormalizedMetadataPatch {
+                        body_text: Some(locked_body_text),
+                        body_format: Some("markdown".into()),
+                        ..Default::default()
+                    },
+                )],
+                retry_after_ms: None,
+                auth_required: false,
+                diagnostic: None,
+            },
+        )
+        .unwrap();
+    let scan_lb = engine
+        .scan(
+            &library,
+            ScanRequest {
+                work_ids: vec![w_lock_body.clone()],
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .fetch(FetchRequest {
+            run_id: scan_lb.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    engine
+        .preview(
+            &library,
+            PreviewRequest {
+                run_id: scan_lb.run_id.clone(),
+                accept_threshold: AcceptThreshold::Strong,
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .apply(
+            &library,
+            None,
+            ApplyRequest {
+                run_id: scan_lb.run_id.clone(),
+                pure_meta_only: true,
+                simulate_crash_after_graph_commit: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // User locks `"body"` BEFORE `--resume` runs!
+    library
+        .catalog()
+        .patch_work_metadata(
+            &w_lock_body,
+            &WorkMetadataPatch {
+                lock_fields: vec!["body".into()],
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let resume_locked = engine
+        .apply(
+            &library,
+            None,
+            ApplyRequest {
+                run_id: scan_lb.run_id.clone(),
+                pure_meta_only: true,
+                resume: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resume_locked.conflicted_works, 1);
+    assert_eq!(
+        library
+            .catalog()
+            .read_work_body_text(&w_lock_body)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("")
+    );
+
+    // Mid-flight race test via `write_work_body_guarded_with_hook`: lock `"body"` right
+    // between pre-write check and `item_body_edit` -> MUST roll back to exact prior content!
+    library
+        .catalog()
+        .patch_work_metadata(
+            &w_lock_body,
+            &WorkMetadataPatch {
+                unlock_fields: vec!["body".into()],
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let body_ver = library.catalog().work_body_version(&w_lock_body).await.unwrap();
+    let body_id = body_ver.body_item_id.clone().unwrap();
+    library
+        .catalog()
+        .write_work_body_text(&body_id, "Original User Body", body_ver.body_version.as_ref())
+        .await
+        .unwrap();
+    let lib_for_hook = Library::local(harness.owner.clone(), WORKSPACE);
+    let work_for_hook = w_lock_body.clone();
+    let race_err = library
+        .catalog()
+        .write_work_body_guarded_with_hook(
+            &w_lock_body,
+            &body_id,
+            "Raced Enrichment Overwrite",
+            None,
+            || async move {
+                lib_for_hook
+                    .catalog()
+                    .patch_work_metadata(
+                        &work_for_hook,
+                        &WorkMetadataPatch {
+                            lock_fields: vec!["body".into()],
+                            ..Default::default()
+                        },
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(race_err.code, connectrpc::ErrorCode::Aborted);
+    assert_eq!(
+        library
+            .catalog()
+            .read_work_body_text(&w_lock_body)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Original User Body")
+    );
+
+    // P1-11b: Detached `trove:has_body` edge MUST ALSO be rejected by `write_work_body_guarded`!
+    let other_body_id = library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "b".into(),
+                kind: ItemContentKind::Text,
+                types: vec![trove_core::library::catalog::WORK_BODY_TYPE.into()],
+                title: "Detached Body".into(),
+                properties: ItemProperties::new(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap()
+        .created_items["b"]
+        .clone();
+    let detached_err = library
+        .catalog()
+        .write_work_body_guarded(&w_lock_body, &other_body_id, "Must Reject Detached", None)
+        .await
+        .unwrap_err();
+    assert_eq!(detached_err.code, connectrpc::ErrorCode::Aborted);
+
+    // --- P1-10: Concurrent drift on Work A between preview and apply marks ONLY Work A
+    //     `conflicted` while unaffected sibling Work B in the SAME Lane A batch commits! ---
+    let f_d1 = harness
+        .import_bytes(dir.path(), "drift-a.mp4", "video/mp4", b"drift-a-bytes")
+        .await;
+    let f_d2 = harness
+        .import_bytes(dir.path(), "drift-b.mp4", "video/mp4", b"drift-b-bytes")
+        .await;
+    let (w_drift_a, _, _) = seed_canonical_work(
+        &library,
+        PROVIDER_A,
+        "work:drift-a",
+        "media:drift-a",
+        "Drift A",
+        "Author D",
+        "2026-08-02T10:00:00Z",
+        &f_d1,
+        "drift-a.mp4",
+        None,
+    )
+    .await;
+    let (w_drift_b, _, _) = seed_canonical_work(
+        &library,
+        PROVIDER_A,
+        "work:drift-b",
+        "media:drift-b",
+        "Drift B",
+        "Author D",
+        "2026-08-02T11:00:00Z",
+        &f_d2,
+        "drift-b.mp4",
+        None,
+    )
+    .await;
+    for (code, sum) in [
+        ("work:drift-a", "Enriched Drift A"),
+        ("work:drift-b", "Enriched Drift B"),
+    ] {
+        fixture
+            .insert_response(
+                PROVIDER_A,
+                Some(AuthScopeKey::Anonymous),
+                &MetadataLookupKey::CanonicalExternalId {
+                    provider: PROVIDER_A.into(),
+                    key: code.into(),
+                },
+                FixtureLookupEntry {
+                    status: MetadataLookupStatus::Verified,
+                    candidates: vec![sample_candidate(
+                        PROVIDER_A,
+                        code,
+                        MetadataLookupKeyKind::CanonicalExternalId,
+                        MetadataSourceTier::Official,
+                        9_500,
+                        NormalizedMetadataPatch {
+                            summary: Some(sum.into()),
+                            ..Default::default()
+                        },
+                    )],
+                    retry_after_ms: None,
+                    auth_required: false,
+                    diagnostic: None,
+                },
+            )
+            .unwrap();
+    }
+    let scan_d = engine
+        .scan(
+            &library,
+            ScanRequest {
+                work_ids: vec![w_drift_a.clone(), w_drift_b.clone()],
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .fetch(FetchRequest {
+            run_id: scan_d.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    engine
+        .preview(
+            &library,
+            PreviewRequest {
+                run_id: scan_d.run_id.clone(),
+                accept_threshold: AcceptThreshold::Strong,
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Concurrent user edit mutates `w_drift_a` AFTER preview, BEFORE apply!
+    library
+        .catalog()
+        .patch_work_metadata(
+            &w_drift_a,
+            &WorkMetadataPatch {
+                summary: Some("Concurrent User Summary".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let applied_d = engine
+        .apply(
+            &library,
+            None,
+            ApplyRequest {
+                run_id: scan_d.run_id.clone(),
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied_d.conflicted_works, 1);
+    assert_eq!(applied_d.applied_works, 1);
+    assert_eq!(
+        library.get(w_drift_a).await.unwrap().properties[facts::SUMMARY_PROPERTY],
+        "Concurrent User Summary"
+    );
+    assert_eq!(
+        library.get(w_drift_b).await.unwrap().properties[facts::SUMMARY_PROPERTY],
+        "Enriched Drift B"
+    );
+
+    // --- P1-13: Oversized single Work isolated/split without aborting sibling Works! ---
+    let f_ok = harness
+        .import_bytes(dir.path(), "ok-sib.mp4", "video/mp4", b"ok-sib-bytes")
+        .await;
+    let f_huge = harness
+        .import_bytes(dir.path(), "huge-ext.mp4", "video/mp4", b"huge-ext-bytes")
+        .await;
+    let (w_ok, _, _) = seed_canonical_work(
+        &library,
+        PROVIDER_A,
+        "work:ok-sib",
+        "media:ok-sib",
+        "Normal Sibling",
+        "Author N",
+        "2026-08-03T00:00:00Z",
+        &f_ok,
+        "ok-sib.mp4",
+        None,
+    )
+    .await;
+    let (w_huge, _, _) = seed_canonical_work(
+        &library,
+        PROVIDER_A,
+        "work:huge-ext",
+        "media:huge-ext",
+        "Huge Ext Work",
+        "Author E",
+        "2026-08-04T00:00:00Z",
+        &f_huge,
+        "huge-ext.mp4",
+        None,
+    )
+    .await;
+    let mut nested = Map::new();
+    for i in 0..25usize {
+        nested.insert(format!("nested_key_{i:02}"), json!(i));
+    }
+    fixture
+        .insert_response(
+            PROVIDER_A,
+            Some(AuthScopeKey::Anonymous),
+            &MetadataLookupKey::CanonicalExternalId {
+                provider: PROVIDER_A.into(),
+                key: "work:ok-sib".into(),
+            },
+            FixtureLookupEntry {
+                status: MetadataLookupStatus::Verified,
+                candidates: vec![sample_candidate(
+                    PROVIDER_A,
+                    "work:ok-sib",
+                    MetadataLookupKeyKind::CanonicalExternalId,
+                    MetadataSourceTier::Official,
+                    9_500,
+                    NormalizedMetadataPatch {
+                        summary: Some("Normal sibling landed cleanly".into()),
+                        ..Default::default()
+                    },
+                )],
+                retry_after_ms: None,
+                auth_required: false,
+                diagnostic: None,
+            },
+        )
+        .unwrap();
+    fixture
+        .insert_response(
+            PROVIDER_A,
+            Some(AuthScopeKey::Anonymous),
+            &MetadataLookupKey::CanonicalExternalId {
+                provider: PROVIDER_A.into(),
+                key: "work:huge-ext".into(),
+            },
+            FixtureLookupEntry {
+                status: MetadataLookupStatus::Verified,
+                candidates: vec![sample_candidate(
+                    PROVIDER_A,
+                    "work:huge-ext",
+                    MetadataLookupKeyKind::CanonicalExternalId,
+                    MetadataSourceTier::Official,
+                    9_500,
+                    NormalizedMetadataPatch {
+                        ext: Some(json!({ "giant_blob": nested })),
+                        ..Default::default()
+                    },
+                )],
+                retry_after_ms: None,
+                auth_required: false,
+                diagnostic: None,
+            },
+        )
+        .unwrap();
+
+    let scan_ov = engine
+        .scan(
+            &library,
+            ScanRequest {
+                work_ids: vec![w_ok.clone(), w_huge.clone()],
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .fetch(FetchRequest {
+            run_id: scan_ov.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    engine
+        .preview(
+            &library,
+            PreviewRequest {
+                run_id: scan_ov.run_id.clone(),
+                accept_threshold: AcceptThreshold::Strong,
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Tight limit (`max_property_paths = 10`) rejects ONLY `w_huge` (25+ nested paths) while
+    // `w_ok` still commits cleanly!
+    let applied_ov = engine
+        .apply(
+            &library,
+            None,
+            ApplyRequest {
+                run_id: scan_ov.run_id.clone(),
+                pure_meta_only: true,
+                budget_limits: Some(ChangeSummaryBudgetLimits {
+                    max_distinct_ids: 50,
+                    max_property_paths: 10,
+                    max_estimated_bytes: 4096,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied_ov.applied_works, 1);
+    assert_eq!(applied_ov.conflicted_works, 1);
+    assert_eq!(
+        library.get(w_ok).await.unwrap().properties[facts::SUMMARY_PROPERTY],
+        "Normal sibling landed cleanly"
+    );
+
+    harness.close().await;
+}
+
+// =============================================================================
+// P1-14 + P1-15 + P1-16: Upfront `artifact_metadata_json` cross-validation,
+// crash-resumable `promote_work` across partial member moves & post-retirement
+// metadata landing, and surviving-UUID ownership ledger excluding locked fields!
+// =============================================================================
+#[tokio::test]
+async fn p1_14_p1_15_p1_16_work_promotion_validation_crash_recovery_and_canonical_owner_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = TestHarness::open(dir.path()).await;
+    let library = harness.library();
+    let view = provider_a_view();
+    let policy = PromotionSourcePolicy::standard();
+
+    // --- P1-14: `artifact_metadata_json` contradicting `artifact_media_map` or target Work
+    //     MUST return Conflict UPFRONT before moving a single artifact! ---
+    let fm1 = harness
+        .import_bytes(dir.path(), "m1.mp4", "video/mp4", b"p14-m1")
+        .await;
+    let fm2 = harness
+        .import_bytes(dir.path(), "m2.mp4", "video/mp4", b"p14-m2")
+        .await;
+    let w_p14 = seed_source_work(
+        &library,
+        "local",
+        "trove.local",
+        "P14 Work",
+        ItemProperties::new(),
+        vec![
+            ("m1.mp4", "video", "primary", fm1),
+            ("m2.mp4", "video", "primary", fm2),
+        ],
+    )
+    .await;
+    let media_map = BTreeMap::from([
+        (w_p14.artifact_ids[0].clone(), "media:p14:1".into()),
+        (w_p14.artifact_ids[1].clone(), "media:p14:2".into()),
+    ]);
+    let conflicting_explicit = BTreeMap::from([(
+        w_p14.artifact_ids[1].clone(),
+        serde_json::to_vec(&json!({
+            "work": {
+                "external_id": { "namespace": PROVIDER_A, "value": "work:p14-target" },
+                "title": "P14"
+            },
+            "media": {
+                "external_id": { "namespace": PROVIDER_A, "value": "media:p14:HIJACKED" },
+                "kind": "video",
+                "role": "primary",
+                "name": "m2.mp4",
+                "mime": "video/mp4"
+            }
+        }))
+        .unwrap(),
+    )]);
+    let conflict = harness
+        .management
+        .promote_work(WorkPromotionRequest {
+            workspace_id: WORKSPACE,
+            source_work_id: &w_p14.work_id,
+            provider: PROVIDER_A,
+            target_work_external_id: "work:p14-target",
+            artifact_media_map: &media_map,
+            work_title: Some("P14 Target"),
+            artifact_metadata_json: Some(&conflicting_explicit),
+            post_promotion_patch: None,
+            view: Some(&view),
+            account_scope: None,
+            policy: &policy,
+            dry_run: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(conflict, WorkPromotionOutcome::Conflict { .. }));
+    assert!(library.get(w_p14.artifact_ids[0].clone()).await.unwrap().summary.alive);
+    assert!(library.get(w_p14.artifact_ids[1].clone()).await.unwrap().summary.alive);
+
+    // --- P1-15: Partial move crash (`AfterFirstMember`), then crash again right before
+    //     `post_promotion_patch` (`BeforePostPromotionPatch`) after source Work is RETIRED,
+    //     then final retry succeeds and lands metadata on surviving `canonical_work_id`! ---
+    let mut patch_ext = Map::new();
+    patch_ext.insert("recovered_post_patch".into(), json!(true));
+    let p15_patch = WorkMetadataPatch {
+        summary: Some("Recovered Post-Promotion Summary".into()),
+        ext_set: patch_ext,
+        ..Default::default()
+    };
+    let req_p15 = || WorkPromotionRequest {
+        workspace_id: WORKSPACE,
+        source_work_id: &w_p14.work_id,
+        provider: PROVIDER_A,
+        target_work_external_id: "work:p14-target",
+        artifact_media_map: &media_map,
+        work_title: Some("P14 Target"),
+        artifact_metadata_json: None,
+        post_promotion_patch: Some(&p15_patch),
+        view: Some(&view),
+        account_scope: None,
+        policy: &policy,
+        dry_run: false,
+    };
+
+    // Attempt 1: crash after promoting artifact 0!
+    assert!(
+        harness
+            .management
+            .promote_work_with_crash_for_test(req_p15(), WorkPromotionCrashPoint::AfterFirstMember)
+            .await
+            .is_err()
+    );
+    assert!(!library.get(w_p14.artifact_ids[0].clone()).await.unwrap().summary.alive);
+    assert!(library.get(w_p14.artifact_ids[1].clone()).await.unwrap().summary.alive);
+
+    // Attempt 2: replays artifact 0, promotes artifact 1, retires source work, crashes BEFORE patch!
+    assert!(
+        harness
+            .management
+            .promote_work_with_crash_for_test(
+                req_p15(),
+                WorkPromotionCrashPoint::BeforePostPromotionPatch
+            )
+            .await
+            .is_err()
+    );
+    assert!(!library.get(w_p14.work_id.clone()).await.unwrap().summary.alive);
+
+    // Attempt 3: normal retry AFTER source work is retired STILL succeeds, replays receipts,
+    // AND lands `post_promotion_patch` on `canonical_work_id`!
+    let recovered = harness.management.promote_work(req_p15()).await.unwrap();
+    let WorkPromotionOutcome::Promoted {
+        canonical_work_id: p15_canon_id,
+        member_results,
+        retired_source_work: true,
+        metadata_applied_fields,
+        ..
+    } = recovered
+    else {
+        panic!("expected post-retirement recovery to succeed, got {recovered:?}");
+    };
+    assert_eq!(member_results.len(), 2);
+    assert!(metadata_applied_fields.contains(&"summary".to_owned()));
+    let canon_after = library.get(p15_canon_id).await.unwrap();
+    assert_eq!(
+        canon_after.properties[facts::SUMMARY_PROPERTY],
+        "Recovered Post-Promotion Summary"
+    );
+    assert_eq!(
+        canon_after.properties[facts::EXT_PROPERTY]["recovered_post_patch"],
+        true
+    );
+
+    // --- P1-16: After enrichment promotion (Branch 3 merge into canonical work with locked
+    //     `"title"`), `trove_enrich_field_owner` MUST be keyed by SURVIVING `canonical_work_id`
+    //     (ZERO rows on retired source UUID!) and MUST NOT record locked `"title"`! ---
+    let f_b3 = harness
+        .import_bytes(dir.path(), "owner-b3.mp4", "video/mp4", b"owner-b3-bytes")
+        .await;
+    let (existing_canon_id, _, _) = seed_canonical_work(
+        &library,
+        PROVIDER_A,
+        "work:owner-check",
+        "work:owner-check",
+        "Locked Canonical Title",
+        "Author O",
+        "2026-09-01T00:00:00Z",
+        &f_b3,
+        "owner-b3.mp4",
+        Some(&view),
+    )
+    .await;
+    library
+        .catalog()
+        .patch_work_metadata(
+            &existing_canon_id,
+            &WorkMetadataPatch {
+                lock_fields: vec!["title".into()],
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let local_dup = seed_source_work(
+        &library,
+        "local",
+        "trove.local",
+        "Raw Local Dup",
+        ItemProperties::from([(
+            facts::EXT_PROPERTY.into(),
+            json!({ "clues": { "provider-a:work": "owner-check" } }),
+        )]),
+        vec![("owner-b3.mp4", "video", "primary", f_b3)],
+    )
+    .await;
+
+    let fixture = Arc::new(FixtureMetadataLookup::new());
+    fixture.register_provider(provider_a_info(MetadataLookupAuthMode::Anonymous, 20));
+    fixture
+        .insert_response(
+            PROVIDER_A,
+            Some(AuthScopeKey::Anonymous),
+            &MetadataLookupKey::CanonicalExternalId {
+                provider: "provider-a".into(),
+                key: "work:owner-check".into(),
+            },
+            FixtureLookupEntry {
+                status: MetadataLookupStatus::Verified,
+                candidates: vec![sample_candidate(
+                    PROVIDER_A,
+                    "work:owner-check",
+                    MetadataLookupKeyKind::CanonicalExternalId,
+                    MetadataSourceTier::Official,
+                    9_600,
+                    NormalizedMetadataPatch {
+                        title: Some("Attempted Overwrite Title".into()),
+                        summary: Some("Landed Canonical Summary".into()),
+                        ext: Some(json!({ "landed_marker": "yes" })),
+                        ..Default::default()
+                    },
+                )],
+                retry_after_ms: None,
+                auth_required: false,
+                diagnostic: None,
+            },
+        )
+        .unwrap();
+
+    let engine = EnrichmentEngine::new(harness.enrichment_store.clone())
+        .with_lookup_backend(fixture);
+    let scan = engine
+        .scan(
+            &library,
+            ScanRequest {
+                work_ids: vec![local_dup.work_id.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .fetch(FetchRequest {
+            run_id: scan.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    engine
+        .preview(
+            &library,
+            PreviewRequest {
+                run_id: scan.run_id.clone(),
+                accept_threshold: AcceptThreshold::Strong,
+                pure_meta_only: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let applied = engine
+        .apply(
+            &library,
+            Some(&harness.management),
+            ApplyRequest {
+                run_id: scan.run_id.clone(),
+                pure_meta_only: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied.promoted_works, 1);
+    assert_eq!(applied.locked_fields_skipped, 1);
+
+    let retired_owners = harness
+        .enrichment_store
+        .get_field_owners_for_work(&local_dup.work_id)
+        .await
+        .unwrap();
+    assert!(
+        retired_owners.is_empty(),
+        "retired source work UUID must NOT receive field_owner rows: {retired_owners:?}"
+    );
+    let canon_owners = harness
+        .enrichment_store
+        .get_field_owners_for_work(&existing_canon_id)
+        .await
+        .unwrap();
+    assert!(canon_owners.contains_key("summary"));
+    assert!(canon_owners.contains_key("ext.landed_marker"));
+    assert!(canon_owners.contains_key("promote"));
+    assert!(
+        !canon_owners.contains_key("title"),
+        "locked title must NOT be recorded in field_owner: {canon_owners:?}"
     );
 
     harness.close().await;

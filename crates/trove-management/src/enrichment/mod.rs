@@ -17,8 +17,9 @@ pub mod scoring;
 pub mod store;
 
 pub use fetch::{
+    AuthenticatedLookupBinder, BoundAuthenticatedLookup, ManagementAccountLookupBinder,
     MetadataLookupBackend, MetadataLookupInvocation, MetadataLookupProviderInfo,
-    PluginMetadataLookup,
+    MetadataLookupResult, PluginMetadataLookup,
 };
 pub use fixture::{
     FixtureLookupEntry, FixtureLookupKey, FixtureMetadataLookup, RecordedLookupCall,
@@ -31,7 +32,8 @@ pub use scoring::{
 };
 pub use store::{
     AuthScopeKey, COVERED_FIELDS_ALL, EnrichmentStore, FetchCacheHit, FetchCacheWrite,
-    RunStatsDelta, compute_fetch_cache_key, covered_fields_satisfies, normalize_covered_fields,
+    FieldOwnerWrite, RunStatsDelta, compute_fetch_cache_key, covered_fields_satisfies,
+    normalize_covered_fields,
 };
 
 use crate::{Error, Result};
@@ -157,6 +159,11 @@ pub fn compute_candidate_digest(
 pub struct DerivedLookupKey {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_provider: Option<String>,
+    /// When set, this key belongs to an account-scoped canonical Work and MUST
+    /// ONLY be queried under an authenticated `AuthScopeKey::Account` matching this
+    /// exact `account_id` (never anonymously or under another account!).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_account_scope: Option<String>,
     pub origin: String,
     pub key: MetadataLookupKey,
 }
@@ -328,6 +335,10 @@ pub struct PreviewRequest {
     pub accept_threshold: AcceptThreshold,
     #[serde(default)]
     pub pure_meta_only: bool,
+    /// Optional explicit active `auth_scope` per provider; when omitted, `preview`
+    /// uses the exact `active_auth_scopes_json` recorded by the run's latest `fetch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_auth_scopes: Option<BTreeMap<String, AuthScopeKey>>,
 }
 
 /// Planned promotion proposal persisted in `trove_enrich_decision.proposed_value_json`.
@@ -455,6 +466,11 @@ pub struct ApplyRequest {
     /// crash recovery can be verified deterministically.
     #[serde(default)]
     pub simulate_crash_after_graph_commit: bool,
+    /// Deterministic test hook: stops immediately AFTER `Library::apply` commits the
+    /// graph batch while `trove_enrich_apply_intent` is still in `phase = "pending"`,
+    /// exercising full `pending -> graph_committed -> body write -> completed` resume!
+    #[serde(default)]
+    pub simulate_crash_after_graph_apply_before_intent_update: bool,
 }
 
 /// Per-work outcome recorded during Stage 4 (`apply`).

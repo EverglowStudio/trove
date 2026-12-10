@@ -11,8 +11,8 @@ pub mod suppression_export;
 mod tests;
 
 pub use promotion::{
-    LocalPromotion, TransferredBinding, WorkMemberPromotionResult, WorkPromotionOutcome,
-    WorkPromotionRequest,
+    LocalPromotion, TransferredBinding, WorkMemberPromotionResult, WorkPromotionCrashPoint,
+    WorkPromotionOutcome, WorkPromotionRequest,
 };
 pub use trove_core::library::catalog::projection::{PromotionSourceClass, PromotionSourcePolicy};
 pub use suppression_export::{
