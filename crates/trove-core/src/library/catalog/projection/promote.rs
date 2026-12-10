@@ -480,6 +480,14 @@ impl Catalog<'_> {
         request: PromotionRequest<'_>,
         policy: &PromotionSourcePolicy,
     ) -> Result<PromotionOutcome, ConnectError> {
+        Box::pin(self.promote_member_inner(request, policy)).await
+    }
+
+    async fn promote_member_inner(
+        &self,
+        request: PromotionRequest<'_>,
+        policy: &PromotionSourcePolicy,
+    ) -> Result<PromotionOutcome, ConnectError> {
         nonempty(request.provider, 1024, "promotion provider")?;
         let explicit_scope = AccountScope::from_optional(request.account_scope)?;
         let effective_scope = request
@@ -924,10 +932,12 @@ impl Catalog<'_> {
             let payload = serde_json::to_vec(&(&request.expected_version, &mutations))
                 .map_err(|_| ConnectError::internal("invalid promotion merge command"))?;
             let command = format!("trove:catalog:promote:{}", blake3::hash(&payload));
-            let result = self
-                .library
-                .apply(command, Some(request.expected_version), mutations)
-                .await?;
+            let result = Box::pin(self.library.apply(
+                command,
+                Some(request.expected_version),
+                mutations,
+            ))
+            .await?;
             if !result.receipt.applied || !result.receipt.durable {
                 return Err(ConnectError::failed_precondition(
                     "promotion merge was not applied",
@@ -969,23 +979,22 @@ impl Catalog<'_> {
             None
         };
 
-        let mut mutations = self
-            .publication_mutations_with_file_transfers(
-                request.provider,
-                PublishedFile {
-                    item_id: &primary_file_id,
-                    file: primary_file.as_ref(),
-                    first_published_at_ms: source_first_import,
-                    reimported_at_ms: None,
-                    view: request.view,
-                    account_scope: effective_scope.as_str(),
-                },
-                request.metadata,
-                retained_work.as_ref(),
-                &allowed_transfer_file_keys,
-                Some(primary_binding.target_variant_key.as_str()),
-            )
-            .await?;
+        let mut mutations = Box::pin(self.publication_mutations_with_file_transfers(
+            request.provider,
+            PublishedFile {
+                item_id: &primary_file_id,
+                file: primary_file.as_ref(),
+                first_published_at_ms: source_first_import,
+                reimported_at_ms: None,
+                view: request.view,
+                account_scope: effective_scope.as_str(),
+            },
+            request.metadata,
+            retained_work.as_ref(),
+            &allowed_transfer_file_keys,
+            Some(primary_binding.target_variant_key.as_str()),
+        ))
+        .await?;
 
         let mut created_binding_temps: Vec<String> = mutations
             .iter()
@@ -1131,10 +1140,12 @@ impl Catalog<'_> {
         let payload = serde_json::to_vec(&(&request.expected_version, &mutations))
             .map_err(|_| ConnectError::internal("invalid promotion create command"))?;
         let command = format!("trove:catalog:promote:{}", blake3::hash(&payload));
-        let result = self
-            .library
-            .apply(command, Some(request.expected_version), mutations)
-            .await?;
+        let result = Box::pin(self.library.apply(
+            command,
+            Some(request.expected_version),
+            mutations,
+        ))
+        .await?;
         if !result.receipt.applied || !result.receipt.durable {
             return Err(ConnectError::failed_precondition(
                 "promotion was not applied",

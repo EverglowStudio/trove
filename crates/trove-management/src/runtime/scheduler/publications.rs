@@ -10,7 +10,7 @@ use trove_core::library::{
     ItemFile, Library,
     catalog::{
         ExternalId,
-        facts::DEFAULT_VARIANT_KEY,
+        facts::{self, DEFAULT_VARIANT_KEY},
         identity::{self, AccountScope},
         normalize::normalize_mime,
         projection::{LocalCompanionRole, LocalTargetMetadata, PublicationMetadata, PublishedFile},
@@ -28,7 +28,11 @@ use weft_ingest::jobs::{
 /// or temporarily tombstoned live `trove:file` items, which remain retryable).
 pub(crate) fn is_terminal_projection_error(error: &Error) -> bool {
     match error {
-        Error::Invalid(_) | Error::Conflict | Error::Schema | Error::NotFound => true,
+        Error::Invalid(_)
+        | Error::Evidence(_)
+        | Error::Conflict
+        | Error::Schema
+        | Error::NotFound => true,
         Error::Catalog(connect) => match connect.code {
             connectrpc::ErrorCode::InvalidArgument => !connect
                 .message
@@ -833,49 +837,259 @@ fn synthesize_delegated_metadata(
     PublicationMetadata::parse(&bytes).map_err(super::super::subscriptions::catalog_error)
 }
 
-const MAX_LOCAL_COMPANION_BYTES: usize = 1024;
+pub const MAX_LOCAL_COMPANION_BYTES: usize = 4096;
+pub const LOCAL_OBSERVATION_SCHEMA_VERSION: u32 = 1;
 
-fn parse_local_companion_observation(bytes: &[u8]) -> Option<LocalCompanionRole> {
-    struct CompanionObjectVisitor;
+const ALLOWED_LOCAL_SIDECAR_FORMATS: &[&str] = &[
+    "nfo",
+    "comic_info",
+    "gallery_info_txt",
+    "info_json",
+    "json_sidecar",
+];
+const MAX_LOCAL_OBSERVATION_URLS: usize = 8;
+const MAX_LOCAL_OBSERVATION_AUTHORS: usize = 32;
+const MIN_LOCAL_DOWNLOADED_MS: i64 = -62_135_596_800_000;
+const MAX_LOCAL_DOWNLOADED_MS: i64 = 253_402_300_799_999;
 
-    impl<'de> serde::de::Visitor<'de> for CompanionObjectVisitor {
-        type Value = LocalCompanionRole;
+/// Sanitized, strictly bounded local observation handed off by `weft.local-import`
+/// via `Target.public_metadata["local_observation"]`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalObservation {
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_client: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloaded_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+impl LocalObservation {
+    pub fn has_observations(&self) -> bool {
+        self.sidecar_format.is_some()
+            || self.sidecar_blake3.is_some()
+            || !self.source_urls.is_empty()
+            || self.download_client.is_some()
+            || self.downloaded_ms.is_some()
+            || self.title.is_some()
+            || self.description.is_some()
+            || !self.authors.is_empty()
+            || self.width.is_some()
+            || self.height.is_some()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version != LOCAL_OBSERVATION_SCHEMA_VERSION {
+            return Err(Error::Invalid("unsupported local_observation schema_version"));
+        }
+        if !self.has_observations() {
+            return Err(Error::Invalid("empty local_observation payload"));
+        }
+        if let Some(format) = self.sidecar_format.as_deref()
+            && !ALLOWED_LOCAL_SIDECAR_FORMATS.contains(&format)
+        {
+            return Err(Error::Invalid("unsupported local_observation sidecar_format"));
+        }
+        if let Some(hash) = self.sidecar_blake3.as_deref()
+            && (hash.len() != 64
+                || !hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        {
+            return Err(Error::Invalid(
+                "local_observation sidecar_blake3 must be 64 lowercase hex characters",
+            ));
+        }
+        if let Some(rev) = self.media_revision.as_deref() {
+            if rev.trim().is_empty() || rev.len() > 256 {
+                return Err(Error::Invalid("invalid local_observation media_revision"));
+            }
+            facts::validate_public_text(rev, "local observation media_revision")
+                .map_err(super::super::subscriptions::catalog_error)?;
+        }
+        if self.source_urls.len() > MAX_LOCAL_OBSERVATION_URLS {
+            return Err(Error::Invalid("too many local_observation source_urls"));
+        }
+        for url in &self.source_urls {
+            facts::validate_public_url(url, "local observation source_url")
+                .map_err(super::super::subscriptions::catalog_error)?;
+        }
+        if let Some(client) = self.download_client.as_deref() {
+            if client.trim().is_empty() || client.len() > 128 {
+                return Err(Error::Invalid("invalid local_observation download_client"));
+            }
+            facts::validate_public_text(client, "local observation download_client")
+                .map_err(super::super::subscriptions::catalog_error)?;
+        }
+        if let Some(ms) = self.downloaded_ms
+            && !(MIN_LOCAL_DOWNLOADED_MS..=MAX_LOCAL_DOWNLOADED_MS).contains(&ms)
+        {
+            return Err(Error::Invalid("invalid local_observation downloaded_ms"));
+        }
+        if let Some(title) = self.title.as_deref() {
+            if title.trim().is_empty() || title.len() > 1024 {
+                return Err(Error::Invalid("invalid local_observation title"));
+            }
+            facts::validate_public_text(title, "local observation title")
+                .map_err(super::super::subscriptions::catalog_error)?;
+        }
+        if let Some(description) = self.description.as_deref() {
+            if description.trim().is_empty() || description.len() > facts::MAX_SUMMARY_BYTES {
+                return Err(Error::Invalid("invalid local_observation description"));
+            }
+            facts::validate_public_text(description, "local observation description")
+                .map_err(super::super::subscriptions::catalog_error)?;
+        }
+        if self.authors.len() > MAX_LOCAL_OBSERVATION_AUTHORS {
+            return Err(Error::Invalid("too many local_observation authors"));
+        }
+        for author in &self.authors {
+            if author.trim().is_empty() || author.len() > 256 {
+                return Err(Error::Invalid("invalid local_observation author"));
+            }
+            facts::validate_public_text(author, "local observation author")
+                .map_err(super::super::subscriptions::catalog_error)?;
+        }
+        if let Some(width) = self.width
+            && (width == 0 || width > 1_000_000)
+        {
+            return Err(Error::Invalid("invalid local_observation width"));
+        }
+        if let Some(height) = self.height
+            && (height == 0 || height > 1_000_000)
+        {
+            return Err(Error::Invalid("invalid local_observation height"));
+        }
+        Ok(())
+    }
+
+    /// Build a validated `trove:ext` map entry (`{"local_observation": ...}`) suitable
+    /// for persisting non-secret clues onto the projected `trove:work`.
+    pub fn to_work_ext(&self) -> Result<serde_json::Map<String, serde_json::Value>> {
+        self.validate()?;
+        let val = serde_json::to_value(self).map_err(|_| Error::Schema)?;
+        let mut ext = serde_json::Map::new();
+        ext.insert("local_observation".into(), val);
+        facts::validate_ext(&ext).map_err(super::super::subscriptions::catalog_error)?;
+        Ok(ext)
+    }
+}
+
+/// Fail-closed integrity check binding `local_observation.sidecar_blake3` to the
+/// ingested companion CAS blob hash.
+pub fn verify_local_observation_companion_hash(
+    observation: &LocalObservation,
+    companion_cas_hash: &str,
+) -> Result<()> {
+    observation.validate()?;
+    if let Some(expected) = observation.sidecar_blake3.as_deref()
+        && expected != companion_cas_hash
+    {
+        return Err(Error::Evidence(
+            "local_observation sidecar_blake3 does not match ingested companion CAS blob",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedLocalDiscoveryEnvelope {
+    companion: Option<LocalCompanionRole>,
+    observation: Option<LocalObservation>,
+}
+
+fn parse_local_companion_observation(bytes: &[u8]) -> Result<ParsedLocalDiscoveryEnvelope> {
+    struct DiscoveryObjectVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for DiscoveryObjectVisitor {
+        type Value = ParsedLocalDiscoveryEnvelope;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a JSON object with a single `companion` field")
+            formatter.write_str(
+                "a JSON object containing only allowlisted `companion` and/or `local_observation` fields",
+            )
         }
 
         fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
         where
             A: serde::de::MapAccess<'de>,
         {
-            let mut role: Option<LocalCompanionRole> = None;
+            let mut companion: Option<LocalCompanionRole> = None;
+            let mut observation: Option<LocalObservation> = None;
             while let Some(key) = map.next_key::<String>()? {
-                if key != "companion" {
-                    return Err(serde::de::Error::unknown_field(&key, &["companion"]));
+                match key.as_str() {
+                    "companion" => {
+                        if companion.is_some() {
+                            return Err(serde::de::Error::duplicate_field("companion"));
+                        }
+                        companion = Some(map.next_value::<LocalCompanionRole>()?);
+                    }
+                    "local_observation" => {
+                        if observation.is_some() {
+                            return Err(serde::de::Error::duplicate_field("local_observation"));
+                        }
+                        observation = Some(map.next_value::<LocalObservation>()?);
+                    }
+                    _ => {
+                        return Err(serde::de::Error::unknown_field(
+                            &key,
+                            &["companion", "local_observation"],
+                        ));
+                    }
                 }
-                if role.is_some() {
-                    return Err(serde::de::Error::duplicate_field("companion"));
-                }
-                role = Some(map.next_value::<LocalCompanionRole>()?);
             }
-            role.ok_or_else(|| serde::de::Error::missing_field("companion"))
+            if companion.is_none() && observation.is_none() {
+                return Err(serde::de::Error::missing_field(
+                    "companion or local_observation",
+                ));
+            }
+            Ok(ParsedLocalDiscoveryEnvelope {
+                companion,
+                observation,
+            })
         }
     }
 
     if bytes.len() > MAX_LOCAL_COMPANION_BYTES {
-        return None;
+        return Err(Error::Invalid(
+            "local discovery public_metadata exceeds 4 KiB limit",
+        ));
     }
     let mut de = serde_json::Deserializer::from_slice(bytes);
-    let role = serde::Deserializer::deserialize_map(&mut de, CompanionObjectVisitor).ok()?;
-    de.end().ok()?;
-    Some(role)
+    let parsed = serde::Deserializer::deserialize_map(&mut de, DiscoveryObjectVisitor)
+        .map_err(|_| Error::Invalid("invalid local discovery public_metadata envelope"))?;
+    de.end()
+        .map_err(|_| Error::Invalid("trailing data in local discovery public_metadata"))?;
+    if let Some(obs) = &parsed.observation {
+        obs.validate()?;
+    }
+    Ok(parsed)
 }
 
-pub(crate) enum LocalPublicMetadataInput {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalPublicMetadataInput {
     Explicit(LocalTargetMetadata),
     Discovered {
         companion: Option<LocalCompanionRole>,
+        observation: Option<LocalObservation>,
     },
 }
 
@@ -894,21 +1108,23 @@ pub(crate) fn local_member_slot_key(source_id: &str) -> Result<String> {
 
 /// Classify `public_metadata` emitted for a local provider target into either an
 /// explicit persisted `LocalTargetMetadata` envelope or a live `weft.local-import`
-/// discovery payload (empty bytes or `{"companion": "subtitle" | "metadata"}`).
-/// Any other payload fails closed.
-pub(crate) fn parse_local_public_metadata(bytes: &[u8]) -> Result<LocalPublicMetadataInput> {
+/// discovery payload (empty bytes, `companion`, and/or `local_observation`).
+/// Any unknown top-level key or invalid observation fails closed.
+pub fn parse_local_public_metadata(bytes: &[u8]) -> Result<LocalPublicMetadataInput> {
     if bytes.is_empty() {
-        return Ok(LocalPublicMetadataInput::Discovered { companion: None });
+        return Ok(LocalPublicMetadataInput::Discovered {
+            companion: None,
+            observation: None,
+        });
     }
     match LocalTargetMetadata::parse(bytes) {
         Ok(meta) => Ok(LocalPublicMetadataInput::Explicit(meta)),
-        Err(local_err) => {
-            if let Some(companion) = parse_local_companion_observation(bytes) {
-                return Ok(LocalPublicMetadataInput::Discovered {
-                    companion: Some(companion),
-                });
-            }
-            Err(super::super::subscriptions::catalog_error(local_err))
+        Err(_) => {
+            let discovered = parse_local_companion_observation(bytes)?;
+            Ok(LocalPublicMetadataInput::Discovered {
+                companion: discovered.companion,
+                observation: discovered.observation,
+            })
         }
     }
 }
@@ -916,8 +1132,33 @@ pub(crate) fn parse_local_public_metadata(bytes: &[u8]) -> Result<LocalPublicMet
 pub(crate) fn local_promotion_evidence(
     source: &SourceTarget,
     file: Option<&ItemFile>,
+    observation: Option<&LocalObservation>,
 ) -> identity::LocalPromotionEvidence {
     let mut evidence = identity::LocalPromotionEvidence::default();
+    if let Some(obs) = observation {
+        if let Some(url) = obs.source_urls.first()
+            && facts::validate_public_url(url, "local promotion source url").is_ok()
+        {
+            evidence.source_url = Some(url.clone());
+            if let Ok(parsed) = url::Url::parse(url)
+                && let Some(host) = parsed.host_str()
+            {
+                let normalized = host.to_ascii_lowercase();
+                if facts::validate_public_text(&normalized, "local promotion origin host").is_ok() {
+                    evidence.origin_host = Some(normalized);
+                }
+            }
+        }
+        if let Some(client) = &obs.download_client {
+            let candidate = identity::LocalPromotionEvidence {
+                download_client: Some(client.clone()),
+                ..Default::default()
+            };
+            if candidate.validate().is_ok() {
+                evidence.download_client = candidate.download_client;
+            }
+        }
+    }
     if !source.name.is_empty() {
         let candidate = identity::LocalPromotionEvidence {
             original_name: Some(source.name.clone()),
@@ -941,6 +1182,67 @@ pub(crate) fn local_promotion_evidence(
     evidence
 }
 
+fn merge_promotion_evidence(
+    base: &mut identity::LocalPromotionEvidence,
+    fresh: identity::LocalPromotionEvidence,
+) {
+    if base.source_url.is_none() {
+        base.source_url = fresh.source_url;
+    }
+    if base.origin_host.is_none() {
+        base.origin_host = fresh.origin_host;
+    }
+    if base.download_client.is_none() {
+        base.download_client = fresh.download_client;
+    }
+    if base.original_name.is_none() {
+        base.original_name = fresh.original_name;
+    }
+    if base.content_hash.is_none() {
+        base.content_hash = fresh.content_hash;
+    }
+}
+
+/// Resolve an explicit or durably persisted `LocalTargetMetadata` (`local-member:<uuid>`)
+/// along with any validated `LocalObservation` for a live local-import target before
+/// ownership reservation or catalog projection.
+pub(crate) async fn resolve_local_target_metadata_with_observation(
+    management: &crate::ManagementStore,
+    workspace_id: &str,
+    effective_provider: &str,
+    source: &SourceTarget,
+    file: Option<&ItemFile>,
+) -> Result<(LocalTargetMetadata, Option<LocalObservation>)> {
+    match parse_local_public_metadata(&source.public_metadata)? {
+        LocalPublicMetadataInput::Explicit(meta) => Ok((meta, None)),
+        LocalPublicMetadataInput::Discovered {
+            companion,
+            observation,
+        } => {
+            if let (Some(LocalCompanionRole::Metadata), Some(obs), Some(file)) =
+                (companion, observation.as_ref(), file)
+            {
+                verify_local_observation_companion_hash(obs, &file.hash)?;
+            }
+            let slot_key = local_member_slot_key(&source.id)?;
+            let fresh_evidence = local_promotion_evidence(source, file, observation.as_ref());
+            let mut meta = management
+                .resolve_or_persist_local_member_metadata(
+                    workspace_id,
+                    effective_provider,
+                    &slot_key,
+                    fresh_evidence.clone(),
+                )
+                .await?;
+            merge_promotion_evidence(&mut meta.local_member.promotion_evidence, fresh_evidence);
+            if let Some(companion) = companion {
+                meta = meta.with_companion(companion);
+            }
+            Ok((meta, observation))
+        }
+    }
+}
+
 /// Resolve an explicit or durably persisted `LocalTargetMetadata` (`local-member:<uuid>`)
 /// for a live local-import target before ownership reservation or catalog projection.
 pub(crate) async fn resolve_local_target_metadata(
@@ -950,24 +1252,15 @@ pub(crate) async fn resolve_local_target_metadata(
     source: &SourceTarget,
     file: Option<&ItemFile>,
 ) -> Result<LocalTargetMetadata> {
-    match parse_local_public_metadata(&source.public_metadata)? {
-        LocalPublicMetadataInput::Explicit(meta) => Ok(meta),
-        LocalPublicMetadataInput::Discovered { companion } => {
-            let slot_key = local_member_slot_key(&source.id)?;
-            let mut meta = management
-                .resolve_or_persist_local_member_metadata(
-                    workspace_id,
-                    effective_provider,
-                    &slot_key,
-                    local_promotion_evidence(source, file),
-                )
-                .await?;
-            if let Some(companion) = companion {
-                meta = meta.with_companion(companion);
-            }
-            Ok(meta)
-        }
-    }
+    resolve_local_target_metadata_with_observation(
+        management,
+        workspace_id,
+        effective_provider,
+        source,
+        file,
+    )
+    .await
+    .map(|(meta, _)| meta)
 }
 
 /// Canonical `(work_key, member_key, variant_key)` owner tuple derived from a
@@ -1011,7 +1304,7 @@ async fn resolve_target_publication_live<'a>(
         None => request_plugin_id,
     };
     if identity::is_local_provider(effective_provider) {
-        let local_target = resolve_local_target_metadata(
+        let (local_target, observation) = resolve_local_target_metadata_with_observation(
             management,
             workspace_id,
             effective_provider,
@@ -1019,13 +1312,19 @@ async fn resolve_target_publication_live<'a>(
             Some(file),
         )
         .await?;
-        let metadata = PublicationMetadata::from_local_target(
+        let mut metadata = PublicationMetadata::from_local_target(
             &local_target,
             &source.name,
             file,
             local_collection,
         )
         .map_err(super::super::subscriptions::catalog_error)?;
+        if let Some(obs) = observation {
+            let obs_ext = obs.to_work_ext()?;
+            metadata = metadata
+                .with_work_ext(obs_ext)
+                .map_err(super::super::subscriptions::catalog_error)?;
+        }
         return Ok((effective_provider, metadata));
     }
     resolve_target_publication(
@@ -4274,6 +4573,214 @@ mod tests {
         );
 
         drop((library, jobs, store));
+        files.close().await.unwrap();
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_observation_allows_4kib_sanitized_clues_and_rejects_tampered_hash_or_unknown_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite:{}",
+            dir.path().join("local-observation-unit.db").display()
+        );
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = crate::ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let files = ManagedFiles::new(FileStore::open(dir.path().join("cas")).unwrap());
+        let workspace = "local-obs-unit-ws";
+        let library = Library::local(owner.clone(), workspace);
+        library.catalog().initialize().await.unwrap();
+
+        let sidecar_bytes = b"<movie><title>Sample Movie</title></movie>";
+        let sidecar_path = dir.path().join("clip.nfo");
+        std::fs::write(&sidecar_path, sidecar_bytes).unwrap();
+        let manifest = files.import_file(&sidecar_path).await.unwrap();
+        let sidecar_file = ItemFile {
+            hash: manifest.hash.clone(),
+            size: manifest.size,
+            media_type: "application/xml".into(),
+        };
+
+        // 1. Valid payload up to 4 KiB (larger than the old 1024-byte cap).
+        let long_desc = "a".repeat(1600);
+        let valid_payload = serde_json::to_vec(&serde_json::json!({
+            "companion": "metadata",
+            "local_observation": {
+                "schema_version": 1,
+                "sidecar_format": "nfo",
+                "sidecar_blake3": manifest.hash,
+                "media_revision": "rev-1",
+                "source_urls": ["https://archive.example/works/42"],
+                "download_client": "example-downloader",
+                "downloaded_ms": 1_765_000_000_000_i64,
+                "title": "Sample Movie",
+                "description": long_desc,
+                "authors": ["Creator One"]
+            }
+        }))
+        .unwrap();
+        assert!(valid_payload.len() > 1024 && valid_payload.len() <= MAX_LOCAL_COMPANION_BYTES);
+        let parsed = parse_local_public_metadata(&valid_payload).unwrap();
+        let LocalPublicMetadataInput::Discovered {
+            companion: Some(LocalCompanionRole::Metadata),
+            observation: Some(obs),
+        } = parsed
+        else {
+            panic!("expected discovered companion + local_observation");
+        };
+        verify_local_observation_companion_hash(&obs, &manifest.hash).unwrap();
+
+        // 2. Tampered sidecar_blake3 must fail closed.
+        let tampered_hash = "0".repeat(64);
+        assert_ne!(tampered_hash, manifest.hash);
+        let tampered_payload = serde_json::to_vec(&serde_json::json!({
+            "companion": "metadata",
+            "local_observation": {
+                "schema_version": 1,
+                "sidecar_format": "nfo",
+                "sidecar_blake3": tampered_hash
+            }
+        }))
+        .unwrap();
+        let tampered_source = SourceTarget {
+            id: "local:v1:abc:clip.nfo".into(),
+            name: "clip.nfo".into(),
+            version: "v1".into(),
+            size: Some(manifest.size),
+            directory: false,
+            public_metadata: tampered_payload,
+        };
+        let err = resolve_target_publication_live(
+            &store,
+            workspace,
+            "weft.local-import",
+            None,
+            &tampered_source,
+            &sidecar_file,
+            None,
+        )
+        .await
+        .err()
+        .expect("tampered sidecar_blake3 must be rejected");
+        assert!(is_terminal_projection_error(&err));
+
+        // 3. Unknown top-level keys, unknown nested keys, >4 KiB, and signed URLs fail closed.
+        let oversized = serde_json::to_vec(&serde_json::json!({
+            "local_observation": {
+                "schema_version": 1,
+                "description": "x".repeat(4200)
+            }
+        }))
+        .unwrap();
+        assert!(oversized.len() > MAX_LOCAL_COMPANION_BYTES);
+        for bad in [
+            oversized,
+            serde_json::to_vec(&serde_json::json!({
+                "local_observation": {
+                    "schema_version": 1,
+                    "sidecar_format": "nfo"
+                },
+                "unexpected_top_key": true
+            }))
+            .unwrap(),
+            serde_json::to_vec(&serde_json::json!({
+                "local_observation": {
+                    "schema_version": 1,
+                    "sidecar_format": "nfo",
+                    "raw_xattr": "forbidden"
+                }
+            }))
+            .unwrap(),
+            serde_json::to_vec(&serde_json::json!({
+                "local_observation": {
+                    "schema_version": 1,
+                    "source_urls": ["https://cdn.example/video.mp4?token=secret&expires=9999999"]
+                }
+            }))
+            .unwrap(),
+        ] {
+            let err = parse_local_public_metadata(&bad)
+                .expect_err("invalid local_observation must fail closed");
+            assert!(is_terminal_projection_error(&err));
+        }
+
+        // 4. Valid live resolution attaches LocalPromotionEvidence and work ext clues.
+        let valid_source = SourceTarget {
+            id: "local:v1:abc:valid-clip.nfo".into(),
+            name: "clip.nfo".into(),
+            version: "v1".into(),
+            size: Some(manifest.size),
+            directory: false,
+            public_metadata: valid_payload,
+        };
+        let (provider, metadata) = resolve_target_publication_live(
+            &store,
+            workspace,
+            "weft.local-import",
+            None,
+            &valid_source,
+            &sidecar_file,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(provider, "weft.local-import");
+        let file_id = library
+            .apply(
+                id(),
+                None,
+                vec![trove_core::library::ItemMutation::Create {
+                    temp_id: "f".into(),
+                    kind: trove_core::library::ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "clip.nfo".into(),
+                    properties: Default::default(),
+                    file: Some(sidecar_file.clone()),
+                }],
+            )
+            .await
+            .unwrap()
+            .created_items["f"]
+            .clone();
+        library
+            .catalog()
+            .project_metadata(
+                provider,
+                PublishedFile {
+                    item_id: &file_id,
+                    file: Some(&sidecar_file),
+                    ..PublishedFile::default()
+                },
+                &metadata,
+            )
+            .await
+            .unwrap();
+        let works = library.catalog().works_for_file(&file_id).await.unwrap();
+        assert_eq!(works.len(), 1);
+        let work = &works[0];
+        assert_eq!(
+            work.properties[facts::SOURCE_URL],
+            "https://archive.example/works/42"
+        );
+        assert_eq!(work.properties[facts::SOURCE_HOST], "archive.example");
+        assert_eq!(
+            work.properties[facts::EXT_PROPERTY]["local_observation"]["sidecar_blake3"],
+            manifest.hash
+        );
+        assert_eq!(
+            work.properties[facts::EXT_PROPERTY]["local_observation"]["download_client"],
+            "example-downloader"
+        );
+
+        drop((library, store));
         files.close().await.unwrap();
         owner.close().await.unwrap();
         Arc::try_unwrap(platform)

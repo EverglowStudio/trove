@@ -1023,6 +1023,20 @@ impl PublicationMetadata {
         Ok(self)
     }
 
+    /// Attach validated non-secret extension keys to `work.ext` (`trove:ext`).
+    pub fn with_work_ext(mut self, ext: Map<String, Value>) -> Result<Self, ConnectError> {
+        if ext.is_empty() {
+            return Ok(self);
+        }
+        let mut merged = self.0.work.ext.clone().unwrap_or_default();
+        for (key, value) in ext {
+            merged.insert(key, value);
+        }
+        facts::validate_ext(&merged)?;
+        self.0.work.ext = Some(merged);
+        Ok(self)
+    }
+
     /// Attach an explicit `AccountScope` to this publication metadata.
     pub fn with_account_scope(mut self, scope: AccountScope) -> Result<Self, ConnectError> {
         scope.validate()?;
@@ -2084,7 +2098,22 @@ impl Catalog<'_> {
         }
     }
 
-    async fn write_work_body_text(
+    /// Read the current text of a `trove:work`'s optional `trove:work_body` item.
+    pub async fn read_work_body_text(&self, work_id: &str) -> Result<Option<String>, ConnectError> {
+        let Some(body) = self.find_work_body(work_id).await? else {
+            return Ok(None);
+        };
+        let key = ItemBodyKey {
+            space: self.library.space(),
+            item_id: body.summary.id,
+        };
+        let current = self.library.client.item_body_get(key).await?;
+        Ok(current.text)
+    }
+
+    /// Write validated public text directly to an existing `trove:work_body` item
+    /// with optional positive `ItemVersion` CAS.
+    pub async fn write_work_body_text(
         &self,
         body_item_id: &str,
         text: &str,

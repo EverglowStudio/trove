@@ -28,6 +28,8 @@ pub mod browser_credentials;
 #[cfg(unix)]
 pub mod browser_watch;
 #[cfg(unix)]
+pub mod enrichment;
+#[cfg(unix)]
 mod error;
 #[cfg(unix)]
 pub mod external;
@@ -61,8 +63,15 @@ pub use query::{PageMetadataQuery, PageMetadataReceipt};
 pub use recently_deleted::{
     ActiveDeletionSuppression, DeletionSuppressionExport, DeletionSuppressionState,
     ExportedMemberClass, ExportedTrashMember, ExportedTrashOrigin, LocalPromotion,
-    SUPPRESSION_EXPORT_FORMAT_VERSION, SuppressionMismatch, SuppressionReplayReport,
-    SuppressionScope, SuppressionVerificationReport, UnmappedDeletionEntry,
+    PromotionSourceClass, PromotionSourcePolicy, SUPPRESSION_EXPORT_FORMAT_VERSION,
+    SuppressionMismatch, SuppressionReplayReport, SuppressionScope, SuppressionVerificationReport,
+    UnmappedDeletionEntry, WorkMemberPromotionResult, WorkPromotionOutcome, WorkPromotionRequest,
+};
+#[cfg(unix)]
+pub use runtime::scheduler::publications::{
+    LOCAL_OBSERVATION_SCHEMA_VERSION, LocalObservation, LocalPublicMetadataInput,
+    MAX_LOCAL_COMPANION_BYTES, parse_local_public_metadata,
+    verify_local_observation_companion_hash,
 };
 #[cfg(unix)]
 pub use runtime::subscription_pull;

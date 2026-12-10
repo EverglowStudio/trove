@@ -10,7 +10,11 @@ pub mod suppression_export;
 #[cfg(test)]
 mod tests;
 
-pub use promotion::{LocalPromotion, TransferredBinding};
+pub use promotion::{
+    LocalPromotion, TransferredBinding, WorkMemberPromotionResult, WorkPromotionOutcome,
+    WorkPromotionRequest,
+};
+pub use trove_core::library::catalog::projection::{PromotionSourceClass, PromotionSourcePolicy};
 pub use suppression_export::{
     ActiveDeletionSuppression, DeletionSuppressionExport, DeletionSuppressionState,
     ExportedMemberClass, ExportedTrashMember, ExportedTrashOrigin,
@@ -624,9 +628,20 @@ fn subscription_member_reserve_in_transaction<'a>(
                 {
                     persisted.metadata
                 } else {
+                    let observation = match crate::runtime::scheduler::publications::parse_local_public_metadata(
+                        &source.public_metadata,
+                    ) {
+                        Ok(crate::runtime::scheduler::publications::LocalPublicMetadataInput::Discovered {
+                            observation,
+                            ..
+                        }) => observation,
+                        _ => None,
+                    };
                     let evidence =
                         crate::runtime::scheduler::publications::local_promotion_evidence(
-                            source, None,
+                            source,
+                            None,
+                            observation.as_ref(),
                         );
                     crate::store::records::resolve_or_persist_local_member_metadata_in(
                         tx,

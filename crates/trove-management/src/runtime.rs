@@ -227,6 +227,14 @@ impl Management {
         self.scheduled_workspace().is_some()
     }
 
+    pub(crate) async fn registered_plugin_ids(&self) -> Vec<String> {
+        self.plugins.lock().await.keys().cloned().collect()
+    }
+
+    pub(crate) async fn healthy_plugin_handle(&self, provider_id: &str) -> Result<PluginHandle> {
+        self.registry.ensure_healthy_plugin(provider_id).await
+    }
+
     fn scheduled_workspace(&self) -> Option<String> {
         if self.stop.is_cancelled() {
             return None;

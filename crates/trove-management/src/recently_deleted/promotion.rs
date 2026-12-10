@@ -12,9 +12,10 @@ use trove_core::library::{
     Item, ItemContentKind, ItemEdge, ItemFile, ItemMutation, ItemRef, Library,
     catalog::{
         ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, EXTERNAL_ID_PROPERTY, LOCATED_AT_RELATION,
-        WORK_ARTIFACT_RELATION, WORK_TYPE, identity,
+        WORK_ARTIFACT_RELATION, WORK_TYPE, facts, identity,
         projection::{
-            LocalPromotionSource, PromotionOutcome, PromotionRequest, PublicationMetadata,
+            LocalPromotionSource, PromotionOutcome, PromotionRequest, PromotionSourceClass,
+            PromotionSourcePolicy, PublicationMetadata, WorkMetadataPatch,
         },
     },
     views::ProviderViewSpec,
@@ -250,29 +251,196 @@ fn decode_frozen_intent(row: &promotion_receipt::Model) -> Result<FrozenPromotio
     Ok(intent)
 }
 
+async fn synthesize_work_member_promotion_metadata(
+    library: &Library,
+    source_artifact_id: &str,
+    canonical_provider: &str,
+    target_work_external_id: &str,
+    target_media_external_id: &str,
+    work_title: &str,
+    account_scope: Option<&str>,
+) -> Result<Vec<u8>> {
+    let artifact = library
+        .get(source_artifact_id.to_owned())
+        .await
+        .map_err(catalog_error)?;
+    let reps = library
+        .query(
+            trove_core::library::ItemQuery {
+                scope: trove_core::library::ItemQueryScope::Children {
+                    parent: source_artifact_id.to_owned(),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            16,
+        )
+        .await
+        .map_err(catalog_error)?
+        .entries;
+    let primary_rep = reps
+        .iter()
+        .find(|entry| {
+            entry
+                .edge
+                .as_ref()
+                .and_then(|e| e.properties.get(facts::IS_PREFERRED))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        })
+        .or_else(|| reps.first());
+
+    let raw_name = artifact.summary.title.trim();
+    let media_name = if !raw_name.is_empty() && !raw_name.contains(['/', '\\']) {
+        raw_name.to_owned()
+    } else if let Some(rep) = primary_rep
+        && !rep.item.title.trim().is_empty()
+        && !rep.item.title.contains(['/', '\\'])
+    {
+        rep.item.title.clone()
+    } else {
+        format!("{target_media_external_id}.bin")
+    };
+
+    let media_mime = artifact
+        .properties
+        .get(facts::MEDIA_MIME)
+        .and_then(serde_json::Value::as_str)
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| {
+            primary_rep
+                .and_then(|rep| rep.item.file.as_ref())
+                .map(|f| f.media_type.as_str())
+                .filter(|m| !m.trim().is_empty())
+        });
+    let media_kind = artifact
+        .properties
+        .get(facts::MEDIA_KIND)
+        .and_then(serde_json::Value::as_str)
+        .filter(|k| !k.trim().is_empty())
+        .unwrap_or_else(|| match media_mime {
+            Some(m) if m.starts_with("video/") => "video",
+            Some(m) if m.starts_with("image/") => "image",
+            Some(m) if m.starts_with("audio/") => "audio",
+            Some("application/zip" | "application/x-7z-compressed" | "application/x-tar") => {
+                "archive"
+            }
+            Some("application/pdf" | "text/plain") => "document",
+            _ => "file",
+        });
+
+    let mut media = serde_json::json!({
+        "external_id": {
+            "namespace": canonical_provider,
+            "value": target_media_external_id,
+        },
+        "name": media_name,
+        "kind": media_kind,
+    });
+    if let Some(mime) = media_mime
+        && let Some(normalized) = trove_core::library::catalog::normalize::normalize_mime(mime)
+    {
+        media["mime"] = serde_json::Value::String(normalized);
+    }
+
+    let mut envelope = serde_json::json!({
+        "work": {
+            "external_id": {
+                "namespace": canonical_provider,
+                "value": target_work_external_id,
+            },
+            "title": work_title,
+        },
+        "media": media,
+    });
+    if let Some(scope) = account_scope {
+        envelope["account_scope"] = serde_json::Value::String(scope.to_owned());
+    }
+    let bytes = serde_json::to_vec(&envelope).map_err(|_| Error::Schema)?;
+    PublicationMetadata::parse(&bytes).map_err(catalog_error)?;
+    Ok(bytes)
+}
+
+/// Input for promoting an entire `trove:work` (single or multi-artifact) from an
+/// authorized [`PromotionSourcePolicy`] source class (`Local`, `GenericWebPage`, or
+/// host-configured `LegacyImportShell`) into a canonical provider identity.
+#[derive(Clone)]
+pub struct WorkPromotionRequest<'a> {
+    pub workspace_id: &'a str,
+    pub source_work_id: &'a str,
+    pub provider: &'a str,
+    /// Target canonical Work `external_id.value`.
+    pub target_work_external_id: &'a str,
+    /// Explicit `(source_artifact_id -> target_media_external_id.value)` mapping.
+    /// Required whenever the source Work has `>= 2` alive Artifacts; for a single
+    /// alive Artifact, omitting this maps it to `target_work_external_id`.
+    pub artifact_media_map: &'a BTreeMap<String, String>,
+    /// Optional explicit canonical Work title override (defaults to source Work title).
+    pub work_title: Option<&'a str>,
+    /// Optional explicit per-artifact `PublicationMetadata` JSON bytes keyed by `source_artifact_id`.
+    pub artifact_metadata_json: Option<&'a BTreeMap<String, Vec<u8>>>,
+    /// Optional winning metadata patch landed idempotently on the surviving canonical
+    /// Work UUID after promotion succeeds in BOTH Branch 2 (`CreatedCanonical`) and
+    /// Branch 3 (`MergedIntoExisting`), strictly respecting CRDT `trove:locked_fields`.
+    pub post_promotion_patch: Option<&'a WorkMetadataPatch>,
+    pub view: Option<&'a ProviderViewSpec>,
+    pub account_scope: Option<&'a str>,
+    pub policy: &'a PromotionSourcePolicy,
+    pub dry_run: bool,
+}
+
+/// Per-member outcome recorded during [`Management::promote_work`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkMemberPromotionResult {
+    pub source_artifact_id: String,
+    pub target_media_external_id: String,
+    pub outcome: PromotionOutcome,
+}
+
+/// Deterministic outcome of [`Management::promote_work`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkPromotionOutcome {
+    DryRun {
+        source_work_id: String,
+        source_class: PromotionSourceClass,
+        planned_members: Vec<(String, String)>,
+    },
+    Promoted {
+        canonical_work_id: String,
+        member_results: Vec<WorkMemberPromotionResult>,
+        retired_source_work: bool,
+        metadata_applied_fields: Vec<String>,
+        metadata_skipped_locked_fields: Vec<String>,
+    },
+    SuppressedByDeletion {
+        member_results: Vec<WorkMemberPromotionResult>,
+    },
+    Conflict {
+        reason: String,
+        member_results: Vec<WorkMemberPromotionResult>,
+    },
+}
+
 impl Management {
-    /// Promote a local `trove:artifact` into a canonical provider entity:
-    ///
-    /// - Phase 1: enforces unique admission per `(workspace, source_artifact_id)` and
-    ///   persists a frozen promotion intent (target, prior source bindings, command digest)
-    ///   BEFORE any graph mutation.
-    /// - Branch 1: consults `trove_management_recently_deleted` for the canonical
-    ///   member identity (and variant-scoped deletions) and aborts without resurrecting
-    ///   deleted canonical members.
-    /// - Branch 2: atomically creates canonical Work/Artifact (reusing any retained
-    ///   Work UUID from `recently_deleted`), relinks representations, `trove:located_at`,
-    ///   and user curation, and retires the old local shell.
-    /// - Branch 3: atomically merges into an existing canonical entity by
-    ///   `variant_key` deduplication (aborting with `Conflict` on byte clash)
-    ///   and retires the old local shell.
-    ///
-    /// Retrying after a crash (including after graph commit before receipt finalization)
-    /// proves from the persisted intent + graph state that this exact command retired
-    /// the source item, recovers target UUIDs/edges, and idempotently completes ownership
-    /// transfer without ever conflating concurrent user deletion or competing promotions.
+    /// Promote a local `trove:artifact` into a canonical provider entity using the
+    /// default restrictive `PromotionSourcePolicy::local_only()` policy.
     pub async fn promote_local_member(
         &self,
         request: LocalPromotion<'_>,
+    ) -> Result<PromotionOutcome> {
+        self.promote_member_with_policy(request, &PromotionSourcePolicy::local_only())
+            .await
+    }
+
+    /// Promote a `trove:artifact` authorized by a host-owned [`PromotionSourcePolicy`]
+    /// (`Local`, `GenericWebPage`, or registered `LegacyImportShell`) into a canonical
+    /// provider entity via the 2-phase deletion-suppression + receipt protocol.
+    pub async fn promote_member_with_policy(
+        &self,
+        request: LocalPromotion<'_>,
+        policy: &PromotionSourcePolicy,
     ) -> Result<PromotionOutcome> {
         let resolved_view = match request.view {
             Some(_) => None,
@@ -283,28 +451,396 @@ impl Management {
             ..request
         };
         self.store
-            .promote_local_member(&self.platform, effective)
+            .promote_member_with_policy(&self.platform, effective, policy)
             .await
+    }
+
+    /// Promote all alive Artifacts under a source `trove:work` authorized by
+    /// `request.policy` into a canonical provider Work, failing closed on ambiguous
+    /// multi-artifact mappings or unauthorized canonical providers, and idempotently
+    /// landing `post_promotion_patch` on the surviving canonical Work UUID in BOTH
+    /// Branch 2 (`CreatedCanonical`) and Branch 3 (`MergedIntoExisting`).
+    pub async fn promote_work(
+        &self,
+        request: WorkPromotionRequest<'_>,
+    ) -> Result<WorkPromotionOutcome> {
+        let resolved_view = match request.view {
+            Some(_) => None,
+            None => self.provider_view(request.provider).await,
+        };
+        let effective = WorkPromotionRequest {
+            view: request.view.or(resolved_view.as_ref()),
+            ..request
+        };
+        Box::pin(self.store.promote_work(&self.platform, effective)).await
     }
 }
 
 impl ManagementStore {
     /// Store-level entry point for the two-phase recoverable 3-branch atomic
-    /// `local -> provider` promotion transaction.
+    /// `local -> provider` promotion transaction (`PromotionSourcePolicy::local_only()`).
     pub async fn promote_local_member(
         &self,
         platform: &weft_storage::Store,
         request: LocalPromotion<'_>,
     ) -> Result<PromotionOutcome> {
+        self.promote_member_with_policy(platform, request, &PromotionSourcePolicy::local_only())
+            .await
+    }
+
+    /// Store-level entry point for policy-authorized member promotion (`Local`,
+    /// `GenericWebPage`, or host-configured `LegacyImportShell`).
+    pub async fn promote_member_with_policy(
+        &self,
+        platform: &weft_storage::Store,
+        request: LocalPromotion<'_>,
+        policy: &PromotionSourcePolicy,
+    ) -> Result<PromotionOutcome> {
         #[cfg(test)]
         {
-            Box::pin(self.promote_local_member_inner(platform, request, PromotionCrashPoint::None))
-                .await
+            Box::pin(self.promote_local_member_inner(
+                platform,
+                request,
+                policy,
+                PromotionCrashPoint::None,
+            ))
+            .await
         }
         #[cfg(not(test))]
         {
-            Box::pin(self.promote_local_member_inner(platform, request)).await
+            Box::pin(self.promote_local_member_inner(platform, request, policy)).await
         }
+    }
+
+    /// Store-level multi-source Work promotion orchestrator with explicit
+    /// `(source_artifact_id -> target_media_external_id)` mapping validation and
+    /// post-promotion metadata landing across BOTH Branch 2 and Branch 3.
+    pub async fn promote_work(
+        &self,
+        platform: &weft_storage::Store,
+        request: WorkPromotionRequest<'_>,
+    ) -> Result<WorkPromotionOutcome> {
+        Box::pin(self.promote_work_inner(platform, request)).await
+    }
+
+    async fn promote_work_inner(
+        &self,
+        platform: &weft_storage::Store,
+        request: WorkPromotionRequest<'_>,
+    ) -> Result<WorkPromotionOutcome> {
+        store::text(request.workspace_id, 256)?;
+        store::uuid(request.source_work_id)?;
+        store::text(request.provider, 128)?;
+        store::text(request.target_work_external_id, 2048)?;
+        if let Some(view) = request.view {
+            view.validate().map_err(catalog_error)?;
+        }
+        if let Some(scope) = request.account_scope {
+            identity::AccountScope::account(scope).map_err(catalog_error)?;
+        }
+
+        let library = self.library(request.workspace_id)?;
+        let catalog = library.catalog();
+        let source_work = catalog
+            .get(request.source_work_id.to_owned())
+            .await
+            .map_err(catalog_error)?;
+        if !source_work.summary.alive
+            || !source_work.summary.types.iter().any(|ty| ty == WORK_TYPE)
+        {
+            return Err(Error::Invalid("promotion source work must be an alive trove:work"));
+        }
+
+        // Enumerate all alive child Artifacts under `source_work_id` deterministically.
+        let mut artifact_ids = Vec::new();
+        let mut after = String::new();
+        loop {
+            let page = library
+                .query(
+                    trove_core::library::ItemQuery {
+                        scope: trove_core::library::ItemQueryScope::Children {
+                            parent: request.source_work_id.to_owned(),
+                            relation: WORK_ARTIFACT_RELATION.into(),
+                        },
+                        predicate: trove_core::library::ItemFilter {
+                            types: vec![ARTIFACT_TYPE.into()],
+                            properties: Vec::new(),
+                        }
+                        .into(),
+                        order: Vec::new(),
+                    },
+                    after,
+                    128,
+                )
+                .await
+                .map_err(catalog_error)?;
+            for entry in page.entries {
+                if entry.item.alive {
+                    artifact_ids.push(entry.item.id);
+                }
+            }
+            if !page.has_more {
+                break;
+            }
+            after = page.through;
+        }
+        artifact_ids.sort();
+        artifact_ids.dedup();
+
+        if artifact_ids.is_empty() {
+            return Ok(WorkPromotionOutcome::Conflict {
+                reason: "source work has no live artifacts to promote".into(),
+                member_results: Vec::new(),
+            });
+        }
+
+        // Authorize EVERY alive artifact strictly against `request.policy` before doing anything.
+        let mut resolved_source_class: Option<PromotionSourceClass> = None;
+        for artifact_id in &artifact_ids {
+            let class = catalog
+                .classify_promotion_source(artifact_id, request.policy)
+                .await
+                .map_err(catalog_error)?;
+            if identity::providers_equivalent(class.canonical_source_provider(), request.provider) {
+                return Err(catalog_error(connectrpc::ConnectError::failed_precondition(
+                    "promotion target provider must differ from source provider",
+                )));
+            }
+            if let Some(prev) = &resolved_source_class {
+                if prev != &class {
+                    return Ok(WorkPromotionOutcome::Conflict {
+                        reason: "source work artifacts have mixed promotion source classes".into(),
+                        member_results: Vec::new(),
+                    });
+                }
+            } else {
+                resolved_source_class = Some(class);
+            }
+        }
+        let source_class = resolved_source_class.expect("non-empty artifacts");
+
+        // Construct explicit, deterministic `(source_artifact_id -> target_media_external_id)` mapping.
+        let mut planned_members: Vec<(String, String)> = Vec::with_capacity(artifact_ids.len());
+        if !request.artifact_media_map.is_empty() {
+            let alive_set: BTreeSet<&str> = artifact_ids.iter().map(String::as_str).collect();
+            for key in request.artifact_media_map.keys() {
+                if !alive_set.contains(key.as_str()) {
+                    return Ok(WorkPromotionOutcome::Conflict {
+                        reason: format!(
+                            "artifact_media_map references unknown or inactive artifact '{key}'"
+                        ),
+                        member_results: Vec::new(),
+                    });
+                }
+            }
+            let mut used_targets = BTreeSet::new();
+            for artifact_id in &artifact_ids {
+                let Some(media_ext) = request.artifact_media_map.get(artifact_id) else {
+                    return Ok(WorkPromotionOutcome::Conflict {
+                        reason: format!(
+                            "artifact_media_map is missing mapping for artifact '{artifact_id}'"
+                        ),
+                        member_results: Vec::new(),
+                    });
+                };
+                if media_ext.trim().is_empty() {
+                    return Ok(WorkPromotionOutcome::Conflict {
+                        reason: format!(
+                            "artifact_media_map has empty media external_id for artifact '{artifact_id}'"
+                        ),
+                        member_results: Vec::new(),
+                    });
+                }
+                if !used_targets.insert(media_ext.clone()) {
+                    return Ok(WorkPromotionOutcome::Conflict {
+                        reason: format!(
+                            "duplicate target media external_id '{media_ext}' in artifact_media_map"
+                        ),
+                        member_results: Vec::new(),
+                    });
+                }
+                planned_members.push((artifact_id.clone(), media_ext.clone()));
+            }
+        } else if let Some(explicit_meta) = request.artifact_metadata_json
+            && artifact_ids
+                .iter()
+                .all(|id| explicit_meta.contains_key(id.as_str()))
+        {
+            let mut used_targets = BTreeSet::new();
+            let requested_scope = identity::AccountScope::from_optional(request.account_scope)
+                .map_err(catalog_error)?;
+            for artifact_id in &artifact_ids {
+                let raw = &explicit_meta[artifact_id];
+                let parsed = PublicationMetadata::parse(raw).map_err(catalog_error)?;
+                let effective_scope = parsed
+                    .effective_account_scope(request.provider, &requested_scope)
+                    .map_err(catalog_error)?;
+                let member_key = parsed
+                    .member_external_id_scoped(request.provider, &effective_scope)
+                    .and_then(|ext| ext.key())
+                    .map_err(catalog_error)?;
+                if !used_targets.insert(member_key.clone()) {
+                    return Ok(WorkPromotionOutcome::Conflict {
+                        reason: "duplicate canonical target media identity across work artifacts"
+                            .into(),
+                        member_results: Vec::new(),
+                    });
+                }
+                planned_members.push((artifact_id.clone(), member_key));
+            }
+        } else if artifact_ids.len() == 1 {
+            planned_members.push((
+                artifact_ids[0].clone(),
+                request.target_work_external_id.to_owned(),
+            ));
+        } else {
+            return Ok(WorkPromotionOutcome::Conflict {
+                reason: format!(
+                    "source work '{}' has {} live artifacts; explicit artifact_media_map is required",
+                    request.source_work_id,
+                    artifact_ids.len()
+                ),
+                member_results: Vec::new(),
+            });
+        }
+
+        if request.dry_run {
+            return Ok(WorkPromotionOutcome::DryRun {
+                source_work_id: request.source_work_id.to_owned(),
+                source_class,
+                planned_members,
+            });
+        }
+
+        let canonical_provider =
+            identity::canonical_publication_provider(request.provider).map_err(catalog_error)?;
+        let effective_title = request
+            .work_title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(&source_work.summary.title);
+
+        let mut member_results = Vec::with_capacity(planned_members.len());
+        let mut canonical_work_id: Option<String> = None;
+        let mut retired_source_work = false;
+        let mut all_suppressed = true;
+        let mut first_conflict: Option<String> = None;
+
+        for (artifact_id, target_media_ext) in planned_members {
+            let meta_bytes = if let Some(explicit) = request
+                .artifact_metadata_json
+                .and_then(|map| map.get(&artifact_id))
+            {
+                explicit.clone()
+            } else {
+                synthesize_work_member_promotion_metadata(
+                    &library,
+                    &artifact_id,
+                    &canonical_provider,
+                    request.target_work_external_id,
+                    &target_media_ext,
+                    effective_title,
+                    request.account_scope,
+                )
+                .await?
+            };
+            let outcome = Box::pin(self.promote_member_with_policy(
+                platform,
+                LocalPromotion {
+                    workspace_id: request.workspace_id,
+                    source_artifact_id: &artifact_id,
+                    provider: request.provider,
+                    metadata_json: &meta_bytes,
+                    view: request.view,
+                    account_scope: request.account_scope,
+                },
+                request.policy,
+            ))
+            .await?;
+            match &outcome {
+                PromotionOutcome::CreatedCanonical {
+                    work_id,
+                    retired_work_id,
+                    ..
+                }
+                | PromotionOutcome::MergedIntoExisting {
+                    work_id,
+                    retired_work_id,
+                    ..
+                } => {
+                    all_suppressed = false;
+                    if retired_work_id.as_deref() == Some(request.source_work_id) {
+                        retired_source_work = true;
+                    }
+                    if let Some(prev) = &canonical_work_id {
+                        if prev != work_id {
+                            first_conflict.get_or_insert_with(|| {
+                                "promoted work members resolved to different canonical work IDs"
+                                    .into()
+                            });
+                        }
+                    } else {
+                        canonical_work_id = Some(work_id.clone());
+                    }
+                }
+                PromotionOutcome::SuppressedByDeletion { .. } => {}
+                PromotionOutcome::Conflict { reason } => {
+                    all_suppressed = false;
+                    first_conflict.get_or_insert_with(|| reason.clone());
+                }
+            }
+            member_results.push(WorkMemberPromotionResult {
+                source_artifact_id: artifact_id,
+                target_media_external_id: target_media_ext,
+                outcome,
+            });
+            if first_conflict.is_some() {
+                break;
+            }
+        }
+
+        if let Some(reason) = first_conflict {
+            return Ok(WorkPromotionOutcome::Conflict {
+                reason,
+                member_results,
+            });
+        }
+        if all_suppressed {
+            return Ok(WorkPromotionOutcome::SuppressedByDeletion { member_results });
+        }
+        let canonical_work_id = canonical_work_id.ok_or(Error::Schema)?;
+
+        // Post-promotion metadata landing step covering BOTH Branch 2 (`CreatedCanonical`)
+        // AND Branch 3 (`MergedIntoExisting`), strictly respecting CRDT `trove:locked_fields`.
+        let (metadata_applied_fields, metadata_skipped_locked_fields) =
+            if let Some(patch) = request.post_promotion_patch {
+                let target_work = catalog
+                    .get(canonical_work_id.clone())
+                    .await
+                    .map_err(catalog_error)?;
+                if target_work.summary.alive {
+                    let patched = Box::pin(catalog.patch_work_metadata(
+                        &canonical_work_id,
+                        patch,
+                        None,
+                        None,
+                    ))
+                    .await
+                    .map_err(catalog_error)?;
+                    (patched.applied_fields, patched.skipped_locked_fields)
+                } else {
+                    (Vec::new(), Vec::new())
+                }
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
+        Ok(WorkPromotionOutcome::Promoted {
+            canonical_work_id,
+            member_results,
+            retired_source_work,
+            metadata_applied_fields,
+            metadata_skipped_locked_fields,
+        })
     }
 
     #[cfg(test)]
@@ -314,13 +850,20 @@ impl ManagementStore {
         request: LocalPromotion<'_>,
         crash: PromotionCrashPoint,
     ) -> Result<PromotionOutcome> {
-        Box::pin(self.promote_local_member_inner(platform, request, crash)).await
+        Box::pin(self.promote_local_member_inner(
+            platform,
+            request,
+            &PromotionSourcePolicy::local_only(),
+            crash,
+        ))
+        .await
     }
 
     async fn promote_local_member_inner(
         &self,
         platform: &weft_storage::Store,
         request: LocalPromotion<'_>,
+        policy: &PromotionSourcePolicy,
         #[cfg(test)] crash: PromotionCrashPoint,
     ) -> Result<PromotionOutcome> {
         store::text(request.workspace_id, 256)?;
@@ -403,7 +946,7 @@ impl ManagementStore {
                         return self.replay_committed_receipt(&receipt).await;
                     }
                     STATUS_GRAPH_COMMITTED => {
-                        self.finalize_promotion_receipt(&receipt).await?;
+                        Box::pin(self.finalize_promotion_receipt(&receipt)).await?;
                         return self.replay_committed_receipt(&receipt).await;
                     }
                     STATUS_PREPARED => {
@@ -413,9 +956,10 @@ impl ManagementStore {
                             .await
                             .map_err(catalog_error)?;
                         if !source.summary.alive {
-                            return self
-                                .recover_prepared_promotion(platform, &library, &receipt, &intent)
-                                .await;
+                            return Box::pin(self.recover_prepared_promotion(
+                                platform, &library, &receipt, &intent,
+                            ))
+                            .await;
                         }
                         cached_source = Some(source);
                         existing_prepared = Some((receipt, intent));
@@ -442,8 +986,8 @@ impl ManagementStore {
                     )
                     .await;
                 }
-                return catalog
-                    .promote_local_member(PromotionRequest {
+                return Box::pin(catalog.promote_member(
+                    PromotionRequest {
                         source_artifact_id: request.source_artifact_id,
                         provider: request.provider,
                         metadata: &metadata,
@@ -454,9 +998,11 @@ impl ManagementStore {
                         retained_work_id: None,
                         block_work_retirement: false,
                         retained_source_bindings: BTreeSet::new(),
-                    })
-                    .await
-                    .map_err(catalog_error);
+                    },
+                    policy,
+                ))
+                .await
+                .map_err(catalog_error);
             }
 
             let source = match cached_source {
@@ -473,7 +1019,7 @@ impl ManagementStore {
             }
 
             let inspected_source = catalog
-                .inspect_local_promotion_source(request.source_artifact_id)
+                .inspect_promotion_source(request.source_artifact_id, policy)
                 .await
                 .map_err(catalog_error)?;
 
@@ -484,16 +1030,15 @@ impl ManagementStore {
                 old_source_member_key,
                 block_work_retirement,
                 retained_source_bindings,
-            ) = match self
-                .inspect_source_for_promotion(
-                    &library,
-                    &source,
-                    &inspected_source,
-                    &request,
-                    &metadata,
-                    &member_key,
-                )
-                .await?
+            ) = match Box::pin(self.inspect_source_for_promotion(
+                &library,
+                &source,
+                &inspected_source,
+                &request,
+                &metadata,
+                &member_key,
+            ))
+            .await?
             {
                 SourceInspection::Ready {
                     reps,
@@ -554,8 +1099,8 @@ impl ManagementStore {
                     )
                     .await;
                 }
-                return catalog
-                    .promote_local_member(PromotionRequest {
+                return Box::pin(catalog.promote_member(
+                    PromotionRequest {
                         source_artifact_id: request.source_artifact_id,
                         provider: request.provider,
                         metadata: &metadata,
@@ -566,9 +1111,11 @@ impl ManagementStore {
                         retained_work_id: None,
                         block_work_retirement,
                         retained_source_bindings,
-                    })
-                    .await
-                    .map_err(catalog_error);
+                    },
+                    policy,
+                ))
+                .await
+                .map_err(catalog_error);
             }
 
             // Reuse any retained canonical Work UUID from `recently_deleted` so a
@@ -629,13 +1176,12 @@ impl ManagementStore {
                         unhid_retained_work: false,
                         block_work_retirement,
                     };
-                    match self
-                        .admit_promotion_intent(
-                            request.workspace_id,
-                            request.source_artifact_id,
-                            &candidate_intent,
-                        )
-                        .await?
+                    match Box::pin(self.admit_promotion_intent(
+                        request.workspace_id,
+                        request.source_artifact_id,
+                        &candidate_intent,
+                    ))
+                    .await?
                     {
                         AdmitIntent::Prepared(row) => {
                             let intent = decode_frozen_intent(&row)?;
@@ -643,7 +1189,7 @@ impl ManagementStore {
                         }
                         AdmitIntent::AlreadyCommitted(receipt) => {
                             if receipt.status == STATUS_GRAPH_COMMITTED {
-                                self.finalize_promotion_receipt(&receipt).await?;
+                                Box::pin(self.finalize_promotion_receipt(&receipt)).await?;
                             }
                             return self.replay_committed_receipt(&receipt).await;
                         }
@@ -683,89 +1229,26 @@ impl ManagementStore {
                 && !retained_work.summary.alive
                 && !intent.unhid_retained_work
             {
-                let live_works = catalog
-                    .lookup(
-                        Some(WORK_TYPE.into()),
-                        frozen_work_ext.clone(),
-                        String::new(),
-                        2,
-                    )
-                    .await
-                    .map_err(catalog_error)?;
-                if !live_works.entries.is_empty() {
-                    self.abort_prepared_intent(
-                        platform,
-                        &library,
-                        &prepared_row,
-                        &intent,
-                        &expected_version,
-                    )
-                    .await;
-                    return Ok(PromotionOutcome::Conflict {
-                        reason: "ambiguous canonical target work identity".into(),
-                    });
-                }
-                let unhide_cmd = format!(
-                    "trove:catalog:promote-unhide-work:{}:{}:{}",
-                    retained_work.summary.id,
-                    request.source_artifact_id,
-                    &prepared_row.command_digest[..16]
-                );
-                let space = library.space();
-                let changes = vec![ItemMutation::SetManagedItemHidden {
-                    item: ItemRef::Id(retained_work.summary.id.clone()),
-                    tag: retained_work.summary.id.clone(),
-                    hidden: false,
-                }];
-                let tx = self.begin().await?;
-                let unhide_result = async {
-                    let current_row = promotion_receipt::Entity::find_by_id((
-                        request.workspace_id.to_owned(),
-                        request.source_artifact_id.to_owned(),
-                    ))
-                    .one(&tx)
-                    .await?
-                    .ok_or(Error::Conflict)?;
-                    if current_row.status != STATUS_PREPARED
-                        || current_row.command_digest != prepared_row.command_digest
-                    {
-                        return Err(Error::Conflict);
-                    }
-                    let (applied, committed) = platform
-                        .item_mutate_for_publish(
-                            &tx,
-                            &space,
-                            &unhide_cmd,
-                            &expected_version,
-                            &changes,
-                        )
-                        .await
-                        .map_err(|error| {
-                            if matches!(error, ItemError::StaleVersion) {
-                                Error::Conflict
-                            } else {
-                                item_error(error)
-                            }
-                        })?;
-                    if !applied.receipt.applied || !applied.receipt.durable {
-                        return Err(Error::Schema);
-                    }
-                    let mut updated_intent = intent.clone();
-                    updated_intent.unhid_retained_work = true;
-                    updated_intent.expected_version = applied.state.applied_version.clone();
-                    let intent_json =
-                        serde_json::to_string(&updated_intent).map_err(|_| Error::Schema)?;
-                    let mut active: promotion_receipt::ActiveModel = current_row.into();
-                    active.intent_json = Set(intent_json);
-                    active.update(&tx).await?;
-                    Ok((applied, committed, updated_intent))
-                }
-                .await;
-                match store::finish(tx, unhide_result).await {
-                    Ok((applied, committed, updated_intent)) => {
-                        platform.publish_committed_items(&space, committed);
-                        expected_version = applied.state.applied_version;
+                match Box::pin(self.unhide_retained_work_for_promotion(
+                    platform,
+                    &library,
+                    &request,
+                    &prepared_row,
+                    &intent,
+                    retained_work,
+                    &frozen_work_ext,
+                    &expected_version,
+                ))
+                .await
+                {
+                    Ok(Some((new_version, updated_intent))) => {
+                        expected_version = new_version;
                         intent = updated_intent;
+                    }
+                    Ok(None) => {
+                        return Ok(PromotionOutcome::Conflict {
+                            reason: "ambiguous canonical target work identity".into(),
+                        });
                     }
                     Err(Error::Conflict) if attempt == 0 => {
                         continue;
@@ -789,10 +1272,10 @@ impl ManagementStore {
                 return Err(Error::Invalid("injected crash after unhide retained work"));
             }
 
-            // Phase 2: Commit the atomic graph promotion via `Catalog::promote_local_member`
-            // strictly from the frozen promotion intent.
-            let outcome = match catalog
-                .promote_local_member(PromotionRequest {
+            // Phase 2: Commit the atomic graph promotion via `Catalog::promote_member`
+            // strictly from the frozen promotion intent and host promotion policy.
+            let outcome = match Box::pin(catalog.promote_member(
+                PromotionRequest {
                     source_artifact_id: request.source_artifact_id,
                     provider: &intent.provider,
                     metadata: &frozen_metadata,
@@ -803,8 +1286,10 @@ impl ManagementStore {
                     retained_work_id: intent.retained_work_id.as_deref(),
                     block_work_retirement: intent.block_work_retirement,
                     retained_source_bindings: BTreeSet::new(),
-                })
-                .await
+                },
+                policy,
+            ))
+            .await
             {
                 Ok(outcome) => outcome,
                 Err(error) => {
@@ -815,9 +1300,13 @@ impl ManagementStore {
                         .await
                         .is_ok_and(|item| item.summary.alive);
                     if !source_still_alive {
-                        return self
-                            .recover_prepared_promotion(platform, &library, &prepared_row, &intent)
-                            .await;
+                        return Box::pin(self.recover_prepared_promotion(
+                            platform,
+                            &library,
+                            &prepared_row,
+                            &intent,
+                        ))
+                        .await;
                     }
                     if error.code == weft_core::ErrorCode::Aborted && attempt == 0 {
                         continue;
@@ -882,31 +1371,116 @@ impl ManagementStore {
                 return Err(Error::Invalid("injected crash after graph commit"));
             }
 
-            let transferred_bindings = self
-                .collect_transferred_bindings(
-                    &library,
-                    request.source_artifact_id,
-                    intent.old_work_id.as_deref(),
-                    intent.old_source_member_key.as_deref(),
-                    &intent.prior_bindings,
-                    &target_artifact_id,
-                    &retired_binding_edge_ids,
-                    &created_binding_edge_ids,
-                )
-                .await?;
-            let receipt = self
-                .record_promotion_graph_committed(
-                    &prepared_row,
-                    &target_work_id,
-                    &target_artifact_id,
-                    retired_work_id.as_deref(),
-                    &transferred_bindings,
-                )
-                .await?;
-            self.finalize_promotion_receipt(&receipt).await?;
+            let transferred_bindings = Box::pin(self.collect_transferred_bindings(
+                &library,
+                request.source_artifact_id,
+                intent.old_work_id.as_deref(),
+                intent.old_source_member_key.as_deref(),
+                &intent.prior_bindings,
+                &target_artifact_id,
+                &retired_binding_edge_ids,
+                &created_binding_edge_ids,
+            ))
+            .await?;
+            let receipt = Box::pin(self.record_promotion_graph_committed(
+                &prepared_row,
+                &target_work_id,
+                &target_artifact_id,
+                retired_work_id.as_deref(),
+                &transferred_bindings,
+            ))
+            .await?;
+            Box::pin(self.finalize_promotion_receipt(&receipt)).await?;
             return Ok(outcome);
         }
         Err(Error::Conflict)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn unhide_retained_work_for_promotion(
+        &self,
+        platform: &weft_storage::Store,
+        library: &Library,
+        request: &LocalPromotion<'_>,
+        prepared_row: &promotion_receipt::Model,
+        intent: &FrozenPromotionIntent,
+        retained_work: &Item,
+        frozen_work_ext: &trove_core::library::catalog::ExternalId,
+        expected_version: &weft_core::items::ItemVersion,
+    ) -> Result<Option<(weft_core::items::ItemVersion, FrozenPromotionIntent)>> {
+        let catalog = library.catalog();
+        let live_works = catalog
+            .lookup(
+                Some(WORK_TYPE.into()),
+                frozen_work_ext.clone(),
+                String::new(),
+                2,
+            )
+            .await
+            .map_err(catalog_error)?;
+        if !live_works.entries.is_empty() {
+            self.abort_prepared_intent(
+                platform,
+                library,
+                prepared_row,
+                intent,
+                expected_version,
+            )
+            .await;
+            return Ok(None);
+        }
+        let unhide_cmd = format!(
+            "trove:catalog:promote-unhide-work:{}:{}:{}",
+            retained_work.summary.id,
+            request.source_artifact_id,
+            &prepared_row.command_digest[..16]
+        );
+        let space = library.space();
+        let changes = vec![ItemMutation::SetManagedItemHidden {
+            item: ItemRef::Id(retained_work.summary.id.clone()),
+            tag: retained_work.summary.id.clone(),
+            hidden: false,
+        }];
+        let tx = self.begin().await?;
+        let unhide_result = async {
+            let current_row = promotion_receipt::Entity::find_by_id((
+                request.workspace_id.to_owned(),
+                request.source_artifact_id.to_owned(),
+            ))
+            .one(&tx)
+            .await?
+            .ok_or(Error::Conflict)?;
+            if current_row.status != STATUS_PREPARED
+                || current_row.command_digest != prepared_row.command_digest
+            {
+                return Err(Error::Conflict);
+            }
+            let (applied, committed) = platform
+                .item_mutate_for_publish(&tx, &space, &unhide_cmd, expected_version, &changes)
+                .await
+                .map_err(|error| {
+                    if matches!(error, ItemError::StaleVersion) {
+                        Error::Conflict
+                    } else {
+                        item_error(error)
+                    }
+                })?;
+            if !applied.receipt.applied || !applied.receipt.durable {
+                return Err(Error::Schema);
+            }
+            let mut updated_intent = intent.clone();
+            updated_intent.unhid_retained_work = true;
+            updated_intent.expected_version = applied.state.applied_version.clone();
+            let intent_json = serde_json::to_string(&updated_intent).map_err(|_| Error::Schema)?;
+            let mut active: promotion_receipt::ActiveModel = current_row.into();
+            active.intent_json = Set(intent_json);
+            active.update(&tx).await?;
+            Ok((applied, committed, updated_intent))
+        }
+        .await;
+        let (applied, committed, updated_intent) = store::finish(tx, unhide_result).await?;
+        platform.publish_committed_items(&space, committed);
+        Ok(Some((applied.state.applied_version, updated_intent)))
     }
 
     async fn admit_promotion_intent(
@@ -1485,6 +2059,24 @@ impl ManagementStore {
         intent: &FrozenPromotionIntent,
         expected_version: &weft_core::items::ItemVersion,
     ) {
+        Box::pin(self.abort_prepared_intent_inner(
+            platform,
+            library,
+            prepared_row,
+            intent,
+            expected_version,
+        ))
+        .await
+    }
+
+    async fn abort_prepared_intent_inner(
+        &self,
+        platform: &weft_storage::Store,
+        library: &Library,
+        prepared_row: &promotion_receipt::Model,
+        intent: &FrozenPromotionIntent,
+        expected_version: &weft_core::items::ItemVersion,
+    ) {
         if intent.unhid_retained_work
             && let Some(work_id) = intent.retained_work_id.as_deref()
         {
@@ -1689,6 +2281,24 @@ impl ManagementStore {
                         .await?;
                 for sib in &siblings {
                     if sib.child == request.source_artifact_id {
+                        continue;
+                    }
+                    // Sibling artifacts already promoted via a durable receipt are retired
+                    // by promotion (not trashed/hidden in `recently_deleted`), so they must
+                    // NOT block retiring the old source Work once the final artifact moves.
+                    let sib_promoted = promotion_receipt::Entity::find_by_id((
+                        request.workspace_id.to_owned(),
+                        sib.child.clone(),
+                    ))
+                    .one(&tx)
+                    .await?
+                    .is_some_and(|r| {
+                        matches!(
+                            r.status.as_str(),
+                            STATUS_GRAPH_COMMITTED | STATUS_COMPLETED
+                        )
+                    });
+                    if sib_promoted {
                         continue;
                     }
                     if !sib.alive {
