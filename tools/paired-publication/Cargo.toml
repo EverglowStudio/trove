@@ -16,13 +16,13 @@ sea-orm = { version = "=2.0.2", default-features = false, features = ["sqlx-post
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "7f1346192a900a6b12f66f880adb788156d7af42", features = ["postgres"] }
-weft-ingest = { git = "https://github.com/EverglowStudio/weft.git", rev = "7f1346192a900a6b12f66f880adb788156d7af42", features = ["postgres"] }
-weft-storage = { git = "https://github.com/EverglowStudio/weft.git", rev = "7f1346192a900a6b12f66f880adb788156d7af42", features = ["postgres"] }
+weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "c0d67f4cfabe026f7d6f80cb2c6a85e705cfbbde", features = ["postgres"] }
+weft-ingest = { git = "https://github.com/EverglowStudio/weft.git", rev = "c0d67f4cfabe026f7d6f80cb2c6a85e705cfbbde", features = ["postgres"] }
+weft-storage = { git = "https://github.com/EverglowStudio/weft.git", rev = "c0d67f4cfabe026f7d6f80cb2c6a85e705cfbbde", features = ["postgres"] }
 
 [patch.crates-io]
-tracing-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "7f1346192a900a6b12f66f880adb788156d7af42" }
-generic-btree = { git = "https://github.com/EverglowStudio/weft.git", rev = "7f1346192a900a6b12f66f880adb788156d7af42" }
+tracing-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "c0d67f4cfabe026f7d6f80cb2c6a85e705cfbbde" }
+generic-btree = { git = "https://github.com/EverglowStudio/weft.git", rev = "c0d67f4cfabe026f7d6f80cb2c6a85e705cfbbde" }
 
 [profile.release]
 strip = "debuginfo"

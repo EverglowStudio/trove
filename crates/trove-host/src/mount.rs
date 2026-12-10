@@ -303,6 +303,16 @@ impl TroveHost {
             .map_err(Error::from)
     }
 
+    /// Unpublish an active saved derived boundary from the attached mount host.
+    pub async fn unpublish_view(&self, boundary_id: String) -> Result<bool> {
+        let attached = self.attached_mount_context()?;
+        attached
+            .host
+            .unpublish_derived(boundary_id)
+            .await
+            .map_err(Error::from)
+    }
+
     pub async fn refresh_views(&self) -> Result<bool> {
         let attached = self.attached_mount_context()?;
         if let Some(namespace) = attached.namespace {

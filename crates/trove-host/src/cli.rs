@@ -676,6 +676,12 @@ async fn run(
                 if let Some(plugins) = plugins {
                     plugins.restore(host.management().as_ref()).await?;
                 }
+                if let Some(bridge_config) = browser_bridge
+                    .as_mut()
+                    .and_then(browser_bridge::PreparedBridge::take_config)
+                {
+                    browser_bridge_live = Some(host.enable_native_browser_bridge(bridge_config)?);
+                }
                 #[cfg(target_os = "macos")]
                 let mounted = if let Some((options, initialize)) = command.mount() {
                     if let Some(peer) = remote.as_deref_mut() {
@@ -728,12 +734,6 @@ async fn run(
                     Some(mounted)
                 } else { None };
                 let endpoints = host.listen()?;
-                if let Some(bridge_config) = browser_bridge
-                    .as_mut()
-                    .and_then(browser_bridge::PreparedBridge::take_config)
-                {
-                    browser_bridge_live = Some(host.enable_native_browser_bridge(bridge_config)?);
-                }
                 let status = serde_json::json!({"management_socket":endpoints.management,"platform_socket":endpoints.platform});
                 #[cfg(target_os = "macos")]
                 let status = if let Some(mounted) = mounted {

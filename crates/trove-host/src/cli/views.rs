@@ -252,13 +252,49 @@ pub(super) async fn publish(
         .await
         .map_err(weft_file_host::Error::from)?;
 
-    // Resolve saved view identities up front so foreground views (`rated`,
-    // `date-type`, `native`) always publish ahead of heavy views
-    // (`imported-file`, `_objects`).
+    // Resolve saved view identities and boundary IDs up front so we can
+    // unpublish removed views (e.g. `_objects` omitted from `--view`) before
+    // publishing foreground views (`rated`, `date-type`, `native`) ahead of
+    // heavy views (`imported-file`).
     let mut view_ids = Vec::with_capacity(selections.len());
+    let mut selected_boundaries = BTreeSet::new();
     for selection in selections {
         let saved = library.saved_views().get(selection.item_id.clone()).await?;
         view_ids.push(Some(saved.definition.identity.id));
+        let boundary_id = host
+            .management()
+            .store
+            .reserve_named_uuid(identity_key(
+                b"boundary",
+                mount_id,
+                parent,
+                &selection.item_id,
+            ))
+            .await?;
+        selected_boundaries.insert(boundary_id);
+    }
+    let mut unpublished_any = false;
+    for generation in &generations {
+        if generation.phase == DerivedPhase::Current
+            && generation.parent == parent
+            && generation.binding.plan.format == derived::FORMAT
+            && !selected_boundaries.contains(&generation.boundary_id)
+            && host.unpublish_view(generation.boundary_id.clone()).await?
+        {
+            tracing::info!(
+                target: "trove::views",
+                view = %generation.name,
+                boundary_id = %generation.boundary_id,
+                "unpublished unselected saved view boundary"
+            );
+            unpublished_any = true;
+        }
+    }
+    if unpublished_any {
+        generations = catalog
+            .derived_generations(mount_id)
+            .await
+            .map_err(weft_file_host::Error::from)?;
     }
     let ordered = order_for_publication(selections, &view_ids);
     let total = ordered.len();
