@@ -572,7 +572,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
             Operation::Group {
                 key: Grouping::Calendar { .. },
                 ..
-            }
+            } | Operation::ClusterBuckets { .. }
         ) {
             materialize::NamingMode::Calendar
         } else if date_names::clean_nfc_enabled(&plan) {
@@ -669,15 +669,15 @@ impl<'a, R: ViewRead> Views<'a, R> {
         // Only an exhausted *initial* listing bounds every sibling, including
         // the other arms of a transparent branch. A final continuation does not.
         let complete = request.after.is_empty() && !has_more;
-        let calendar = matches!(
+        let fixed_unique_names = matches!(
             &node.operation,
             Operation::Group {
                 key: Grouping::Calendar { .. },
                 ..
-            }
+            } | Operation::ClusterBuckets { .. }
         );
         let entries = if date_names::clean_nfc_enabled(&plan) {
-            if !calendar && !executed.is_empty() {
+            if !fixed_unique_names && !executed.is_empty() {
                 Box::pin(self.date_page_resolve(
                     DirectoryRead {
                         plan: &plan,
@@ -698,7 +698,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 let (base, _) = readable_names::parse(&entry.name)?;
                 bases.entry(base).or_default().push(index);
             }
-            if !calendar && !bases.is_empty() {
+            if !fixed_unique_names && !bases.is_empty() {
                 let complete = complete
                     && Box::pin(self.complete_name_proof(&plan, node, &request.directory, &bases))
                         .await?;
@@ -884,7 +884,8 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 | Operation::Group {
                     key: Grouping::Calendar { .. },
                     ..
-                } => continue,
+                }
+                | Operation::ClusterBuckets { .. } => continue,
                 Operation::Members {
                     name,
                     open: MemberOpen::Directory { .. },
@@ -1167,10 +1168,39 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 | Operation::Occurrences { name } => {
                     Box::pin(self.assertion_name_bucket(plan, node, &selection, name, base)).await?
                 }
+                Operation::ClusterBuckets {
+                    key_path,
+                    bucket_size,
+                    next,
+                } => {
+                    let Some((start, end)) = plan::parse_cluster_bucket_range(base, *bucket_size)
+                    else {
+                        continue;
+                    };
+                    if Box::pin(self.cluster_bucket_exists(&selection, key_path, start, end))
+                        .await?
+                    {
+                        vec![directory_entry_with_mtime(
+                            plan::child_key(
+                                directory,
+                                node,
+                                GroupValue::Scalar {
+                                    value: crate::library::ItemScalar::String(base.to_owned()),
+                                },
+                                next,
+                            ),
+                            base.into(),
+                            inherited_calendar_mtime(directory),
+                        )]
+                    } else {
+                        Vec::new()
+                    }
+                }
                 Operation::ClusterMembers {
                     relation,
                     order_path,
                 } => {
+                    let bucket_range = active_cluster_bucket_range(plan, directory);
                     let mut after = String::new();
                     let mut out = Vec::new();
                     loop {
@@ -1182,7 +1212,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                             128,
                         ))
                         .await?;
-                        for item in cluster_member_entries(page.entries)? {
+                        for item in cluster_member_entries(page.entries, bucket_range)? {
                             if item.entry.name == base {
                                 out.push(item.entry);
                                 if out.len() > readable_names::BUCKET_LIMIT as usize {
@@ -1934,13 +1964,35 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 Box::pin(self.node_page_location_tree(context, selection, tree, name, after, limit))
                     .await
             }
+            Operation::ClusterBuckets {
+                key_path,
+                bucket_size,
+                next,
+            } => {
+                Box::pin(self.node_page_cluster_buckets(
+                    context,
+                    selection,
+                    key_path,
+                    *bucket_size,
+                    next,
+                    &after,
+                    limit,
+                ))
+                .await
+            }
             Operation::ClusterMembers {
                 relation,
                 order_path,
             } => {
-                Box::pin(
-                    self.node_page_cluster_members(selection, relation, order_path, after, limit),
-                )
+                let bucket_range = active_cluster_bucket_range(plan, directory);
+                Box::pin(self.node_page_cluster_members(
+                    selection,
+                    relation,
+                    order_path,
+                    bucket_range,
+                    after,
+                    limit,
+                ))
                 .await
             }
             Operation::Adaptive {
@@ -2348,11 +2400,151 @@ impl<'a, R: ViewRead> Views<'a, R> {
         ))
     }
 
+    pub(super) async fn cluster_bucket_exists(
+        &self,
+        selection: &Selection,
+        key_path: &[String],
+        start: u64,
+        end: u64,
+    ) -> Result<bool, ConnectError> {
+        let mut narrowed = selection.clone();
+        narrowed.narrow_units(plan::cluster_bucket_predicate(key_path, start, end));
+        let grouping = Grouping::Property {
+            source: DateSourceSelector::Unit,
+            path: key_path.to_vec(),
+        };
+        let mut after = String::new();
+        loop {
+            let page = Box::pin(self.reader.groups(
+                narrowed.clone(),
+                grouping.clone(),
+                None,
+                crate::library::ItemSortDirection::Asc,
+                after.clone(),
+                128,
+            ))
+            .await?;
+            for row in page.entries {
+                if let GroupValue::Scalar {
+                    value: crate::library::ItemScalar::String(key),
+                } = row.key
+                    && plan::parse_cluster_key_num(&key)
+                        .is_some_and(|num| (start..=end).contains(&num))
+                {
+                    return Ok(true);
+                }
+            }
+            if !page.has_more {
+                return Ok(false);
+            }
+            if page.through.is_empty() || page.through == after {
+                return Err(plan::invalid(
+                    "cluster bucket lookup cursor did not advance",
+                ));
+            }
+            after = page.through;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn node_page_cluster_buckets(
+        &self,
+        context: DirectoryRead<'_>,
+        selection: Selection,
+        key_path: &[String],
+        bucket_size: u32,
+        next: &Node,
+        after: &str,
+        limit: u32,
+    ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
+        let DirectoryRead {
+            directory, node, ..
+        } = context;
+        let after_bucket = if after.is_empty() {
+            None
+        } else {
+            let (start, _) = plan::parse_cluster_bucket_range(after, bucket_size)
+                .ok_or_else(|| plan::invalid("invalid cluster bucket cursor"))?;
+            Some((start - 1) / u64::from(bucket_size))
+        };
+        let grouping = Grouping::Property {
+            source: DateSourceSelector::Unit,
+            path: key_path.to_vec(),
+        };
+        let mut buckets = BTreeSet::<u64>::new();
+        let mut group_after = String::new();
+        loop {
+            let page = Box::pin(self.reader.groups(
+                selection.clone(),
+                grouping.clone(),
+                None,
+                crate::library::ItemSortDirection::Asc,
+                group_after.clone(),
+                128,
+            ))
+            .await?;
+            for row in page.entries {
+                if let GroupValue::Scalar {
+                    value: crate::library::ItemScalar::String(key),
+                } = row.key
+                    && let Some(num) = plan::parse_cluster_key_num(&key)
+                {
+                    buckets.insert((num - 1) / u64::from(bucket_size));
+                }
+            }
+            if !page.has_more {
+                break;
+            }
+            if page.through.is_empty() || page.through == group_after {
+                return Err(plan::invalid("cluster bucket cursor did not advance"));
+            }
+            group_after = page.through;
+        }
+        let mut selected: Vec<u64> = match after_bucket {
+            Some(prev) => buckets
+                .range((std::ops::Bound::Excluded(prev), std::ops::Bound::Unbounded))
+                .copied()
+                .take(limit as usize + 1)
+                .collect(),
+            None => buckets.iter().copied().take(limit as usize + 1).collect(),
+        };
+        let has_more = selected.len() > limit as usize;
+        selected.truncate(limit as usize);
+        let inherited_mtime = inherited_calendar_mtime(directory);
+        let entries: Vec<ExecutedEntry> = selected
+            .into_iter()
+            .map(|bucket_index| {
+                let start = bucket_index * u64::from(bucket_size) + 1;
+                let label = plan::cluster_bucket_label(start, bucket_size);
+                ExecutedEntry::plain(
+                    directory_entry_with_mtime(
+                        plan::child_key(
+                            directory,
+                            node,
+                            GroupValue::Scalar {
+                                value: crate::library::ItemScalar::String(label.clone()),
+                            },
+                            next,
+                        ),
+                        label,
+                        inherited_mtime,
+                    ),
+                    false,
+                )
+            })
+            .collect();
+        let through = entries
+            .last()
+            .map_or(String::new(), |item| item.entry.name.clone());
+        Ok((entries, through, has_more))
+    }
+
     async fn node_page_cluster_members(
         &self,
         selection: Selection,
         relation: &str,
         order_path: &[String],
+        bucket_range: Option<(u64, u64)>,
         after: String,
         limit: u32,
     ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
@@ -2366,7 +2558,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 limit,
             ))
             .await?;
-            let entries = cluster_member_entries(page.entries)?;
+            let entries = cluster_member_entries(page.entries, bucket_range)?;
             if !entries.is_empty() || !page.has_more || page.through.is_empty() {
                 return Ok((entries, page.through, page.has_more));
             }
@@ -2468,6 +2660,21 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     // projection through narrow_units' existing guard.
                     selection.narrow_units(branch_predicate(branches, index));
                     node = &branch.next;
+                }
+                (
+                    Operation::ClusterBuckets {
+                        key_path,
+                        bucket_size,
+                        next,
+                    },
+                    GroupValue::Scalar {
+                        value: crate::library::ItemScalar::String(label),
+                    },
+                ) => {
+                    let (start, end) = plan::parse_cluster_bucket_range(label, *bucket_size)
+                        .ok_or_else(|| plan::invalid("invalid cluster bucket range"))?;
+                    selection.narrow_units(plan::cluster_bucket_predicate(key_path, start, end));
+                    node = next;
                 }
                 (
                     Operation::Group { key, next, .. } | Operation::OptionalLevel { key, next },
@@ -3022,20 +3229,47 @@ impl<R: ViewRead> Views<'_, R> {
     }
 }
 
-fn cluster_member_entries(rows: Vec<ClusterMemberRow>) -> Result<Vec<ExecutedEntry>, ConnectError> {
+fn active_cluster_bucket_range(plan: &ViewPlan, directory: &DirectoryKey) -> Option<(u64, u64)> {
+    directory.groups.iter().rev().find_map(|binding| {
+        let GroupValue::Scalar {
+            value: crate::library::ItemScalar::String(label),
+        } = &binding.value
+        else {
+            return None;
+        };
+        let node = plan::find_node(&plan.definition.tree, &binding.node)?;
+        let Operation::ClusterBuckets { bucket_size, .. } = &node.operation else {
+            return None;
+        };
+        plan::parse_cluster_bucket_range(label, *bucket_size)
+    })
+}
+
+fn cluster_member_entries(
+    rows: Vec<ClusterMemberRow>,
+    bucket_range: Option<(u64, u64)>,
+) -> Result<Vec<ExecutedEntry>, ConnectError> {
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
         names::canonical_uuid(&row.cluster)?;
         names::canonical_uuid(&row.edge_id)?;
         names::canonical_uuid(&row.file.id)?;
-        if row.file.file.is_none() {
-            return Err(plan::invalid("cluster member has no canonical File"));
+        // Never emit 0-byte empty stubs (or missing canonical File payloads) into
+        // `similar-media`, even before upstream clustering dissolves an empty group.
+        if row.file.file.as_ref().is_none_or(|f| f.size == 0) {
+            continue;
         }
         let cluster_key = row
             .edge_properties
             .get(SIM_CLUSTER_KEY)
             .and_then(serde_json::Value::as_str)
             .unwrap_or("G00000");
+        if let Some((start, end)) = bucket_range
+            && let Some(num) = plan::parse_cluster_key_num(cluster_key)
+            && !(start..=end).contains(&num)
+        {
+            continue;
+        }
         let rank = row
             .edge_properties
             .get(SIM_RANK)

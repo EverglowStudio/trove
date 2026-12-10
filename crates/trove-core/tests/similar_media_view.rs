@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 use trove_core::library::{
-    ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemProperties, ItemRef, Library,
+    ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemProperties, ItemRef, ItemScalar,
+    Library,
     catalog::{
         self, ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, Assertion, CONFIRMED_PROPERTY, ExternalId,
         FILE_TYPE, MEDIA_SIMILARITY_SCHEMA_ID, Record, SIMILARITY_CLUSTER_NAMESPACE,
@@ -88,12 +89,13 @@ struct SeededMedia {
     file_id: String,
 }
 
-async fn seed_work_file(
+async fn seed_work_file_with_size(
     library: &Library,
     title: &str,
     original_name: &str,
     media_type: &str,
     hash_seed: &[u8],
+    size: u64,
 ) -> SeededMedia {
     let hash = blake3::hash(hash_seed).to_hex().to_string();
     let presentation = serde_json::to_value(PresentationFacts {
@@ -135,7 +137,7 @@ async fn seed_work_file(
                     properties: Default::default(),
                     file: Some(ItemFile {
                         hash,
-                        size: 4096,
+                        size,
                         media_type: media_type.into(),
                     }),
                 },
@@ -180,6 +182,16 @@ async fn seed_work_file(
         binding_id: created.created_edges["rep"].clone(),
         file_id: created.created_items["file"].clone(),
     }
+}
+
+async fn seed_work_file(
+    library: &Library,
+    title: &str,
+    original_name: &str,
+    media_type: &str,
+    hash_seed: &[u8],
+) -> SeededMedia {
+    seed_work_file_with_size(library, title, original_name, media_type, hash_seed, 4096).await
 }
 
 struct MemberSpec<'a> {
@@ -295,8 +307,10 @@ async fn media_similarity_schema_is_additive_v4_compatible_and_isolated_from_hyd
     assert_eq!(MEDIA_VPDQ_SUMMARY, schema::MEDIA_VPDQ_SUMMARY);
     assert_eq!(SIM_SORT_ORDINAL, schema::SIM_SORT_ORDINAL);
 
-    // 2. Base Catalog v4 schema and RENDERER_VERSION remain untouched.
+    // 2. Base Catalog v4 schema and RENDERER_VERSION remain untouched, while
+    //    `trove:similar_media` bumps only its own view version to v2.
     assert_eq!(RENDERER_VERSION, 3);
+    assert_eq!(SIMILAR_MEDIA_VIEW_VERSION, 2);
     assert_eq!(
         catalog::schema()
             .mutations()
@@ -783,14 +797,74 @@ async fn similar_media_view_renders_four_tiers_orders_by_sort_ordinal_and_requir
         key.clone()
     };
 
-    // Tier `01-exact`: ordered by `sort_ordinal` (`G00001 #01`, `G00001 #02`, `G00002 #01`, `G00002 #02`).
-    let exact_dir = tier_key(SIM_TIER_EXACT);
+    // Tier `01-exact` lists bucket folder `G00001-G00100` (singleton `G99999` is excluded).
+    let exact_tier_dir = tier_key(SIM_TIER_EXACT);
+    let exact_buckets_page = saved
+        .page(
+            view_item.clone(),
+            ViewPageRequest {
+                view: plan.definition.identity.clone(),
+                directory: exact_tier_dir.clone(),
+                generation: Some(plan.generation.clone()),
+                after: String::new(),
+                limit: 16,
+            },
+        )
+        .await
+        .unwrap();
+    let exact_bucket_names: Vec<&str> = exact_buckets_page
+        .entries
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(exact_bucket_names, vec!["G00001-G00100"]);
+    let ViewTarget::Directory {
+        key: exact_bucket_dir,
+    } = exact_buckets_page.entries[0].target.clone()
+    else {
+        panic!("expected bucket directory");
+    };
+
+    // Lookup inside `01-exact` matches `G00001-G00100` and rejects empty/unaligned buckets.
+    let looked_bucket = saved
+        .lookup(
+            view_item.clone(),
+            ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: exact_tier_dir.clone(),
+                generation: plan.generation.clone(),
+                name: "G00001-G00100".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        looked_bucket.entry.as_ref(),
+        Some(&exact_buckets_page.entries[0])
+    );
+    for absent in ["G00101-G00200", "G00002-G00101", "G099901-G100000"] {
+        let missing = saved
+            .lookup(
+                view_item.clone(),
+                ViewLookupRequest {
+                    view: plan.definition.identity.clone(),
+                    directory: exact_tier_dir.clone(),
+                    generation: plan.generation.clone(),
+                    name: absent.into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(missing.entry.is_none(), "expected {absent} to be absent");
+    }
+
+    // Bucket `01-exact/G00001-G00100`: ordered by `sort_ordinal` (`G00001 #01`, `G00001 #02`, `G00002 #01`, `G00002 #02`).
     let exact_page = saved
         .page(
             view_item.clone(),
             ViewPageRequest {
                 view: plan.definition.identity.clone(),
-                directory: exact_dir.clone(),
+                directory: exact_bucket_dir.clone(),
                 generation: Some(plan.generation.clone()),
                 after: String::new(),
                 limit: 16,
@@ -829,13 +903,13 @@ async fn similar_media_view_renders_four_tiers_orders_by_sort_ordinal_and_requir
         }
     );
 
-    // Lookup inside `01-exact` matches paged entry exactly.
+    // Lookup inside `01-exact/G00001-G00100` matches paged entry exactly.
     let looked = saved
         .lookup(
             view_item.clone(),
             ViewLookupRequest {
                 view: plan.definition.identity.clone(),
-                directory: exact_dir,
+                directory: exact_bucket_dir,
                 generation: plan.generation.clone(),
                 name: "G00001 #02 [A 1080p Q81] Video Title.mp4".into(),
             },
@@ -844,7 +918,7 @@ async fn similar_media_view_renders_four_tiers_orders_by_sort_ordinal_and_requir
         .unwrap();
     assert_eq!(looked.entry.as_ref(), Some(&exact_page.entries[1]));
 
-    // Tier `02-high-similar`: empty.
+    // Tier `02-high-similar`: empty (0 buckets).
     let high_page = saved
         .page(
             view_item.clone(),
@@ -860,13 +934,34 @@ async fn similar_media_view_renders_four_tiers_orders_by_sort_ordinal_and_requir
         .unwrap();
     assert!(high_page.entries.is_empty());
 
-    // Tier `03-clip-overlap`: CLIP note, `eff_res == 0` omission, and bare unrepresented file skipped.
-    let clip_page = saved
+    // Tier `03-clip-overlap`: `G00001-G00100` holds CLIP note, `eff_res == 0` omission, and bare unrepresented file skipped.
+    let clip_buckets = saved
         .page(
             view_item.clone(),
             ViewPageRequest {
                 view: plan.definition.identity.clone(),
                 directory: tier_key(SIM_TIER_CLIP_OVERLAP),
+                generation: Some(plan.generation.clone()),
+                after: String::new(),
+                limit: 16,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(clip_buckets.entries.len(), 1);
+    assert_eq!(clip_buckets.entries[0].name, "G00001-G00100");
+    let ViewTarget::Directory {
+        key: clip_bucket_dir,
+    } = clip_buckets.entries[0].target.clone()
+    else {
+        panic!("expected clip bucket directory");
+    };
+    let clip_page = saved
+        .page(
+            view_item.clone(),
+            ViewPageRequest {
+                view: plan.definition.identity.clone(),
+                directory: clip_bucket_dir,
                 generation: Some(plan.generation.clone()),
                 after: String::new(),
                 limit: 16,
@@ -893,13 +988,34 @@ async fn similar_media_view_renders_four_tiers_orders_by_sort_ordinal_and_requir
         }
     );
 
-    // Tier `04-edit-match`: rank tie disambiguated cleanly with ` (2)` before `.mp4`.
-    let edit_page = saved
+    // Tier `04-edit-match`: `G00001-G00100` rank tie disambiguated cleanly with ` (2)` before `.mp4`.
+    let edit_buckets = saved
         .page(
             view_item.clone(),
             ViewPageRequest {
                 view: plan.definition.identity.clone(),
                 directory: tier_key(SIM_TIER_EDIT_MATCH),
+                generation: Some(plan.generation.clone()),
+                after: String::new(),
+                limit: 16,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(edit_buckets.entries.len(), 1);
+    assert_eq!(edit_buckets.entries[0].name, "G00001-G00100");
+    let ViewTarget::Directory {
+        key: edit_bucket_dir,
+    } = edit_buckets.entries[0].target.clone()
+    else {
+        panic!("expected edit bucket directory");
+    };
+    let edit_page = saved
+        .page(
+            view_item.clone(),
+            ViewPageRequest {
+                view: plan.definition.identity.clone(),
+                directory: edit_bucket_dir,
                 generation: Some(plan.generation.clone()),
                 after: String::new(),
                 limit: 16,
@@ -915,6 +1031,457 @@ async fn similar_media_view_renders_four_tiers_orders_by_sort_ordinal_and_requir
             "G00004 #01 [S 1080p Q90 REENCODE] Video Title (2).mp4",
         ]
     );
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn similar_media_cluster_buckets_partition_ranges_and_filter_zero_byte_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (owner, library) = open_library(&tmp, "similar-media-buckets").await;
+
+    let a1 = seed_work_file(&library, "Alpha 1", "a1.mp4", "video/mp4", b"a1").await;
+    let a2 = seed_work_file(&library, "Alpha 2", "a2.mp4", "video/mp4", b"a2").await;
+    let zero_stub =
+        seed_work_file_with_size(&library, "Empty Stub", "empty.mp4", "video/mp4", b"", 0).await;
+    let zero_stub_2 =
+        seed_work_file_with_size(&library, "Empty Stub 2", "empty2.mp4", "video/mp4", b"", 0).await;
+    let b1 = seed_work_file(&library, "Boundary 100 A", "b1.mp4", "video/mp4", b"b1").await;
+    let b2 = seed_work_file(&library, "Boundary 100 B", "b2.mp4", "video/mp4", b"b2").await;
+    let c1 = seed_work_file(&library, "Next Bucket A", "c1.mp4", "video/mp4", b"c1").await;
+    let c2 = seed_work_file(&library, "Next Bucket B", "c2.mp4", "video/mp4", b"c2").await;
+    let d1 = seed_work_file(&library, "Five Digit A", "d1.mp4", "video/mp4", b"d1").await;
+    let d2 = seed_work_file(&library, "Five Digit B", "d2.mp4", "video/mp4", b"d2").await;
+    let e1 = seed_work_file(&library, "Six Digit A", "e1.mp4", "video/mp4", b"e1").await;
+    let e2 = seed_work_file(&library, "Six Digit B", "e2.mp4", "video/mp4", b"e2").await;
+
+    // G00001: 2 real videos + 1 represented 0-byte empty stub (stub MUST be filtered out).
+    create_cluster(
+        &library,
+        SIM_TIER_EXACT,
+        "video",
+        "G00001",
+        3,
+        &[
+            MemberSpec {
+                file_id: &a1.file_id,
+                cluster_key: "G00001",
+                rank: 1,
+                sort_ordinal: 1_001,
+                clarity_score: 9600,
+                clarity_grade: "S",
+                effective_resolution: 2160,
+                similarity_bps: 10_000,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+            MemberSpec {
+                file_id: &zero_stub.file_id,
+                cluster_key: "G00001",
+                rank: 2,
+                sort_ordinal: 1_002,
+                clarity_score: 8500,
+                clarity_grade: "A",
+                effective_resolution: 1080,
+                similarity_bps: 10_000,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+            MemberSpec {
+                file_id: &a2.file_id,
+                cluster_key: "G00001",
+                rank: 3,
+                sort_ordinal: 1_003,
+                clarity_score: 8000,
+                clarity_grade: "A",
+                effective_resolution: 1080,
+                similarity_bps: 10_000,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+        ],
+    )
+    .await;
+
+    // G00100: upper boundary of `G00001-G00100`.
+    create_cluster(
+        &library,
+        SIM_TIER_EXACT,
+        "video",
+        "G00100",
+        2,
+        &[
+            MemberSpec {
+                file_id: &b1.file_id,
+                cluster_key: "G00100",
+                rank: 1,
+                sort_ordinal: 100_001,
+                clarity_score: 9200,
+                clarity_grade: "S",
+                effective_resolution: 2160,
+                similarity_bps: 10_000,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+            MemberSpec {
+                file_id: &b2.file_id,
+                cluster_key: "G00100",
+                rank: 2,
+                sort_ordinal: 100_002,
+                clarity_score: 7900,
+                clarity_grade: "B",
+                effective_resolution: 1080,
+                similarity_bps: 10_000,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+        ],
+    )
+    .await;
+
+    // G00101: lower boundary of `G00101-G00200`.
+    create_cluster(
+        &library,
+        SIM_TIER_EXACT,
+        "video",
+        "G00101",
+        2,
+        &[
+            MemberSpec {
+                file_id: &c1.file_id,
+                cluster_key: "G00101",
+                rank: 1,
+                sort_ordinal: 101_001,
+                clarity_score: 9100,
+                clarity_grade: "S",
+                effective_resolution: 2160,
+                similarity_bps: 10_000,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+            MemberSpec {
+                file_id: &c2.file_id,
+                cluster_key: "G00101",
+                rank: 2,
+                sort_ordinal: 101_002,
+                clarity_score: 7700,
+                clarity_grade: "B",
+                effective_resolution: 1080,
+                similarity_bps: 10_000,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+        ],
+    )
+    .await;
+
+    // G10001 (5-digit) and G100010 (6-digit) verify range isolation across digit widths.
+    create_cluster(
+        &library,
+        SIM_TIER_EXACT,
+        "video",
+        "G10001",
+        2,
+        &[
+            MemberSpec {
+                file_id: &d1.file_id,
+                cluster_key: "G10001",
+                rank: 1,
+                sort_ordinal: 10_001_001,
+                clarity_score: 9000,
+                clarity_grade: "S",
+                effective_resolution: 2160,
+                similarity_bps: 10_000,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+            MemberSpec {
+                file_id: &d2.file_id,
+                cluster_key: "G10001",
+                rank: 2,
+                sort_ordinal: 10_001_002,
+                clarity_score: 8000,
+                clarity_grade: "A",
+                effective_resolution: 1080,
+                similarity_bps: 10_000,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+        ],
+    )
+    .await;
+    create_cluster(
+        &library,
+        SIM_TIER_EXACT,
+        "video",
+        "G100010",
+        2,
+        &[
+            MemberSpec {
+                file_id: &e1.file_id,
+                cluster_key: "G100010",
+                rank: 1,
+                sort_ordinal: 100_010_001,
+                clarity_score: 9000,
+                clarity_grade: "S",
+                effective_resolution: 2160,
+                similarity_bps: 10_000,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+            MemberSpec {
+                file_id: &e2.file_id,
+                cluster_key: "G100010",
+                rank: 2,
+                sort_ordinal: 100_010_002,
+                clarity_score: 8000,
+                clarity_grade: "A",
+                effective_resolution: 1080,
+                similarity_bps: 10_000,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+        ],
+    )
+    .await;
+
+    // A cluster containing ONLY 0-byte empty stubs produces 0 visible files cleanly.
+    create_cluster(
+        &library,
+        SIM_TIER_HIGH_SIMILAR,
+        "video",
+        "G00201",
+        2,
+        &[
+            MemberSpec {
+                file_id: &zero_stub.file_id,
+                cluster_key: "G00201",
+                rank: 1,
+                sort_ordinal: 201_001,
+                clarity_score: 5000,
+                clarity_grade: "C",
+                effective_resolution: 720,
+                similarity_bps: 9900,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+            MemberSpec {
+                file_id: &zero_stub_2.file_id,
+                cluster_key: "G00201",
+                rank: 2,
+                sort_ordinal: 201_002,
+                clarity_score: 4900,
+                clarity_grade: "C",
+                effective_resolution: 720,
+                similarity_bps: 9900,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+        ],
+    )
+    .await;
+
+    let views = library.views().unwrap();
+    let plan = views
+        .open(&presets::similar_media().identity)
+        .await
+        .unwrap();
+    let root_page = views
+        .page(ViewPageRequest {
+            view: plan.definition.identity.clone(),
+            directory: plan.root.clone(),
+            generation: Some(plan.generation.clone()),
+            after: String::new(),
+            limit: 16,
+        })
+        .await
+        .unwrap();
+    let tier_dir = |tier: &str| {
+        let entry = root_page
+            .entries
+            .iter()
+            .find(|e| e.name == tier)
+            .expect("tier dir");
+        let ViewTarget::Directory { key } = &entry.target else {
+            panic!("expected tier dir");
+        };
+        key.clone()
+    };
+
+    // Paginate `01-exact` buckets with `limit = 2` to verify cursor pagination and numeric bucket order.
+    let exact_dir = tier_dir(SIM_TIER_EXACT);
+    let mut bucket_entries = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = views
+            .page(ViewPageRequest {
+                view: plan.definition.identity.clone(),
+                directory: exact_dir.clone(),
+                generation: Some(plan.generation.clone()),
+                after: after.clone(),
+                limit: 2,
+            })
+            .await
+            .unwrap();
+        bucket_entries.extend(page.entries);
+        if !page.has_more {
+            break;
+        }
+        assert!(!page.through.is_empty());
+        after = page.through;
+    }
+    let bucket_names: Vec<&str> = bucket_entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        bucket_names,
+        vec![
+            "G00001-G00100",
+            "G00101-G00200",
+            "G10001-G10100",
+            "G100001-G100100",
+        ]
+    );
+
+    let bucket_members = |label: &str| {
+        let entry = bucket_entries
+            .iter()
+            .find(|e| e.name == label)
+            .expect("bucket dir");
+        let ViewTarget::Directory { key } = entry.target.clone() else {
+            panic!("expected bucket dir");
+        };
+        key
+    };
+
+    // Bucket `G00001-G00100` contains G00001 (#01, #03 — 0-byte #02 skipped!) and G00100 (#01, #02) in exact order.
+    let b1_page = views
+        .page(ViewPageRequest {
+            view: plan.definition.identity.clone(),
+            directory: bucket_members("G00001-G00100"),
+            generation: Some(plan.generation.clone()),
+            after: String::new(),
+            limit: 16,
+        })
+        .await
+        .unwrap();
+    let b1_names: Vec<&str> = b1_page.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        b1_names,
+        vec![
+            "G00001 #01 [S 2160p Q96] Alpha 1.mp4",
+            "G00001 #03 [A 1080p Q80] Alpha 2.mp4",
+            "G00100 #01 [S 2160p Q92] Boundary 100 A.mp4",
+            "G00100 #02 [B 1080p Q79] Boundary 100 B.mp4",
+        ]
+    );
+    assert!(
+        b1_names.iter().all(|name| !name.contains("Empty Stub")),
+        "0-byte empty stubs must never appear in similar-media: {b1_names:?}"
+    );
+
+    // Bucket `G00101-G00200` contains ONLY G00101 members.
+    let b2_page = views
+        .page(ViewPageRequest {
+            view: plan.definition.identity.clone(),
+            directory: bucket_members("G00101-G00200"),
+            generation: Some(plan.generation.clone()),
+            after: String::new(),
+            limit: 16,
+        })
+        .await
+        .unwrap();
+    let b2_names: Vec<&str> = b2_page.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        b2_names,
+        vec![
+            "G00101 #01 [S 2160p Q91] Next Bucket A.mp4",
+            "G00101 #02 [B 1080p Q77] Next Bucket B.mp4",
+        ]
+    );
+
+    // Bucket `G10001-G10100` contains ONLY 5-digit G10001 (never 6-digit G100010!).
+    let b5_page = views
+        .page(ViewPageRequest {
+            view: plan.definition.identity.clone(),
+            directory: bucket_members("G10001-G10100"),
+            generation: Some(plan.generation.clone()),
+            after: String::new(),
+            limit: 16,
+        })
+        .await
+        .unwrap();
+    let b5_names: Vec<&str> = b5_page.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        b5_names,
+        vec![
+            "G10001 #01 [S 2160p Q90] Five Digit A.mp4",
+            "G10001 #02 [A 1080p Q80] Five Digit B.mp4",
+        ]
+    );
+
+    // Bucket `G100001-G100100` contains ONLY 6-digit G100010.
+    let b6_page = views
+        .page(ViewPageRequest {
+            view: plan.definition.identity.clone(),
+            directory: bucket_members("G100001-G100100"),
+            generation: Some(plan.generation.clone()),
+            after: String::new(),
+            limit: 16,
+        })
+        .await
+        .unwrap();
+    let b6_names: Vec<&str> = b6_page.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        b6_names,
+        vec![
+            "G100010 #01 [S 2160p Q90] Six Digit A.mp4",
+            "G100010 #02 [A 1080p Q80] Six Digit B.mp4",
+        ]
+    );
+
+    // Bucket `02-high-similar/G00201-G00300` has only 0-byte stubs -> opens cleanly with 0 files.
+    let high_buckets = views
+        .page(ViewPageRequest {
+            view: plan.definition.identity.clone(),
+            directory: tier_dir(SIM_TIER_HIGH_SIMILAR),
+            generation: Some(plan.generation.clone()),
+            after: String::new(),
+            limit: 16,
+        })
+        .await
+        .unwrap();
+    assert_eq!(high_buckets.entries.len(), 1);
+    assert_eq!(high_buckets.entries[0].name, "G00201-G00300");
+    let ViewTarget::Directory {
+        key: zero_only_bucket,
+    } = high_buckets.entries[0].target.clone()
+    else {
+        panic!("expected high-similar bucket dir");
+    };
+    let zero_only_page = views
+        .page(ViewPageRequest {
+            view: plan.definition.identity.clone(),
+            directory: zero_only_bucket,
+            generation: Some(plan.generation),
+            after: String::new(),
+            limit: 16,
+        })
+        .await
+        .unwrap();
+    assert!(zero_only_page.entries.is_empty());
 
     drop(library);
     owner.close().await.unwrap();
@@ -1079,8 +1646,40 @@ async fn similar_media_refresh_localization_is_tier_scoped_and_isolated_from_med
     assert!(!native_fp.matches_change_summary(&fp_summary));
     assert!(!rated_fp.matches_change_summary(&fp_summary));
 
-    // 2. Creating a cluster in `01-exact` dirties ONLY `01-exact` for `similar-media`
-    //    and leaves `date-type`, `native`, `rated` completely untouched!
+    let assert_bucket_partial =
+        |partial: &trove_core::library::views::SimilarMediaPartitionedRefresh,
+         tier: &str,
+         bucket: &str| {
+            assert_eq!(partial.dirty_directories.len(), 1);
+            assert_eq!(
+                partial.dirty_directories[0].node,
+                format!("similar_media:{tier}:buckets")
+            );
+            assert_eq!(
+                partial.dirty_directories[0].groups.last().map(|g| &g.value),
+                Some(&GroupValue::Branch { id: tier.into() })
+            );
+            assert_eq!(partial.dirty_subtrees.len(), 1);
+            assert_eq!(
+                partial.dirty_subtrees[0].node,
+                format!("similar_media:{tier}:members")
+            );
+            assert_eq!(partial.dirty_subtrees[0].groups.len(), 2);
+            assert_eq!(
+                partial.dirty_subtrees[0].groups[0].value,
+                GroupValue::Branch { id: tier.into() }
+            );
+            assert_eq!(
+                partial.dirty_subtrees[0].groups[1].value,
+                GroupValue::Scalar {
+                    value: ItemScalar::String(bucket.into()),
+                }
+            );
+        };
+
+    // 2. Creating a cluster `G00001` in `01-exact` dirties ONLY `01-exact` (dirty_directories)
+    //    and `01-exact/G00001-G00100` (dirty_subtrees) for `similar-media`, leaving
+    //    `date-type`, `native`, `rated` completely untouched!
     let (cluster_id, edges) = create_cluster(
         &library,
         SIM_TIER_EXACT,
@@ -1124,17 +1723,11 @@ async fn similar_media_refresh_localization_is_tier_scoped_and_isolated_from_med
     assert!(!native_fp.matches_change_summary(&cluster_summary));
     assert!(!rated_fp.matches_change_summary(&cluster_summary));
     let SimilarMediaRefreshPlan::Partial(partial) = res else {
-        panic!("expected tier-scoped Partial refresh, got {res:?}");
+        panic!("expected bucket-scoped Partial refresh, got {res:?}");
     };
-    assert_eq!(partial.dirty_subtrees.len(), 1);
-    assert_eq!(
-        partial.dirty_subtrees[0].groups.last().map(|g| &g.value),
-        Some(&GroupValue::Branch {
-            id: SIM_TIER_EXACT.into(),
-        })
-    );
+    assert_bucket_partial(&partial, SIM_TIER_EXACT, "G00001-G00100");
 
-    // 3. Updating an edge rank/ordinal in `01-exact` dirties ONLY `01-exact`.
+    // 3. Updating an edge rank/ordinal in `01-exact` dirties ONLY `01-exact/G00001-G00100`.
     library
         .apply(
             new_id(),
@@ -1165,16 +1758,10 @@ async fn similar_media_refresh_localization_is_tier_scoped_and_isolated_from_med
     let SimilarMediaRefreshPlan::Partial(partial) = res else {
         panic!("expected Partial on edge edit, got {res:?}");
     };
-    assert_eq!(partial.dirty_subtrees.len(), 1);
-    assert_eq!(
-        partial.dirty_subtrees[0].groups.last().map(|g| &g.value),
-        Some(&GroupValue::Branch {
-            id: SIM_TIER_EXACT.into(),
-        })
-    );
+    assert_bucket_partial(&partial, SIM_TIER_EXACT, "G00001-G00100");
 
     // 4. Renaming an unclustered Work yields Unchanged for `similar-media`;
-    //    renaming a clustered Work dirties ONLY its cluster's tier!
+    //    renaming a clustered Work dirties ONLY its cluster's bucket!
     library
         .apply(
             new_id(),
@@ -1220,16 +1807,10 @@ async fn similar_media_refresh_localization_is_tier_scoped_and_isolated_from_med
     let SimilarMediaRefreshPlan::Partial(partial) = res else {
         panic!("expected Partial on clustered work rename, got {res:?}");
     };
-    assert_eq!(partial.dirty_subtrees.len(), 1);
-    assert_eq!(
-        partial.dirty_subtrees[0].groups.last().map(|g| &g.value),
-        Some(&GroupValue::Branch {
-            id: SIM_TIER_EXACT.into(),
-        })
-    );
+    assert_bucket_partial(&partial, SIM_TIER_EXACT, "G00001-G00100");
 
     // 5. Removing a member's representation binding and deleting empty Artifact/Work dirties
-    //    ONLY its tier, immediately removes it from `similar-media`, and even adding a
+    //    ONLY its bucket, immediately removes it from `similar-media`, and even adding a
     //    brand-new live `trove:similarity_member` edge while unrepresented NEVER resurrects it.
     library
         .apply(
@@ -1261,16 +1842,11 @@ async fn similar_media_refresh_localization_is_tier_scoped_and_isolated_from_med
     let SimilarMediaRefreshPlan::Partial(partial) = res else {
         panic!("expected Partial on hiding member representation, got {res:?}");
     };
-    assert_eq!(partial.dirty_subtrees.len(), 1);
-    assert_eq!(
-        partial.dirty_subtrees[0].groups.last().map(|g| &g.value),
-        Some(&GroupValue::Branch {
-            id: SIM_TIER_EXACT.into(),
-        })
-    );
+    assert_bucket_partial(&partial, SIM_TIER_EXACT, "G00001-G00100");
 
-    // Adding a brand-new live `trove:similarity_member` edge pointing to the hidden file
-    // must NOT make it reappear in `similar-media`.
+    // Adding a brand-new live `trove:similarity_member` edge (plus updating `SIM_MEMBER_COUNT`
+    // on the cluster in the same batch, matching analyzer reconciliation) stays bucket-scoped
+    // and must NOT make the hidden file reappear in `similar-media`.
     let mut new_sim_props = ItemProperties::new();
     new_sim_props.insert(SOURCE_PROPERTY.into(), "trove:media-similarity".into());
     new_sim_props.insert(CONFIRMED_PROPERTY.into(), true.into());
@@ -1286,20 +1862,43 @@ async fn similar_media_refresh_localization_is_tier_scoped_and_isolated_from_med
         .apply(
             new_id(),
             None,
-            vec![ItemMutation::Link {
-                temp_id: "new-sim-edge".into(),
-                parent: ItemRef::Id(cluster_id.clone()),
-                child: ItemRef::Id(v2.file_id.clone()),
-                relation: SIMILARITY_MEMBER_RELATION.into(),
-                types: Vec::new(),
-                name: "G00001#03".into(),
-                properties: new_sim_props,
-                order: ItemOrderTarget::End,
-            }],
+            vec![
+                ItemMutation::EditProperties {
+                    item: ItemRef::Id(cluster_id.clone()),
+                    mutations: vec![ItemPropertyMutation::MapSet {
+                        path: Vec::new(),
+                        key: SIM_MEMBER_COUNT.into(),
+                        value: ItemPropertyValue::Atomic(3.into()),
+                    }],
+                },
+                ItemMutation::Link {
+                    temp_id: "new-sim-edge".into(),
+                    parent: ItemRef::Id(cluster_id.clone()),
+                    child: ItemRef::Id(v2.file_id.clone()),
+                    relation: SIMILARITY_MEMBER_RELATION.into(),
+                    types: Vec::new(),
+                    name: "G00001#03".into(),
+                    properties: new_sim_props,
+                    order: ItemOrderTarget::End,
+                },
+            ],
         )
         .await
         .unwrap();
     let v_after_new_edge = version_of(&library).await;
+    let (res, _) = localize_step(
+        &owner,
+        &library,
+        &sim_plan,
+        &v_after_soft_hide,
+        &v_after_new_edge,
+    )
+    .await;
+    let SimilarMediaRefreshPlan::Partial(reconcile_partial) = res else {
+        panic!("expected bucket-scoped Partial on cluster reconciliation, got {res:?}");
+    };
+    assert_bucket_partial(&reconcile_partial, SIM_TIER_EXACT, "G00001-G00100");
+
     let reopened = views
         .open(&presets::similar_media().identity)
         .await
@@ -1318,7 +1917,7 @@ async fn similar_media_refresh_localization_is_tier_scoped_and_isolated_from_med
     assert!(exact_page.entries[0].name.contains("Alpha Renamed"));
 
     // 6. Deleting ONLY the Work item (lifecycle change on Work without touching
-    //    `ARTIFACT_FILE_RELATION`) ALSO dirties the affected tier cleanly.
+    //    `ARTIFACT_FILE_RELATION`) ALSO dirties only its cluster's bucket cleanly.
     library
         .apply(
             new_id(),
@@ -1341,15 +1940,45 @@ async fn similar_media_refresh_localization_is_tier_scoped_and_isolated_from_med
     let SimilarMediaRefreshPlan::Partial(partial) = res else {
         panic!("expected Partial on hiding clustered Work, got {res:?}");
     };
-    assert_eq!(partial.dirty_subtrees.len(), 1);
+    assert_bucket_partial(&partial, SIM_TIER_EXACT, "G00001-G00100");
+
+    // 7. Directly mutating `trove:sim:cluster_key` on an existing cluster (without member
+    //    edge changes) safely falls back to recompiling the cluster's tier directory.
+    library
+        .apply(
+            new_id(),
+            None,
+            vec![ItemMutation::EditProperties {
+                item: ItemRef::Id(cluster_id.clone()),
+                mutations: vec![ItemPropertyMutation::MapSet {
+                    path: Vec::new(),
+                    key: SIM_CLUSTER_KEY.into(),
+                    value: ItemPropertyValue::Atomic("G00150".into()),
+                }],
+            }],
+        )
+        .await
+        .unwrap();
+    let v_after_key_move = version_of(&library).await;
+    let (res, _) = localize_step(
+        &owner,
+        &library,
+        &sim_plan,
+        &v_after_work_hide,
+        &v_after_key_move,
+    )
+    .await;
+    let SimilarMediaRefreshPlan::Partial(tier_fallback) = res else {
+        panic!("expected tier-level Partial on direct cluster_key change, got {res:?}");
+    };
+    assert!(tier_fallback.dirty_directories.is_empty());
+    assert_eq!(tier_fallback.dirty_subtrees.len(), 1);
     assert_eq!(
-        partial.dirty_subtrees[0].groups.last().map(|g| &g.value),
-        Some(&GroupValue::Branch {
-            id: SIM_TIER_EXACT.into(),
-        })
+        tier_fallback.dirty_subtrees[0].node,
+        format!("similar_media:{SIM_TIER_EXACT}:buckets")
     );
 
-    // 7. Editing `trove:sim:tier` on an existing cluster safely falls back to Full.
+    // 8. Editing `trove:sim:tier` on an existing cluster safely falls back to Full.
     library
         .apply(
             new_id(),
@@ -1370,7 +1999,7 @@ async fn similar_media_refresh_localization_is_tier_scoped_and_isolated_from_med
         &owner,
         &library,
         &sim_plan,
-        &v_after_work_hide,
+        &v_after_key_move,
         &v_after_tier_move,
     )
     .await;

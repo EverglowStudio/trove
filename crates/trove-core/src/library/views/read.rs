@@ -3127,7 +3127,7 @@ async fn read_cluster_members<R: QueryRead>(
     let file_ids: Vec<String> = page
         .entries
         .iter()
-        .filter(|row| row.item.file.is_some())
+        .filter(|row| row.item.file.as_ref().is_some_and(|file| file.size > 0))
         .map(|row| row.item.id.clone())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()

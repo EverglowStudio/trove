@@ -117,9 +117,9 @@ fn node_uses_date_templates(node: &Node) -> bool {
             key: Grouping::NamedRelation { name, .. },
             next,
         } => date_layout::is_date_work_template(name) || node_uses_date_templates(next),
-        Operation::Group { next, .. } | Operation::OptionalLevel { next, .. } => {
-            node_uses_date_templates(next)
-        }
+        Operation::Group { next, .. }
+        | Operation::OptionalLevel { next, .. }
+        | Operation::ClusterBuckets { next, .. } => node_uses_date_templates(next),
         Operation::Adaptive { flat, split, .. } => {
             node_uses_date_templates(flat) || node_uses_date_templates(split)
         }
@@ -699,6 +699,31 @@ impl<R: ViewRead> Views<'_, R> {
                     plan::child_key(directory, node, GroupValue::Date { key }, next),
                     name.to_owned(),
                     date_layout::calendar_mtime_ns(key),
+                )));
+            }
+            Operation::ClusterBuckets {
+                key_path,
+                bucket_size,
+                next,
+            } => {
+                let Some((start, end)) = plan::parse_cluster_bucket_range(name, *bucket_size)
+                else {
+                    return Ok(None);
+                };
+                if !Box::pin(self.cluster_bucket_exists(selection, key_path, start, end)).await? {
+                    return Ok(None);
+                }
+                return Ok(Some(directory_entry_with_mtime(
+                    plan::child_key(
+                        directory,
+                        node,
+                        GroupValue::Scalar {
+                            value: crate::library::ItemScalar::String(name.to_owned()),
+                        },
+                        next,
+                    ),
+                    name.to_owned(),
+                    inherited_calendar_mtime(directory),
                 )));
             }
             Operation::Branch {

@@ -35,7 +35,11 @@ pub use executor::{
     MaterializeBudget, MaterializeStats, MaterializedDirectory, PartitionedViewRefresh, Views,
     validate_components,
 };
-pub use plan::{PlanDigestInputs, RENDERER_VERSION, ViewPlan, renderer_version_tag, split_group};
+pub use plan::{
+    MAX_CLUSTER_BUCKET_SIZE, PlanDigestInputs, RENDERER_VERSION, SIMILAR_MEDIA_BUCKET_SIZE,
+    ViewPlan, cluster_bucket_label, parse_cluster_bucket_bounds, parse_cluster_key_num,
+    renderer_version_tag, split_group,
+};
 pub use presets::{
     DateSourceLabel, NativeViewLayout, ProviderDiagnosticRule, ProviderManifestMetadata,
     ProviderSubscriptionCapabilities, ProviderViewSpec, SubscriptionTargetCapabilities,

@@ -23,7 +23,7 @@ pub const SIMILAR_MEDIA_VIEW: &str = "trove:similar_media";
 pub const SIMILAR_MEDIA_QUERY: &str = "trove:similar_media:clusters";
 pub const VIEW_VERSION: u32 = 1;
 pub const DATE_TYPE_VIEW_VERSION: u32 = 9;
-pub const SIMILAR_MEDIA_VIEW_VERSION: u32 = 1;
+pub const SIMILAR_MEDIA_VIEW_VERSION: u32 = 2;
 pub const ARTIFACT_RELATION: &str = WORK_ARTIFACT_RELATION;
 pub const FILE_RELATION: &str = ARTIFACT_FILE_RELATION;
 pub const MAX_MANIFEST_PROVIDERS: usize = 64;
@@ -1112,8 +1112,9 @@ pub fn similar_media_query() -> QuerySpec {
 }
 
 /// Built-in `trove:similar_media` view partitioned into 4 fixed mutually-exclusive
-/// similarity tier directories (`01-exact`..`04-edit-match`), listing sharpness-ranked
-/// cluster members ordered by `trove:sim:sort_ordinal`.
+/// similarity tier directories (`01-exact`..`04-edit-match`), subdivided into
+/// 100-cluster range folders (`G00001-G00100`, `G00101-G00200`, ...), listing
+/// sharpness-ranked cluster members ordered by `trove:sim:sort_ordinal`.
 pub fn similar_media() -> ViewDefinition {
     let branches = SIM_TIERS
         .into_iter()
@@ -1124,10 +1125,17 @@ pub fn similar_media() -> ViewDefinition {
             date_sources: Vec::new(),
             independent: true,
             next: node(
-                &format!("similar_media:{tier}"),
-                Operation::ClusterMembers {
-                    relation: SIMILARITY_MEMBER_RELATION.into(),
-                    order_path: vec![SIM_SORT_ORDINAL.into()],
+                &format!("similar_media:{tier}:buckets"),
+                Operation::ClusterBuckets {
+                    key_path: vec![SIM_CLUSTER_KEY.into()],
+                    bucket_size: plan::SIMILAR_MEDIA_BUCKET_SIZE,
+                    next: Box::new(node(
+                        &format!("similar_media:{tier}:members"),
+                        Operation::ClusterMembers {
+                            relation: SIMILARITY_MEMBER_RELATION.into(),
+                            order_path: vec![SIM_SORT_ORDINAL.into()],
+                        },
+                    )),
                 },
             ),
         })

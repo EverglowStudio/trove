@@ -1,17 +1,19 @@
-//! Tier-scoped incremental refresh localization for `trove:similar_media`.
+//! Bucket-scoped incremental refresh localization for `trove:similar_media`.
 //!
 //! Because `trove:similar_media` has 4 fixed mutually-exclusive tier branches
-//! (`01-exact`..`04-edit-match`), cluster writes, member-edge updates, and
-//! display-affecting edits to member Works/Artifacts/Files only recompile the
-//! affected tier directories while leaving untouched tiers CoW-shared and
-//! unrelated writes (`trove:media:*`, non-clustered files, `trove:work_body`)
-//! `Unchanged`.
+//! (`01-exact`..`04-edit-match`), each subdivided into aligned 100-cluster
+//! range folders (`G00001-G00100`, `G00101-G00200`, ...), cluster writes,
+//! member-edge updates, and display-affecting edits to member Works/Artifacts/Files
+//! re-list only the affected tier directory (`dirty_directories`) and recompile
+//! only the affected cluster bucket subtree (`dirty_subtrees`) while CoW-sharing
+//! every untouched bucket and tier, and leaving unrelated writes (`trove:media:*`,
+//! non-clustered files, `trove:work_body`) `Unchanged`.
 use super::*;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::library::catalog::{
     ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, FILE_TYPE, SIMILARITY_CLUSTER_TYPE,
     SIMILARITY_MEMBER_RELATION, WORK_ARTIFACT_RELATION, WORK_TYPE,
-    facts::{IS_PREFERRED, MEDIA_MIME, MEDIA_ROLE, PRESENTATION_FACTS, SIM_TIER},
+    facts::{IS_PREFERRED, MEDIA_MIME, MEDIA_ROLE, PRESENTATION_FACTS, SIM_CLUSTER_KEY, SIM_TIER},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,10 +32,15 @@ use weft_storage::{
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_SIMILAR_MEDIA_EDGES: usize = 2048;
 
-/// Tier-scoped incremental refresh targets for `trove:similar_media`.
+/// Bucket- and tier-scoped incremental refresh targets for `trove:similar_media`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SimilarMediaPartitionedRefresh {
-    /// Affected tier directory keys (`01-exact`..`04-edit-match`) to recompile.
+    /// Affected tier ancestor directory keys (`01-exact`..`04-edit-match`) to
+    /// re-list without recompiling untouched sibling bucket subtrees.
+    pub dirty_directories: Vec<DirectoryKey>,
+    /// Affected bucket directory keys (`01-exact/G00001-G00100`) — or full tier
+    /// directory keys when a cluster's bucket key could not be narrowed locally —
+    /// to recompile recursively.
     pub dirty_subtrees: Vec<DirectoryKey>,
 }
 
@@ -49,11 +56,14 @@ pub enum SimilarMediaRefreshPlan {
 }
 
 impl ViewPlan {
-    /// Map a set of affected tier IDs (`01-exact`..`04-edit-match`) to their
-    /// exact child `DirectoryKey`s under the `trove:similar_media` root.
-    pub fn similar_media_partitions_for_tiers(
+    /// Map affected `(tier, cluster_key)` pairs and full-tier fallbacks to
+    /// exact ancestor `dirty_directories` (affected tier folders) and
+    /// `dirty_subtrees` (affected bucket folders, or the whole tier folder when
+    /// a cluster's bucket key could not be narrowed locally).
+    pub fn similar_media_partitions(
         &self,
-        tiers: &BTreeSet<String>,
+        buckets_by_tier: &BTreeMap<String, BTreeSet<String>>,
+        full_tiers: &BTreeSet<String>,
     ) -> Option<SimilarMediaPartitionedRefresh> {
         if !self.has_partitioned_similar_media(&self.root) {
             return None;
@@ -66,12 +76,24 @@ impl ViewPlan {
         else {
             return None;
         };
+        let mut dirty_directories = BTreeMap::<String, DirectoryKey>::new();
         let mut dirty_subtrees = BTreeMap::<String, DirectoryKey>::new();
-        for tier in tiers {
-            let Some(branch) = branches.iter().find(|branch| branch.id == *tier) else {
+        let all_tiers: BTreeSet<&str> = full_tiers
+            .iter()
+            .map(String::as_str)
+            .chain(buckets_by_tier.keys().map(String::as_str))
+            .collect();
+        for tier in all_tiers {
+            let Some(branch) = branches.iter().find(|branch| branch.id == tier) else {
                 continue;
             };
-            let key = plan::child_key(
+            let Operation::ClusterBuckets {
+                bucket_size, next, ..
+            } = &branch.next.operation
+            else {
+                return None;
+            };
+            let tier_key = plan::child_key(
                 &self.root,
                 root_node,
                 GroupValue::Branch {
@@ -79,10 +101,48 @@ impl ViewPlan {
                 },
                 &branch.next,
             );
-            let encoded = serde_json::to_string(&key).ok()?;
-            dirty_subtrees.entry(encoded).or_insert(key);
+            let encoded_tier = serde_json::to_string(&tier_key).ok()?;
+            if full_tiers.contains(tier) {
+                dirty_subtrees.entry(encoded_tier).or_insert(tier_key);
+                continue;
+            }
+            let Some(cluster_keys) = buckets_by_tier.get(tier) else {
+                continue;
+            };
+            let mut added_bucket = false;
+            let mut fallback_to_tier = false;
+            for cluster_key in cluster_keys {
+                let Some(cluster_num) = plan::parse_cluster_key_num(cluster_key) else {
+                    fallback_to_tier = true;
+                    break;
+                };
+                let label = plan::cluster_bucket_label(cluster_num, *bucket_size);
+                let bucket_key = plan::child_key(
+                    &tier_key,
+                    &branch.next,
+                    GroupValue::Scalar {
+                        value: ItemScalar::String(label),
+                    },
+                    next,
+                );
+                let encoded_bucket = serde_json::to_string(&bucket_key).ok()?;
+                dirty_subtrees.entry(encoded_bucket).or_insert(bucket_key);
+                added_bucket = true;
+            }
+            if fallback_to_tier {
+                let tier_branch = GroupValue::Branch {
+                    id: branch.id.clone(),
+                };
+                dirty_subtrees
+                    .retain(|_, key| !(key.groups.len() > 1 && key.groups[0].value == tier_branch));
+                dirty_directories.remove(&encoded_tier);
+                dirty_subtrees.entry(encoded_tier).or_insert(tier_key);
+            } else if added_bucket {
+                dirty_directories.entry(encoded_tier).or_insert(tier_key);
+            }
         }
         Some(SimilarMediaPartitionedRefresh {
+            dirty_directories: dirty_directories.into_values().collect(),
             dirty_subtrees: dirty_subtrees.into_values().collect(),
         })
     }
@@ -93,10 +153,12 @@ impl ViewPlan {
 ///
 /// - Zero-SQL `Unchanged` for unrelated writes (including per-file `trove:media:*`
 ///   fingerprints, `trove:ext`, `trove:summary`, `trove:work_body`).
-/// - Tier-scoped `Partial` covering ONLY the touched tier directories for cluster
-///   creates/updates/deletes, member-edge edits/hides, and display-affecting edits
-///   to member Works/Artifacts/Files.
-/// - Safe `Full` fallback on overflow, `definitions_changed`, reparented
+/// - Bucket-scoped `Partial` re-listing ONLY affected tier ancestors
+///   (`dirty_directories`) and recompiling ONLY touched 100-cluster buckets
+///   (`dirty_subtrees`) while CoW-sharing every untouched bucket and tier.
+/// - Safe tier-level `dirty_subtrees` fallback when an affected cluster's
+///   `trove:sim:cluster_key` is unavailable or edited directly, and `Full`
+///   fallback on overflow, `definitions_changed`, reparented
 ///   `trove:similarity_member` edges, or `trove:sim:tier` edits on existing clusters.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn localize_similar_media_refresh(
@@ -169,12 +231,15 @@ async fn localize_similar_media_in_tx(
             .contains(SIMILARITY_CLUSTER_TYPE)
     };
     let sim_tier_changed = summary.properties.contains(SIM_TIER);
+    let sim_cluster_key_changed = summary.properties.contains(SIM_CLUSTER_KEY);
+    let sim_member_edges_touched = summary.relations.contains(SIMILARITY_MEMBER_RELATION);
     let artifact_display_props_changed = [PRESENTATION_FACTS, MEDIA_MIME, MEDIA_ROLE, IS_PREFERRED]
         .iter()
         .any(|prop| summary.properties.contains(*prop));
 
     let mut cached_items = BTreeMap::<String, weft_core::items::Item>::new();
     let mut candidate_clusters = BTreeSet::<String>::new();
+    let mut tier_fallback_clusters = BTreeSet::<String>::new();
     let mut candidate_files = BTreeSet::<String>::new();
     let mut candidate_artifacts = BTreeSet::<String>::new();
     let mut candidate_works = BTreeSet::<String>::new();
@@ -192,6 +257,12 @@ async fn localize_similar_media_in_tx(
         if types.iter().any(|ty| ty == SIMILARITY_CLUSTER_TYPE) {
             if existing_touched && sim_tier_changed {
                 return Ok(SimilarMediaRefreshPlan::Full);
+            }
+            // When `trove:sim:cluster_key` changed without any `trove:similarity_member`
+            // edge changes, the existing cluster item itself may have changed bucket;
+            // recompile its tier so the old bucket cannot retain stale entries.
+            if existing_touched && sim_cluster_key_changed && !sim_member_edges_touched {
+                tier_fallback_clusters.insert(id.clone());
             }
             candidate_clusters.insert(id.clone());
         } else if existing_membership_changed && cluster_type_removed {
@@ -290,7 +361,8 @@ async fn localize_similar_media_in_tx(
         return Ok(SimilarMediaRefreshPlan::Unchanged);
     }
 
-    let mut affected_tiers = BTreeSet::<String>::new();
+    let mut buckets_by_tier = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut full_tiers = BTreeSet::<String>::new();
     for cluster_id in candidate_clusters {
         let item = match cached_items.get(&cluster_id) {
             Some(cached) => cached.clone(),
@@ -299,23 +371,38 @@ async fn localize_similar_media_in_tx(
                 None => return Ok(SimilarMediaRefreshPlan::Full),
             },
         };
-        match item.properties.get(SIM_TIER) {
-            Some(serde_json::Value::String(tier)) => {
-                affected_tiers.insert(tier.clone());
-            }
-            None => {}
+        let tier = match item.properties.get(SIM_TIER) {
+            Some(serde_json::Value::String(tier)) => tier.clone(),
+            None => continue,
             Some(_) => return Ok(SimilarMediaRefreshPlan::Full),
+        };
+        if tier_fallback_clusters.contains(&cluster_id) {
+            full_tiers.insert(tier);
+            continue;
+        }
+        match item.properties.get(SIM_CLUSTER_KEY) {
+            Some(serde_json::Value::String(cluster_key))
+                if plan::parse_cluster_key_num(cluster_key).is_some() =>
+            {
+                buckets_by_tier
+                    .entry(tier)
+                    .or_default()
+                    .insert(cluster_key.clone());
+            }
+            _ => {
+                full_tiers.insert(tier);
+            }
         }
     }
 
-    if affected_tiers.is_empty() {
+    if buckets_by_tier.is_empty() && full_tiers.is_empty() {
         return Ok(SimilarMediaRefreshPlan::Unchanged);
     }
 
-    let Some(partitions) = plan.similar_media_partitions_for_tiers(&affected_tiers) else {
+    let Some(partitions) = plan.similar_media_partitions(&buckets_by_tier, &full_tiers) else {
         return Ok(SimilarMediaRefreshPlan::Full);
     };
-    if partitions.dirty_subtrees.is_empty() {
+    if partitions.dirty_directories.is_empty() && partitions.dirty_subtrees.is_empty() {
         return Ok(SimilarMediaRefreshPlan::Unchanged);
     }
     Ok(SimilarMediaRefreshPlan::Partial(partitions))

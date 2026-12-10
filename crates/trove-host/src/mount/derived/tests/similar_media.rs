@@ -2,7 +2,7 @@ use super::*;
 use crate::mount::tests as mount_tests;
 use std::os::unix::fs::MetadataExt;
 use trove_core::library::{
-    ItemFilter, ItemRelationDirection,
+    ItemFilter, ItemRelationDirection, ItemScalar,
     catalog::{
         ARTIFACT_FILE_RELATION, Assertion, ExternalId, FILE_TYPE, Record,
         SIMILARITY_CLUSTER_NAMESPACE, SIMILARITY_CLUSTER_TYPE, SIMILARITY_MEMBER_RELATION,
@@ -26,7 +26,7 @@ use trove_management::{
 };
 use weft_core::items::{ItemPropertyMutation, ItemPropertyValue};
 use weft_mount_bridge::{self as wire, MountService};
-use weft_mount_catalog::{CatalogStore, DerivedNamespace, EntryKind};
+use weft_mount_catalog::{CatalogStore, DerivedNamespace, DerivedReuse, Entry, EntryKind};
 
 fn new_id() -> String {
     uuid::Uuid::now_v7().to_string()
@@ -414,8 +414,42 @@ async fn cross_view_footprint_isolation_for_media_fingerprints_and_similarity_cl
     sim_binding.plan = plan;
     sim_binding.input = v1;
 
+    let assert_bucket_dirty = |dirty_directories: &std::collections::BTreeSet<Vec<u8>>,
+                               dirty_subtrees: &std::collections::BTreeSet<Vec<u8>>,
+                               tier: &str,
+                               bucket: &str| {
+        assert_eq!(dirty_subtrees.len(), 1);
+        let subtree_key: DirectoryKey =
+            decode(dirty_subtrees.iter().next().unwrap(), MAX_DERIVED_KEY_BYTES).unwrap();
+        assert_eq!(subtree_key.node, format!("similar_media:{tier}:members"));
+        assert_eq!(subtree_key.groups.len(), 2);
+        assert_eq!(
+            subtree_key.groups[0].value,
+            GroupValue::Branch { id: tier.into() }
+        );
+        assert_eq!(
+            subtree_key.groups[1].value,
+            GroupValue::Scalar {
+                value: ItemScalar::String(bucket.into()),
+            }
+        );
+        assert_eq!(dirty_directories.len(), 3);
+        let decoded_dirs: Vec<DirectoryKey> = dirty_directories
+            .iter()
+            .map(|raw| decode(raw, MAX_DERIVED_KEY_BYTES).unwrap())
+            .collect();
+        assert!(decoded_dirs.iter().any(|k| k.node == "similar_media:tiers"));
+        assert!(decoded_dirs.iter().any(|k| {
+            k.node == format!("similar_media:{tier}:buckets")
+                && k.groups.len() == 1
+                && k.groups[0].value == GroupValue::Branch { id: tier.into() }
+        }));
+        assert!(decoded_dirs.contains(&subtree_key));
+    };
+
     // 2. Writing a `01-exact` cluster + member edges yields Unchanged for all 5 existing views,
-    //    and Partial(dirty_subtrees=[01-exact]) for `similar-media`!
+    //    and Partial(dirty_directories=[root, 01-exact, 01-exact/G00001-G00100],
+    //    dirty_subtrees=[01-exact/G00001-G00100]) for `similar-media`!
     create_pair_cluster(
         &library,
         SIM_TIER_EXACT,
@@ -438,25 +472,24 @@ async fn cross_view_footprint_isolation_for_media_fingerprints_and_similarity_cl
     let sim_refresh = ns.plan_refresh(&sim_binding, &v2).await.unwrap();
     let DerivedRefresh::Partial {
         plan,
+        dirty_directories,
         dirty_subtrees,
         ..
     } = sim_refresh
     else {
-        panic!("similar-media must hit tier-scoped Partial, got {sim_refresh:?}");
+        panic!("similar-media must hit bucket-scoped Partial, got {sim_refresh:?}");
     };
-    assert_eq!(dirty_subtrees.len(), 1);
-    let dirty_key: DirectoryKey =
-        decode(dirty_subtrees.iter().next().unwrap(), MAX_DERIVED_KEY_BYTES).unwrap();
-    assert_eq!(
-        dirty_key.groups.last().map(|g| &g.value),
-        Some(&GroupValue::Branch {
-            id: SIM_TIER_EXACT.into(),
-        })
+    assert_bucket_dirty(
+        &dirty_directories,
+        &dirty_subtrees,
+        SIM_TIER_EXACT,
+        "G00001-G00100",
     );
     sim_binding.plan = plan;
     sim_binding.input = v2;
 
-    // 3. Writing a `03-clip-overlap` cluster dirties ONLY `03-clip-overlap` and leaves all 5 existing views Unchanged!
+    // 3. Writing a `03-clip-overlap` cluster dirties ONLY `03-clip-overlap/G00001-G00100`
+    //    and leaves all 5 existing views Unchanged!
     let clip_cluster = create_pair_cluster(
         &library,
         SIM_TIER_CLIP_OVERLAP,
@@ -479,26 +512,24 @@ async fn cross_view_footprint_isolation_for_media_fingerprints_and_similarity_cl
     let sim_refresh = ns.plan_refresh(&sim_binding, &v3).await.unwrap();
     let DerivedRefresh::Partial {
         plan,
+        dirty_directories,
         dirty_subtrees,
         ..
     } = sim_refresh
     else {
         panic!("similar-media must hit Partial on 03-clip-overlap write, got {sim_refresh:?}");
     };
-    assert_eq!(dirty_subtrees.len(), 1);
-    let dirty_key: DirectoryKey =
-        decode(dirty_subtrees.iter().next().unwrap(), MAX_DERIVED_KEY_BYTES).unwrap();
-    assert_eq!(
-        dirty_key.groups.last().map(|g| &g.value),
-        Some(&GroupValue::Branch {
-            id: SIM_TIER_CLIP_OVERLAP.into(),
-        })
+    assert_bucket_dirty(
+        &dirty_directories,
+        &dirty_subtrees,
+        SIM_TIER_CLIP_OVERLAP,
+        "G00001-G00100",
     );
     sim_binding.plan = plan;
     sim_binding.input = v3;
 
     // 4. Deleting the `03-clip-overlap` cluster still leaves all 5 existing views Unchanged
-    //    and dirties ONLY `03-clip-overlap` for `similar-media`!
+    //    and dirties ONLY `03-clip-overlap/G00001-G00100` for `similar-media`!
     library
         .apply(
             new_id(),
@@ -518,22 +549,330 @@ async fn cross_view_footprint_isolation_for_media_fingerprints_and_similarity_cl
         );
     }
     let sim_refresh = ns.plan_refresh(&sim_binding, &v4).await.unwrap();
-    let DerivedRefresh::Partial { dirty_subtrees, .. } = sim_refresh else {
+    let DerivedRefresh::Partial {
+        dirty_directories,
+        dirty_subtrees,
+        ..
+    } = sim_refresh
+    else {
         panic!("similar-media must hit Partial on cluster delete, got {sim_refresh:?}");
     };
-    assert_eq!(dirty_subtrees.len(), 1);
-    let dirty_key: DirectoryKey =
-        decode(dirty_subtrees.iter().next().unwrap(), MAX_DERIVED_KEY_BYTES).unwrap();
-    assert_eq!(
-        dirty_key.groups.last().map(|g| &g.value),
-        Some(&GroupValue::Branch {
-            id: SIM_TIER_CLIP_OVERLAP.into(),
-        })
+    assert_bucket_dirty(
+        &dirty_directories,
+        &dirty_subtrees,
+        SIM_TIER_CLIP_OVERLAP,
+        "G00001-G00100",
     );
 
     drop(library);
     drop(ns);
     owner.close().await.unwrap();
+}
+
+async fn lookup_catalog_path(
+    store: &CatalogStore,
+    mount_id: &str,
+    root: &Entry,
+    path: &str,
+) -> Entry {
+    let mut current = root.clone();
+    for component in path.split('/') {
+        current = store
+            .lookup(mount_id, current.occurrence_id, component)
+            .await
+            .unwrap();
+    }
+    current
+}
+
+async fn run_partial_similar_media(
+    store: &CatalogStore,
+    ns: &Namespace,
+    mount_id: &str,
+    request: &DerivedMount,
+    space: &trove_core::library::ItemSpaceKey,
+    old: Entry,
+    expected_bucket: &str,
+) -> Entry {
+    let previous = store
+        .derived_generations(mount_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| {
+            row.boundary_id == request.boundary_id
+                && row.phase == weft_mount_catalog::DerivedPhase::Current
+        })
+        .unwrap()
+        .binding;
+    let snapshot = ns.pin(&request.plan, space).await.unwrap().unwrap();
+    let DerivedRefresh::Partial {
+        plan: next_plan,
+        dirty_directories,
+        dirty_subtrees,
+        root_append,
+    } = snapshot
+        .reader
+        .plan_refresh(&previous, &snapshot.input)
+        .await
+        .unwrap()
+    else {
+        panic!("expected bucket-scoped Partial refresh for {expected_bucket}");
+    };
+    assert!(root_append.is_none());
+    assert_eq!(dirty_subtrees.len(), 1);
+    assert_eq!(dirty_directories.len(), 3);
+    let dirty_key: DirectoryKey =
+        decode(dirty_subtrees.iter().next().unwrap(), MAX_DERIVED_KEY_BYTES).unwrap();
+    assert_eq!(
+        dirty_key.groups[1].value,
+        GroupValue::Scalar {
+            value: ItemScalar::String(expected_bucket.into()),
+        }
+    );
+    let candidate = Box::pin(store.begin_derived_using(mount_id, request, Some(&snapshot)))
+        .await
+        .unwrap();
+    let next_ref = Box::pin(store.complete_derived_using(
+        mount_id,
+        &candidate.binding,
+        &next_plan,
+        Some(DerivedReuse {
+            previous: &previous,
+            dirty_directories: &dirty_directories,
+            dirty_subtrees: &dirty_subtrees,
+            root_append: None,
+        }),
+        Some(&snapshot),
+    ))
+    .await
+    .unwrap();
+    Box::pin(generation::install_generation(
+        store,
+        next_ref,
+        Some(old.stamp()),
+    ))
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn similar_media_bucket_cow_refresh_shares_untouched_sibling_buckets_and_tiers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = Box::pin(crate::TroveHost::initialize(mount_tests::library(
+        &tmp.path().join("library"),
+    )))
+    .await
+    .unwrap();
+    let config = mount_tests::config(&host, tmp.path().join("unused")).await;
+    let owner = host.files().owner();
+    let library = Library::local(owner.clone(), &config.workspace_id);
+    library.catalog().initialize().await.unwrap();
+
+    let mk_file = |seed: &[u8]| ItemFile {
+        hash: blake3::hash(seed).to_hex().to_string(),
+        size: 2048,
+        media_type: "video/mp4".into(),
+    };
+    let f1 = seed_projected_video(&library, &mk_file(b"f1"), "f1", "First A", "f1.mp4").await;
+    let f2 = seed_projected_video(&library, &mk_file(b"f2"), "f2", "First B", "f2.mp4").await;
+    let f3 = seed_projected_video(&library, &mk_file(b"f3"), "f3", "Boundary A", "f3.mp4").await;
+    let f4 = seed_projected_video(&library, &mk_file(b"f4"), "f4", "Boundary B", "f4.mp4").await;
+    let f5 = seed_projected_video(&library, &mk_file(b"f5"), "f5", "Second A", "f5.mp4").await;
+    let f6 = seed_projected_video(&library, &mk_file(b"f6"), "f6", "Second B", "f6.mp4").await;
+    let f7 = seed_projected_video(&library, &mk_file(b"f7"), "f7", "Added A", "f7.mp4").await;
+    let f8 = seed_projected_video(&library, &mk_file(b"f8"), "f8", "Added B", "f8.mp4").await;
+
+    // Seed two buckets inside `01-exact` (`G00001-G00100` + `G00101-G00200`) and one sibling tier.
+    create_pair_cluster(&library, SIM_TIER_EXACT, "G00001", &f1, &f2, 1_000, None).await;
+    create_pair_cluster(&library, SIM_TIER_EXACT, "G00100", &f3, &f4, 100_000, None).await;
+    let bucket2_cluster =
+        create_pair_cluster(&library, SIM_TIER_EXACT, "G00101", &f5, &f6, 101_000, None).await;
+    create_pair_cluster(
+        &library,
+        SIM_TIER_CLIP_OVERLAP,
+        "G00001",
+        &f1,
+        &f2,
+        1_000,
+        Some("CLIP"),
+    )
+    .await;
+
+    let saved = library.saved_views();
+    saved.initialize().await.unwrap();
+    let (def, matching) = presets::similar_media_program().unwrap();
+    let view_item = saved
+        .create("similar-media".into(), None, def, matching, true)
+        .await
+        .unwrap()
+        .created_items["view"]
+        .clone();
+    let plan = saved.open(view_item).await.unwrap();
+
+    let ns = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
+    let mut options = config.options();
+    options.derived_namespace = Some(ns.clone());
+    let mount = host.files().initialize_mount(options).await.unwrap();
+    let store = CatalogStore::open(&host.files().platform())
+        .await
+        .unwrap()
+        .with_derived_namespace(Some(ns.clone()));
+
+    let mount_id = &config.mount_id;
+    let request = DerivedMount {
+        boundary_id: new_id(),
+        parent: OccurrenceId::ROOT,
+        name: "similar-media".into(),
+        plan: saved_plan(&plan, &plan.root).unwrap(),
+    };
+    let initial_ref = Box::pin(mount.prepare_derived(request.clone()))
+        .await
+        .unwrap();
+    let mut root = Box::pin(generation::install_generation(&store, initial_ref, None)).await;
+
+    // Snapshot CoW control identities before mutating `01-exact/G00001-G00100`.
+    let b2_before = lookup_catalog_path(&store, mount_id, &root, "01-exact/G00101-G00200").await;
+    let b2_child_before = store
+        .page(mount_id, b2_before.occurrence_id, "", 16)
+        .await
+        .unwrap()
+        .entries[0]
+        .clone();
+    let clip_tier_before =
+        lookup_catalog_path(&store, mount_id, &root, SIM_TIER_CLIP_OVERLAP).await;
+    let clip_bucket_before =
+        lookup_catalog_path(&store, mount_id, &root, "03-clip-overlap/G00001-G00100").await;
+    let clip_child_before = store
+        .page(mount_id, clip_bucket_before.occurrence_id, "", 16)
+        .await
+        .unwrap()
+        .entries[0]
+        .clone();
+
+    let space = library.space();
+
+    // 1. Add cluster `G00050` in `01-exact` -> must dirty ONLY `01-exact/G00001-G00100`
+    //    and re-list `01-exact`, CoW-sharing `01-exact/G00101-G00200` AND `03-clip-overlap`!
+    create_pair_cluster(&library, SIM_TIER_EXACT, "G00050", &f7, &f8, 50_000, None).await;
+    root = Box::pin(run_partial_similar_media(
+        &store,
+        &ns,
+        mount_id,
+        &request,
+        &space,
+        root,
+        "G00001-G00100",
+    ))
+    .await;
+
+    // Verify `01-exact/G00001-G00100` now has G00001, G00050, G00100 in exact order.
+    let b1_after = lookup_catalog_path(&store, mount_id, &root, "01-exact/G00001-G00100").await;
+    let b1_entries = store
+        .page(mount_id, b1_after.occurrence_id, "", 32)
+        .await
+        .unwrap()
+        .entries;
+    let b1_names: Vec<&str> = b1_entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        b1_names,
+        vec![
+            "G00001 #01 [S 2160p Q96] First A.mp4",
+            "G00001 #02 [A 1080p Q81] First B.mp4",
+            "G00050 #01 [S 2160p Q96] Added A.mp4",
+            "G00050 #02 [A 1080p Q81] Added B.mp4",
+            "G00100 #01 [S 2160p Q96] Boundary A.mp4",
+            "G00100 #02 [A 1080p Q81] Boundary B.mp4",
+        ]
+    );
+
+    // `01-exact` was re-listed, while untouched sibling bucket `01-exact/G00101-G00200`'s
+    // entire child slab was CoW-shared in O(1), preserving `file_id` on the bucket and
+    // BOTH `file_id` & `native_incarnation` on every entry inside it!
+    let b2_after = lookup_catalog_path(&store, mount_id, &root, "01-exact/G00101-G00200").await;
+    let b2_child_after = store
+        .page(mount_id, b2_after.occurrence_id, "", 16)
+        .await
+        .unwrap()
+        .entries[0]
+        .clone();
+    assert_eq!(b2_after.file_id, b2_before.file_id);
+    assert_eq!(b2_child_after.file_id, b2_child_before.file_id);
+    assert_eq!(
+        b2_child_after.native_incarnation,
+        b2_child_before.native_incarnation
+    );
+
+    // Sibling tier `03-clip-overlap` was CoW-shared in O(1) as a whole subtree, preserving
+    // `file_id` on `03-clip-overlap` and BOTH `file_id` & `native_incarnation` on its
+    // bucket directory AND child files!
+    let clip_tier_after = lookup_catalog_path(&store, mount_id, &root, SIM_TIER_CLIP_OVERLAP).await;
+    let clip_bucket_after =
+        lookup_catalog_path(&store, mount_id, &root, "03-clip-overlap/G00001-G00100").await;
+    let clip_child_after = store
+        .page(mount_id, clip_bucket_after.occurrence_id, "", 16)
+        .await
+        .unwrap()
+        .entries[0]
+        .clone();
+    assert_eq!(clip_tier_after.file_id, clip_tier_before.file_id);
+    assert_eq!(clip_bucket_after.file_id, clip_bucket_before.file_id);
+    assert_eq!(
+        clip_bucket_after.native_incarnation,
+        clip_bucket_before.native_incarnation
+    );
+    assert_eq!(clip_child_after.file_id, clip_child_before.file_id);
+    assert_eq!(
+        clip_child_after.native_incarnation,
+        clip_child_before.native_incarnation
+    );
+
+    // 2. Deleting the only cluster (`G00101`) in `01-exact/G00101-G00200` removes the empty
+    //    bucket from `01-exact` while CoW-sharing `01-exact/G00001-G00100`!
+    let b1_child_before_del = b1_entries[0].clone();
+    library
+        .apply(
+            new_id(),
+            None,
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(bucket2_cluster),
+            }],
+        )
+        .await
+        .unwrap();
+    root = Box::pin(run_partial_similar_media(
+        &store,
+        &ns,
+        mount_id,
+        &request,
+        &space,
+        root,
+        "G00101-G00200",
+    ))
+    .await;
+
+    let exact_dir_after_del = lookup_catalog_path(&store, mount_id, &root, SIM_TIER_EXACT).await;
+    let exact_buckets_after_del = store
+        .page(mount_id, exact_dir_after_del.occurrence_id, "", 16)
+        .await
+        .unwrap()
+        .entries;
+    assert_eq!(exact_buckets_after_del.len(), 1);
+    assert_eq!(exact_buckets_after_del[0].name, "G00001-G00100");
+    assert_eq!(exact_buckets_after_del[0].file_id, b1_after.file_id);
+    let b1_child_after_del = store
+        .page(mount_id, exact_buckets_after_del[0].occurrence_id, "", 16)
+        .await
+        .unwrap()
+        .entries[0]
+        .clone();
+    assert_eq!(b1_child_after_del.file_id, b1_child_before_del.file_id);
+    assert_eq!(
+        b1_child_after_del.native_incarnation,
+        b1_child_before_del.native_incarnation
+    );
+
+    mount.close().await.unwrap();
+    host.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -623,8 +962,12 @@ async fn similar_media_managed_soft_delete_handles_identical_duplicates_and_rest
         .lookup(mount_id, root.occurrence_id, SIM_TIER_EXACT)
         .await
         .unwrap();
+    let bucket_dir = store
+        .lookup(mount_id, exact_dir.occurrence_id, "G00001-G00100")
+        .await
+        .unwrap();
     let page = store
-        .page(mount_id, exact_dir.occurrence_id, "", 32)
+        .page(mount_id, bucket_dir.occurrence_id, "", 32)
         .await
         .unwrap();
     assert_eq!(page.entries.len(), 2);
@@ -639,7 +982,7 @@ async fn similar_media_managed_soft_delete_handles_identical_duplicates_and_rest
     assert_ne!(first.occurrence_id, second.occurrence_id);
     assert_ne!(first.native_incarnation, second.native_incarnation);
 
-    // Trigger managed soft-delete (`unlink(2)`) on `#02` from `similar-media/01-exact/`.
+    // Trigger managed soft-delete (`unlink(2)`) on `#02` from `similar-media/01-exact/G00001-G00100/`.
     let info = mount
         .bootstrap(wire::BootstrapRequest {
             mount_id: mount_id.clone(),
@@ -691,15 +1034,42 @@ async fn similar_media_managed_soft_delete_handles_identical_duplicates_and_rest
         )
         .await
         .unwrap();
+    let bucket_directory_key = DirectoryKey {
+        library: library.space(),
+        view: SIMILAR_MEDIA_VIEW.into(),
+        node: format!("similar_media:{SIM_TIER_EXACT}:members"),
+        groups: vec![
+            GroupBinding {
+                node: "similar_media:tiers".into(),
+                value: GroupValue::Branch {
+                    id: SIM_TIER_EXACT.into(),
+                },
+            },
+            GroupBinding {
+                node: format!("similar_media:{SIM_TIER_EXACT}:buckets"),
+                value: GroupValue::Scalar {
+                    value: ItemScalar::String("G00001-G00100".into()),
+                },
+            },
+        ],
+    };
+
     assert_eq!(deleted.entries.len(), 1);
     let record = &deleted.entries[0];
-    assert_eq!(record.origin.as_option().unwrap().name, second.name);
+    let origin = record.origin.as_option().unwrap();
+    assert_eq!(origin.name, second.name);
+    assert_eq!(origin.view_version, presets::SIMILAR_MEDIA_VIEW_VERSION);
+    assert_eq!(
+        serde_json::from_slice::<DirectoryKey>(&origin.parent_json).unwrap(),
+        bucket_directory_key
+    );
     assert_eq!(record.member.as_option().unwrap().file_id, file_2);
     let receipt = record.deletion.as_option().unwrap();
     assert_eq!(receipt.command_id, operation);
     assert_eq!(cas_stat(), original_cas);
 
-    // Verify `plan_refresh` returns tier-scoped Partial for `01-exact`, and refreshed view hides `#02`.
+    // Verify `plan_refresh` returns bucket-scoped Partial for `01-exact/G00001-G00100`,
+    // and refreshed view hides `#02`.
     let after_delete_state = input_version(&library, &library.state().await.unwrap());
     let current_gen = store
         .derived_generations(mount_id)
@@ -712,9 +1082,20 @@ async fn similar_media_managed_soft_delete_handles_identical_duplicates_and_rest
         .plan_refresh(&current_gen.binding, &after_delete_state)
         .await
         .unwrap();
-    assert!(
-        matches!(refresh, DerivedRefresh::Partial { ref dirty_subtrees, .. } if dirty_subtrees.len() == 1),
-        "expected tier-scoped Partial refresh after soft-delete, got {refresh:?}"
+    let DerivedRefresh::Partial {
+        dirty_directories,
+        dirty_subtrees,
+        ..
+    } = refresh
+    else {
+        panic!("expected bucket-scoped Partial refresh after soft-delete, got {refresh:?}");
+    };
+    assert_eq!(dirty_subtrees.len(), 1);
+    assert_eq!(dirty_directories.len(), 3);
+    assert_eq!(
+        decode::<DirectoryKey>(dirty_subtrees.iter().next().unwrap(), MAX_DERIVED_KEY_BYTES)
+            .unwrap(),
+        bucket_directory_key
     );
     let refreshed_plan = saved.open(view_item.clone()).await.unwrap();
     let exact_after_delete = saved
@@ -722,17 +1103,7 @@ async fn similar_media_managed_soft_delete_handles_identical_duplicates_and_rest
             view_item.clone(),
             ViewPageRequest {
                 view: refreshed_plan.definition.identity.clone(),
-                directory: DirectoryKey {
-                    library: library.space(),
-                    view: SIMILAR_MEDIA_VIEW.into(),
-                    node: format!("similar_media:{SIM_TIER_EXACT}"),
-                    groups: vec![GroupBinding {
-                        node: "similar_media:tiers".into(),
-                        value: GroupValue::Branch {
-                            id: SIM_TIER_EXACT.into(),
-                        },
-                    }],
-                },
+                directory: bucket_directory_key.clone(),
                 generation: Some(refreshed_plan.generation),
                 after: String::new(),
                 limit: 16,
@@ -774,17 +1145,7 @@ async fn similar_media_managed_soft_delete_handles_identical_duplicates_and_rest
             view_item.clone(),
             ViewPageRequest {
                 view: after_recluster_plan.definition.identity.clone(),
-                directory: DirectoryKey {
-                    library: library.space(),
-                    view: SIMILAR_MEDIA_VIEW.into(),
-                    node: format!("similar_media:{SIM_TIER_EXACT}"),
-                    groups: vec![GroupBinding {
-                        node: "similar_media:tiers".into(),
-                        value: GroupValue::Branch {
-                            id: SIM_TIER_EXACT.into(),
-                        },
-                    }],
-                },
+                directory: bucket_directory_key.clone(),
                 generation: Some(after_recluster_plan.generation),
                 after: String::new(),
                 limit: 16,
@@ -799,7 +1160,7 @@ async fn similar_media_managed_soft_delete_handles_identical_duplicates_and_rest
     );
     assert_eq!(exact_while_deleted.entries[0].name, first.name);
 
-    // Restore member and confirm `#02` reappears once in `similar-media/01-exact` with no duplicates!
+    // Restore member and confirm `#02` reappears once in `similar-media/01-exact/G00001-G00100` with no duplicates!
     management
         .restore_member(
             &scope,
@@ -817,17 +1178,7 @@ async fn similar_media_managed_soft_delete_handles_identical_duplicates_and_rest
             view_item,
             ViewPageRequest {
                 view: restored_plan.definition.identity.clone(),
-                directory: DirectoryKey {
-                    library: library.space(),
-                    view: SIMILAR_MEDIA_VIEW.into(),
-                    node: format!("similar_media:{SIM_TIER_EXACT}"),
-                    groups: vec![GroupBinding {
-                        node: "similar_media:tiers".into(),
-                        value: GroupValue::Branch {
-                            id: SIM_TIER_EXACT.into(),
-                        },
-                    }],
-                },
+                directory: bucket_directory_key,
                 generation: Some(restored_plan.generation),
                 after: String::new(),
                 limit: 16,

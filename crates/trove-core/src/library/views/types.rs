@@ -113,6 +113,14 @@ pub enum Operation {
     Occurrences {
         name: NameTemplate,
     },
+    /// Partition `trove:similarity_cluster` units into aligned range directories
+    /// (`G00001-G00100`, `G00101-G00200`, ...) derived from the indexed string
+    /// property at `key_path`.
+    ClusterBuckets {
+        key_path: Vec<String>,
+        bucket_size: u32,
+        next: Box<Node>,
+    },
     /// Expand `trove:similarity_cluster` units along `relation` (`trove:similarity_member -> trove:file`),
     /// ordered by the indexed integer edge property at `order_path`.
     ClusterMembers {

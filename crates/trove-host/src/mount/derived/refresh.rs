@@ -241,6 +241,9 @@ impl Namespace {
                     continue;
                 }
                 Scope::SimilarMediaPartitioned(partitions) => {
+                    for dir in partitions.dirty_directories {
+                        dirty_dirs.insert(encode(&dir, MAX_DERIVED_KEY_BYTES)?, dir);
+                    }
                     for subtree in partitions.dirty_subtrees {
                         subtrees.insert(encode(&subtree, MAX_DERIVED_KEY_BYTES)?, subtree);
                     }

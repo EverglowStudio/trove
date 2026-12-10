@@ -1,7 +1,7 @@
 use super::*;
 use crate::library::{
-    ItemPredicate, ItemPropertyFilter, ItemPropertyOperator, ItemPropertyState, ItemQuery,
-    ItemQueryScope, ItemScalar, ItemSpaceState,
+    ItemFilter, ItemPredicate, ItemPropertyFilter, ItemPropertyOperator, ItemPropertyState,
+    ItemQuery, ItemQueryScope, ItemScalar, ItemSpaceState,
     catalog::{
         CONFIRMED_PROPERTY, EXTERNAL_ID_PROPERTY, RELATION_KIND_PROPERTY, ROLE_PROPERTY,
         SOURCE_PROPERTY,
@@ -460,6 +460,120 @@ pub fn split_group(count: u64, threshold: u32) -> bool {
     count > u64::from(threshold)
 }
 
+pub const MAX_CLUSTER_BUCKET_SIZE: u32 = 1000;
+pub const SIMILAR_MEDIA_BUCKET_SIZE: u32 = 100;
+
+/// Parse a canonical similarity cluster key (`"G00001"` -> `Some(1)`).
+/// Requires a `'G'` prefix followed by one or more ASCII digits representing an
+/// integer `>= 1`.
+pub fn parse_cluster_key_num(key: &str) -> Option<u64> {
+    let digits = key.strip_prefix('G')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num: u64 = digits.parse().ok()?;
+    (num >= 1).then_some(num)
+}
+
+fn cluster_key_digit_width(max_num: u64) -> usize {
+    if max_num <= 99_999 {
+        return 5;
+    }
+    let mut width = 0usize;
+    let mut n = max_num;
+    while n > 0 {
+        width += 1;
+        n /= 10;
+    }
+    width.max(5)
+}
+
+/// Format the aligned cluster bucket range label containing `cluster_num` for
+/// `bucket_size` (`"G00001-G00100"`, `"G00101-G00200"`, `"G100001-G100100"`).
+pub fn cluster_bucket_label(cluster_num: u64, bucket_size: u32) -> String {
+    let size = u64::from(bucket_size.max(1));
+    let num = cluster_num.max(1);
+    let bucket_index = (num - 1) / size;
+    let start = bucket_index.saturating_mul(size).saturating_add(1);
+    let end = bucket_index.saturating_add(1).saturating_mul(size);
+    let width = cluster_key_digit_width(end);
+    format!("G{start:0width$}-G{end:0width$}")
+}
+
+/// Validate a canonical aligned cluster bucket label for `bucket_size` and
+/// return its inclusive numeric bounds `(start, end)`.
+pub(crate) fn parse_cluster_bucket_range(label: &str, bucket_size: u32) -> Option<(u64, u64)> {
+    if !(1..=MAX_CLUSTER_BUCKET_SIZE).contains(&bucket_size) {
+        return None;
+    }
+    let (lo_str, hi_str) = label.split_once('-')?;
+    let start = parse_cluster_key_num(lo_str)?;
+    let end = parse_cluster_key_num(hi_str)?;
+    let size = u64::from(bucket_size);
+    if (start - 1) % size != 0 {
+        return None;
+    }
+    let expected_end = start.checked_add(size - 1)?;
+    if end != expected_end {
+        return None;
+    }
+    if label != cluster_bucket_label(start, bucket_size) {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// Validate a canonical aligned cluster bucket label (`"G00001-G00100"`) for
+/// `bucket_size` and return the inclusive canonical cluster key bounds
+/// `("G00001", "G00100")`.
+pub fn parse_cluster_bucket_bounds(label: &str, bucket_size: u32) -> Option<(String, String)> {
+    let (start, end) = parse_cluster_bucket_range(label, bucket_size)?;
+    Some((format!("G{start:05}"), format!("G{end:05}")))
+}
+
+fn property_string_bound(
+    key_path: &[String],
+    operator: ItemPropertyOperator,
+    value: String,
+) -> ItemPredicate {
+    ItemFilter {
+        types: Vec::new(),
+        properties: vec![ItemPropertyFilter {
+            path: key_path.to_vec(),
+            operator,
+            value: ItemScalar::String(value),
+        }],
+    }
+    .into()
+}
+
+/// Build an indexed `Gte`/`Lte` string range predicate covering the canonical
+/// `format!("G{n:05}")` cluster keys in `start..=end`, splitting at digit-width
+/// boundaries (such as `99_999 -> 100_000`) so every segment satisfies
+/// lexicographical string ordering.
+pub(crate) fn cluster_bucket_predicate(key_path: &[String], start: u64, end: u64) -> ItemPredicate {
+    let mut ranges = Vec::new();
+    let mut cursor = start;
+    while cursor <= end {
+        let width = cluster_key_digit_width(cursor);
+        let max_for_width = 10u64.checked_pow(width as u32).map_or(u64::MAX, |p| p - 1);
+        let seg_end = end.min(max_for_width);
+        ranges.push(predicate_and(
+            property_string_bound(key_path, ItemPropertyOperator::Gte, format!("G{cursor:05}")),
+            property_string_bound(
+                key_path,
+                ItemPropertyOperator::Lte,
+                format!("G{seg_end:05}"),
+            ),
+        ));
+        if seg_end == u64::MAX {
+            break;
+        }
+        cursor = seg_end + 1;
+    }
+    predicate_or(ranges)
+}
+
 fn validate(view: &ViewDefinition) -> Result<(), ConnectError> {
     if view.identity.id.is_empty()
         || view.identity.id.len() > 128
@@ -613,6 +727,22 @@ fn validate_node(
         Operation::Occurrences { name } => {
             name.render(&names::NameFacts::default())?;
         }
+        Operation::ClusterBuckets {
+            key_path,
+            bucket_size,
+            next,
+        } => {
+            if !(1..=MAX_CLUSTER_BUCKET_SIZE).contains(bucket_size)
+                || key_path.is_empty()
+                || key_path.len() > 32
+                || key_path.iter().any(|segment| {
+                    segment.is_empty() || segment.len() > 128 || segment.contains('\0')
+                })
+            {
+                return Err(invalid("invalid cluster bucket selector"));
+            }
+            validate_node(next, depth + 1, ids)?;
+        }
         Operation::ClusterMembers {
             relation,
             order_path,
@@ -737,6 +867,12 @@ fn validate_unit(node: &Node, unit: ResultUnit) -> Result<(), ConnectError> {
         {
             return Err(invalid("Representations requires an Artifact selection"));
         }
+        Operation::ClusterBuckets { next, .. } => {
+            if unit != ResultUnit::Cluster {
+                return Err(invalid("ClusterBuckets requires a Cluster selection"));
+            }
+            validate_unit(next, unit)?;
+        }
         Operation::ClusterMembers { .. } if unit != ResultUnit::Cluster => {
             return Err(invalid("ClusterMembers requires a Cluster selection"));
         }
@@ -775,9 +911,9 @@ pub(crate) fn find_node<'a>(node: &'a Node, id: &str) -> Option<&'a Node> {
     }
     match &node.operation {
         Operation::Branch { branches, .. } => branches.iter().find_map(|b| find_node(&b.next, id)),
-        Operation::Group { next, .. } | Operation::OptionalLevel { next, .. } => {
-            find_node(next, id)
-        }
+        Operation::Group { next, .. }
+        | Operation::OptionalLevel { next, .. }
+        | Operation::ClusterBuckets { next, .. } => find_node(next, id),
         Operation::Adaptive { flat, split, .. } => {
             find_node(flat, id).or_else(|| find_node(split, id))
         }
@@ -1244,7 +1380,7 @@ fn branch_artifact_disjoint(prior: &Branch, current: &Branch) -> bool {
 mod tests {
     use super::*;
     use crate::library::{
-        ItemEdgePredicate, ItemFilter, ItemRelationDirection,
+        ItemEdgePredicate, ItemRelationDirection,
         catalog::{
             ARTIFACT_TYPE, LOCATED_AT_RELATION, WORK_ARTIFACT_RELATION, WORK_TYPE,
             facts::ALIASES_PROPERTY,
@@ -1321,6 +1457,7 @@ mod tests {
         validate(&presets::date_type_with_providers(&providers)).unwrap();
         validate(&presets::native()).unwrap();
         validate(&presets::date_type()).unwrap();
+        validate(&presets::similar_media()).unwrap();
 
         // Proof 1a: distinct `Eq` values on known single-valued property.
         let distinct_eq = branch_view(
@@ -1602,6 +1739,86 @@ mod tests {
         assert_eq!(
             plan_ab.derived_plan_digest(1, &plan_ab.root).unwrap(),
             expected_hex
+        );
+    }
+
+    #[test]
+    fn cluster_bucket_helpers_and_validation_enforce_bounds() {
+        assert_eq!(parse_cluster_key_num("G00001"), Some(1));
+        assert_eq!(parse_cluster_key_num("G00100"), Some(100));
+        assert_eq!(parse_cluster_key_num("G100001"), Some(100_001));
+        assert_eq!(parse_cluster_key_num("G00000"), None);
+        assert_eq!(parse_cluster_key_num("G"), None);
+        assert_eq!(parse_cluster_key_num("X00001"), None);
+        assert_eq!(parse_cluster_key_num("G0001a"), None);
+
+        assert_eq!(cluster_bucket_label(1, 100), "G00001-G00100");
+        assert_eq!(cluster_bucket_label(100, 100), "G00001-G00100");
+        assert_eq!(cluster_bucket_label(101, 100), "G00101-G00200");
+        assert_eq!(cluster_bucket_label(99_901, 100), "G099901-G100000");
+        assert_eq!(cluster_bucket_label(100_001, 100), "G100001-G100100");
+
+        assert_eq!(
+            parse_cluster_bucket_bounds("G00001-G00100", 100),
+            Some(("G00001".into(), "G00100".into()))
+        );
+        assert_eq!(
+            parse_cluster_bucket_bounds("G00101-G00200", 100),
+            Some(("G00101".into(), "G00200".into()))
+        );
+        assert_eq!(
+            parse_cluster_bucket_bounds("G100001-G100100", 100),
+            Some(("G100001".into(), "G100100".into()))
+        );
+        assert_eq!(
+            parse_cluster_bucket_bounds("G099901-G100000", 100),
+            Some(("G99901".into(), "G100000".into()))
+        );
+        assert_eq!(parse_cluster_bucket_bounds("G00002-G00101", 100), None);
+        assert_eq!(parse_cluster_bucket_bounds("G00001-G00200", 100), None);
+        assert_eq!(parse_cluster_bucket_bounds("G1-G100", 100), None);
+        assert_eq!(parse_cluster_bucket_bounds("G00001-G00100", 0), None);
+        assert_eq!(parse_cluster_bucket_bounds("G00001-G00100", 1001), None);
+
+        // Reject invalid bucket_size (0 or > 1000), empty key_path, and non-Cluster unit.
+        let mut bad_zero = presets::similar_media();
+        if let Operation::Branch { branches, .. } = &mut bad_zero.tree.operation
+            && let Operation::ClusterBuckets { bucket_size, .. } = &mut branches[0].next.operation
+        {
+            *bucket_size = 0;
+        }
+        assert_eq!(
+            validate(&bad_zero).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+
+        let mut bad_large = presets::similar_media();
+        if let Operation::Branch { branches, .. } = &mut bad_large.tree.operation
+            && let Operation::ClusterBuckets { bucket_size, .. } = &mut branches[0].next.operation
+        {
+            *bucket_size = MAX_CLUSTER_BUCKET_SIZE + 1;
+        }
+        assert_eq!(
+            validate(&bad_large).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+
+        let mut bad_path = presets::similar_media();
+        if let Operation::Branch { branches, .. } = &mut bad_path.tree.operation
+            && let Operation::ClusterBuckets { key_path, .. } = &mut branches[0].next.operation
+        {
+            key_path.clear();
+        }
+        assert_eq!(
+            validate(&bad_path).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+
+        assert_eq!(
+            validate_unit(&presets::similar_media().tree, ResultUnit::Work)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
         );
     }
 }

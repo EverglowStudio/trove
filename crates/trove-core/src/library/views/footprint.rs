@@ -441,6 +441,10 @@ impl ViewFootprint {
                 self.name(name);
                 self.reads_files = true;
             }
+            Operation::ClusterBuckets { key_path, next, .. } => {
+                self.path(key_path);
+                self.node(next);
+            }
             Operation::ClusterMembers {
                 relation,
                 order_path,
@@ -545,7 +549,8 @@ impl ViewPlan {
     }
 
     /// True when this view matches the canonical `trove:similar_media` layout
-    /// partitioned by `trove:sim:tier`, enabling tier-scoped incremental refresh.
+    /// partitioned by `trove:sim:tier` and `trove:sim:cluster_key` buckets,
+    /// enabling bucket-scoped CoW incremental refresh.
     pub fn has_partitioned_similar_media(&self, root: &DirectoryKey) -> bool {
         let mut expected = presets::similar_media();
         expected.identity = self.definition.identity.clone();
