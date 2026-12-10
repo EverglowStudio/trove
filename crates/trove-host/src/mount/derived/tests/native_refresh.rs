@@ -1901,3 +1901,277 @@ async fn native_add_work_for_prolific_author_stays_partial_and_rename_fails_clos
     mount.close().await.unwrap();
     host.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_assigning_first_creator_to_unowned_hybrid_work_evicts_provider_other_entry() {
+    Box::pin(exercise_unowned_hybrid_assign_first_creator()).await;
+}
+
+async fn seed_unowned_hybrid_image_work(
+    library: &Library,
+    owner: &weft_core::service::Owner,
+    scratch: &Path,
+    work_title: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> String {
+    let (file_id, _) =
+        import_file_item(library, owner, scratch, filename, "image/jpeg", bytes).await;
+    let work_props = fact_properties(&Facts {
+        source: Some(SourceFacts {
+            provider: Some("alpha".into()),
+            key: format!("orphan-{filename}"),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    let art_props = fact_properties(&Facts {
+        source: Some(SourceFacts {
+            provider: Some("alpha".into()),
+            key: format!("orphan-art-{filename}"),
+        }),
+        media: Some(MediaFacts {
+            kind: MediaKind::Image,
+            mime: Some("image/jpeg".into()),
+            role: MediaRole::Primary,
+            display_unit_ref: None,
+            page_ordinal: Some(1),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    let rep_props = fact_properties(&Facts {
+        source: Some(SourceFacts {
+            provider: Some("alpha".into()),
+            key: format!("orphan-rep-{filename}"),
+        }),
+        media: Some(MediaFacts {
+            kind: MediaKind::Image,
+            mime: Some("image/jpeg".into()),
+            role: MediaRole::Primary,
+            display_unit_ref: None,
+            page_ordinal: Some(1),
+        }),
+        presentation: Some(PresentationFacts {
+            original_name: Some(filename.into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    let created = library
+        .apply(
+            id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "work".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![
+                        trove_core::library::catalog::CATALOG_TYPE.into(),
+                        WORK_TYPE.into(),
+                    ],
+                    title: work_title.into(),
+                    properties: work_props,
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "art".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![
+                        trove_core::library::catalog::CATALOG_TYPE.into(),
+                        ARTIFACT_TYPE.into(),
+                    ],
+                    title: filename.into(),
+                    properties: art_props,
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "wa".into(),
+                    parent: ItemRef::Temp("work".into()),
+                    child: ItemRef::Temp("art".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "af".into(),
+                    parent: ItemRef::Temp("art".into()),
+                    child: ItemRef::Id(file_id),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: rep_props,
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    created.created_items["work"].clone()
+}
+
+async fn exercise_unowned_hybrid_assign_first_creator() {
+    let mut h = Box::pin(NativeHarness::new()).await;
+    let owner = h.host.files().owner();
+
+    // Seed TWO unowned non-video works in `alpha` (`CreatorMediaHybrid`), so BOTH live
+    // inside provider-level `Alpha/other/<pub> <title>/`.
+    let orphan_1 = Box::pin(seed_unowned_hybrid_image_work(
+        &h.library,
+        &owner,
+        &h.scratch,
+        "Orphan Alpha One",
+        "orphan1.jpg",
+        b"orphan-1-bytes",
+    ))
+    .await;
+    let _orphan_2 = Box::pin(seed_unowned_hybrid_image_work(
+        &h.library,
+        &owner,
+        &h.scratch,
+        "Orphan Alpha Two",
+        "orphan2.jpg",
+        b"orphan-2-bytes",
+    ))
+    .await;
+
+    // Bring derived catalog up to date with both unowned works present under `Alpha/other/`.
+    {
+        let snapshot = h
+            .namespace
+            .pin(&h.request.plan, &h.space)
+            .await
+            .unwrap()
+            .unwrap();
+        h.root = Box::pin(complete_partial_native(
+            &h.catalog,
+            &h.mount_id,
+            &h.request,
+            &snapshot,
+            h.root,
+            &["alpha"],
+        ))
+        .await;
+        drop(snapshot);
+    }
+    let (_, before_tree) = Box::pin(snapshot_tree(
+        &h.catalog,
+        &h.mount_id,
+        h.root.occurrence_id,
+        h.compile_floor_ns,
+    ))
+    .await;
+    assert!(
+        before_tree
+            .keys()
+            .any(|p| p.starts_with("Alpha/other/Orphan Alpha One/")),
+        "expected Orphan Alpha One under provider-level Alpha/other/: {before_tree:?}"
+    );
+    assert!(
+        before_tree
+            .keys()
+            .any(|p| p.starts_with("Alpha/other/Orphan Alpha Two/")),
+        "expected Orphan Alpha Two under provider-level Alpha/other/: {before_tree:?}"
+    );
+
+    // Assign a first creator (`Creator First`) to `Orphan Alpha One` while `Orphan Alpha Two`
+    // keeps provider-level `Alpha/other/` visible!
+    h.library
+        .apply(
+            id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "creator-first".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![
+                        trove_core::library::catalog::CATALOG_TYPE.into(),
+                        AUTHOR_TYPE.into(),
+                    ],
+                    title: "Creator First".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "authored-first".into(),
+                    parent: ItemRef::Temp("creator-first".into()),
+                    child: ItemRef::Id(orphan_1),
+                    relation: trove_core::library::catalog::AUTHORED_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [(
+                        trove_core::library::catalog::ROLE_PROPERTY.into(),
+                        serde_json::json!("creator"),
+                    )]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let snapshot = h
+        .namespace
+        .pin(&h.request.plan, &h.space)
+        .await
+        .unwrap()
+        .unwrap();
+    let beta_creator_before = lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
+    h.root = Box::pin(complete_partial_native(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        &["alpha"],
+    ))
+    .await;
+    let beta_creator_after = lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
+    assert_eq!(beta_creator_after.file_id, beta_creator_before.file_id);
+    assert_eq!(
+        beta_creator_after.native_incarnation,
+        beta_creator_before.native_incarnation
+    );
+
+    let (_, after_tree) = Box::pin(snapshot_tree(
+        &h.catalog,
+        &h.mount_id,
+        h.root.occurrence_id,
+        h.compile_floor_ns,
+    ))
+    .await;
+    assert!(
+        after_tree
+            .keys()
+            .any(|p| p.starts_with("Alpha/Creator First/other/Orphan Alpha One/")),
+        "assigned work must appear under Alpha/Creator First/other/: {after_tree:?}"
+    );
+    assert!(
+        !after_tree
+            .keys()
+            .any(|p| p.starts_with("Alpha/other/Orphan Alpha One")),
+        "assigned work must be evicted from provider-level Alpha/other/ with zero stale duplicate: {after_tree:?}"
+    );
+    assert!(
+        after_tree
+            .keys()
+            .any(|p| p.starts_with("Alpha/other/Orphan Alpha Two/")),
+        "remaining unowned work must stay visible under Alpha/other/: {after_tree:?}"
+    );
+
+    h.root = Box::pin(assert_matches_full(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        h.compile_floor_ns,
+    ))
+    .await;
+    drop(snapshot);
+    h.close().await;
+}

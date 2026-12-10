@@ -1380,6 +1380,46 @@ async fn similar_media_cluster_buckets_partition_ranges_and_filter_zero_byte_fil
     )
     .await;
 
+    // Cluster near `i64::MAX` (`i64::MAX - 5`) verifies clamping of the final partial
+    // signed-integer bucket (`G9223372036854775801-G9223372036854775807`).
+    let near_max_key = format!("G{}", i64::MAX - 5);
+    create_cluster(
+        &library,
+        SIM_TIER_EXACT,
+        "video",
+        &near_max_key,
+        2,
+        &[
+            MemberSpec {
+                file_id: &e1.file_id,
+                cluster_key: &near_max_key,
+                rank: 1,
+                sort_ordinal: i64::MAX - 10,
+                clarity_score: 9000,
+                clarity_grade: "S",
+                effective_resolution: 2160,
+                similarity_bps: 10_000,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+            MemberSpec {
+                file_id: &e2.file_id,
+                cluster_key: &near_max_key,
+                rank: 2,
+                sort_ordinal: i64::MAX - 9,
+                clarity_score: 8000,
+                clarity_grade: "A",
+                effective_resolution: 1080,
+                similarity_bps: 10_000,
+                media_kind: "video",
+                overlap_ms: None,
+                match_note: None,
+            },
+        ],
+    )
+    .await;
+
     // A cluster containing ONLY 0-byte empty stubs produces 0 visible files cleanly.
     create_cluster(
         &library,
@@ -1448,12 +1488,14 @@ async fn similar_media_cluster_buckets_partition_ranges_and_filter_zero_byte_fil
     // Paginate `01-exact` buckets with BOTH `limit = 1` and `limit = 2` to verify O(log N)
     // integer cursor seeking, exact numeric bucket order, `through`, and `has_more`.
     let exact_dir = tier_dir(SIM_TIER_EXACT);
+    let final_max_bucket = format!("G9223372036854775801-G{}", i64::MAX);
     let expected_buckets = vec![
         "G00001-G00100",
         "G00101-G00200",
         "G10001-G10100",
         "G099901-G100000",
         "G100001-G100100",
+        final_max_bucket.as_str(),
     ];
     let mut bucket_entries = Vec::new();
     for page_limit in [1u32, 2u32] {
@@ -1545,6 +1587,44 @@ async fn similar_media_cluster_buckets_partition_ranges_and_filter_zero_byte_fil
             "G00101 #01 [S 2160p Q91] Next Bucket A.mp4",
             "G00101 #02 [B 1080p Q77] Next Bucket B.mp4",
         ]
+    );
+
+    // Final partial signed-integer bucket (`i64::MAX - 5`) supports cold lookup and member paging.
+    let final_lookup = views
+        .lookup(ViewLookupRequest {
+            view: plan.definition.identity.clone(),
+            directory: exact_dir.clone(),
+            generation: plan.generation.clone(),
+            name: final_max_bucket.clone(),
+        })
+        .await
+        .unwrap()
+        .entry
+        .expect("final clamped i64::MAX bucket must be discoverable via cold lookup");
+    let ViewTarget::Directory {
+        key: final_bucket_key,
+    } = final_lookup.target
+    else {
+        panic!("expected directory target for final bucket");
+    };
+    let final_members = views
+        .page(ViewPageRequest {
+            view: plan.definition.identity.clone(),
+            directory: final_bucket_key,
+            generation: Some(plan.generation.clone()),
+            after: String::new(),
+            limit: 16,
+        })
+        .await
+        .unwrap();
+    assert_eq!(final_members.entries.len(), 2);
+    assert!(
+        final_members
+            .entries
+            .iter()
+            .all(|e| e.name.starts_with(&near_max_key)),
+        "expected near-i64::MAX cluster members, got {:?}",
+        final_members.entries
     );
 
     // Bucket `G10001-G10100` contains ONLY 5-digit G10001 (never 6-digit G100010!).

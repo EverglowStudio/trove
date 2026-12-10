@@ -400,6 +400,18 @@ pub trait ViewRead {
     ) -> Result<ClusterMemberPage, ConnectError> {
         Err(plan::invalid("cluster members read is not supported"))
     }
+
+    /// Find the smallest positive integer value of `key_path` strictly greater
+    /// than `min_exclusive` among units matching `selection` using a `LIMIT 1`
+    /// ordered member probe (avoiding materializing/sorting all remaining groups).
+    async fn next_cluster_bucket_num(
+        &self,
+        _selection: Selection,
+        _key_path: Vec<String>,
+        _min_exclusive: u64,
+    ) -> Result<Option<u64>, ConnectError> {
+        Err(plan::invalid("cluster bucket probe is not supported"))
+    }
 }
 
 /// Narrow property set hydrated by view templates and collision sorting.
@@ -900,6 +912,77 @@ impl<R: QueryRead> ViewRead for R {
             through: page.through,
             has_more: page.has_more,
         })
+    }
+
+    async fn next_cluster_bucket_num(
+        &self,
+        mut selection: Selection,
+        key_path: Vec<String>,
+        min_exclusive: u64,
+    ) -> Result<Option<u64>, ConnectError> {
+        if selection.is_composite() {
+            return Err(plan::invalid(
+                "cluster buckets cannot run over assertion pairs",
+            ));
+        }
+        if min_exclusive >= i64::MAX as u64 {
+            return Ok(None);
+        }
+        selection.narrow_units(plan::cluster_bucket_gt_predicate(&key_path, min_exclusive));
+        let page = self
+            .members_raw(SelectionMembers {
+                space: self.space(),
+                request: ItemSelectionMemberRequest {
+                    scope: selection.scope()?,
+                    order: vec![ItemQueryOrder::Time {
+                        path: key_path.clone(),
+                        direction: crate::library::ItemSortDirection::Asc,
+                    }],
+                    after: String::new(),
+                    limit: 1,
+                },
+            })
+            .await?;
+        check_version(
+            &selection.generation,
+            &page.version.epoch,
+            page.version.change_head,
+        )?;
+        let Some(first) = page.entries.into_iter().next() else {
+            return Ok(None);
+        };
+        let expected = read_version(&selection.generation);
+        let props = self
+            .properties_raw(ReadItemProperties {
+                space: self.space(),
+                request: ItemPropertyReadRequest {
+                    owners: vec![ItemPropertyOwner::Item { id: first.id }],
+                    paths: vec![key_path.clone()],
+                    expected: expected.clone(),
+                },
+            })
+            .await?;
+        if props.version != expected {
+            return Err(plan::stale());
+        }
+        let value = props
+            .entries
+            .into_iter()
+            .next()
+            .and_then(|entry| {
+                entry
+                    .values
+                    .into_iter()
+                    .find(|v| v.path == key_path)
+                    .and_then(|v| v.value)
+            })
+            .ok_or_else(plan::stale)?;
+        let num = value
+            .as_i64()
+            .filter(|&n| n >= 1 && (n as u64) > min_exclusive)
+            .map(|n| n as u64)
+            .ok_or_else(|| plan::invalid("cluster bucket key must be a positive integer"))?;
+        Ok(Some(num))
     }
 
     async fn count(&self, selection: Selection, threshold: u32) -> Result<DateCount, ConnectError> {

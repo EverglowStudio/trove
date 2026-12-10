@@ -2450,58 +2450,27 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 .ok_or_else(|| plan::invalid("invalid cluster bucket cursor"))?;
             end
         };
-        let grouping = Grouping::Property {
-            source: DateSourceSelector::Unit,
-            path: key_path.to_vec(),
-        };
         let inherited_mtime = inherited_calendar_mtime(directory);
-        let size = u64::from(bucket_size);
         let mut entries = Vec::with_capacity((limit as usize).min(128));
         let mut has_more = false;
 
         // Seek bucket-by-bucket over the indexed integer property in exact
-        // numeric ASC order (`Gt(min_exclusive)`, `limit = 1`), performing at
-        // most `limit + 1` O(log N) seeks instead of rescanning the entire tier.
+        // numeric ASC order via a `LIMIT 1` ordered member probe (avoiding
+        // materializing/deduping/sorting all remaining group keys per page).
         loop {
             if min_exclusive >= i64::MAX as u64 {
                 break;
             }
-            let mut narrowed = selection.clone();
-            narrowed.narrow_units(plan::cluster_bucket_gt_predicate(key_path, min_exclusive));
-            let page = Box::pin(self.reader.groups(
-                narrowed,
-                grouping.clone(),
-                None,
-                crate::library::ItemSortDirection::Asc,
-                String::new(),
-                1,
+            let Some(num) = Box::pin(self.reader.next_cluster_bucket_num(
+                selection.clone(),
+                key_path.to_vec(),
+                min_exclusive,
             ))
-            .await?;
-            let Some(row) = page.entries.into_iter().next() else {
+            .await?
+            else {
                 break;
             };
-            let num = match row.key {
-                GroupValue::Scalar {
-                    value: crate::library::ItemScalar::Integer(n),
-                } if n >= 1 => n as u64,
-                GroupValue::Scalar {
-                    value: crate::library::ItemScalar::Unsigned(n),
-                } if n >= 1 && n <= i64::MAX as u64 => n,
-                _ => {
-                    return Err(plan::invalid(
-                        "cluster bucket key must be a positive integer",
-                    ));
-                }
-            };
-            let bucket_index = (num - 1) / size;
-            let start = bucket_index
-                .checked_mul(size)
-                .and_then(|v| v.checked_add(1))
-                .ok_or_else(|| plan::invalid("cluster bucket range overflow"))?;
-            let end = start
-                .checked_add(size - 1)
-                .filter(|&v| v <= i64::MAX as u64)
-                .ok_or_else(|| plan::invalid("cluster bucket range overflow"))?;
+            let (start, end) = plan::cluster_bucket_range(num, bucket_size);
             if entries.len() >= limit as usize {
                 has_more = true;
                 break;

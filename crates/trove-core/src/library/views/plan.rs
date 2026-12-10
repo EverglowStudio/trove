@@ -488,20 +488,30 @@ fn cluster_key_digit_width(max_num: u64) -> usize {
     width.max(5)
 }
 
-/// Format the aligned cluster bucket range label containing `cluster_num` for
-/// `bucket_size` (`"G00001-G00100"`, `"G00101-G00200"`, `"G100001-G100100"`).
-pub fn cluster_bucket_label(cluster_num: u64, bucket_size: u32) -> String {
+/// Compute the inclusive aligned bucket range `(start, end)` containing
+/// `cluster_num` for `bucket_size`, clamping the final partial signed-integer
+/// bucket's upper bound to `i64::MAX as u64`.
+pub(crate) fn cluster_bucket_range(cluster_num: u64, bucket_size: u32) -> (u64, u64) {
     let size = u64::from(bucket_size.max(1));
-    let num = cluster_num.max(1);
+    let num = cluster_num.clamp(1, i64::MAX as u64);
     let bucket_index = (num - 1) / size;
     let start = bucket_index.saturating_mul(size).saturating_add(1);
-    let end = bucket_index.saturating_add(1).saturating_mul(size);
+    let end = start.saturating_add(size - 1).min(i64::MAX as u64);
+    (start, end)
+}
+
+/// Format the aligned cluster bucket range label containing `cluster_num` for
+/// `bucket_size` (`"G00001-G00100"`, `"G00101-G00200"`, `"G100001-G100100"`).
+/// The final bucket containing `i64::MAX` clamps its upper bound to `i64::MAX`.
+pub fn cluster_bucket_label(cluster_num: u64, bucket_size: u32) -> String {
+    let (start, end) = cluster_bucket_range(cluster_num, bucket_size);
     let width = cluster_key_digit_width(end);
     format!("G{start:0width$}-G{end:0width$}")
 }
 
 /// Validate a canonical aligned cluster bucket label for `bucket_size` and
 /// return its inclusive numeric bounds `(start, end)`.
+/// Accepts the partial final signed-integer bucket whose `end == i64::MAX as u64`.
 pub(crate) fn parse_cluster_bucket_range(label: &str, bucket_size: u32) -> Option<(u64, u64)> {
     if !(1..=MAX_CLUSTER_BUCKET_SIZE).contains(&bucket_size) {
         return None;
@@ -509,12 +519,15 @@ pub(crate) fn parse_cluster_bucket_range(label: &str, bucket_size: u32) -> Optio
     let (lo_str, hi_str) = label.split_once('-')?;
     let start = parse_cluster_key_num(lo_str)?;
     let end = parse_cluster_key_num(hi_str)?;
+    if start > i64::MAX as u64 || end > i64::MAX as u64 {
+        return None;
+    }
     let size = u64::from(bucket_size);
     if (start - 1) % size != 0 {
         return None;
     }
-    let expected_end = start.checked_add(size - 1)?;
-    if end != expected_end || end > i64::MAX as u64 {
+    let expected_end = start.saturating_add(size - 1).min(i64::MAX as u64);
+    if end != expected_end {
         return None;
     }
     if label != cluster_bucket_label(start, bucket_size) {
@@ -1798,6 +1811,35 @@ mod tests {
         assert_eq!(cluster_bucket_label(101, 100), "G00101-G00200");
         assert_eq!(cluster_bucket_label(99_901, 100), "G099901-G100000");
         assert_eq!(cluster_bucket_label(100_001, 100), "G100001-G100100");
+
+        // Final partial signed-integer bucket clamps its upper bound cleanly to `i64::MAX`.
+        let max_num = i64::MAX as u64;
+        let final_start = 9_223_372_036_854_775_801_u64;
+        let final_label = format!("G{final_start}-G{max_num}");
+        assert_eq!(cluster_bucket_label(max_num - 5, 100), final_label);
+        assert_eq!(cluster_bucket_label(max_num, 100), final_label);
+        assert_eq!(
+            parse_cluster_bucket_range(&final_label, 100),
+            Some((final_start, max_num))
+        );
+        assert_eq!(
+            parse_cluster_bucket_bounds(&final_label, 100),
+            Some((format!("G{final_start}"), format!("G{max_num}")))
+        );
+        // Unclamped final upper bound (> i64::MAX) and non-final partial ranges must be rejected.
+        assert_eq!(
+            parse_cluster_bucket_range("G9223372036854775801-G9223372036854775900", 100),
+            None
+        );
+        assert_eq!(parse_cluster_bucket_range("G00001-G00007", 100), None);
+        assert_eq!(
+            cluster_bucket_label(max_num, 1),
+            format!("G{max_num}-G{max_num}")
+        );
+        assert_eq!(
+            parse_cluster_bucket_range(&format!("G{max_num}-G{max_num}"), 1),
+            Some((max_num, max_num))
+        );
 
         assert_eq!(
             parse_cluster_bucket_bounds("G00001-G00100", 100),

@@ -818,6 +818,7 @@ async fn localize_native_in_tx(
         };
         candidate_works.extend(parents);
     }
+    let has_candidate_authors = !candidate_authors.is_empty();
     // Author -> Work (outgoing authored; covers creator rename!)
     for author_id in candidate_authors {
         let Some(children) =
@@ -828,6 +829,7 @@ async fn localize_native_in_tx(
         };
         candidate_works.extend(children);
     }
+    let has_candidate_collections = !candidate_collections.is_empty();
     // Collection -> Work (outgoing in_collection; covers collection rename!)
     for col_id in candidate_collections {
         let Some(children) =
@@ -864,15 +866,25 @@ async fn localize_native_in_tx(
     let include_all_authored_roles = (summary.existing_edges_changed
         && summary.relations.contains(AUTHORED_RELATION))
         || summary.properties.contains(ROLE_PROPERTY);
+    let authored_may_have_gained_owner = summary.relations.contains(AUTHORED_RELATION)
+        || summary.properties.contains(ROLE_PROPERTY)
+        || author_membership_changed
+        || (summary.lifecycle_membership && has_candidate_authors);
+    let collection_may_have_gained_owner = summary.relations.contains(IN_COLLECTION_RELATION)
+        || collection_membership_changed
+        || (summary.lifecycle_membership && has_candidate_collections);
 
     let opts = OwnershipReadOptions {
         include_retained_edges: true,
         include_all_authored_roles,
+        authored_may_have_gained_owner,
+        collection_may_have_gained_owner,
         fallback_source_tree_top_group: existing_rel_path_edited,
         existing_date_edited,
         unit_date_edited,
         year_edge_or_artifact_changed,
         created_work_ids: summary.created_item_ids.clone(),
+        old_owned_works: old_work_ids,
         old_owned_year_works,
     };
 
@@ -898,11 +910,14 @@ async fn localize_native_in_tx(
 struct OwnershipReadOptions {
     include_retained_edges: bool,
     include_all_authored_roles: bool,
+    authored_may_have_gained_owner: bool,
+    collection_may_have_gained_owner: bool,
     fallback_source_tree_top_group: bool,
     existing_date_edited: bool,
     unit_date_edited: bool,
     year_edge_or_artifact_changed: bool,
     created_work_ids: BTreeSet<String>,
+    old_owned_works: BTreeSet<String>,
     old_owned_year_works: BTreeSet<String>,
 }
 
@@ -973,7 +988,10 @@ async fn read_works_ownership_in_tx(
                         owner.creator_ids.insert(edge.parent);
                     }
                 }
-                if !has_live_creator && item.summary.alive {
+                let may_have_left_unowned = !opts.created_work_ids.contains(work_id)
+                    && !opts.old_owned_works.contains(work_id)
+                    && opts.authored_may_have_gained_owner;
+                if (!has_live_creator && item.summary.alive) || may_have_left_unowned {
                     owner.include_unowned = true;
                 }
             }
@@ -1024,7 +1042,13 @@ async fn read_works_ownership_in_tx(
                         owner.creator_ids.insert(edge.parent);
                     }
                 }
-                if !has_live_collection && !has_live_creator && item.summary.alive {
+                let may_have_left_unowned = !opts.created_work_ids.contains(work_id)
+                    && !opts.old_owned_works.contains(work_id)
+                    && (opts.authored_may_have_gained_owner
+                        || opts.collection_may_have_gained_owner);
+                if (!has_live_collection && !has_live_creator && item.summary.alive)
+                    || may_have_left_unowned
+                {
                     owner.include_unowned = true;
                 }
             }
