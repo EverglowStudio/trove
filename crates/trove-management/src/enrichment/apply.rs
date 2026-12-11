@@ -1872,14 +1872,31 @@ impl EnrichmentEngine {
                 cand_prov,
                 &scope,
                 &ExternalId {
-                    namespace: cand_ns,
+                    namespace: cand_ns.clone(),
                     value: cand_ext_val.to_owned(),
                 },
             )
             .and_then(|ext| ext.key()) else {
                 return Some("invalid candidate canonical identity on canonical work refresh".into());
             };
-            if cand_key != live_key {
+            // Account-authenticated metadata lookups (`AccountScope::Account(_)`)
+            // may refresh an existing shared/unscoped canonical Work of the exact
+            // same provider and canonical `value` (e.g. subscription-published
+            // works stored without an account suffix), while cross-account,
+            // cross-provider, cross-work, and unauthenticated-over-scoped
+            // mismatches remain strictly rejected.
+            let shared_matches_live = matches!(scope, identity::AccountScope::Account(_))
+                && identity::scoped_work_external_id(
+                    cand_prov,
+                    &identity::AccountScope::Shared,
+                    &ExternalId {
+                        namespace: cand_ns,
+                        value: cand_ext_val.to_owned(),
+                    },
+                )
+                .and_then(|ext| ext.key())
+                .is_ok_and(|shared_key| shared_key == live_key);
+            if cand_key != live_key && !shared_matches_live {
                 return Some(format!(
                     "candidate canonical identity does not match live canonical work on field '{}'",
                     dec.field_path

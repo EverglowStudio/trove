@@ -21,7 +21,8 @@ use weft_mount_catalog::DerivedRootAppend;
 use weft_storage::{
     Store,
     items::{
-        publication::{publication_edges_from, publication_edges_to},
+        PROPERTY_SCHEMA_TYPE, RELATION_SCHEMA_TYPE, SCHEMA_DEFINITION_PROPERTY, TYPE_SCHEMA_TYPE,
+        publication::{publication_edges_from, publication_edges_to, publication_item},
         *,
     },
 };
@@ -670,8 +671,11 @@ async fn location_tree_summary_affected(
     footprint: &ViewFootprint,
     s: &ItemChangeSummary,
 ) -> ItemResult<bool> {
-    if s.definitions_changed || s.sets_overflow || s.items_overflow || s.edges_overflow {
+    if s.sets_overflow || s.items_overflow || s.edges_overflow {
         return Ok(true);
+    }
+    if s.definitions_changed {
+        return Ok(!additive_unrelated_definitions_only(store, key, version, footprint, s).await?);
     }
     if !footprint.matches_change_summary(s) {
         return Ok(false);
@@ -993,6 +997,161 @@ async fn related(
     Ok(false)
 }
 
+fn is_schema_item_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        TYPE_SCHEMA_TYPE | PROPERTY_SCHEMA_TYPE | RELATION_SCHEMA_TYPE
+    )
+}
+
+/// Prove that a `definitions_changed` summary strictly creates brand-new
+/// `weft:schema:*` definitions whose declared names are completely disjoint
+/// from `footprint`, so adding unrelated schema definitions (for example a
+/// new feature's property set) cannot change any entry in this view.
+/// Fails closed (`Ok(false)`) on any edit to an existing item, mixed batch,
+/// overflow, or name overlap with `footprint`.
+async fn additive_unrelated_definitions_only(
+    store: &Store,
+    key: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    footprint: &ViewFootprint,
+    s: &ItemChangeSummary,
+) -> ItemResult<bool> {
+    if !s.definitions_changed
+        || s.sets_overflow
+        || s.items_overflow
+        || s.edges_overflow
+        || footprint.reads_all_items
+        || footprint.indirect_owners
+        || s.touched_item_ids.is_empty()
+        || s.touched_item_ids != s.created_item_ids
+        || s.files_changed
+        || s.existing_edges_changed
+        || !s.relations.is_empty()
+        || !s.added_edges.is_empty()
+        || !s.untyped_item_ids.is_empty()
+        || s.touched_types.is_empty()
+        || !s.touched_types.iter().all(|kind| is_schema_item_type(kind))
+        || !s
+            .membership_types
+            .iter()
+            .all(|kind| is_schema_item_type(kind))
+        || !footprint.types.is_disjoint(&s.touched_types)
+        || !footprint.item_ids.is_disjoint(&s.touched_item_ids)
+        || !footprint.properties.is_disjoint(&s.properties)
+    {
+        return Ok(false);
+    }
+    let tx = store.item_query_snapshot().await?;
+    let result = async {
+        use weft_storage::sea_orm::{
+            ConnectionTrait,
+            sea_query::{Alias, Expr, ExprTrait, JoinType, Query},
+        };
+        let state = Store::item_state_in_transaction(&tx, key).await?;
+        if ItemReadVersion::from(&state) != *version {
+            return Err(ItemError::StaleVersion);
+        }
+        let space_query = Query::select()
+            .column(Alias::new("space_id"))
+            .from(Alias::new("weft_item_space_key"))
+            .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
+            .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+            .to_owned();
+        let Some(space_row) = tx
+            .query_one(&space_query)
+            .await
+            .map_err(|_| ItemError::Schema)?
+        else {
+            return Ok(false);
+        };
+        let space_id: i64 = space_row
+            .try_get("", "space_id")
+            .map_err(|_| ItemError::Schema)?;
+        for id in &s.touched_item_ids {
+            let Some(item) = publication_item(&tx, key, id).await? else {
+                return Ok(false);
+            };
+            if !item.summary.alive
+                || item.summary.kind != ItemContentKind::Metadata
+                || item.summary.types.is_empty()
+                || !item
+                    .summary
+                    .types
+                    .iter()
+                    .all(|kind| is_schema_item_type(kind))
+            {
+                return Ok(false);
+            }
+            let Some(def_name) = item
+                .properties
+                .get(SCHEMA_DEFINITION_PROPERTY)
+                .and_then(|value| value.get("name"))
+                .and_then(serde_json::Value::as_str)
+            else {
+                return Ok(false);
+            };
+            // Verify the authoritative immutable CRDT schema registration in
+            // `weft_item_definition` (not only the mutable `definition`
+            // property) so a created item registered under a footprint name
+            // and overwritten with an unrelated decoy name still fails closed.
+            let Ok(item_uuid) = uuid::Uuid::parse_str(id) else {
+                return Ok(false);
+            };
+            let reg_query = Query::select()
+                .expr_as(Expr::col((Alias::new("n"), Alias::new("name"))), Alias::new("name"))
+                .expr_as(
+                    Expr::col((Alias::new("d"), Alias::new("active"))),
+                    Alias::new("active"),
+                )
+                .from_as(Alias::new("weft_item_definition"), Alias::new("d"))
+                .join_as(
+                    JoinType::InnerJoin,
+                    Alias::new("weft_item_name"),
+                    Alias::new("n"),
+                    Expr::col((Alias::new("n"), Alias::new("space_id")))
+                        .eq(Expr::col((Alias::new("d"), Alias::new("space_id"))))
+                        .and(
+                            Expr::col((Alias::new("n"), Alias::new("name_id")))
+                                .eq(Expr::col((Alias::new("d"), Alias::new("name_id")))),
+                        ),
+                )
+                .and_where(Expr::col((Alias::new("d"), Alias::new("space_id"))).eq(space_id))
+                .and_where(
+                    Expr::col((Alias::new("d"), Alias::new("item_id")))
+                        .eq(item_uuid.as_bytes().to_vec()),
+                )
+                .to_owned();
+            let Some(reg_row) = tx
+                .query_one(&reg_query)
+                .await
+                .map_err(|_| ItemError::Schema)?
+            else {
+                return Ok(false);
+            };
+            let registered_name: String = reg_row
+                .try_get("", "name")
+                .map_err(|_| ItemError::Schema)?;
+            let active: bool = reg_row
+                .try_get("", "active")
+                .map_err(|_| ItemError::Schema)?;
+            if !active || registered_name != def_name {
+                return Ok(false);
+            }
+            if footprint.types.contains(&registered_name)
+                || footprint.properties.contains(&registered_name)
+                || footprint.relations.contains(&registered_name)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    .await;
+    tx.rollback().await?;
+    result
+}
+
 #[inline(never)]
 fn scope<'a>(
     store: &'a Store,
@@ -1004,14 +1163,20 @@ fn scope<'a>(
     s: &'a ItemChangeSummary,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ItemResult<Scope>> + Send + 'a>> {
     Box::pin(async move {
-        if s.definitions_changed
-            || s.sets_overflow
+        if s.sets_overflow
             || s.items_overflow
             || s.edges_overflow
             || f.reads_all_items
             || f.indirect_owners
         {
             return Ok(Scope::Full);
+        }
+        if s.definitions_changed {
+            return if additive_unrelated_definitions_only(store, key, version, f, s).await? {
+                Ok(Scope::Unchanged)
+            } else {
+                Ok(Scope::Full)
+            };
         }
         if !f.matches_change_summary(s) {
             return Ok(Scope::Unchanged);

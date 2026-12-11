@@ -2516,3 +2516,129 @@ async fn non_partitioned_rated_view_pages_pure_metadata_commits_as_unchanged() {
     drop(ns);
     owner.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn additive_unrelated_schema_definitions_certify_unchanged_while_relevant_or_edited_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = Owner::open(&format!(
+        "sqlite:{}",
+        dir.path().join("schema_scope.db").display()
+    ))
+    .await
+    .unwrap();
+    let lib = Library::local(owner.clone(), "schema-scope");
+    lib.catalog().initialize().await.unwrap();
+    let ns = Namespace::new(owner.clone());
+
+    let mut base_schema = SchemaSet::new("test:base");
+    base_schema.property(
+        "test:rating",
+        ItemSchemaValueType::Integer,
+        ItemSchemaCardinality::One,
+        true,
+    );
+    apply(&lib, base_schema.mutations().unwrap()).await;
+
+    let mut rated = bind(&lib, &ns, true).await;
+    let mut source = bind(&lib, &ns, false).await;
+
+    // 1. Adding brand-new schema definitions completely disjoint from both views'
+    // footprints (for example a new feature's types/properties) certifies Unchanged.
+    let mut unrelated = SchemaSet::new("test:unrelated-v2");
+    unrelated.item_type("test:unrelated_entity");
+    unrelated.property(
+        "test:unrelated_metric",
+        ItemSchemaValueType::Integer,
+        ItemSchemaCardinality::One,
+        true,
+    );
+    let created_defs = apply(&lib, unrelated.mutations().unwrap()).await;
+    let refresh = step(&ns, &lib, &mut rated).await;
+    assert!(
+        matches!(refresh, DerivedRefresh::Unchanged(_)),
+        "additive unrelated schema definitions must certify Unchanged for rated, got {refresh:?}"
+    );
+    let refresh_source = step(&ns, &lib, &mut source).await;
+    assert!(
+        matches!(refresh_source, DerivedRefresh::Unchanged(_)),
+        "additive unrelated schema definitions must certify Unchanged for source, got {refresh_source:?}"
+    );
+
+    // 2. Editing an existing schema definition (`definition` property) must fail closed to Full.
+    let prop_def_id = created_defs
+        .iter()
+        .find_map(|(temp, id)| temp.contains("unrelated_metric").then(|| id.clone()))
+        .unwrap_or_else(|| created_defs.values().last().unwrap().clone());
+    apply(
+        &lib,
+        vec![ItemMutation::SetProperty {
+            item: ItemRef::Id(prop_def_id),
+            key: "definition".into(),
+            value: Some(json!({
+                "name": "test:unrelated_metric",
+                "value_type": "integer",
+                "cardinality": "one",
+                "value_index": false,
+                "ref_types": []
+            })),
+        }],
+    )
+    .await;
+    let edited = step(&ns, &lib, &mut rated).await;
+    assert!(
+        matches!(edited, DerivedRefresh::Full(_)),
+        "editing an existing schema definition must fail closed to Full, got {edited:?}"
+    );
+    let edited_source = step(&ns, &lib, &mut source).await;
+    assert!(
+        matches!(edited_source, DerivedRefresh::Full(_)),
+        "editing an existing schema definition must fail closed to Full for source, got {edited_source:?}"
+    );
+
+    // 3. Adding a new schema definition whose declared name intersects `source`'s
+    // footprint (`test:source` relation) must fail closed to Full for `source` while
+    // staying Unchanged for `rated`.
+    let mut overlapping = SchemaSet::new("test:overlap");
+    overlapping.relation(
+        "test:source",
+        &[],
+        &[],
+        ItemSchemaCardinality::Many,
+    );
+    apply(&lib, overlapping.mutations().unwrap()).await;
+    let overlap_source = step(&ns, &lib, &mut source).await;
+    assert!(
+        matches!(overlap_source, DerivedRefresh::Full(_)),
+        "schema definition intersecting source view footprint must fail closed to Full, got {overlap_source:?}"
+    );
+    let overlap_rated = step(&ns, &lib, &mut rated).await;
+    assert!(
+        matches!(overlap_rated, DerivedRefresh::Unchanged(_)),
+        "schema definition disjoint from rated view footprint must stay Unchanged, got {overlap_rated:?}"
+    );
+
+    // 4. Creating an unrelated schema definition and deleting it in a coalesced
+    // multi-commit window (so `touched_item_ids == created_item_ids` still holds
+    // across the merged summary, while `alive == false` / `active == false`) must
+    // still fail closed to Full via `weft_item_definition`.
+    let mut temp_schema = SchemaSet::new("test:ephemeral");
+    temp_schema.item_type("test:ephemeral_type");
+    let ephemeral_ids = apply(&lib, temp_schema.mutations().unwrap()).await;
+    let ephemeral_id = ephemeral_ids.values().next().unwrap().clone();
+    apply(
+        &lib,
+        vec![ItemMutation::Delete {
+            item: ItemRef::Id(ephemeral_id),
+        }],
+    )
+    .await;
+    let deleted_def_source = step(&ns, &lib, &mut source).await;
+    assert!(
+        matches!(deleted_def_source, DerivedRefresh::Full(_)),
+        "coalesced create+delete of schema definition must fail closed to Full, got {deleted_def_source:?}"
+    );
+
+    drop(lib);
+    drop(ns);
+    owner.close().await.unwrap();
+}

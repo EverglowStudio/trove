@@ -5270,3 +5270,362 @@ async fn p1_14_p1_15_p1_16_work_promotion_validation_crash_recovery_and_canonica
 
     harness.close().await;
 }
+
+#[tokio::test]
+async fn account_scoped_lookup_refreshes_unscoped_canonical_work_and_blocks_cross_account() {
+    let tmp = tempfile::tempdir().unwrap();
+    let harness = TestHarness::open(tmp.path()).await;
+    let library = harness.library();
+
+    // 1. Seed an unscoped canonical Work (`["trove.provider-a", "item:shared-1"]`)
+    //    matching how subscription publications store canonical works.
+    let f1 = harness
+        .import_bytes(tmp.path(), "shared1.mp4", "video/mp4", b"shared-video-1")
+        .await;
+    let (shared_work_id, _, _) = seed_canonical_work(
+        &library,
+        PROVIDER_A,
+        "item:shared-1",
+        "media:shared-1",
+        "Unscoped Canonical Work",
+        "Author Shared",
+        "2026-05-01T00:00:00Z",
+        &f1,
+        "shared1.mp4",
+        None,
+    )
+    .await;
+
+    // 2. Seed an account-scoped canonical Work owned by `acct-b`.
+    let f2 = harness
+        .import_bytes(tmp.path(), "acctb.mp4", "video/mp4", b"acct-b-video-2")
+        .await;
+    let f2_item_id = library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "acctb-file".into(),
+                kind: ItemContentKind::File,
+                types: vec![],
+                title: "acctb.mp4".into(),
+                properties: ItemProperties::new(),
+                file: Some(f2.clone()),
+            }],
+        )
+        .await
+        .unwrap()
+        .created_items["acctb-file"]
+        .clone();
+    let priv_meta_json = serde_json::to_vec(&json!({
+        "work": {
+            "external_id": { "namespace": PROVIDER_A, "value": "item:private-2" },
+            "title": "Account B Private Work"
+        },
+        "media": {
+            "external_id": { "namespace": PROVIDER_A, "value": "media:private-2" },
+            "kind": "video",
+            "role": "primary",
+            "name": "acctb.mp4",
+            "mime": "video/mp4"
+        }
+    }))
+    .unwrap();
+    let priv_meta = PublicationMetadata::parse(&priv_meta_json).unwrap();
+    library
+        .catalog()
+        .project_metadata(
+            PROVIDER_A,
+            PublishedFile {
+                item_id: &f2_item_id,
+                file: Some(&f2),
+                account_scope: Some("acct-b"),
+                ..Default::default()
+            },
+            &priv_meta,
+        )
+        .await
+        .unwrap();
+    let other_acct_work_id = library.catalog().works_for_file(&f2_item_id).await.unwrap()[0]
+        .summary
+        .id
+        .clone();
+
+    // Register provider-a lookup responses authenticated as `acct-a`.
+    let fixture = Arc::new(FixtureMetadataLookup::new());
+    fixture.register_provider(provider_a_info(MetadataLookupAuthMode::OptionalAccount, 20));
+    let scope_a = AuthScopeKey::Account {
+        library_id: WORKSPACE.into(),
+        account_id: "acct-a".into(),
+        credential_revision: 1,
+    };
+    fixture
+        .insert_response(
+            PROVIDER_A,
+            Some(scope_a.clone()),
+            &MetadataLookupKey::CanonicalExternalId {
+                provider: PROVIDER_A.into(),
+                key: "item:shared-1".into(),
+            },
+            FixtureLookupEntry {
+                status: MetadataLookupStatus::Verified,
+                candidates: vec![sample_candidate(
+                    PROVIDER_A,
+                    "item:shared-1",
+                    MetadataLookupKeyKind::CanonicalExternalId,
+                    MetadataSourceTier::Official,
+                    9_600,
+                    NormalizedMetadataPatch {
+                        summary: Some("Enriched by acct-a".into()),
+                        ext: Some(json!({ "channel_note": "ok" })),
+                        ..Default::default()
+                    },
+                )],
+                retry_after_ms: None,
+                auth_required: false,
+                diagnostic: None,
+            },
+        )
+        .unwrap();
+    // 3. Seed a second unscoped canonical work to test wrong-value rejection in `apply`.
+    let f3 = harness
+        .import_bytes(tmp.path(), "mismatch.mp4", "video/mp4", b"mismatch-video-3")
+        .await;
+    let (mismatch_work_id, _, _) = seed_canonical_work(
+        &library,
+        PROVIDER_A,
+        "item:shared-3",
+        "media:shared-3",
+        "Mismatch Work",
+        "Author M",
+        "2026-05-03T00:00:00Z",
+        &f3,
+        "mismatch.mp4",
+        None,
+    )
+    .await;
+
+    let engine = EnrichmentEngine::new(harness.enrichment_store.clone())
+        .with_lookup_backend(fixture);
+    let scan = engine
+        .scan(
+            &library,
+            ScanRequest {
+                work_ids: vec![
+                    shared_work_id.clone(),
+                    other_acct_work_id.clone(),
+                    mismatch_work_id.clone(),
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .fetch(FetchRequest {
+            run_id: scan.run_id.clone(),
+            providers: vec![PROVIDER_A.into()],
+            auth_scopes: BTreeMap::from([(PROVIDER_A.into(), scope_a.clone())]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Stage a cross-account (`acct-a`) candidate onto `acct-b`'s private work, and a
+    // wrong-value (`item:different-999`) `acct-a` candidate onto `mismatch_work_id`,
+    // to exercise `verify_canonical_work_identity_match` in `apply` directly.
+    let auth_scope_a_str = scope_a.canonical_string().unwrap();
+    let other_target = harness
+        .enrichment_store
+        .get_target(&scan.run_id, &other_acct_work_id)
+        .await
+        .unwrap()
+        .unwrap();
+    harness
+        .enrichment_store
+        .insert_candidate(
+            &scan.run_id,
+            &other_target.target_id,
+            &other_acct_work_id,
+            "provider_lookup",
+            &format!("provider:{PROVIDER_A}"),
+            &auth_scope_a_str,
+            MetadataSourceTier::Official,
+            "canonical_external_id",
+            Some("trove.provider-a:acct-a::item:private-2"),
+            9_600,
+            400,
+            9_600,
+            false,
+            "strong",
+            "{}",
+            &json!({
+                "provider_id": PROVIDER_A,
+                "account_scope": "acct-a",
+                "canonical_work_external_id": "item:private-2",
+                "summary": "Cross-account summary that must conflict"
+            })
+            .to_string(),
+            "cross-acct-digest-1",
+        )
+        .await
+        .unwrap();
+
+    let mismatch_target = harness
+        .enrichment_store
+        .get_target(&scan.run_id, &mismatch_work_id)
+        .await
+        .unwrap()
+        .unwrap();
+    harness
+        .enrichment_store
+        .insert_candidate(
+            &scan.run_id,
+            &mismatch_target.target_id,
+            &mismatch_work_id,
+            "provider_lookup",
+            &format!("provider:{PROVIDER_A}"),
+            &auth_scope_a_str,
+            MetadataSourceTier::Official,
+            "canonical_external_id",
+            Some("trove.provider-a:acct-a::item:different-999"),
+            9_600,
+            400,
+            9_600,
+            false,
+            "strong",
+            "{}",
+            &json!({
+                "provider_id": PROVIDER_A,
+                "account_scope": "acct-a",
+                "canonical_work_external_id": "item:different-999",
+                "summary": "Wrong canonical value summary that must conflict"
+            })
+            .to_string(),
+            "wrong-val-digest-1",
+        )
+        .await
+        .unwrap();
+
+    engine
+        .preview(
+            &library,
+            PreviewRequest {
+                run_id: scan.run_id.clone(),
+                accept_threshold: AcceptThreshold::Strong,
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let applied = engine
+        .apply(
+            &library,
+            Some(&harness.management),
+            ApplyRequest {
+                run_id: scan.run_id.clone(),
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        applied.applied_works, 1,
+        "unscoped canonical work must accept account-authenticated refresh: {applied:?}"
+    );
+    assert_eq!(
+        applied.conflicted_works, 2,
+        "cross-account and wrong-value works must stay conflict_pending: {applied:?}"
+    );
+    let refreshed = library.get(shared_work_id).await.unwrap();
+    assert_eq!(
+        refreshed.properties.get(facts::SUMMARY_PROPERTY),
+        Some(&json!("Enriched by acct-a"))
+    );
+    let untouched_other = library.get(other_acct_work_id.clone()).await.unwrap();
+    assert_eq!(untouched_other.properties.get(facts::SUMMARY_PROPERTY), None);
+    let untouched_mismatch = library.get(mismatch_work_id).await.unwrap();
+    assert_eq!(
+        untouched_mismatch.properties.get(facts::SUMMARY_PROPERTY),
+        None
+    );
+
+    // 4. Verify an unauthenticated/shared candidate (`account_scope: None`) CANNOT
+    //    overwrite an account-scoped (`acct-b`) canonical work.
+    let scan_anon = engine
+        .scan(
+            &library,
+            ScanRequest {
+                work_ids: vec![other_acct_work_id.clone()],
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let anon_target = harness
+        .enrichment_store
+        .get_target(&scan_anon.run_id, &other_acct_work_id)
+        .await
+        .unwrap()
+        .unwrap();
+    harness
+        .enrichment_store
+        .insert_candidate(
+            &scan_anon.run_id,
+            &anon_target.target_id,
+            &other_acct_work_id,
+            "provider_lookup",
+            &format!("provider:{PROVIDER_A}"),
+            "anon",
+            MetadataSourceTier::Official,
+            "canonical_external_id",
+            Some("trove.provider-a::item:private-2"),
+            9_600,
+            400,
+            9_600,
+            false,
+            "strong",
+            "{}",
+            &json!({
+                "provider_id": PROVIDER_A,
+                "canonical_work_external_id": "item:private-2",
+                "summary": "Unauthenticated summary must not overwrite acct-b work"
+            })
+            .to_string(),
+            "anon-over-scoped-digest-1",
+        )
+        .await
+        .unwrap();
+    engine
+        .preview(
+            &library,
+            PreviewRequest {
+                run_id: scan_anon.run_id.clone(),
+                accept_threshold: AcceptThreshold::Strong,
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let applied_anon = engine
+        .apply(
+            &library,
+            Some(&harness.management),
+            ApplyRequest {
+                run_id: scan_anon.run_id.clone(),
+                pure_meta_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied_anon.applied_works, 0);
+    assert_eq!(applied_anon.conflicted_works, 1);
+
+    harness.close().await;
+}
