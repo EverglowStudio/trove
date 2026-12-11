@@ -3925,3 +3925,292 @@ async fn inventory_auto_cancel_keys_distinct_targets_sharing_plan_and_cycle() {
     );
     reopened.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduler_reclaims_settled_subscription_stages_and_preserves_credential_pause() {
+    use weft_ingest::jobs::{
+        DiscoveryPage, FailureKind, JobFailure, SourceTarget, publish_job_target,
+    };
+
+    let mut host = TestHost::open().await;
+    let meta = capable_metadata();
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    let node = host.management.store.node_id.clone();
+
+    let create_account = |store: &ManagementStore, remote: &str| {
+        let store = store.clone();
+        let remote = remote.to_owned();
+        async move {
+            let acct_id = id();
+            store
+                .mutate(Mutation {
+                    command_id: id(),
+                    record: Some(Record {
+                        value: Some(record::Value::Account(
+                            Account {
+                                id: acct_id.clone(),
+                                provider: CAPABLE_PROVIDER.into(),
+                                remote_id: remote,
+                                label: "Stage Reclaim Account".into(),
+                                enabled: true,
+                                ..Default::default()
+                            }
+                            .into(),
+                        )),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            store
+                .put_credential(
+                    &acct_id,
+                    0,
+                    br#"{"version":1,"cookie":"session=stage-reclaim"}"#.to_vec(),
+                    &id(),
+                )
+                .await
+                .unwrap();
+            acct_id
+        }
+    };
+
+    let acct_a = create_account(&host.management.store, "acct-a").await;
+    let acct_b = create_account(&host.management.store, "acct-b").await;
+
+    let stage_failed_run = |host: &TestHost,
+                            command_id: &str,
+                            stage_name: &str,
+                            stage_bytes: usize,
+                            failure: JobFailure| {
+        let jobs = host._ingest.jobs().clone();
+        let platform = host.platform.clone();
+        let node = host.management.store.node_id.clone();
+        let staging_root = host._root.path().join("staging");
+        let command_id = command_id.to_owned();
+        let stage_name = stage_name.to_owned();
+        async move {
+            let key = crate::store::job_key(&command_id).unwrap();
+            let claim = jobs.claim(&key, &node, "test-worker", 60_000).await.unwrap();
+            let root = jobs
+                .record_root(
+                    &claim,
+                    SourceTarget {
+                        id: "creator/stage".into(),
+                        name: "creator".into(),
+                        directory: true,
+                        version: "v1".into(),
+                        size: None,
+                        public_metadata: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+            jobs.pin_publication(&claim, &root.key).await.unwrap();
+            jobs.prepare(&claim, &root.key, None).await.unwrap();
+            publish_job_target(&platform, &claim, &root.key)
+                .await
+                .unwrap();
+            let file = jobs
+                .record_page(
+                    &claim,
+                    &root.key,
+                    &[],
+                    DiscoveryPage {
+                        targets: &[SourceTarget {
+                            id: format!("file-{stage_name}"),
+                            name: "video.mp4".into(),
+                            directory: false,
+                            version: "v1".into(),
+                            size: Some(stage_bytes as u64),
+                            public_metadata: vec![],
+                        }],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            jobs.pin_publication(&claim, &file.key).await.unwrap();
+            jobs.start_staging(&claim, &file.key, &stage_name)
+                .await
+                .unwrap();
+            jobs.progress(&claim, &file.key, &stage_name, stage_bytes as u64)
+                .await
+                .unwrap();
+            let part = staging_root.join(&stage_name);
+            std::fs::write(&part, vec![0xCD; stage_bytes]).unwrap();
+            std::fs::write(part.with_extension("chunks"), b"chunks").unwrap();
+            jobs.fail(&claim, failure).await.unwrap();
+        }
+    };
+
+    // --- Part 1: Terminal provider failure settles and reclaims staging immediately ---
+    let draft_fail = base_draft(&node, CAPABLE_PROVIDER, "creator/terminal-fail", None);
+    let entry_fail = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft_fail).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let fail_sub_id = entry_fail.key.into_option().unwrap().item_id;
+    let library = Library::local(host.owner.clone(), SPACE);
+    let fail_item = library
+        .catalog()
+        .subscription(fail_sub_id.clone())
+        .await
+        .unwrap();
+    let caps = meta.subscription_capabilities(SubscriptionKind::PublicIdentity, "creator/terminal-fail");
+    let run_fail = host
+        .management
+        .store
+        .admit_subscription(SPACE, &fail_item, "v1", None, caps, host.management.store.now_ms())
+        .await
+        .unwrap()
+        .unwrap();
+    let fail_stage = format!("{}.part", Uuid::now_v7());
+    stage_failed_run(
+        &host,
+        &run_fail.command_id,
+        &fail_stage,
+        2048,
+        JobFailure {
+            kind: FailureKind::Provider,
+            operation: "download".into(),
+            detail: "permanent error".into(),
+        },
+    )
+    .await;
+
+    // Reopen so IngestRuntime loads the unsealed stage into Staging::reservations.
+    let root = host.close().await;
+    let mut host = TestHost::open_in(root).await;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    let staging_root = host._root.path().join("staging");
+    assert_eq!(host._ingest.reserved_staging_bytes(), 2048);
+    assert!(staging_root.join(&fail_stage).exists());
+
+    // check_subscription settles the terminal failure and reclaims the stage file live.
+    host.management
+        .check_subscription_for_test(SPACE, &fail_sub_id)
+        .await
+        .unwrap();
+    assert_eq!(host._ingest.reserved_staging_bytes(), 0);
+    assert!(!staging_root.join(&fail_stage).exists());
+    assert!(
+        !staging_root
+            .join(&fail_stage)
+            .with_extension("chunks")
+            .exists()
+    );
+
+    // --- Part 2: Credential pause keeps stage; account rebind settles & reclaims ---
+    let mut draft_auth = base_draft(&node, CAPABLE_PROVIDER, "creator/auth-pause", None);
+    draft_auth.config.account_ref = Some(acct_a.clone());
+    let entry_auth = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft_auth).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let auth_sub_id = entry_auth.key.into_option().unwrap().item_id;
+    let library = Library::local(host.owner.clone(), SPACE);
+    let auth_item = library
+        .catalog()
+        .subscription(auth_sub_id.clone())
+        .await
+        .unwrap();
+    let run_auth = host
+        .management
+        .store
+        .admit_subscription(SPACE, &auth_item, "v1", None, caps, host.management.store.now_ms())
+        .await
+        .unwrap()
+        .unwrap();
+    let auth_stage = format!("{}.part", Uuid::now_v7());
+    stage_failed_run(
+        &host,
+        &run_auth.command_id,
+        &auth_stage,
+        1536,
+        JobFailure {
+            kind: FailureKind::Authentication,
+            operation: "pull".into(),
+            detail: "1".into(),
+        },
+    )
+    .await;
+
+    // Reopen so IngestRuntime loads the unsealed stage into Staging::reservations.
+    let root = host.close().await;
+    let mut host = TestHost::open_in(root).await;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    let staging_root = host._root.path().join("staging");
+    assert_eq!(host._ingest.reserved_staging_bytes(), 1536);
+
+    // First check_subscription pauses for credentials: stage MUST be preserved for retry!
+    host.management
+        .check_subscription_for_test(SPACE, &auth_sub_id)
+        .await
+        .unwrap();
+    assert_eq!(host._ingest.reserved_staging_bytes(), 1536);
+    assert!(staging_root.join(&auth_stage).exists());
+    assert!(
+        staging_root
+            .join(&auth_stage)
+            .with_extension("chunks")
+            .exists()
+    );
+
+    // Rebind the subscription to acct_b with a filter that the re-attached legacy plugin
+    // rejects during admit_subscription, proving leave_credential_pause(..., false) STILL
+    // reclaims the abandoned stage even when post-pause admission returns Err!
+    let root = host.close().await;
+    let mut host = TestHost::open_in(root).await;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", None).await;
+    let staging_root = host._root.path().join("staging");
+    assert_eq!(host._ingest.reserved_staging_bytes(), 1536);
+    let library = Library::local(host.owner.clone(), SPACE);
+    let auth_item = library
+        .catalog()
+        .subscription(auth_sub_id.clone())
+        .await
+        .unwrap();
+    let mut next_cfg = auth_item.subscription.config.clone();
+    next_cfg.account_ref = Some(acct_b.clone());
+    next_cfg.filters.video_quality = Some(SubscriptionVideoQuality::Best);
+    library
+        .catalog()
+        .update_subscription(id(), auth_sub_id.clone(), auth_item.revision, next_cfg, false)
+        .await
+        .unwrap();
+
+    assert!(
+        host.management
+            .check_subscription_for_test(SPACE, &auth_sub_id)
+            .await
+            .is_err(),
+        "admit_subscription should fail against legacy plugin without filter capabilities"
+    );
+    assert_eq!(host._ingest.reserved_staging_bytes(), 0);
+    assert!(!staging_root.join(&auth_stage).exists());
+    assert!(
+        !staging_root
+            .join(&auth_stage)
+            .with_extension("chunks")
+            .exists()
+    );
+
+    host.close().await;
+}

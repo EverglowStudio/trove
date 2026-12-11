@@ -298,12 +298,27 @@ impl Management {
         Ok(())
     }
 
+    async fn reclaim_settled_subscription_stages(&self, command_id: &str) {
+        match store::job_key(command_id) {
+            Ok(key) => {
+                if let Err(error) = self.ingest.reclaim_settled_stages(&key).await
+                    && !self.stop.is_cancelled()
+                {
+                    Failure::record(error.into(), "reclaim_settled_stages");
+                }
+            }
+            Err(error) => {
+                Failure::record(error, "reclaim_settled_stages");
+            }
+        }
+    }
+
     async fn check_credential_pause(
         &self,
         item: &trove_core::library::catalog::SubscriptionItem,
         state: &states::Model,
         now: i64,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Option<String>)> {
         let original = match &state.active_command_id {
             Some(command) => runs::Entity::find_by_id(command),
             None => runs::Entity::find(),
@@ -322,12 +337,12 @@ impl Management {
                 .await?;
             if matches!(job, JobRecord::Full(ref j) if j.state == JobState::Cancelled || j.paused_by_user)
             {
-                return Ok(true);
+                return Ok((true, None));
             }
         }
         let config = &item.subscription.config;
         if !config.enabled && !storage::has_pending_preview(state)? {
-            return Ok(false);
+            return Ok((false, None));
         }
         let failed_revision = state.paused_credential_revision.ok_or(Error::Schema)?;
         let same_binding = storage::selectors(&run)?.account_id == config.account_ref
@@ -337,24 +352,38 @@ impl Management {
                 let current = self.store.credential_state(account).await?;
                 if !current.present || (same_binding && current.revision <= failed_revision as u64)
                 {
-                    return Ok(false);
+                    return Ok((false, None));
                 }
             } else if same_binding {
-                return Ok(false);
+                return Ok((false, None));
             }
         } else if same_binding {
             // The assignee compares its own private revision during Pull claim.
-            return Ok(false);
+            return Ok((false, None));
         }
         if same_binding && run.dry_request.is_none() {
-            self.store
+            let resumed = self
+                .store
                 .resume_credential_run(&run, failed_revision, now)
-                .await
+                .await?;
+            Ok((resumed, None))
         } else {
-            self.store
+            let left = self
+                .store
                 .leave_credential_pause(&run, failed_revision, now, false)
-                .await
+                .await?;
+            let abandoned = (left
+                && run.dry_request.is_none()
+                && run.execution_node_id == self.store.node_id)
+                .then_some(run.command_id);
+            Ok((left, abandoned))
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn check_subscription_for_test(&self, workspace: &str, id: &str) -> Result<()> {
+        let _ = self.check_subscription(workspace, id).await?;
+        Ok(())
     }
 
     async fn check_subscription(
@@ -363,7 +392,7 @@ impl Management {
         id: &str,
     ) -> Result<Option<BlockedCommand>> {
         let library = self.store.library(workspace)?;
-        let (item, run) = {
+        let (reclaim_abandoned, admitted_result) = {
             let _gate = self.store.subscription_gate.lock().await;
             if self.stop.is_cancelled() {
                 return Ok(None);
@@ -374,42 +403,53 @@ impl Management {
                 .await
                 .map_err(super::subscriptions::catalog_error)?;
             let now = self.store.now_ms();
-            let mut state = self
+            let state = self
                 .store
                 .observe_subscription(workspace, &item, now)
                 .await?;
+            let mut reclaim_abandoned = None;
+            let mut left_pause = false;
             if state.paused_reason.as_deref() == Some("credentials") {
-                if !self.check_credential_pause(&item, &state, now).await? {
+                let (resumed, abandoned) = self.check_credential_pause(&item, &state, now).await?;
+                reclaim_abandoned = abandoned;
+                if !resumed {
                     return Ok(None);
                 }
-                state = states::Entity::find_by_id(id)
-                    .one(&self.store.connection)
-                    .await?
-                    .ok_or(Error::Schema)?;
+                left_pause = true;
             }
-            let run = if let Some(active) = state.active_command_id {
-                runs::Entity::find_by_id(active)
-                    .one(&self.store.connection)
-                    .await?
-                    .ok_or(Error::Schema)?
-            } else {
+            let admitted_result: Result<Option<_>> = async {
+                let state = if left_pause {
+                    states::Entity::find_by_id(id)
+                        .one(&self.store.connection)
+                        .await?
+                        .ok_or(Error::Schema)?
+                } else {
+                    state
+                };
+                if let Some(active) = state.active_command_id {
+                    let run = runs::Entity::find_by_id(active)
+                        .one(&self.store.connection)
+                        .await?
+                        .ok_or(Error::Schema)?;
+                    return Ok(Some((item, run)));
+                }
                 if state.next_check_at_ms.is_none_or(|due| due > now) {
                     return Ok(None);
                 }
-                let plugin = self
+                let Some(plugin) = self
                     .plugins
                     .lock()
                     .await
                     .get(&item.subscription.source_provider)
-                    .cloned();
-                let Some(plugin) = plugin else {
+                    .cloned()
+                else {
                     return Ok(None);
                 };
                 let target_caps = plugin.metadata.subscription_capabilities(
                     item.subscription.kind,
                     &item.subscription.external_id.value,
                 );
-                let Some(run) = self
+                let run = self
                     .store
                     .admit_subscription(
                         workspace,
@@ -419,14 +459,22 @@ impl Management {
                         target_caps,
                         now,
                     )
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                tracing::info!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,phase=TaskPhase::Queued as i32,"subscription admitted");
-                run
-            };
-            (item, run)
+                    .await?;
+                if let Some(run) = run {
+                    tracing::info!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,phase=TaskPhase::Queued as i32,"subscription admitted");
+                    Ok(Some((item, run)))
+                } else {
+                    Ok(None)
+                }
+            }
+            .await;
+            (reclaim_abandoned, admitted_result)
+        };
+        if let Some(command_id) = reclaim_abandoned {
+            self.reclaim_settled_subscription_stages(&command_id).await;
+        }
+        let Some((item, run)) = admitted_result? else {
+            return Ok(None);
         };
         let key = store::job_key(&run.command_id)?;
         let start = storage::selectors(&run)?;
@@ -633,6 +681,14 @@ impl Management {
         self.store
             .finish_subscription(&current, &run, outcome, self.store.now_ms())
             .await?;
+        drop(_gate);
+        if run.dry_request.is_none()
+            && run.execution_node_id == self.store.node_id
+            && stage != TaskPhase::Done
+        {
+            self.reclaim_settled_subscription_stages(&run.command_id)
+                .await;
+        }
         self.admission
             .lock()
             .expect("management admission")
