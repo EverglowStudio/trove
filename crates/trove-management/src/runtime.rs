@@ -196,6 +196,8 @@ pub struct Management {
     pub(crate) placement_recovery: Mutex<Option<crate::placement::PlacementRecovery>>,
     admitted: tokio::sync::watch::Sender<()>,
     scheduler: Mutex<Option<(String, Completion<()>)>>,
+    pub(crate) subscription_accounts:
+        Arc<Mutex<BTreeMap<String, scheduler::SubscriptionAccountSlot>>>,
     download_admission: Option<DownloadAdmission>,
     scratch_admission: Option<Arc<ScratchAdmission>>,
     pub(crate) platform: Arc<Store>,
@@ -370,6 +372,7 @@ impl Management {
             placement_recovery: Default::default(),
             admitted: tokio::sync::watch::channel(()).0,
             scheduler: Mutex::new(None),
+            subscription_accounts: Arc::new(Mutex::new(BTreeMap::new())),
             processing: Arc::new(processing::ProcessingQueue::new()),
             platform,
             download_admission,

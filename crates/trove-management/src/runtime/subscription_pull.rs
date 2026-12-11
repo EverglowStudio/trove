@@ -159,6 +159,42 @@ impl Management {
         }
     }
 
+    async fn has_active_pull_lease_for_account(
+        &self,
+        node: &str,
+        account_id: &str,
+        exclude_command: &str,
+    ) -> Result<bool> {
+        let now = scheduler::now_ms();
+        let candidates = runs::Entity::find()
+            .filter(runs::Column::ExecutionNodeId.eq(node))
+            .filter(runs::Column::DryRequest.is_null())
+            .filter(runs::Column::FinishedAtMs.is_null())
+            .filter(runs::Column::CommandId.ne(exclude_command))
+            .filter(runs::Column::State.ne("projecting"))
+            .filter(runs::Column::State.ne("failed"))
+            .all(&self.store.connection)
+            .await?;
+        let jobs = self.ingest.jobs();
+        for other in candidates {
+            if crate::store::subscriptions::selectors(&other)?
+                .account_id
+                .as_deref()
+                != Some(account_id)
+            {
+                continue;
+            }
+            if let JobRecord::Full(job) = jobs.query(&store::job_key(&other.command_id)?).await?
+                && job.state == JobState::Running
+                && !job.paused_by_user
+                && job.lease_until_ms.is_some_and(|until| until > now)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     async fn inspect_pull(
         &self,
         assignment: PullSubscriptionAssignment,
@@ -202,6 +238,13 @@ impl Management {
             ("failed", Some("credentials")) if offer_wait || ready.is_some() => true,
             _ => return Ok(PullClaim::Idle),
         };
+        if let Some(account_id) = assignment.start.account_id.as_deref()
+            && self
+                .has_active_pull_lease_for_account(node, account_id, command)
+                .await?
+        {
+            return Ok(PullClaim::Idle);
+        }
         if retry {
             let (Some(account), Some(failed_revision)) = (
                 &assignment.start.account_id,

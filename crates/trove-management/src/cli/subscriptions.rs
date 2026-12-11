@@ -26,6 +26,28 @@ pub(super) struct ToggleArgs {
 }
 
 #[derive(Args)]
+pub(super) struct ResumeArgs {
+    #[arg(required_unless_present = "account", conflicts_with = "account")]
+    item: Option<String>,
+    #[arg(long)]
+    workspace: Option<String>,
+    #[arg(long, conflicts_with = "account")]
+    command_id: Option<uuid::Uuid>,
+    #[arg(
+        long,
+        help = "清除 credentials 暂停状态并重新调度，即使本地凭据版本未变化"
+    )]
+    clear_credential_pause: bool,
+    #[arg(
+        long,
+        value_name = "ACCOUNT_ID",
+        requires = "clear_credential_pause",
+        help = "恢复指定账号下所有已启用且处于 credentials 暂停状态的订阅"
+    )]
+    account: Option<String>,
+}
+
+#[derive(Args)]
 pub(super) struct PageArgs {
     #[arg(long, default_value = "")]
     after: String,
@@ -52,7 +74,7 @@ pub(super) enum SubscriptionCommand {
         expected_revision: u64,
     },
     Pause(ToggleArgs),
-    Resume(ToggleArgs),
+    Resume(ResumeArgs),
     Summary {
         #[arg(long)]
         workspace: Option<String>,
@@ -171,26 +193,51 @@ where
                 .await?
                 .into_owned(),
         ),
-        toggle @ (SubscriptionCommand::Pause(_) | SubscriptionCommand::Resume(_)) => {
-            let (args, enabled) = match toggle {
-                SubscriptionCommand::Pause(args) => (args, false),
-                SubscriptionCommand::Resume(args) => (args, true),
-                _ => unreachable!(),
-            };
-            output(
-                &client
-                    .set_subscription_enabled(SetSubscriptionEnabledRequest {
-                        command_id: args
-                            .command_id
-                            .unwrap_or_else(uuid::Uuid::now_v7)
-                            .to_string(),
-                        key: Some(args.item.key(default_workspace)?).into(),
-                        enabled,
-                        ..Default::default()
-                    })
-                    .await?
-                    .into_owned(),
-            )
+        SubscriptionCommand::Pause(args) => output(
+            &client
+                .set_subscription_enabled(SetSubscriptionEnabledRequest {
+                    command_id: args
+                        .command_id
+                        .unwrap_or_else(uuid::Uuid::now_v7)
+                        .to_string(),
+                    key: Some(args.item.key(default_workspace)?).into(),
+                    enabled: false,
+                    ..Default::default()
+                })
+                .await?
+                .into_owned(),
+        ),
+        SubscriptionCommand::Resume(args) => {
+            if let Some(account_id) = args.account {
+                resume_account_credential_pauses(
+                    client,
+                    super::workspace(args.workspace, default_workspace)?,
+                    account_id,
+                )
+                .await
+            } else {
+                let item = args.item.ok_or(Failure::Local("缺少订阅项 ID"))?;
+                let key = SubscriptionKey {
+                    workspace_id: super::workspace(args.workspace, default_workspace)?,
+                    item_id: item,
+                    ..Default::default()
+                };
+                output(
+                    &client
+                        .set_subscription_enabled(SetSubscriptionEnabledRequest {
+                            command_id: args
+                                .command_id
+                                .unwrap_or_else(uuid::Uuid::now_v7)
+                                .to_string(),
+                            key: Some(key).into(),
+                            enabled: true,
+                            clear_credential_pause: args.clear_credential_pause,
+                            ..Default::default()
+                        })
+                        .await?
+                        .into_owned(),
+                )
+            }
         }
         SubscriptionCommand::Summary { workspace } => {
             summary(client, super::workspace(workspace, default_workspace)?).await
@@ -349,7 +396,7 @@ where
                 .filter(|w| !w.completed && !w.archived)
                 .count();
             entries.push(serde_json::json!({
-                "item_id": item_id, "revision": entry.revision, "provider_id": draft.source_provider, "enabled": draft.config.enabled,
+                "item_id": item_id, "revision": entry.revision, "provider_id": draft.source_provider, "account_ref": draft.config.account_ref, "enabled": draft.config.enabled,
                 "paused_reason": runtime.paused_reason, "next_check_at_ms": runtime.next_check_at_ms,
                 "last_state": last.as_ref().map(|r| &r.state), "last_error": last.as_ref().and_then(|r| r.error),
                 "last_diagnostic_label": last.as_ref().and_then(|r| r.diagnostic_label.as_deref()),
@@ -366,9 +413,84 @@ where
     output(&serde_json::json!({"workspace": workspace, "subscriptions": entries}))
 }
 
+async fn resume_account_credential_pauses<T>(
+    client: &ManagementServiceClient<T>,
+    workspace: String,
+    account_id: String,
+) -> Result<(), Failure>
+where
+    T: ClientTransport<ResponseBody: Body<Error: std::fmt::Display>>,
+{
+    let mut keys = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = client
+            .list_subscriptions(ListSubscriptionsRequest {
+                workspace_id: workspace.clone(),
+                after,
+                limit: 32,
+                ..Default::default()
+            })
+            .await?
+            .into_owned();
+        for entry in page.entries {
+            let key = entry
+                .key
+                .into_option()
+                .ok_or(Failure::Local("订阅响应缺少 key"))?;
+            if key.workspace_id != workspace {
+                return Err(Failure::Local("订阅工作区不匹配"));
+            }
+            let draft: trove_core::library::catalog::SubscriptionDraft =
+                serde_json::from_slice(&entry.draft_json)
+                    .map_err(|_| Failure::Local("订阅响应配置无效"))?;
+            let runtime = entry
+                .runtime
+                .into_option()
+                .ok_or(Failure::Local("订阅响应缺少 runtime"))?;
+            if draft.config.enabled
+                && draft.config.account_ref.as_deref() == Some(account_id.as_str())
+                && runtime.paused_reason.as_deref() == Some("credentials")
+            {
+                keys.push(key);
+            }
+        }
+        after = page.next;
+        if after.is_empty() {
+            break;
+        }
+    }
+    let mut resumed = Vec::with_capacity(keys.len());
+    for key in keys {
+        let updated = client
+            .set_subscription_enabled(SetSubscriptionEnabledRequest {
+                command_id: uuid::Uuid::now_v7().to_string(),
+                key: Some(key).into(),
+                enabled: true,
+                clear_credential_pause: true,
+                ..Default::default()
+            })
+            .await?
+            .into_owned();
+        resumed.push(updated);
+    }
+    output(&serde_json::json!({
+        "workspace": workspace,
+        "account_id": account_id,
+        "resumed": resumed,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::SeedInput;
+    use super::{SeedInput, SubscriptionCommand};
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        command: SubscriptionCommand,
+    }
 
     #[test]
     fn seed_preserves_opaque_bytes_and_rejects_mistyped_keys() {
@@ -386,5 +508,59 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<SeedInput>(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn resume_cli_flags_validate_single_and_account_credential_recovery() {
+        let single = TestCli::try_parse_from(["test", "resume", "item-1"]).unwrap();
+        assert!(matches!(
+            single.command,
+            SubscriptionCommand::Resume(args)
+                if args.item.as_deref() == Some("item-1")
+                    && !args.clear_credential_pause
+                    && args.account.is_none()
+        ));
+
+        let single_clear =
+            TestCli::try_parse_from(["test", "resume", "item-1", "--clear-credential-pause"])
+                .unwrap();
+        assert!(matches!(
+            single_clear.command,
+            SubscriptionCommand::Resume(args)
+                if args.item.as_deref() == Some("item-1")
+                    && args.clear_credential_pause
+                    && args.account.is_none()
+        ));
+
+        let bulk = TestCli::try_parse_from([
+            "test",
+            "resume",
+            "--account",
+            "acct-1",
+            "--clear-credential-pause",
+        ])
+        .unwrap();
+        assert!(matches!(
+            bulk.command,
+            SubscriptionCommand::Resume(args)
+                if args.item.is_none()
+                    && args.clear_credential_pause
+                    && args.account.as_deref() == Some("acct-1")
+        ));
+
+        // --account requires --clear-credential-pause and conflicts with positional item / --command-id.
+        assert!(TestCli::try_parse_from(["test", "resume", "--account", "acct-1"]).is_err());
+        assert!(
+            TestCli::try_parse_from([
+                "test",
+                "resume",
+                "item-1",
+                "--account",
+                "acct-1",
+                "--clear-credential-pause",
+            ])
+            .is_err()
+        );
+        assert!(TestCli::try_parse_from(["test", "resume"]).is_err());
     }
 }

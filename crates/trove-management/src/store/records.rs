@@ -23,6 +23,7 @@ pub(crate) const KIND_ACCOUNT_IDENTITY_STATE: &str = "account-identity-state";
 pub const KIND_LOCAL_MEMBER_IDENTITY: &str = "local-member-identity";
 pub const KIND_SUBSCRIPTION_PROJECTION_QUARANTINE: &str = "subscription-projection-quarantine";
 pub const KIND_WORK_PROMOTION_PLAN: &str = "work-promotion-plan";
+pub(crate) const KIND_SUBSCRIPTION_ENABLED_CMD: &str = "subscription-enabled-cmd";
 
 const MAX_EXT_RECORD_BYTES: usize = 64 * 1024;
 const EXT_VERSION: u32 = 1;
@@ -884,6 +885,65 @@ impl AccountIdentityState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SubscriptionEnabledCommandReceipt {
+    pub version: u32,
+    pub command_id: String,
+    pub workspace_id: String,
+    pub item_id: String,
+    pub enabled: bool,
+    pub clear_credential_pause: bool,
+    pub applied: bool,
+}
+
+impl SubscriptionEnabledCommandReceipt {
+    pub fn new(
+        command_id: String,
+        workspace_id: String,
+        item_id: String,
+        enabled: bool,
+        clear_credential_pause: bool,
+        applied: bool,
+    ) -> Self {
+        Self {
+            version: EXT_VERSION,
+            command_id,
+            workspace_id,
+            item_id,
+            enabled,
+            clear_credential_pause,
+            applied,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.version != EXT_VERSION {
+            return Err(Error::Schema);
+        }
+        uuid(&self.command_id)?;
+        text(&self.workspace_id, 256)?;
+        uuid(&self.item_id)?;
+        if self.clear_credential_pause && !self.enabled {
+            return Err(Error::Schema);
+        }
+        Ok(())
+    }
+
+    pub fn matches_intent(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+        enabled: bool,
+        clear_credential_pause: bool,
+    ) -> bool {
+        self.workspace_id == workspace_id
+            && self.item_id == item_id
+            && self.enabled == enabled
+            && self.clear_credential_pause == clear_credential_pause
+    }
+}
+
 pub(crate) fn is_internal_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -896,6 +956,7 @@ pub(crate) fn is_internal_kind(kind: &str) -> bool {
             | KIND_LOCAL_MEMBER_IDENTITY
             | KIND_SUBSCRIPTION_PROJECTION_QUARANTINE
             | KIND_WORK_PROMOTION_PLAN
+            | KIND_SUBSCRIPTION_ENABLED_CMD
     )
 }
 
@@ -1419,6 +1480,41 @@ pub(crate) async fn upsert_auto_cancel_cmd_in(
         receipt,
     )
     .await
+}
+
+pub(crate) async fn read_subscription_enabled_cmd_in(
+    db: &impl ConnectionTrait,
+    command_id: &str,
+) -> Result<Option<SubscriptionEnabledCommandReceipt>> {
+    let value: Option<SubscriptionEnabledCommandReceipt> =
+        read_ext_in(db, KIND_SUBSCRIPTION_ENABLED_CMD, "", "", command_id).await?;
+    if let Some(rec) = &value {
+        rec.validate()?;
+    }
+    Ok(value)
+}
+
+pub(crate) async fn upsert_subscription_enabled_cmd_in(
+    tx: &DatabaseTransaction,
+    receipt: &SubscriptionEnabledCommandReceipt,
+) -> Result<()> {
+    receipt.validate()?;
+    upsert_ext_in(
+        tx,
+        KIND_SUBSCRIPTION_ENABLED_CMD,
+        "",
+        "",
+        &receipt.command_id,
+        receipt,
+    )
+    .await
+}
+
+pub(crate) async fn delete_subscription_enabled_cmd_in(
+    tx: &DatabaseTransaction,
+    command_id: &str,
+) -> Result<()> {
+    delete_ext_in(tx, KIND_SUBSCRIPTION_ENABLED_CMD, "", "", command_id).await
 }
 
 pub(crate) fn pending_mirror_pause_key(
@@ -2238,6 +2334,17 @@ pub(super) async fn validate_offline_row(
             if plan.workspace_id != row.workspace
                 || row.provider != WORK_PROMOTION_PLAN_PROVIDER_SCOPE
                 || plan.source_work_id != row.remote_key
+            {
+                return Err(Error::Schema);
+            }
+            Ok(())
+        }
+        KIND_SUBSCRIPTION_ENABLED_CMD => {
+            let receipt: SubscriptionEnabledCommandReceipt = decode_ext(&row.payload)?;
+            receipt.validate()?;
+            if !row.workspace.is_empty()
+                || !row.provider.is_empty()
+                || receipt.command_id != row.remote_key
             {
                 return Err(Error::Schema);
             }

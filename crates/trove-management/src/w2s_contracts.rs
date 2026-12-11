@@ -4212,5 +4212,881 @@ async fn scheduler_reclaims_settled_subscription_stages_and_preserves_credential
             .exists()
     );
 
+    // --- Part 3: Explicit clear_credential_pause settles & reclaims local stage without revision bump ---
+    let mut draft_unlock = base_draft(&node, CAPABLE_PROVIDER, "creator/unlock-reclaim", None);
+    draft_unlock.config.account_ref = Some(acct_a.clone());
+    let entry_unlock = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft_unlock).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let unlock_key = entry_unlock.key.into_option().unwrap();
+    let unlock_item = library
+        .catalog()
+        .subscription(unlock_key.item_id.clone())
+        .await
+        .unwrap();
+    let run_unlock = host
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &unlock_item,
+            "v1",
+            None,
+            None,
+            host.management.store.now_ms(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let unlock_stage = format!("{}.part", Uuid::now_v7());
+    stage_failed_run(
+        &host,
+        &run_unlock.command_id,
+        &unlock_stage,
+        2048,
+        JobFailure {
+            kind: FailureKind::Authentication,
+            operation: "pull".into(),
+            detail: "1".into(),
+        },
+    )
+    .await;
+
+    let root = host.close().await;
+    let mut host = TestHost::open_in(root).await;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    let staging_root = host._root.path().join("staging");
+    assert_eq!(host._ingest.reserved_staging_bytes(), 2048);
+
+    // Pause for credentials -> stage preserved while paused.
+    host.management
+        .check_subscription_for_test(SPACE, &unlock_key.item_id)
+        .await
+        .unwrap();
+    assert_eq!(host._ingest.reserved_staging_bytes(), 2048);
+    assert!(staging_root.join(&unlock_stage).exists());
+
+    // Explicit clear_credential_pause settles the failed run, reclaims the stage,
+    // and schedules a fresh check without needing a credential revision bump.
+    let cleared = host
+        .management
+        .set_subscription_enabled(SetSubscriptionEnabledRequest {
+            command_id: id(),
+            key: Some(unlock_key.clone()).into(),
+            enabled: true,
+            clear_credential_pause: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let cleared_rt = cleared.runtime.into_option().unwrap();
+    assert!(cleared_rt.paused_reason.is_none());
+    assert!(cleared_rt.active_command_id.is_none());
+    assert!(cleared_rt.next_check_at_ms.is_some());
+    assert_eq!(host._ingest.reserved_staging_bytes(), 0);
+    assert!(!staging_root.join(&unlock_stage).exists());
+    assert!(
+        !staging_root
+            .join(&unlock_stage)
+            .with_extension("chunks")
+            .exists()
+    );
+
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_claims_serialize_pre_admitted_same_account_runs_per_node() {
+    use crate::subscription_pull::PullClaim;
+
+    let mut host = TestHost::open().await;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", None).await;
+    let remote_node = "remote-pull-worker";
+    let acct_a = id();
+    let acct_b = id();
+    for (acct_id, remote) in [(&acct_a, "pull-a"), (&acct_b, "pull-b")] {
+        host.management
+            .store
+            .mutate(Mutation {
+                command_id: id(),
+                record: Some(Record {
+                    value: Some(record::Value::Account(
+                        Account {
+                            id: acct_id.clone(),
+                            provider: CAPABLE_PROVIDER.into(),
+                            remote_id: remote.into(),
+                            label: remote.into(),
+                            enabled: true,
+                            ..Default::default()
+                        }
+                        .into(),
+                    )),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    let library = Library::local(host.owner.clone(), SPACE);
+
+    let mut item_ids = Vec::new();
+    for (target, acct) in [
+        ("creator/pull-a1", &acct_a),
+        ("creator/pull-a2", &acct_a),
+        ("creator/pull-b1", &acct_b),
+    ] {
+        let mut draft = base_draft(remote_node, CAPABLE_PROVIDER, target, None);
+        draft.config.account_ref = Some(acct.clone());
+        let entry = host
+            .management
+            .ensure_subscription(EnsureSubscriptionRequest {
+                workspace_id: SPACE.into(),
+                command_id: id(),
+                draft_json: serde_json::to_vec(&draft).unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let item_id = entry.key.into_option().unwrap().item_id;
+        let item = library.catalog().subscription(item_id.clone()).await.unwrap();
+        host.management
+            .store
+            .admit_subscription(
+                SPACE,
+                &item,
+                "v1",
+                None,
+                None,
+                host.management.store.now_ms(),
+            )
+            .await
+            .unwrap()
+            .expect("pre-admitted remote run");
+        item_ids.push(item_id);
+    }
+
+    // First two claims MUST lease one acct_a run and one acct_b run concurrently.
+    let PullClaim::Assigned((sub1, start1, claim1)) = host
+        .management
+        .claim_subscription_pull(remote_node, SPACE, "", None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected first pull claim");
+    };
+    let PullClaim::Assigned((sub2, start2, claim2)) = host
+        .management
+        .claim_subscription_pull(remote_node, SPACE, "", None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected second pull claim for different account");
+    };
+    assert_ne!(sub1, sub2);
+    assert_ne!(
+        start1.account_id, start2.account_id,
+        "must not lease two concurrent pulls for the same account on the same execution node"
+    );
+
+    // Third claim MUST return Idle while the active acct_a lease is unexpired.
+    assert!(matches!(
+        host.management
+            .claim_subscription_pull(remote_node, SPACE, "", None)
+            .await
+            .unwrap(),
+        PullClaim::Idle
+    ));
+
+    // Completing the active acct_a pull unblocks the remaining acct_a pull immediately.
+    let acct_a_claim = if start1.account_id.as_deref() == Some(acct_a.as_str()) {
+        &claim1
+    } else {
+        &claim2
+    };
+    let proof = acct_a_claim.lease_proof();
+    let root = weft_ingest::jobs::SourceTarget {
+        id: acct_a_claim.snapshot().request.source.clone(),
+        name: "root".into(),
+        version: "1".into(),
+        directory: true,
+        size: None,
+        public_metadata: Vec::new(),
+    };
+    let dir_key = root.key();
+    host.management
+        .record_subscription_pull(&proof, crate::subscription_pull::PullUpdate::Root(root))
+        .await
+        .unwrap();
+    let _ = host
+        .management
+        .next_subscription_pull_work(&proof)
+        .await
+        .unwrap();
+    host.management
+        .record_subscription_pull(
+            &proof,
+            crate::subscription_pull::PullUpdate::Page {
+                directory: dir_key,
+                cursor: Vec::new(),
+                next_cursor: Vec::new(),
+                targets: Vec::new(),
+                candidate_checkpoint: b"pull-head".to_vec(),
+                confirmed_skips: 0,
+                checkpoints: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    host.management
+        .complete_subscription_pull(&proof)
+        .await
+        .unwrap();
+
+    let PullClaim::Assigned((sub3, start3, _claim3)) = host
+        .management
+        .claim_subscription_pull(remote_node, SPACE, "", None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected second acct_a run to become claimable once first completed");
+    };
+    assert_eq!(start3.account_id.as_deref(), Some(acct_a.as_str()));
+    assert_ne!(sub3, sub1);
+    assert_ne!(sub3, sub2);
+
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_credential_pause_command_id_replay_and_conflict_safety() {
+    use weft_ingest::jobs::{FailureKind, JobFailure, SourceTarget};
+
+    let mut host = TestHost::open().await;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", None).await;
+    let node = host.management.store.node_id.clone();
+
+    let acct_a = id();
+    host.management
+        .store
+        .mutate(Mutation {
+            command_id: id(),
+            record: Some(Record {
+                value: Some(record::Value::Account(
+                    Account {
+                        id: acct_a.clone(),
+                        provider: CAPABLE_PROVIDER.into(),
+                        remote_id: "replay-acct".into(),
+                        label: "Replay".into(),
+                        enabled: true,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    host.management
+        .store
+        .put_credential(
+            &acct_a,
+            0,
+            br#"{"version":1,"cookie":"session=replay"}"#.to_vec(),
+            &id(),
+        )
+        .await
+        .unwrap();
+
+    let pause_with_stage = |host: &TestHost, command_id: &str, stage_name: &str, bytes: usize| {
+        let jobs = host._ingest.jobs().clone();
+        let platform = host.platform.clone();
+        let node = host.management.store.node_id.clone();
+        let staging_root = host._root.path().join("staging");
+        let command_id = command_id.to_owned();
+        let stage_name = stage_name.to_owned();
+        async move {
+            let key = crate::store::job_key(&command_id).unwrap();
+            let claim = jobs.claim(&key, &node, "test-worker", 60_000).await.unwrap();
+            let root = jobs
+                .record_root(
+                    &claim,
+                    SourceTarget {
+                        id: "creator/replay".into(),
+                        name: "creator".into(),
+                        directory: true,
+                        version: "v1".into(),
+                        size: None,
+                        public_metadata: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+            jobs.pin_publication(&claim, &root.key).await.unwrap();
+            jobs.prepare(&claim, &root.key, None).await.unwrap();
+            weft_ingest::jobs::publish_job_target(&platform, &claim, &root.key)
+                .await
+                .unwrap();
+            let file = jobs
+                .record_page(
+                    &claim,
+                    &root.key,
+                    &[],
+                    weft_ingest::jobs::DiscoveryPage {
+                        targets: &[SourceTarget {
+                            id: format!("file-{stage_name}"),
+                            name: "media.bin".into(),
+                            directory: false,
+                            version: "v1".into(),
+                            size: Some(bytes as u64),
+                            public_metadata: vec![],
+                        }],
+                        next_cursor: &[],
+                        candidate_checkpoint: b"cp-1",
+                        confirmed_skips: 0,
+                        checkpoints: &[],
+                    },
+                )
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            jobs.pin_publication(&claim, &file.key).await.unwrap();
+            jobs.start_staging(&claim, &file.key, &stage_name)
+                .await
+                .unwrap();
+            jobs.progress(&claim, &file.key, &stage_name, bytes as u64)
+                .await
+                .unwrap();
+            let part = staging_root.join(&stage_name);
+            std::fs::write(&part, vec![0xAB; bytes]).unwrap();
+            std::fs::write(part.with_extension("chunks"), b"chunks").unwrap();
+            jobs.fail(
+                &claim,
+                JobFailure {
+                    kind: FailureKind::Authentication,
+                    operation: "pull".into(),
+                    detail: "1".into(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+    };
+
+    let mut draft1 = base_draft(&node, CAPABLE_PROVIDER, "creator/replay-1", None);
+    draft1.config.account_ref = Some(acct_a.clone());
+    let entry1 = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft1).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let key1 = entry1.key.into_option().unwrap();
+    let library = Library::local(host.owner.clone(), SPACE);
+    let item1 = library
+        .catalog()
+        .subscription(key1.item_id.clone())
+        .await
+        .unwrap();
+    let run1 = host
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &item1,
+            "v1",
+            None,
+            None,
+            host.management.store.now_ms(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let stage1 = format!("{}.part", Uuid::now_v7());
+    pause_with_stage(&host, &run1.command_id, &stage1, 1024).await;
+
+    let root = host.close().await;
+    let mut host = TestHost::open_in(root).await;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", None).await;
+    let staging_root = host._root.path().join("staging");
+    host.management
+        .check_subscription_for_test(SPACE, &key1.item_id)
+        .await
+        .unwrap();
+    assert_eq!(host._ingest.reserved_staging_bytes(), 1024);
+
+    // 1. Plain toggle (clear_credential_pause = false) records intent; reusing the same
+    // command_id with clear_credential_pause = true MUST fail with Conflict and keep R1 paused.
+    let plain_cmd = id();
+    let kept = host
+        .management
+        .set_subscription_enabled(SetSubscriptionEnabledRequest {
+            command_id: plain_cmd.clone(),
+            key: Some(key1.clone()).into(),
+            enabled: true,
+            clear_credential_pause: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(kept.runtime.paused_reason.as_deref(), Some("credentials"));
+    assert!(matches!(
+        host.management
+            .set_subscription_enabled(SetSubscriptionEnabledRequest {
+                command_id: plain_cmd,
+                key: Some(key1.clone()).into(),
+                enabled: true,
+                clear_credential_pause: true,
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Conflict)
+    ));
+    assert_eq!(host._ingest.reserved_staging_bytes(), 1024);
+    assert!(staging_root.join(&stage1).exists());
+
+    // 2. First clear_credential_pause = true clears R1 and reclaims stage1.
+    let clear_cmd = id();
+    let cleared = host
+        .management
+        .set_subscription_enabled(SetSubscriptionEnabledRequest {
+            command_id: clear_cmd.clone(),
+            key: Some(key1.clone()).into(),
+            enabled: true,
+            clear_credential_pause: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(cleared.runtime.paused_reason.is_none());
+    assert!(cleared.runtime.active_command_id.is_none());
+    assert_eq!(host._ingest.reserved_staging_bytes(), 0);
+    assert!(!staging_root.join(&stage1).exists());
+
+    // 3. A subsequent run R2 enters credential pause with stage2. Replaying `clear_cmd`
+    // MUST NOT clear R2's pause or delete stage2, even after a subsequent `enabled = false`.
+    let library = Library::local(host.owner.clone(), SPACE);
+    let item1 = library
+        .catalog()
+        .subscription(key1.item_id.clone())
+        .await
+        .unwrap();
+    let run2 = host
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &item1,
+            "v1",
+            None,
+            None,
+            host.management.store.now_ms(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let stage2 = format!("{}.part", Uuid::now_v7());
+    pause_with_stage(&host, &run2.command_id, &stage2, 1536).await;
+
+    let root = host.close().await;
+    let mut host = TestHost::open_in(root).await;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", None).await;
+    let staging_root = host._root.path().join("staging");
+    host.management
+        .check_subscription_for_test(SPACE, &key1.item_id)
+        .await
+        .unwrap();
+    assert_eq!(host._ingest.reserved_staging_bytes(), 1536);
+
+    let replayed = host
+        .management
+        .set_subscription_enabled(SetSubscriptionEnabledRequest {
+            command_id: clear_cmd.clone(),
+            key: Some(key1.clone()).into(),
+            enabled: true,
+            clear_credential_pause: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        replayed.runtime.paused_reason.as_deref(),
+        Some("credentials"),
+        "replaying an already-applied clear_credential_pause command must not clobber R2"
+    );
+    assert_eq!(
+        replayed.runtime.active_command_id.as_deref(),
+        Some(run2.command_id.as_str())
+    );
+    assert_eq!(host._ingest.reserved_staging_bytes(), 1536);
+    assert!(staging_root.join(&stage2).exists());
+
+    // Disable subscription, then replay `clear_cmd` again: must preserve disabled state AND R2!
+    host.management
+        .set_subscription_enabled(SetSubscriptionEnabledRequest {
+            command_id: id(),
+            key: Some(key1.clone()).into(),
+            enabled: false,
+            clear_credential_pause: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let replayed_disabled = host
+        .management
+        .set_subscription_enabled(SetSubscriptionEnabledRequest {
+            command_id: clear_cmd,
+            key: Some(key1.clone()).into(),
+            enabled: true,
+            clear_credential_pause: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        replayed_disabled.runtime.paused_reason.as_deref(),
+        Some("credentials")
+    );
+    assert_eq!(
+        replayed_disabled.runtime.active_command_id.as_deref(),
+        Some(run2.command_id.as_str())
+    );
+    assert_eq!(host._ingest.reserved_staging_bytes(), 1536);
+    let live_after = host
+        .management
+        .get_subscription(key1.clone())
+        .await
+        .unwrap();
+    let live_draft: SubscriptionDraft = serde_json::from_slice(&live_after.draft_json).unwrap();
+    assert!(!live_draft.config.enabled);
+
+    // 4. Calling clear_credential_pause = true on a non-paused subscription MUST still mark
+    // the receipt applied so replaying that command_id after a future pause does NOT clear it.
+    let mut draft2 = base_draft(&node, CAPABLE_PROVIDER, "creator/replay-2", None);
+    draft2.config.account_ref = Some(acct_a.clone());
+    let entry2 = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft2).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let key2 = entry2.key.into_option().unwrap();
+    let noop_clear_cmd = id();
+    host.management
+        .set_subscription_enabled(SetSubscriptionEnabledRequest {
+            command_id: noop_clear_cmd.clone(),
+            key: Some(key2.clone()).into(),
+            enabled: true,
+            clear_credential_pause: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let library = Library::local(host.owner.clone(), SPACE);
+    let item2 = library
+        .catalog()
+        .subscription(key2.item_id.clone())
+        .await
+        .unwrap();
+    let run3 = host
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &item2,
+            "v1",
+            None,
+            None,
+            host.management.store.now_ms(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let stage3 = format!("{}.part", Uuid::now_v7());
+    pause_with_stage(&host, &run3.command_id, &stage3, 512).await;
+
+    let root = host.close().await;
+    let mut host = TestHost::open_in(root).await;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", None).await;
+    host.management
+        .check_subscription_for_test(SPACE, &key2.item_id)
+        .await
+        .unwrap();
+    assert_eq!(host._ingest.reserved_staging_bytes(), 1536 + 512);
+
+    let replayed_noop = host
+        .management
+        .set_subscription_enabled(SetSubscriptionEnabledRequest {
+            command_id: noop_clear_cmd,
+            key: Some(key2.clone()).into(),
+            enabled: true,
+            clear_credential_pause: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        replayed_noop.runtime.paused_reason.as_deref(),
+        Some("credentials"),
+        "replaying a no-op clear command must not clear a later credential pause"
+    );
+    assert_eq!(host._ingest.reserved_staging_bytes(), 1536 + 512);
+
+    // Verify check_offline accepts all persisted subscription-enabled-cmd receipts.
+    let url = host.url.clone();
+    let _root = host.close().await;
+    let offline = Store::open(&url).await.unwrap();
+    ManagementStore::check_offline(offline.connection())
+        .await
+        .unwrap();
+    offline.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn projecting_paused_local_run_does_not_restart_and_settles_with_saved_error() {
+    use crate::store::entities::subscription_run as runs;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
+
+    let mut host = TestHost::open().await;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", None).await;
+    let node = host.management.store.node_id.clone();
+
+    let draft = base_draft(&node, CAPABLE_PROVIDER, "creator/proj-paused", None);
+    let entry = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let key = entry.key.into_option().unwrap();
+    let library = Library::local(host.owner.clone(), SPACE);
+    let item = library
+        .catalog()
+        .subscription(key.item_id.clone())
+        .await
+        .unwrap();
+    let run = host
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &item,
+            "v1",
+            None,
+            None,
+            host.management.store.now_ms(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Put the job into Paused (paused_by_user = false) and mark the run `projecting` with a
+    // persisted Unavailable error, simulating a run whose local execution ended and only
+    // projection retry remained.
+    let job_key = crate::store::job_key(&run.command_id).unwrap();
+    let claim = host
+        ._ingest
+        .jobs()
+        .claim(&job_key, &node, "test-worker", 60_000)
+        .await
+        .unwrap();
+    host._ingest.jobs().pause(&claim).await.unwrap();
+    runs::Entity::update_many()
+        .col_expr(runs::Column::State, Expr::val("projecting"))
+        .col_expr(
+            runs::Column::Error,
+            Expr::val(connectrpc::ErrorCode::Unavailable.grpc_code() as i32),
+        )
+        .filter(runs::Column::CommandId.eq(&run.command_id))
+        .exec(&host.management.store.connection)
+        .await
+        .unwrap();
+
+    // Remove the plugin: if execute_subscription_check mistakenly tried to call start_file,
+    // it would hit Error::NotFound and return early without settling!
+    host.management
+        .remove_plugin(CAPABLE_PROVIDER)
+        .await
+        .unwrap();
+
+    host.management
+        .check_subscription_for_test(SPACE, &key.item_id)
+        .await
+        .unwrap();
+
+    let after = host.management.get_subscription(key.clone()).await.unwrap();
+    assert!(
+        after.runtime.active_command_id.is_none(),
+        "projecting paused run must settle without re-invoking start_file"
+    );
+    let history = host
+        .management
+        .list_subscription_runs(SubscriptionHistoryRequest {
+            key: Some(key).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let settled = history
+        .runs
+        .iter()
+        .find(|r| r.command_id == run.command_id)
+        .unwrap();
+    assert_eq!(settled.state, "failed");
+    assert_eq!(
+        settled.error.and_then(|e| e.as_known()),
+        Some(TaskErrorCode::Unavailable)
+    );
+    assert!(settled.finished_at_ms.is_some());
+
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_local_peer_records_account_waiter_and_wakes_immediately_on_guard_drop() {
+    let mut host = TestHost::open().await;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", None).await;
+    let node = host.management.store.node_id.clone();
+
+    let acct_a = id();
+    host.management
+        .store
+        .mutate(Mutation {
+            command_id: id(),
+            record: Some(Record {
+                value: Some(record::Value::Account(
+                    Account {
+                        id: acct_a.clone(),
+                        provider: CAPABLE_PROVIDER.into(),
+                        remote_id: "waiter-acct".into(),
+                        label: "Waiter".into(),
+                        enabled: true,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let mut draft_a = base_draft(&node, CAPABLE_PROVIDER, "creator/waiter-a", None);
+    draft_a.config.account_ref = Some(acct_a.clone());
+    let key_a = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft_a).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .key
+        .into_option()
+        .unwrap();
+
+    let mut draft_b = base_draft(&node, CAPABLE_PROVIDER, "creator/waiter-b", None);
+    draft_b.config.account_ref = Some(acct_a.clone());
+    let key_b = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft_b).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .key
+        .into_option()
+        .unwrap();
+
+    // Admit sub_a in DB AND hold its local AccountRunGuard (the exact live runtime state
+    // when sub_a is executing locally).
+    let library = Library::local(host.owner.clone(), SPACE);
+    let item_a = library
+        .catalog()
+        .subscription(key_a.item_id.clone())
+        .await
+        .unwrap();
+    host.management
+        .store
+        .admit_subscription(
+            SPACE,
+            &item_a,
+            "v1",
+            None,
+            None,
+            host.management.store.now_ms(),
+        )
+        .await
+        .unwrap()
+        .expect("admitted sub_a");
+    let guard_a = host
+        .management
+        .acquire_account_slot_for_test(&acct_a, &key_a.item_id)
+        .expect("sub_a acquires account slot");
+    assert!(!host.management.account_slot_has_waiters_for_test(&acct_a));
+
+    // Checking sub_b while sub_a is active MUST defer without admitting AND MUST record
+    // waiters = true on sub_a's slot (not short-circuit in has_active_account_run first).
+    host.management
+        .check_subscription_for_test(SPACE, &key_b.item_id)
+        .await
+        .unwrap();
+    assert!(
+        host.management
+            .get_subscription(key_b.clone())
+            .await
+            .unwrap()
+            .runtime
+            .active_command_id
+            .is_none()
+    );
+    assert!(
+        host.management.account_slot_has_waiters_for_test(&acct_a),
+        "deferred peer must mark waiters = true on the active local account slot"
+    );
+
+    // Dropping guard_a (as happens when a run exits via ProjectionFailure::InvalidEnvelope /
+    // ProjectionFailure::Retry without finish_subscription) MUST wake schedule_changed immediately.
+    {
+        let notified = host.management.store.schedule_changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        drop(guard_a);
+        tokio::time::timeout(std::time::Duration::from_millis(50), notified)
+            .await
+            .expect("dropping active guard with deferred peer must wake scheduler immediately");
+    }
+
     host.close().await;
 }

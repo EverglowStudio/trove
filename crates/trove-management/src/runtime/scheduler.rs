@@ -29,6 +29,94 @@ enum Activity {
     InvalidEnvelope(BlockedCommand),
 }
 
+/// Tracks the single active local subscription run occupying an account slot.
+pub(crate) struct SubscriptionAccountSlot {
+    subscription_item_id: String,
+    waiters: bool,
+}
+
+/// Releases an account's local subscription execution slot on drop and wakes the
+/// scheduler immediately if another subscription on that account was deferred.
+pub(crate) struct AccountRunGuard {
+    account_id: String,
+    subscription_item_id: String,
+    slots: Arc<Mutex<BTreeMap<String, SubscriptionAccountSlot>>>,
+    schedule_changed: Arc<tokio::sync::Notify>,
+    wake_on_drop: bool,
+    released: bool,
+}
+
+impl AccountRunGuard {
+    fn suppress_wake(&mut self) {
+        self.wake_on_drop = false;
+    }
+
+    fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let notify = {
+            let mut slots = self.slots.lock().expect("subscription account slots");
+            match slots.get(&self.account_id) {
+                Some(slot) if slot.subscription_item_id == self.subscription_item_id => {
+                    let waiters = slot.waiters;
+                    slots.remove(&self.account_id);
+                    self.wake_on_drop && waiters
+                }
+                _ => false,
+            }
+        };
+        if notify {
+            self.schedule_changed.notify_one();
+        }
+    }
+}
+
+impl Drop for AccountRunGuard {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DueRow {
+    item_id: String,
+    active_command_id: Option<String>,
+    next_check_at_ms: Option<i64>,
+    paused_reason: Option<String>,
+}
+
+/// Deterministic scheduler order:
+/// 0. Already-active non-paused runs (oldest UUIDv7 command first) settle/execute before new admissions.
+/// 1. Due non-paused subscriptions (earliest `next_check_at_ms` first, then `item_id`) prevent starvation.
+/// 2. Credential-paused subscriptions run last so they never starve active/ready peers on the same account.
+fn schedule_order_key(row: &DueRow) -> (u8, i64, Option<&str>, &str) {
+    if row.paused_reason.is_some() {
+        (2, i64::MAX, row.active_command_id.as_deref(), &row.item_id)
+    } else if row.active_command_id.is_some() {
+        (0, i64::MIN, row.active_command_id.as_deref(), &row.item_id)
+    } else {
+        (
+            1,
+            row.next_check_at_ms.unwrap_or(i64::MAX),
+            None,
+            &row.item_id,
+        )
+    }
+}
+
+struct PreparedCheck {
+    id: String,
+    item: trove_core::library::catalog::SubscriptionItem,
+    run: runs::Model,
+    account_guard: Option<AccountRunGuard>,
+}
+
 fn release_replaced_commands(
     active: &mut BTreeMap<String, Activity>,
     due: &BTreeMap<String, Option<String>>,
@@ -142,6 +230,23 @@ impl Management {
                         _=timer.tick()=>{},
                         _=store.schedule_changed.notified()=>{},
                     }
+                    // Drain any already-completed tasks before scanning due rows so freed
+                    // subscription IDs and account slots are visible immediately.
+                    while let Some(joined) = pending.try_join_next() {
+                        let (id, result) = joined.map_err(Error::from)?;
+                        match result {
+                            Ok(Some(command)) => {
+                                active.insert(id, Activity::InvalidEnvelope(command));
+                            }
+                            Ok(None) => {
+                                active.remove(&id);
+                            }
+                            Err(error) => {
+                                active.remove(&id);
+                                Failure::record(error, "check_subscription");
+                            }
+                        }
+                    }
                     let Some(manager) = manager.upgrade() else {
                         break;
                     };
@@ -152,7 +257,9 @@ impl Management {
                     let Ok(library) = store.library(&workspace) else {
                         continue;
                     };
-                    let mut due = BTreeMap::new();
+                    let library = Arc::new(library);
+                    let mut due_commands = BTreeMap::new();
+                    let mut due_rows = Vec::new();
                     let refreshed = async {
                         if catalog_version.is_none() {
                             library
@@ -199,6 +306,8 @@ impl Management {
                                 .select_only()
                                 .column(states::Column::SubscriptionItemId)
                                 .column(states::Column::ActiveCommandId)
+                                .column(states::Column::NextCheckAtMs)
+                                .column(states::Column::PausedReason)
                                 .filter(states::Column::WorkspaceId.eq(&workspace))
                                 .filter(states::Column::SubscriptionItemId.gt(&after))
                                 .filter(
@@ -209,42 +318,69 @@ impl Management {
                                 )
                                 .order_by_asc(states::Column::SubscriptionItemId)
                                 .limit(u64::from(store::MAX_PAGE))
-                                .into_tuple::<(String, Option<String>)>()
+                                .into_tuple::<(String, Option<String>, Option<i64>, Option<String>)>()
                                 .all(&store.connection)
                                 .await?;
                             let Some(last) = page.last() else {
                                 break;
                             };
                             after = last.0.clone();
-                            due.extend(page);
+                            for (item_id, active_command_id, next_check_at_ms, paused_reason) in
+                                page
+                            {
+                                due_commands.insert(item_id.clone(), active_command_id.clone());
+                                due_rows.push(DueRow {
+                                    item_id,
+                                    active_command_id,
+                                    next_check_at_ms,
+                                    paused_reason,
+                                });
+                            }
                         }
                         Ok::<_, Error>(())
                     }
                     .await;
-                    release_replaced_commands(&mut active, &due, refreshed.is_ok());
+                    release_replaced_commands(&mut active, &due_commands, refreshed.is_ok());
                     if let Err(error) = refreshed {
                         Failure::record(error, "load_subscription_schedule");
                     }
-                    for id in due.into_keys() {
-                        match active.entry(id.clone()) {
+                    due_rows.sort_by(|a, b| schedule_order_key(a).cmp(&schedule_order_key(b)));
+                    for row in due_rows {
+                        if stop.is_cancelled() {
+                            break;
+                        }
+                        match active.entry(row.item_id.clone()) {
                             Entry::Occupied(mut entry) => {
                                 if let Activity::InvalidEnvelope(blocked) = entry.get_mut() {
                                     blocked.record_pending_status(&store).await;
                                 }
                             }
                             Entry::Vacant(entry) => {
-                                entry.insert(Activity::Checking);
-                                let workspace = workspace.clone();
-                                let manager = manager.clone();
-                                let dispatch = manager.dispatch();
-                                pending.spawn(
-                                    async move {
-                                        let result =
-                                            manager.check_subscription(&workspace, &id).await;
-                                        (id, result)
+                                match manager
+                                    .prepare_subscription_check(&workspace, &library, &row.item_id)
+                                    .await
+                                {
+                                    Ok(Some(prepared)) => {
+                                        entry.insert(Activity::Checking);
+                                        let manager = manager.clone();
+                                        let library = library.clone();
+                                        let dispatch = manager.dispatch();
+                                        let id = row.item_id;
+                                        pending.spawn(
+                                            async move {
+                                                let result = manager
+                                                    .execute_subscription_check(&library, prepared)
+                                                    .await;
+                                                (id, result)
+                                            }
+                                            .with_subscriber(dispatch),
+                                        );
                                     }
-                                    .with_subscriber(dispatch),
-                                );
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        Failure::record(error, "check_subscription");
+                                    }
+                                }
                             }
                         }
                     }
@@ -298,7 +434,39 @@ impl Management {
         Ok(())
     }
 
-    async fn reclaim_settled_subscription_stages(&self, command_id: &str) {
+    fn try_acquire_account_slot(
+        &self,
+        account_id: &str,
+        subscription_item_id: &str,
+    ) -> Option<AccountRunGuard> {
+        let mut slots = self
+            .subscription_accounts
+            .lock()
+            .expect("subscription account slots");
+        if let Some(existing) = slots.get_mut(account_id) {
+            if existing.subscription_item_id != subscription_item_id {
+                existing.waiters = true;
+            }
+            return None;
+        }
+        slots.insert(
+            account_id.to_owned(),
+            SubscriptionAccountSlot {
+                subscription_item_id: subscription_item_id.to_owned(),
+                waiters: false,
+            },
+        );
+        Some(AccountRunGuard {
+            account_id: account_id.to_owned(),
+            subscription_item_id: subscription_item_id.to_owned(),
+            slots: self.subscription_accounts.clone(),
+            schedule_changed: self.store.schedule_changed.clone(),
+            wake_on_drop: true,
+            released: false,
+        })
+    }
+
+    pub(super) async fn reclaim_settled_subscription_stages(&self, command_id: &str) {
         match store::job_key(command_id) {
             Ok(key) => {
                 if let Err(error) = self.ingest.reclaim_settled_stages(&key).await
@@ -318,7 +486,7 @@ impl Management {
         item: &trove_core::library::catalog::SubscriptionItem,
         state: &states::Model,
         now: i64,
-    ) -> Result<(bool, Option<String>)> {
+    ) -> Result<(bool, Option<String>, Option<AccountRunGuard>)> {
         let original = match &state.active_command_id {
             Some(command) => runs::Entity::find_by_id(command),
             None => runs::Entity::find(),
@@ -337,12 +505,12 @@ impl Management {
                 .await?;
             if matches!(job, JobRecord::Full(ref j) if j.state == JobState::Cancelled || j.paused_by_user)
             {
-                return Ok((true, None));
+                return Ok((true, None, None));
             }
         }
         let config = &item.subscription.config;
         if !config.enabled && !storage::has_pending_preview(state)? {
-            return Ok((false, None));
+            return Ok((false, None, None));
         }
         let failed_revision = state.paused_credential_revision.ok_or(Error::Schema)?;
         let same_binding = storage::selectors(&run)?.account_id == config.account_ref
@@ -352,21 +520,48 @@ impl Management {
                 let current = self.store.credential_state(account).await?;
                 if !current.present || (same_binding && current.revision <= failed_revision as u64)
                 {
-                    return Ok((false, None));
+                    return Ok((false, None, None));
                 }
             } else if same_binding {
-                return Ok((false, None));
+                return Ok((false, None, None));
             }
         } else if same_binding {
             // The assignee compares its own private revision during Pull claim.
-            return Ok((false, None));
+            return Ok((false, None, None));
         }
         if same_binding && run.dry_request.is_none() {
+            let guard = if config.execution_node_id == self.store.node_id {
+                if let Some(account_id) = config.account_ref.as_deref() {
+                    let Some(mut guard) = self.try_acquire_account_slot(account_id, &item.item_id)
+                    else {
+                        return Ok((false, None, None));
+                    };
+                    if self
+                        .store
+                        .has_active_account_run(&config.execution_node_id, account_id, &item.item_id)
+                        .await?
+                    {
+                        guard.suppress_wake();
+                        return Ok((false, None, None));
+                    }
+                    Some(guard)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let resumed = self
                 .store
                 .resume_credential_run(&run, failed_revision, now)
                 .await?;
-            Ok((resumed, None))
+            if !resumed {
+                if let Some(mut guard) = guard {
+                    guard.suppress_wake();
+                }
+                return Ok((false, None, None));
+            }
+            Ok((true, None, guard))
         } else {
             let left = self
                 .store
@@ -376,23 +571,47 @@ impl Management {
                 && run.dry_request.is_none()
                 && run.execution_node_id == self.store.node_id)
                 .then_some(run.command_id);
-            Ok((left, abandoned))
+            Ok((left, abandoned, None))
         }
     }
 
     #[cfg(test)]
+    pub(crate) fn acquire_account_slot_for_test(
+        &self,
+        account_id: &str,
+        subscription_item_id: &str,
+    ) -> Option<AccountRunGuard> {
+        self.try_acquire_account_slot(account_id, subscription_item_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn account_slot_has_waiters_for_test(&self, account_id: &str) -> bool {
+        self.subscription_accounts
+            .lock()
+            .expect("subscription account slots")
+            .get(account_id)
+            .is_some_and(|slot| slot.waiters)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn check_subscription_for_test(&self, workspace: &str, id: &str) -> Result<()> {
-        let _ = self.check_subscription(workspace, id).await?;
+        let library = self.store.library(workspace)?;
+        if let Some(prepared) = self
+            .prepare_subscription_check(workspace, &library, id)
+            .await?
+        {
+            let _ = self.execute_subscription_check(&library, prepared).await?;
+        }
         Ok(())
     }
 
-    async fn check_subscription(
+    async fn prepare_subscription_check(
         &self,
         workspace: &str,
+        library: &trove_core::library::Library,
         id: &str,
-    ) -> Result<Option<BlockedCommand>> {
-        let library = self.store.library(workspace)?;
-        let (reclaim_abandoned, admitted_result) = {
+    ) -> Result<Option<PreparedCheck>> {
+        let (reclaim_abandoned, prepared_result) = {
             let _gate = self.store.subscription_gate.lock().await;
             if self.stop.is_cancelled() {
                 return Ok(None);
@@ -409,15 +628,18 @@ impl Management {
                 .await?;
             let mut reclaim_abandoned = None;
             let mut left_pause = false;
+            let mut account_guard: Option<AccountRunGuard> = None;
             if state.paused_reason.as_deref() == Some("credentials") {
-                let (resumed, abandoned) = self.check_credential_pause(&item, &state, now).await?;
+                let (resumed, abandoned, guard) =
+                    self.check_credential_pause(&item, &state, now).await?;
                 reclaim_abandoned = abandoned;
+                account_guard = guard;
                 if !resumed {
                     return Ok(None);
                 }
                 left_pause = true;
             }
-            let admitted_result: Result<Option<_>> = async {
+            let prepared_result: Result<Option<PreparedCheck>> = async {
                 let state = if left_pause {
                     states::Entity::find_by_id(id)
                         .one(&self.store.connection)
@@ -431,9 +653,44 @@ impl Management {
                         .one(&self.store.connection)
                         .await?
                         .ok_or(Error::Schema)?;
-                    return Ok(Some((item, run)));
+                    let needs_local_slot = if run.dry_request.is_some() {
+                        true
+                    } else if run.execution_node_id == self.store.node_id
+                        && run.state != "projecting"
+                    {
+                        let key = store::job_key(&run.command_id)?;
+                        let record = self.ingest.jobs().query(&key).await?;
+                        matches!(
+                            &record,
+                            JobRecord::Full(job)
+                                if should_run_local_job(&run, job, &self.store.node_id)
+                        )
+                    } else {
+                        false
+                    };
+                    if needs_local_slot {
+                        if let Some(account_id) = storage::selectors(&run)?.account_id
+                            && account_guard.is_none()
+                        {
+                            let Some(guard) = self.try_acquire_account_slot(&account_id, id) else {
+                                return Ok(None);
+                            };
+                            account_guard = Some(guard);
+                        }
+                    } else if let Some(mut guard) = account_guard.take() {
+                        guard.suppress_wake();
+                    }
+                    return Ok(Some(PreparedCheck {
+                        id: id.to_owned(),
+                        item,
+                        run,
+                        account_guard,
+                    }));
                 }
                 if state.next_check_at_ms.is_none_or(|due| due > now) {
+                    if let Some(mut guard) = account_guard.take() {
+                        guard.suppress_wake();
+                    }
                     return Ok(None);
                 }
                 let Some(plugin) = self
@@ -443,8 +700,34 @@ impl Management {
                     .get(&item.subscription.source_provider)
                     .cloned()
                 else {
+                    if let Some(mut guard) = account_guard.take() {
+                        guard.suppress_wake();
+                    }
                     return Ok(None);
                 };
+                let is_local = item.subscription.config.execution_node_id == self.store.node_id;
+                if let Some(account_id) = item.subscription.config.account_ref.as_deref() {
+                    if is_local && account_guard.is_none() {
+                        let Some(guard) = self.try_acquire_account_slot(account_id, id) else {
+                            return Ok(None);
+                        };
+                        account_guard = Some(guard);
+                    }
+                    if self
+                        .store
+                        .has_active_account_run(
+                            &item.subscription.config.execution_node_id,
+                            account_id,
+                            id,
+                        )
+                        .await?
+                    {
+                        if let Some(mut guard) = account_guard.take() {
+                            guard.suppress_wake();
+                        }
+                        return Ok(None);
+                    }
+                }
                 let target_caps = plugin.metadata.subscription_capabilities(
                     item.subscription.kind,
                     &item.subscription.external_id.value,
@@ -462,20 +745,40 @@ impl Management {
                     .await?;
                 if let Some(run) = run {
                     tracing::info!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,phase=TaskPhase::Queued as i32,"subscription admitted");
-                    Ok(Some((item, run)))
+                    Ok(Some(PreparedCheck {
+                        id: id.to_owned(),
+                        item,
+                        run,
+                        account_guard,
+                    }))
                 } else {
+                    if let Some(mut guard) = account_guard.take() {
+                        guard.suppress_wake();
+                    }
                     Ok(None)
                 }
             }
             .await;
-            (reclaim_abandoned, admitted_result)
+            (reclaim_abandoned, prepared_result)
         };
         if let Some(command_id) = reclaim_abandoned {
             self.reclaim_settled_subscription_stages(&command_id).await;
         }
-        let Some((item, run)) = admitted_result? else {
-            return Ok(None);
-        };
+        prepared_result
+    }
+
+    async fn execute_subscription_check(
+        &self,
+        library: &trove_core::library::Library,
+        prepared: PreparedCheck,
+    ) -> Result<Option<BlockedCommand>> {
+        let PreparedCheck {
+            id,
+            item,
+            run,
+            mut account_guard,
+        } = prepared;
+        let id = id.as_str();
         let key = store::job_key(&run.command_id)?;
         let start = storage::selectors(&run)?;
         let outcome = if let Some(request) = storage::preview_request(&run)? {
@@ -490,7 +793,12 @@ impl Management {
                     error: None,
                     paused_credential_revision: None,
                 },
-                Err(e) if self.stop.is_cancelled() => return Err(e),
+                Err(e) if self.stop.is_cancelled() => {
+                    if let Some(guard) = account_guard.as_mut() {
+                        guard.suppress_wake();
+                    }
+                    return Err(e);
+                }
                 Err(e) => {
                     let code = subscription_error_code(&e);
                     let job = operations::JobLog {
@@ -510,14 +818,12 @@ impl Management {
             let mut publications =
                 Publications::new(&self.store, &self.platform, binding.view.clone());
             if let JobRecord::Full(job) = &record
-                && run.execution_node_id == self.store.node_id
-                && !job.paused_by_user
-                && (matches!(
-                    job.state,
-                    JobState::Pending | JobState::Paused | JobState::Running
-                ) || (job.state == JobState::Failed && run.state == "retrying"))
+                && should_run_local_job(&run, job, &self.store.node_id)
             {
                 if self.stop.is_cancelled() {
+                    if let Some(guard) = account_guard.as_mut() {
+                        guard.suppress_wake();
+                    }
                     return Ok(None);
                 }
                 // A recovered publication does not depend on the provider being available again.
@@ -531,7 +837,7 @@ impl Management {
                         .is_empty()
                 {
                     let _ = publications
-                        .drain(&library, self.ingest.jobs(), &job.request)
+                        .drain(library, self.ingest.jobs(), &job.request)
                         .await;
                 }
                 let previous = self.ingest.jobs().query_with_transfer(&key).await?;
@@ -540,15 +846,30 @@ impl Management {
                     .await
                 {
                     Ok(execution) => execution,
-                    Err(Error::Capacity | Error::NotFound) => return Ok(None),
-                    Err(e) if storage_exhausted(&e) => return Ok(None),
-                    Err(e) => return Err(e),
+                    Err(Error::Capacity | Error::NotFound) => {
+                        if let Some(guard) = account_guard.as_mut() {
+                            guard.suppress_wake();
+                        }
+                        return Ok(None);
+                    }
+                    Err(e) if storage_exhausted(&e) => {
+                        if let Some(guard) = account_guard.as_mut() {
+                            guard.suppress_wake();
+                        }
+                        return Ok(None);
+                    }
+                    Err(e) => {
+                        if let Some(guard) = account_guard.as_mut() {
+                            guard.suppress_wake();
+                        }
+                        return Err(e);
+                    }
                 };
                 let result = publications
                     .observe(
                         execution.progress(),
                         execution.wait(),
-                        &library,
+                        library,
                         self.ingest.jobs(),
                         &job.request,
                     )
@@ -558,11 +879,17 @@ impl Management {
                     failure = Some(subscription_error_code(&e.cause));
                 }
                 if self.stop.is_cancelled() {
+                    if let Some(guard) = account_guard.as_mut() {
+                        guard.suppress_wake();
+                    }
                     return Ok(None);
                 }
                 record = self.ingest.jobs().query(&key).await?;
             }
             let JobRecord::Full(job) = record else {
+                if let Some(guard) = account_guard.as_mut() {
+                    guard.suppress_wake();
+                }
                 return Err(Error::Schema);
             };
             let skipped = job.confirmed_skips;
@@ -572,7 +899,7 @@ impl Management {
                 JobState::Failed => Some(failed_run_code(&job, &run, failure)),
                 JobState::Cancelled => Some(connectrpc::ErrorCode::Canceled),
                 JobState::Completed => None,
-                _ => failure,
+                _ => failure.or_else(|| saved_projection_error(&run)),
             };
             let retry_pending = job.state == JobState::Failed
                 && run.state == "retrying"
@@ -588,11 +915,14 @@ impl Management {
                     .is_empty();
             if has_pending_projections
                 && let Err(projection) = publications
-                    .drain(&library, self.ingest.jobs(), &job.request)
+                    .drain(library, self.ingest.jobs(), &job.request)
                     .await
             {
                 // A remote worker may still publish other files. Its next delivery wakes us.
                 if !settling {
+                    if let Some(guard) = account_guard.as_mut() {
+                        guard.suppress_wake();
+                    }
                     return Ok(None);
                 }
                 let (error, invalid_envelope) = match projection {
@@ -626,6 +956,9 @@ impl Management {
                 return Ok(blocked);
             }
             if !settling {
+                if let Some(guard) = account_guard.as_mut() {
+                    guard.suppress_wake();
+                }
                 return Ok(None);
             }
             let state = match job.state {
@@ -694,10 +1027,30 @@ impl Management {
             .expect("management admission")
             .executions
             .remove(&run.command_id);
+        if let Some(mut guard) = account_guard {
+            guard.suppress_wake();
+            guard.release();
+        }
         tracing::info!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,phase=stage as i32,"subscription finished");
         self.wake_subscription_scheduler();
         Ok(None)
     }
+}
+
+fn should_run_local_job(run: &runs::Model, job: &JobSnapshot, local_node_id: &str) -> bool {
+    run.execution_node_id == local_node_id
+        && run.state != "projecting"
+        && !job.paused_by_user
+        && (matches!(
+            job.state,
+            JobState::Pending | JobState::Paused | JobState::Running
+        ) || (job.state == JobState::Failed && run.state == "retrying"))
+}
+
+fn saved_projection_error(run: &runs::Model) -> Option<connectrpc::ErrorCode> {
+    run.error
+        .filter(|_| run.state == "projecting")
+        .and_then(|code| connectrpc::ErrorCode::from_grpc_code(code as u32))
 }
 
 fn failed_run_code(
@@ -714,10 +1067,7 @@ fn failed_run_code(
         return ErrorCode::Unauthenticated;
     }
     // The worker may be gone when a projection is retried after restart.
-    let saved = run
-        .error
-        .filter(|_| run.state == "projecting")
-        .and_then(|code| ErrorCode::from_grpc_code(code as u32));
+    let saved = saved_projection_error(run);
     observed
         .or(saved)
         .or_else(|| {
@@ -787,5 +1137,174 @@ mod tests {
             active.keys().map(String::as_str).collect::<Vec<_>>(),
             ["same", "worker"]
         );
+    }
+
+    #[test]
+    fn schedule_order_prioritizes_active_then_earliest_due_then_paused() {
+        let mut rows = [
+            DueRow {
+                item_id: "paused-b".into(),
+                active_command_id: Some("cmd-1".into()),
+                next_check_at_ms: None,
+                paused_reason: Some("credentials".into()),
+            },
+            DueRow {
+                item_id: "due-late".into(),
+                active_command_id: None,
+                next_check_at_ms: Some(200),
+                paused_reason: None,
+            },
+            DueRow {
+                item_id: "due-tie-b".into(),
+                active_command_id: None,
+                next_check_at_ms: Some(100),
+                paused_reason: None,
+            },
+            DueRow {
+                item_id: "due-tie-a".into(),
+                active_command_id: None,
+                next_check_at_ms: Some(100),
+                paused_reason: None,
+            },
+            DueRow {
+                item_id: "active-2".into(),
+                active_command_id: Some("cmd-2".into()),
+                next_check_at_ms: Some(300),
+                paused_reason: None,
+            },
+            DueRow {
+                item_id: "active-1".into(),
+                active_command_id: Some("cmd-1".into()),
+                next_check_at_ms: Some(400),
+                paused_reason: None,
+            },
+        ];
+        rows.sort_by(|a, b| schedule_order_key(a).cmp(&schedule_order_key(b)));
+        let ordered: Vec<&str> = rows.iter().map(|r| r.item_id.as_str()).collect();
+        assert_eq!(
+            ordered,
+            [
+                "active-1",
+                "active-2",
+                "due-tie-a",
+                "due-tie-b",
+                "due-late",
+                "paused-b",
+            ]
+        );
+    }
+
+    #[test]
+    fn projecting_runs_never_reenter_local_job_execution_and_restore_saved_error() {
+        let mut run = runs::Model {
+            command_id: "cmd-1".into(),
+            subscription_item_id: "sub-1".into(),
+            execution_node_id: "local-node".into(),
+            window_id: None,
+            dry_request: None,
+            start_selectors: Vec::new(),
+            started_at_ms: 1,
+            finished_at_ms: None,
+            state: "running".into(),
+            discovered: 0,
+            skipped: 0,
+            published: 0,
+            failed: 0,
+            error: Some(connectrpc::ErrorCode::Unavailable.grpc_code() as i32),
+            diagnostic_label: None,
+            previous_checkpoint: Vec::new(),
+            committed_checkpoint: Vec::new(),
+            compact_pending: false,
+        };
+        let job = JobSnapshot {
+            request: weft_ingest::jobs::SubmitJob {
+                key: weft_ingest::JobKey {
+                    namespace: "trove".into(),
+                    command_id: "cmd-1".into(),
+                },
+                publication_scope: "scope".into(),
+                target_node: "local-node".into(),
+                plugin_id: "fixture".into(),
+                artifact: "v1".into(),
+                space: weft_storage::items::ItemSpaceKey {
+                    app_id: "trove".into(),
+                    workspace_id: "ws".into(),
+                },
+                parent_item_id: None,
+                source: "src".into(),
+                expected_root: None,
+                incremental: None,
+                name: "sub".into(),
+                max_file_bytes: 1024,
+            },
+            request_digest: "digest".into(),
+            state: JobState::Paused,
+            paused_by_user: false,
+            attempt: 1,
+            worker_id: None,
+            lease_until_ms: None,
+            revision: 1,
+            root_target: None,
+            candidate_checkpoint: None,
+            confirmed_skips: 0,
+            targets: 0,
+            placements: 0,
+            published_files: 0,
+            published_bytes: 0,
+            failure: None,
+        };
+
+        assert!(should_run_local_job(&run, &job, "local-node"));
+        assert_eq!(saved_projection_error(&run), None);
+
+        run.state = "projecting".into();
+        assert!(
+            !should_run_local_job(&run, &job, "local-node"),
+            "projecting runs must not re-enter local start_file execution"
+        );
+        assert_eq!(
+            saved_projection_error(&run),
+            Some(connectrpc::ErrorCode::Unavailable)
+        );
+    }
+
+    #[tokio::test]
+    async fn account_run_guard_wakes_scheduler_immediately_when_a_waiter_was_deferred() {
+        let slots = Arc::new(Mutex::new(BTreeMap::new()));
+        let schedule_changed = Arc::new(tokio::sync::Notify::new());
+        let notified = schedule_changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let guard = {
+            let mut map = slots.lock().unwrap();
+            map.insert(
+                "acct-1".into(),
+                SubscriptionAccountSlot {
+                    subscription_item_id: "sub-1".into(),
+                    waiters: false,
+                },
+            );
+            AccountRunGuard {
+                account_id: "acct-1".into(),
+                subscription_item_id: "sub-1".into(),
+                slots: slots.clone(),
+                schedule_changed: schedule_changed.clone(),
+                wake_on_drop: true,
+                released: false,
+            }
+        };
+
+        // Simulate a deferred peer hitting the occupied slot.
+        {
+            let mut map = slots.lock().unwrap();
+            map.get_mut("acct-1").unwrap().waiters = true;
+        }
+        drop(guard);
+
+        assert!(slots.lock().unwrap().is_empty());
+        tokio::time::timeout(Duration::from_millis(50), notified)
+            .await
+            .expect("dropping guard with waiters must notify schedule_changed immediately");
     }
 }

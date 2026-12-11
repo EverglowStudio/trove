@@ -457,21 +457,77 @@ impl Management {
         &self,
         r: SetSubscriptionEnabledRequest,
     ) -> Result<SubscriptionEntry> {
+        use crate::store::subscriptions::SubscriptionEnabledCommandState;
+
         store::uuid(&r.command_id)?;
+        if r.clear_credential_pause && !r.enabled {
+            return Err(Error::Invalid(
+                "clear_credential_pause requires enabled = true",
+            ));
+        }
         let key = r
             .key
             .into_option()
             .ok_or(Error::Invalid("subscription key required"))?;
         validate_key(&key)?;
         let library = self.store.library(&key.workspace_id)?;
-        let _gate = self.store.subscription_gate.lock().await;
-        let item = library
-            .catalog()
-            .set_subscription_enabled(r.command_id, key.item_id, r.enabled)
-            .await
-            .map_err(catalog_error)?;
-        let entry = self.subscription_receipt(&library, item).await?;
-        self.wake_subscription_scheduler();
+        let (entry, reclaim_abandoned, should_wake) = {
+            let _gate = self.store.subscription_gate.lock().await;
+            let cmd_state = self
+                .store
+                .prepare_subscription_enabled_command(
+                    &r.command_id,
+                    &key,
+                    r.enabled,
+                    r.clear_credential_pause,
+                )
+                .await?;
+            let item = match library
+                .catalog()
+                .set_subscription_enabled(r.command_id.clone(), key.item_id.clone(), r.enabled)
+                .await
+            {
+                Ok(item) => item,
+                Err(error) => {
+                    if matches!(cmd_state, SubscriptionEnabledCommandState::Pending) {
+                        let _ = self
+                            .store
+                            .abort_subscription_enabled_command(&r.command_id)
+                            .await;
+                    }
+                    return Err(catalog_error(error));
+                }
+            };
+            let (reclaim_abandoned, should_wake) = match cmd_state {
+                SubscriptionEnabledCommandState::AlreadyApplied => (None, false),
+                SubscriptionEnabledCommandState::Pending => {
+                    let reclaim = if r.clear_credential_pause {
+                        self.store
+                            .clear_credential_pause(&r.command_id, &key, self.store.now_ms())
+                            .await?
+                    } else {
+                        self.store
+                            .complete_subscription_enabled_command(&r.command_id, &key, r.enabled)
+                            .await?;
+                        None
+                    };
+                    (reclaim, true)
+                }
+            };
+            let entry = self.subscription_receipt(&library, item).await?;
+            (entry, reclaim_abandoned, should_wake)
+        };
+        if let Some(command_id) = reclaim_abandoned {
+            self.reclaim_settled_subscription_stages(&command_id).await;
+            self.admission
+                .lock()
+                .expect("management admission")
+                .executions
+                .remove(&command_id);
+        }
+        if should_wake {
+            self.wake_subscription_scheduler();
+        }
         Ok(entry)
     }
 

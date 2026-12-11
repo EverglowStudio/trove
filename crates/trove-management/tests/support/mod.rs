@@ -228,6 +228,31 @@ impl Plugin for Fixture {
             return partial::discover(&call, &request);
         }
         assert_eq!(route.endpoint, weft_route::RouteEndpoint::Direct);
+        if let Some(tag) = request.target.strip_prefix("subscription-gated:") {
+            if !request.describe_only {
+                tagged_gate(&call, tag).await?;
+            }
+            let root = Target {
+                id: request.target.clone(),
+                display_name: format!("gated {tag}"),
+                directory: true,
+                version: "1".into(),
+                ..Default::default()
+            };
+            let head = if request.describe_only {
+                Vec::new()
+            } else {
+                b"gated-head".to_vec()
+            };
+            return Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 1,
+                r#final: true,
+                entry: Some(root).into(),
+                candidate_checkpoint: head,
+                ..Default::default()
+            })])));
+        }
         if request.target == "subscription-auth" {
             if context["credentials"]["status"] == "expired-gated" {
                 progress_gate(&call, b'a').await?;
@@ -406,6 +431,34 @@ async fn progress_gate(call: &Call, marker: u8) -> Result<(), ConnectError> {
             Ok(_) if release == *b"!" => Err(ConnectError::unavailable("fixture upstream unavailable")),
             Ok(_) if release == *b"?" => Err(ConnectError::not_found("fixture file unavailable")),
             Ok(_) if release == *b"x" => Err(weft_plugin_sdk::target_permission_denied("post access revoked")),
+            Ok(_) => Ok(()),
+            Err(_) => Err(ConnectError::internal("fixture event read")),
+        },
+    }
+}
+
+async fn tagged_gate(call: &Call, tag: &str) -> Result<(), ConnectError> {
+    use tokio::io::AsyncReadExt;
+    let mut event =
+        tokio::net::UnixStream::connect(std::env::var_os("TROVE_FIXTURE_EVENTS").unwrap())
+            .await
+            .map_err(|_| ConnectError::internal("fixture event connect"))?;
+    let bytes = tag.as_bytes();
+    assert!(bytes.len() <= u8::MAX as usize);
+    event
+        .write_all(&[b'g', bytes.len() as u8])
+        .await
+        .map_err(|_| ConnectError::internal("fixture event write"))?;
+    event
+        .write_all(bytes)
+        .await
+        .map_err(|_| ConnectError::internal("fixture event write"))?;
+    let mut release = [0];
+    tokio::select! {
+        _ = call.cancelled.cancelled() => Err(ConnectError::canceled("fixture cancelled")),
+        result = event.read_exact(&mut release) => match result {
+            Ok(_) if release == *b"u" => Err(ConnectError::unauthenticated("fixture credential rejected")),
+            Ok(_) if release == *b"!" => Err(ConnectError::unavailable("fixture upstream unavailable")),
             Ok(_) => Ok(()),
             Err(_) => Err(ConnectError::internal("fixture event read")),
         },

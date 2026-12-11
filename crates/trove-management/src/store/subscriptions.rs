@@ -1368,6 +1368,46 @@ impl ManagementStore {
         Ok(Some(row))
     }
 
+    /// Returns true if another subscription already has an active, non-paused,
+    /// non-projecting occurrence on the same execution node and account.
+    pub(crate) async fn has_active_account_run(
+        &self,
+        execution_node_id: &str,
+        account_id: &str,
+        exclude_subscription_id: &str,
+    ) -> Result<bool> {
+        let active_commands: Vec<String> = states::Entity::find()
+            .select_only()
+            .column(states::Column::ActiveCommandId)
+            .filter(states::Column::ActiveCommandId.is_not_null())
+            .filter(states::Column::PausedReason.is_null())
+            .filter(states::Column::SubscriptionItemId.ne(exclude_subscription_id))
+            .into_tuple::<Option<String>>()
+            .all(&self.connection)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
+        if active_commands.is_empty() {
+            return Ok(false);
+        }
+        for chunk in active_commands.chunks(128) {
+            let active_runs = runs::Entity::find()
+                .filter(runs::Column::CommandId.is_in(chunk.iter().cloned()))
+                .filter(runs::Column::ExecutionNodeId.eq(execution_node_id))
+                .filter(runs::Column::FinishedAtMs.is_null())
+                .filter(runs::Column::State.ne("projecting"))
+                .all(&self.connection)
+                .await?;
+            for run in active_runs {
+                if selectors(&run)?.account_id.as_deref() == Some(account_id) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) async fn resume_credential_run(
         &self,
         run: &runs::Model,
@@ -1430,6 +1470,189 @@ impl ManagementStore {
         }
         .await;
         finish(tx, result).await
+    }
+}
+
+pub(crate) enum SubscriptionEnabledCommandState {
+    Pending,
+    AlreadyApplied,
+}
+
+impl ManagementStore {
+    /// Persist or validate the per-`command_id` intent for `SetSubscriptionEnabled`.
+    /// Rejects conflicting intent (including changing `clear_credential_pause`) with `Error::Conflict`.
+    pub(crate) async fn prepare_subscription_enabled_command(
+        &self,
+        command_id: &str,
+        key: &SubscriptionKey,
+        enabled: bool,
+        clear_credential_pause: bool,
+    ) -> Result<SubscriptionEnabledCommandState> {
+        uuid(command_id)?;
+        validate_key(key)?;
+        if clear_credential_pause && !enabled {
+            return Err(Error::Invalid(
+                "clear_credential_pause requires enabled = true",
+            ));
+        }
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            if let Some(existing) = records::read_subscription_enabled_cmd_in(&tx, command_id).await?
+            {
+                if !existing.matches_intent(
+                    &key.workspace_id,
+                    &key.item_id,
+                    enabled,
+                    clear_credential_pause,
+                ) {
+                    return Err(Error::Conflict);
+                }
+                return Ok(if existing.applied {
+                    SubscriptionEnabledCommandState::AlreadyApplied
+                } else {
+                    SubscriptionEnabledCommandState::Pending
+                });
+            }
+            let receipt = records::SubscriptionEnabledCommandReceipt::new(
+                command_id.to_owned(),
+                key.workspace_id.clone(),
+                key.item_id.clone(),
+                enabled,
+                clear_credential_pause,
+                false,
+            );
+            records::upsert_subscription_enabled_cmd_in(&tx, &receipt).await?;
+            Ok(SubscriptionEnabledCommandState::Pending)
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    /// Remove an unapplied pending `SetSubscriptionEnabled` receipt when the catalog write fails.
+    pub(crate) async fn abort_subscription_enabled_command(&self, command_id: &str) -> Result<()> {
+        uuid(command_id)?;
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            if let Some(existing) = records::read_subscription_enabled_cmd_in(&tx, command_id).await?
+                && !existing.applied
+            {
+                records::delete_subscription_enabled_cmd_in(&tx, command_id).await?;
+            }
+            Ok(())
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    /// Mark a non-clearing `SetSubscriptionEnabled` receipt applied after catalog commit.
+    pub(crate) async fn complete_subscription_enabled_command(
+        &self,
+        command_id: &str,
+        key: &SubscriptionKey,
+        enabled: bool,
+    ) -> Result<()> {
+        uuid(command_id)?;
+        validate_key(key)?;
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let Some(mut receipt) =
+                records::read_subscription_enabled_cmd_in(&tx, command_id).await?
+            else {
+                return Err(Error::Conflict);
+            };
+            if !receipt.matches_intent(&key.workspace_id, &key.item_id, enabled, false) {
+                return Err(Error::Conflict);
+            }
+            if !receipt.applied {
+                receipt.applied = true;
+                records::upsert_subscription_enabled_cmd_in(&tx, &receipt).await?;
+            }
+            Ok(())
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    /// Explicitly clear a credential pause once for `command_id` (for example after unlocking
+    /// an account without rotating credentials) by marking the receipt applied unconditionally
+    /// in the same SQL transaction, settling any abandoned failed run, and re-scheduling the
+    /// subscription for a fresh occurrence. Returns the abandoned local command ID when its
+    /// local stages should be reclaimed outside the lock.
+    pub(crate) async fn clear_credential_pause(
+        &self,
+        command_id: &str,
+        key: &SubscriptionKey,
+        now: i64,
+    ) -> Result<Option<String>> {
+        uuid(command_id)?;
+        validate_key(key)?;
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let Some(mut receipt) =
+                records::read_subscription_enabled_cmd_in(&tx, command_id).await?
+            else {
+                return Err(Error::Conflict);
+            };
+            if !receipt.matches_intent(&key.workspace_id, &key.item_id, true, true) {
+                return Err(Error::Conflict);
+            }
+            if receipt.applied {
+                return Ok((false, None));
+            }
+            receipt.applied = true;
+            records::upsert_subscription_enabled_cmd_in(&tx, &receipt).await?;
+            let Some(row) = states::Entity::find_by_id(&key.item_id)
+                .filter(states::Column::WorkspaceId.eq(&key.workspace_id))
+                .one(&tx)
+                .await?
+            else {
+                return Ok((false, None));
+            };
+            if row.paused_reason.as_deref() != Some("credentials") {
+                return Ok((false, None));
+            }
+            let active_command_id = row.active_command_id.clone();
+            let mut runtime = row.into_active_model();
+            runtime.paused_reason = Set(None);
+            runtime.paused_credential_revision = Set(None);
+            runtime.active_command_id = Set(None);
+            runtime.next_check_at_ms = Set(Some(now));
+            runtime.update(&tx).await?;
+            let mut reclaim = None;
+            if let Some(abandoned_id) = active_command_id {
+                let run = runs::Entity::find_by_id(&abandoned_id)
+                    .filter(runs::Column::SubscriptionItemId.eq(&key.item_id))
+                    .one(&tx)
+                    .await?
+                    .ok_or(Error::Schema)?;
+                let is_local_live =
+                    run.dry_request.is_none() && run.execution_node_id == self.node_id;
+                let needs_settle = run.dry_request.is_none();
+                if run.finished_at_ms.is_none() {
+                    let mut history = run.into_active_model();
+                    history.finished_at_ms = Set(Some(now));
+                    history.update(&tx).await?;
+                }
+                if needs_settle {
+                    settle_run_details(&tx, &abandoned_id).await?;
+                }
+                if is_local_live {
+                    reclaim = Some(abandoned_id);
+                }
+            }
+            Ok((true, reclaim))
+        }
+        .await;
+        let (cleared, reclaim) = finish(tx, result).await?;
+        if cleared {
+            self.inventory_wake.notify_waiters();
+            self.inventory_wake.notify_one();
+        }
+        Ok(reclaim)
     }
 
     pub(crate) async fn finish_subscription(

@@ -3290,6 +3290,46 @@ async fn run_failure_and_override_for_effect(effect: p::CancellationEffect, cloc
     )
     .await;
 
+    // Dedicated accounts for the two intentionally blocked timeout pulls so per-account
+    // subscription serialization does not block each other or the non-blocked targets on `acc`.
+    let acc_tdef = host
+        .create_account(PROVIDER, "remote-tdef", "TimeoutDef")
+        .await;
+    host.save_credential(acc_tdef, 0, "sid=tdef").await;
+    host.set_rule(
+        acc_tdef,
+        COLLECTION_MEMBERSHIPS,
+        0,
+        ReconciliationMode::Conservative,
+        Some(AutoCancelPolicy {
+            enabled: true,
+            route: direct_route(),
+            reason_id: Some("reason-a".into()),
+            anti_renewal_priority: false,
+        }),
+        None,
+    )
+    .await;
+
+    let acc_tprio = host
+        .create_account(PROVIDER, "remote-tprio", "TimeoutPrio")
+        .await;
+    host.save_credential(acc_tprio, 0, "sid=tprio").await;
+    host.set_rule(
+        acc_tprio,
+        COLLECTION_MEMBERSHIPS,
+        0,
+        ReconciliationMode::Conservative,
+        Some(AutoCancelPolicy {
+            enabled: true,
+            route: direct_route(),
+            reason_id: Some("reason-a".into()),
+            anti_renewal_priority: false,
+        }),
+        None,
+    )
+    .await;
+
     let reasons = vec![
         reason("reason-a", "Reason A"),
         reason("reason-b", "Reason B"),
@@ -3306,6 +3346,8 @@ async fn run_failure_and_override_for_effect(effect: p::CancellationEffect, cloc
             ("sid=c1", "remote-cred"),
             ("sid=c2", "remote-cred"),
             ("sid=swap", "remote-swap"),
+            ("sid=tdef", "remote-tdef"),
+            ("sid=tprio", "remote-tprio"),
         ] {
             s.whoami_by_cookie.insert(
                 cookie.into(),
@@ -3321,8 +3363,6 @@ async fn run_failure_and_override_for_effect(effect: p::CancellationEffect, cloc
         for (target, plan) in [
             ("creator/fail", "p-fail"),
             ("creator/ratelimit", "p-rl"),
-            ("creator/timeout-def", "p-tdef"),
-            ("creator/timeout-prio", "p-tprio"),
             ("creator/terms-change", "p-terms"),
             ("creator/renew-off", "p-roff"),
             ("creator/rollover", "p-roll"),
@@ -3337,6 +3377,25 @@ async fn run_failure_and_override_for_effect(effect: p::CancellationEffect, cloc
             rows_f.push(p::InventoryObservation::Membership { membership: m });
         }
         s.set_page("remote-f", COLLECTION_MEMBERSHIPS, rows_f, true);
+
+        for (remote, target, plan) in [
+            ("remote-tdef", "creator/timeout-def", "p-tdef"),
+            ("remote-tprio", "creator/timeout-prio", "p-tprio"),
+        ] {
+            let m = active_membership(target, plan, "Monthly $10", Some(cycle1), None, false);
+            s.set_review(
+                remote,
+                target,
+                plan,
+                Some(make_terms(m.clone(), effect, reasons.clone(), "$10")),
+            );
+            s.set_page(
+                remote,
+                COLLECTION_MEMBERSHIPS,
+                vec![p::InventoryObservation::Membership { membership: m }],
+                true,
+            );
+        }
 
         let m_cred = active_membership(
             "creator/cred",
@@ -3431,16 +3490,24 @@ async fn run_failure_and_override_for_effect(effect: p::CancellationEffect, cloc
         .await;
     host.refresh_and_apply(acc_swap, COLLECTION_MEMBERSHIPS)
         .await;
+    host.refresh_and_apply(acc_tdef, COLLECTION_MEMBERSHIPS)
+        .await;
+    host.refresh_and_apply(acc_tprio, COLLECTION_MEMBERSHIPS)
+        .await;
     host.defer_periodic_checks(acc, COLLECTION_MEMBERSHIPS, cycle2 + 86_400_000)
         .await;
     host.defer_periodic_checks(acc_cred, COLLECTION_MEMBERSHIPS, cycle2 + 86_400_000)
         .await;
     host.defer_periodic_checks(acc_swap, COLLECTION_MEMBERSHIPS, cycle2 + 86_400_000)
         .await;
+    host.defer_periodic_checks(acc_tdef, COLLECTION_MEMBERSHIPS, cycle2 + 86_400_000)
+        .await;
+    host.defer_periodic_checks(acc_tprio, COLLECTION_MEMBERSHIPS, cycle2 + 86_400_000)
+        .await;
     host.management.start_scheduler(SPACE);
 
     // Rule-created reservations MUST default to `anti_renewal_priority == false`.
-    for account in [acc, acc_cred, acc_swap] {
+    for account in [acc, acc_cred, acc_swap, acc_tdef, acc_tprio] {
         for r in host.list_auto_cancels(account).await {
             assert!(
                 !r.anti_renewal_priority,
@@ -3453,7 +3520,7 @@ async fn run_failure_and_override_for_effect(effect: p::CancellationEffect, cloc
     // `creator/terms-change`, `acc_cred`, and `acc_swap` (to verify priority overrides timeout
     // ONLY, NEVER credential/identity/terms checks!).
     for (account, target, plan) in [
-        (acc, "creator/timeout-prio", "p-tprio"),
+        (acc_tprio, "creator/timeout-prio", "p-tprio"),
         (acc, "creator/terms-change", "p-terms"),
         (acc_cred, "creator/cred", "p-cred"),
         (acc_swap, "creator/swap", "p-swap"),
@@ -3589,11 +3656,13 @@ async fn run_failure_and_override_for_effect(effect: p::CancellationEffect, cloc
     assert_eq!(r_swap.alert.as_deref(), Some("remote_account_swapped"));
     assert_eq!(state.lock().await.cancel_calls.len(), 0);
 
-    // Run tick 1 on acc -> launches pulls for fail, ratelimit, timeout-def, timeout-prio, terms-change.
-    host.management
-        .run_auto_cancel_tick(Some(acc))
-        .await
-        .unwrap();
+    // Run tick 1 on acc, acc_tdef, acc_tprio -> launches pulls for fail, ratelimit, timeout-def, timeout-prio, terms-change.
+    for account in [acc, acc_tdef, acc_tprio] {
+        host.management
+            .run_auto_cancel_tick(Some(account))
+            .await
+            .unwrap();
+    }
     blocked_entered_def.notified().await;
     blocked_entered_prio.notified().await;
 
@@ -3683,14 +3752,16 @@ async fn run_failure_and_override_for_effect(effect: p::CancellationEffect, cloc
     clock
         .advance_to(cycle1 - AUTO_CANCEL_TIMEOUT_MARGIN_MS)
         .await;
-    host.management
-        .run_auto_cancel_tick(Some(acc))
-        .await
-        .unwrap();
+    for account in [acc_tdef, acc_tprio] {
+        host.management
+            .run_auto_cancel_tick(Some(account))
+            .await
+            .unwrap();
+    }
 
-    let list_timeout = host.list_auto_cancels(acc).await;
+    let list_tdef = host.list_auto_cancels(acc_tdef).await;
     // Default (`anti_renewal_priority == false`): MUST stop & alert, 0 external cancels!
-    let t_def = list_timeout
+    let t_def = list_tdef
         .iter()
         .find(|r| r.target_key == "creator/timeout-def")
         .unwrap();
@@ -3699,7 +3770,8 @@ async fn run_failure_and_override_for_effect(effect: p::CancellationEffect, cloc
 
     // Explicit `anti_renewal_priority == true`: overrides timeout ONLY, records incomplete_items,
     // sends exactly 1 cancel, and verifies!
-    let t_prio = list_timeout
+    let list_tprio = host.list_auto_cancels(acc_tprio).await;
+    let t_prio = list_tprio
         .iter()
         .find(|r| r.target_key == "creator/timeout-prio")
         .unwrap();
@@ -4643,6 +4715,46 @@ async fn w3a_p1_checkpoint_proof_retention_and_finished_cutoff() {
     )
     .await;
 
+    // Dedicated accounts for the two intentionally blocked late-finish pulls so per-account
+    // subscription serialization does not block each other or the non-blocked targets on `acc`.
+    let acc_lfd = host
+        .create_account(PROVIDER, "remote-p1cp-lfd", "P1CP-LFD")
+        .await;
+    host.save_credential(acc_lfd, 0, "sid=p1cp-lfd").await;
+    host.set_rule(
+        acc_lfd,
+        COLLECTION_MEMBERSHIPS,
+        0,
+        ReconciliationMode::Conservative,
+        Some(AutoCancelPolicy {
+            enabled: true,
+            route: direct_route(),
+            reason_id: None,
+            anti_renewal_priority: false,
+        }),
+        None,
+    )
+    .await;
+
+    let acc_lfp = host
+        .create_account(PROVIDER, "remote-p1cp-lfp", "P1CP-LFP")
+        .await;
+    host.save_credential(acc_lfp, 0, "sid=p1cp-lfp").await;
+    host.set_rule(
+        acc_lfp,
+        COLLECTION_MEMBERSHIPS,
+        0,
+        ReconciliationMode::Conservative,
+        Some(AutoCancelPolicy {
+            enabled: true,
+            route: direct_route(),
+            reason_id: None,
+            anti_renewal_priority: false,
+        }),
+        None,
+    )
+    .await;
+
     let late_def_entered = Arc::new(Notify::new());
     let late_def_release = Arc::new(Notify::new());
     let late_prio_entered = Arc::new(Notify::new());
@@ -4650,20 +4762,24 @@ async fn w3a_p1_checkpoint_proof_retention_and_finished_cutoff() {
 
     {
         let mut s = state.lock().await;
-        s.whoami_by_cookie.insert(
-            "sid=p1cp".into(),
-            p::AccountIdentity {
-                remote_account: typed_ref("account", "remote-p1cp"),
-                display_name: None,
-                handle: None,
-            },
-        );
+        for (cookie, remote) in [
+            ("sid=p1cp", "remote-p1cp"),
+            ("sid=p1cp-lfd", "remote-p1cp-lfd"),
+            ("sid=p1cp-lfp", "remote-p1cp-lfp"),
+        ] {
+            s.whoami_by_cookie.insert(
+                cookie.into(),
+                p::AccountIdentity {
+                    remote_account: typed_ref("account", remote),
+                    display_name: None,
+                    handle: None,
+                },
+            );
+        }
         let mut rows = Vec::new();
         for (target, plan) in [
             ("creator/cp-absent", "p-cpa"),
             ("creator/cp-unchanged", "p-cpu"),
-            ("creator/late-fin-def", "p-lfd"),
-            ("creator/late-fin-prio", "p-lfp"),
             ("creator/lock-rev-edit", "p-lre"),
             ("creator/lock-deadline", "p-ldl"),
             ("creator/retained-proof", "p-ret"),
@@ -4683,6 +4799,30 @@ async fn w3a_p1_checkpoint_proof_retention_and_finished_cutoff() {
             rows.push(p::InventoryObservation::Membership { membership: m });
         }
         s.set_page("remote-p1cp", COLLECTION_MEMBERSHIPS, rows, true);
+
+        for (remote, target, plan) in [
+            ("remote-p1cp-lfd", "creator/late-fin-def", "p-lfd"),
+            ("remote-p1cp-lfp", "creator/late-fin-prio", "p-lfp"),
+        ] {
+            let m = active_membership(target, plan, "Monthly", Some(cycle), None, false);
+            s.set_review(
+                remote,
+                target,
+                plan,
+                Some(make_terms(
+                    m.clone(),
+                    p::CancellationEffect::KeepAccessUntilExpiry,
+                    vec![],
+                    "$10",
+                )),
+            );
+            s.set_page(
+                remote,
+                COLLECTION_MEMBERSHIPS,
+                vec![p::InventoryObservation::Membership { membership: m }],
+                true,
+            );
+        }
 
         // Item 5a: absent checkpoint (`vec![]`) on T-2h run even though stale checkpoint exists!
         s.push_discover(
@@ -4747,13 +4887,16 @@ async fn w3a_p1_checkpoint_proof_retention_and_finished_cutoff() {
         );
     }
 
-    host.refresh_and_apply(acc, COLLECTION_MEMBERSHIPS).await;
-    host.defer_periodic_checks(acc, COLLECTION_MEMBERSHIPS, cycle + 86_400_000)
-        .await;
+    for account in [acc, acc_lfd, acc_lfp] {
+        host.refresh_and_apply(account, COLLECTION_MEMBERSHIPS)
+            .await;
+        host.defer_periodic_checks(account, COLLECTION_MEMBERSHIPS, cycle + 86_400_000)
+            .await;
+    }
 
     // Opt `creator/late-fin-prio` into per-contract `anti_renewal_priority = true`.
     host.inventory(Action::ConfigureAutoCancel {
-        account_id: acc,
+        account_id: acc_lfp,
         workspace_id: SPACE.into(),
         provider_id: PROVIDER.into(),
         target_key: "creator/late-fin-prio".into(),
@@ -4766,16 +4909,20 @@ async fn w3a_p1_checkpoint_proof_retention_and_finished_cutoff() {
     .await
     .unwrap();
 
-    let Reply::Associations(assocs) = host
-        .inventory(Action::ListAssociations {
-            account_id: acc,
-            collection: COLLECTION_MEMBERSHIPS.into(),
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("expected associations");
-    };
+    let mut assocs = Vec::new();
+    for account in [acc, acc_lfd, acc_lfp] {
+        let Reply::Associations(page) = host
+            .inventory(Action::ListAssociations {
+                account_id: account,
+                collection: COLLECTION_MEMBERSHIPS.into(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected associations");
+        };
+        assocs.extend(page);
+    }
     let item_for = |target: &str| {
         assocs
             .iter()
@@ -4812,14 +4959,18 @@ async fn w3a_p1_checkpoint_proof_retention_and_finished_cutoff() {
     clock.advance_to(cycle - AUTO_CANCEL_LEAD_MS).await;
 
     // Tick 1: trigger T-2h pulls for all 7 targets.
-    host.management
-        .run_auto_cancel_tick(Some(acc))
-        .await
-        .unwrap();
+    for account in [acc, acc_lfd, acc_lfp] {
+        host.management
+            .run_auto_cancel_tick(Some(account))
+            .await
+            .unwrap();
+    }
     late_def_entered.notified().await;
     late_prio_entered.notified().await;
 
     let list_t1 = host.list_auto_cancels(acc).await;
+    let list_t1_lfd = host.list_auto_cancels(acc_lfd).await;
+    let list_t1_lfp = host.list_auto_cancels(acc_lfp).await;
     for target in [
         "creator/cp-absent",
         "creator/cp-unchanged",
@@ -5043,8 +5194,11 @@ async fn w3a_p1_checkpoint_proof_retention_and_finished_cutoff() {
     clock.advance_to(cycle - 14 * 60 * 1000).await;
     late_def_release.notify_waiters();
     late_prio_release.notify_waiters();
-    for target in ["creator/late-fin-def", "creator/late-fin-prio"] {
-        let r = list_t1.iter().find(|r| r.target_key == target).unwrap();
+    for (target, list) in [
+        ("creator/late-fin-def", &list_t1_lfd),
+        ("creator/late-fin-prio", &list_t1_lfp),
+    ] {
+        let r = list.iter().find(|r| r.target_key == target).unwrap();
         let cmd = r.pull_command_ids.last().unwrap().clone();
         let finished = host.wait_for_run_finished(&item_for(target), &cmd).await;
         assert_eq!(finished.state, "completed");
@@ -5053,19 +5207,22 @@ async fn w3a_p1_checkpoint_proof_retention_and_finished_cutoff() {
 
     // Tick 3: `late-fin-def` MUST alert `"timeout_before_settlement"` (0 cancels!),
     // while `late-fin-prio` records `"settled_after_timeout_cutoff"` and cancels once!
-    host.management
-        .run_auto_cancel_tick(Some(acc))
-        .await
-        .unwrap();
-    let list_t3 = host.list_auto_cancels(acc).await;
-    let r_lfd = list_t3
+    for account in [acc_lfd, acc_lfp] {
+        host.management
+            .run_auto_cancel_tick(Some(account))
+            .await
+            .unwrap();
+    }
+    let list_t3_lfd = host.list_auto_cancels(acc_lfd).await;
+    let r_lfd = list_t3_lfd
         .iter()
         .find(|r| r.target_key == "creator/late-fin-def")
         .unwrap();
     assert_eq!(r_lfd.state, AutoCancelState::Alerted);
     assert_eq!(r_lfd.alert.as_deref(), Some("timeout_before_settlement"));
 
-    let r_lfp = list_t3
+    let list_t3_lfp = host.list_auto_cancels(acc_lfp).await;
+    let r_lfp = list_t3_lfp
         .iter()
         .find(|r| r.target_key == "creator/late-fin-prio")
         .unwrap();

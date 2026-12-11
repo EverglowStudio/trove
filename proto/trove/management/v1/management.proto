@@ -25,7 +25,7 @@ message Source {
 message SubscriptionKey { string workspace_id = 1; string item_id = 2; }
 message EnsureSubscriptionRequest { string command_id = 1; string workspace_id = 2; bytes draft_json = 3; }
 message UpdateSubscriptionRequest { string command_id = 1; SubscriptionKey key = 2; bytes config_json = 3; uint64 expected_revision = 4; }
-message SetSubscriptionEnabledRequest { string command_id = 1; SubscriptionKey key = 2; bool enabled = 3; }
+message SetSubscriptionEnabledRequest { string command_id = 1; SubscriptionKey key = 2; bool enabled = 3; bool clear_credential_pause = 4; }
 // ItemService scopes edge reads by relation. Discover live outgoing names for a bounded page of sources.
 message CatalogRelationsRequest { string workspace = 1; string after = 2; repeated string source_item_ids = 3; }
 message CatalogRelations { repeated string names = 1; string next = 2; }

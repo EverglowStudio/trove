@@ -577,6 +577,10 @@ async fn scheduler_can_only_reassign_in_its_configured_workspace() {
 }
 
 async fn fixture_account(h: &Harness, status: &str) -> (String, u64) {
+    fixture_account_named(h, "account", status).await
+}
+
+async fn fixture_account_named(h: &Harness, remote_id: &str, status: &str) -> (String, u64) {
     let account = id();
     h.management
         .store
@@ -587,8 +591,8 @@ async fn fixture_account(h: &Harness, status: &str) -> (String, u64) {
                     Account {
                         id: account.clone(),
                         provider: "management-fixture".into(),
-                        remote_id: "account".into(),
-                        label: "Account".into(),
+                        remote_id: remote_id.into(),
+                        label: format!("Account {remote_id}"),
                         enabled: true,
                         ..Default::default()
                     }
@@ -976,4 +980,557 @@ async fn late_auth_failure_retries_the_command_with_the_new_credential() {
     assert!(done.runtime.active_command_id.is_none() && done.runtime.paused_reason.is_none());
     drop(client);
     assert!(h.finish().await.is_some());
+}
+
+async fn gated_subscription(
+    h: &Harness,
+    client: &rpc::UnixClient,
+    tag: &str,
+    account: Option<&str>,
+    enabled: bool,
+) -> SubscriptionKey {
+    let mut draft = draft(&h.platform.identity().await.unwrap());
+    draft.external_id.namespace = format!("gated-{tag}");
+    draft.external_id.value = format!("subscription-gated:{tag}");
+    draft.config.account_ref = account.map(str::to_owned);
+    draft.config.interval_secs = 3600;
+    draft.config.enabled = enabled;
+    client
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned()
+        .key
+        .into_option()
+        .unwrap()
+}
+
+async fn accept_tagged_gate(h: &Harness) -> (String, tokio::net::UnixStream) {
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(15), h.events.accept())
+        .await
+        .expect("timed out waiting for tagged provider gate")
+        .unwrap();
+    assert_eq!(stream.read_u8().await.unwrap(), b'g');
+    let len = stream.read_u8().await.unwrap() as usize;
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf).await.unwrap();
+    (String::from_utf8(buf).unwrap(), stream)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scheduler_serializes_same_account_while_running_other_accounts_and_anonymous_concurrently()
+{
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let (acct_a, _) = fixture_account_named(&h, "serial-a", "ready").await;
+    let (acct_b, _) = fixture_account_named(&h, "serial-b", "ready").await;
+
+    let sub_a1 = gated_subscription(&h, &client, "a1", Some(&acct_a), true).await;
+    let sub_a2 = gated_subscription(&h, &client, "a2", Some(&acct_a), true).await;
+    let sub_b1 = gated_subscription(&h, &client, "b1", Some(&acct_b), true).await;
+    let sub_anon = gated_subscription(&h, &client, "anon", None, true).await;
+
+    h.management.start_scheduler(SPACE);
+
+    // Three gates MUST open concurrently: one for acct_a, one for acct_b, and one anonymous.
+    let mut open = std::collections::BTreeMap::new();
+    for _ in 0..3 {
+        let (tag, stream) = accept_tagged_gate(&h).await;
+        assert!(
+            open.insert(tag.clone(), stream).is_none(),
+            "duplicate gate for {tag}"
+        );
+    }
+    assert!(open.contains_key("b1"), "acct_b must run concurrently");
+    assert!(open.contains_key("anon"), "anonymous must run concurrently");
+    let first_a = if open.contains_key("a1") {
+        assert!(
+            !open.contains_key("a2"),
+            "same-account subscriptions must never execute concurrently"
+        );
+        "a1"
+    } else {
+        assert!(open.contains_key("a2"));
+        "a2"
+    };
+    let (first_a_key, second_a_key, second_a_tag) = if first_a == "a1" {
+        (&sub_a1, &sub_a2, "a2")
+    } else {
+        (&sub_a2, &sub_a1, "a1")
+    };
+
+    // Repeated scheduler wakes MUST NOT admit or launch the second acct_a subscription while
+    // the first acct_a subscription is still active.
+    for _ in 0..3 {
+        h.management.wake_subscription_scheduler();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), h.events.accept())
+            .await
+            .is_err(),
+        "second subscription on the same account must wait for the first to finish"
+    );
+    assert!(
+        client
+            .get_subscription(first_a_key.clone())
+            .await
+            .unwrap()
+            .into_owned()
+            .runtime
+            .active_command_id
+            .is_some()
+    );
+    assert!(
+        client
+            .get_subscription(second_a_key.clone())
+            .await
+            .unwrap()
+            .into_owned()
+            .runtime
+            .active_command_id
+            .is_none(),
+        "waiting same-account subscription must not be admitted prematurely"
+    );
+
+    // Releasing the first acct_a subscription MUST wake and run the second acct_a subscription
+    // immediately while acct_b and anonymous are STILL open.
+    open.remove(first_a)
+        .unwrap()
+        .write_u8(b'r')
+        .await
+        .unwrap();
+    let (next_tag, mut second_a_gate) = accept_tagged_gate(&h).await;
+    assert_eq!(next_tag, second_a_tag);
+    second_a_gate.write_u8(b'r').await.unwrap();
+    open.remove("b1").unwrap().write_u8(b'r').await.unwrap();
+    open.remove("anon").unwrap().write_u8(b'r').await.unwrap();
+
+    for key in [&sub_a1, &sub_a2, &sub_b1, &sub_anon] {
+        until(async || {
+            let entry = client
+                .get_subscription(key.clone())
+                .await
+                .unwrap()
+                .into_owned();
+            (entry.runtime.active_command_id.is_none()
+                && entry.runtime.checkpoint == b"gated-head")
+                .then_some(())
+        })
+        .await;
+    }
+    drop(client);
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn credential_pause_does_not_starve_account_and_unlock_recovery_resumes_without_revision_bump()
+{
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let (acct_a, rev1) = fixture_account_named(&h, "unlock-a", "ready").await;
+    // Advance credential revision to 2 to match unlock-without-cookie-rotation scenarios.
+    let rev2 = h
+        .management
+        .store
+        .put_credential(
+            &acct_a,
+            rev1,
+            serde_json::to_vec(&serde_json::json!({"credentials":{"status":"ready-v2"}})).unwrap(),
+            &id(),
+        )
+        .await
+        .unwrap()
+        .revision;
+    assert_eq!(rev2, 2);
+
+    let sub_1 = gated_subscription(&h, &client, "u1", Some(&acct_a), true).await;
+    let sub_2 = gated_subscription(&h, &client, "u2", Some(&acct_a), true).await;
+    let sub_disabled = gated_subscription(&h, &client, "u-off", Some(&acct_a), false).await;
+
+    h.management.start_scheduler(SPACE);
+
+    // Both enabled subscriptions hit auth failure serially: pausing the first MUST NOT
+    // occupy the account slot or starve the second.
+    let mut paused_order = Vec::new();
+    for _ in 0..2 {
+        let (tag, mut gate) = accept_tagged_gate(&h).await;
+        paused_order.push(tag);
+        gate.write_u8(b'u').await.unwrap();
+    }
+    paused_order.sort();
+    assert_eq!(paused_order, ["u1", "u2"]);
+
+    for key in [&sub_1, &sub_2] {
+        until(async || {
+            let entry = client
+                .get_subscription(key.clone())
+                .await
+                .unwrap()
+                .into_owned();
+            (entry.runtime.paused_reason.as_deref() == Some("credentials")
+                && entry.runtime.next_check_at_ms.is_none())
+                .then_some(())
+        })
+        .await;
+    }
+
+    // Invalid request: clear_credential_pause requires enabled = true.
+    assert_eq!(
+        client
+            .set_subscription_enabled(SetSubscriptionEnabledRequest {
+                command_id: id(),
+                key: Some(sub_1.clone()).into(),
+                enabled: false,
+                clear_credential_pause: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::InvalidArgument
+    );
+
+    // Plain enabled=true toggle without clear_credential_pause preserves paused_reason.
+    let kept = client
+        .set_subscription_enabled(SetSubscriptionEnabledRequest {
+            command_id: id(),
+            key: Some(sub_1.clone()).into(),
+            enabled: true,
+            clear_credential_pause: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(kept.runtime.paused_reason.as_deref(), Some("credentials"));
+
+    // Writing the identical credential payload is a revision no-op (still revision 2);
+    // the scheduler must keep both paused until explicit unlock recovery.
+    let same_rev = h
+        .management
+        .store
+        .put_credential(
+            &acct_a,
+            rev2,
+            serde_json::to_vec(&serde_json::json!({"credentials":{"status":"ready-v2"}})).unwrap(),
+            &id(),
+        )
+        .await
+        .unwrap()
+        .revision;
+    assert_eq!(same_rev, 2);
+    h.management.wake_subscription_scheduler();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), h.events.accept())
+            .await
+            .is_err(),
+        "unchanged credential revision must not auto-resume paused subscriptions"
+    );
+
+    // Operator unlocks the account without cookie rotation and runs bulk CLI recovery.
+    let cli_reply = h
+        .cli(
+            &[
+                "subscription",
+                "resume",
+                "--workspace",
+                SPACE,
+                "--account",
+                &acct_a,
+                "--clear-credential-pause",
+            ],
+            &[],
+        )
+        .await;
+    assert!(
+        cli_reply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli_reply.stderr)
+    );
+    let resumed_json: serde_json::Value = serde_json::from_slice(&cli_reply.stdout).unwrap();
+    assert_eq!(resumed_json["account_id"], acct_a);
+    assert_eq!(resumed_json["resumed"].as_array().unwrap().len(), 2);
+
+    // Manually disabled subscription MUST stay disabled.
+    let disabled_after = client
+        .get_subscription(sub_disabled.clone())
+        .await
+        .unwrap()
+        .into_owned();
+    let disabled_draft: SubscriptionDraft =
+        serde_json::from_slice(&disabled_after.draft_json).unwrap();
+    assert!(!disabled_draft.config.enabled);
+
+    // Recovered subscriptions MUST run strictly 1-by-1 for acct_a, even though both were
+    // resumed together while credential revision is still 2!
+    let (first_tag, mut first_gate) = accept_tagged_gate(&h).await;
+    assert!(first_tag == "u1" || first_tag == "u2");
+    h.management.wake_subscription_scheduler();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), h.events.accept())
+            .await
+            .is_err(),
+        "bulk-resumed same-account subscriptions must execute serially (1 at a time)"
+    );
+    first_gate.write_u8(b'r').await.unwrap();
+
+    let (second_tag, mut second_gate) = accept_tagged_gate(&h).await;
+    assert_ne!(second_tag, first_tag);
+    assert!(second_tag == "u1" || second_tag == "u2");
+    second_gate.write_u8(b'r').await.unwrap();
+
+    for key in [&sub_1, &sub_2] {
+        until(async || {
+            let entry = client
+                .get_subscription(key.clone())
+                .await
+                .unwrap()
+                .into_owned();
+            (entry.runtime.paused_reason.is_none()
+                && entry.runtime.active_command_id.is_none()
+                && entry.runtime.checkpoint == b"gated-head")
+                .then_some(())
+        })
+        .await;
+    }
+
+    // Credential revision NEVER had to change for unlock recovery to succeed.
+    assert_eq!(
+        h.management
+            .store
+            .credential_state(&acct_a)
+            .await
+            .unwrap()
+            .revision,
+        2
+    );
+
+    // Summary includes account_ref for operator lookup.
+    let summary = h
+        .cli(&["subscription", "summary", "--workspace", SPACE], &[])
+        .await;
+    assert!(summary.status.success());
+    let summary_json: serde_json::Value = serde_json::from_slice(&summary.stdout).unwrap();
+    assert!(
+        summary_json["subscriptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["account_ref"] == acct_a)
+    );
+
+    // Also verify single-item CLI `--clear-credential-pause` on a freshly paused subscription.
+    let sub_single = gated_subscription(&h, &client, "u-single", Some(&acct_a), true).await;
+    let (tag, mut gate) = accept_tagged_gate(&h).await;
+    assert_eq!(tag, "u-single");
+    gate.write_u8(b'u').await.unwrap();
+    until(async || {
+        let entry = client
+            .get_subscription(sub_single.clone())
+            .await
+            .unwrap()
+            .into_owned();
+        (entry.runtime.paused_reason.as_deref() == Some("credentials")).then_some(())
+    })
+    .await;
+    let single_reply = h
+        .cli(
+            &[
+                "subscription",
+                "resume",
+                &sub_single.item_id,
+                "--workspace",
+                SPACE,
+                "--clear-credential-pause",
+            ],
+            &[],
+        )
+        .await;
+    assert!(
+        single_reply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&single_reply.stderr)
+    );
+    let single_entry: SubscriptionEntry = serde_json::from_slice(&single_reply.stdout).unwrap();
+    assert!(single_entry.runtime.paused_reason.is_none());
+    assert!(single_entry.runtime.active_command_id.is_none());
+    let (tag, mut gate) = accept_tagged_gate(&h).await;
+    assert_eq!(tag, "u-single");
+    gate.write_u8(b'r').await.unwrap();
+    until(async || {
+        let entry = client
+            .get_subscription(sub_single.clone())
+            .await
+            .unwrap()
+            .into_owned();
+        (entry.runtime.paused_reason.is_none()
+            && entry.runtime.active_command_id.is_none()
+            && entry.runtime.checkpoint == b"gated-head")
+            .then_some(())
+    })
+    .await;
+
+    drop(client);
+    assert!(h.finish().await.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn scheduler_serializes_remote_pull_admissions_per_account_on_same_node() {
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let (acct_a, _) = fixture_account_named(&h, "pull-a", "ready").await;
+    let (acct_b, _) = fixture_account_named(&h, "pull-b", "ready").await;
+    let remote_node = "peer-worker-node";
+
+    let make_remote = |tag: &str, acct: &str| {
+        let mut d = draft(remote_node);
+        d.external_id.namespace = format!("pull-{tag}");
+        d.external_id.value = format!("subscription-gated:{tag}");
+        d.config.account_ref = Some(acct.into());
+        d.config.enabled = true;
+        d
+    };
+    let mut keys = Vec::new();
+    for (tag, acct) in [("a1", &acct_a), ("a2", &acct_a), ("b1", &acct_b)] {
+        let entry = client
+            .ensure_subscription(EnsureSubscriptionRequest {
+                workspace_id: SPACE.into(),
+                command_id: id(),
+                draft_json: serde_json::to_vec(&make_remote(tag, acct)).unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        keys.push(entry.key.into_option().unwrap());
+    }
+
+    h.management.start_scheduler(SPACE);
+
+    // Scheduler MUST admit at most 1 remote pull per (remote_node, acct_a), while admitting
+    // acct_b concurrently (2 total assignments, one for acct_a and one for acct_b).
+    let assignments = until(async || {
+        let list = h
+            .management
+            .store
+            .pull_subscription_assignments(remote_node, "", 16)
+            .await
+            .unwrap();
+        (list.len() == 2).then_some(list)
+    })
+    .await;
+    for _ in 0..3 {
+        h.management.wake_subscription_scheduler();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let after_wakes = h
+        .management
+        .store
+        .pull_subscription_assignments(remote_node, "", 16)
+        .await
+        .unwrap();
+    assert_eq!(
+        after_wakes.len(),
+        2,
+        "second remote pull on the same account must wait until the first finishes"
+    );
+    let acct_set: std::collections::BTreeSet<_> = assignments
+        .iter()
+        .filter_map(|a| a.start.account_id.clone())
+        .collect();
+    assert_eq!(
+        acct_set,
+        std::collections::BTreeSet::from([acct_a.clone(), acct_b.clone()])
+    );
+
+    use trove_management::subscription_pull::{PullClaim, PullUpdate};
+    let finish_pull = async |claim: &weft_ingest::jobs::JobClaim| {
+        let proof = claim.lease_proof();
+        let root = weft_ingest::jobs::SourceTarget {
+            id: claim.snapshot().request.source.clone(),
+            name: "root".into(),
+            version: "1".into(),
+            directory: true,
+            size: None,
+            public_metadata: Vec::new(),
+        };
+        let dir_key = root.key();
+        h.management
+            .record_subscription_pull(&proof, PullUpdate::Root(root))
+            .await
+            .unwrap();
+        let _ = h
+            .management
+            .next_subscription_pull_work(&proof)
+            .await
+            .unwrap();
+        h.management
+            .record_subscription_pull(
+                &proof,
+                PullUpdate::Page {
+                    directory: dir_key,
+                    cursor: Vec::new(),
+                    next_cursor: Vec::new(),
+                    targets: Vec::new(),
+                    candidate_checkpoint: b"pull-head".to_vec(),
+                    confirmed_skips: 0,
+                    checkpoints: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        h.management.complete_subscription_pull(&proof).await.unwrap();
+    };
+    let PullClaim::Assigned((first_sub, first_start, first_claim)) = h
+        .management
+        .claim_subscription_pull(remote_node, SPACE, "", None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected first pull claim");
+    };
+    let PullClaim::Assigned((second_sub, second_start, second_claim)) = h
+        .management
+        .claim_subscription_pull(remote_node, SPACE, "", None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected second pull claim for different account");
+    };
+    assert_ne!(first_sub, second_sub);
+    assert_ne!(first_start.account_id, second_start.account_id);
+
+    // Complete the acct_a remote pull -> scheduler settles it and admits the remaining acct_a sub.
+    let acct_a_claim = if first_start.account_id.as_deref() == Some(acct_a.as_str()) {
+        &first_claim
+    } else {
+        &second_claim
+    };
+    finish_pull(acct_a_claim).await;
+
+    let (third_sub, third_start, third_claim) = until(async || {
+        match h
+            .management
+            .claim_subscription_pull(remote_node, SPACE, "", None)
+            .await
+            .unwrap()
+        {
+            PullClaim::Assigned(claimed) => Some(claimed),
+            _ => None,
+        }
+    })
+    .await;
+    assert_eq!(third_start.account_id.as_deref(), Some(acct_a.as_str()));
+    assert_ne!(third_sub, first_sub);
+    assert_ne!(third_sub, second_sub);
+    finish_pull(&third_claim).await;
+
+    drop(client);
+    assert!(h.finish().await.is_none());
 }
