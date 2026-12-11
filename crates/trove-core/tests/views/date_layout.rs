@@ -287,5 +287,498 @@ fn compiled_plan_digest_includes_renderer_version_and_is_invariant_to_provider_o
     let plan_a = ViewPlan::from_compiled(def_a, matching.clone(), &state).unwrap();
     let plan_b = ViewPlan::from_compiled(def_b, matching, &state).unwrap();
     assert_eq!(plan_a.generation.plan, plan_b.generation.plan);
-    assert_eq!(RENDERER_VERSION, 3);
+    assert_eq!(RENDERER_VERSION, 4);
+}
+
+#[tokio::test]
+async fn placeholder_bin_video_renders_mp4_across_views_without_mutating_original_name() {
+    boxed_fixture(placeholder_bin_views_fixture).await;
+}
+
+async fn placeholder_bin_views_fixture() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("placeholder-bin.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let library = Library::local(owner.clone(), "placeholder-bin");
+    initialize(&library).await;
+    let saved = library.saved_views();
+    saved.initialize().await.unwrap();
+
+    let channel_spec = ProviderViewSpec {
+        id: "chan".into(),
+        label: "Channel".into(),
+        short_code: Some("ch".into()),
+        layout: presets::NativeViewLayout::ChannelDateFlat,
+        creator_role: None,
+        group_as_work_in_date_type: false,
+        date_keep_videos_flat: false,
+        date_source_label: None,
+        date_creator_split_at: None,
+    };
+
+    let registry = presets::registry().unwrap();
+    let date_def = presets::date_type_with_providers(std::slice::from_ref(&channel_spec));
+    let date_match = registry.compile(&date_def.query).unwrap();
+    let date_view = saved
+        .create("date-type".into(), None, date_def, date_match, true)
+        .await
+        .unwrap()
+        .created_items[saved::CREATED_VIEW]
+        .clone();
+
+    let native_def = presets::native_with_providers(std::slice::from_ref(&channel_spec));
+    let native_match = registry.compile(&native_def.query).unwrap();
+    let native_view = saved
+        .create("native".into(), None, native_def, native_match, true)
+        .await
+        .unwrap()
+        .created_items[saved::CREATED_VIEW]
+        .clone();
+
+    let (rated_def, rated_match) = presets::rated_program().unwrap();
+    let rated_view = saved
+        .create("rated".into(), None, rated_def, rated_match, true)
+        .await
+        .unwrap()
+        .created_items[saved::CREATED_VIEW]
+        .clone();
+
+    let mut mutations = vec![
+        item(
+            "Feed Alpha",
+            ItemProperties::new(),
+            vec![COLLECTION_TYPE.into()],
+            "collection",
+        ),
+        ItemMutation::Create {
+            temp_id: "video-file".into(),
+            kind: ItemContentKind::File,
+            types: vec![FILE_TYPE.into()],
+            title: "3761.bin".into(),
+            properties: ItemProperties::new(),
+            file: Some(ItemFile {
+                hash: "a1".repeat(32),
+                size: 1024,
+                media_type: "video/mp4".into(),
+            }),
+        },
+        ItemMutation::Create {
+            temp_id: "bin-file".into(),
+            kind: ItemContentKind::File,
+            types: vec![FILE_TYPE.into()],
+            title: "9001.bin".into(),
+            properties: ItemProperties::new(),
+            file: Some(ItemFile {
+                hash: "b2".repeat(32),
+                size: 512,
+                media_type: "application/octet-stream".into(),
+            }),
+        },
+    ];
+
+    let import_ms = 1_780_387_200_000_i64; // 2026-06-02T08:00:00Z (2026-06-02 16:00+08:00)
+
+    let chan_source = |key: &str| SourceFacts {
+        provider: Some("chan".into()),
+        key: key.into(),
+    };
+
+    // 1. Primary video with placeholder `.bin` original_name and matching `.bin` title.
+    let mut video_work_props = fact_properties(&Facts {
+        source: Some(chan_source("video-work")),
+        times: vec![TimeFact {
+            field: TimeField::Published,
+            raw: None,
+            source_record: FactOrigin {
+                source_key: "video-work".into(),
+                field: "published".into(),
+            },
+            import_event_id: None,
+            value: TimeValue::Instant { utc_ms: import_ms },
+            precision: TimePrecision::Minute,
+            zone_origin: ZoneOrigin::Epoch,
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    video_work_props.insert(RATING100.into(), 80.into());
+    mutations.push(item(
+        "3761.bin",
+        video_work_props,
+        vec![WORK_TYPE.into()],
+        "video-work",
+    ));
+    let video_media = MediaFacts {
+        kind: MediaKind::Video,
+        mime: Some("video/mp4".into()),
+        role: MediaRole::Primary,
+        display_unit_ref: None,
+        page_ordinal: Some(1),
+    };
+    let video_pres = PresentationFacts {
+        original_name: Some("3761.bin".into()),
+        collection: Some("Feed Alpha".into()),
+        ..Default::default()
+    };
+    mutations.push(item(
+        "3761.bin",
+        fact_properties(&Facts {
+            source: Some(chan_source("video-art")),
+            times: vec![TimeFact {
+                field: TimeField::FirstImport,
+                raw: None,
+                source_record: FactOrigin {
+                    source_key: "video-art".into(),
+                    field: "import".into(),
+                },
+                import_event_id: None,
+                value: TimeValue::Instant { utc_ms: import_ms },
+                precision: TimePrecision::Second,
+                zone_origin: ZoneOrigin::Epoch,
+            }],
+            media: Some(video_media.clone()),
+            presentation: Some(video_pres.clone()),
+            ..Default::default()
+        })
+        .unwrap(),
+        vec![ARTIFACT_TYPE.into()],
+        "video-art",
+    ));
+
+    // 2. Real binary document with `application/octet-stream` stays `.bin`.
+    mutations.push(item(
+        "9001.bin",
+        fact_properties(&Facts {
+            source: Some(chan_source("bin-work")),
+            times: vec![TimeFact {
+                field: TimeField::Published,
+                raw: None,
+                source_record: FactOrigin {
+                    source_key: "bin-work".into(),
+                    field: "published".into(),
+                },
+                import_event_id: None,
+                value: TimeValue::Instant { utc_ms: import_ms },
+                precision: TimePrecision::Minute,
+                zone_origin: ZoneOrigin::Epoch,
+            }],
+            ..Default::default()
+        })
+        .unwrap(),
+        vec![WORK_TYPE.into()],
+        "bin-work",
+    ));
+    let bin_media = MediaFacts {
+        kind: MediaKind::Document,
+        mime: Some("application/octet-stream".into()),
+        role: MediaRole::Primary,
+        display_unit_ref: None,
+        page_ordinal: Some(1),
+    };
+    let bin_pres = PresentationFacts {
+        original_name: Some("9001.bin".into()),
+        collection: Some("Feed Alpha".into()),
+        ..Default::default()
+    };
+    mutations.push(item(
+        "9001.bin",
+        fact_properties(&Facts {
+            source: Some(chan_source("bin-art")),
+            times: vec![TimeFact {
+                field: TimeField::FirstImport,
+                raw: None,
+                source_record: FactOrigin {
+                    source_key: "bin-art".into(),
+                    field: "import".into(),
+                },
+                import_event_id: None,
+                value: TimeValue::Instant { utc_ms: import_ms },
+                precision: TimePrecision::Second,
+                zone_origin: ZoneOrigin::Epoch,
+            }],
+            media: Some(bin_media.clone()),
+            presentation: Some(bin_pres.clone()),
+            ..Default::default()
+        })
+        .unwrap(),
+        vec![ARTIFACT_TYPE.into()],
+        "bin-art",
+    ));
+
+    let created = library
+        .apply("seed-bin-items".into(), None, mutations)
+        .await
+        .unwrap()
+        .created_items;
+
+    let mut links = Vec::new();
+    for (prefix, work_key, art_key, file_key, media, pres) in [
+        ("v", "video-work", "video-art", "video-file", video_media, video_pres),
+        ("b", "bin-work", "bin-art", "bin-file", bin_media, bin_pres),
+    ] {
+        links.push(link(
+            &format!("{prefix}-col"),
+            &created["collection"],
+            &created[work_key],
+            IN_COLLECTION_RELATION,
+            ItemProperties::new(),
+        ));
+        links.push(link(
+            &format!("{prefix}-wa"),
+            &created[work_key],
+            &created[art_key],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ));
+        links.push(link(
+            &format!("{prefix}-af"),
+            &created[art_key],
+            &created[file_key],
+            presets::FILE_RELATION,
+            fact_properties(&Facts {
+                media: Some(media),
+                presentation: Some(pres),
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
+    }
+    library
+        .apply("seed-bin-links".into(), None, links)
+        .await
+        .unwrap();
+
+    // 1. Verify `date-type`: video renders `.mp4`, binary document remains `.bin`, cold lookup matches.
+    let date_plan = saved.open(date_view.clone()).await.unwrap();
+    let date_compiler = ViewCompiler::new(
+        owner.clone(),
+        library.space(),
+        weft_core::items::ItemReadVersion {
+            epoch: date_plan.generation.epoch.clone(),
+            change_head: date_plan.generation.change_head,
+        },
+    );
+    let date_views = date_compiler.views(&date_plan).unwrap();
+    let day = saved
+        .lookup(
+            date_view.clone(),
+            ViewLookupRequest {
+                view: date_plan.definition.identity.clone(),
+                directory: date_plan.root.clone(),
+                generation: date_plan.generation.clone(),
+                name: "2026-06-02".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .entry
+        .unwrap();
+    let video_dir = saved
+        .lookup(
+            date_view.clone(),
+            ViewLookupRequest {
+                view: date_plan.definition.identity.clone(),
+                directory: directory(&day),
+                generation: date_plan.generation.clone(),
+                name: "video".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .entry
+        .unwrap();
+    let video_entries = date_views
+        .materialize_directory(
+            &date_plan.definition.identity,
+            &directory(&video_dir),
+            &date_plan.generation,
+            16,
+        )
+        .await
+        .unwrap();
+    assert_eq!(video_entries.len(), 1);
+    assert_eq!(
+        video_entries[0].name,
+        "ch.Feed Alpha [26-06-02 16.00] 3761.mp4"
+    );
+    assert_eq!(
+        saved
+            .lookup(
+                date_view.clone(),
+                ViewLookupRequest {
+                    view: date_plan.definition.identity.clone(),
+                    directory: directory(&video_dir),
+                    generation: date_plan.generation.clone(),
+                    name: "ch.Feed Alpha [26-06-02 16.00] 3761.mp4".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .entry
+            .as_ref()
+            .map(|e| e.name.as_str()),
+        Some("ch.Feed Alpha [26-06-02 16.00] 3761.mp4")
+    );
+
+    let other_dir = saved
+        .lookup(
+            date_view.clone(),
+            ViewLookupRequest {
+                view: date_plan.definition.identity.clone(),
+                directory: directory(&day),
+                generation: date_plan.generation.clone(),
+                name: "other".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .entry
+        .unwrap();
+    let other_entries = date_views
+        .materialize_directory(
+            &date_plan.definition.identity,
+            &directory(&other_dir),
+            &date_plan.generation,
+            16,
+        )
+        .await
+        .unwrap();
+    assert_eq!(other_entries.len(), 1);
+    assert_eq!(
+        other_entries[0].name,
+        "ch.Feed Alpha [26-06-02 16.00] 9001.bin"
+    );
+
+    // 2. Verify `native` (`ChannelDateFlat`): video renders `3761.mp4` and supports cold lookup.
+    let native_plan = saved.open(native_view.clone()).await.unwrap();
+    let native_compiler = ViewCompiler::new(
+        owner.clone(),
+        library.space(),
+        weft_core::items::ItemReadVersion {
+            epoch: native_plan.generation.epoch.clone(),
+            change_head: native_plan.generation.change_head,
+        },
+    );
+    let native_views = native_compiler.views(&native_plan).unwrap();
+    let chan_dir = saved
+        .lookup(
+            native_view.clone(),
+            ViewLookupRequest {
+                view: native_plan.definition.identity.clone(),
+                directory: native_plan.root.clone(),
+                generation: native_plan.generation.clone(),
+                name: "Channel".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .entry
+        .unwrap();
+    let feed_dir = saved
+        .lookup(
+            native_view.clone(),
+            ViewLookupRequest {
+                view: native_plan.definition.identity.clone(),
+                directory: directory(&chan_dir),
+                generation: native_plan.generation.clone(),
+                name: "Feed Alpha".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .entry
+        .unwrap();
+    let native_day = saved
+        .lookup(
+            native_view.clone(),
+            ViewLookupRequest {
+                view: native_plan.definition.identity.clone(),
+                directory: directory(&feed_dir),
+                generation: native_plan.generation.clone(),
+                name: "2026-06-02".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .entry
+        .unwrap();
+    let native_entries = native_views
+        .materialize_directory(
+            &native_plan.definition.identity,
+            &directory(&native_day),
+            &native_plan.generation,
+            16,
+        )
+        .await
+        .unwrap();
+    let native_names: Vec<&str> = native_entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(native_names, vec!["3761.mp4", "9001.bin"]);
+    assert_eq!(
+        saved
+            .lookup(
+                native_view.clone(),
+                ViewLookupRequest {
+                    view: native_plan.definition.identity.clone(),
+                    directory: directory(&native_day),
+                    generation: native_plan.generation.clone(),
+                    name: "3761.mp4".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .entry
+            .as_ref()
+            .map(|e| e.name.as_str()),
+        Some("3761.mp4")
+    );
+
+    // 3. Verify `rated`: rated video renders flat as `3761.mp4` and supports cold lookup.
+    let rated_plan = saved.open(rated_view.clone()).await.unwrap();
+    let rated_compiler = ViewCompiler::new(
+        owner.clone(),
+        library.space(),
+        weft_core::items::ItemReadVersion {
+            epoch: rated_plan.generation.epoch.clone(),
+            change_head: rated_plan.generation.change_head,
+        },
+    );
+    let rated_views = rated_compiler.views(&rated_plan).unwrap();
+    let rated_entries = rated_views
+        .materialize_directory(
+            &rated_plan.definition.identity,
+            &rated_plan.root,
+            &rated_plan.generation,
+            16,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rated_entries.len(), 1);
+    assert_eq!(rated_entries[0].name, "3761.mp4");
+    assert_eq!(
+        saved
+            .lookup(
+                rated_view.clone(),
+                ViewLookupRequest {
+                    view: rated_plan.definition.identity.clone(),
+                    directory: rated_plan.root.clone(),
+                    generation: rated_plan.generation.clone(),
+                    name: "3761.mp4".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .entry
+            .as_ref()
+            .map(|e| e.name.as_str()),
+        Some("3761.mp4")
+    );
+
+    // 4. Verify stored `presentation_facts.original_name` was never mutated.
+    let stored_art = library.get(created["video-art"].clone()).await.unwrap();
+    assert_eq!(
+        stored_art.properties[PRESENTATION_FACTS]["original_name"],
+        serde_json::json!("3761.bin")
+    );
+
+    owner.close().await.unwrap();
 }

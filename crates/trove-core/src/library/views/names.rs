@@ -405,6 +405,25 @@ pub fn work_leaf(facts: &NameFacts) -> String {
     original_name_with_extension(facts)
 }
 
+/// Strip a redundant trailing extension from a title stem when it is a generic
+/// placeholder (`.bin`) or matches `resolved_ext` case-insensitively.
+pub(crate) fn strip_redundant_title_extension<'a>(title: &'a str, resolved_ext: &str) -> &'a str {
+    let mut current = title;
+    if let Some((stem, existing)) = date_layout::split_ascii_extension(current)
+        && is_placeholder_extension(existing)
+        && !stem.trim().is_empty()
+    {
+        current = stem.trim();
+    }
+    if let Some((stem, existing)) = date_layout::split_ascii_extension(current)
+        && existing.eq_ignore_ascii_case(resolved_ext)
+        && !stem.trim().is_empty()
+    {
+        current = stem.trim();
+    }
+    current
+}
+
 /// Render a flat file leaf for native layouts (`CreatorFlat`, `CreatorMediaHybrid`
 /// single videos, `ChannelDateFlat`, `YearFlat`), preferring `work.title` over
 /// `original_name` and ensuring an accurate MIME-checked extension.
@@ -412,28 +431,30 @@ pub fn work_file_leaf(facts: &NameFacts) -> String {
     let resolved_ext = resolved_extension(facts);
     let title = facts.title.trim();
     if !title.is_empty() {
-        let stem = if let Some(ext) = resolved_ext.as_deref()
-            && let Some((stem, existing)) = date_layout::split_ascii_extension(title)
-            && existing.eq_ignore_ascii_case(ext)
-            && !stem.trim().is_empty()
-        {
-            stem.trim()
-        } else {
-            title
-        };
         return match resolved_ext {
-            Some(ext) => format!("{stem}.{ext}"),
-            None => stem.to_owned(),
+            Some(ext) => {
+                let stem = strip_redundant_title_extension(title, &ext);
+                format!("{stem}.{ext}")
+            }
+            None => title.to_owned(),
         };
     }
     original_name_with_extension(facts)
 }
 
+/// Generic binary placeholder extension that yields to a concrete MIME extension
+/// in rendered views while real binary payloads remain `.bin`.
+pub(crate) fn is_placeholder_extension(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case("bin")
+}
+
 /// Resolve the canonical lowercase extension from `original_name` and `mime`.
-/// Preserves attachment extensions as-is; for primary/cover media, trusts a
-/// specific media MIME (`image/*`, `video/*`, `audio/*`) whenever `original_name`
-/// has no extension OR has a mismatched extension within the same media family
-/// (e.g. a WebP payload misnamed `.jpg` or `.png`).
+/// Generic placeholder extensions (`.bin`) yield to any concrete MIME extension
+/// while real binary files (`application/octet-stream` or absent MIME) remain
+/// `.bin`. Non-placeholder attachment extensions are preserved as-is; for
+/// primary/cover media, a specific media MIME (`image/*`, `video/*`, `audio/*`)
+/// overrides a mismatched extension within the same media family (e.g. a WebP
+/// payload misnamed `.jpg` or `.png`).
 pub fn resolved_extension(facts: &NameFacts) -> Option<String> {
     let original_ext = facts
         .presentation
@@ -452,7 +473,9 @@ pub fn resolved_extension(facts: &NameFacts) -> Option<String> {
 
     match (original_ext, mime_raw.as_deref(), mime_ext) {
         (Some(orig), Some(mime), Some(expected)) => {
-            if facts.role == Some(MediaRole::Attachment)
+            if is_placeholder_extension(&orig) {
+                Some(expected.to_owned())
+            } else if facts.role == Some(MediaRole::Attachment)
                 || extension_matches_mime(&orig, mime)
                 || !same_media_family(&orig, mime)
             {
@@ -488,9 +511,12 @@ pub(crate) fn mime_to_extension(mime: &str) -> Option<&'static str> {
         "video/x-m4v" => Some("m4v"),
         "video/mpeg" => Some("mpg"),
         "video/mp2t" => Some("ts"),
-        "audio/mpeg" => Some("mp3"),
+        "video/3gpp" => Some("3gp"),
+        "video/x-flv" => Some("flv"),
+        "video/x-ms-wmv" => Some("wmv"),
+        "audio/mpeg" | "audio/mp3" => Some("mp3"),
         "audio/mp4" | "audio/x-m4a" => Some("m4a"),
-        "audio/flac" => Some("flac"),
+        "audio/flac" | "audio/x-flac" => Some("flac"),
         "audio/wav" | "audio/x-wav" => Some("wav"),
         "audio/ogg" => Some("ogg"),
         "audio/aac" => Some("aac"),
@@ -523,7 +549,18 @@ fn same_media_family(ext: &str, mime: &str) -> bool {
     } else if mime.starts_with("video/") {
         matches!(
             ext,
-            "mp4" | "m4v" | "mkv" | "webm" | "mov" | "avi" | "mpeg" | "mpg" | "ts" | "wmv" | "flv"
+            "mp4"
+                | "m4v"
+                | "mkv"
+                | "webm"
+                | "mov"
+                | "avi"
+                | "mpeg"
+                | "mpg"
+                | "ts"
+                | "wmv"
+                | "flv"
+                | "3gp"
         )
     } else if mime.starts_with("audio/") {
         matches!(ext, "mp3" | "m4a" | "wav" | "flac" | "ogg" | "opus" | "aac")
@@ -694,5 +731,98 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(work_leaf(&archive_cbz), "book.cbz");
+    }
+
+    #[test]
+    fn placeholder_bin_extension_resolves_from_concrete_mime_and_preserves_binary_files() {
+        for (mime, expected_ext) in [
+            ("video/mp4", "mp4"),
+            ("VIDEO/MP4; codecs=avc1", "mp4"),
+            ("video/quicktime", "mov"),
+            ("video/webm", "webm"),
+            ("video/x-matroska", "mkv"),
+            ("video/3gpp", "3gp"),
+            ("video/x-flv", "flv"),
+            ("video/x-ms-wmv", "wmv"),
+            ("image/jpeg", "jpg"),
+            ("image/png", "png"),
+            ("image/webp", "webp"),
+            ("audio/ogg", "ogg"),
+            ("audio/mpeg", "mp3"),
+            ("audio/mp3", "mp3"),
+            ("audio/x-flac", "flac"),
+            ("application/pdf", "pdf"),
+            ("application/zip", "zip"),
+        ] {
+            let facts = NameFacts {
+                title: "3761.bin".into(),
+                role: Some(MediaRole::Primary),
+                presentation: PresentationFacts {
+                    original_name: Some("3761.bin".into()),
+                    ..Default::default()
+                },
+                mime: Some(mime.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                resolved_extension(&facts).as_deref(),
+                Some(expected_ext),
+                "mime={mime}"
+            );
+            assert_eq!(
+                work_leaf(&facts),
+                format!("3761.{expected_ext}"),
+                "work_leaf mime={mime}"
+            );
+            assert_eq!(
+                work_file_leaf(&facts),
+                format!("3761.{expected_ext}"),
+                "work_file_leaf mime={mime}"
+            );
+            assert_eq!(facts.presentation.original_name.as_deref(), Some("3761.bin"));
+        }
+
+        // Uppercase `.BIN` and double `.mp4.bin` titles never produce `.bin.mp4` or `.mp4.mp4`.
+        for title in ["3761.BIN", "3761.mp4.bin", " 3761.bin "] {
+            let facts = NameFacts {
+                title: title.into(),
+                role: Some(MediaRole::Primary),
+                presentation: PresentationFacts {
+                    original_name: Some("3761.BIN".into()),
+                    ..Default::default()
+                },
+                mime: Some("video/mp4".into()),
+                ..Default::default()
+            };
+            assert_eq!(work_file_leaf(&facts), "3761.mp4", "title={title:?}");
+        }
+
+        // Attachment `.bin` with concrete MIME resolves cleanly; real binary MIME stays `.bin`.
+        let attachment_video = NameFacts {
+            role: Some(MediaRole::Attachment),
+            presentation: PresentationFacts {
+                original_name: Some("3761.bin".into()),
+                ..Default::default()
+            },
+            mime: Some("video/mp4".into()),
+            ..Default::default()
+        };
+        assert_eq!(work_leaf(&attachment_video), "3761.mp4");
+
+        for binary_mime in [Some("application/octet-stream"), None] {
+            let binary = NameFacts {
+                title: "3761.bin".into(),
+                role: Some(MediaRole::Primary),
+                presentation: PresentationFacts {
+                    original_name: Some("3761.bin".into()),
+                    ..Default::default()
+                },
+                mime: binary_mime.map(str::to_owned),
+                ..Default::default()
+            };
+            assert_eq!(resolved_extension(&binary).as_deref(), Some("bin"));
+            assert_eq!(work_leaf(&binary), "3761.bin");
+            assert_eq!(work_file_leaf(&binary), "3761.bin");
+        }
     }
 }

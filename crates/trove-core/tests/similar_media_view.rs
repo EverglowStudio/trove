@@ -379,9 +379,9 @@ async fn media_similarity_schema_is_additive_v4_compatible_and_isolated_from_hyd
         sim_ignore_signature(SIM_TIER_EXACT, ["aaaa", "bbbb"])
     );
 
-    // 2. Base Catalog v4 schema and RENDERER_VERSION remain untouched, while
-    //    `trove:similar_media` bumps only its own view version to v3.
-    assert_eq!(RENDERER_VERSION, 3);
+    // 2. Base Catalog v4 schema remains untouched, while `RENDERER_VERSION`
+    //    tracks renderer/naming rules and `trove:similar_media` stays at v3.
+    assert_eq!(RENDERER_VERSION, 4);
     assert_eq!(SIMILAR_MEDIA_VIEW_VERSION, 3);
     assert_eq!(
         catalog::schema()

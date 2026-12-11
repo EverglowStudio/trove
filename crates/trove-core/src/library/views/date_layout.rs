@@ -326,14 +326,10 @@ fn date_prefix(facts: &NameFacts, providers: &[ProviderViewSpec]) -> String {
 fn flat_body_stem(facts: &NameFacts, resolved_ext: Option<&str>) -> String {
     let title = facts.title.trim();
     if !title.is_empty() {
-        if let Some(ext) = resolved_ext
-            && let Some((stem, existing_ext)) = split_ascii_extension(title)
-            && existing_ext.eq_ignore_ascii_case(ext)
-            && !stem.trim().is_empty()
-        {
-            return stem.trim().to_owned();
-        }
-        return title.to_owned();
+        return match resolved_ext {
+            Some(ext) => names::strip_redundant_title_extension(title, ext).to_owned(),
+            None => title.to_owned(),
+        };
     }
     if let Some(original) = facts
         .presentation
@@ -578,14 +574,10 @@ fn similar_media_stem(
 ) -> String {
     let title = title.trim();
     if !title.is_empty() {
-        if let Some(ext) = resolved_ext
-            && let Some((stem, existing_ext)) = split_ascii_extension(title)
-            && existing_ext.eq_ignore_ascii_case(ext)
-            && !stem.trim().is_empty()
-        {
-            return stem.trim().to_owned();
-        }
-        return title.to_owned();
+        return match resolved_ext {
+            Some(ext) => names::strip_redundant_title_extension(title, ext).to_owned(),
+            None => title.to_owned(),
+        };
     }
     if let Some(original) = original_name
         .map(str::trim)
@@ -1174,5 +1166,111 @@ mod tests {
         assert!(is_nfc(&rendered));
         assert!(rendered.ends_with("….mp4"));
         assert!(!rendered.contains('%'));
+    }
+
+    #[test]
+    fn placeholder_bin_resolves_to_mime_extension_in_date_and_similar_media_names() {
+        let spec = ProviderViewSpec {
+            id: "alpha".into(),
+            label: "Alpha".into(),
+            short_code: Some("al".into()),
+            layout: super::super::NativeViewLayout::ChannelDateFlat,
+            creator_role: None,
+            group_as_work_in_date_type: false,
+            date_keep_videos_flat: false,
+            date_source_label: None,
+            date_creator_split_at: None,
+        };
+        let pub_time = test_time_fact(
+            TimeValue::CivilDate {
+                year: 2026,
+                month: 3,
+                day: 14,
+            },
+            TimePrecision::Day,
+            ZoneOrigin::Unknown,
+        );
+
+        // `title == "3761.bin"` + `original_name == "3761.bin"` + `video/mp4` -> `3761.mp4` (never `3761.bin.mp4`).
+        let mut facts = NameFacts {
+            title: "3761.bin".into(),
+            provider: Some("alpha".into()),
+            publication: Some(pub_time.clone()),
+            presentation: PresentationFacts {
+                collection: Some("Clips".into()),
+                original_name: Some("3761.bin".into()),
+                ..Default::default()
+            },
+            role: Some(crate::library::catalog::facts::MediaRole::Primary),
+            mime: Some("video/mp4".into()),
+            ..NameFacts::default()
+        };
+        assert_eq!(
+            render_date_flat(&facts, std::slice::from_ref(&spec)).unwrap(),
+            "al.Clips [26-03-14] 3761.mp4"
+        );
+        assert_eq!(facts.presentation.original_name.as_deref(), Some("3761.bin"));
+
+        // Descriptive title with `.bin` original_name resolves to `.mp4`.
+        facts.title = "Sample Clip".into();
+        assert_eq!(
+            render_date_flat(&facts, std::slice::from_ref(&spec)).unwrap(),
+            "al.Clips [26-03-14] Sample Clip.mp4"
+        );
+
+        // Empty title falls back to original_name stem + resolved `.mp4`.
+        facts.title.clear();
+        assert_eq!(
+            render_date_flat(&facts, std::slice::from_ref(&spec)).unwrap(),
+            "al.Clips [26-03-14] 3761.mp4"
+        );
+
+        // Real binary files (`application/octet-stream` or missing MIME) remain `.bin`.
+        facts.title = "3761.bin".into();
+        for binary_mime in [Some("application/octet-stream"), None] {
+            facts.mime = binary_mime.map(str::to_owned);
+            assert_eq!(
+                render_date_flat(&facts, std::slice::from_ref(&spec)).unwrap(),
+                "al.Clips [26-03-14] 3761.bin"
+            );
+        }
+
+        // `render_similar_media_name` strips `.bin` from title and resolves to `.mp4`.
+        let sim_video = SimilarMediaNameInputs {
+            cluster_key: "G00001",
+            rank: 1,
+            clarity_score: 8500,
+            clarity_grade: "A",
+            effective_resolution: 1080,
+            file_size: 12 * 1024 * 1024,
+            media_kind: "video",
+            match_note: None,
+            title: "3761.bin",
+            original_name: Some("3761.bin"),
+            mime: Some("video/mp4"),
+            role: Some(crate::library::catalog::facts::MediaRole::Primary),
+        };
+        assert_eq!(
+            render_similar_media_name(&sim_video).unwrap(),
+            "G00001 #01 [A 1080p Q85 12MB] 3761.mp4"
+        );
+
+        let sim_no_orig = SimilarMediaNameInputs {
+            original_name: None,
+            ..sim_video.clone()
+        };
+        assert_eq!(
+            render_similar_media_name(&sim_no_orig).unwrap(),
+            "G00001 #01 [A 1080p Q85 12MB] 3761.mp4"
+        );
+
+        let sim_binary = SimilarMediaNameInputs {
+            mime: Some("application/octet-stream"),
+            ..sim_video
+        };
+        assert_eq!(
+            render_similar_media_name(&sim_binary).unwrap(),
+            "G00001 #01 [A 1080p Q85 12MB] 3761.bin"
+        );
     }
 }

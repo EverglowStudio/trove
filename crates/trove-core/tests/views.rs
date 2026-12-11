@@ -1254,7 +1254,8 @@ async fn builtin_date_type_fixture() {
                     ids[&format!("w-{index}")].clone(),
                     (
                         edges[&format!("af-{index}")].clone(),
-                        format!("fixture. {branch}-{index:04}.bin"),
+                        // `composite::file()` carries `image/jpeg`, so placeholder `.bin` resolves to `.jpg`.
+                        format!("fixture. {branch}-{index:04}.jpg"),
                     ),
                 );
             }
