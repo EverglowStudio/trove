@@ -4,6 +4,7 @@
 use crate::{Completion, Error, Result};
 use std::{
     collections::BTreeSet,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -20,17 +21,27 @@ use weft_core::{
     service::Owner,
 };
 use weft_storage::sea_orm::{
-    ConnectionTrait,
+    ConnectionTrait, DbBackend,
     sea_query::{Alias, Expr, ExprTrait, Order, Query},
 };
 
 pub use trove_core::library::catalog::search::{SearchReadiness, SearchWarmupStep};
 
 const SYNC_PENDING_RECHECK: Duration = Duration::from_millis(500);
+const WAL_BACKPRESSURE_RECHECK: Duration = Duration::from_secs(2);
 const DERIVED_QUIET_WINDOW: Duration = Duration::from_secs(3);
 const DERIVED_MAX_DEFERRAL: Duration = Duration::from_secs(15);
 const ERROR_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_STEP_RESTARTS: usize = 3;
+/// Pause background search indexing and checkpoint SQLite WAL when it reaches
+/// the same 256 MiB high-water mark watched by derived view pacing.
+const WAL_WARMUP_HIGH_WATER_BYTES: u64 = 256 * 1024 * 1024;
+/// Stricter 64 MiB WAL ceiling while a pinned derived-view read snapshot is
+/// actively held open (which prevents SQLite WAL truncation until release).
+const WAL_PINNED_HIGH_WATER_BYTES: u64 = 64 * 1024 * 1024;
+const PRAGMA_WAL_JOURNAL_SIZE_LIMIT: &str = "PRAGMA journal_size_limit = 67108864";
+const PRAGMA_WAL_TRUNCATE_BUSY_TIMEOUT: &str = "PRAGMA busy_timeout = 250";
+const DEFAULT_SQLITE_BUSY_TIMEOUT_MS: i64 = 5000;
 
 /// Tracks active derived-view compilation so background search warmup yields
 /// single-writer SQLite `Owner` priority until derived view compilation goes quiet.
@@ -65,6 +76,10 @@ impl DerivedActivity {
         OwnedDerivedActivityGuard {
             activity: Arc::clone(self),
         }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire) > 0
     }
 
     pub(crate) fn is_busy(&self, quiet_window: Duration) -> bool {
@@ -206,6 +221,7 @@ impl SearchWarmupWorker {
         dispatch: tracing::Dispatch,
         initial_workspaces: Vec<String>,
         derived_activity: Arc<DerivedActivity>,
+        wal_path: Option<PathBuf>,
     ) -> Self {
         let stop = CancellationToken::new();
         let wake = Arc::new(Notify::new());
@@ -228,6 +244,7 @@ impl SearchWarmupWorker {
                     worker_wake,
                     worker_extra,
                     derived_activity,
+                    wal_path,
                     status_tx,
                 )
                 .await;
@@ -267,9 +284,98 @@ impl SearchWarmupWorker {
     }
 }
 
+fn read_wal_bytes(wal_path: Option<&Path>) -> u64 {
+    wal_path
+        .and_then(|path| std::fs::metadata(path).ok())
+        .map_or(0, |meta| meta.len())
+}
+
+async fn checkpoint_sqlite_wal(owner: &Arc<Owner>, wal_path: &Path, high_water_bytes: u64) {
+    let wal_path = wal_path.to_path_buf();
+    let _ = owner
+        .storage(move |store| {
+            Box::pin(async move {
+                if store.connection().get_database_backend() == DbBackend::Sqlite {
+                    use weft_storage::sea_orm::sqlx;
+                    let Ok(mut conn) = store
+                        .connection()
+                        .get_sqlite_connection_pool()
+                        .acquire()
+                        .await
+                    else {
+                        return Ok(());
+                    };
+                    let _ = sqlx::query(PRAGMA_WAL_JOURNAL_SIZE_LIMIT)
+                        .execute(&mut *conn)
+                        .await;
+                    let _ = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+                        .execute(&mut *conn)
+                        .await;
+                    let current_wal = std::fs::metadata(&wal_path)
+                        .map(|meta| meta.len())
+                        .unwrap_or(0);
+                    if high_water_bytes > 0 && current_wal >= high_water_bytes {
+                        let previous_timeout =
+                            sqlx::query_scalar::<_, i64>("PRAGMA busy_timeout")
+                                .fetch_optional(&mut *conn)
+                                .await
+                                .ok()
+                                .flatten()
+                                .unwrap_or(DEFAULT_SQLITE_BUSY_TIMEOUT_MS);
+                        if sqlx::query(PRAGMA_WAL_TRUNCATE_BUSY_TIMEOUT)
+                            .execute(&mut *conn)
+                            .await
+                            .is_ok()
+                        {
+                            let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                                .execute(&mut *conn)
+                                .await;
+                            let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                                "PRAGMA busy_timeout = {previous_timeout}"
+                            )))
+                            .execute(&mut *conn)
+                            .await;
+                        }
+                    }
+                }
+                Ok(())
+            })
+        })
+        .await;
+}
+
+/// Guard against unbounded SQLite WAL growth during background search indexing.
+///
+/// Returns `true` when search warmup may execute a step, or `false` when WAL is
+/// above the guardrail (e.g. pinned by a live derived-view read snapshot) and
+/// search warmup must defer until readers release and WAL truncates.
+async fn wal_allows_warmup_step(
+    owner: &Arc<Owner>,
+    wal_path: Option<&Path>,
+    derived_activity: &DerivedActivity,
+    high_water_bytes: u64,
+    pinned_high_water_bytes: u64,
+) -> bool {
+    let Some(path) = wal_path else {
+        return true;
+    };
+    let wal_bytes = read_wal_bytes(Some(path));
+    if derived_activity.is_active() && wal_bytes >= pinned_high_water_bytes {
+        return false;
+    }
+    if wal_bytes < high_water_bytes {
+        return true;
+    }
+    if !derived_activity.is_busy(DERIVED_QUIET_WINDOW) {
+        checkpoint_sqlite_wal(owner, path, high_water_bytes).await;
+    }
+    read_wal_bytes(Some(path)) < high_water_bytes
+}
+
 enum StepOutcome {
     CaughtUp,
     Deferred,
+    WalBackpressure,
     Closed,
     Error(ConnectError),
 }
@@ -278,6 +384,7 @@ async fn step_workspace_until_caught_up(
     owner: &Arc<Owner>,
     workspace_id: &str,
     derived_activity: &DerivedActivity,
+    wal_path: Option<&Path>,
     max_steps: Option<usize>,
     stop: &CancellationToken,
     owner_lifetime: &weft_core::CancellationToken,
@@ -326,6 +433,17 @@ async fn step_workspace_until_caught_up(
         }
         if max_steps.is_none() && derived_activity.is_busy(DERIVED_QUIET_WINDOW) {
             return StepOutcome::Deferred;
+        }
+        if !wal_allows_warmup_step(
+            owner,
+            wal_path,
+            derived_activity,
+            WAL_WARMUP_HIGH_WATER_BYTES,
+            WAL_PINNED_HIGH_WATER_BYTES,
+        )
+        .await
+        {
+            return StepOutcome::WalBackpressure;
         }
         let state = tokio::select! {
             biased;
@@ -387,6 +505,7 @@ async fn run_warmup_loop(
     wake: Arc<Notify>,
     extra_workspaces: Arc<Mutex<BTreeSet<String>>>,
     derived_activity: Arc<DerivedActivity>,
+    wal_path: Option<PathBuf>,
     status_tx: watch::Sender<SearchWarmupSnapshot>,
 ) {
     let mut changes = owner.changes();
@@ -455,6 +574,7 @@ async fn run_warmup_loop(
         }
 
         let mut deferred_for_sync = false;
+        let mut deferred_for_wal = false;
         let mut had_error = false;
         let mut closed = false;
         let mut warmed_this_pass = BTreeSet::new();
@@ -468,6 +588,7 @@ async fn run_warmup_loop(
                 &owner,
                 &workspace_id,
                 &derived_activity,
+                wal_path.as_deref(),
                 max_steps,
                 &stop,
                 &owner_lifetime,
@@ -479,6 +600,10 @@ async fn run_warmup_loop(
                 }
                 StepOutcome::Deferred => {
                     deferred_for_sync = true;
+                }
+                StepOutcome::WalBackpressure => {
+                    deferred_for_wal = true;
+                    break;
                 }
                 StepOutcome::Closed => {
                     closed = true;
@@ -505,12 +630,21 @@ async fn run_warmup_loop(
         }
         status_tx.send_modify(|snap| {
             snap.warmed_workspaces.extend(warmed_this_pass);
-            if !deferred_for_sync && !had_error {
+            if !deferred_for_sync && !deferred_for_wal && !had_error {
                 snap.cycles_completed = snap.cycles_completed.saturating_add(1);
                 snap.last_error = None;
             }
         });
 
+        if deferred_for_wal {
+            // Do not wake on `changes` or `wake`: new DB writes cannot shrink a
+            // pinned WAL and would otherwise spin `wal_checkpoint(TRUNCATE)` on
+            // every commit.
+            if !wait_backoff(&stop, &owner_lifetime, WAL_BACKPRESSURE_RECHECK).await {
+                break;
+            }
+            continue;
+        }
         let timeout = if had_error {
             Some(ERROR_BACKOFF)
         } else if deferred_for_sync {
@@ -525,6 +659,19 @@ async fn run_warmup_loop(
     status_tx.send_modify(|snap| {
         snap.running = false;
     });
+}
+
+async fn wait_backoff(
+    stop: &CancellationToken,
+    owner_lifetime: &weft_core::CancellationToken,
+    duration: Duration,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => false,
+        _ = owner_lifetime.cancelled() => false,
+        _ = tokio::time::sleep(duration) => true,
+    }
 }
 
 async fn wait_next(
@@ -610,5 +757,77 @@ mod tests {
             Some(Some(1))
         );
         assert!(deferred_since.is_none());
+    }
+
+    #[tokio::test]
+    async fn wal_guard_defers_while_derived_active_and_truncates_when_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("library.sqlite");
+        let wal_path = dir.path().join("library.sqlite-wal");
+        let db_url = format!("sqlite:{}", db_path.display());
+        let owner = Owner::open(&db_url).await.unwrap();
+        let activity = Arc::new(DerivedActivity::default());
+
+        // Grow a real SQLite WAL file beyond a small test threshold.
+        owner
+            .storage(|store| {
+                Box::pin(async move {
+                    let conn = store.connection();
+                    conn.execute_unprepared("PRAGMA wal_autocheckpoint = 0")
+                        .await
+                        .unwrap();
+                    conn.execute_unprepared("CREATE TABLE wal_test (payload BLOB)")
+                        .await
+                        .unwrap();
+                    let blob = "a".repeat(32 * 1024);
+                    for _ in 0..20 {
+                        conn.execute_unprepared(&format!(
+                            "INSERT INTO wal_test VALUES ('{blob}')"
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+        assert!(read_wal_bytes(Some(&wal_path)) > 256 * 1024);
+
+        // 1. While a pinned derived-view activity guard is held, search warmup
+        //    MUST defer instead of piling more writes onto an un-checkpointable WAL.
+        let pinned_guard = activity.begin_owned();
+        assert!(activity.is_active());
+        assert!(
+            !wal_allows_warmup_step(
+                &owner,
+                Some(&wal_path),
+                &activity,
+                128 * 1024,
+                64 * 1024,
+            )
+            .await
+        );
+        drop(pinned_guard);
+        assert!(!activity.is_active());
+
+        // 2. Once derived activity is idle (past quiet window), WAL guard checkpoints
+        //    and truncates the oversized WAL so search warmup can resume safely.
+        {
+            *activity.last_activity.lock().unwrap() = None;
+        }
+        assert!(
+            wal_allows_warmup_step(
+                &owner,
+                Some(&wal_path),
+                &activity,
+                128 * 1024,
+                64 * 1024,
+            )
+            .await
+        );
+        assert!(read_wal_bytes(Some(&wal_path)) < 128 * 1024);
+
+        owner.close().await.unwrap();
     }
 }

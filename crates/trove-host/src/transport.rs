@@ -113,6 +113,7 @@ impl TroveHost {
                     self.files.logging().dispatch(),
                     Vec::new(),
                     self.derived_activity.clone(),
+                    Some(self.files.root().join("library.sqlite-wal")),
                 )));
         }
         Ok(endpoints)

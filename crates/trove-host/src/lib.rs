@@ -292,6 +292,7 @@ impl TroveHost {
                             files.logging().dispatch(),
                             Vec::new(),
                             derived_activity.clone(),
+                            Some(files.root().join("library.sqlite-wal")),
                         ))
                     });
                     Ok(Arc::new(Self {
@@ -339,6 +340,7 @@ impl TroveHost {
             self.files.logging().dispatch(),
             initial,
             self.derived_activity.clone(),
+            Some(self.files.root().join("library.sqlite-wal")),
         )));
         Ok(())
     }

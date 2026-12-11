@@ -632,6 +632,7 @@ struct PinnedViewReader<'a> {
     namespace: &'a Namespace,
     reads: ViewReadSnapshot,
     _foreground_guard: Option<pacing::ForegroundRefreshGuard>,
+    _activity: Option<crate::search_warmup::OwnedDerivedActivityGuard>,
 }
 
 impl Namespace {
@@ -694,6 +695,14 @@ impl Namespace {
         self.derived_activity
             .as_deref()
             .map(crate::search_warmup::DerivedActivity::begin)
+    }
+
+    pub(super) fn begin_derived_activity_owned(
+        &self,
+    ) -> Option<crate::search_warmup::OwnedDerivedActivityGuard> {
+        self.derived_activity
+            .as_ref()
+            .map(crate::search_warmup::DerivedActivity::begin_owned)
     }
 
     fn unpinned_cache_for(&self, binding: &DerivedBinding) -> Arc<ViewCompilationCache> {
@@ -1198,7 +1207,7 @@ impl DerivedNamespace for Namespace {
             if encoded.format != FORMAT {
                 return Ok(None);
             }
-            let _activity = self.begin_derived_activity();
+            let activity = self.begin_derived_activity_owned();
             let priority = view_refresh_priority(encoded);
             if let Some(pacer) = &self.pacer {
                 pacer
@@ -1224,6 +1233,7 @@ impl DerivedNamespace for Namespace {
                     namespace: self,
                     reads: ViewReadSnapshot::new(reads),
                     _foreground_guard: foreground_guard,
+                    _activity: activity,
                 }),
             }))
         })
