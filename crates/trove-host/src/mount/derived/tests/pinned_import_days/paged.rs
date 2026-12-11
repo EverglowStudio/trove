@@ -320,7 +320,9 @@ async fn paged_import_days() {
         .await
         .unwrap();
     assert_eq!(unchanged.file_id, control.file_id);
-    assert_eq!(unchanged.native_incarnation, control.native_incarnation);
+    assert!(weft_mount_catalog::shared_occurrence_ordinal(unchanged.occurrence_id).is_some());
+    assert_eq!(unchanged.native_incarnation, unchanged.occurrence_id.0);
+    assert_ne!(unchanged.native_incarnation, control.native_incarnation);
     let refreshed = lookup_path(&catalog, mount_id, &after_delete, "2026-07-02/video")
         .await
         .unwrap();

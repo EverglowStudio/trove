@@ -1023,8 +1023,9 @@ async fn exercise_similar_media_bucket_cow_refresh() {
     );
 
     // Sibling tier `03-clip-overlap` was CoW-shared in O(1) as a whole subtree, preserving
-    // `file_id` on `03-clip-overlap` and BOTH `file_id` & `native_incarnation` on its
-    // band directory AND child files!
+    // `file_id` on `03-clip-overlap` and its band directory (with generation-scoped
+    // `native_incarnation` on the shared band directory) and BOTH `file_id` & `native_incarnation`
+    // on its child files!
     let clip_tier_after = lookup_catalog_path(&store, mount_id, &root, SIM_TIER_CLIP_OVERLAP).await;
     let clip_band_after =
         lookup_catalog_path(&store, mount_id, &root, "03-clip-overlap/05-under-50MB").await;
@@ -1036,7 +1037,12 @@ async fn exercise_similar_media_bucket_cow_refresh() {
         .clone();
     assert_eq!(clip_tier_after.file_id, clip_tier_before.file_id);
     assert_eq!(clip_band_after.file_id, clip_band_before.file_id);
+    assert!(weft_mount_catalog::shared_occurrence_ordinal(clip_band_after.occurrence_id).is_some());
     assert_eq!(
+        clip_band_after.native_incarnation,
+        clip_band_after.occurrence_id.0
+    );
+    assert_ne!(
         clip_band_after.native_incarnation,
         clip_band_before.native_incarnation
     );

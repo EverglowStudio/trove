@@ -863,7 +863,15 @@ async fn exercise_native_additive_and_enrichment() {
     let beta_creator_after_add =
         lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
     assert_eq!(beta_creator_after_add.file_id, beta_creator_initial.file_id);
+    assert!(
+        weft_mount_catalog::shared_occurrence_ordinal(beta_creator_after_add.occurrence_id)
+            .is_some()
+    );
     assert_eq!(
+        beta_creator_after_add.native_incarnation,
+        beta_creator_after_add.occurrence_id.0
+    );
+    assert_ne!(
         beta_creator_after_add.native_incarnation,
         beta_creator_initial.native_incarnation
     );
@@ -1051,7 +1059,14 @@ async fn exercise_native_hybrid_rename_and_visibility() {
     .await;
     let beta_creator_after = lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
     assert_eq!(beta_creator_after.file_id, beta_creator_before.file_id);
+    assert!(
+        weft_mount_catalog::shared_occurrence_ordinal(beta_creator_after.occurrence_id).is_some()
+    );
     assert_eq!(
+        beta_creator_after.native_incarnation,
+        beta_creator_after.occurrence_id.0
+    );
+    assert_ne!(
         beta_creator_after.native_incarnation,
         beta_creator_before.native_incarnation
     );
@@ -1153,7 +1168,15 @@ async fn exercise_native_hybrid_rename_and_visibility() {
         beta_creator_after_rm.file_id,
         beta_creator_before_rm.file_id
     );
+    assert!(
+        weft_mount_catalog::shared_occurrence_ordinal(beta_creator_after_rm.occurrence_id)
+            .is_some()
+    );
     assert_eq!(
+        beta_creator_after_rm.native_incarnation,
+        beta_creator_after_rm.occurrence_id.0
+    );
+    assert_ne!(
         beta_creator_after_rm.native_incarnation,
         beta_creator_before_rm.native_incarnation
     );
@@ -1566,7 +1589,15 @@ async fn exercise_native_full_fallbacks() {
         beta_creator_b_child_after.file_id,
         beta_creator_b_child_before.file_id
     );
+    assert!(
+        weft_mount_catalog::shared_occurrence_ordinal(beta_creator_b_child_after.occurrence_id)
+            .is_some()
+    );
     assert_eq!(
+        beta_creator_b_child_after.native_incarnation,
+        beta_creator_b_child_after.occurrence_id.0
+    );
+    assert_ne!(
         beta_creator_b_child_after.native_incarnation,
         beta_creator_b_child_before.native_incarnation
     );
@@ -1614,7 +1645,15 @@ async fn exercise_native_full_fallbacks() {
         creator_a_child_after_del.file_id,
         creator_a_child_before_del.file_id
     );
+    assert!(
+        weft_mount_catalog::shared_occurrence_ordinal(creator_a_child_after_del.occurrence_id)
+            .is_some()
+    );
     assert_eq!(
+        creator_a_child_after_del.native_incarnation,
+        creator_a_child_after_del.occurrence_id.0
+    );
+    assert_ne!(
         creator_a_child_after_del.native_incarnation,
         creator_a_child_before_del.native_incarnation
     );
@@ -2132,7 +2171,14 @@ async fn exercise_unowned_hybrid_assign_first_creator() {
     .await;
     let beta_creator_after = lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
     assert_eq!(beta_creator_after.file_id, beta_creator_before.file_id);
+    assert!(
+        weft_mount_catalog::shared_occurrence_ordinal(beta_creator_after.occurrence_id).is_some()
+    );
     assert_eq!(
+        beta_creator_after.native_incarnation,
+        beta_creator_after.occurrence_id.0
+    );
+    assert_ne!(
         beta_creator_after.native_incarnation,
         beta_creator_before.native_incarnation
     );
