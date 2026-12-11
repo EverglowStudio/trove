@@ -8,6 +8,10 @@ use trove_core::library::{
     ItemFilter, ItemQuery, ItemQueryScope, Library,
     catalog::{CATALOG_TYPE, FILE_TYPE},
 };
+pub use trove_core::library::catalog::facts::{
+    SIM_SAVINGS_2GB_PLUS, SIM_SAVINGS_50MB_200MB, SIM_SAVINGS_200MB_500MB, SIM_SAVINGS_500MB_2GB,
+    SIM_SAVINGS_BANDS, SIM_SAVINGS_UNDER_50MB, sim_ignore_signature, sim_savings_band,
+};
 use weft_core::{
     ConnectError,
     items::{
@@ -20,11 +24,21 @@ use weft_core::{
 pub const MEDIA_SIMILARITY_SCHEMA_ID: &str = "trove:catalog:media-similarity-schema:v1";
 /// Additive SchemaSet v2 command ID declaring indexed integer `trove:sim:cluster_num`.
 pub const MEDIA_SIMILARITY_SCHEMA_V2_ID: &str = "trove:catalog:media-similarity-schema:v2";
+/// Additive SchemaSet v3 command ID declaring savings bands, ignore markers, and canonicalize receipts.
+pub const MEDIA_SIMILARITY_SCHEMA_V3_ID: &str = "trove:catalog:media-similarity-schema:v3";
 
 /// Cluster item type (`types: ["trove:catalog", "trove:similarity_cluster"]`).
 pub const SIMILARITY_CLUSTER_TYPE: &str = "trove:similarity_cluster";
 /// External ID namespace for similarity clusters (`ExternalId { namespace, value: cluster_key }`).
 pub const SIMILARITY_CLUSTER_EXT_NS: &str = "trove:sim-cluster";
+/// Ignore marker item type (`types: ["trove:catalog", "trove:similarity_ignore"]`).
+pub const SIMILARITY_IGNORE_TYPE: &str = "trove:similarity_ignore";
+/// External ID namespace for similarity ignore markers.
+pub const SIMILARITY_IGNORE_EXT_NS: &str = "trove:sim-ignore";
+/// Canonicalize receipt item type (`types: ["trove:catalog", "trove:similarity_canonicalize_receipt"]`).
+pub const SIMILARITY_CANONICALIZE_TYPE: &str = "trove:similarity_canonicalize_receipt";
+/// External ID namespace for similarity canonicalize receipts.
+pub const SIMILARITY_CANONICALIZE_EXT_NS: &str = "trove:sim-canonicalize";
 /// Directed relation from `trove:similarity_cluster` to `trove:file`.
 pub const SIMILARITY_MEMBER_RELATION: &str = "trove:similarity_member";
 /// Authoritative source identifier for edges written by this analyzer.
@@ -64,6 +78,15 @@ pub const PROP_SIM_CLUSTER_NUM: &str = "trove:sim:cluster_num";
 pub const SIM_CLUSTER_NUM: &str = PROP_SIM_CLUSTER_NUM;
 pub const PROP_SIM_MEMBER_COUNT: &str = "trove:sim:member_count";
 pub const PROP_SIM_ALGO_VERSION: &str = "trove:sim:algo_version";
+pub const PROP_SIM_RECLAIMABLE_BYTES: &str = "trove:sim:reclaimable_bytes";
+pub const PROP_SIM_SAVINGS_BAND: &str = "trove:sim:savings_band";
+pub const PROP_SIM_IGNORE_SIGNATURE: &str = "trove:sim:ignore_signature";
+pub const PROP_SIM_IGNORED_AT_MS: &str = "trove:sim:ignored_at_ms";
+pub const PROP_SIM_CANONICALIZE_ID: &str = "trove:sim:canonicalize_id";
+pub const PROP_SIM_CANONICALIZE_KEEP_FILE: &str = "trove:sim:keep_file_id";
+pub const PROP_SIM_CANONICALIZE_UNDONE: &str = "trove:sim:undone";
+pub const PROP_SIM_CANONICALIZE_CREATED_AT_MS: &str = "trove:sim:created_at_ms";
+pub const PROP_SIM_CANONICALIZE_RECEIPT: &str = "trove:sim:receipt_json";
 
 // Per-edge (`trove:similarity_member`) properties.
 pub const PROP_SIM_RANK: &str = "trove:sim:rank";
@@ -265,9 +288,42 @@ pub fn media_similarity_schema_v2() -> SchemaSet {
     set
 }
 
-/// Idempotently install `trove:catalog:media-similarity-schema:v1` and additive v2
-/// (`trove:catalog:media-similarity-schema:v2` declaring indexed integer `trove:sim:cluster_num`)
-/// if either is not already present in the workspace.
+/// Build the additive v3 `SchemaSet` declaring reclaimable-bytes savings bands,
+/// ignore markers, and canonicalize rollback receipts without mutating v1 or v2.
+pub fn media_similarity_schema_v3() -> SchemaSet {
+    let mut set = SchemaSet::new(MEDIA_SIMILARITY_SCHEMA_V3_ID);
+    set.item_type(SIMILARITY_IGNORE_TYPE);
+    set.item_type(SIMILARITY_CANONICALIZE_TYPE);
+    for (name, value_type, indexed) in [
+        (PROP_SIM_RECLAIMABLE_BYTES, ItemSchemaValueType::Integer, true),
+        (PROP_SIM_SAVINGS_BAND, ItemSchemaValueType::String, true),
+        (PROP_SIM_IGNORE_SIGNATURE, ItemSchemaValueType::String, true),
+        (PROP_SIM_IGNORED_AT_MS, ItemSchemaValueType::Integer, true),
+        (PROP_SIM_CANONICALIZE_ID, ItemSchemaValueType::String, true),
+        (
+            PROP_SIM_CANONICALIZE_KEEP_FILE,
+            ItemSchemaValueType::String,
+            true,
+        ),
+        (PROP_SIM_CANONICALIZE_UNDONE, ItemSchemaValueType::Bool, true),
+        (
+            PROP_SIM_CANONICALIZE_CREATED_AT_MS,
+            ItemSchemaValueType::Integer,
+            true,
+        ),
+        (
+            PROP_SIM_CANONICALIZE_RECEIPT,
+            ItemSchemaValueType::Object,
+            false,
+        ),
+    ] {
+        set.property(name, value_type, ItemSchemaCardinality::One, indexed);
+    }
+    set
+}
+
+/// Idempotently install additive media similarity SchemaSets v1, v2, and v3
+/// if any is not already present in the workspace.
 pub async fn ensure_similarity_schema(library: &Library) -> Result<bool, ConnectError> {
     let installed_v1 = if is_similarity_schema_installed(library).await? {
         false
@@ -291,7 +347,18 @@ pub async fn ensure_similarity_schema(library: &Library) -> Result<bool, Connect
         )
         .await?
     };
-    Ok(installed_v1 || installed_v2)
+    let installed_v3 = if is_similarity_v3_schema_installed(library).await? {
+        false
+    } else {
+        apply_schema_set_idempotent(
+            library,
+            MEDIA_SIMILARITY_SCHEMA_V3_ID,
+            media_similarity_schema_v3(),
+            is_similarity_v3_schema_installed(library),
+        )
+        .await?
+    };
+    Ok(installed_v1 || installed_v2 || installed_v3)
 }
 
 async fn apply_schema_set_idempotent<F>(
@@ -343,6 +410,21 @@ async fn is_similarity_schema_installed(library: &Library) -> Result<bool, Conne
 async fn is_cluster_num_schema_installed(library: &Library) -> Result<bool, ConnectError> {
     let prop_names = query_schema_definition_names(library, PROPERTY_SCHEMA_TYPE).await?;
     Ok(prop_names.contains(PROP_SIM_CLUSTER_NUM))
+}
+
+async fn is_similarity_v3_schema_installed(library: &Library) -> Result<bool, ConnectError> {
+    let type_names = query_schema_definition_names(library, TYPE_SCHEMA_TYPE).await?;
+    if !type_names.contains(SIMILARITY_IGNORE_TYPE)
+        || !type_names.contains(SIMILARITY_CANONICALIZE_TYPE)
+    {
+        return Ok(false);
+    }
+    let prop_names = query_schema_definition_names(library, PROPERTY_SCHEMA_TYPE).await?;
+    Ok(prop_names.contains(PROP_SIM_RECLAIMABLE_BYTES)
+        && prop_names.contains(PROP_SIM_SAVINGS_BAND)
+        && prop_names.contains(PROP_SIM_IGNORE_SIGNATURE)
+        && prop_names.contains(PROP_SIM_CANONICALIZE_ID)
+        && prop_names.contains(PROP_SIM_CANONICALIZE_RECEIPT))
 }
 
 async fn query_schema_definition_names(

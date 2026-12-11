@@ -870,6 +870,9 @@ message IntegrationTarget {
 // Node-local operations use the strict Rust maintenance command and receipt types.
 message MaintenanceInput { bytes json = 1; }
 message MaintenanceOutput { bytes json = 1; }
+// Similar-media deduplication operations use strict Rust similar_media command and reply types.
+message SimilarMediaInput { bytes json = 1; }
+message SimilarMediaOutput { bytes json = 1; }
 message ReplicaReclamationRequest {
   string workspace_id = 1;
   string after = 2;
@@ -878,6 +881,7 @@ message ReplicaReclamationPage { bytes json = 1; }
 
 service ManagementService {
   rpc Maintenance(MaintenanceInput) returns (MaintenanceOutput);
+  rpc SimilarMedia(SimilarMediaInput) returns (SimilarMediaOutput);
   rpc ReplicaReclamation(ReplicaReclamationRequest) returns (ReplicaReclamationPage);
   rpc AccountInventory(PrivateAccountInput) returns (PrivateAccountOutput);
   rpc ResolveAccount(AccountResolve) returns (AccountQueryReceipt);

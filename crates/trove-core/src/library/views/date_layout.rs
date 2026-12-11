@@ -411,6 +411,7 @@ pub struct SimilarMediaNameInputs<'a> {
     pub clarity_score: i64,
     pub clarity_grade: &'a str,
     pub effective_resolution: i64,
+    pub file_size: u64,
     pub media_kind: &'a str,
     pub match_note: Option<&'a str>,
     pub title: &'a str,
@@ -419,14 +420,67 @@ pub struct SimilarMediaNameInputs<'a> {
     pub role: Option<crate::library::catalog::facts::MediaRole>,
 }
 
+/// Format a positive byte count as a compact human-readable token for
+/// `trove:similar_media` quality brackets (`512B`, `850KB`, `482MB`, `1.42GB`, `12.3GB`).
+pub fn format_similar_media_size(bytes: u64) -> Option<String> {
+    if bytes == 0 {
+        return None;
+    }
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    const TIB: u64 = 1024 * GIB;
+    if bytes < KIB {
+        Some(format!("{bytes}B"))
+    } else if bytes < MIB {
+        let kb = ((bytes as f64) / (KIB as f64)).round() as u64;
+        if kb >= 1024 {
+            Some("1MB".to_owned())
+        } else {
+            Some(format!("{kb}KB"))
+        }
+    } else if bytes < GIB {
+        let mb = ((bytes as f64) / (MIB as f64)).round() as u64;
+        if mb >= 1024 {
+            Some("1.00GB".to_owned())
+        } else {
+            Some(format!("{mb}MB"))
+        }
+    } else if bytes < TIB {
+        let gb = (bytes as f64) / (GIB as f64);
+        if gb < 9.995 {
+            Some(format!("{gb:.2}GB"))
+        } else if gb < 99.95 {
+            Some(format!("{gb:.1}GB"))
+        } else {
+            let rounded = gb.round() as u64;
+            if rounded >= 1024 {
+                Some("1.00TB".to_owned())
+            } else {
+                Some(format!("{rounded}GB"))
+            }
+        }
+    } else {
+        let tb = (bytes as f64) / (TIB as f64);
+        if tb < 9.995 {
+            Some(format!("{tb:.2}TB"))
+        } else if tb < 99.95 {
+            Some(format!("{tb:.1}TB"))
+        } else {
+            Some(format!("{tb:.0}TB"))
+        }
+    }
+}
+
 /// Render a clean NFC UTF-8 `trove:similar_media` filename strictly within
 /// `DATE_LEAF_BUDGET_BYTES` (245 bytes), preserving the original/MIME-checked
 /// file extension FIRST so any collision disambiguation suffix fits within 255B.
 ///
 /// Format:
-/// - Video (`media_kind != "image"`): `"{cluster_key} #{rank:02} [{grade} {eff_res}p Q{q:02}{note}] {title}.{ext}"`
-/// - Image (`media_kind == "image"`): `"{cluster_key} #{rank:02} [{grade} {eff_res}px Q{q:02}{note}] {title}.{ext}"`
-/// - When `effective_resolution <= 0`, omit the resolution token (e.g. `[S Q96]`).
+/// - Video (`media_kind != "image"`): `"{cluster_key} #{rank:02} [{grade} {eff_res}p Q{q:02} {size}{note}] {title}.{ext}"`
+/// - Image (`media_kind == "image"`): `"{cluster_key} #{rank:02} [{grade} {eff_res}px Q{q:02} {size}{note}] {title}.{ext}"`
+/// - When `effective_resolution <= 0`, omit the resolution token (e.g. `[S Q96 482MB]`).
+/// - When `file_size == 0`, omit the size token.
 /// - When `match_note` is absent, empty, or `"EXACT"`, omit `{note}`.
 pub fn render_similar_media_name(
     inputs: &SimilarMediaNameInputs<'_>,
@@ -449,7 +503,7 @@ pub fn render_similar_media_name(
         }
     };
     let quality = inputs.clarity_score.clamp(0, 9999) / 100;
-    let mut bracket_parts = Vec::with_capacity(4);
+    let mut bracket_parts = Vec::with_capacity(5);
     bracket_parts.push(grade);
     if inputs.effective_resolution > 0 {
         let suffix = if inputs.media_kind.eq_ignore_ascii_case("image") {
@@ -460,6 +514,9 @@ pub fn render_similar_media_name(
         bracket_parts.push(format!("{}{suffix}", inputs.effective_resolution));
     }
     bracket_parts.push(format!("Q{quality:02}"));
+    if let Some(size_tok) = format_similar_media_size(inputs.file_size) {
+        bracket_parts.push(size_tok);
+    }
     if let Some(note) = inputs
         .match_note
         .map(sanitize_segment)

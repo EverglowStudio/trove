@@ -1,9 +1,9 @@
-//! Weft CRDT discovery, CRDT cluster hydration on fresh SQLite, Phase 0 byte-exact
-//! flush, Phase 1 parallel analysis + incremental MIH re-clustering, and
-//! `ChangeSummaryBatchPacker`-bounded Lane 1 & Lane 2 single-flight paced sync.
+//! Weft CRDT discovery, CRDT cluster hydration on fresh SQLite, Phase 0 reconciliation,
+//! Phase 1 parallel analysis + incremental MIH re-clustering, CRDT ignore-marker
+//! filtering, and `ChangeSummaryBatchPacker`-bounded Lane 1 & Lane 2 single-flight paced sync.
 
 use crate::{
-    cluster::{build_byte_exact_clusters, build_clusters},
+    cluster::build_clusters,
     contract::{
         ALGO_VERSION, MediaKind, PROP_MEDIA_ANALYSIS_VERSION, PROP_MEDIA_ANALYZED_HASH,
         PROP_MEDIA_BITRATE_BPS, PROP_MEDIA_CLARITY_FLAGS, PROP_MEDIA_CLARITY_GRADE,
@@ -11,22 +11,23 @@ use crate::{
         PROP_MEDIA_FP_ALGO, PROP_MEDIA_FP_DIGEST, PROP_MEDIA_FPS_MILLI, PROP_MEDIA_PDQ_HEX,
         PROP_MEDIA_VPDQ_SUMMARY, PROP_SIM_ALGO_VERSION, PROP_SIM_CLARITY_GRADE,
         PROP_SIM_CLARITY_SCORE, PROP_SIM_CLUSTER_KEY, PROP_SIM_CLUSTER_NUM,
-        PROP_SIM_EFFECTIVE_RESOLUTION, PROP_SIM_MATCH_NOTE, PROP_SIM_MEDIA_KIND,
-        PROP_SIM_MEMBER_COUNT, PROP_SIM_OVERLAP_MS, PROP_SIM_RANK, PROP_SIM_SIMILARITY_BPS,
+        PROP_SIM_EFFECTIVE_RESOLUTION, PROP_SIM_IGNORE_SIGNATURE, PROP_SIM_MATCH_NOTE,
+        PROP_SIM_MEDIA_KIND, PROP_SIM_MEMBER_COUNT, PROP_SIM_OVERLAP_MS, PROP_SIM_RANK,
+        PROP_SIM_RECLAIMABLE_BYTES, PROP_SIM_SAVINGS_BAND, PROP_SIM_SIMILARITY_BPS,
         PROP_SIM_SORT_ORDINAL, PROP_SIM_TIER, SIMILARITY_CLUSTER_EXT_NS, SIMILARITY_CLUSTER_TYPE,
-        SIMILARITY_MEMBER_RELATION, SIMILARITY_SOURCE, SimilarityTier, clarity_grade,
-        ensure_similarity_schema, format_cluster_key, is_empty_media_file,
+        SIMILARITY_IGNORE_TYPE, SIMILARITY_MEMBER_RELATION, SIMILARITY_SOURCE, SimilarityTier,
+        clarity_grade, ensure_similarity_schema, format_cluster_key, is_empty_media_file,
         similarity_cluster_types, sort_ordinal,
     },
     extract::{AnalyzedMedia, ExtractConfig, ExtractError, analyze_media},
-    index::{MihConfig, MihIndex},
+    index::{IndexedMedia, MihConfig, MihIndex, PairMatch},
     state::{
         DiscoveredFile, HydratedCrdtCluster, PendingCas, PendingLane1File, StateDb, StateError,
         StoredCluster, StoredClusterMember, current_epoch_ms,
     },
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -503,12 +504,28 @@ pub async fn hydrate_existing_clusters_from_crdt(
                     .then_with(|| a.file_item_id.cmp(&b.file_item_id))
             });
 
+            let reclaimable_bytes = item
+                .properties
+                .get(PROP_SIM_RECLAIMABLE_BYTES)
+                .and_then(Value::as_i64)
+                .filter(|&v| v >= 0)
+                .map(|v| v as u64)
+                .unwrap_or(0);
+            let savings_band = item
+                .properties
+                .get(PROP_SIM_SAVINGS_BAND)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+
             hydrated.push(HydratedCrdtCluster {
                 cluster_num,
                 cluster_key,
                 crdt_item_id: item.summary.id,
                 tier,
                 media_kind,
+                reclaimable_bytes,
+                savings_band,
                 members,
             });
         }
@@ -520,6 +537,193 @@ pub async fn hydrate_existing_clusters_from_crdt(
     }
 
     Ok(state.hydrate_crdt_clusters(&hydrated)?)
+}
+
+/// Query all alive `trove:similarity_ignore` items from CRDT and return their normalized
+/// lowercase `trove:sim:ignore_signature` digests so ignored clusters are dissolved / never recreated.
+pub async fn load_ignored_signatures(library: &Library) -> Result<HashSet<String>, SyncError> {
+    let mut ignored = HashSet::new();
+    let mut after = String::new();
+    loop {
+        let page = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::All,
+                    predicate: ItemFilter {
+                        types: vec![SIMILARITY_IGNORE_TYPE.into()],
+                        properties: Vec::new(),
+                    }
+                    .into(),
+                    order: Vec::new(),
+                },
+                after,
+                128,
+            )
+            .await?;
+
+        for entry in &page.entries {
+            if !entry.item.alive {
+                continue;
+            }
+            let item = library.get(entry.item.id.clone()).await?;
+            if let Some(sig) = item
+                .properties
+                .get(PROP_SIM_IGNORE_SIGNATURE)
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            {
+                ignored.insert(sig);
+            }
+        }
+
+        if !page.has_more || page.through.is_empty() {
+            break;
+        }
+        after = page.through;
+    }
+    Ok(ignored)
+}
+
+/// Diagnostics for one persisted incremental MIH pair-match update pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PairMatchUpdateStats {
+    pub full_rebuild: bool,
+    pub indexed_cas: usize,
+    pub queried_cas: usize,
+    pub pruned_cas: usize,
+    pub total_pairs: usize,
+}
+
+/// Update persisted SQLite `pair_matches` for one `MediaKind` using incremental MIH
+/// querying (`MihIndex::find_matches_for_indices`) for newly analyzed or changed CAS
+/// hashes, falling back to full `find_all_matches` only on initial bootstrap, empty
+/// cache, material `stop_video_limit` shifts, or when at least half of the corpus changed.
+pub fn update_pair_matches_for_kind(
+    state: &mut StateDb,
+    media_kind: MediaKind,
+    config: &MihConfig,
+) -> Result<(Vec<PairMatch>, PairMatchUpdateStats), StateError> {
+    let pairs_with_digests = state.load_indexed_media_with_digests(media_kind)?;
+    let n = pairs_with_digests.len();
+    let current_stop_limit = config
+        .stop_video_limit
+        .unwrap_or_else(|| ((n as f64) * 0.005).ceil().max(50.0) as usize)
+        .max(1);
+
+    if n < 2 {
+        state.clear_pair_cache(media_kind, current_stop_limit)?;
+        return Ok((
+            Vec::new(),
+            PairMatchUpdateStats {
+                full_rebuild: false,
+                indexed_cas: n,
+                queried_cas: 0,
+                pruned_cas: 0,
+                total_pairs: 0,
+            },
+        ));
+    }
+
+    let (indexed, digests): (Vec<IndexedMedia>, Vec<String>) =
+        pairs_with_digests.into_iter().unzip();
+    let idx_by_cas: HashMap<String, usize> = indexed
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.id.clone(), i))
+        .collect();
+
+    let (cached_stop_limit, cached_cas) = state.pair_cache_state(media_kind)?;
+    let stop_limit_shifted_materially = match cached_stop_limit {
+        None => true,
+        Some(prev) => {
+            prev != current_stop_limit
+                && current_stop_limit.abs_diff(prev) >= (prev / 10).max(5)
+        }
+    };
+
+    let mut query_indices = Vec::new();
+    for (i, (m, digest)) in indexed.iter().zip(&digests).enumerate() {
+        if cached_cas.get(&m.id).map(String::as_str) != Some(digest.as_str()) {
+            query_indices.push(i);
+        }
+    }
+    let mut removed_or_changed = Vec::new();
+    for (cas, old_digest) in &cached_cas {
+        match idx_by_cas.get(cas) {
+            None => removed_or_changed.push(cas.clone()),
+            Some(&i) if digests[i] != *old_digest => removed_or_changed.push(cas.clone()),
+            _ => {}
+        }
+    }
+
+    let needs_full_rebuild = cached_cas.is_empty()
+        || stop_limit_shifted_materially
+        || query_indices.len().saturating_mul(2) >= n;
+
+    if needs_full_rebuild {
+        let mih = MihIndex::build(&indexed, config);
+        let all_matches = mih.find_all_matches(&indexed);
+        let cas_digests: Vec<(String, String)> = indexed
+            .iter()
+            .zip(&digests)
+            .map(|(m, d)| (m.id.clone(), d.clone()))
+            .collect();
+        state.replace_pair_matches(
+            media_kind,
+            mih.stop_video_limit(),
+            &cas_digests,
+            &all_matches,
+        )?;
+        let total_pairs = all_matches.len();
+        return Ok((
+            all_matches,
+            PairMatchUpdateStats {
+                full_rebuild: true,
+                indexed_cas: n,
+                queried_cas: n,
+                pruned_cas: removed_or_changed.len(),
+                total_pairs,
+            },
+        ));
+    }
+
+    let queried_cas = query_indices.len();
+    let pruned_cas = removed_or_changed.len();
+    if !removed_or_changed.is_empty() || !query_indices.is_empty() {
+        let new_matches = if query_indices.is_empty() {
+            Vec::new()
+        } else {
+            let incremental_cfg = MihConfig {
+                stop_video_limit: config.stop_video_limit.or(cached_stop_limit),
+            };
+            let mih = MihIndex::build(&indexed, &incremental_cfg);
+            mih.find_matches_for_indices(&indexed, &query_indices)
+        };
+        let updated_cas: Vec<(String, String)> = query_indices
+            .iter()
+            .map(|&i| (indexed[i].id.clone(), digests[i].clone()))
+            .collect();
+        state.apply_incremental_pair_matches(
+            media_kind,
+            &removed_or_changed,
+            &updated_cas,
+            &new_matches,
+        )?;
+    }
+
+    let persisted = state.load_pair_matches(media_kind, &idx_by_cas)?;
+    let total_pairs = persisted.len();
+    Ok((
+        persisted,
+        PairMatchUpdateStats {
+            full_rebuild: false,
+            indexed_cas: n,
+            queried_cas,
+            pruned_cas,
+            total_pairs,
+        },
+    ))
 }
 
 fn parse_cluster_num(cluster_key: &str) -> Option<i64> {
@@ -628,7 +832,7 @@ where
     Ok(cancelled)
 }
 
-/// Run a complete startup CRDT cluster hydration + Phase 0 (discover + byte-exact flush) +
+/// Run a complete startup CRDT cluster hydration + Phase 0 (discover + reconcile existing clusters) +
 /// Phase 1 (parallel analyze + incremental MIH re-clustering + paced Lane 1 & Lane 2 flush) cycle.
 pub async fn run_analysis_cycle(
     library: &Library,
@@ -642,7 +846,7 @@ pub async fn run_analysis_cycle(
     if !config.dry_run {
         let installed = ensure_similarity_schema(library).await?;
         if installed {
-            tracing::info!("installed additive media similarity SchemaSet v1");
+            tracing::info!("installed additive media similarity SchemaSets (v1/v2/v3)");
         }
     }
 
@@ -658,7 +862,7 @@ pub async fn run_analysis_cycle(
         }
     }
 
-    // === Phase 0: Discover files & immediately flush byte-exact `01-exact` clusters ===
+    // === Phase 0: Discover files & reconcile/dissolve existing or already-analyzed clusters ===
     let discovered = discover_files(library, config.media_kind_filter).await?;
     report.discovered_files =
         state.upsert_discovered_files(&discovered, config.media_kind_filter.kinds())?;
@@ -668,20 +872,48 @@ pub async fn run_analysis_cycle(
     );
 
     let phase0_inputs = state.load_cluster_inputs(config.media_kind_filter.single())?;
-    let phase0_clusters = build_byte_exact_clusters(&phase0_inputs);
-    if !phase0_clusters.is_empty() || state.has_any_clusters()? {
-        let existing_tracks = state.load_indexed_media(config.media_kind_filter.single())?;
-        let initial_clusters = if existing_tracks.len() >= 2 {
-            let mih = MihIndex::build(&existing_tracks, &MihConfig::default());
-            let matches = mih.find_all_matches(&existing_tracks);
-            build_clusters(&phase0_inputs, &matches)
-        } else {
-            phase0_clusters
-        };
-        let stats =
-            state.reconcile_clusters(&initial_clusters, config.media_kind_filter.kinds(), false)?;
+    let existing_tracks_count = state
+        .load_indexed_media(config.media_kind_filter.single())?
+        .len();
+    if existing_tracks_count >= 2 || state.has_any_clusters()? {
+        let alive_crdt_ids = list_alive_crdt_cluster_ids(library, shutdown).await?;
+        let reactivated = state.reactivate_externally_restored_clusters(
+            config.media_kind_filter.kinds(),
+            &alive_crdt_ids,
+        )?;
+        if reactivated > 0 {
+            tracing::info!(
+                reactivated,
+                "reactivated inactive SQLite similarity clusters restored externally in CRDT"
+            );
+        }
+        let ignored_signatures = load_ignored_signatures(library).await?;
+        let mut matches = Vec::new();
+        for &kind in config.media_kind_filter.kinds() {
+            let (kind_matches, _) =
+                update_pair_matches_for_kind(state, kind, &MihConfig::default())?;
+            matches.extend(kind_matches);
+        }
+        let mut initial_clusters = build_clusters(&phase0_inputs, &matches);
+        if !ignored_signatures.is_empty() {
+            initial_clusters.retain(|c| !ignored_signatures.contains(&c.ignore_signature));
+        }
+        let stats = state.reconcile_clusters_with_ignores(
+            &initial_clusters,
+            config.media_kind_filter.kinds(),
+            false,
+            &ignored_signatures,
+        )?;
         tracing::info!(?stats, "phase 0 clusters reconciled");
         if !config.dry_run {
+            mark_drifted_active_clusters_dirty_with_alive_ids(
+                library,
+                state,
+                config.media_kind_filter,
+                &alive_crdt_ids,
+                shutdown,
+            )
+            .await?;
             let flushed = flush_lane2_clusters(library, state, &mut pacer, shutdown).await?;
             report.phase0_clusters_flushed = flushed;
             report.lane2_clusters_flushed += flushed;
@@ -906,25 +1138,45 @@ async fn recluster_and_flush(
     dissolve_unclaimed: bool,
 ) -> Result<(), SyncError> {
     let inputs = state.load_cluster_inputs(config.media_kind_filter.single())?;
-    let indexed = state.load_indexed_media(config.media_kind_filter.single())?;
+    let ignored_signatures = load_ignored_signatures(library).await?;
 
     let mih_started = Instant::now();
-    let pairs = if indexed.len() >= 2 {
-        let mih = MihIndex::build(&indexed, &MihConfig::default());
-        mih.find_all_matches(&indexed)
-    } else {
-        Vec::new()
-    };
-    let clusters = build_clusters(&inputs, &pairs);
-    let stats = state.reconcile_clusters(
+    let mut pairs = Vec::new();
+    let mut indexed_cas = 0usize;
+    let mut queried_cas = 0usize;
+    let mut pruned_cas = 0usize;
+    let mut full_rebuild = false;
+    for &kind in config.media_kind_filter.kinds() {
+        let (kind_pairs, update_stats) =
+            update_pair_matches_for_kind(state, kind, &MihConfig::default())?;
+        indexed_cas += update_stats.indexed_cas;
+        queried_cas += update_stats.queried_cas;
+        pruned_cas += update_stats.pruned_cas;
+        full_rebuild |= update_stats.full_rebuild;
+        pairs.extend(kind_pairs);
+    }
+
+    let mut clusters = build_clusters(&inputs, &pairs);
+    let mut ignored_filtered = 0usize;
+    if !ignored_signatures.is_empty() {
+        let before = clusters.len();
+        clusters.retain(|c| !ignored_signatures.contains(&c.ignore_signature));
+        ignored_filtered = before - clusters.len();
+    }
+    let stats = state.reconcile_clusters_with_ignores(
         &clusters,
         config.media_kind_filter.kinds(),
         dissolve_unclaimed,
+        &ignored_signatures,
     )?;
     tracing::info!(
-        indexed_cas = indexed.len(),
+        indexed_cas,
+        queried_cas,
+        pruned_cas,
+        full_rebuild,
         matched_pairs = pairs.len(),
         active_clusters = clusters.len(),
+        ignored_filtered,
         mih_ms = mih_started.elapsed().as_millis() as u64,
         ?stats,
         "incremental MIH clustering complete"
@@ -1375,6 +1627,188 @@ async fn list_cluster_member_edges(
     Ok(edges)
 }
 
+async fn list_alive_crdt_cluster_ids(
+    library: &Library,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<HashSet<String>, SyncError> {
+    let mut alive_crdt_ids: HashSet<String> = HashSet::new();
+    let mut after = String::new();
+    loop {
+        if *shutdown.borrow() {
+            return Err(SyncError::Cancelled);
+        }
+        let page = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::All,
+                    predicate: ItemFilter {
+                        types: vec![SIMILARITY_CLUSTER_TYPE.into()],
+                        properties: Vec::new(),
+                    }
+                    .into(),
+                    order: Vec::new(),
+                },
+                after,
+                128,
+            )
+            .await?;
+
+        for entry in &page.entries {
+            if entry.item.alive {
+                alive_crdt_ids.insert(entry.item.id.clone());
+            }
+        }
+
+        if !page.has_more || page.through.is_empty() {
+            break;
+        }
+        after = page.through;
+    }
+    Ok(alive_crdt_ids)
+}
+
+/// Compare active clean (`dirty = 0`) SQLite clusters in `media_kind_filter` against
+/// live CRDT `trove:similarity_cluster` items and mark any externally tombstoned or
+/// drifted clusters dirty in SQLite so Lane 2 restores and reconciles them.
+pub async fn mark_drifted_active_clusters_dirty(
+    library: &Library,
+    state: &mut StateDb,
+    media_kind_filter: MediaKindFilter,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<usize, SyncError> {
+    let alive_crdt_ids = list_alive_crdt_cluster_ids(library, shutdown).await?;
+    mark_drifted_active_clusters_dirty_with_alive_ids(
+        library,
+        state,
+        media_kind_filter,
+        &alive_crdt_ids,
+        shutdown,
+    )
+    .await
+}
+
+async fn mark_drifted_active_clusters_dirty_with_alive_ids(
+    library: &Library,
+    state: &mut StateDb,
+    media_kind_filter: MediaKindFilter,
+    alive_crdt_ids: &HashSet<String>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<usize, SyncError> {
+    let active_clean: Vec<StoredCluster> = state
+        .list_active_clusters()?
+        .into_iter()
+        .filter(|c| !c.dirty && media_kind_filter.matches(c.media_kind))
+        .collect();
+    if active_clean.is_empty() {
+        return Ok(0);
+    }
+
+    let mut drifted_cluster_nums = Vec::new();
+    for cluster in &active_clean {
+        if *shutdown.borrow() {
+            return Err(SyncError::Cancelled);
+        }
+        let Some(ref crdt_id) = cluster.crdt_item_id else {
+            drifted_cluster_nums.push(cluster.cluster_num);
+            continue;
+        };
+        if !alive_crdt_ids.contains(crdt_id)
+            || crdt_cluster_has_drifted(library, crdt_id, cluster).await?
+        {
+            drifted_cluster_nums.push(cluster.cluster_num);
+        }
+    }
+
+    if drifted_cluster_nums.is_empty() {
+        return Ok(0);
+    }
+    let marked = state.mark_clusters_dirty(&drifted_cluster_nums)?;
+    tracing::info!(
+        marked_dirty = marked,
+        checked_clusters = active_clean.len(),
+        "detected CRDT drift on active similarity clusters; queued for Lane 2 reconciliation"
+    );
+    Ok(marked)
+}
+
+async fn crdt_cluster_has_drifted(
+    library: &Library,
+    crdt_id: &str,
+    cluster: &StoredCluster,
+) -> Result<bool, SyncError> {
+    let item = match library.get(crdt_id.into()).await {
+        Ok(item) => item,
+        Err(err) if err.code == connectrpc::ErrorCode::NotFound => return Ok(true),
+        Err(err) => return Err(err.into()),
+    };
+    if !item.summary.alive {
+        return Ok(true);
+    }
+
+    // Check key cluster properties (leaving legacy `cluster_num` / `cluster_key` repair
+    // to `backfill_existing_cluster_nums` when the cluster is alive and otherwise intact).
+    let expected_reclaimable = cluster.reclaimable_bytes.min(i64::MAX as u64) as i64;
+    let props_match = item.properties.get(PROP_SIM_TIER).and_then(Value::as_str)
+        == Some(cluster.tier.as_str())
+        && item
+            .properties
+            .get(PROP_SIM_MEDIA_KIND)
+            .and_then(Value::as_str)
+            == Some(cluster.media_kind.as_str())
+        && item
+            .properties
+            .get(PROP_SIM_MEMBER_COUNT)
+            .and_then(Value::as_i64)
+            == Some(cluster.members.len() as i64)
+        && item
+            .properties
+            .get(PROP_SIM_RECLAIMABLE_BYTES)
+            .and_then(Value::as_i64)
+            == Some(expected_reclaimable)
+        && item
+            .properties
+            .get(PROP_SIM_SAVINGS_BAND)
+            .and_then(Value::as_str)
+            == Some(cluster.savings_band.as_str())
+        && item
+            .properties
+            .get(PROP_SIM_ALGO_VERSION)
+            .and_then(Value::as_i64)
+            == Some(ALGO_VERSION);
+    if !props_match {
+        return Ok(true);
+    }
+
+    let existing_edges = list_cluster_member_edges(library, crdt_id).await?;
+    if existing_edges.len() != cluster.members.len() {
+        return Ok(true);
+    }
+    let mut edge_by_child: HashMap<&str, &ItemEdge> = HashMap::with_capacity(existing_edges.len());
+    for edge in &existing_edges {
+        if edge_by_child.insert(edge.child.as_str(), edge).is_some() {
+            return Ok(true);
+        }
+    }
+    for member in &cluster.members {
+        let Some(&edge) = edge_by_child.get(member.file_item_id.as_str()) else {
+            return Ok(true);
+        };
+        let desired_edge_props = build_member_edge_properties(cluster, member);
+        for (k, v) in &desired_edge_props {
+            if edge.properties.get(k) != Some(v) {
+                return Ok(true);
+            }
+        }
+        for opt_key in [PROP_SIM_OVERLAP_MS, PROP_SIM_MATCH_NOTE] {
+            if !desired_edge_props.contains_key(opt_key) && edge.properties.contains_key(opt_key) {
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(false)
+}
+
 async fn reconcile_existing_cluster_in_crdt(
     library: &Library,
     cluster_item_id: &str,
@@ -1383,6 +1817,34 @@ async fn reconcile_existing_cluster_in_crdt(
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), SyncError> {
     let item = library.get(cluster_item_id.into()).await?;
+
+    // If the CRDT cluster item was externally tombstoned (e.g. Canonicalize -> Undo),
+    // restore it FIRST before inspecting live member edges and applying updates so
+    // `EditProperties`/`Link` never write to a tombstoned item and live edges are
+    // accurately enumerated without creating duplicates.
+    if !item.summary.alive {
+        if *shutdown.borrow() {
+            return Err(SyncError::Cancelled);
+        }
+        let restore_muts = vec![ItemMutation::Restore {
+            item: ItemRef::Id(cluster_item_id.into()),
+        }];
+        let cmd = deterministic_command_id(
+            "trove:media-analysis:cluster-restore-v1",
+            &[(cluster.cluster_key.as_str(), cluster.sync_revision)],
+            &restore_muts,
+        )?;
+        let started = Instant::now();
+        let res = library.apply(cmd, None, restore_muts).await?;
+        let rtt = started.elapsed();
+        if !res.receipt.applied || !res.receipt.durable {
+            return Err(SyncError::Connect(ConnectError::internal(
+                "Lane 2 cluster restore Apply failed",
+            )));
+        }
+        pacer.pace_after_apply(rtt, shutdown).await?;
+    }
+
     let existing_edges = list_cluster_member_edges(library, cluster_item_id).await?;
 
     let mut units: Vec<Vec<ItemMutation>> = Vec::new();
@@ -1503,23 +1965,33 @@ async fn delete_cluster_in_crdt(
     pacer: &mut AdaptivePacer,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), SyncError> {
+    let item = match library.get(cluster_item_id.into()).await {
+        Ok(item) => item,
+        Err(err) if err.code == connectrpc::ErrorCode::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
     let existing_edges = match list_cluster_member_edges(library, cluster_item_id).await {
         Ok(e) => e,
         Err(err) if err.code == connectrpc::ErrorCode::NotFound => return Ok(()),
         Err(err) => return Err(err.into()),
     };
+    if !item.summary.alive && existing_edges.is_empty() {
+        return Ok(());
+    }
 
     let mut packer: ChangeSummaryBatchPacker<()> =
         ChangeSummaryBatchPacker::new(ChangeSummaryBudgetLimits::default())?;
     for edge in existing_edges {
         packer.push((), vec![ItemMutation::Unlink { edge_id: edge.id }])?;
     }
-    packer.push(
-        (),
-        vec![ItemMutation::Delete {
-            item: ItemRef::Id(cluster_item_id.into()),
-        }],
-    )?;
+    if item.summary.alive {
+        packer.push(
+            (),
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(cluster_item_id.into()),
+            }],
+        )?;
+    }
 
     for (batch_idx, batch) in packer.finish().into_iter().enumerate() {
         if *shutdown.borrow() {
@@ -1718,6 +2190,14 @@ fn build_cluster_properties(cluster: &StoredCluster) -> Result<ItemProperties, C
     props.insert(
         PROP_SIM_MEMBER_COUNT.into(),
         (cluster.members.len() as i64).into(),
+    );
+    props.insert(
+        PROP_SIM_RECLAIMABLE_BYTES.into(),
+        (cluster.reclaimable_bytes.min(i64::MAX as u64) as i64).into(),
+    );
+    props.insert(
+        PROP_SIM_SAVINGS_BAND.into(),
+        cluster.savings_band.clone().into(),
     );
     props.insert(PROP_SIM_ALGO_VERSION.into(), ALGO_VERSION.into());
     Ok(props)

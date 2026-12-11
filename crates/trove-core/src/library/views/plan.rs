@@ -13,7 +13,8 @@ use crate::library::{
             MEDIA_ROLE, PAGE_ORDINAL, PROVIDER_TAG_KEY, PROVIDER_TAG_REF, RATING100,
             SIM_ALGO_VERSION, SIM_CLARITY_GRADE, SIM_CLARITY_SCORE, SIM_CLUSTER_KEY,
             SIM_CLUSTER_NUM, SIM_EFFECTIVE_RESOLUTION, SIM_MATCH_NOTE, SIM_MEDIA_KIND,
-            SIM_MEMBER_COUNT, SIM_OVERLAP_MS, SIM_RANK, SIM_SIMILARITY_BPS, SIM_SORT_ORDINAL,
+            SIM_MEMBER_COUNT, SIM_OVERLAP_MS, SIM_RANK, SIM_RECLAIMABLE_BYTES, SIM_SAVINGS_BAND,
+            SIM_SIMILARITY_BPS, SIM_SORT_ORDINAL,
             SIM_TIER, SOURCE_HOST, SOURCE_KEY, SOURCE_PARENT_DIR, SOURCE_PROVIDER, SOURCE_REL_PATH,
             SOURCE_ROOT_ID, SOURCE_URL, SUMMARY_PROPERTY, TAG_SCOPE_REF, TimeField,
             USER_NOTE_PROPERTY, VARIANT_KEY, VISIBILITY, WIDTH,
@@ -1205,6 +1206,8 @@ fn is_single_valued_property(key: &str) -> bool {
             | SIM_SIMILARITY_BPS
             | SIM_OVERLAP_MS
             | SIM_MATCH_NOTE
+            | SIM_RECLAIMABLE_BYTES
+            | SIM_SAVINGS_BAND
     ) || TimeField::ALL
         .iter()
         .any(|field| key == field.property() || key == field.civil_property())
@@ -1933,34 +1936,37 @@ mod tests {
         assert_eq!(parse_cluster_bucket_bounds("G00001-G00100", 1001), None);
 
         // Reject invalid bucket_size (0 or > 1000), empty key_path, and non-Cluster unit.
-        let mut bad_zero = presets::similar_media();
-        if let Operation::Branch { branches, .. } = &mut bad_zero.tree.operation
-            && let Operation::ClusterBuckets { bucket_size, .. } = &mut branches[0].next.operation
-        {
-            *bucket_size = 0;
-        }
+        let make_bucket_view = |bucket_size: u32, key_path: Vec<String>| {
+            let mut view = presets::similar_media();
+            view.tree = Node {
+                id: "bucket-test:root".into(),
+                operation: Operation::ClusterBuckets {
+                    key_path,
+                    bucket_size,
+                    next: Box::new(Node {
+                        id: "bucket-test:members".into(),
+                        operation: Operation::ClusterMembers {
+                            relation: crate::library::catalog::SIMILARITY_MEMBER_RELATION.into(),
+                            order_path: vec![SIM_SORT_ORDINAL.into()],
+                        },
+                    }),
+                },
+            };
+            view
+        };
+        let bad_zero = make_bucket_view(0, vec![SIM_CLUSTER_NUM.into()]);
         assert_eq!(
             validate(&bad_zero).unwrap_err().code,
             ErrorCode::InvalidArgument
         );
 
-        let mut bad_large = presets::similar_media();
-        if let Operation::Branch { branches, .. } = &mut bad_large.tree.operation
-            && let Operation::ClusterBuckets { bucket_size, .. } = &mut branches[0].next.operation
-        {
-            *bucket_size = MAX_CLUSTER_BUCKET_SIZE + 1;
-        }
+        let bad_large = make_bucket_view(MAX_CLUSTER_BUCKET_SIZE + 1, vec![SIM_CLUSTER_NUM.into()]);
         assert_eq!(
             validate(&bad_large).unwrap_err().code,
             ErrorCode::InvalidArgument
         );
 
-        let mut bad_path = presets::similar_media();
-        if let Operation::Branch { branches, .. } = &mut bad_path.tree.operation
-            && let Operation::ClusterBuckets { key_path, .. } = &mut branches[0].next.operation
-        {
-            key_path.clear();
-        }
+        let bad_path = make_bucket_view(SIMILAR_MEDIA_BUCKET_SIZE, Vec::new());
         assert_eq!(
             validate(&bad_path).unwrap_err().code,
             ErrorCode::InvalidArgument

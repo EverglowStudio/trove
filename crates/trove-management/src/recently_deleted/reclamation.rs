@@ -237,11 +237,102 @@ impl Candidate {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CanonicalizedPurgePreview {
+    pub recoverable_count: u64,
+    pub unsettled_count: u64,
+    pub estimated_bytes: u64,
+}
+
 impl ManagementStore {
     pub(crate) async fn expire_reclamation_scope(&self, workspace: &str, now: i64) -> Result<()> {
         let tx = self.begin().await?;
         let result = expire(&tx, Some(workspace), now).await.map(|_| ());
         store::finish(tx, result).await
+    }
+
+    pub(crate) async fn preview_canonicalized_trash_purge(
+        &self,
+        workspace: &str,
+        trash_ids: &[String],
+    ) -> Result<CanonicalizedPurgePreview> {
+        if trash_ids.is_empty() {
+            return Ok(CanonicalizedPurgePreview::default());
+        }
+        let settled = Query::select()
+            .column(journal::Column::TrashId)
+            .from(journal::Entity)
+            .and_where(Expr::col(journal::Column::NodeId).eq(&self.node_id))
+            .and_where(Expr::col(journal::Column::Settled).eq(true))
+            .to_owned();
+        let mut recoverable_count = 0u64;
+        let mut unsettled_count = 0u64;
+        let mut unique_cas = std::collections::BTreeMap::<String, u64>::new();
+        for chunk in trash_ids.chunks(128) {
+            let rows = entry::Entity::find()
+                .filter(entry::Column::Workspace.eq(workspace))
+                .filter(entry::Column::TrashId.is_in(chunk.iter().cloned()))
+                .filter(entry::Column::State.is_in([RECOVERABLE, EXPIRED]))
+                .filter(Expr::col(entry::Column::TrashId).not_in_subquery(settled.clone()))
+                .order_by_asc(entry::Column::TrashId)
+                .all(&self.connection)
+                .await?;
+            for row in rows {
+                let decoded = decode_entry(&row)?;
+                let member = decoded.member.into_option().ok_or(Error::Schema)?;
+                let item_file = file(&member).map_err(|_| Error::Schema)?;
+                if row.state == RECOVERABLE {
+                    recoverable_count = recoverable_count.saturating_add(1);
+                }
+                unsettled_count = unsettled_count.saturating_add(1);
+                unique_cas.entry(item_file.hash).or_insert(item_file.size);
+            }
+        }
+        let estimated_bytes = unique_cas
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        Ok(CanonicalizedPurgePreview {
+            recoverable_count,
+            unsettled_count,
+            estimated_bytes,
+        })
+    }
+
+    pub(crate) async fn reclamation_candidates_for_trash_ids(
+        &self,
+        workspace: &str,
+        trash_ids: &[String],
+        cutoff: i64,
+        run_id: uuid::Uuid,
+    ) -> Result<Vec<Candidate>> {
+        if trash_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let settled = Query::select()
+            .column(journal::Column::TrashId)
+            .from(journal::Entity)
+            .and_where(Expr::col(journal::Column::NodeId).eq(&self.node_id))
+            .and_where(Expr::col(journal::Column::Settled).eq(true))
+            .and_where(Expr::col(journal::Column::RunId).ne(run_id.to_string()))
+            .to_owned();
+        let mut candidates = Vec::new();
+        for chunk in trash_ids.chunks(128) {
+            let rows = entry::Entity::find()
+                .filter(entry::Column::Workspace.eq(workspace))
+                .filter(entry::Column::TrashId.is_in(chunk.iter().cloned()))
+                .filter(entry::Column::State.eq(EXPIRED))
+                .filter(entry::Column::ExpiresAtMs.lte(cutoff))
+                .filter(Expr::col(entry::Column::TrashId).not_in_subquery(settled.clone()))
+                .order_by_asc(entry::Column::TrashId)
+                .all(&self.connection)
+                .await?;
+            for row in &rows {
+                candidates.push(Candidate::from_row(row)?);
+            }
+        }
+        candidates.sort_by(|a, b| a.trash_id.cmp(&b.trash_id));
+        Ok(candidates)
     }
 
     pub(crate) async fn next_reclamation(

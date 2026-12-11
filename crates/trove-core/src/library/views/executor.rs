@@ -3196,9 +3196,9 @@ fn cluster_member_entries(rows: Vec<ClusterMemberRow>) -> Result<Vec<ExecutedEnt
         names::canonical_uuid(&row.file.id)?;
         // Never emit 0-byte empty stubs (or missing canonical File payloads) into
         // `similar-media`, even before upstream clustering dissolves an empty group.
-        if row.file.file.as_ref().is_none_or(|f| f.size == 0) {
+        let Some(file_size) = row.file.file.as_ref().map(|f| f.size).filter(|&s| s > 0) else {
             continue;
-        }
+        };
         let cluster_key = row
             .edge_properties
             .get(SIM_CLUSTER_KEY)
@@ -3285,6 +3285,7 @@ fn cluster_member_entries(rows: Vec<ClusterMemberRow>) -> Result<Vec<ExecutedEnt
                 clarity_score,
                 clarity_grade,
                 effective_resolution,
+                file_size,
                 media_kind,
                 match_note,
                 title: &title,

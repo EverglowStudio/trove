@@ -10,6 +10,7 @@ pub mod suppression_export;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use graph::counts_as_member;
 pub use promotion::{
     LocalPromotion, TransferredBinding, WorkMemberPromotionResult, WorkPromotionCrashPoint,
     WorkPromotionOutcome, WorkPromotionRequest,
@@ -71,7 +72,7 @@ impl TrashScope {
         Ok(())
     }
 
-    fn space(&self) -> ItemSpaceKey {
+    pub(crate) fn space(&self) -> ItemSpaceKey {
         ItemSpaceKey {
             app_id: "trove".into(),
             workspace_id: self.workspace.clone(),
@@ -79,7 +80,7 @@ impl TrashScope {
     }
 }
 
-fn now_ms() -> Result<i64> {
+pub(crate) fn now_ms() -> Result<i64> {
     let time = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| Error::Schema)?;
@@ -945,6 +946,106 @@ impl ManagementStore {
         validate_page(after, limit)?;
         let query = entry::Entity::find().filter(entry::Column::State.eq(EXPIRED));
         read_page(&self.connection, query, after, limit).await
+    }
+
+    /// Fail-closed pre-check confirming every trash record in a canonicalize receipt
+    /// is still recoverable (or already restored by this exact undo command).
+    pub(crate) async fn verify_trash_entries_recoverable(
+        &self,
+        scope: &TrashScope,
+        expected: &[(String, u64, String)],
+        now: i64,
+    ) -> Result<()> {
+        let tx = self.begin().await?;
+        let result = async {
+            for (trash_id, deletion_revision, restore_command_id) in expected {
+                let key = RecentlyDeletedKey {
+                    workspace_id: scope.workspace.clone(),
+                    trash_id: trash_id.clone(),
+                    deletion_revision: *deletion_revision,
+                    ..Default::default()
+                };
+                validate_key(scope, &key)?;
+                let row = find(&tx, scope, &key).await?;
+                match row.state {
+                    RECOVERABLE => {
+                        if now >= row.expires_at_ms {
+                            return Err(Error::TrashExpired);
+                        }
+                    }
+                    EXPIRED => return Err(Error::TrashExpired),
+                    RESTORED => {
+                        let existing = command::Entity::find_by_id((
+                            scope.workspace.clone(),
+                            scope.operator.clone(),
+                            restore_command_id.clone(),
+                        ))
+                        .one(&tx)
+                        .await?;
+                        if existing.is_none() {
+                            return Err(Error::Conflict);
+                        }
+                    }
+                    _ => return Err(Error::Schema),
+                }
+            }
+            Ok(())
+        }
+        .await;
+        store::finish(tx, result).await
+    }
+
+    /// Move explicit canonicalized trash entries to expire at `now` while preserving the
+    /// `trashed_at_ms + RETENTION_MS == expires_at_ms` entry invariant.
+    pub(crate) async fn expire_canonicalized_trash_entries(
+        &self,
+        workspace: &str,
+        trash_ids: &[String],
+        now: i64,
+    ) -> Result<u64> {
+        if trash_ids.is_empty() {
+            return Ok(0);
+        }
+        let adjusted_trashed_at_ms = now.checked_sub(RETENTION_MS).ok_or(Error::Capacity)?;
+        let tx = self.begin().await?;
+        let result = async {
+            let mut due_count = 0u64;
+            for chunk in trash_ids.chunks(128) {
+                let rows = entry::Entity::find()
+                    .filter(entry::Column::Workspace.eq(workspace))
+                    .filter(entry::Column::TrashId.is_in(chunk.iter().cloned()))
+                    .filter(entry::Column::State.eq(RECOVERABLE))
+                    .order_by_asc(entry::Column::TrashId)
+                    .all(&tx)
+                    .await?;
+                for row in rows {
+                    if row.expires_at_ms > now {
+                        let mut entry_val: RecentlyDeletedEntry = decode(&row.entry)?;
+                        let mut deletion =
+                            entry_val.deletion.into_option().ok_or(Error::Schema)?;
+                        deletion.trashed_at_ms = adjusted_trashed_at_ms;
+                        deletion.expires_at_ms = now;
+                        entry_val.deletion = Some(deletion).into();
+                        let encoded = encode(&entry_val)?;
+                        let updated = entry::Entity::update_many()
+                            .col_expr(entry::Column::ExpiresAtMs, Expr::val(now))
+                            .col_expr(entry::Column::Entry, Expr::val(encoded))
+                            .filter(entry::Column::TrashId.eq(&row.trash_id))
+                            .filter(entry::Column::Workspace.eq(workspace))
+                            .filter(entry::Column::State.eq(RECOVERABLE))
+                            .exec(&tx)
+                            .await?;
+                        if updated.rows_affected != 1 {
+                            return Err(Error::Conflict);
+                        }
+                    }
+                    due_count = due_count.saturating_add(1);
+                }
+            }
+            Ok(due_count)
+        }
+        .await;
+        store::finish(tx, result).await
     }
 }
 

@@ -1,8 +1,12 @@
 //! Anti-daisy-chain similarity clustering and within-cluster clarity ranking.
 //!
 //! Operates directly on unique `(media_kind, cas_hash)` groups (`CasGroup`):
-//! - Byte-identical `01-exact` groups are formed in O(N) without constructing
-//!   `k * (k - 1) / 2` pairwise edges or quadratic coverage sets.
+//! - Every emitted cluster across ALL 4 tiers MUST span at least 2 distinct
+//!   `cas_hash` values (pure byte-identical same-BLAKE3 files share one CAS
+//!   object and occupy zero extra disk space, so they are never emitted as
+//!   standalone clusters).
+//! - Inside each emitted cluster, at most 1 canonical representative file
+//!   (`groups[g].best_file_idx`) is emitted per unique `CasGroup` (`cas_hash`).
 //! - Perceptual undirected tiers (`01-exact`, `02-high-similar`): connected
 //!   components on `CasGroup` nodes with majority-degree pruning
 //!   (`deg(v) >= ceil((|C| - 1) / 2)`), recursively splitting residual subgraphs
@@ -12,9 +16,15 @@
 //!   their highest-degree hub.
 //! - Within-cluster clarity ranking:
 //!   `(clarity_score DESC, effective_resolution DESC, bitrate_bps DESC, file_size DESC, file_item_id ASC)`.
+//! - Reclaimable storage savings:
+//!   sum of `file_size` across all unique `CasGroup`s in the cluster MINUS the
+//!   `file_size` of rank #1 (the highest-clarity winning `CasGroup`).
 
 use crate::{
-    contract::{CLARITY_FLAG_UPSCALE_SUSPECTED, MediaKind, SimilarityTier, is_empty_media_file},
+    contract::{
+        CLARITY_FLAG_UPSCALE_SUSPECTED, MediaKind, SimilarityTier, is_empty_media_file,
+        sim_ignore_signature, sim_savings_band,
+    },
     index::PairMatch,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -54,13 +64,18 @@ pub struct ComputedCluster {
     pub media_kind: MediaKind,
     /// Deterministic BLAKE3 signature of `(tier, media_kind, sorted file_item_ids)`.
     pub signature: String,
+    /// Reclaimable duplicate storage bytes (sum of unique CAS group sizes minus rank #1 size).
+    pub reclaimable_bytes: u64,
+    /// Fixed descending savings band directory key (`01-2GB+`..`05-under-50MB`).
+    pub savings_band: String,
+    /// Deterministic BLAKE3 signature of `(tier, unique cas_hashes)` for CRDT ignore matching.
+    pub ignore_signature: String,
     pub members: Vec<RankedClusterMember>,
 }
 
 #[derive(Clone, Debug)]
 struct CasGroup {
-    file_indices: Vec<usize>,
-    /// Index of the best-ranked file inside `file_indices`.
+    /// Index of the best-ranked canonical representative file for this `cas_hash`.
     best_file_idx: usize,
     duration_ms: u64,
     clarity_score: i64,
@@ -79,24 +94,19 @@ struct GroupEdge {
 
 type UndirectedGroupCluster = (Vec<usize>, HashMap<(usize, usize), GroupEdge>);
 
-/// Compute clusters for Phase 0 (byte-identical `cas_hash` groups only) in O(N).
-pub fn build_byte_exact_clusters(items: &[ClusterInputItem]) -> Vec<ComputedCluster> {
-    build_clusters(items, &[])
-}
-
 /// Compute all 4 tiers of similarity clusters from discovered files + MIH `PairMatch`es
-/// keyed by `cas_hash` (in `PairMatch::id_a` / `id_b`), avoiding quadratic byte-exact
-/// pair expansion.
+/// keyed by `cas_hash` (in `PairMatch::id_a` / `id_b`), requiring `>= 2` distinct
+/// `cas_hash` values per cluster and emitting 1 canonical representative file per `CasGroup`.
 pub fn build_clusters(
     items: &[ClusterInputItem],
     cas_matches: &[PairMatch],
 ) -> Vec<ComputedCluster> {
-    if items.len() < 2 {
+    if items.len() < 2 || cas_matches.is_empty() {
         return Vec::new();
     }
 
     // 1. Group files by unique `(media_kind, cas_hash)` in O(N), strictly excluding
-    //    0-byte and empty-BLAKE3 stubs.
+    //    0-byte and empty-BLAKE3 stubs, selecting 1 canonical representative per `CasGroup`.
     let mut group_id_by_key: HashMap<(MediaKind, String), usize> = HashMap::new();
     let mut groups: Vec<CasGroup> = Vec::new();
     let mut file_to_group: Vec<usize> = vec![usize::MAX; items.len()];
@@ -107,7 +117,6 @@ pub fn build_clusters(
         }
         let key = (item.media_kind, item.cas_hash.clone());
         let g_idx = if let Some(&existing) = group_id_by_key.get(&key) {
-            groups[existing].file_indices.push(f_idx);
             if compare_items(&items[f_idx], &items[groups[existing].best_file_idx]).is_lt() {
                 groups[existing].best_file_idx = f_idx;
             }
@@ -118,7 +127,6 @@ pub fn build_clusters(
             let idx = groups.len();
             group_id_by_key.insert(key, idx);
             groups.push(CasGroup {
-                file_indices: vec![f_idx],
                 best_file_idx: f_idx,
                 duration_ms: item.duration_ms,
                 clarity_score: item.clarity_score,
@@ -126,6 +134,10 @@ pub fn build_clusters(
             idx
         };
         file_to_group[f_idx] = g_idx;
+    }
+
+    if groups.len() < 2 {
+        return Vec::new();
     }
 
     // 2. Map MIH CAS-level matches directly to `CasGroup` edges (zero file-pair expansion!).
@@ -168,28 +180,26 @@ pub fn build_clusters(
     let mut out = Vec::new();
     // Coverage tracked strictly at unique `CasGroup` pair granularity (never k*(k-1)/2 file pairs).
     let mut covered_group_pairs: HashSet<(usize, usize)> = HashSet::new();
-    let mut group_in_exact_perceptual: Vec<bool> = vec![false; groups.len()];
     // Map each `CasGroup` to its canonical `01-exact` representative `CasGroup` for clip-hub dedup.
     let mut exact_canonical_group: HashMap<usize, usize> = HashMap::new();
 
-    // 3a. Tier 1 (`01-exact`) perceptual clusters over `CasGroup` nodes.
+    // 3. Tier 1 (`01-exact`) perceptual clusters over `>= 2` distinct `CasGroup` nodes
+    //    (1 canonical representative file per unique `cas_hash`).
     let exact_group_clusters = cluster_undirected_majority_degree(&exact_edges);
     for (g_nodes, g_edge_map) in exact_group_clusters {
-        let mut expanded_files = Vec::new();
-        for &g in &g_nodes {
-            group_in_exact_perceptual[g] = true;
-            expanded_files.extend_from_slice(&groups[g].file_indices);
-        }
-        let cluster = finalize_cluster(
+        let rep_files: Vec<usize> = g_nodes.iter().map(|&g| groups[g].best_file_idx).collect();
+        let Some(cluster) = finalize_cluster(
             SimilarityTier::Exact,
             items,
             &file_to_group,
-            &expanded_files,
+            &rep_files,
             &g_edge_map,
             None,
-        );
+        ) else {
+            continue;
+        };
         if let Some(best_id) = cluster.members.first().map(|m| m.file_item_id.as_str())
-            && let Some(&best_f_idx) = expanded_files
+            && let Some(&best_f_idx) = rep_files
                 .iter()
                 .find(|&&fi| items[fi].file_item_id == best_id)
         {
@@ -202,21 +212,6 @@ pub fn build_clusters(
         out.push(cluster);
     }
 
-    // 3b. Pure byte-identical `01-exact` groups (O(N), zero pairwise edges!).
-    let empty_edges: HashMap<(usize, usize), GroupEdge> = HashMap::new();
-    for (g_idx, group) in groups.iter().enumerate() {
-        if !group_in_exact_perceptual[g_idx] && group.file_indices.len() >= 2 {
-            out.push(finalize_cluster(
-                SimilarityTier::Exact,
-                items,
-                &file_to_group,
-                &group.file_indices,
-                &empty_edges,
-                None,
-            ));
-        }
-    }
-
     // 4. Tier 2 (`02-high-similar`) over `CasGroup` nodes, excluding pairs already in `01-exact`.
     let filtered_high: Vec<GroupEdge> = high_edges
         .into_iter()
@@ -226,19 +221,18 @@ pub fn build_clusters(
         if all_group_pairs_covered(&g_nodes, &covered_group_pairs) {
             continue;
         }
-        let mut expanded_files = Vec::new();
-        for &g in &g_nodes {
-            expanded_files.extend_from_slice(&groups[g].file_indices);
-        }
-        out.push(finalize_cluster(
+        let rep_files: Vec<usize> = g_nodes.iter().map(|&g| groups[g].best_file_idx).collect();
+        if let Some(cluster) = finalize_cluster(
             SimilarityTier::HighSimilar,
             items,
             &file_to_group,
-            &expanded_files,
+            &rep_files,
             &g_edge_map,
             None,
-        ));
-        mark_covered_group_pairs(&g_nodes, &mut covered_group_pairs);
+        ) {
+            out.push(cluster);
+            mark_covered_group_pairs(&g_nodes, &mut covered_group_pairs);
+        }
     }
 
     // 5. Tier 3 (`03-clip-overlap`): hub-centered on canonical longest source `CasGroup`.
@@ -290,22 +284,24 @@ pub fn build_clusters(
         }
         let hub_file = groups[hub_g].best_file_idx;
         let mut g_nodes = vec![hub_g];
-        let mut expanded_files = vec![hub_file];
+        let mut rep_files = vec![hub_file];
         let mut g_edge_map: HashMap<(usize, usize), GroupEdge> = HashMap::new();
         for (clip_g, edge) in clip_entries {
             g_nodes.push(clip_g);
-            expanded_files.extend_from_slice(&groups[clip_g].file_indices);
+            rep_files.push(groups[clip_g].best_file_idx);
             g_edge_map.insert((hub_g.min(clip_g), hub_g.max(clip_g)), edge);
         }
-        out.push(finalize_cluster(
+        if let Some(cluster) = finalize_cluster(
             SimilarityTier::ClipOverlap,
             items,
             &file_to_group,
-            &expanded_files,
+            &rep_files,
             &g_edge_map,
             Some(hub_file),
-        ));
-        mark_covered_group_pairs(&g_nodes, &mut covered_group_pairs);
+        ) {
+            out.push(cluster);
+            mark_covered_group_pairs(&g_nodes, &mut covered_group_pairs);
+        }
     }
 
     // 6. Tier 4 (`04-edit-match`): hub-centered greedy star grouping on `CasGroup` nodes.
@@ -346,34 +342,35 @@ pub fn build_clusters(
             break;
         };
         let hub_file = groups[hub_g].best_file_idx;
-        let mut expanded_files = groups[hub_g].file_indices.clone();
+        let mut rep_files = vec![hub_file];
         let mut g_edge_map: HashMap<(usize, usize), GroupEdge> = HashMap::new();
         assigned_edit.insert(hub_g);
         if let Some(nbrs) = edit_adj.get(&hub_g) {
             for (nb, edge) in nbrs {
                 if assigned_edit.insert(*nb) {
-                    expanded_files.extend_from_slice(&groups[*nb].file_indices);
+                    rep_files.push(groups[*nb].best_file_idx);
                     g_edge_map.insert((hub_g.min(*nb), hub_g.max(*nb)), edge.clone());
                 }
             }
         }
-        if expanded_files.len() >= 2 {
-            out.push(finalize_cluster(
-                SimilarityTier::EditMatch,
-                items,
-                &file_to_group,
-                &expanded_files,
-                &g_edge_map,
-                Some(hub_file),
-            ));
+        if let Some(cluster) = finalize_cluster(
+            SimilarityTier::EditMatch,
+            items,
+            &file_to_group,
+            &rep_files,
+            &g_edge_map,
+            Some(hub_file),
+        ) {
+            out.push(cluster);
         }
     }
 
-    // Deterministic output ordering across runs.
+    // Deterministic output ordering across runs (largest reclaimable savings first per tier).
     out.sort_by(|a, b| {
         a.tier
             .cmp(&b.tier)
             .then_with(|| a.media_kind.cmp(&b.media_kind))
+            .then_with(|| b.reclaimable_bytes.cmp(&a.reclaimable_bytes))
             .then_with(|| b.members.len().cmp(&a.members.len()))
             .then_with(|| a.signature.cmp(&b.signature))
     });
@@ -548,22 +545,25 @@ fn finalize_cluster(
     file_indices: &[usize],
     group_edge_map: &HashMap<(usize, usize), GroupEdge>,
     explicit_hub_file: Option<usize>,
-) -> ComputedCluster {
+) -> Option<ComputedCluster> {
+    if file_indices.len() < 2 {
+        return None;
+    }
     let media_kind = items[file_indices[0]].media_kind;
     let mut sorted_files = file_indices.to_vec();
     sorted_files.sort_by(|&ai, &bi| compare_items(&items[ai], &items[bi]));
 
-    let anchor_file = explicit_hub_file.unwrap_or(sorted_files[0]);
+    // Guarantee at most 1 canonical representative per unique `cas_hash` and `>= 2` distinct CAS hashes.
+    let mut seen_cas: BTreeSet<&str> = BTreeSet::new();
+    sorted_files.retain(|&fi| seen_cas.insert(items[fi].cas_hash.as_str()));
+    if sorted_files.len() < 2 {
+        return None;
+    }
+
+    let anchor_file = explicit_hub_file
+        .filter(|&hub| sorted_files.contains(&hub))
+        .unwrap_or(sorted_files[0]);
     let anchor_group = file_to_group[anchor_file];
-    let all_byte_identical = sorted_files
-        .iter()
-        .all(|&fi| file_to_group[fi] == anchor_group);
-    let anchor_has_byte_dup = sorted_files
-        .iter()
-        .filter(|&&fi| file_to_group[fi] == anchor_group)
-        .take(2)
-        .count()
-        >= 2;
 
     let distinct_groups: Vec<usize> = {
         let mut s = BTreeSet::new();
@@ -572,6 +572,20 @@ fn finalize_cluster(
         }
         s.into_iter().collect()
     };
+    if distinct_groups.len() < 2 {
+        return None;
+    }
+
+    // Reclaimable bytes = sum of file_size across all unique CasGroups minus rank #1 (sorted_files[0]).
+    let reclaimable_bytes: u64 = sorted_files
+        .iter()
+        .skip(1)
+        .fold(0u64, |acc, &fi| acc.saturating_add(items[fi].file_size));
+    let savings_band = sim_savings_band(reclaimable_bytes).to_owned();
+    let ignore_signature = sim_ignore_signature(
+        tier.as_str(),
+        sorted_files.iter().map(|&fi| items[fi].cas_hash.as_str()),
+    );
 
     let mut members = Vec::with_capacity(sorted_files.len());
     for (pos, &f_idx) in sorted_files.iter().enumerate() {
@@ -581,13 +595,9 @@ fn finalize_cluster(
         let is_upscale = (item.clarity_flags & CLARITY_FLAG_UPSCALE_SUSPECTED) != 0;
 
         let (similarity_bps, overlap_ms, mut match_note) = if f_idx == anchor_file {
-            if all_byte_identical {
-                (10_000, None, Some("BYTE".into()))
-            } else if explicit_hub_file.is_some() {
+            if explicit_hub_file.is_some() {
                 let max_ov = group_edge_map.values().filter_map(|e| e.overlap_ms).max();
                 (10_000, max_ov, None)
-            } else if anchor_has_byte_dup {
-                (10_000, None, Some("BYTE".into()))
             } else {
                 let best_edge = best_incident_group_edge(g_idx, &distinct_groups, group_edge_map);
                 let sim = best_edge.map(|e| e.similarity_bps).unwrap_or(10_000);
@@ -595,8 +605,6 @@ fn finalize_cluster(
                 let note = best_edge.and_then(|e| e.match_note.clone());
                 (sim, ov, note)
             }
-        } else if g_idx == anchor_group {
-            (10_000, None, Some("BYTE".into()))
         } else if let Some(e) =
             group_edge_map.get(&(g_idx.min(anchor_group), g_idx.max(anchor_group)))
         {
@@ -635,12 +643,15 @@ fn finalize_cluster(
         members.iter().map(|m| m.file_item_id.as_str()),
     );
 
-    ComputedCluster {
+    Some(ComputedCluster {
         tier,
         media_kind,
         signature,
+        reclaimable_bytes,
+        savings_band,
+        ignore_signature,
         members,
-    }
+    })
 }
 
 fn best_incident_group_edge<'a>(

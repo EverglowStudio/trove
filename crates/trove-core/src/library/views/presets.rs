@@ -23,7 +23,7 @@ pub const SIMILAR_MEDIA_VIEW: &str = "trove:similar_media";
 pub const SIMILAR_MEDIA_QUERY: &str = "trove:similar_media:clusters";
 pub const VIEW_VERSION: u32 = 1;
 pub const DATE_TYPE_VIEW_VERSION: u32 = 9;
-pub const SIMILAR_MEDIA_VIEW_VERSION: u32 = 2;
+pub const SIMILAR_MEDIA_VIEW_VERSION: u32 = 3;
 pub const ARTIFACT_RELATION: &str = WORK_ARTIFACT_RELATION;
 pub const FILE_RELATION: &str = ARTIFACT_FILE_RELATION;
 pub const MAX_MANIFEST_PROVIDERS: usize = 64;
@@ -1167,32 +1167,46 @@ pub fn similar_media_query() -> QuerySpec {
 
 /// Built-in `trove:similar_media` view partitioned into 4 fixed mutually-exclusive
 /// similarity tier directories (`01-exact`..`04-edit-match`), subdivided into
-/// 100-cluster range folders (`G00001-G00100`, `G00101-G00200`, ...), listing
-/// sharpness-ranked cluster members ordered by `trove:sim:sort_ordinal`.
+/// 5 descending reclaimable-savings band folders (`01-2GB+`..`05-under-50MB`,
+/// omitted when empty), listing sharpness-ranked cluster members ordered by
+/// `trove:sim:sort_ordinal`.
 pub fn similar_media() -> ViewDefinition {
     let branches = SIM_TIERS
         .into_iter()
-        .map(|tier| Branch {
-            id: tier.into(),
-            label: tier.into(),
-            predicate: property(SIM_TIER, tier),
-            date_sources: Vec::new(),
-            independent: true,
-            omit_if_empty: false,
-            next: node(
-                &format!("similar_media:{tier}:buckets"),
-                Operation::ClusterBuckets {
-                    key_path: vec![SIM_CLUSTER_NUM.into()],
-                    bucket_size: plan::SIMILAR_MEDIA_BUCKET_SIZE,
-                    next: Box::new(node(
-                        &format!("similar_media:{tier}:members"),
+        .map(|tier| {
+            let band_branches = SIM_SAVINGS_BANDS
+                .into_iter()
+                .map(|band| Branch {
+                    id: band.into(),
+                    label: band.into(),
+                    predicate: property(SIM_SAVINGS_BAND, band),
+                    date_sources: Vec::new(),
+                    independent: true,
+                    omit_if_empty: true,
+                    next: node(
+                        &format!("similar_media:{tier}:{band}:members"),
                         Operation::ClusterMembers {
                             relation: SIMILARITY_MEMBER_RELATION.into(),
                             order_path: vec![SIM_SORT_ORDINAL.into()],
                         },
-                    )),
-                },
-            ),
+                    ),
+                })
+                .collect();
+            Branch {
+                id: tier.into(),
+                label: tier.into(),
+                predicate: property(SIM_TIER, tier),
+                date_sources: Vec::new(),
+                independent: true,
+                omit_if_empty: false,
+                next: node(
+                    &format!("similar_media:{tier}:bands"),
+                    Operation::Branch {
+                        branches: band_branches,
+                        directories: true,
+                    },
+                ),
+            }
         })
         .collect();
     ViewDefinition {

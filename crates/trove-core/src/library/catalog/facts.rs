@@ -46,9 +46,13 @@ pub const DATE_FACTS: &str = "trove:date_facts";
 pub const PRESENTATION_FACTS: &str = "trove:presentation_facts";
 
 // Media analysis and similarity CRDT contract constants.
-pub use super::schema::{MEDIA_SIMILARITY_SCHEMA_ID, MEDIA_SIMILARITY_SCHEMA_V2_ID};
+pub use super::schema::{
+    MEDIA_SIMILARITY_SCHEMA_ID, MEDIA_SIMILARITY_SCHEMA_V2_ID, MEDIA_SIMILARITY_SCHEMA_V3_ID,
+};
 pub use super::{
-    SIMILARITY_CLUSTER_NAMESPACE, SIMILARITY_CLUSTER_TYPE, SIMILARITY_MEMBER_RELATION,
+    SIMILARITY_CANONICALIZE_NAMESPACE, SIMILARITY_CANONICALIZE_TYPE, SIMILARITY_CLUSTER_NAMESPACE,
+    SIMILARITY_CLUSTER_TYPE, SIMILARITY_IGNORE_NAMESPACE, SIMILARITY_IGNORE_TYPE,
+    SIMILARITY_MEMBER_RELATION,
 };
 
 // Per-file (`trove:file`) media analysis properties (intentionally outside view HYDRATION_PATHS).
@@ -81,6 +85,15 @@ pub const SIM_EFFECTIVE_RESOLUTION: &str = "trove:sim:effective_resolution";
 pub const SIM_SIMILARITY_BPS: &str = "trove:sim:similarity_bps";
 pub const SIM_OVERLAP_MS: &str = "trove:sim:overlap_ms";
 pub const SIM_MATCH_NOTE: &str = "trove:sim:match_note";
+pub const SIM_RECLAIMABLE_BYTES: &str = "trove:sim:reclaimable_bytes";
+pub const SIM_SAVINGS_BAND: &str = "trove:sim:savings_band";
+pub const SIM_IGNORE_SIGNATURE: &str = "trove:sim:ignore_signature";
+pub const SIM_IGNORED_AT_MS: &str = "trove:sim:ignored_at_ms";
+pub const SIM_CANONICALIZE_ID: &str = "trove:sim:canonicalize_id";
+pub const SIM_CANONICALIZE_KEEP_FILE: &str = "trove:sim:keep_file_id";
+pub const SIM_CANONICALIZE_UNDONE: &str = "trove:sim:undone";
+pub const SIM_CANONICALIZE_CREATED_AT_MS: &str = "trove:sim:created_at_ms";
+pub const SIM_CANONICALIZE_RECEIPT: &str = "trove:sim:receipt_json";
 
 // Fixed similarity tier directory keys for `trove:similar_media`.
 pub const SIM_TIER_EXACT: &str = "01-exact";
@@ -93,6 +106,57 @@ pub const SIM_TIERS: [&str; 4] = [
     SIM_TIER_CLIP_OVERLAP,
     SIM_TIER_EDIT_MATCH,
 ];
+
+// Fixed reclaimable-savings band directory keys (largest savings first).
+pub const SIM_SAVINGS_2GB_PLUS: &str = "01-2GB+";
+pub const SIM_SAVINGS_500MB_2GB: &str = "02-500MB-2GB";
+pub const SIM_SAVINGS_200MB_500MB: &str = "03-200MB-500MB";
+pub const SIM_SAVINGS_50MB_200MB: &str = "04-50MB-200MB";
+pub const SIM_SAVINGS_UNDER_50MB: &str = "05-under-50MB";
+pub const SIM_SAVINGS_BANDS: [&str; 5] = [
+    SIM_SAVINGS_2GB_PLUS,
+    SIM_SAVINGS_500MB_2GB,
+    SIM_SAVINGS_200MB_500MB,
+    SIM_SAVINGS_50MB_200MB,
+    SIM_SAVINGS_UNDER_50MB,
+];
+
+/// Map a cluster's reclaimable duplicate byte count into its fixed descending savings band.
+pub fn sim_savings_band(reclaimable_bytes: u64) -> &'static str {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    if reclaimable_bytes >= 2 * GIB {
+        SIM_SAVINGS_2GB_PLUS
+    } else if reclaimable_bytes >= 500 * MIB {
+        SIM_SAVINGS_500MB_2GB
+    } else if reclaimable_bytes >= 200 * MIB {
+        SIM_SAVINGS_200MB_500MB
+    } else if reclaimable_bytes >= 50 * MIB {
+        SIM_SAVINGS_50MB_200MB
+    } else {
+        SIM_SAVINGS_UNDER_50MB
+    }
+}
+
+/// Deterministic lowercase BLAKE3 signature identifying an ignored `(tier, cas_hashes)` set.
+pub fn sim_ignore_signature<S: AsRef<str>>(
+    tier: &str,
+    cas_hashes: impl IntoIterator<Item = S>,
+) -> String {
+    let unique: std::collections::BTreeSet<String> = cas_hashes
+        .into_iter()
+        .map(|h| h.as_ref().trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ignore:v1:");
+    hasher.update(tier.trim().as_bytes());
+    for hash in &unique {
+        hasher.update(b":");
+        hasher.update(hash.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
 
 /// Allowed `trove:body_format` values (lowercase ASCII format identifiers).
 pub const ALLOWED_BODY_FORMATS: &[&str] =

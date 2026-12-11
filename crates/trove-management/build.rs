@@ -32,6 +32,7 @@ fn main() {
         "SetTagParentRequest",
         "RemoveTagParentRequest",
         "ListTagTaxonomyConflictsRequest",
+        "SimilarMediaInput",
     ] {
         types.message_attributes.push((
             format!(".trove.management.v1.{message}"),

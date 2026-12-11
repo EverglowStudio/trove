@@ -240,6 +240,28 @@ impl ManagementService for Rpc {
         }
     );
 
+    async fn similar_media<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, SimilarMediaInput>,
+    ) -> ServiceResult<impl Encodable<SimilarMediaOutput> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        crate::store::known_fields(&request)
+            .map_err(|error| Failure::record(error, "similar_media_input").connect_error())?;
+        let command = crate::similar_media::decode(&request.json)
+            .map_err(|error| Failure::record(error, "similar_media_input").connect_error())?;
+        let scope = self.trash_scope(&context, command.workspace_id())?;
+        self.finish("similar_media", async move {
+            let result = Box::pin(self.management.similar_media(&scope, command)).await?;
+            Ok(SimilarMediaOutput {
+                json: crate::similar_media::encode(&result)?,
+                ..Default::default()
+            })
+        })
+        .await
+    }
+
     async fn account_inventory<'a>(
         &'a self,
         context: RequestContext,

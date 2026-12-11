@@ -23,9 +23,10 @@ pub use batch_budget::{
 pub use facts::LOCKED_FIELDS_PROPERTY;
 pub use person::{CONFIDENCE_PROPERTY, MergePersonsResult, PersonIdentityLink};
 pub use schema::{
-    MEDIA_SIMILARITY_SCHEMA_ID, MEDIA_SIMILARITY_SCHEMA_V2_ID, media_similarity,
-    media_similarity as media_similarity_schema, media_similarity_v2,
-    media_similarity_v2 as media_similarity_schema_v2, schema,
+    MEDIA_SIMILARITY_SCHEMA_ID, MEDIA_SIMILARITY_SCHEMA_V2_ID, MEDIA_SIMILARITY_SCHEMA_V3_ID,
+    media_similarity, media_similarity as media_similarity_schema, media_similarity_v2,
+    media_similarity_v2 as media_similarity_schema_v2, media_similarity_v3,
+    media_similarity_v3 as media_similarity_schema_v3, schema,
 };
 pub use subscription::*;
 pub use taxonomy::{
@@ -60,6 +61,10 @@ pub const SOURCE_LOCATION_TYPE: &str = "trove:source_location";
 pub const TAG_TYPE: &str = "trove:tag";
 pub const SIMILARITY_CLUSTER_TYPE: &str = "trove:similarity_cluster";
 pub const SIMILARITY_CLUSTER_NAMESPACE: &str = "trove:sim-cluster";
+pub const SIMILARITY_IGNORE_TYPE: &str = "trove:similarity_ignore";
+pub const SIMILARITY_IGNORE_NAMESPACE: &str = "trove:sim-ignore";
+pub const SIMILARITY_CANONICALIZE_TYPE: &str = "trove:similarity_canonicalize_receipt";
+pub const SIMILARITY_CANONICALIZE_NAMESPACE: &str = "trove:sim-canonicalize";
 
 pub const PERSON_IDENTITY_RELATION: &str = "trove:identity";
 pub const AUTHORED_RELATION: &str = "trove:authored";
@@ -386,6 +391,12 @@ impl<'a> Catalog<'a> {
         schema::media_similarity_v2()
     }
 
+    /// Canonical additive media-similarity v3 schema declarations declaring
+    /// reclaimable-bytes savings bands, ignore markers, and canonicalize receipts.
+    pub fn media_similarity_schema_v3() -> weft_core::items::schema::SchemaSet {
+        schema::media_similarity_v3()
+    }
+
     /// Install shared schema Items and their query indexes. Fails closed before
     /// emitting any write when an incompatible older Catalog schema already exists.
     /// The final durable receipt carries the stable identities installed by the schema command.
@@ -411,6 +422,10 @@ impl<'a> Catalog<'a> {
         self.library
             .client
             .item_apply(schema::media_similarity_v2().command(space.clone())?)
+            .await?;
+        self.library
+            .client
+            .item_apply(schema::media_similarity_v3().command(space.clone())?)
             .await?;
         let installed = self
             .library

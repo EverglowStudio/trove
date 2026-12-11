@@ -468,7 +468,7 @@ struct Siblings {
     work: bool,
 }
 
-fn counts_as_member(artifact: &Item, binding: &ItemEdge) -> bool {
+pub(crate) fn counts_as_member(artifact: &Item, binding: &ItemEdge) -> bool {
     matches!(
         binding
             .properties

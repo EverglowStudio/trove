@@ -137,6 +137,14 @@ impl ViewFootprint {
                             && !self
                                 .types
                                 .contains(crate::library::catalog::SIMILARITY_CLUSTER_TYPE))
+                        || (ty == crate::library::catalog::SIMILARITY_IGNORE_TYPE
+                            && !self
+                                .types
+                                .contains(crate::library::catalog::SIMILARITY_IGNORE_TYPE))
+                        || (ty == crate::library::catalog::SIMILARITY_CANONICALIZE_TYPE
+                            && !self
+                                .types
+                                .contains(crate::library::catalog::SIMILARITY_CANONICALIZE_TYPE))
                 })
         };
         if !summary.membership_item_ids.is_empty() {
@@ -464,6 +472,8 @@ impl ViewFootprint {
                     crate::library::catalog::facts::SIM_MEDIA_KIND,
                     crate::library::catalog::facts::SIM_OVERLAP_MS,
                     crate::library::catalog::facts::SIM_MATCH_NOTE,
+                    crate::library::catalog::facts::SIM_RECLAIMABLE_BYTES,
+                    crate::library::catalog::facts::SIM_SAVINGS_BAND,
                     crate::library::catalog::facts::PRESENTATION_FACTS,
                     crate::library::catalog::facts::MEDIA_MIME,
                     crate::library::catalog::facts::MEDIA_ROLE,
@@ -549,8 +559,8 @@ impl ViewPlan {
     }
 
     /// True when this view matches the canonical `trove:similar_media` layout
-    /// partitioned by `trove:sim:tier` and `trove:sim:cluster_num` buckets,
-    /// enabling bucket-scoped CoW incremental refresh.
+    /// partitioned by `trove:sim:tier` and `trove:sim:savings_band`,
+    /// enabling band-scoped CoW incremental refresh.
     pub fn has_partitioned_similar_media(&self, root: &DirectoryKey) -> bool {
         let mut expected = presets::similar_media();
         expected.identity = self.definition.identity.clone();

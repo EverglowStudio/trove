@@ -78,6 +78,9 @@ struct FrameHit {
 pub struct MihIndex {
     media_count: usize,
     stop_video_limit: usize,
+    /// Exact frame hashes appearing in `> stop_video_limit` distinct media (omitted from `entries`
+    /// and symmetrically suppressed on the query side).
+    stop_hashes: HashSet<PdqHash>,
     entries: Vec<IndexedEntry>,
     /// 16 CSR offset tables, each of length 65537.
     offsets: [Box<[u32]>; 16],
@@ -109,13 +112,15 @@ impl MihIndex {
             }
         }
 
+        let stop_hashes: HashSet<PdqHash> = exact_media_counts
+            .into_iter()
+            .filter_map(|(hash, (_, cnt))| (cnt > stop_video_limit).then_some(hash))
+            .collect();
+
         let mut entries = Vec::new();
         for (m_idx, item) in media.iter().enumerate() {
             for (f_idx, frame) in item.frames.iter().enumerate() {
-                if exact_media_counts
-                    .get(&frame.hash)
-                    .is_some_and(|&(_, cnt)| cnt > stop_video_limit)
-                {
+                if stop_hashes.contains(&frame.hash) {
                     continue;
                 }
                 entries.push(IndexedEntry {
@@ -167,6 +172,7 @@ impl MihIndex {
         Self {
             media_count,
             stop_video_limit,
+            stop_hashes,
             entries,
             offsets,
             postings,
@@ -265,9 +271,39 @@ impl MihIndex {
     /// streaming one query media item `i` at a time (`t_idx > i`) so unverified
     /// frame hits never accumulate across the full corpus.
     pub fn find_all_matches(&self, media: &[IndexedMedia]) -> Vec<PairMatch> {
-        if self.media_count < 2 || self.entries.is_empty() {
+        let all_indices: Vec<usize> = (0..media.len()).collect();
+        self.find_matches_for_indices(media, &all_indices)
+    }
+
+    /// Incrementally find and verify all similar media pairs involving at least one
+    /// media item in `query_indices` against the full MIH index.
+    ///
+    /// - Preserves symmetric stop-frame suppression across the ENTIRE corpus before
+    ///   filtering candidate targets.
+    /// - Evaluates each candidate pair `(min(m_idx, t_idx), max(m_idx, t_idx))` at
+    ///   most once (`!is_query[t_idx] || t_idx > m_idx`), canonicalizing `FrameHit`
+    ///   orientation so incremental results match `find_all_matches` identically.
+    pub fn find_matches_for_indices(
+        &self,
+        media: &[IndexedMedia],
+        query_indices: &[usize],
+    ) -> Vec<PairMatch> {
+        if self.media_count < 2 || self.entries.is_empty() || query_indices.is_empty() {
             return Vec::new();
         }
+
+        let mut is_query = vec![false; media.len()];
+        let mut sorted_queries = Vec::with_capacity(query_indices.len());
+        for &idx in query_indices {
+            if idx < media.len() && !is_query[idx] {
+                is_query[idx] = true;
+                sorted_queries.push(idx);
+            }
+        }
+        if sorted_queries.is_empty() {
+            return Vec::new();
+        }
+        sorted_queries.sort_unstable();
 
         let mut seen_gen = vec![0u32; self.entries.len()];
         let mut gen_token = 0u32;
@@ -277,11 +313,18 @@ impl MihIndex {
         let mut target_keys: Vec<usize> = Vec::new();
         let mut results = Vec::new();
 
-        for (m_idx, item) in media.iter().enumerate() {
+        for &m_idx in &sorted_queries {
+            let item = &media[m_idx];
             target_hits.clear();
-            let m_u32 = m_idx as u32;
             for (f_idx, frame) in item.frames.iter().enumerate() {
+                if self.stop_hashes.contains(&frame.hash) {
+                    continue;
+                }
+                let mut frame_is_stop = false;
                 for &(needle, flipped) in &[(frame.hash, false), (frame.flip_y, true)] {
+                    if frame_is_stop || (flipped && self.stop_hashes.contains(&needle)) {
+                        continue;
+                    }
                     gen_token = gen_token.wrapping_add(1);
                     if gen_token == 0 {
                         seen_gen.fill(0);
@@ -298,12 +341,14 @@ impl MihIndex {
                         continue;
                     }
 
-                    // Symmetric stop-frame suppression: count ALL distinct other media matched
-                    // by this query frame before restricting to `target > m_idx`.
+                    // Symmetric stop-frame suppression: count ALL distinct media matched by
+                    // `needle` across the full corpus (matching `exact_media_counts` semantics)
+                    // before restricting targets. If the unflipped frame itself is a stop-frame,
+                    // suppress its flipped lookup as well so reverse queries remain symmetric.
                     matched_targets.clear();
                     for &(e_idx, _) in &query_hits {
                         let target = self.entries[e_idx].media_idx;
-                        if target != m_u32 && media[target as usize].media_kind == item.media_kind {
+                        if media[target as usize].media_kind == item.media_kind {
                             matched_targets.insert(target);
                             if matched_targets.len() > self.stop_video_limit {
                                 break;
@@ -311,23 +356,52 @@ impl MihIndex {
                         }
                     }
                     if matched_targets.len() > self.stop_video_limit {
+                        if !flipped {
+                            frame_is_stop = true;
+                        }
                         continue;
                     }
 
-                    for &(e_idx, dist) in &query_hits {
+                    for &(e_idx, raw_dist) in &query_hits {
                         let target_entry = self.entries[e_idx];
                         let t_idx = target_entry.media_idx as usize;
-                        if t_idx <= m_idx || media[t_idx].media_kind != item.media_kind {
+                        if t_idx == m_idx || media[t_idx].media_kind != item.media_kind {
                             continue;
                         }
-                        target_hits.entry(t_idx).or_default().push(FrameHit {
-                            idx_a: f_idx.min(u16::MAX as usize) as u16,
-                            t_a_hs: frame.t_hs,
-                            idx_b: target_entry.frame_idx,
-                            t_b_hs: target_entry.t_hs,
-                            dist,
-                            flipped,
-                        });
+                        if is_query[t_idx] && t_idx <= m_idx {
+                            continue;
+                        }
+                        let dist = if flipped {
+                            media[t_idx]
+                                .frames
+                                .get(usize::from(target_entry.frame_idx))
+                                .map_or(raw_dist, |tf| {
+                                    raw_dist.min(tf.flip_y.hamming_distance(&frame.hash))
+                                })
+                        } else {
+                            raw_dist
+                        };
+                        let m_frame_idx = f_idx.min(u16::MAX as usize) as u16;
+                        let hit = if m_idx < t_idx {
+                            FrameHit {
+                                idx_a: m_frame_idx,
+                                t_a_hs: frame.t_hs,
+                                idx_b: target_entry.frame_idx,
+                                t_b_hs: target_entry.t_hs,
+                                dist,
+                                flipped,
+                            }
+                        } else {
+                            FrameHit {
+                                idx_a: target_entry.frame_idx,
+                                t_a_hs: target_entry.t_hs,
+                                idx_b: m_frame_idx,
+                                t_b_hs: frame.t_hs,
+                                dist,
+                                flipped,
+                            }
+                        };
+                        target_hits.entry(t_idx).or_default().push(hit);
                     }
                 }
             }
@@ -341,16 +415,23 @@ impl MihIndex {
 
             for &t_idx in &target_keys {
                 let hits = &target_hits[&t_idx];
-                let b = &media[t_idx];
+                let (idx_a, idx_b) = if m_idx < t_idx {
+                    (m_idx, t_idx)
+                } else {
+                    (t_idx, m_idx)
+                };
+                let a = &media[idx_a];
+                let b = &media[idx_b];
                 let matched = match item.media_kind {
-                    MediaKind::Image => verify_image_pair(m_idx, t_idx, item, b, hits),
-                    MediaKind::Video => verify_video_pair(m_idx, t_idx, item, b, hits),
+                    MediaKind::Image => verify_image_pair(idx_a, idx_b, a, b, hits),
+                    MediaKind::Video => verify_video_pair(idx_a, idx_b, a, b, hits),
                 };
                 if let Some(m) = matched {
                     results.push(m);
                 }
             }
         }
+        results.sort_by_key(|m| (m.idx_a, m.idx_b));
         results
     }
 }
@@ -717,7 +798,7 @@ fn extract_hough_peak_run(hits: &[FrameHit]) -> Option<MonotonicRun> {
     if hits.is_empty() {
         return None;
     }
-    let mut bins: HashMap<i64, u64> = HashMap::new();
+    let mut bins: BTreeMap<i64, u64> = BTreeMap::new();
     for h in hits {
         let delta_s = (i64::from(h.t_b_hs) - i64::from(h.t_a_hs)) as f64 / 100.0;
         let center = (delta_s / 2.0).round() as i64;

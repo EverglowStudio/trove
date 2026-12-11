@@ -27,6 +27,8 @@ mod progress;
 mod recently_deleted;
 #[path = "cli/replies.rs"]
 mod replies;
+#[path = "cli/similar_media.rs"]
+mod similar_media;
 #[path = "cli/subscriptions.rs"]
 mod subscriptions;
 
@@ -130,6 +132,8 @@ enum Command {
     Enrich(enrich::EnrichArgs),
     #[command(subcommand, about = "管理库中的最近删除")]
     RecentlyDeleted(recently_deleted::Command),
+    #[command(about = "检查、原子收敛、撤销、忽略或清理相似媒体")]
+    SimilarMedia(similar_media::SimilarMediaArgs),
     #[command(subcommand)]
     Query(QueryCommand),
     #[command(subcommand)]
@@ -787,6 +791,7 @@ where
         Command::RecentlyDeleted(command) => {
             recently_deleted::run(&client, command, workspace).await
         }
+        Command::SimilarMedia(args) => similar_media::run(&client, args, workspace).await,
         Command::Maintenance { stdin: _ } => {
             let reply = client
                 .maintenance(MaintenanceInput {

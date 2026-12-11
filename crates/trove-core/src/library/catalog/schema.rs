@@ -9,18 +9,26 @@ use weft_core::items::{
 
 pub const MEDIA_SIMILARITY_SCHEMA_ID: &str = "trove:catalog:media-similarity-schema:v1";
 pub const MEDIA_SIMILARITY_SCHEMA_V2_ID: &str = "trove:catalog:media-similarity-schema:v2";
+pub const MEDIA_SIMILARITY_SCHEMA_V3_ID: &str = "trove:catalog:media-similarity-schema:v3";
 
 pub use super::facts::{
     MEDIA_ANALYSIS_VERSION, MEDIA_ANALYZED_HASH, MEDIA_BITRATE_BPS, MEDIA_CLARITY_FLAGS,
     MEDIA_CLARITY_GRADE, MEDIA_CLARITY_SCORE, MEDIA_CODEC, MEDIA_EFFECTIVE_RESOLUTION,
     MEDIA_FP_ALGO, MEDIA_FP_DIGEST, MEDIA_FPS_MILLI, MEDIA_PDQ_HEX, MEDIA_VPDQ_SUMMARY,
-    SIM_ALGO_VERSION, SIM_CLARITY_GRADE, SIM_CLARITY_SCORE, SIM_CLUSTER_KEY, SIM_CLUSTER_NUM,
-    SIM_EFFECTIVE_RESOLUTION, SIM_MATCH_NOTE, SIM_MEDIA_KIND, SIM_MEMBER_COUNT, SIM_OVERLAP_MS,
-    SIM_RANK, SIM_SIMILARITY_BPS, SIM_SORT_ORDINAL, SIM_TIER, SIM_TIER_CLIP_OVERLAP,
-    SIM_TIER_EDIT_MATCH, SIM_TIER_EXACT, SIM_TIER_HIGH_SIMILAR, SIM_TIERS,
+    SIM_ALGO_VERSION, SIM_CANONICALIZE_CREATED_AT_MS, SIM_CANONICALIZE_ID,
+    SIM_CANONICALIZE_KEEP_FILE, SIM_CANONICALIZE_RECEIPT, SIM_CANONICALIZE_UNDONE,
+    SIM_CLARITY_GRADE, SIM_CLARITY_SCORE, SIM_CLUSTER_KEY, SIM_CLUSTER_NUM,
+    SIM_EFFECTIVE_RESOLUTION, SIM_IGNORE_SIGNATURE, SIM_IGNORED_AT_MS, SIM_MATCH_NOTE,
+    SIM_MEDIA_KIND, SIM_MEMBER_COUNT, SIM_OVERLAP_MS, SIM_RANK, SIM_RECLAIMABLE_BYTES,
+    SIM_SAVINGS_2GB_PLUS, SIM_SAVINGS_50MB_200MB, SIM_SAVINGS_200MB_500MB, SIM_SAVINGS_500MB_2GB,
+    SIM_SAVINGS_BAND, SIM_SAVINGS_BANDS, SIM_SAVINGS_UNDER_50MB, SIM_SIMILARITY_BPS,
+    SIM_SORT_ORDINAL, SIM_TIER, SIM_TIER_CLIP_OVERLAP, SIM_TIER_EDIT_MATCH, SIM_TIER_EXACT,
+    SIM_TIER_HIGH_SIMILAR, SIM_TIERS, sim_ignore_signature, sim_savings_band,
 };
 pub use super::{
-    SIMILARITY_CLUSTER_NAMESPACE, SIMILARITY_CLUSTER_TYPE, SIMILARITY_MEMBER_RELATION,
+    SIMILARITY_CANONICALIZE_NAMESPACE, SIMILARITY_CANONICALIZE_TYPE, SIMILARITY_CLUSTER_NAMESPACE,
+    SIMILARITY_CLUSTER_TYPE, SIMILARITY_IGNORE_NAMESPACE, SIMILARITY_IGNORE_TYPE,
+    SIMILARITY_MEMBER_RELATION,
 };
 
 const RETIRED_CATALOG_RELATIONS: &[&str] = &[WORK_FILE_RELATION, "trove:related_to"];
@@ -263,6 +271,33 @@ pub fn media_similarity_v2() -> SchemaSet {
         ItemSchemaCardinality::One,
         true,
     );
+    set
+}
+
+/// Additive media-similarity v3 schema declarations declaring reclaimable-bytes
+/// savings bands, ignore markers, and canonicalize rollback receipts without
+/// mutating immutable `v1` or `v2`.
+pub fn media_similarity_v3() -> SchemaSet {
+    let mut set = SchemaSet::new(MEDIA_SIMILARITY_SCHEMA_V3_ID);
+    set.item_type(SIMILARITY_IGNORE_TYPE);
+    set.item_type(SIMILARITY_CANONICALIZE_TYPE);
+    for (name, value_type, indexed) in [
+        (SIM_RECLAIMABLE_BYTES, ItemSchemaValueType::Integer, true),
+        (SIM_SAVINGS_BAND, ItemSchemaValueType::String, true),
+        (SIM_IGNORE_SIGNATURE, ItemSchemaValueType::String, true),
+        (SIM_IGNORED_AT_MS, ItemSchemaValueType::Integer, true),
+        (SIM_CANONICALIZE_ID, ItemSchemaValueType::String, true),
+        (SIM_CANONICALIZE_KEEP_FILE, ItemSchemaValueType::String, true),
+        (SIM_CANONICALIZE_UNDONE, ItemSchemaValueType::Bool, true),
+        (
+            SIM_CANONICALIZE_CREATED_AT_MS,
+            ItemSchemaValueType::Integer,
+            true,
+        ),
+        (SIM_CANONICALIZE_RECEIPT, ItemSchemaValueType::Object, false),
+    ] {
+        set.property(name, value_type, ItemSchemaCardinality::One, indexed);
+    }
     set
 }
 
