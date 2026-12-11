@@ -44,6 +44,10 @@ pub(crate) struct DerivedActivityGuard<'a> {
     activity: &'a DerivedActivity,
 }
 
+pub(crate) struct OwnedDerivedActivityGuard {
+    activity: Arc<DerivedActivity>,
+}
+
 impl DerivedActivity {
     pub(crate) fn begin(&self) -> DerivedActivityGuard<'_> {
         self.active.fetch_add(1, Ordering::AcqRel);
@@ -51,6 +55,16 @@ impl DerivedActivity {
             *last = Some(Instant::now());
         }
         DerivedActivityGuard { activity: self }
+    }
+
+    pub(crate) fn begin_owned(self: &Arc<Self>) -> OwnedDerivedActivityGuard {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut last) = self.last_activity.lock() {
+            *last = Some(Instant::now());
+        }
+        OwnedDerivedActivityGuard {
+            activity: Arc::clone(self),
+        }
     }
 
     pub(crate) fn is_busy(&self, quiet_window: Duration) -> bool {
@@ -87,6 +101,15 @@ impl DerivedActivity {
 }
 
 impl Drop for DerivedActivityGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut last) = self.activity.last_activity.lock() {
+            *last = Some(Instant::now());
+        }
+        self.activity.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Drop for OwnedDerivedActivityGuard {
     fn drop(&mut self) {
         if let Ok(mut last) = self.activity.last_activity.lock() {
             *last = Some(Instant::now());

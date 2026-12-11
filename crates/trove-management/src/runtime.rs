@@ -204,6 +204,7 @@ pub struct Management {
     pub(crate) routes: Option<Arc<RouteRuntime>>,
     pub(crate) logging: Arc<Logging>,
     plugins: RegisteredPlugins,
+    registration_lock: Arc<tokio::sync::Mutex<()>>,
     registry: PluginRegistry,
     pub(crate) diagnostics: crate::error::ProviderDiagnostics,
     pub(crate) admission: Mutex<Admission>,
@@ -378,6 +379,7 @@ impl Management {
             routes,
             logging,
             plugins,
+            registration_lock: Arc::new(tokio::sync::Mutex::new(())),
             registry,
             diagnostics,
             admission: Mutex::new(Admission {
@@ -413,6 +415,7 @@ impl Management {
             validate_declaration(declaration, &registration.plugin_id, &registration.artifact)?;
         let restart_spec = RestartSpec::from_registration(&registration);
         let uses_scratch = plugins::registration_uses_scratch(&registration);
+        let _reg_guard = self.registration_lock.lock().await;
         let mut plugins = self.plugins.lock().await;
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
@@ -461,10 +464,274 @@ impl Management {
         let result = self.registry.wire(&registered);
         plugins.insert(plugin_id.clone(), registered);
         drop(plugins);
+        drop(_reg_guard);
         if let Err(error) = self.activate_plugin(&plugin_id).await {
             return Error::combine(Err(error), self.remove_plugin(&plugin_id).await);
         }
         Ok(result)
+    }
+    /// Register a startup batch of plugins with bounded parallel process launch
+    /// (up to 8 concurrent spawns) and a single post-batch storage wake instead
+    /// of O(N) sequential spawns and O(N) `Owner::notify_storage_changed` stalls.
+    ///
+    /// Runs launch/validation/commit/rollback inside an owned task serialized by
+    /// `registration_lock` so dropping/cancelling the caller future or racing
+    /// concurrent registrations never leaks live child processes or strands IDs
+    /// in `Host`.
+    pub async fn register_batch(
+        &self,
+        items: Vec<(Registration, Option<Declaration>)>,
+    ) -> Result<Vec<Plugin>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        let mut prepared = Vec::with_capacity(items.len());
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for (registration, declaration) in items {
+            if !seen_ids.insert(registration.plugin_id.clone()) {
+                return Err(Error::Conflict);
+            }
+            let (browser_credentials, capture_account_policy) =
+                validate_declaration(declaration, &registration.plugin_id, &registration.artifact)?;
+            let restart_spec = RestartSpec::from_registration(&registration);
+            let uses_scratch = plugins::registration_uses_scratch(&registration);
+            prepared.push((
+                registration,
+                restart_spec,
+                uses_scratch,
+                browser_credentials,
+                capture_account_policy,
+            ));
+        }
+
+        struct CancelOnDrop {
+            token: CancellationToken,
+            armed: bool,
+        }
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.token.cancel();
+                }
+            }
+        }
+
+        let cancel = self.stop.child_token();
+        let mut cancel_guard = CancelOnDrop {
+            token: cancel.clone(),
+            armed: true,
+        };
+        let host = self.host.clone();
+        let plugins_map = self.plugins.clone();
+        let registration_lock = self.registration_lock.clone();
+        let registry = self.registry.clone();
+        let diagnostics = self.diagnostics.clone();
+        let task_cancel = cancel.clone();
+
+        let owned_commit = tokio::spawn(async move {
+            let _reg_guard = registration_lock.lock_owned().await;
+            if task_cancel.is_cancelled() {
+                return Err(Error::Closed);
+            }
+            {
+                let plugins = plugins_map.lock().await;
+                if task_cancel.is_cancelled() {
+                    return Err(Error::Closed);
+                }
+                if plugins.len() + prepared.len() > 64
+                    || prepared
+                        .iter()
+                        .any(|(reg, ..)| plugins.contains_key(&reg.plugin_id))
+                {
+                    return Err(Error::Conflict);
+                }
+            }
+
+            use futures::StreamExt;
+            let launched: Vec<_> = futures::stream::iter(prepared.into_iter().map(
+                |(
+                    registration,
+                    restart_spec,
+                    uses_scratch,
+                    browser_credentials,
+                    capture_account_policy,
+                )| {
+                    let host = host.clone();
+                    let cancel = task_cancel.clone();
+                    async move {
+                        let plugin_id = registration.plugin_id.clone();
+                        if cancel.is_cancelled() {
+                            return (plugin_id, false, Err(Error::Closed));
+                        }
+                        let registered = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => Err(Error::Closed),
+                            res = host.register(registration) => res.map_err(Error::from),
+                        };
+                        match registered {
+                            Ok(plugin) => (
+                                plugin_id,
+                                true,
+                                Ok((
+                                    plugin,
+                                    restart_spec,
+                                    uses_scratch,
+                                    browser_credentials,
+                                    capture_account_policy,
+                                )),
+                            ),
+                            Err(error) => (plugin_id, true, Err(error)),
+                        }
+                    }
+                },
+            ))
+            .buffer_unordered(8)
+            .collect()
+            .await;
+
+            let mut attempted_ids = Vec::with_capacity(launched.len());
+            let mut succeeded = Vec::with_capacity(launched.len());
+            let mut first_error = None;
+            for (plugin_id, attempted, outcome) in launched {
+                if attempted {
+                    attempted_ids.push(plugin_id);
+                }
+                match outcome {
+                    Ok(entry) => succeeded.push(entry),
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                }
+            }
+            if task_cancel.is_cancelled() || first_error.is_some() {
+                for id in attempted_ids {
+                    let _ = host.remove(&id).await;
+                }
+                return Err(first_error.unwrap_or(Error::Closed));
+            }
+
+            let mut plugins = plugins_map.lock().await;
+            if task_cancel.is_cancelled() {
+                drop(plugins);
+                for id in attempted_ids {
+                    let _ = host.remove(&id).await;
+                }
+                return Err(Error::Closed);
+            }
+            let mut parsed = Vec::with_capacity(succeeded.len());
+            let mut batch_view_ids = std::collections::BTreeSet::new();
+            for (
+                plugin,
+                restart_spec,
+                uses_scratch,
+                browser_credentials,
+                capture_account_policy,
+            ) in succeeded
+            {
+                let plugin_id = plugin.manifest().plugin_id.clone();
+                let validation_error = if plugins.contains_key(&plugin_id)
+                    || plugins.len() + parsed.len() >= 64
+                {
+                    Some(Error::Conflict)
+                } else {
+                    match ProviderManifestMetadata::parse(&plugin.manifest().metadata) {
+                        Err(_) => Some(Error::Invalid("invalid plugin manifest metadata")),
+                        Ok(metadata) => {
+                            if let Some(view) = &metadata.view
+                                && (!batch_view_ids.insert(view.id.clone())
+                                    || plugins.values().any(|existing| {
+                                        existing
+                                            .metadata
+                                            .view
+                                            .as_ref()
+                                            .is_some_and(|v| v.id == view.id)
+                                    }))
+                            {
+                                Some(Error::Conflict)
+                            } else {
+                                parsed.push((
+                                    plugin,
+                                    restart_spec,
+                                    uses_scratch,
+                                    browser_credentials,
+                                    capture_account_policy,
+                                    metadata,
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+                };
+                if let Some(error) = validation_error {
+                    drop(plugins);
+                    for id in attempted_ids {
+                        let _ = host.remove(&id).await;
+                    }
+                    return Err(error);
+                }
+            }
+
+            let mut results = Vec::with_capacity(parsed.len());
+            let mut committed_ids = Vec::with_capacity(parsed.len());
+            for (
+                plugin,
+                restart_spec,
+                uses_scratch,
+                browser_credentials,
+                capture_account_policy,
+                metadata,
+            ) in parsed
+            {
+                let plugin_id = plugin.manifest().plugin_id.clone();
+                diagnostics.register(&plugin_id, metadata.diagnostics.clone());
+                let registered = RegisteredPlugin {
+                    handle: plugin,
+                    restart_spec,
+                    uses_scratch,
+                    restart_count: 0,
+                    recent_restarts_ms: Default::default(),
+                    quarantine_failure: None,
+                    last_failure_label: None,
+                    detached_from_host: false,
+                    per_plugin_lock: Default::default(),
+                    active_respawn: None,
+                    browser_credentials,
+                    capture_account_policy,
+                    metadata,
+                };
+                results.push(registry.wire(&registered));
+                plugins.insert(plugin_id.clone(), registered);
+                committed_ids.push(plugin_id);
+            }
+            Ok((results, committed_ids))
+        });
+
+        let (results, committed_ids) = owned_commit.await.map_err(|_| Error::WorkerLost)??;
+        cancel_guard.armed = false;
+
+        for plugin_id in &committed_ids {
+            if let Err(error) = self.dispatch_recovery(Some(plugin_id.clone())).await {
+                let mut err = Err(error);
+                for id in &committed_ids {
+                    err = Error::combine(err, self.remove_plugin(id).await);
+                }
+                return err;
+            }
+        }
+        self.store.schedule_changed.notify_one();
+        if let Err(error) = self.store.notify_storage_changed().await {
+            let mut err = Err(error);
+            for id in &committed_ids {
+                err = Error::combine(err, self.remove_plugin(id).await);
+            }
+            return err;
+        }
+        Ok(results)
     }
     /// Attach a handle already registered by host without owning another host.
     pub async fn attach_plugin(
@@ -480,6 +747,7 @@ impl Management {
             &plugin.manifest().plugin_id,
             &plugin.manifest().artifact,
         )?;
+        let _reg_guard = self.registration_lock.lock().await;
         let mut plugins = self.plugins.lock().await;
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
@@ -521,6 +789,7 @@ impl Management {
             },
         );
         drop(plugins);
+        drop(_reg_guard);
         if let Err(error) = self.activate_plugin(&id).await {
             self.plugins.lock().await.remove(&id);
             self.diagnostics.unregister(&id);

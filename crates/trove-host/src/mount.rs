@@ -292,11 +292,13 @@ struct AttachedMount {
 }
 
 /// Guard that holds off background `rule_switch::maintain` initial
-/// reconciliation while CLI startup view publication (`views::publish`) runs,
-/// waking `rule_switch::maintain` immediately on drop.
+/// reconciliation and yields `SearchWarmupWorker` SQLite `Owner` priority
+/// while CLI startup view publication (`views::publish`) runs, waking
+/// `rule_switch::maintain` immediately on drop.
 pub struct ViewPublicationWindow {
     startup_views: watch::Sender<bool>,
     notify_mount: Option<Arc<TroveHost>>,
+    _derived_activity: crate::search_warmup::OwnedDerivedActivityGuard,
 }
 
 impl Drop for ViewPublicationWindow {
@@ -316,6 +318,7 @@ impl TroveHost {
         ViewPublicationWindow {
             startup_views: self.startup_views.clone(),
             notify_mount: Some(self.clone()),
+            _derived_activity: self.derived_activity.begin_owned(),
         }
     }
 

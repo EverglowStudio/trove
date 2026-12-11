@@ -190,9 +190,7 @@ impl Manifest {
                 Ok((plugin.registration, declaration))
             })
             .collect::<Result<Vec<_>>>()?;
-        for (registration, declaration) in prepared {
-            management.register(registration, declaration).await?;
-        }
+        management.register_batch(prepared).await?;
         Ok(())
     }
 }
