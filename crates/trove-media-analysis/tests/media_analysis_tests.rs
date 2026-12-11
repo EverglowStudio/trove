@@ -5808,3 +5808,167 @@ async fn v3_crdt_drift_restores_externally_tombstoned_and_unlinked_clusters() {
     drop(library);
     owner.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn v3_flush_lane2_batches_dissolutions_and_active_updates() {
+    use trove_media_analysis::sync::{AdaptivePacer, flush_lane2_clusters};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_url = format!(
+        "sqlite:{}",
+        tmp.path().join("batched_weft.sqlite").display()
+    );
+    let owner = Owner::open(&db_url).await.unwrap();
+    let library = Library::local(owner.clone(), "batched-lane2-ws");
+    library.catalog().initialize().await.unwrap();
+    let mut state = StateDb::open(&tmp.path().join("batched_state.sqlite")).unwrap();
+
+    // Seed 24 files (12 pairs) in CRDT.
+    let mut seed = Vec::new();
+    for i in 0..24usize {
+        let hash = format!("{:064x}", i + 1);
+        push_represented_file(
+            &mut seed,
+            &format!("bf{i}"),
+            &format!("vid_{i}.mp4"),
+            &hash,
+            10_000_000,
+            "video",
+            "video/mp4",
+        );
+    }
+    let created = library
+        .apply("seed-batched-files".into(), None, seed)
+        .await
+        .unwrap();
+    let file_ids: Vec<String> = (0..24)
+        .map(|i| created.created_items[&format!("bf{i}")].clone())
+        .collect();
+
+    let mk_cluster = |idx: usize, reclaimable: u64, band: &str| {
+        let ids = [file_ids[idx * 2].as_str(), file_ids[idx * 2 + 1].as_str()];
+        ComputedCluster {
+            tier: SimilarityTier::Exact,
+            media_kind: MediaKind::Video,
+            signature: trove_media_analysis::cluster::compute_cluster_signature(
+                SimilarityTier::Exact,
+                MediaKind::Video,
+                ids.iter().copied(),
+            ),
+            reclaimable_bytes: reclaimable,
+            savings_band: band.into(),
+            ignore_signature: sim_ignore_signature(
+                SimilarityTier::Exact.as_str(),
+                ids.iter().copied(),
+            ),
+            members: ids
+                .iter()
+                .enumerate()
+                .map(|(m_i, id)| RankedClusterMember {
+                    file_item_id: (*id).into(),
+                    rank: (m_i + 1) as i64,
+                    clarity_score: 8000 - (m_i as i64 * 500),
+                    clarity_grade: "A".into(),
+                    effective_resolution: 1080,
+                    similarity_bps: 10_000,
+                    overlap_ms: None,
+                    match_note: None,
+                })
+                .collect(),
+        }
+    };
+
+    // 1. Create all 12 clusters in CRDT.
+    let initial: Vec<ComputedCluster> = (0..12)
+        .map(|i| mk_cluster(i, 10_000_000, SIM_SAVINGS_UNDER_50MB))
+        .collect();
+    state
+        .reconcile_clusters(&initial, &[MediaKind::Video], true)
+        .unwrap();
+    let mut pacer = AdaptivePacer::new(0);
+    let (_tx, mut rx) = watch::channel(false);
+    let flushed_create = flush_lane2_clusters(&library, &mut state, &mut pacer, &mut rx)
+        .await
+        .unwrap();
+    assert_eq!(flushed_create, 12);
+    let active_after_create = state.list_active_clusters().unwrap();
+    assert_eq!(active_after_create.len(), 12);
+    let crdt_ids: Vec<String> = active_after_create
+        .iter()
+        .map(|c| c.crdt_item_id.clone().unwrap())
+        .collect();
+
+    // 2. Keep 2 clusters with updated savings_band (2GB+) and dissolve the remaining 10.
+    let updated = vec![
+        mk_cluster(0, 3_000_000_000, SIM_SAVINGS_2GB_PLUS),
+        mk_cluster(1, 2_500_000_000, SIM_SAVINGS_2GB_PLUS),
+    ];
+    let stats = state
+        .reconcile_clusters(&updated, &[MediaKind::Video], true)
+        .unwrap();
+    assert_eq!(stats.dissolved, 10);
+
+    let head_before = library.state().await.unwrap().head;
+    let flushed_wave = flush_lane2_clusters(&library, &mut state, &mut pacer, &mut rx)
+        .await
+        .unwrap();
+    let head_after = library.state().await.unwrap().head;
+    assert_eq!(flushed_wave, 12);
+    assert!(
+        head_after - head_before <= 4,
+        "10 dissolutions + 2 active updates should batch-pack into <= 4 CRDT ops, took {}",
+        head_after - head_before
+    );
+    assert!(state.list_dirty_clusters().unwrap().is_empty());
+
+    // Verify the 2 kept clusters have updated savings_band and the 10 dissolved clusters are tombstoned.
+    for id in &crdt_ids[..2] {
+        let item = library.get(id.clone()).await.unwrap();
+        assert!(item.summary.alive);
+        assert_eq!(
+            item.properties[PROP_SIM_SAVINGS_BAND].as_str(),
+            Some(SIM_SAVINGS_2GB_PLUS)
+        );
+    }
+    for id in &crdt_ids[2..] {
+        let item = library.get(id.clone()).await.unwrap();
+        assert!(
+            !item.summary.alive,
+            "dissolved cluster {id} must be tombstoned"
+        );
+        let edges = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: id.clone(),
+                        relation: SIMILARITY_MEMBER_RELATION.into(),
+                    },
+                    predicate: ItemFilter::default().into(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                16,
+            )
+            .await
+            .unwrap();
+        assert!(
+            edges
+                .entries
+                .iter()
+                .all(|e| e.edge.as_ref().is_none_or(|edge| !edge.alive)),
+            "dissolved cluster {id} must have zero live member edges"
+        );
+    }
+    assert!(
+        library
+            .schema_issues(String::new(), 128)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+
+    drop(state);
+    drop(library);
+    owner.close().await.unwrap();
+}

@@ -1336,17 +1336,24 @@ pub async fn flush_lane2_clusters(
 
     let mut flushed = 0usize;
 
-    // 1. Batch-pack small brand-new active clusters (`<= 24` members) together.
+    // 1. Partition dirty clusters into:
+    //    (a) small brand-new active clusters (`<= 24` members),
+    //    (b) other active clusters (existing updates & large creates — processed BEFORE
+    //        dissolutions so visible savings bands appear immediately),
+    //    (c) dissolved clusters (batch-packed in bounded waves so large cleanups emit
+    //        ~50x fewer CRDT operations instead of one transaction per dissolved cluster).
     let mut small_new = Vec::new();
-    let mut other_clusters = Vec::new();
+    let mut active_other = Vec::new();
+    let mut dissolved = Vec::new();
     for cluster in dirty {
-        if cluster.active
-            && cluster.crdt_item_id.is_none()
+        if !cluster.active {
+            dissolved.push(cluster);
+        } else if cluster.crdt_item_id.is_none()
             && cluster.members.len() <= MAX_INLINE_CLUSTER_CREATE_MEMBERS
         {
             small_new.push(cluster);
         } else {
-            other_clusters.push(cluster);
+            active_other.push(cluster);
         }
     }
 
@@ -1410,37 +1417,21 @@ pub async fn flush_lane2_clusters(
         }
     }
 
-    // 2. Process large new clusters, updates to existing clusters, and dissolved clusters.
-    for cluster in other_clusters {
-        if *shutdown.borrow() {
-            return Err(SyncError::Cancelled);
-        }
-        if !cluster.active {
-            if let Some(ref item_id) = cluster.crdt_item_id {
-                delete_cluster_in_crdt(
-                    library,
-                    item_id,
-                    &cluster.cluster_key,
-                    cluster.sync_revision,
-                    pacer,
-                    shutdown,
-                )
-                .await?;
+    // 2. Process updates to existing active clusters (batch-packing small alive updates)
+    //    and large brand-new active clusters before dissolved cleanups.
+    const ACTIVE_UPDATE_WAVE_SIZE: usize = 64;
+    let total_active_other = active_other.len();
+    let mut flushed_active_other = 0usize;
+    for wave in active_other.chunks(ACTIVE_UPDATE_WAVE_SIZE) {
+        let mut update_packer: ChangeSummaryBatchPacker<(i64, String, String, String, i64)> =
+            ChangeSummaryBatchPacker::new(ChangeSummaryBudgetLimits::default())?;
+        for cluster in wave {
+            if *shutdown.borrow() {
+                return Err(SyncError::Cancelled);
             }
-            state.mark_cluster_synced(cluster.cluster_num, None, None)?;
-            flushed += 1;
-            continue;
-        }
-
-        let item_id = match cluster.crdt_item_id.clone() {
-            Some(existing) => {
-                reconcile_existing_cluster_in_crdt(library, &existing, &cluster, pacer, shutdown)
-                    .await?;
-                existing
-            }
-            None => {
+            let Some(existing) = cluster.crdt_item_id.clone() else {
                 let temp_id = format!("sim-cluster-{}", cluster.cluster_num);
-                let create_muts = vec![build_cluster_create_mutation(&temp_id, &cluster)?];
+                let create_muts = vec![build_cluster_create_mutation(&temp_id, cluster)?];
                 let cmd_id = deterministic_command_id(
                     "trove:media-analysis:cluster-create-v1",
                     &[(cluster.cluster_key.as_str(), cluster.sync_revision)],
@@ -1470,7 +1461,7 @@ pub async fn flush_lane2_clusters(
                         vec![build_member_link_mutation(
                             format!("sim-edge-{}-{idx}", cluster.cluster_num),
                             ItemRef::Id(created_id.clone()),
-                            &cluster,
+                            cluster,
                             m,
                         )],
                     )?;
@@ -1496,16 +1487,227 @@ pub async fn flush_lane2_clusters(
                     }
                     pacer.pace_after_apply(rtt, shutdown).await?;
                 }
-                created_id
-            }
-        };
+                state.mark_cluster_synced(
+                    cluster.cluster_num,
+                    Some(&created_id),
+                    Some(&cluster.desired_digest),
+                )?;
+                flushed += 1;
+                flushed_active_other += 1;
+                continue;
+            };
 
-        state.mark_cluster_synced(
-            cluster.cluster_num,
-            Some(&item_id),
-            Some(&cluster.desired_digest),
-        )?;
-        flushed += 1;
+            let item = library.get(existing.clone()).await?;
+            if !item.summary.alive {
+                // Tombstoned clusters need Restore in a dedicated first batch before edits/links.
+                reconcile_existing_cluster_in_crdt(library, &existing, cluster, pacer, shutdown)
+                    .await?;
+                state.mark_cluster_synced(
+                    cluster.cluster_num,
+                    Some(&existing),
+                    Some(&cluster.desired_digest),
+                )?;
+                flushed += 1;
+                flushed_active_other += 1;
+                continue;
+            }
+            let existing_edges = list_cluster_member_edges(library, &existing).await?;
+            let units =
+                compute_existing_cluster_diff(&existing, &item.properties, existing_edges, cluster)?;
+            if units.is_empty() {
+                state.mark_cluster_synced(
+                    cluster.cluster_num,
+                    Some(&existing),
+                    Some(&cluster.desired_digest),
+                )?;
+                flushed += 1;
+                flushed_active_other += 1;
+                continue;
+            }
+            let flat_muts: Vec<ItemMutation> = units.into_iter().flatten().collect();
+            if flat_muts.len() > MAX_INLINE_CLUSTER_CREATE_MEMBERS {
+                reconcile_existing_cluster_in_crdt(library, &existing, cluster, pacer, shutdown)
+                    .await?;
+                state.mark_cluster_synced(
+                    cluster.cluster_num,
+                    Some(&existing),
+                    Some(&cluster.desired_digest),
+                )?;
+                flushed += 1;
+                flushed_active_other += 1;
+                continue;
+            }
+            update_packer.push(
+                (
+                    cluster.cluster_num,
+                    cluster.cluster_key.clone(),
+                    existing,
+                    cluster.desired_digest.clone(),
+                    cluster.sync_revision,
+                ),
+                flat_muts,
+            )?;
+        }
+
+        for batch in update_packer.finish() {
+            if *shutdown.borrow() {
+                return Err(SyncError::Cancelled);
+            }
+            let mutations = batch.flattened_mutations();
+            let revisions: Vec<(&str, i64)> = batch
+                .units
+                .iter()
+                .map(|((_, key, _, _, rev), _)| (key.as_str(), *rev))
+                .collect();
+            let command_id = deterministic_command_id(
+                "trove:media-analysis:cluster-update-batch-v1",
+                &revisions,
+                &mutations,
+            )?;
+            let started = Instant::now();
+            let res = library.apply(command_id, None, mutations).await?;
+            let rtt = started.elapsed();
+            if !res.receipt.applied || !res.receipt.durable {
+                return Err(SyncError::Connect(ConnectError::internal(
+                    "Lane 2 batched cluster update Apply failed",
+                )));
+            }
+            for ((cluster_num, _, existing_id, desired_digest, _), _) in batch.units {
+                state.mark_cluster_synced(
+                    cluster_num,
+                    Some(&existing_id),
+                    Some(&desired_digest),
+                )?;
+                flushed += 1;
+                flushed_active_other += 1;
+            }
+            pacer.pace_after_apply(rtt, shutdown).await?;
+        }
+        if total_active_other >= ACTIVE_UPDATE_WAVE_SIZE {
+            tracing::info!(
+                target: "trove_media_analysis::sync",
+                flushed_active_other,
+                total_active_other,
+                "flushed active similarity cluster update wave"
+            );
+        }
+    }
+
+    // 3. Process dissolved clusters in bounded batch-packed waves.
+    const DISSOLVE_WAVE_SIZE: usize = 128;
+    let total_dissolved = dissolved.len();
+    let mut flushed_dissolved = 0usize;
+    for wave in dissolved.chunks(DISSOLVE_WAVE_SIZE) {
+        let mut delete_packer: ChangeSummaryBatchPacker<(i64, String, i64)> =
+            ChangeSummaryBatchPacker::new(ChangeSummaryBudgetLimits::default())?;
+        for cluster in wave {
+            if *shutdown.borrow() {
+                return Err(SyncError::Cancelled);
+            }
+            let Some(ref item_id) = cluster.crdt_item_id else {
+                state.mark_cluster_synced(cluster.cluster_num, None, None)?;
+                flushed += 1;
+                flushed_dissolved += 1;
+                continue;
+            };
+            let item = match library.get(item_id.clone()).await {
+                Ok(item) => item,
+                Err(err) if err.code == connectrpc::ErrorCode::NotFound => {
+                    state.mark_cluster_synced(cluster.cluster_num, None, None)?;
+                    flushed += 1;
+                    flushed_dissolved += 1;
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+            let existing_edges = match list_cluster_member_edges(library, item_id).await {
+                Ok(e) => e,
+                Err(err) if err.code == connectrpc::ErrorCode::NotFound => {
+                    state.mark_cluster_synced(cluster.cluster_num, None, None)?;
+                    flushed += 1;
+                    flushed_dissolved += 1;
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+            if !item.summary.alive && existing_edges.is_empty() {
+                state.mark_cluster_synced(cluster.cluster_num, None, None)?;
+                flushed += 1;
+                flushed_dissolved += 1;
+                continue;
+            }
+            if existing_edges.len() > MAX_INLINE_CLUSTER_CREATE_MEMBERS {
+                delete_cluster_in_crdt(
+                    library,
+                    item_id,
+                    &cluster.cluster_key,
+                    cluster.sync_revision,
+                    pacer,
+                    shutdown,
+                )
+                .await?;
+                state.mark_cluster_synced(cluster.cluster_num, None, None)?;
+                flushed += 1;
+                flushed_dissolved += 1;
+                continue;
+            }
+            let mut muts = Vec::with_capacity(existing_edges.len() + 1);
+            for edge in existing_edges {
+                muts.push(ItemMutation::Unlink { edge_id: edge.id });
+            }
+            if item.summary.alive {
+                muts.push(ItemMutation::Delete {
+                    item: ItemRef::Id(item_id.clone()),
+                });
+            }
+            delete_packer.push(
+                (
+                    cluster.cluster_num,
+                    cluster.cluster_key.clone(),
+                    cluster.sync_revision,
+                ),
+                muts,
+            )?;
+        }
+
+        for batch in delete_packer.finish() {
+            if *shutdown.borrow() {
+                return Err(SyncError::Cancelled);
+            }
+            let mutations = batch.flattened_mutations();
+            let revisions: Vec<(&str, i64)> = batch
+                .units
+                .iter()
+                .map(|((_, key, rev), _)| (key.as_str(), *rev))
+                .collect();
+            let command_id = deterministic_command_id(
+                "trove:media-analysis:cluster-delete-batch-v1",
+                &revisions,
+                &mutations,
+            )?;
+            let started = Instant::now();
+            let res = library.apply(command_id, None, mutations).await?;
+            let rtt = started.elapsed();
+            if !res.receipt.applied || !res.receipt.durable {
+                return Err(SyncError::Connect(ConnectError::internal(
+                    "Lane 2 batched cluster delete Apply failed",
+                )));
+            }
+            for ((cluster_num, _, _), _) in batch.units {
+                state.mark_cluster_synced(cluster_num, None, None)?;
+                flushed += 1;
+                flushed_dissolved += 1;
+            }
+            pacer.pace_after_apply(rtt, shutdown).await?;
+        }
+        if total_dissolved >= DISSOLVE_WAVE_SIZE {
+            tracing::info!(
+                target: "trove_media_analysis::sync",
+                flushed_dissolved,
+                total_dissolved,
+                "flushed dissolved similarity cluster wave"
+            );
+        }
     }
 
     Ok(flushed)
@@ -1809,50 +2011,18 @@ async fn crdt_cluster_has_drifted(
     Ok(false)
 }
 
-async fn reconcile_existing_cluster_in_crdt(
-    library: &Library,
+fn compute_existing_cluster_diff(
     cluster_item_id: &str,
+    existing_props: &ItemProperties,
+    existing_edges: Vec<ItemEdge>,
     cluster: &StoredCluster,
-    pacer: &mut AdaptivePacer,
-    shutdown: &mut watch::Receiver<bool>,
-) -> Result<(), SyncError> {
-    let item = library.get(cluster_item_id.into()).await?;
-
-    // If the CRDT cluster item was externally tombstoned (e.g. Canonicalize -> Undo),
-    // restore it FIRST before inspecting live member edges and applying updates so
-    // `EditProperties`/`Link` never write to a tombstoned item and live edges are
-    // accurately enumerated without creating duplicates.
-    if !item.summary.alive {
-        if *shutdown.borrow() {
-            return Err(SyncError::Cancelled);
-        }
-        let restore_muts = vec![ItemMutation::Restore {
-            item: ItemRef::Id(cluster_item_id.into()),
-        }];
-        let cmd = deterministic_command_id(
-            "trove:media-analysis:cluster-restore-v1",
-            &[(cluster.cluster_key.as_str(), cluster.sync_revision)],
-            &restore_muts,
-        )?;
-        let started = Instant::now();
-        let res = library.apply(cmd, None, restore_muts).await?;
-        let rtt = started.elapsed();
-        if !res.receipt.applied || !res.receipt.durable {
-            return Err(SyncError::Connect(ConnectError::internal(
-                "Lane 2 cluster restore Apply failed",
-            )));
-        }
-        pacer.pace_after_apply(rtt, shutdown).await?;
-    }
-
-    let existing_edges = list_cluster_member_edges(library, cluster_item_id).await?;
-
+) -> Result<Vec<Vec<ItemMutation>>, SyncError> {
     let mut units: Vec<Vec<ItemMutation>> = Vec::new();
 
     let desired_props = build_cluster_properties(cluster)?;
     let mut cluster_prop_muts = Vec::new();
     for (k, v) in desired_props {
-        if item.properties.get(&k) != Some(&v) {
+        if existing_props.get(&k) != Some(&v) {
             cluster_prop_muts.push(ItemPropertyMutation::MapSet {
                 path: Vec::new(),
                 key: k,
@@ -1922,6 +2092,53 @@ async fn reconcile_existing_cluster_in_crdt(
             )]);
         }
     }
+
+    Ok(units)
+}
+
+async fn reconcile_existing_cluster_in_crdt(
+    library: &Library,
+    cluster_item_id: &str,
+    cluster: &StoredCluster,
+    pacer: &mut AdaptivePacer,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), SyncError> {
+    let item = library.get(cluster_item_id.into()).await?;
+
+    // If the CRDT cluster item was externally tombstoned (e.g. Canonicalize -> Undo),
+    // restore it FIRST before inspecting live member edges and applying updates so
+    // `EditProperties`/`Link` never write to a tombstoned item and live edges are
+    // accurately enumerated without creating duplicates.
+    if !item.summary.alive {
+        if *shutdown.borrow() {
+            return Err(SyncError::Cancelled);
+        }
+        let restore_muts = vec![ItemMutation::Restore {
+            item: ItemRef::Id(cluster_item_id.into()),
+        }];
+        let cmd = deterministic_command_id(
+            "trove:media-analysis:cluster-restore-v1",
+            &[(cluster.cluster_key.as_str(), cluster.sync_revision)],
+            &restore_muts,
+        )?;
+        let started = Instant::now();
+        let res = library.apply(cmd, None, restore_muts).await?;
+        let rtt = started.elapsed();
+        if !res.receipt.applied || !res.receipt.durable {
+            return Err(SyncError::Connect(ConnectError::internal(
+                "Lane 2 cluster restore Apply failed",
+            )));
+        }
+        pacer.pace_after_apply(rtt, shutdown).await?;
+    }
+
+    let existing_edges = list_cluster_member_edges(library, cluster_item_id).await?;
+    let units = compute_existing_cluster_diff(
+        cluster_item_id,
+        &item.properties,
+        existing_edges,
+        cluster,
+    )?;
 
     if units.is_empty() {
         return Ok(());
