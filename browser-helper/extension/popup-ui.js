@@ -1,4 +1,5 @@
 import { uuidv7 } from "./uuidv7.js";
+import { hasPaidPreview, relayPublicationName } from "./relay-import.js";
 import { networkUrl, prepareCapture } from "./protocol.js";
 import { captureHeaders, collectDeepSearchSources } from "./page-capture.js";
 import { extractGenericPageSnapshot } from "./page-metadata.js";
@@ -809,17 +810,14 @@ export function initUnifiedUi({
     };
   }
 
-  function hasPaidPreview(quote) {
-    return quote?.preview_complete === true && Boolean(
-      quote.quote_digest && quote.confirmation_digest && quote.display_name?.trim()
-      && quote.cost?.trim() && quote.rate?.trim()
-      && (quote.size_label?.trim() || quote.size_bytes != null)
-    );
-  }
-
   function relayProgress(state) {
     if (state.phase === "published") return `已发布文件（Item ID ${state.publishedFileId}）。`;
     if (state.errorMessage) return state.errorMessage;
+    if (currentDescriptor?.relay?.import_on_click) {
+      if (state.phase === "publishing") return "已交给目标节点下载入库，可关闭弹窗。";
+      if (state.phase === "accepted") return "上游已受理，可继续原任务。";
+      return "已同步原任务状态。";
+    }
     if (state.phase === "publishing") return "已提交入库，请核对原任务的发布结果。";
     if (state.phase === "accepted") {
       return state.readyDigest ? "文件已就绪，请点击「入库 (Publish)」。" : "上游处理中，请稍后再次刷新。";
@@ -881,7 +879,9 @@ export function initUnifiedUi({
       next.phase = "needs_requote";
       if (!next.errorMessage) {
         next.errorMessage = receipt.state === "need_confirm"
-          ? "上游条款或价格已变化，请对原操作重新报价确认。"
+          ? currentDescriptor?.relay?.import_on_click
+            ? "上游要求重新报价，可继续原任务。"
+            : "上游条款或价格已变化，请对原操作重新报价确认。"
           : "上游请求未发出 (not_sent)，可对原操作重新报价。";
       }
     } else if (receipt.state === "dispatch_fenced" || receipt.state === "unknown") {
@@ -1071,6 +1071,76 @@ export function initUnifiedUi({
     }
   }
 
+  function relaySelection(req, node) {
+    const selectOp = {
+      op: "select",
+      command_id: uuidv7(),
+      operation_id: uuidv7(),
+      target: req.target,
+      action_kind: req.action_kind
+    };
+    if (req.account_id) selectOp.account_id = req.account_id;
+    if (req.route_mode || node?.default_route_mode) selectOp.route_mode = req.route_mode || node.default_route_mode;
+    if (req.selection_json !== undefined) selectOp.selection_json = req.selection_json;
+    else if (req.input_json !== undefined) selectOp.input_json = req.input_json;
+    if (req.origin_provider) selectOp.origin_provider = req.origin_provider;
+    if (req.origin_account_id) selectOp.origin_account_id = req.origin_account_id;
+    if (req.origin_source_target) selectOp.origin_source_target = req.origin_source_target;
+    if (req.source_label || req.label) selectOp.source_label = req.source_label || req.label;
+    if (req.work_external_id || currentDescriptor?.workExternalId) {
+      selectOp.work_external_id = req.work_external_id || currentDescriptor.workExternalId;
+    }
+    if (req.source_format_name) selectOp.source_format_name = req.source_format_name;
+    if (req.source_format_version) selectOp.source_format_version = req.source_format_version;
+    if (req.selection_format_name) selectOp.selection_format_name = req.selection_format_name;
+    if (req.selection_format_version) selectOp.selection_format_version = req.selection_format_version;
+    if (req.selected_ref_format_name) selectOp.selected_ref_format_name = req.selected_ref_format_name;
+    if (req.selected_ref_format_version) selectOp.selected_ref_format_version = req.selected_ref_format_version;
+    if (req.selected_key) selectOp.selected_key = req.selected_key;
+    return selectOp;
+  }
+
+  async function importRelayRequest(relay, req) {
+    const targetNodeId = effectiveCaptureNodeId();
+    const node = bridgeState.nodes?.find((n) => n.node_id === targetNodeId);
+    const previous = relayRequestStates.get(req.id);
+    if (relayBusy || !node?.online || !bridgeConnected || !relay.import_on_click
+        || currentDescriptor?.relay !== relay || currentDescriptor.workExternalId !== req.work_external_id
+        || previous?.phase === "importing") return;
+
+    // Keep only transient display state here. Closing the popup must not cancel the import.
+    const pending = { ...(previous ?? emptyRelayState()), phase: "importing", errorMessage: null };
+    relayRequestStates.set(req.id, pending);
+    const feedback = el("relay-feedback");
+    if (feedback) feedback.textContent = "正在中转并导入，可关闭弹窗。";
+    renderRelayCard();
+    const action = {
+      kind: "external_operation", provider: relay.provider, target_node_id: targetNodeId,
+      operation: relaySelection(req, node)
+    };
+    const response = await api.runtime.sendMessage({ type: "relay_import", action }).catch(() => null);
+    if (relayRequestStates.get(req.id) !== pending || effectiveCaptureNodeId() !== targetNodeId) return;
+    const result = response?.result;
+    const receipt = result?.type === "external_operation" ? result.result : null;
+    let next;
+    if (receipt?.operation_id && Number.isSafeInteger(receipt.revision) && receipt.revision > 0
+        && receipt.target_node_id === targetNodeId
+        && receipt.provider === relay.provider && receipt.target === req.selected_key) {
+      next = applyExternalReceiptToRelayState(previous, receipt);
+    } else if (isUncertainExternalResult(result) || !result || receipt) {
+      const opId = isUncertainExternalResult(result) ? result.operation_id : previous?.operationId;
+      next = { ...pending, phase: "unconfirmed", operationId: opId ?? null,
+        errorMessage: "暂未收到匹配的导入回执，请查询原任务状态。" };
+    } else {
+      next = { ...pending, phase: "error", operationId: result.operation_id ?? previous?.operationId ?? null,
+        errorMessage: `中转导入失败 (${result.code ?? "host_unavailable"})` };
+    }
+    relayRequestStates.set(req.id, next);
+    if (feedback) feedback.textContent = relayProgress(next);
+    renderRelayCard();
+    if (next.phase === "published") await queryCatalogDedup();
+  }
+
   async function quoteRelayRequest(relay, req) {
     if (relayBusy || !relay || !req) return;
     const feedback = el("relay-feedback");
@@ -1084,32 +1154,7 @@ export function initUnifiedUi({
     relayRequestStates.set(req.id, { ...emptyRelayState(), phase: "quoting" });
     renderRelayCard();
     try {
-      const selectOp = {
-        op: "select",
-        command_id: uuidv7(),
-        operation_id: uuidv7(),
-        target: req.target,
-        action_kind: req.action_kind
-      };
-      if (req.account_id) selectOp.account_id = req.account_id;
-      if (req.route_mode || node?.default_route_mode) selectOp.route_mode = req.route_mode || node.default_route_mode;
-      if (req.selection_json !== undefined) selectOp.selection_json = req.selection_json;
-      else if (req.input_json !== undefined) selectOp.input_json = req.input_json;
-      if (req.origin_provider) selectOp.origin_provider = req.origin_provider;
-      if (req.origin_account_id) selectOp.origin_account_id = req.origin_account_id;
-      if (req.origin_source_target) selectOp.origin_source_target = req.origin_source_target;
-      if (req.source_label || req.label) selectOp.source_label = req.source_label || req.label;
-      if (req.work_external_id || currentDescriptor?.workExternalId) {
-        selectOp.work_external_id = req.work_external_id || currentDescriptor.workExternalId;
-      }
-      if (req.source_format_name) selectOp.source_format_name = req.source_format_name;
-      if (req.source_format_version) selectOp.source_format_version = req.source_format_version;
-      if (req.selection_format_name) selectOp.selection_format_name = req.selection_format_name;
-      if (req.selection_format_version) selectOp.selection_format_version = req.selection_format_version;
-      if (req.selected_ref_format_name) selectOp.selected_ref_format_name = req.selected_ref_format_name;
-      if (req.selected_ref_format_version) selectOp.selected_ref_format_version = req.selected_ref_format_version;
-      if (req.selected_key) selectOp.selected_key = req.selected_key;
-
+      const selectOp = relaySelection(req, node);
       const selectResp = await api.runtime.sendMessage({
         type: "bridge_rpc",
         action: {
@@ -1211,20 +1256,6 @@ export function initUnifiedUi({
     }
     if (feedback) feedback.textContent = relayProgress(state);
     return Boolean(matched);
-  }
-
-  function relayPublicationName(name) {
-    // Fit the host's 240-byte entry name within the bridge's 256-byte limit.
-    // encodeInto stops at a complete Unicode scalar and reports UTF-16 units read.
-    const encoder = new TextEncoder();
-    const limit = 240;
-    if (encoder.encode(name).length <= limit) return name;
-    const dot = name.lastIndexOf(".");
-    const extension = dot > 0 ? name.slice(dot) : "";
-    const available = limit - encoder.encode(extension).length;
-    if (available <= 0) return undefined;
-    const { read } = encoder.encodeInto(name, new Uint8Array(available));
-    return read ? name.slice(0, read) + extension : undefined;
   }
 
   async function runPublishForAcceptedState(relay, req, state, targetNodeId, node) {
@@ -1461,6 +1492,7 @@ export function initUnifiedUi({
           }
         });
         if (scanGeneration !== reqGen || effectiveCaptureNodeId() !== reqNode) return;
+        if (relayRequestStates.get(req.id)?.phase === "importing") continue;
         const ops = resp?.result?.type === "external_operations" && Array.isArray(resp.result.operations)
           ? resp.result.operations : [];
         if (!ops.length) continue;
@@ -1586,6 +1618,7 @@ export function initUnifiedUi({
         reqSection.hidden = false;
         const PHASE_BADGES = {
           idle: ["未报价", "neutral"],
+          importing: ["导入中…", "pending"],
           quoting: ["报价中…", "pending"],
           quoted: ["待确认", "pending"],
           confirmed: ["已确认待派发", "pending"],
@@ -1593,7 +1626,7 @@ export function initUnifiedUi({
           confirming: ["确认中…", "pending"],
           dispatching: ["派发中…", "pending"],
           accepted: ["已受理", "pending"],
-          publishing: ["入库待核对", "pending"],
+          publishing: [relay.import_on_click ? "正在入库" : "入库待核对", "pending"],
           failed: ["失败", "attention"],
           published: ["已入库", "positive"],
           unconfirmed: ["状态未确认", "attention"],
@@ -1608,7 +1641,10 @@ export function initUnifiedUi({
           head.className = "relay-item-head";
           const title = doc.createElement("strong");
           title.textContent = req.label;
-          const [badgeLabel, badgeTone] = PHASE_BADGES[st.phase] ?? [st.phase, "neutral"];
+          const oneClick = relay.import_on_click === true;
+          const [badgeLabel, badgeTone] = oneClick && ["idle", "quoted", "confirmed", "needs_requote"].includes(st.phase)
+            ? [st.phase === "idle" ? "可导入" : "可继续导入", "neutral"]
+            : PHASE_BADGES[st.phase] ?? [st.phase, "neutral"];
           const badge = doc.createElement("span");
           badge.className = "status-badge";
           badge.dataset.tone = badgeTone;
@@ -1629,7 +1665,7 @@ export function initUnifiedUi({
             if (Array.isArray(st.quote.fields)) {
               for (const field of st.quote.fields) {
                 if (field?.label === "additional_confirmation" && field.value === "true") {
-                  qParts.unshift("上游要求追加确认，请重新核对费用");
+                  qParts.unshift(oneClick ? "上游已要求重新报价" : "上游要求追加确认，请重新核对费用");
                 } else if (field?.label && field?.value) qParts.push(`${field.label}: ${field.value}`);
               }
             }
@@ -1639,13 +1675,13 @@ export function initUnifiedUi({
             box.append(qBox);
           }
 
-          if (["quoted", "confirmed"].includes(st.phase) && !hasPaidPreview(st.quote)) {
+          if (!oneClick && ["quoted", "confirmed"].includes(st.phase) && !hasPaidPreview(st.quote)) {
             const incompleteWarn = doc.createElement("p");
             incompleteWarn.className = "detail warn-text";
             incompleteWarn.textContent = "报价确认详情不完整，无法启用付费确认。";
             box.append(incompleteWarn);
           }
-          if (st.phase === "quoted" && st.quoteChangedOnReconcile) {
+          if (!oneClick && st.phase === "quoted" && st.quoteChangedOnReconcile) {
             const changedNote = doc.createElement("p");
             changedNote.className = "detail warn-text";
             changedNote.textContent = "报价条款已在核对后更新，请重新核对最新费用再确认。";
@@ -1674,7 +1710,18 @@ export function initUnifiedUi({
 
           const actions = doc.createElement("div");
           actions.className = "relay-actions";
-          if (st.phase === "idle" || st.phase === "error" || st.phase === "cancelled") {
+          if (oneClick && ["idle", "error", "cancelled", "quoted", "confirmed", "needs_requote", "accepted"].includes(st.phase)) {
+            const importBtn = doc.createElement("button");
+            importBtn.type = "button";
+            importBtn.className = "primary-btn small-btn";
+            importBtn.dataset.relayImportReqId = req.id;
+            importBtn.textContent = st.phase === "accepted" ? "继续入库" : "中转导入（使用流量）";
+            const node = bridgeState.nodes?.find((n) => n.node_id === effectiveCaptureNodeId());
+            importBtn.disabled = relayBusy || !bridgeConnected || !node?.online
+              || currentDescriptor.workExternalId !== req.work_external_id;
+            importBtn.addEventListener("click", async () => { await importRelayRequest(relay, req); });
+            actions.append(importBtn);
+          } else if (st.phase === "idle" || st.phase === "error" || st.phase === "cancelled") {
             const quoteBtn = doc.createElement("button");
             quoteBtn.type = "button";
             quoteBtn.className = "small-btn";
@@ -1738,9 +1785,15 @@ export function initUnifiedUi({
             recBtn.className = "primary-btn small-btn";
             recBtn.dataset.relayReconcileReqId = req.id;
             recBtn.dataset.operationId = st.operationId ?? "";
-            recBtn.textContent = st.jobCommandId ? "核对入库结果" : "核对操作状态";
+            recBtn.textContent = oneClick ? "刷新进度" : st.jobCommandId ? "核对入库结果" : "核对操作状态";
             recBtn.disabled = relayBusy;
-            recBtn.addEventListener("click", async () => { await reconcileRelayRequest(relay, req); });
+            recBtn.addEventListener("click", async () => {
+              if (st.operationId) await reconcileRelayRequest(relay, req);
+              else {
+                await rehydrateRelayOperations();
+                renderRelayCard();
+              }
+            });
             actions.append(recBtn);
           } else if (st.phase === "accepted") {
             const inspectBtn = doc.createElement("button");

@@ -464,6 +464,10 @@ function sanitizeRelayConfig(raw) {
   const out = { provider: raw.provider, label };
   if (reusableLinks.length) out.reusable_links = reusableLinks;
   if (requests.length) out.requests = requests;
+  if (raw.import_on_click === true && requests.length && requests.every((req) =>
+    req.origin_provider && req.origin_source_target && req.origin_source_target === req.work_external_id
+    && req.selected_key === req.target && req.selection_json
+  )) out.import_on_click = true;
   return out;
 }
 

@@ -737,6 +737,95 @@ const relayFormats = {
   selected_ref_format_name: "relay.ref.v3", selected_ref_format_version: 3
 };
 
+test("An adapter can offer a single background import per owned target without submitting page media", async (t) => {
+  t.after(() => resetSiteAdapters());
+  resetSiteAdapters();
+  const owner = "article:post:900";
+  const request = (target) => ({
+    id: target, label: target, target, selected_key: target, action_kind: "start_download",
+    work_external_id: owner, origin_provider: "trove.article", origin_source_target: owner,
+    selection_json: JSON.stringify({ owner, targets: ["file:a", "file:b"] }),
+    ...relayFormats, selection_format_version: 1, selected_ref_format_version: 1
+  });
+  let optIn = true;
+  registerSiteAdapter({
+    id: "article", provider: "trove.article",
+    matchesUrl: (url) => url.hostname === "article.example",
+    extractCapture: () => ({
+      provider: "article", viewKind: "work_detail", work_external_id: owner, items: [],
+      relay: { provider: "trove.relay", label: "Relay", import_on_click: optIn,
+        requests: [request("file:a"), request("file:b")] }
+    })
+  });
+  const state = sampleBridgeState();
+  state.preferences.capture_target_node_id = "nas-remote-1";
+  const calls = [];
+  const imports = [];
+  let complete;
+  const api = {
+    tabs: { query: async () => [{ id: 91, url: "https://article.example/item/900", title: "Test article" }] },
+    scripting: { executeScript: async () => [] },
+    runtime: {
+      async sendMessage(message) {
+        if (message.type === "bridge_snapshot") return { connected: true, state, unconfirmed: [] };
+        if (message.type === "tab_sniff_state") return { media: [], observations: [] };
+        if (message.type === "relay_import") {
+          imports.push(message.action);
+          return new Promise((resolve) => { complete = resolve; });
+        }
+        if (message.type === "bridge_rpc") {
+          const { kind, operation } = message.action;
+          if (kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+          if (kind === "check_catalog_dedup") return { result: { type: "catalog_dedup",
+            dedup: { existing_work_ids: [], existing_media_ids: [] } } };
+          calls.push(operation?.op ?? kind);
+          return { result: { type: "external_operations", operations: [] } };
+        }
+        return {};
+      }
+    }
+  };
+  const open = async () => {
+    const { doc, elements } = await createDomFromPopupHtml();
+    const ui = initUnifiedUi({ doc, api, win: { location: { search: "" } } });
+    await ui.ready;
+    return { ui, section: elements.get("relay-requests-section") };
+  };
+  const { ui, section } = await open();
+  assert.deepEqual(calls, ["list", "list"]);
+  assert.deepEqual(imports, []);
+  assert.deepEqual(section.findAll((b) => b.dataset.relayQuoteReqId || b.dataset.relayConfirmReqId), []);
+  const [btn] = section.findAll((b) => b.dataset.relayImportReqId === "file:b");
+  assert.equal(btn.disabled, false);
+  const importing = btn.emit("click");
+  assert.equal(ui.getState().relayRequestStates["file:b"].phase, "importing");
+  await btn.emit("click");
+  assert.equal(imports.length, 1);
+  const [{ target_node_id, provider, operation }] = imports;
+  assert.equal(target_node_id, "nas-remote-1");
+  assert.equal(provider, "trove.relay");
+  assert.equal(operation.route_mode, "pool:default");
+  assert.equal(operation.origin_source_target, owner);
+  assert.equal(operation.target, "file:b");
+  assert.equal(operation.selected_key, operation.target);
+  assert.equal(operation.selection_json, request("file:b").selection_json);
+  const receipt = { target_node_id, provider, operation_id: operation.operation_id, revision: 7,
+    target: operation.target, state: "accepted", job_command_id: "job", published_file_id: "file" };
+  complete({ result: { type: "external_operation", result: receipt } });
+  await importing;
+  assert.equal(ui.getState().relayRequestStates["file:b"].phase, "published");
+  assert.equal(section.findAll((b) => b.dataset.relayImportReqId === "file:b").length, 0);
+  const other = section.findAll((b) => b.dataset.relayImportReqId === "file:a")[0].emit("click");
+  complete({ result: { type: "external_operation", result: receipt } });
+  await other;
+  assert.equal(ui.getState().relayRequestStates["file:a"].phase, "unconfirmed");
+  assert.deepEqual(calls, ["list", "list"]);
+  optIn = "true";
+  const ordinary = await open();
+  assert.equal(ordinary.section.findAll((b) => b.dataset.relayImportReqId).length, 0);
+  assert.equal(ordinary.section.findAll((b) => b.dataset.relayQuoteReqId).length, 2);
+});
+
 test("Inline Relay Card prioritizes reusable_links direct capture and enforces explicit two-step Quote -> Confirm & Dispatch -> Publish flow", async (t) => {
   t.after(() => resetSiteAdapters());
   resetSiteAdapters();
