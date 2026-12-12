@@ -183,11 +183,7 @@ impl Client {
     ) -> Result<MetadataLookupResponse, CallError> {
         let invocation = attempt.invocation();
         let client_check = (|| -> Result<(), protocol::Error> {
-            crate::route::verify_live_route_permit(
-                permit,
-                &self.descriptor.provider.provider_id,
-                &invocation,
-            )?;
+            verify_live_route_permit(permit, &self.descriptor.provider.provider_id, &invocation)?;
             let live_lease = permit.lease();
             match &request.binding {
                 ExecutionBinding::Anonymous(binding) => {
@@ -267,6 +263,17 @@ impl Client {
         };
         Ok(value)
     }
+}
+
+fn verify_live_route_permit(
+    permit: &weft_route::RoutePermit,
+    provider_id: &str,
+    invocation: &Invocation,
+) -> Result<(), protocol::Error> {
+    if permit.cancellation().is_cancelled() {
+        return Err(protocol::Error::Mismatch("route permit cancelled"));
+    }
+    crate::route::verify_route_for_invocation(permit.lease(), provider_id, invocation)
 }
 
 async fn invoke(

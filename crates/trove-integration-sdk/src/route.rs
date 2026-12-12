@@ -93,15 +93,3 @@ pub(crate) fn verify_route_for_invocation(
     }
     Ok(())
 }
-
-#[cfg(feature = "client")]
-pub(crate) fn verify_live_route_permit(
-    permit: &weft_route::RoutePermit,
-    provider_id: &str,
-    invocation: &Invocation,
-) -> Result<(), protocol::Error> {
-    if permit.cancellation().is_cancelled() {
-        return Err(protocol::Error::Mismatch("route permit cancelled"));
-    }
-    verify_route_for_invocation(permit.lease(), provider_id, invocation)
-}

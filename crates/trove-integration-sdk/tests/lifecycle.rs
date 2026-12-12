@@ -486,7 +486,9 @@ async fn metadata_lookup_supports_anonymous_and_account_leases_with_byte_bounded
     let (revoked_ctx, revoked_digest) =
         trove_integration_sdk::encode_anonymous_route_context(revoked_permit.lease()).unwrap();
     revoked_cancel.cancel();
-    tokio::task::yield_now().await;
+    tokio::time::timeout(DEADLINE, revoked_permit.cancellation().cancelled())
+        .await
+        .unwrap();
     let revoked_err = h
         .client
         .lookup_metadata(
@@ -508,8 +510,10 @@ async fn metadata_lookup_supports_anonymous_and_account_leases_with_byte_bounded
         .unwrap_err();
     assert!(matches!(
         revoked_err.source,
-        CallFailure::Protocol(p::Error::Mismatch(_))
+        CallFailure::Protocol(p::Error::Mismatch("route permit cancelled"))
     ));
+    assert!(revoked_err.correlation.request_digest.is_none());
+    assert!(revoked_err.correlation.delivered_invocation.is_none());
     revoked_permit.release().await.unwrap();
 
     // Spoofed route JSON in context differing from live permit must be rejected.
@@ -566,8 +570,10 @@ async fn metadata_lookup_supports_anonymous_and_account_leases_with_byte_bounded
         .unwrap_err();
     assert!(matches!(
         mismatch_err.source,
-        CallFailure::Protocol(p::Error::Mismatch(_))
+        CallFailure::Protocol(p::Error::Mismatch("route lease invocation"))
     ));
+    assert!(mismatch_err.correlation.request_digest.is_none());
+    assert!(mismatch_err.correlation.delivered_invocation.is_none());
     live_permit.release().await.unwrap();
 
     // 4. Account-bound lookup requires matching account_ref and live RoutePermit.

@@ -76,7 +76,16 @@ native() {
 }
 
 wasm() {
-    cargo check --workspace --target wasm32-unknown-unknown --locked
+    # Match the Web bindings and catalog browser, without native-only features.
+    local package selected=()
+    for package in trove-core trove-ffi; do
+        if [[ $# -eq 0 || " $* " == *" $package "* ]]; then
+            selected+=(-p "$package")
+        fi
+    done
+    if (( ${#selected[@]} )); then
+        cargo check "${selected[@]}" --target wasm32-unknown-unknown --locked
+    fi
 }
 
 check_tools() {
@@ -102,7 +111,7 @@ if [[ "${1:-}" == check && $# -gt 1 ]]; then
     esac
     cargo test "${packages[@]}" --locked --no-fail-fast
     if [[ "${WEFT_CHECK_MANIFEST:-Cargo.toml}" -ef Cargo.toml ]]; then
-        cargo check "${packages[@]}" --locked --target wasm32-unknown-unknown
+        wasm "$@"
         if [[ " $* " == *" trove-management "* ]]; then
             cargo test --locked -p trove-management --test local_import_contract -- --ignored --test-threads=1
         fi
