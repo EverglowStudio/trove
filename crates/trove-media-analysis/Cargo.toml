@@ -18,7 +18,7 @@ connectrpc.workspace = true
 futures.workspace = true
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
-rusqlite = { version = "0.38", features = ["bundled"] }
+rusqlite = { version = "0.38", features = ["bundled", "fallible_uint"] }
 rustfft = "6.2"
 sea-query = { version = "=1.0.2", default-features = false, features = ["backend-sqlite"] }
 serde = { version = "1", features = ["derive"] }

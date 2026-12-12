@@ -30,10 +30,9 @@ use trove_media_analysis::{
     clarity::{GrayFrame, MediaTechMeta, compare_aligned_clarity, detect_crop, score_frames},
     cluster::{ClusterInputItem, ComputedCluster, RankedClusterMember, build_clusters},
     contract::{
-        ALGO_VERSION, ANALYSIS_VERSION, CLARITY_FLAG_HEAVILY_BLOCKED, CLARITY_FLAG_HIGH_NOISE,
+        ANALYSIS_VERSION, CLARITY_FLAG_HEAVILY_BLOCKED, CLARITY_FLAG_HIGH_NOISE,
         CLARITY_FLAG_UPSCALE_SUSPECTED, EMPTY_BLAKE3_HASH, MAX_VPDQ_SUMMARY_BYTES, MediaKind,
-        SIMILARITY_SOURCE, SimilarityTier, clarity_grade, format_cluster_key, is_empty_media_file,
-        similarity_cluster_types, sort_ordinal,
+        SIMILARITY_SOURCE, SimilarityTier, clarity_grade, is_empty_media_file, sort_ordinal,
     },
     extract::{
         AnalyzedMedia, ExtractConfig, VpdqFrame, VpdqTrack, analyze_video, build_vpdq_summary_json,
