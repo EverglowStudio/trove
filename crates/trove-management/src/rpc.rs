@@ -278,9 +278,13 @@ impl ManagementService for Rpc {
                 .map_err(|error| {
                     Failure::record(error, "account_inventory_input").connect_error()
                 })?;
-        let reply = self
-            .management
-            .account_inventory(request)
+        let reply = crate::runtime::operations::OPERATION_SCOPE
+            .scope(
+                crate::runtime::operations::OperationScope::new(Some(
+                    self.management.diagnostics.clone(),
+                )),
+                self.management.account_inventory(request),
+            )
             .with_subscriber(self.management.dispatch())
             .await
             .map_err(|failure| failure.connect_error())?;

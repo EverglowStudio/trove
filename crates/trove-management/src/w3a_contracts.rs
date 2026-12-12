@@ -37,7 +37,8 @@ use trove_core::library::{
         SubscriptionRoute,
     },
     views::{
-        ProviderManifestMetadata, ProviderSubscriptionCapabilities, SubscriptionTargetCapabilities,
+        ProviderDiagnosticRule, ProviderManifestMetadata, ProviderSubscriptionCapabilities,
+        SubscriptionTargetCapabilities,
     },
 };
 use trove_integration_sdk::{Integration, protocol as p};
@@ -57,6 +58,8 @@ use weft_storage::Store;
 const SPACE: &str = "w3a-contract";
 const PROVIDER: &str = "fixture.w3a";
 const ARTIFACT: &str = "fixture-w3a-v1";
+const WHOAMI_PRIVATE_ERROR: &str = "synthetic private identity detail";
+const WHOAMI_DIAGNOSTIC: &str = "plugin.rpc/invalid_argument/fixture.identity";
 const LEGACY_PROVIDER: &str = "fixture.w3a-legacy";
 const LEGACY_ARTIFACT: &str = "fixture-w3a-legacy-v1";
 const COLLECTION_MEMBERSHIPS: &str = "memberships";
@@ -430,7 +433,13 @@ impl MockProvider {
     fn new(state: Arc<Mutex<MockState>>, provider_id: &str, artifact: &str, whoami: bool) -> Self {
         let metadata = serde_json::to_vec(&ProviderManifestMetadata {
             view: None,
-            diagnostics: Vec::new(),
+            diagnostics: vec![ProviderDiagnosticRule {
+                code: "invalid_argument".into(),
+                message_exact: Some(WHOAMI_PRIVATE_ERROR.into()),
+                message_prefix: None,
+                label: WHOAMI_DIAGNOSTIC.into(),
+                http_status: None,
+            }],
             subscriptions: Some(ProviderSubscriptionCapabilities {
                 targets: vec![mock_target_caps()],
             }),
@@ -1338,6 +1347,83 @@ async fn check_offline_url(url: &str) {
     let db = sea_orm::Database::connect(url).await.unwrap();
     ManagementStore::check_offline(&db).await.unwrap();
     db.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn account_inventory_rpc_logs_only_registered_diagnostics_once() {
+    let mut host = VirtualHost::open(VirtualClock::new(base_time_ms())).await;
+    let state = Arc::new(Mutex::new(MockState::new(PROVIDER, ARTIFACT, true)));
+    host.attach_provider(state.clone(), None).await;
+    let account_id = host
+        .create_account(PROVIDER, "subscriber", "Subscriber")
+        .await;
+    host.save_credential(account_id, 0, "sid=private-inventory-cookie")
+        .await;
+
+    let socket = host.root.path().join("management.sock");
+    let stop = CancellationToken::new();
+    let server = tokio::spawn(crate::rpc::serve_local(
+        host.management.clone(),
+        UnixListener::bind(&socket).unwrap(),
+        stop.clone(),
+    ));
+    let client = crate::rpc::connect(&socket).await.unwrap();
+    let mut expected = Vec::new();
+    for (detail, label) in [
+        (WHOAMI_PRIVATE_ERROR.to_owned(), WHOAMI_DIAGNOSTIC),
+        (
+            format!("{WHOAMI_PRIVATE_ERROR} extra"),
+            "plugin.rpc/invalid_argument",
+        ),
+    ] {
+        state.lock().await.whoami_error = Some((connectrpc::ErrorCode::InvalidArgument, detail));
+        let error = client
+            .account_inventory(PrivateAccountInput {
+                private_json: inventory::encode(&Command {
+                    command_id: Uuid::now_v7(),
+                    action: Action::WhoAmI {
+                        account_id,
+                        route: direct_route(),
+                        auto_bind: false,
+                    },
+                })
+                .unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, connectrpc::ErrorCode::InvalidArgument);
+        expected.push((error.message.unwrap(), label));
+    }
+    drop(client);
+    stop.cancel();
+    server.await.unwrap().unwrap();
+    let logging = host._logging.clone();
+    let (root, _) = host.close().await;
+    logging.close().await.unwrap();
+
+    let raw = std::fs::read_to_string(
+        root.path()
+            .join("logs")
+            .join(weft_host_logging::ACTIVE_FILE),
+    )
+    .unwrap();
+    assert!(!raw.contains(WHOAMI_PRIVATE_ERROR));
+    assert!(!raw.contains("private-inventory-cookie"));
+    let failures: Vec<_> = raw
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].take())
+        .filter(|fields| fields["error_id"].is_string())
+        .collect();
+    assert_eq!(failures.len(), expected.len());
+    for (fields, (message, label)) in failures.iter().zip(expected) {
+        assert_eq!(fields["operation"], "account_inventory");
+        assert_eq!(fields["provider_id"], PROVIDER);
+        assert_eq!(fields["error"], label);
+        assert_eq!(fields["diagnostic_label"], label);
+        let id = fields["error_id"].as_str().unwrap();
+        assert_eq!(message, format!("operation failed; error_id={id}"));
+    }
 }
 
 #[tokio::test(start_paused = true)]
