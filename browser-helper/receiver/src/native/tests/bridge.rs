@@ -955,19 +955,50 @@ fn external_operation_validation_enforces_uuids_revisions_explicit_consent_and_j
         origin_source_target: Some("work:42".into()),
         source_label: Some("Archive package".into()),
         work_external_id: Some("work:42".into()),
-        source_format_name: Some("relay.state.v1".into()),
-        source_format_version: Some(1),
-        selection_format_name: Some("site-a.selection.v1".into()),
-        selection_format_version: Some(1),
-        selected_ref_format_name: Some("relay.identity.v1".into()),
-        selected_ref_format_version: Some(1),
+        source_format_name: "relay.state.v1".into(),
+        source_format_version: 1,
+        selection_format_name: "site-a.selection.v1".into(),
+        selection_format_version: 1,
+        selected_ref_format_name: "relay.identity.v1".into(),
+        selected_ref_format_version: 1,
         selected_key: Some("relay:key:42".into()),
-        format_name: None,
-        format_version: None,
     };
+    let encoded = serde_json::to_value(&valid_select).unwrap();
+    for prefix in ["source", "selection", "selected_ref"] {
+        for suffix in ["name", "version"] {
+            let mut missing = encoded.clone();
+            missing
+                .as_object_mut()
+                .unwrap()
+                .remove(&format!("{prefix}_format_{suffix}"));
+            let action = serde_json::from_value(missing).unwrap();
+            assert!(
+                mk("nas-remote-1", "trove.relay-provider", action)
+                    .validate(now)
+                    .is_err()
+            );
+        }
+        for (suffix, value) in [
+            ("name", serde_json::json!("")),
+            ("version", serde_json::json!(0)),
+            ("version", serde_json::json!(2)),
+        ] {
+            let mut invalid = encoded.clone();
+            invalid[format!("{prefix}_format_{suffix}")] = value;
+            let action = serde_json::from_value(invalid).unwrap();
+            assert!(
+                mk("nas-remote-1", "trove.relay-provider", action)
+                    .validate(now)
+                    .is_err()
+            );
+        }
+    }
+    let mut legacy = encoded;
+    legacy["format_name"] = serde_json::json!("site-a.selection.v1");
+    assert!(serde_json::from_value::<ExternalOperationAction>(legacy).is_err());
     assert!(!valid_select.is_mutating());
     assert!(
-        mk("nas-remote-1", "trove.relay-provider", valid_select)
+        mk("nas-remote-1", "trove.relay-provider", valid_select.clone())
             .validate(now)
             .is_ok()
     );
@@ -1083,31 +1114,7 @@ fn external_operation_validation_enforces_uuids_revisions_explicit_consent_and_j
         .validate(now)
         .is_err()
     );
-    let empty_select = || ExternalOperationAction::Select {
-        command_id: None,
-        operation_id: None,
-        account_id: None,
-        route_mode: None,
-        target: "relay:item:42".into(),
-        action_kind: "relay_download".into(),
-        selection_json: None,
-        input_json: None,
-        origin_provider: None,
-        origin_account_id: None,
-        origin_source_target: None,
-        source_label: None,
-        work_external_id: None,
-        source_format_name: None,
-        source_format_version: None,
-        selection_format_name: None,
-        selection_format_version: None,
-        selected_ref_format_name: None,
-        selected_ref_format_version: None,
-        selected_key: None,
-        format_name: None,
-        format_version: None,
-    };
-    let mut bad_json_select = empty_select();
+    let mut bad_json_select = valid_select.clone();
     if let ExternalOperationAction::Select { input_json, .. } = &mut bad_json_select {
         *input_json = Some("{invalid json".into());
     }
@@ -1116,7 +1123,7 @@ fn external_operation_validation_enforces_uuids_revisions_explicit_consent_and_j
             .validate(now)
             .is_err()
     );
-    let mut huge_select = empty_select();
+    let mut huge_select = valid_select.clone();
     if let ExternalOperationAction::Select { selection_json, .. } = &mut huge_select {
         *selection_json = Some(format!("\"{}\"", "x".repeat(17 * 1024)));
     }
@@ -1125,7 +1132,7 @@ fn external_operation_validation_enforces_uuids_revisions_explicit_consent_and_j
             .validate(now)
             .is_err()
     );
-    let mut bad_origin_select = empty_select();
+    let mut bad_origin_select = valid_select;
     if let ExternalOperationAction::Select {
         origin_provider, ..
     } = &mut bad_origin_select
@@ -1134,19 +1141,6 @@ fn external_operation_validation_enforces_uuids_revisions_explicit_consent_and_j
     }
     assert!(
         mk("nas-remote-1", "trove.relay-provider", bad_origin_select)
-            .validate(now)
-            .is_err()
-    );
-    let mut orphan_ver_select = empty_select();
-    if let ExternalOperationAction::Select {
-        selection_format_version,
-        ..
-    } = &mut orphan_ver_select
-    {
-        *selection_format_version = Some(1);
-    }
-    assert!(
-        mk("nas-remote-1", "trove.relay-provider", orphan_ver_select)
             .validate(now)
             .is_err()
     );
@@ -1538,15 +1532,13 @@ async fn native_bridge_routes_external_operation_lifecycle_and_rejects_unknown_o
                 origin_source_target: Some("work:99".into()),
                 source_label: Some("bundle.zip".into()),
                 work_external_id: Some("work:99".into()),
-                source_format_name: None,
-                source_format_version: None,
-                selection_format_name: None,
-                selection_format_version: None,
-                selected_ref_format_name: None,
-                selected_ref_format_version: None,
+                source_format_name: "relay.state.v1".into(),
+                source_format_version: 1,
+                selection_format_name: "site-a.selection.v1".into(),
+                selection_format_version: 1,
+                selected_ref_format_name: "relay.identity.v1".into(),
+                selected_ref_format_version: 1,
                 selected_key: None,
-                format_name: None,
-                format_version: None,
             },
             ExternalOperationState::Selected,
             1_u64,

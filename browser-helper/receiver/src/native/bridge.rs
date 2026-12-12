@@ -396,25 +396,22 @@ pub enum ExternalOperationAction {
         source_label: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         work_external_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        source_format_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        source_format_version: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        selection_format_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        selection_format_version: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        selected_ref_format_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        selected_ref_format_version: Option<u32>,
+        // Decode omissions as invalid values so the bridge can reject just this request.
+        // Validation requires a nonempty name and version 1 for each format.
+        #[serde(default)]
+        source_format_name: String,
+        #[serde(default)]
+        source_format_version: u32,
+        #[serde(default)]
+        selection_format_name: String,
+        #[serde(default)]
+        selection_format_version: u32,
+        #[serde(default)]
+        selected_ref_format_name: String,
+        #[serde(default)]
+        selected_ref_format_version: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selected_key: Option<String>,
-        /// Deprecated alias for `selection_format_name` (never used for identity/account/state formats).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        format_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        format_version: Option<u32>,
     },
     Quote {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1339,21 +1336,6 @@ fn validate_hex_digest(value: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_optional_format(name: Option<&str>, version: Option<u32>) -> Result<(), Error> {
-    if name.is_none() && version.is_some() {
-        return Err(Error::InvalidRequest);
-    }
-    if let Some(fmt) = name {
-        text(fmt, 128).map_err(|_| Error::InvalidRequest)?;
-    }
-    if let Some(ver) = version
-        && ver == 0
-    {
-        return Err(Error::InvalidRequest);
-    }
-    Ok(())
-}
-
 fn validate_optional_json(raw: Option<&str>) -> Result<(), Error> {
     if let Some(value) = raw {
         if value.len() > MAX_EXTERNAL_INPUT_BYTES {
@@ -1389,8 +1371,6 @@ fn validate_external_operation_action(action: &ExternalOperationAction) -> Resul
             selected_ref_format_name,
             selected_ref_format_version,
             selected_key,
-            format_name,
-            format_version,
         } => {
             validate_optional_uuid(command_id.as_deref())?;
             validate_optional_uuid(operation_id.as_deref())?;
@@ -1420,13 +1400,17 @@ fn validate_external_operation_action(action: &ExternalOperationAction) -> Resul
             if let Some(key) = selected_key {
                 text(key, 4096).map_err(|_| Error::InvalidRequest)?;
             }
-            validate_optional_format(source_format_name.as_deref(), *source_format_version)?;
-            validate_optional_format(selection_format_name.as_deref(), *selection_format_version)?;
-            validate_optional_format(
-                selected_ref_format_name.as_deref(),
-                *selected_ref_format_version,
-            )?;
-            validate_optional_format(format_name.as_deref(), *format_version)
+            for (name, version) in [
+                (source_format_name, source_format_version),
+                (selection_format_name, selection_format_version),
+                (selected_ref_format_name, selected_ref_format_version),
+            ] {
+                text(name, 128).map_err(|_| Error::InvalidRequest)?;
+                if *version != 1 {
+                    return Err(Error::InvalidRequest);
+                }
+            }
+            Ok(())
         }
         ExternalOperationAction::Quote {
             command_id,

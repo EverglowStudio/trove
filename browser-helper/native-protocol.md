@@ -302,7 +302,8 @@ legacy `pending` or `watch_credentials` slots:
 - **Extension-to-host requests (`bridge_request` / `bridge_response`)**:
   Bounded typed actions (`get_bridge_state`, `set_target_preferences`,
   `submit_capture`, `check_catalog_dedup`, `job_action`, `locate_local_item`,
-  `query_subscription`, `create_subscription`, `update_subscription`).
+  `query_subscription`, `create_subscription`, `update_subscription`,
+  `external_operation`).
   Preferences are persisted locally in `0600` JSON (`bridge-preferences.json`);
   subscription requests carry `initial_window` (`"current_month" |
   "current_year" | {"since":"<rfc3339>"} | "all" | "head_only"`), optional
@@ -311,3 +312,20 @@ legacy `pending` or `watch_credentials` slots:
   `local_only`, `offline`, `missing_scheduler`, `missing_plugin`,
   `missing_route`, `no_ready_account`, `ambiguous_account`) before forwarding to
   an attached UDS controller (`native::Client::serve_bridge_requests`).
+
+### External operation selection
+
+A V1 `external_operation` request with `op: "select"` requires three explicit
+format pairs. Each name is nonempty and bounded to 128 bytes. Each version is 1.
+
+| Name | Version | Used for |
+| --- | --- | --- |
+| `source_format_name` | `source_format_version` | Source bytes and binding state |
+| `selection_format_name` | `selection_format_version` | Execution selection and selected material |
+| `selected_ref_format_name` | `selected_ref_format_version` | Binding identity, operation key and selected reference |
+
+The target Management service checks the executor's descriptor during
+`InspectSession` and `SelectOperation`. The bridge requires an authenticated
+session for the configured remote account and retains the producing provider,
+source and account on the selected material. Selection requires no account
+inventory access or descriptor in plugin manifest metadata.

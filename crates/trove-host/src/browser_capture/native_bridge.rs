@@ -25,7 +25,7 @@ use trove_core::library::catalog::{
     SubscriptionInitialWindow, SubscriptionKind, SubscriptionRoute, SubscriptionVideoQuality,
 };
 use trove_management::{
-    Management, account_inventory,
+    Management,
     api::{
         self, AccountKey, CapturedFileInput, Empty, EnsureSubscriptionRequest, ExternalCallOptions,
         ExternalCancel, ExternalConfirm, ExternalConsent, ExternalDispatch, ExternalDispatchReason,
@@ -35,11 +35,10 @@ use trove_management::{
         IntegrationCapability, IntegrationDigest, IntegrationExecution, IntegrationFormat,
         IntegrationMaterial, IntegrationProvider, IntegrationRecordRef, IntegrationReference,
         IntegrationStatePart, Job, JobKey, JobPage, ListSubscriptionsRequest,
-        ManagementServiceClient, MappingPage, Mutation, Page, Plugin, PrivateAccountInput,
-        ProviderSchedulingCapability, Record, RemoteKey, RouteChoice, RouteList, SessionInspect,
-        SetSubscriptionEnabledRequest, Source, Start, Submit, SubscriptionCapabilities,
-        SubscriptionCapabilitiesRequest, SubscriptionKey, UpdateSubscriptionRequest,
-        external_inspection, job, record, route_choice,
+        ManagementServiceClient, MappingPage, Mutation, Page, Plugin, ProviderSchedulingCapability,
+        Record, RemoteKey, RouteChoice, RouteList, SessionInspect, SetSubscriptionEnabledRequest,
+        Source, Start, Submit, SubscriptionCapabilities, SubscriptionCapabilitiesRequest,
+        SubscriptionKey, UpdateSubscriptionRequest, external_inspection, job, record, route_choice,
     },
     external::{
         CancelOperation, ConfirmOperation, DispatchOperation, InspectOperation, OperationPage,
@@ -1591,8 +1590,6 @@ impl BridgeRuntime {
                 selected_ref_format_name,
                 selected_ref_format_version,
                 selected_key,
-                format_name,
-                format_version,
             } => self
                 .handle_external_select(
                     target,
@@ -1611,15 +1608,13 @@ impl BridgeRuntime {
                         origin_source_target: origin_source_target.as_deref(),
                         source_label: source_label.as_deref(),
                         work_external_id: work_external_id.as_deref(),
-                        source_format_name: source_format_name.as_deref(),
+                        source_format_name: &source_format_name,
                         source_format_version,
-                        selection_format_name: selection_format_name.as_deref(),
+                        selection_format_name: &selection_format_name,
                         selection_format_version,
-                        selected_ref_format_name: selected_ref_format_name.as_deref(),
+                        selected_ref_format_name: &selected_ref_format_name,
                         selected_ref_format_version,
                         selected_key: selected_key.as_deref(),
-                        format_name: format_name.as_deref(),
-                        format_version,
                     },
                 )
                 .await
@@ -1803,68 +1798,11 @@ impl BridgeRuntime {
         }
     }
 
-    async fn resolve_declared_integration_descriptor(
-        &self,
-        target: ExternalTarget<'_>,
-        plugin: &Plugin,
-        account_id: &str,
-    ) -> std::result::Result<DeclaredIntegrationDescriptor, BridgeErrorCode> {
-        if let Some(descriptor) =
-            parse_declared_integration_descriptor_bytes(&plugin.metadata, &plugin.plugin_id)
-        {
-            return Ok(descriptor);
-        }
-        let Ok(account_uuid) = uuid::Uuid::parse_str(account_id) else {
-            return Err(BridgeErrorCode::MissingPlugin);
-        };
-        let describe_cmd = account_inventory::Command {
-            command_id: uuid::Uuid::now_v7(),
-            action: account_inventory::Action::Describe {
-                account_id: account_uuid,
-            },
-        };
-        match target {
-            ExternalTarget::Local => {
-                if let Ok(account_inventory::Reply::Capabilities(desc)) =
-                    self.management.account_inventory(describe_cmd).await
-                    && let Ok(val) = serde_json::to_value(&desc)
-                    && let Some(parsed) =
-                        parse_declared_integration_descriptor_value(&val, &plugin.plugin_id)
-                {
-                    return Ok(parsed);
-                }
-            }
-            ExternalTarget::Remote(remote) => {
-                if let Ok(encoded) = serde_json::to_vec(&describe_cmd)
-                    && let Ok(Ok(resp)) = tokio::time::timeout(
-                        RPC_TIMEOUT,
-                        remote.rpc.account_inventory(PrivateAccountInput {
-                            private_json: encoded,
-                            ..Default::default()
-                        }),
-                    )
-                    .await
-                    && let Ok(account_inventory::Reply::Capabilities(desc)) =
-                        serde_json::from_slice::<account_inventory::Reply>(
-                            &resp.into_owned().private_json,
-                        )
-                    && let Ok(val) = serde_json::to_value(&desc)
-                    && let Some(parsed) =
-                        parse_declared_integration_descriptor_value(&val, &plugin.plugin_id)
-                {
-                    return Ok(parsed);
-                }
-            }
-        }
-        Err(BridgeErrorCode::MissingPlugin)
-    }
-
     async fn inspect_external_session(
         &self,
         target: ExternalTarget<'_>,
         proto: SessionInspect,
         configured_remote_id: &str,
-        expected_account_format: &IntegrationFormat,
     ) -> std::result::Result<IntegrationExecution, BridgeErrorCode> {
         let inspect_cmd =
             InspectSession::try_from(proto.clone()).map_err(|_| BridgeErrorCode::InvalidRequest)?;
@@ -1886,13 +1824,7 @@ impl BridgeRuntime {
         let Some(verified_account) = receipt.remote_account.as_ref() else {
             return Err(BridgeErrorCode::NoReadyAccount);
         };
-        if verified_account.reference.format.name != expected_account_format.name
-            || verified_account.reference.format.version != expected_account_format.version
-        {
-            return Err(BridgeErrorCode::Conflict);
-        }
-        if !configured_remote_id.is_empty()
-            && verified_account.reference.key != configured_remote_id
+        if configured_remote_id.is_empty() || verified_account.reference.key != configured_remote_id
         {
             return Err(BridgeErrorCode::Conflict);
         }
@@ -1908,144 +1840,62 @@ impl BridgeRuntime {
         provider: &str,
         params: ExternalSelectParams<'_>,
     ) -> std::result::Result<ExternalReceipt, BridgeErrorCode> {
+        // Management validates both capabilities against the running executor's descriptor.
+        let formats = SelectFormats {
+            source: select_format(params.source_format_name, params.source_format_version)?,
+            selection: select_format(
+                params.selection_format_name,
+                params.selection_format_version,
+            )?,
+            identity: select_format(
+                params.selected_ref_format_name,
+                params.selected_ref_format_version,
+            )?,
+        };
         let plugins = self.list_target_plugins(target).await?;
         let plugin = plugins
             .iter()
             .find(|p| p.plugin_id == provider)
-            .cloned()
+            .ok_or(BridgeErrorCode::MissingPlugin)?;
+        let origin_provider = params.origin_provider.unwrap_or(provider);
+        let origin_plugin = plugins
+            .iter()
+            .find(|p| p.plugin_id == origin_provider)
             .ok_or(BridgeErrorCode::MissingPlugin)?;
 
-        let (node_id, workspace_id, account_ref, configured_remote_id, cred_rev, source_ref) =
-            match target {
-                ExternalTarget::Local => {
-                    let (acc_ref, remote_id, cred_rev) = self
-                        .resolve_local_external_account(provider, params.account_id)
-                        .await?;
-                    let (source, source_rev) = self
-                        .ensure_local_source_record(
-                            provider,
-                            params.target,
-                            params.source_label.unwrap_or(params.target),
-                        )
-                        .await
-                        .map_err(|_| BridgeErrorCode::Failed)?;
-                    if !source.enabled {
-                        return Err(BridgeErrorCode::Conflict);
-                    }
-                    (
-                        self.local_node_id.clone(),
-                        self.local_destination.workspace_id.clone(),
-                        acc_ref,
-                        remote_id,
-                        cred_rev,
-                        IntegrationRecordRef {
-                            id: source.id,
-                            revision: source_rev,
-                            ..Default::default()
-                        },
-                    )
-                }
-                ExternalTarget::Remote(remote) => {
-                    let (acc_ref, remote_id, cred_rev) = self
-                        .resolve_remote_external_account(remote, provider, params.account_id)
-                        .await?;
-                    let (source, source_rev) = self
-                        .ensure_remote_source_record(
-                            remote,
-                            provider,
-                            params.target,
-                            params.source_label.unwrap_or(params.target),
-                        )
-                        .await
-                        .map_err(|_| BridgeErrorCode::Failed)?;
-                    if !source.enabled {
-                        return Err(BridgeErrorCode::Conflict);
-                    }
-                    (
-                        remote.node_id.clone(),
-                        remote.workspace_id.clone(),
-                        acc_ref,
-                        remote_id,
-                        cred_rev,
-                        IntegrationRecordRef {
-                            id: source.id,
-                            revision: source_rev,
-                            ..Default::default()
-                        },
-                    )
-                }
-            };
-
-        // Resolve the executing provider's declared Integration Descriptor (fail closed).
-        let descriptor = self
-            .resolve_declared_integration_descriptor(target, &plugin, &account_ref.id)
+        let (node_id, workspace_id, (account_ref, configured_remote_id, cred_rev)) = match target {
+            ExternalTarget::Local => (
+                &self.local_node_id,
+                &self.local_destination.workspace_id,
+                self.resolve_local_external_account(provider, params.account_id)
+                    .await?,
+            ),
+            ExternalTarget::Remote(remote) => (
+                &remote.node_id,
+                &remote.workspace_id,
+                self.resolve_remote_external_account(remote, provider, params.account_id)
+                    .await?,
+            ),
+        };
+        let source_ref = self
+            .resolve_select_source(target, provider, params.target, params.source_label)
             .await?;
-        let formats = resolve_select_formats(
-            &descriptor,
-            params.source_format_name,
-            params.source_format_version,
-            params.selection_format_name,
-            params.selection_format_version,
-            params.selected_ref_format_name,
-            params.selected_ref_format_version,
-            params.format_name,
-            params.format_version,
-        )?;
 
-        // Preserve producing provider's origin when handing off selected material across providers.
-        let (origin_plugin, origin_source_ref, origin_account_ref) =
-            if params.origin_provider.is_some()
-                || params.origin_account_id.is_some()
-                || params.origin_source_target.is_some()
-            {
-                let orig_prov = params.origin_provider.unwrap_or(provider);
-                let orig_plugin = plugins
-                    .iter()
-                    .find(|p| p.plugin_id == orig_prov)
-                    .cloned()
-                    .ok_or(BridgeErrorCode::MissingPlugin)?;
-                let orig_target = params.origin_source_target.unwrap_or(params.target);
-                let orig_acc_ref = if orig_prov == provider && params.origin_account_id.is_none() {
-                    account_ref.clone()
-                } else {
-                    self.resolve_origin_account(target, orig_prov, params.origin_account_id)
-                        .await?
-                };
-                let orig_src_ref = if orig_prov == provider && orig_target == params.target {
-                    source_ref.clone()
-                } else {
-                    let (src, rev) = match target {
-                        ExternalTarget::Local => self
-                            .ensure_local_source_record(
-                                orig_prov,
-                                orig_target,
-                                params.source_label.unwrap_or(orig_target),
-                            )
-                            .await
-                            .map_err(|_| BridgeErrorCode::Failed)?,
-                        ExternalTarget::Remote(remote) => self
-                            .ensure_remote_source_record(
-                                remote,
-                                orig_prov,
-                                orig_target,
-                                params.source_label.unwrap_or(orig_target),
-                            )
-                            .await
-                            .map_err(|_| BridgeErrorCode::Failed)?,
-                    };
-                    if !src.enabled {
-                        return Err(BridgeErrorCode::Conflict);
-                    }
-                    IntegrationRecordRef {
-                        id: src.id,
-                        revision: rev,
-                        ..Default::default()
-                    }
-                };
-                (orig_plugin, orig_src_ref, orig_acc_ref)
+        // Preserve the producing provider's source and account across an executor handoff.
+        let origin_account_ref =
+            if origin_provider == provider && params.origin_account_id.is_none() {
+                account_ref.clone()
             } else {
-                (plugin.clone(), source_ref.clone(), account_ref.clone())
+                self.resolve_origin_account(target, origin_provider, params.origin_account_id)
+                    .await?
             };
+        let origin_target = params.origin_source_target.unwrap_or(params.target);
+        let origin_source_ref = if origin_provider == provider && origin_target == params.target {
+            source_ref.clone()
+        } else {
+            self.resolve_select_source(target, origin_provider, origin_target, params.source_label)
+                .await?
+        };
 
         let selection_bytes = resolve_selection_bytes(
             params.target,
@@ -2056,10 +1906,9 @@ impl BridgeRuntime {
         )?;
         let route = self.external_route_choice(target, params.route_mode);
         let session_inspect = build_session_inspect_proto(
-            &node_id,
-            &workspace_id,
-            &plugin,
-            &descriptor,
+            node_id,
+            workspace_id,
+            plugin,
             &formats,
             source_ref,
             account_ref,
@@ -2069,17 +1918,12 @@ impl BridgeRuntime {
             route,
         )?;
         let verified_execution = self
-            .inspect_external_session(
-                target,
-                session_inspect,
-                &configured_remote_id,
-                &descriptor.account_format,
-            )
+            .inspect_external_session(target, session_inspect, &configured_remote_id)
             .await?;
 
         let proto = build_external_select_proto(
             verified_execution,
-            &origin_plugin,
+            origin_plugin,
             origin_source_ref,
             origin_account_ref,
             &formats,
@@ -2100,13 +1944,57 @@ impl BridgeRuntime {
                     .map_err(map_management_failure)
             }
             ExternalTarget::Remote(remote) => {
-                tokio::time::timeout(RPC_TIMEOUT, remote.rpc.select_operation(proto))
-                    .await
-                    .map_err(|_| BridgeErrorCode::NodeOffline)?
-                    .map(|r| r.into_owned())
-                    .map_err(map_connect_error)
+                let receipt =
+                    tokio::time::timeout(RPC_TIMEOUT, remote.rpc.select_operation(proto.clone()))
+                        .await
+                        .map_err(|_| BridgeErrorCode::NodeOffline)?
+                        .map_err(map_connect_error)?
+                        .into_owned();
+                if receipt.command_id != proto.command_id
+                    || receipt.operation != proto.operation
+                    || receipt.binding != proto.execution.binding
+                    || receipt.selection != proto.selection
+                {
+                    return Err(BridgeErrorCode::Conflict);
+                }
+                Ok(receipt)
             }
         }
+    }
+
+    async fn resolve_select_source(
+        &self,
+        target: ExternalTarget<'_>,
+        provider: &str,
+        remote_id: &str,
+        label: Option<&str>,
+    ) -> std::result::Result<IntegrationRecordRef, BridgeErrorCode> {
+        let label = label.unwrap_or(remote_id);
+        let (workspace_id, record) = match target {
+            ExternalTarget::Local => (
+                &self.local_destination.workspace_id,
+                self.ensure_local_source_record(provider, remote_id, label)
+                    .await,
+            ),
+            ExternalTarget::Remote(remote) => (
+                &remote.workspace_id,
+                self.ensure_remote_source_record(remote, provider, remote_id, label)
+                    .await,
+            ),
+        };
+        let (source, revision) = record.map_err(|_| BridgeErrorCode::Failed)?;
+        if !source.enabled
+            || source.provider != provider
+            || source.remote_id != remote_id
+            || source.workspace_id != *workspace_id
+        {
+            return Err(BridgeErrorCode::Conflict);
+        }
+        Ok(IntegrationRecordRef {
+            id: source.id,
+            revision,
+            ..Default::default()
+        })
     }
 
     async fn resolve_origin_account(
@@ -2984,36 +2872,19 @@ struct ExternalSelectParams<'a> {
     origin_source_target: Option<&'a str>,
     source_label: Option<&'a str>,
     work_external_id: Option<&'a str>,
-    source_format_name: Option<&'a str>,
-    source_format_version: Option<u32>,
-    selection_format_name: Option<&'a str>,
-    selection_format_version: Option<u32>,
-    selected_ref_format_name: Option<&'a str>,
-    selected_ref_format_version: Option<u32>,
+    source_format_name: &'a str,
+    source_format_version: u32,
+    selection_format_name: &'a str,
+    selection_format_version: u32,
+    selected_ref_format_name: &'a str,
+    selected_ref_format_version: u32,
     selected_key: Option<&'a str>,
-    format_name: Option<&'a str>,
-    format_version: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct DeclaredIntegrationDescriptor {
-    identity_format: IntegrationFormat,
-    account_format: IntegrationFormat,
-    session_version: u32,
-    session_formats: Vec<IntegrationFormat>,
-    external_version: u32,
-    external_formats: Vec<IntegrationFormat>,
-    reference_formats: Vec<IntegrationFormat>,
-}
-
-#[derive(Clone, Debug)]
-struct ResolvedSelectFormats {
-    identity_format: IntegrationFormat,
-    state_format: IntegrationFormat,
-    source_format: IntegrationFormat,
-    exec_selection_format: IntegrationFormat,
-    material_selection_format: IntegrationFormat,
-    selected_ref_format: IntegrationFormat,
+struct SelectFormats {
+    source: IntegrationFormat,
+    selection: IntegrationFormat,
+    identity: IntegrationFormat,
 }
 
 fn select_single_account(
@@ -3057,212 +2928,17 @@ fn encode_hex_digest(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn parse_format_value(val: &serde_json::Value) -> Option<IntegrationFormat> {
-    let obj = val.as_object()?;
-    let name = obj.get("name")?.as_str()?.trim();
-    let version = obj.get("version")?.as_u64()?;
-    if name.is_empty()
-        || name.len() > 128
-        || name.chars().any(char::is_control)
-        || version == 0
-        || version > u32::MAX as u64
-    {
-        return None;
-    }
-    Some(IntegrationFormat {
-        name: name.to_owned(),
-        version: version as u32,
-        ..Default::default()
-    })
-}
-
-fn parse_format_list(val: &serde_json::Value) -> Option<Vec<IntegrationFormat>> {
-    let arr = val.as_array()?;
-    if arr.is_empty() || arr.len() > 128 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(arr.len());
-    for entry in arr {
-        let fmt = parse_format_value(entry)?;
-        if !out.iter().any(|existing: &IntegrationFormat| {
-            existing.name == fmt.name && existing.version == fmt.version
-        }) {
-            out.push(fmt);
-        }
-    }
-    Some(out)
-}
-
-fn formats_eq(a: &IntegrationFormat, b: &IntegrationFormat) -> bool {
-    a.name == b.name && a.version == b.version
-}
-
-fn format_in(needle: &IntegrationFormat, haystack: &[IntegrationFormat]) -> bool {
-    haystack.iter().any(|f| formats_eq(f, needle))
-}
-
-fn parse_declared_integration_descriptor_bytes(
-    bytes: &[u8],
-    expected_provider: &str,
-) -> Option<DeclaredIntegrationDescriptor> {
-    if bytes.is_empty() || bytes.len() > 512 * 1024 {
-        return None;
-    }
-    let val = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
-    parse_declared_integration_descriptor_value(&val, expected_provider)
-}
-
-fn parse_declared_integration_descriptor_value(
-    root: &serde_json::Value,
-    expected_provider: &str,
-) -> Option<DeclaredIntegrationDescriptor> {
-    let candidate = root
-        .get("integration_descriptor")
-        .or_else(|| root.get("descriptor"))
-        .unwrap_or(root);
-    let obj = candidate.as_object()?;
-    if let Some(prov) = obj.get("provider").and_then(|v| v.as_object())
-        && let Some(pid) = prov.get("provider_id").and_then(|v| v.as_str())
-        && pid != expected_provider
-    {
-        return None;
-    }
-    let identity_format = parse_format_value(obj.get("identity_format")?)?;
-    let account_format = parse_format_value(obj.get("account_format")?)?;
-    let caps = obj.get("capabilities")?.as_array()?;
-    let mut session: Option<(u32, Vec<IntegrationFormat>)> = None;
-    let mut external: Option<(u32, Vec<IntegrationFormat>, Vec<IntegrationFormat>)> = None;
-    for cap in caps {
-        let cap_obj = cap.as_object()?;
-        let kind = cap_obj.get("kind")?.as_str()?;
-        let version = cap_obj.get("version")?.as_u64()?;
-        if version == 0 || version > u32::MAX as u64 {
-            return None;
-        }
-        match kind {
-            "session" => {
-                if session.is_some() {
-                    return None;
-                }
-                let fmts = parse_format_list(cap_obj.get("formats")?)?;
-                session = Some((version as u32, fmts));
-            }
-            "external_operation" => {
-                if external.is_some() {
-                    return None;
-                }
-                let fmts = parse_format_list(cap_obj.get("formats")?)?;
-                let ref_fmts = parse_format_list(cap_obj.get("reference_formats")?)?;
-                external = Some((version as u32, fmts, ref_fmts));
-            }
-            _ => {}
-        }
-    }
-    let (session_version, session_formats) = session?;
-    let (external_version, external_formats, reference_formats) = external?;
-    if !external_formats
-        .iter()
-        .any(|f| format_in(f, &session_formats))
-    {
-        return None;
-    }
-    Some(DeclaredIntegrationDescriptor {
-        identity_format,
-        account_format,
-        session_version,
-        session_formats,
-        external_version,
-        external_formats,
-        reference_formats,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_select_formats(
-    descriptor: &DeclaredIntegrationDescriptor,
-    source_format_name: Option<&str>,
-    source_format_version: Option<u32>,
-    selection_format_name: Option<&str>,
-    selection_format_version: Option<u32>,
-    selected_ref_format_name: Option<&str>,
-    selected_ref_format_version: Option<u32>,
-    deprecated_format_name: Option<&str>,
-    deprecated_format_version: Option<u32>,
-) -> std::result::Result<ResolvedSelectFormats, BridgeErrorCode> {
-    let shared_formats: Vec<IntegrationFormat> = descriptor
-        .external_formats
-        .iter()
-        .filter(|f| format_in(f, &descriptor.session_formats))
-        .cloned()
-        .collect();
-    let state_format = shared_formats
-        .first()
-        .cloned()
-        .ok_or(BridgeErrorCode::MissingPlugin)?;
-
-    let source_format = if let Some(name) = source_format_name {
-        let req = IntegrationFormat {
-            name: name.to_owned(),
-            version: source_format_version.unwrap_or(1),
-            ..Default::default()
-        };
-        if !format_in(&req, &shared_formats) {
-            return Err(BridgeErrorCode::InvalidRequest);
-        }
-        req
-    } else {
-        state_format.clone()
-    };
-
-    if let (Some(sel), Some(dep)) = (selection_format_name, deprecated_format_name)
-        && (sel != dep
-            || selection_format_version.unwrap_or(1) != deprecated_format_version.unwrap_or(1))
-    {
+fn select_format(
+    name: &str,
+    version: u32,
+) -> std::result::Result<IntegrationFormat, BridgeErrorCode> {
+    if version != 1 || trove_browser_contract::text(name, 128).is_err() {
         return Err(BridgeErrorCode::InvalidRequest);
     }
-    let requested_selection_name = selection_format_name.or(deprecated_format_name);
-    let requested_selection_ver = selection_format_version.or(deprecated_format_version);
-    let material_selection_format = if let Some(name) = requested_selection_name {
-        let req = IntegrationFormat {
-            name: name.to_owned(),
-            version: requested_selection_ver.unwrap_or(1),
-            ..Default::default()
-        };
-        if !format_in(&req, &descriptor.external_formats) {
-            return Err(BridgeErrorCode::InvalidRequest);
-        }
-        req
-    } else {
-        state_format.clone()
-    };
-    let exec_selection_format =
-        if format_in(&material_selection_format, &descriptor.session_formats) {
-            material_selection_format.clone()
-        } else {
-            state_format.clone()
-        };
-
-    let selected_ref_format = if let Some(name) = selected_ref_format_name {
-        let req = IntegrationFormat {
-            name: name.to_owned(),
-            version: selected_ref_format_version.unwrap_or(1),
-            ..Default::default()
-        };
-        if !formats_eq(&req, &descriptor.identity_format) {
-            return Err(BridgeErrorCode::InvalidRequest);
-        }
-        req
-    } else {
-        descriptor.identity_format.clone()
-    };
-
-    Ok(ResolvedSelectFormats {
-        identity_format: descriptor.identity_format.clone(),
-        state_format,
-        source_format,
-        exec_selection_format,
-        material_selection_format,
-        selected_ref_format,
+    Ok(IntegrationFormat {
+        name: name.to_owned(),
+        version,
+        ..Default::default()
     })
 }
 
@@ -3302,8 +2978,7 @@ fn build_session_inspect_proto(
     node_id: &str,
     workspace_id: &str,
     plugin: &Plugin,
-    descriptor: &DeclaredIntegrationDescriptor,
-    formats: &ResolvedSelectFormats,
+    formats: &SelectFormats,
     source_ref: IntegrationRecordRef,
     account_ref: IntegrationRecordRef,
     credential_revision: u64,
@@ -3334,10 +3009,10 @@ fn build_session_inspect_proto(
             ..Default::default()
         })
         .into(),
-        identity_format: Some(formats.identity_format.clone()).into(),
+        identity_format: Some(formats.identity.clone()).into(),
         capability: IntegrationCapability::INTEGRATION_CAPABILITY_SESSION.into(),
-        capability_version: descriptor.session_version,
-        state_format: Some(formats.state_format.clone()).into(),
+        capability_version: 1,
+        state_format: Some(formats.source.clone()).into(),
         ..Default::default()
     };
     let frozen_binding =
@@ -3352,7 +3027,7 @@ fn build_session_inspect_proto(
         execution: Some(IntegrationExecution {
             binding: Some(proto_binding).into(),
             source: Some(IntegrationStatePart {
-                format: Some(formats.source_format.clone()).into(),
+                format: Some(formats.source.clone()).into(),
                 scope: Some(IntegrationDigest {
                     value: binding_scope.to_vec(),
                     ..Default::default()
@@ -3369,7 +3044,7 @@ fn build_session_inspect_proto(
             })
             .into(),
             selection: Some(IntegrationStatePart {
-                format: Some(formats.exec_selection_format.clone()).into(),
+                format: Some(formats.selection.clone()).into(),
                 scope: Some(IntegrationDigest {
                     value: binding_scope.to_vec(),
                     ..Default::default()
@@ -3400,7 +3075,7 @@ fn build_external_select_proto(
     origin_plugin: &Plugin,
     origin_source_ref: IntegrationRecordRef,
     origin_account_ref: IntegrationRecordRef,
-    formats: &ResolvedSelectFormats,
+    formats: &SelectFormats,
     command_id: Option<String>,
     operation_id: Option<String>,
     selected_key: &str,
@@ -3429,7 +3104,7 @@ fn build_external_select_proto(
             .ok_or(BridgeErrorCode::Failed)?;
 
     let selected_ref = IntegrationReference {
-        format: Some(formats.selected_ref_format.clone()).into(),
+        format: Some(formats.identity.clone()).into(),
         key: selected_key.to_owned(),
         ..Default::default()
     };
@@ -3446,7 +3121,7 @@ fn build_external_select_proto(
             origin: Some(proto_origin).into(),
             selected: Some(selected_ref).into(),
             material: Some(IntegrationMaterial {
-                format: Some(formats.material_selection_format.clone()).into(),
+                format: Some(formats.selection.clone()).into(),
                 scope: Some(IntegrationDigest {
                     value: origin_scope.to_vec(),
                     ..Default::default()
@@ -4771,36 +4446,8 @@ mod tests {
         let recorded_calls = Arc::new(Mutex::new(Vec::<String>::new()));
         let fail_cred_lookup = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fail_dispatch_unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let fail_session_unauth = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let session_user = Arc::new(Mutex::new(Some("relay-user-1")));
         let return_incomplete_quote = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-        let relay_descriptor_bytes = serde_json::to_vec(&serde_json::json!({
-            "version": 1,
-            "provider": {
-                "provider_id": "trove.relay-provider",
-                "artifact": "relay-v1"
-            },
-            "identity_format": { "name": "relay.identity.v1", "version": 1 },
-            "account_format": { "name": "relay.account.v1", "version": 1 },
-            "capabilities": [
-                {
-                    "kind": "session",
-                    "version": 1,
-                    "refresh": false,
-                    "formats": [{ "name": "relay.state.v1", "version": 1 }]
-                },
-                {
-                    "kind": "external_operation",
-                    "version": 1,
-                    "formats": [
-                        { "name": "relay.state.v1", "version": 1 },
-                        { "name": "site-a.selection.v1", "version": 1 }
-                    ],
-                    "reference_formats": [{ "name": "relay.ref.v1", "version": 1 }]
-                }
-            ]
-        }))
-        .unwrap();
 
         let srv_state = server_state.clone();
         let srv_calls = recorded_calls.clone();
@@ -4812,10 +4459,9 @@ mod tests {
         let srv_pub_src_id = published_source_id.clone();
         let srv_reg_src_id = registered_only_source_id.clone();
         let srv_pub_job_cmd = published_job_cmd.clone();
-        let srv_desc = relay_descriptor_bytes.clone();
         let srv_fail_cred = fail_cred_lookup.clone();
         let srv_fail_dispatch = fail_dispatch_unavailable.clone();
-        let srv_fail_session = fail_session_unauth.clone();
+        let srv_session_user = session_user.clone();
         let srv_incomplete_quote = return_incomplete_quote.clone();
         let server_task = tokio::spawn(async move {
             loop {
@@ -4833,10 +4479,9 @@ mod tests {
                 let pub_src_id = srv_pub_src_id.clone();
                 let reg_src_id = srv_reg_src_id.clone();
                 let pub_job_cmd = srv_pub_job_cmd.clone();
-                let desc_bytes = srv_desc.clone();
                 let fail_cred = srv_fail_cred.clone();
                 let fail_dispatch = srv_fail_dispatch.clone();
-                let fail_session = srv_fail_session.clone();
+                let session_user = srv_session_user.clone();
                 let incomplete_quote = srv_incomplete_quote.clone();
                 tokio::spawn(async move {
                     let Ok(tls) = acceptor.accept(tcp).await else {
@@ -4853,10 +4498,9 @@ mod tests {
                         let pub_src_id = pub_src_id.clone();
                         let reg_src_id = reg_src_id.clone();
                         let pub_job_cmd = pub_job_cmd.clone();
-                        let desc_bytes = desc_bytes.clone();
                         let fail_cred = fail_cred.clone();
                         let fail_dispatch = fail_dispatch.clone();
-                        let fail_session = fail_session.clone();
+                        let session_user = session_user.clone();
                         let incomplete_quote = incomplete_quote.clone();
                         async move {
                             let path = req.uri().path().to_owned();
@@ -4889,18 +4533,11 @@ mod tests {
                                                     "discover".into(),
                                                     "action".into(),
                                                 ],
-                                                metadata: desc_bytes,
                                                 ..Default::default()
                                             },
                                             Plugin {
                                                 plugin_id: "trove.site-a".into(),
                                                 artifact: "site-a-v1".into(),
-                                                capabilities: vec!["discover".into()],
-                                                ..Default::default()
-                                            },
-                                            Plugin {
-                                                plugin_id: "trove.undeclared-provider".into(),
-                                                artifact: "undeclared-v1".into(),
                                                 capabilities: vec!["discover".into()],
                                                 ..Default::default()
                                             },
@@ -4921,28 +4558,6 @@ mod tests {
                                                         provider: "trove.site-a".into(),
                                                         remote_id: "site-a-user-1".into(),
                                                         label: "Origin Account".into(),
-                                                        enabled: true,
-                                                        ..Default::default()
-                                                    },
-                                                ))),
-                                                ..Default::default()
-                                            }],
-                                            ..Default::default()
-                                        }
-                                        .encode_to_vec()
-                                    } else if page.kind == "account"
-                                        && page.provider == "trove.undeclared-provider"
-                                    {
-                                        api::Records {
-                                            records: vec![Record {
-                                                revision: 1,
-                                                value: Some(record::Value::Account(Box::new(
-                                                    api::Account {
-                                                        id: acc_id,
-                                                        provider: "trove.undeclared-provider"
-                                                            .into(),
-                                                        remote_id: "undeclared-user".into(),
-                                                        label: "Undeclared".into(),
                                                         enabled: true,
                                                         ..Default::default()
                                                     },
@@ -5067,16 +4682,29 @@ mod tests {
                                 }
                                 "/trove.management.v1.ManagementService/InspectSession" => {
                                     let req_msg = SessionInspect::decode_from_slice(&raw).unwrap();
-                                    assert!(InspectSession::try_from(req_msg.clone()).is_ok());
+                                    let inspect =
+                                        InspectSession::try_from(req_msg.clone()).unwrap();
                                     let exec = req_msg.execution.as_option().unwrap();
                                     let binding = exec.binding.as_option().unwrap();
+                                    let execution = &inspect.request.execution;
+                                    if execution.binding.identity_format.name != "relay.identity.v1"
+                                        || execution.binding.state_format.name != "relay.state.v1"
+                                        || execution.source.format != execution.binding.state_format
+                                        || execution.selection.format.name != "site-a.selection.v1"
+                                    {
+                                        return Ok::<_, Infallible>(err_resp(
+                                            400,
+                                            "invalid_argument",
+                                            "unsupported executor format",
+                                        ));
+                                    }
+                                    assert_eq!(execution.binding.capability_version, 1);
+                                    assert_eq!(execution.binding.account.id.to_string(), acc_id);
+                                    assert_eq!(execution.binding.source.id.to_string(), src_id);
+                                    assert_eq!(execution.source.bytes, b"relay:target:99");
                                     assert_eq!(
-                                        binding.identity_format.as_option().unwrap().name,
-                                        "relay.identity.v1"
-                                    );
-                                    assert_eq!(
-                                        binding.state_format.as_option().unwrap().name,
-                                        "relay.state.v1"
+                                        execution.selection.bytes,
+                                        br#"{"quality":"original","raw":true}"#
                                     );
                                     let scope = exec
                                         .source
@@ -5086,23 +4714,8 @@ mod tests {
                                         .as_option()
                                         .unwrap()
                                         .clone();
-                                    if fail_session.load(std::sync::atomic::Ordering::SeqCst) {
-                                        api::SessionReceipt {
-                                            response: Some(api::SessionInspection {
-                                                binding_digest: Some(scope).into(),
-                                                observation: Some(
-                                                    api::session_inspection::Observation::Unauthenticated(
-                                                        api::SessionRejection::SESSION_REJECTION_EXPIRED
-                                                            .into(),
-                                                    ),
-                                                ),
-                                                ..Default::default()
-                                            })
-                                            .into(),
-                                            ..Default::default()
-                                        }
-                                        .encode_to_vec()
-                                    } else {
+                                    let authenticated_user = *session_user.lock().unwrap();
+                                    if let Some(user) = authenticated_user {
                                         let facts_bytes = b"{\"ok\":true}".to_vec();
                                         let acc_ref = IntegrationReference {
                                             format: Some(IntegrationFormat {
@@ -5111,7 +4724,7 @@ mod tests {
                                                 ..Default::default()
                                             })
                                             .into(),
-                                            key: "relay-user-1".into(),
+                                            key: user.into(),
                                             ..Default::default()
                                         };
                                         api::SessionReceipt {
@@ -5160,68 +4773,71 @@ mod tests {
                                             ..Default::default()
                                         }
                                         .encode_to_vec()
+                                    } else {
+                                        api::SessionReceipt {
+                                            response: Some(api::SessionInspection {
+                                                binding_digest: Some(scope).into(),
+                                                observation: Some(
+                                                    api::session_inspection::Observation::Unauthenticated(
+                                                        api::SessionRejection::SESSION_REJECTION_EXPIRED
+                                                            .into(),
+                                                    ),
+                                                ),
+                                                ..Default::default()
+                                            })
+                                            .into(),
+                                            ..Default::default()
+                                        }
+                                        .encode_to_vec()
                                     }
                                 }
                                 "/trove.management.v1.ManagementService/SelectOperation" => {
                                     let req_msg = ExternalSelect::decode_from_slice(&raw).unwrap();
-                                    // Verify the generated ExternalSelect passes strict Management TryFrom validation!
-                                    assert!(SelectOperation::try_from(req_msg.clone()).is_ok());
-                                    // Verify #2 (distinct declared formats) and #3 (cross-provider origin & raw selection bytes)!
-                                    let b = req_msg
-                                        .execution
-                                        .as_option()
-                                        .unwrap()
-                                        .binding
-                                        .as_option()
-                                        .unwrap();
+                                    let select =
+                                        SelectOperation::try_from(req_msg.clone()).unwrap();
+                                    let execution = &select.execution;
+                                    let binding = &execution.binding;
+                                    let account = binding.remote_account.as_ref().unwrap();
+                                    assert_eq!(binding.identity_format.name, "relay.identity.v1");
+                                    assert_eq!(binding.state_format.name, "relay.state.v1");
+                                    assert_eq!(binding.capability_version, 1);
+                                    assert_eq!(binding.provider.artifact, "relay-v1");
+                                    assert_eq!(account.reference.format.name, "relay.account.v1");
+                                    assert_eq!(account.reference.key, "relay-user-1");
+                                    assert_eq!(account.revision, 3);
+                                    assert_eq!(execution.source.format, binding.state_format);
+                                    assert_eq!(execution.source.bytes, b"relay:target:99");
+                                    let selection = &select.selection;
+                                    assert_eq!(selection.selected, select.operation.key);
+                                    assert_eq!(selection.selected.format, binding.identity_format);
                                     assert_eq!(
-                                        b.identity_format.as_option().unwrap().name,
-                                        "relay.identity.v1"
-                                    );
-                                    assert_eq!(
-                                        b.state_format.as_option().unwrap().name,
-                                        "relay.state.v1"
-                                    );
-                                    assert_eq!(
-                                        b.remote_account
-                                            .as_option()
-                                            .unwrap()
-                                            .reference
-                                            .as_option()
-                                            .unwrap()
-                                            .format
-                                            .as_option()
-                                            .unwrap()
-                                            .name,
-                                        "relay.account.v1"
-                                    );
-                                    let sel = req_msg.selection.as_option().unwrap();
-                                    assert_eq!(
-                                        sel.origin
-                                            .as_option()
-                                            .unwrap()
-                                            .provider
-                                            .as_option()
-                                            .unwrap()
-                                            .provider_id,
+                                        selection.origin.provider.provider_id,
                                         "trove.site-a"
                                     );
+                                    assert_eq!(selection.origin.provider.artifact, "site-a-v1");
                                     assert_eq!(
-                                        sel.material
-                                            .as_option()
-                                            .unwrap()
-                                            .format
-                                            .as_option()
-                                            .unwrap()
-                                            .name,
+                                        selection.origin.account.id.to_string(),
+                                        origin_acc_id
+                                    );
+                                    assert_eq!(
+                                        selection.origin.source.id.to_string(),
+                                        origin_src_id
+                                    );
+                                    assert_eq!(
+                                        selection.material.format.name,
                                         "site-a.selection.v1"
                                     );
                                     assert_eq!(
-                                        sel.material.as_option().unwrap().value,
+                                        selection.material.format,
+                                        execution.selection.format
+                                    );
+                                    assert_eq!(selection.material.bytes, execution.selection.bytes);
+                                    assert_eq!(
+                                        selection.material.bytes,
                                         br#"{"quality":"original","raw":true}"#
                                     );
                                     let op_id = req_msg.operation.as_option().unwrap().id.clone();
-                                    let receipt = ExternalReceipt {
+                                    let mut receipt = ExternalReceipt {
                                         command_id: req_msg.command_id,
                                         operation: req_msg.operation,
                                         binding: req_msg
@@ -5236,7 +4852,21 @@ mod tests {
                                         locally_drained: true,
                                         ..Default::default()
                                     };
-                                    state.lock().unwrap().insert(op_id, receipt.clone());
+                                    if selection.selected.key == "relay:key:changed-origin" {
+                                        receipt
+                                            .selection
+                                            .as_option_mut()
+                                            .unwrap()
+                                            .origin
+                                            .as_option_mut()
+                                            .unwrap()
+                                            .source
+                                            .as_option_mut()
+                                            .unwrap()
+                                            .revision += 1;
+                                    } else {
+                                        state.lock().unwrap().insert(op_id, receipt.clone());
+                                    }
                                     receipt.encode_to_vec()
                                 }
                                 "/trove.management.v1.ManagementService/QuoteOperation" => {
@@ -5657,15 +5287,13 @@ mod tests {
             origin_source_target: Some("work:origin:99".into()),
             source_label: Some("bundle.zip".into()),
             work_external_id: Some("work:99".into()),
-            source_format_name: None,
-            source_format_version: None,
-            selection_format_name: Some("site-a.selection.v1".into()),
-            selection_format_version: Some(1),
-            selected_ref_format_name: Some("relay.identity.v1".into()),
-            selected_ref_format_version: Some(1),
+            source_format_name: "relay.state.v1".into(),
+            source_format_version: 1,
+            selection_format_name: "site-a.selection.v1".into(),
+            selection_format_version: 1,
+            selected_ref_format_name: "relay.identity.v1".into(),
+            selected_ref_format_version: 1,
             selected_key: Some("relay:key:99".into()),
-            format_name: None,
-            format_version: None,
         };
 
         // 1) Local dispatch validation checks against live Management!
@@ -5734,7 +5362,7 @@ mod tests {
             }
         );
 
-        // 2) Fail-closed checks (#2 undeclared descriptor / undeclared format, #4 unauthenticated session, #5 errored credential lookup)
+        // The remote exposes no manifest descriptor and has no inventory capability.
         let undeclared_provider = send(BridgeAction::ExternalOperation {
             target_node_id: "nas-remote-1".into(),
             provider: "trove.undeclared-provider".into(),
@@ -5749,27 +5377,63 @@ mod tests {
             }
         );
 
-        let mut bad_format_sel = base_select("relay:target:99");
-        if let ExternalOperationAction::Select {
-            selection_format_name,
-            ..
-        } = &mut bad_format_sel
-        {
-            *selection_format_name = Some("undeclared.format.v1".into());
+        let remote_select = |operation| {
+            send(BridgeAction::ExternalOperation {
+                target_node_id: "nas-remote-1".into(),
+                provider: "trove.relay-provider".into(),
+                operation,
+            })
+        };
+        for field in [
+            "source_format_name",
+            "selection_format_name",
+            "selected_ref_format_name",
+            "source_format_version",
+            "selection_format_version",
+            "selected_ref_format_version",
+        ] {
+            let mut bad_format = serde_json::to_value(base_select("relay:target:99")).unwrap();
+            bad_format[field] = if field.ends_with("_name") {
+                serde_json::json!("undeclared.format.v1")
+            } else {
+                serde_json::json!(2)
+            };
+            let response = remote_select(serde_json::from_value(bad_format).unwrap()).await;
+            assert_eq!(
+                response.result,
+                BridgeResult::Error {
+                    code: BridgeErrorCode::InvalidRequest,
+                    block_reason: None,
+                },
+                "{field}"
+            );
         }
-        let undeclared_fmt = send(BridgeAction::ExternalOperation {
-            target_node_id: "nas-remote-1".into(),
-            provider: "trove.relay-provider".into(),
-            operation: bad_format_sel,
-        })
-        .await;
+
+        *session_user.lock().unwrap() = Some("different-user");
+        let mismatch = remote_select(base_select("relay:target:99")).await;
+        *session_user.lock().unwrap() = Some("relay-user-1");
         assert_eq!(
-            undeclared_fmt.result,
+            mismatch.result,
             BridgeResult::Error {
-                code: BridgeErrorCode::InvalidRequest,
+                code: BridgeErrorCode::Conflict,
                 block_reason: None,
             }
         );
+        let mut changed_origin = base_select("relay:target:99");
+        if let ExternalOperationAction::Select { selected_key, .. } = &mut changed_origin {
+            *selected_key = Some("relay:key:changed-origin".into());
+        }
+        // A lookup for a different provider or an altered origin in the receipt must fail.
+        for operation in [base_select("work:origin:99"), changed_origin] {
+            assert_eq!(
+                remote_select(operation).await.result,
+                BridgeResult::Error {
+                    code: BridgeErrorCode::Conflict,
+                    block_reason: None,
+                }
+            );
+        }
+        assert!(server_state.lock().unwrap().is_empty());
 
         // #5: Fail closed when ANY enabled candidate account's credential_state fails!
         fail_cred_lookup.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -5789,14 +5453,14 @@ mod tests {
         );
 
         // #4: Fail closed when InspectSession reports Unauthenticated!
-        fail_session_unauth.store(true, std::sync::atomic::Ordering::SeqCst);
+        *session_user.lock().unwrap() = None;
         let unauth_sel = send(BridgeAction::ExternalOperation {
             target_node_id: "nas-remote-1".into(),
             provider: "trove.relay-provider".into(),
             operation: base_select("relay:target:99"),
         })
         .await;
-        fail_session_unauth.store(false, std::sync::atomic::Ordering::SeqCst);
+        *session_user.lock().unwrap() = Some("relay-user-1");
         assert_eq!(
             unauth_sel.result,
             BridgeResult::Error {
@@ -6117,6 +5781,7 @@ mod tests {
         assert!(dedup.registered_media_ids.is_empty());
 
         let paths = recorded_calls.lock().unwrap().clone();
+        assert!(!paths.iter().any(|p| p.ends_with("/AccountInventory")));
         assert!(paths.iter().any(|p| p.ends_with("/InspectSession")));
         assert!(paths.iter().any(|p| p.ends_with("/SelectOperation")));
         assert!(paths.iter().any(|p| p.ends_with("/QuoteOperation")));
