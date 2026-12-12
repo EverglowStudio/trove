@@ -383,6 +383,7 @@ function sanitizeRelayConfig(raw) {
       }
       seen.add(id);
       const item = { id, label: linkLabel, url };
+      if (entry.route_mode === "direct") item.route_mode = "direct";
       const expiresAtMs = positiveInt(entry.expires_at_ms);
       if (expiresAtMs !== undefined) item.expires_at_ms = expiresAtMs;
       const sizeBytes = positiveInt(entry.size_bytes);
@@ -674,6 +675,7 @@ export function sanitizeCaptureDescriptor(raw, defaults = {}) {
     items
   };
   if (preferredViewMode) descriptor.preferredViewMode = preferredViewMode;
+  if (raw.route_mode === "direct") descriptor.route_mode = "direct";
   if (author) descriptor.author = author;
   if (relay) descriptor.relay = relay;
   if (typeof raw.buildCapture === "function") descriptor.buildCapture = raw.buildCapture;

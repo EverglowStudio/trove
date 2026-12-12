@@ -987,7 +987,7 @@ export function initUnifiedUi({
         action: {
           kind: "submit_capture",
           target_node_id: targetNodeId,
-          route_mode: node?.default_route_mode ?? null,
+          route_mode: link.route_mode ?? node?.default_route_mode ?? null,
           capture
         }
       });
@@ -3408,7 +3408,7 @@ export function initUnifiedUi({
           action: {
             kind: "submit_capture",
             target_node_id: targetNodeId,
-            route_mode: node?.default_route_mode ?? null,
+            route_mode: currentDescriptor.route_mode ?? node?.default_route_mode ?? null,
             capture: entry.capture
           }
         });

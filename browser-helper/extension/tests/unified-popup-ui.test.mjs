@@ -650,6 +650,7 @@ test("Quality pills select default variant, update card metadata & capture paylo
         provider: "video-site",
         viewKind: "work_detail",
         routeModeLabel: "视频站点",
+        route_mode: "direct",
         work_external_id: "video-site:work:50",
         page_metadata: { title: "Multi-Quality Clip" },
         items: [
@@ -673,6 +674,7 @@ test("Quality pills select default variant, update card metadata & capture paylo
 
   const { elements, doc } = await createDomFromPopupHtml();
   const state = sampleBridgeState();
+  state.preferences.capture_target_node_id = "nas-remote-1";
   const submitted = [];
   const fakeApi = {
     tabs: {
@@ -694,7 +696,7 @@ test("Quality pills select default variant, update card metadata & capture paylo
             return { result: { type: "catalog_dedup", dedup: { target_node_id: message.action.target_node_id, provider: message.action.provider, existing_work_ids: [], existing_media_ids: [] } } };
           }
           if (message.action.kind === "submit_capture") {
-            submitted.push(message.action.capture);
+            submitted.push(message.action);
             return { result: { type: "capture_submitted", target_node_id: message.action.target_node_id, command_id: "cmd-q1", capture_id: message.action.capture.capture_id } };
           }
         }
@@ -727,8 +729,10 @@ test("Quality pills select default variant, update card metadata & capture paylo
   // Submitting capture uses the newly chosen 720p variant URL & source_key!
   await elements.get("ui-import-selected").emit("click");
   assert.equal(submitted.length, 1);
-  assert.equal(submitted[0].media[0].url, "https://cdn.video-site.example/720p.mp4");
-  assert.equal(submitted[0].media[0].source_key, "sk-720");
+  assert.equal(submitted[0].target_node_id, "nas-remote-1");
+  assert.equal(submitted[0].route_mode, "direct");
+  assert.equal(submitted[0].capture.media[0].url, "https://cdn.video-site.example/720p.mp4");
+  assert.equal(submitted[0].capture.media[0].source_key, "sk-720");
 });
 
 const relayFormats = {
@@ -871,7 +875,7 @@ test("Inline Relay Card prioritizes reusable_links direct capture and enforces e
           label: "外部中转导入",
           reusable_links: [
             { id: "expired-link", label: "Expired Link", url: "https://cdn.relay.example/old.zip", expires_at_ms: pastMs, size_bytes: 1000 },
-            { id: "valid-link", label: "Fresh Direct Zip", url: "https://cdn.relay.example/fresh.zip?sig=secret", expires_at_ms: futureMs, size_bytes: 12_000_000 }
+            { id: "valid-link", label: "Fresh Direct Zip", url: "https://cdn.relay.example/fresh.zip?sig=secret", expires_at_ms: futureMs, size_bytes: 12_000_000, route_mode: "direct" }
           ],
           requests: [
             {
@@ -891,6 +895,7 @@ test("Inline Relay Card prioritizes reusable_links direct capture and enforces e
 
   const { elements, doc } = await createDomFromPopupHtml();
   const state = sampleBridgeState();
+  state.preferences.capture_target_node_id = "nas-remote-1";
   const rpcs = [];
   const quote = {
     quote_id: "q-1",
@@ -1036,6 +1041,7 @@ test("Inline Relay Card prioritizes reusable_links direct capture and enforces e
   // Clicking reusable link dispatches `submit_capture` directly with only read-only initial `list` rehydration!
   await linkBtns[0].emit("click");
   assert.equal(rpcs.filter((r) => r.kind === "submit_capture").length, 1);
+  assert.equal(rpcs.find((r) => r.kind === "submit_capture").route_mode, "direct");
   assert.deepEqual(
     rpcs.filter((r) => r.kind === "external_operation").map((r) => r.operation.op),
     ["list"]
@@ -1049,6 +1055,7 @@ test("Inline Relay Card prioritizes reusable_links direct capture and enforces e
   const extOpsAfterQuote = rpcs.filter((r) => r.kind === "external_operation").map((r) => r.operation.op);
   assert.deepEqual(extOpsAfterQuote, ["list", "select", "quote"]);
   const selected = rpcs.find((r) => r.operation?.op === "select").operation;
+  assert.equal(selected.route_mode, "pool:default");
   for (const [key, value] of Object.entries(relayFormats)) assert.equal(selected[key], value);
   assert.equal("format_name" in selected, false);
   assert.equal("format_version" in selected, false);
