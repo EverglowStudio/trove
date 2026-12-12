@@ -343,3 +343,81 @@ test("earlier dispatched operations outweigh a newer selection and foreign publi
   assert.equal(response.result.operation_id, "new");
   assert.equal(g.ops().filter((op) => op === "publish").length, 1);
 });
+
+const failed = { ...prior, state: "accepted", job_command_id: "old-job",
+  error_message: "publication_failed", ready_digest: ready };
+const retry = (receipt = failed) => ({
+  ...message, resume: { target_node_id: "node", operation_id: "original" },
+  action: { ...action, operation: { op: "retry_publication", failed: receipt,
+    target: "asset", selected_key: "asset", origin_provider: "source", origin_source_target: "work",
+    work_external_id: "work", route_mode: "direct" } }
+});
+
+test("only an explicit retry republishes the original ready file after scoped List and Get", async () => {
+  const f = fixture({ existing: failed });
+  assert.equal((await f.run(message)).result.result.job_command_id, "old-job");
+  assert.deepEqual(f.ops(), ["list"]);
+  const first = f.run(retry());
+  assert.equal(f.run(retry()), first);
+  assert.equal((await f.run(message)).result.code, "conflict");
+  assert.equal((await f.run(retry({ ...failed, job_command_id: "another" }))).result.code, "conflict");
+  assert.equal((await first).result.result.published_file_id, "file");
+  assert.deepEqual(f.calls.slice(1).map((c) => c.operation), [
+    { op: "list", target: "asset", limit: 128, origin_provider: "source", origin_source_target: "work" },
+    { op: "get", operation_id: "original" },
+    { op: "publish", operation_id: "original", command_id: "cmd-1", expected_revision: 5,
+      ready_digest: ready, name: "item.zip", route_mode: "direct" }
+  ]);
+  assert.equal((await f.run(retry())).result.code, "conflict");
+  assert.deepEqual(f.ops(), ["list", "list", "get", "publish", "list"]);
+});
+
+test("a retry never enters the order flow when the original receipt, List or Get is ineligible", async () => {
+  for (const patch of [{ state: "quoted" }, { state: "selected" }, { state: "unknown" },
+    { state: "withdrawn" }, { state: "need_confirm" }, { error_message: undefined },
+    { error_message: "publication_cancelled" }, { job_command_id: null }, { ready_digest: "" },
+    { published_file_id: "file" }, { cancel_requested: true }, { quote: null }, { target_node_id: "other" },
+    { provider: "other" }, { target: "other" }, { revision: 0 }]) {
+    const f = fixture({ existing: failed });
+    assert.equal((await f.run(retry({ ...failed, ...patch }))).result.code, "invalid_request");
+    assert.deepEqual(f.ops(), []);
+  }
+  const stale = fixture({ existing: failed });
+  for (const resume of [undefined, { operation_id: "other", target_node_id: "node" }]) {
+    assert.equal((await stale.run({ ...retry(), resume })).result.code, "conflict");
+  }
+  assert.deepEqual(stale.ops(), []);
+  for (const existing of [undefined, { ...failed, job_command_id: "new" }, prior]) {
+    const f = fixture({ existing });
+    assert.equal((await f.run(retry())).result.code, "conflict");
+    assert.deepEqual(f.ops(), ["list"]);
+  }
+  const multiple = fixture({ override: () => list(failed, { ...failed, operation_id: "other" }) });
+  assert.equal((await multiple.run(retry())).result.code, "conflict");
+  assert.deepEqual(multiple.ops(), ["list"]);
+  for (const patch of [{ state: "quoted" }, { state: "withdrawn" }, { error_message: null },
+    { job_command_id: "new" }, { published_file_id: "file" }, { cancel_requested: true },
+    { target_node_id: "other" }, { provider: "other" }, { operation_id: "other" }, { target: "other" },
+    { revision: 6 }, { ready_digest: "different" }, { quote: { ...quote, display_name: "other.zip" } }]) {
+    const f = fixture({ existing: failed, override(op) {
+      if (op.op === "get") return external({ ...failed, ...patch });
+    } });
+    assert.equal((await f.run(retry())).result.code, "conflict");
+    assert.deepEqual(f.ops(), ["list", "get"]);
+  }
+});
+
+test("an uncertain publication retry reconciles only the original operation", async () => {
+  const pending = fixture({ existing: failed, isUnconfirmed: (id) => id === "original" });
+  assert.equal((await pending.run(retry())).result.result.job_command_id, "old-job");
+  assert.deepEqual(pending.ops(), ["list", "get"]);
+  const f = fixture({ existing: failed, override(op, result) {
+    if (op.op === "publish") {
+      result();
+      return { type: "external_operation_uncertain", code: "unconfirmed" };
+    }
+  } });
+  assert.equal((await f.run(retry())).result.result.job_command_id, "cmd-1");
+  assert.deepEqual(f.ops(), ["list", "get", "publish", "get"]);
+  assert.ok(f.calls.slice(1).every((c) => c.operation.operation_id === "original"));
+});

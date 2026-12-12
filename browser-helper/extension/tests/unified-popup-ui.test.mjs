@@ -2833,3 +2833,99 @@ test("580px action popup is NOT misclassified as sidepanel, ?view=sidepanel is d
   await domSide.elements.get("ui-import-selected").emit("click");
   assert.equal(sidePanelClosed, false, "SidePanel must never close itself on submit");
 });
+
+test("only a confirmed failed one-click publication offers a single scoped retry on the adapter route", async (t) => {
+  resetSiteAdapters();
+  t.after(() => resetSiteAdapters());
+  const owner = "article:post:900", target = "file:b", provider = "trove.relay";
+  let optIn = true;
+  registerSiteAdapter({
+    id: "article", provider: "trove.article",
+    matchesUrl: (url) => url.hostname === "article.example",
+    extractCapture: () => ({
+      provider: "article", viewKind: "work_detail", work_external_id: owner, items: [],
+      relay: { provider, label: "Relay", import_on_click: optIn, requests: [{
+        id: target, label: target, target, selected_key: target, action_kind: "start_download",
+        work_external_id: owner, origin_provider: "trove.article", origin_source_target: owner,
+        selection_json: JSON.stringify({ owner, targets: [target] }), route_mode: "direct", ...relayFormats
+      }] }
+    })
+  });
+  const state = sampleBridgeState();
+  state.preferences.capture_target_node_id = "nas-remote-1";
+  const failed = { target_node_id: "nas-remote-1", provider, operation_id: "original", revision: 7,
+    target, state: "accepted", job_command_id: "old-job", error_message: "publication_failed",
+    ready_digest: "a".repeat(64), quote: { display_name: "file.zip" } };
+  const imports = [];
+  let reply = Promise.withResolvers();
+  async function open(patch = {}, unconfirmed = []) {
+    const { doc, elements } = await createDomFromPopupHtml();
+    const api = {
+      tabs: { query: async () => [{ id: 91, url: "https://article.example/item/900" }] },
+      scripting: { executeScript: async () => [] },
+      runtime: {
+        onMessage: { addListener() {} },
+        async sendMessage(message) {
+          if (message.type === "bridge_snapshot") return { connected: true, state, unconfirmed };
+          if (message.type === "tab_sniff_state") return { media: [], observations: [] };
+          if (message.type === "relay_import") {
+            imports.push(message);
+            return reply.promise;
+          }
+          if (message.action?.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+          if (message.action?.operation?.op === "list") {
+            return { result: { type: "external_operations", operations: [{ ...failed, ...patch }] } };
+          }
+          return {};
+        }
+      }
+    };
+    const ui = initUnifiedUi({ doc, api, win: { location: { search: "" } } });
+    await ui.ready;
+    const section = elements.get("relay-requests-section");
+    const retry = () => section.findAll((b) => b.dataset.relayRetryReqId === target)[0];
+    return { ui, section, retry };
+  }
+  for (const patch of [{ error_message: null }, { state: "quoted" }, { cancel_requested: true },
+    { error_message: "publication_cancelled" }, { ready_digest: null }, { job_command_id: null },
+    { published_file_id: "published" }, { target_node_id: "mac-local" }]) {
+    assert.equal((await open(patch)).retry(), undefined);
+  }
+  assert.equal((await open({}, [{ action_kind: "external_operation", operation_id: "original" }])).retry(), undefined);
+  optIn = false;
+  assert.equal((await open()).retry(), undefined);
+  optIn = true;
+  const { section, retry, ui } = await open();
+  const button = retry();
+  assert.equal(button.textContent, "重试入库");
+  assert.equal(button.disabled, false);
+  assert.equal(section.findAll((b) => b.dataset.relayReconcileReqId === target).length, 1);
+  const pending = button.emit("click");
+  await button.emit("click");
+  assert.equal(imports.length, 1);
+  assert.deepEqual(imports[0].resume, { target_node_id: "nas-remote-1", operation_id: "original" });
+  const { operation } = imports[0].action;
+  assert.equal(operation.op, "retry_publication");
+  assert.equal(operation.route_mode, "direct");
+  assert.deepEqual(operation.failed, failed);
+  reply.resolve({ result: { type: "external_operation_uncertain", operation_id: "original" } });
+  await pending;
+  assert.equal(ui.getState().relayRequestStates[target].phase, "unconfirmed");
+  assert.equal(retry(), undefined);
+  assert.equal(section.findAll((b) => b.dataset.relayImportReqId === target).length, 0);
+  await button.emit("click");
+  assert.equal(imports.length, 1);
+
+  reply = Promise.withResolvers();
+  const reopened = await open();
+  const started = reopened.retry().emit("click");
+  reply.resolve({ result: { type: "external_operation", result: {
+    ...failed, revision: 8, job_command_id: "new-job", error_message: null
+  } } });
+  await started;
+  const current = reopened.ui.getState().relayRequestStates[target];
+  assert.equal(current.phase, "publishing");
+  assert.equal(current.jobCommandId, "new-job");
+  assert.equal(reopened.retry(), undefined);
+  assert.equal(reopened.section.findAll((b) => b.dataset.relayReconcileReqId === target).length, 1);
+});

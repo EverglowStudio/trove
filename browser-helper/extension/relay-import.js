@@ -36,13 +36,26 @@ function errorReply(code, operationId, frame) {
   };
 }
 
-function validSelection(action, routeMode) {
+export function canRetryPublication(receipt) {
+  return receipt?.state === "accepted" && receipt.error_message === "publication_failed"
+    && !receipt.cancel_requested && !receipt.published_file_id
+    && Number.isSafeInteger(receipt.revision) && receipt.revision > 0
+    && [receipt.operation_id, receipt.target_node_id, receipt.job_command_id, receipt.ready_digest,
+      receipt.quote?.display_name].every(nonempty);
+}
+
+function validRequest(action, routeMode) {
   const select = action?.operation;
   // List projects the executor source target and filters by the origin source.
   // Get and command receipts project the selected key. Both must identify this item.
-  return action?.kind === "external_operation" && select?.op === "select"
-    && [action.target_node_id, action.provider, select.operation_id, select.command_id,
-      select.action_kind, select.target, select.origin_provider, select.origin_source_target, select.selection_json].every(nonempty)
+  return action?.kind === "external_operation" && select
+    && [action.target_node_id, action.provider, select.target, select.origin_provider,
+      select.origin_source_target].every(nonempty)
+    && (select.op === "retry_publication"
+      ? canRetryPublication(select.failed) && select.failed.target_node_id === action.target_node_id
+        && select.failed.provider === action.provider && select.failed.target === select.target
+      : select.op === "select" && [select.operation_id, select.command_id, select.action_kind,
+        select.selection_json].every(nonempty))
     && select.selected_key === select.target && select.work_external_id === select.origin_source_target
     && (routeMode === undefined || (nonempty(routeMode) && routeMode === select.route_mode));
 }
@@ -83,20 +96,28 @@ export function createRelayImport({
     }
   }
   return ({ action, route_mode, resume }) => {
-    if (!validSelection(action, route_mode)) return Promise.resolve(errorReply("invalid_request"));
+    if (!validRequest(action, route_mode)) return Promise.resolve(errorReply("invalid_request"));
     if (resume !== undefined && (!nonempty(resume?.operation_id) || resume.target_node_id !== action.target_node_id)) {
       return Promise.resolve(errorReply("conflict"));
     }
     const select = action.operation;
     const key = JSON.stringify([action.target_node_id, action.provider, select.target,
       select.origin_provider, select.origin_source_target]);
-    if (!pending.has(key)) {
-      pending.set(key, run(action, resume?.operation_id).finally(() => pending.delete(key)));
+    const failed = select.op === "retry_publication" ? select.failed : null;
+    if (failed && resume?.operation_id !== failed.operation_id) {
+      return Promise.resolve(errorReply("conflict", failed.operation_id));
     }
-    return pending.get(key);
+    const retryKey = failed && JSON.stringify([failed.operation_id, failed.job_command_id,
+      failed.revision, failed.ready_digest, failed.quote.display_name, select.route_mode]);
+    if (!pending.has(key)) {
+      const promise = run(action, resume?.operation_id, failed).finally(() => pending.delete(key));
+      pending.set(key, { retryKey, promise });
+    }
+    const current = pending.get(key);
+    return current.retryKey === retryKey ? current.promise : Promise.resolve(errorReply("conflict"));
   };
 
-  async function run({ target_node_id, provider, operation: select }, resumeId) {
+  async function run({ target_node_id, provider, operation: select }, resumeId, failed) {
     const accountKey = JSON.stringify([target_node_id, provider, select.account_id ?? null]);
     const route = select.route_mode ? { route_mode: select.route_mode } : {};
     const rpc = async (operation) => {
@@ -140,6 +161,10 @@ export function createRelayImport({
     // Never replay a write on a missing reply. Reconcile by original id, then stop.
     async function advance(operation) {
       if (operation.op !== "confirm") await admit(accountKey);
+      if (failed && isUnconfirmed(operation_id)) {
+        frame = await get();
+        return false;
+      }
       if (operation.op === "dispatch" && !currentQuote(receipt.quote, now)) return false;
       frame = await rpc(operation);
       const result = frame?.result;
@@ -165,6 +190,30 @@ export function createRelayImport({
       op, command_id: commandId(), operation_id, expected_revision: receipt.revision,
       ...(op !== "confirm" && route), ...fields
     });
+
+    async function publish() {
+      const name = relayPublicationName(receipt.quote.display_name);
+      if (failed && !name) return conflict();
+      const request = command("publish", { ready_digest: receipt.ready_digest, name });
+      if (failed && request.command_id === failed.job_command_id) return conflict();
+      if (!await advance(request)) return frame;
+      if (receipt.job_command_id && receipt.job_command_id !== request.command_id) return conflict();
+      if (!receipt.published_file_id && !receipt.job_command_id) return get();
+      return frame;
+    }
+
+    // A retry is bound to the failed job shown in the popup. Never enter the order flow.
+    if (failed) {
+      const sameFailure = (r) => canRetryPublication(r) && r.operation_id === failed.operation_id
+        && r.job_command_id === failed.job_command_id && r.revision === failed.revision
+        && r.ready_digest === failed.ready_digest && r.quote.display_name === failed.quote.display_name;
+      if (active.length !== 1 || !sameFailure(receipt)) return conflict();
+      const uncertain = isUnconfirmed(operation_id);
+      const checked = await get();
+      if (uncertain || checked.result.type !== "external_operation") return checked;
+      if (!sameFailure(checked.result.result)) return conflict();
+      return publish();
+    }
 
     if (!receipt) {
       // Origin lookup failure can also yield an empty filtered list. Check the target
@@ -223,13 +272,7 @@ export function createRelayImport({
     while (receipt.state === "accepted" && !stopped(receipt, receipt === active[0])) {
       if (nonempty(receipt.ready_digest)) {
         if (!nonempty(receipt.quote?.display_name)) return frame;
-        const publish = command("publish", {
-          ready_digest: receipt.ready_digest, name: relayPublicationName(receipt.quote.display_name)
-        });
-        if (!await advance(publish)) return frame;
-        if (receipt.job_command_id && receipt.job_command_id !== publish.command_id) return conflict();
-        if (!receipt.published_file_id && !receipt.job_command_id) return get();
-        return frame;
+        return publish();
       }
       if (delay) {
         if (now() + delay >= deadline) break;

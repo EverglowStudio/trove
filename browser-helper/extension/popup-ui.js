@@ -1,5 +1,5 @@
 import { uuidv7 } from "./uuidv7.js";
-import { hasPaidPreview, relayPublicationName } from "./relay-import.js";
+import { canRetryPublication, hasPaidPreview, relayPublicationName } from "./relay-import.js";
 import { networkUrl, prepareCapture } from "./protocol.js";
 import { captureHeaders, collectDeepSearchSources } from "./page-capture.js";
 import { extractGenericPageSnapshot } from "./page-metadata.js";
@@ -849,6 +849,7 @@ export function initUnifiedUi({
       readyDigest: receipt.ready_digest ?? null,
       publishedFileId: receipt.published_file_id ?? null,
       jobCommandId: receipt.job_command_id ?? null,
+      failedPublication: canRetryPublication(receipt) ? receipt : null,
       errorMessage: receipt.error_message ?? null
     };
 
@@ -1101,24 +1102,43 @@ export function initUnifiedUi({
     return selectOp;
   }
 
-  async function importRelayRequest(relay, req) {
+  const importableRelayPhases = new Set(["idle", "error", "cancelled", "quoted", "confirmed", "needs_requote", "accepted"]);
+
+  function retryablePublication(relay, req, state) {
+    const failed = state?.failedPublication;
+    return relay.import_on_click === true && state?.phase === "failed" && failed
+      && failed.provider === relay.provider && failed.target === req.selected_key
+      && !unconfirmedOps.some((op) => op.action_kind === "external_operation"
+        && op.operation_id === failed.operation_id);
+  }
+
+  async function importRelayRequest(relay, req, failed = null) {
     const targetNodeId = effectiveCaptureNodeId();
     const node = bridgeState.nodes?.find((n) => n.node_id === targetNodeId);
     const previous = relayRequestStates.get(req.id);
-    if (relayBusy || !node?.online || !bridgeConnected || !relay.import_on_click
+    if (relayBusy || !node?.online || !bridgeConnected || relay.import_on_click !== true
         || currentDescriptor?.relay !== relay || currentDescriptor.workExternalId !== req.work_external_id
-        || (previous?.targetNodeId && previous.targetNodeId !== targetNodeId)
-        || previous?.phase === "importing") return;
+        || (previous?.targetNodeId && previous.targetNodeId !== targetNodeId)) return;
+    if (failed) {
+      if (previous?.failedPublication !== failed || !retryablePublication(relay, req, previous)) return;
+    } else if (previous && !importableRelayPhases.has(previous.phase)) {
+      return;
+    }
 
     // Keep only transient display state here. Closing the popup must not cancel the import.
     const pending = { ...(previous ?? emptyRelayState()), targetNodeId, phase: "importing", errorMessage: null };
     relayRequestStates.set(req.id, pending);
     const feedback = el("relay-feedback");
-    if (feedback) feedback.textContent = "正在中转并导入，可关闭弹窗。";
+    if (feedback) feedback.textContent = failed ? "正在核对原任务并重试入库。" : "正在中转并导入，可关闭弹窗。";
     renderRelayCard();
     const action = {
       kind: "external_operation", provider: relay.provider, target_node_id: targetNodeId,
-      operation: relaySelection(req, node)
+      operation: failed ? {
+        op: "retry_publication", failed, target: req.target, selected_key: req.selected_key,
+        origin_provider: req.origin_provider, origin_source_target: req.origin_source_target,
+        work_external_id: req.work_external_id, account_id: req.account_id,
+        route_mode: req.route_mode || node.default_route_mode
+      } : relaySelection(req, node)
     };
     const message = { type: "relay_import", action };
     if (previous?.operationId) {
@@ -1132,8 +1152,14 @@ export function initUnifiedUi({
     if (receipt?.operation_id && Number.isSafeInteger(receipt.revision) && receipt.revision > 0
         && receipt.target_node_id === targetNodeId
         && receipt.provider === relay.provider && receipt.target === req.selected_key
-        && (!message.resume || message.resume.operation_id === receipt.operation_id)) {
+        && (!message.resume || message.resume.operation_id === receipt.operation_id)
+        && (!failed || (receipt.revision > failed.revision && (receipt.published_file_id
+          || (receipt.job_command_id && receipt.job_command_id !== failed.job_command_id))))) {
       next = applyExternalReceiptToRelayState(previous, receipt);
+    } else if (failed) {
+      // The node may have accepted a new job. Reconcile by operation id only.
+      next = { ...pending, phase: "unconfirmed", jobCommandId: null, failedPublication: null,
+        errorMessage: "入库结果未确认，请刷新进度核对原任务。" };
     } else if (isUncertainExternalResult(result) || !result || receipt) {
       const opId = isUncertainExternalResult(result) ? result.operation_id : previous?.operationId;
       next = { ...pending, phase: "unconfirmed", operationId: opId ?? null,
@@ -1723,7 +1749,7 @@ export function initUnifiedUi({
             warning.className = "detail warn-text";
             warning.textContent = "目标节点已切换，请返回原节点查看任务。";
             actions.append(warning);
-          } else if (oneClick && ["idle", "error", "cancelled", "quoted", "confirmed", "needs_requote", "accepted"].includes(st.phase)) {
+          } else if (oneClick && importableRelayPhases.has(st.phase)) {
             const importBtn = doc.createElement("button");
             importBtn.type = "button";
             importBtn.className = "primary-btn small-btn";
@@ -1807,6 +1833,20 @@ export function initUnifiedUi({
                 renderRelayCard();
               }
             });
+            if (retryablePublication(relay, req, st)) {
+              const failed = st.failedPublication;
+              const retryBtn = doc.createElement("button");
+              retryBtn.type = "button";
+              retryBtn.className = "primary-btn small-btn";
+              retryBtn.dataset.relayRetryReqId = req.id;
+              retryBtn.textContent = "重试入库";
+              const node = bridgeState.nodes?.find((n) => n.node_id === effectiveCaptureNodeId());
+              retryBtn.disabled = relayBusy || !bridgeConnected || !node?.online
+                || currentDescriptor.workExternalId !== req.work_external_id;
+              retryBtn.addEventListener("click", async () => { await importRelayRequest(relay, req, failed); });
+              recBtn.className = "small-btn";
+              actions.append(retryBtn);
+            }
             actions.append(recBtn);
           } else if (st.phase === "accepted") {
             const inspectBtn = doc.createElement("button");
