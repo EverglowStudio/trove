@@ -3,7 +3,7 @@ import type { RefObject } from "react";
 import type { LibraryEntry } from "@trove/media-ui/bindings";
 import type { WebLibraryHost } from "./host.ts";
 import type { WebMediaHost } from "../host.ts";
-import { thumbnailKey } from "./thumbnails.ts";
+import { entryKey } from "./selection.ts";
 import "./style.css";
 
 export function LibraryPanel({ library, mount, mediaView }: {
@@ -30,16 +30,14 @@ export function LibraryPanel({ library, mount, mediaView }: {
     </div>
     {!view.configured && <p>Connect a library through the application to browse server media.</p>}
     {open && <LibraryVideoControls library={library} mount={mount} disabled={busy || mediaBusy} />}
-    {open && ((representation && (image || mediaView.previewPending)) || roi) && <div aria-label="Library image preview">
+    {open && ((representation && image) || roi) && <div aria-label="Library image preview">
       <p data-testid="library-representation">{roi?.preview?.info.kind ?? representation?.tag}</p>
-      {!roi && representation?.tag === "Preview" && representation.original.tag === "Cas"
-        && <p data-testid="library-preview-original">Original CAS {representation.original.hash}</p>}
       <button className="button" disabled={busy || !library.canPreview()} data-testid="library-preview"
         onClick={() => { void library.previewImage(); }}>Request 1024px preview</button>
       <button className="button" disabled={busy || !library.canOpenOriginal()} data-testid="library-original"
         onClick={() => { void library.openOriginal(); }}>Open original</button>
       {roi?.preview && <p data-testid="library-preview-original">Original CAS {roi.preview.info.original.hash}</p>}
-      {(mediaView.previewPending || roi?.snapshot.phase === "PreparingPreview") && <>
+      {roi?.snapshot.phase === "PreparingPreview" && <>
         <p role="status">Requesting image preview…</p>
         <button className="button" data-testid="library-preview-close" onClick={() => { void library.closeMedia(); }}>Close preview request</button>
       </>}
@@ -50,9 +48,9 @@ export function LibraryPanel({ library, mount, mediaView }: {
     {open && <details open onToggle={() => library.thumbnailVisibility()}>
       <summary>{snapshot.parentItemId === null ? "Root directory" : "Selected folder"} · {snapshot.entries.length} items on this page</summary>
       <ul className="server-library-entries" data-testid="library-entries">
-        {snapshot.entries.map(entry => <LibraryRow key={thumbnailKey(entry)} entry={entry} library={library} mount={mount}
+        {snapshot.entries.map(entry => <LibraryRow key={entryKey(entry)} entry={entry} library={library} mount={mount}
           disabled={busy || mediaBusy || (entry.kind !== "Folder" && entry.file === null)}
-          phase={snapshot.thumbnails.rows.find(row => thumbnailKey(row.source) === thumbnailKey(entry))?.phase ?? null} />)}
+          phase={snapshot.thumbnails.rows.find(row => entryKey(row.source) === entryKey(entry))?.phase ?? null} />)}
       </ul>
       {view.thumbnails?.issue && <p role="alert" data-testid="library-thumbnail-error">Thumbnail unavailable ({view.thumbnails.issue}).</p>}
       {(view.thumbnails?.issue || snapshot.thumbnails.rows.some(row => row.phase === "Failed")) && <button className="button"
@@ -69,17 +67,17 @@ function LibraryVideoControls({ library, mount, disabled }: {
   library: WebLibraryHost; mount: RefObject<HTMLDivElement>; disabled: boolean;
 }) {
   const view = useSyncExternalStore(library.subscribe, library.getSnapshot);
-  const [item, setItem] = useState("");
+  const [key, setKey] = useState("");
   const video = view.video;
   const files = view.snapshot?.entries.filter(entry => entry.kind === "File" && entry.file) ?? [];
-  const selected = files.find(entry => entry.itemId === item);
+  const selected = files.find(entry => entryKey(entry) === key);
   return <details className="library-video-controls" open={Boolean(video)}>
     <summary>Make an MP4</summary>
     <p>Choose a file, inspect its tracks, then select the tracks to copy. The original stays unchanged.</p>
     {!video && <div className="library-video-source">
-      <label>Video file<select aria-label="Video file" disabled={disabled} value={selected ? item : ""} onChange={event => setItem(event.target.value)}>
+      <label>Video file<select aria-label="Video file" disabled={disabled} value={selected ? key : ""} onChange={event => setKey(event.target.value)}>
         <option value="">Choose a file on this page</option>
-        {files.map(entry => <option key={thumbnailKey(entry)} value={entry.itemId}>{entry.displayName}</option>)}
+        {files.map(entry => <option key={entryKey(entry)} value={entryKey(entry)}>{entry.displayName}</option>)}
       </select></label>
       <button className="button" disabled={disabled || !selected} onClick={() => {
         if (selected && mount.current) void library.inspectVideo(selected, mount.current);
@@ -122,7 +120,7 @@ function LibraryRow({ entry, library, mount, disabled, phase }: {
       if (entry.kind === "Folder") void library.showDirectory(entry.itemId);
       else if (mount.current) void library.openItem(entry, mount.current);
     }}>
-      <span ref={thumbnail} className="library-thumbnail-slot" data-thumbnail-key={thumbnailKey(entry)} data-thumbnail-phase={phase ?? "None"} aria-hidden="true">
+      <span ref={thumbnail} className="library-thumbnail-slot" data-thumbnail-key={entryKey(entry)} data-thumbnail-phase={phase ?? "None"} aria-hidden="true">
         <span className="library-thumbnail-placeholder">{entry.kind === "Folder" ? "Folder" : entry.file?.mediaType.startsWith("image/") ? "Image" : entry.kind}</span>
       </span>
       <strong>{entry.displayName}</strong>

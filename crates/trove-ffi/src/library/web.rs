@@ -4,6 +4,7 @@ mod source;
 
 use super::{
     LibraryCloseReport, LibraryEntry, LibraryError, LibraryFile, LibraryMediaInfo, TroveLibrary,
+    TroveLibraryMedia,
     runtime::{Backing, Media, Runtime, record},
 };
 use std::sync::{Arc, Mutex, Weak, atomic::Ordering};
@@ -59,6 +60,17 @@ pub trait LibraryRangeIo: SendOutsideWasm + SyncOutsideWasm {
 
     /// Stop admission, drain all I/O, and retain the first independent cleanup error.
     fn close(&self) -> BoxFuture<'_, Result<(), LibraryRangeIoError>>;
+}
+
+#[uniffi::export]
+impl TroveLibrary {
+    /// Open the exact current directory row, including its optional Entry identity.
+    pub async fn open_entry(
+        &self,
+        entry: LibraryEntry,
+    ) -> Result<Arc<TroveLibraryMedia>, LibraryError> {
+        self.inner.open_matching(|row| row == &entry).await
+    }
 }
 
 pub(super) struct Web {

@@ -491,6 +491,20 @@ impl Runtime {
         hash: String,
         size: u64,
     ) -> Result<Arc<TroveLibraryMedia>> {
+        self.open_matching(|entry| {
+            entry.item_id == item_id
+                && entry
+                    .file
+                    .as_ref()
+                    .is_some_and(|file| file.hash == hash && file.size == size)
+        })
+        .await
+    }
+
+    pub(super) async fn open_matching(
+        &self,
+        matches: impl Fn(&LibraryEntry) -> bool,
+    ) -> Result<Arc<TroveLibraryMedia>> {
         let (reply, receive) = oneshot::channel();
         {
             let state = self.shared.lock();
@@ -501,23 +515,16 @@ impl Runtime {
             if state.view.loading {
                 return Err(LibraryError::Busy);
             }
-            let entry = state
-                .view
-                .entries
-                .iter()
-                .find(|entry| {
-                    entry.item_id == item_id
-                        && entry
-                            .file
-                            .as_ref()
-                            .is_some_and(|file| file.hash == hash && file.size == size)
-                })
-                .cloned()
-                .ok_or(LibraryError::VersionChanged)?;
+            let mut rows = state.view.entries.iter().filter(|row| matches(row));
+            let entry = rows.next().ok_or(LibraryError::VersionChanged)?;
+            // A canonical Item alone cannot choose between two directory aliases.
+            if rows.next().is_some() || entry.file.is_none() {
+                return Err(LibraryError::InvalidInput);
+            }
             self.tx
                 .try_send(Command::Open {
                     revision: state.view.revision,
-                    entry,
+                    entry: entry.clone(),
                     reply,
                 })
                 .map_err(queue_error)?;

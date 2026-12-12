@@ -17,7 +17,10 @@ the Rust `from_client` assembly instead of creating a second connection.
 `WebLibraryHost` retains the generated Library and its normal state stream.
 The panel renders just the current Rust snapshot; it neither accumulates pages
 nor constructs cursors. Root, folder, next-page, refresh, and open actions call
-Rust. Opening passes the selected entry's exact hash and bigint size. The media
+Rust. Opening passes the complete Rust directory row to `openEntry`, preserving
+the selected alias, exact hash and bigint size. The shared renderer slot is
+claimed before awaiting a drain. Replacing a selection, closing its Library or
+closing the surface invalidates pending attachments and drains late handles. The media
 host consumes `TroveLibraryMedia.media()` and `info()` directly and retains the
 wrapper through close. MIME is presentation metadata. Byte identity and channel
 come from the media session, and sizes outside safe browser indexing are

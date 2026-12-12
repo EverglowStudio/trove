@@ -24,7 +24,7 @@ export class WebLibraryVideo {
     if (this.work || this.original || this.retiring) return this.work ?? Promise.resolve();
     return this.launch(async () => {
       if (this.retiring || !this.entry.file) return;
-      this.original = await this.library.openItem(this.entry.itemId, this.entry.file.hash, this.entry.file.size);
+      this.original = await this.library.openEntry(this.entry);
       this.observed = this.original.media();
       if (this.retiring) { this.original.beginClose(); return; }
       this.probe = await this.library.probeVideo(this.original);

@@ -19,6 +19,59 @@ use trove_ffi::{
 use weft_core::client::Client;
 
 #[tokio::test]
+async fn exact_alias_opens_its_own_row_and_rejects_stale_or_ambiguous_selection() {
+    let h = Harness::open().await;
+    let file = h.import(1024, 3).await;
+    let item = h.add(file.clone()).await;
+    let mut mutations = vec![ItemMutation::Create {
+        temp_id: "folder".into(),
+        kind: ItemContentKind::Metadata,
+        types: vec![weft_core::items::DIRECTORY_TYPE.into()],
+        title: "Folder".into(),
+        properties: Default::default(),
+        file: None,
+    }];
+    for name in ["first", "second"] {
+        mutations.push(ItemMutation::Link {
+            relation: weft_core::items::DIRECTORY_RELATION.into(),
+            types: Vec::new(),
+            temp_id: name.into(),
+            parent: ItemRef::Temp("folder".into()),
+            child: ItemRef::Id(item.clone()),
+            name: name.into(),
+            properties: Default::default(),
+            order: ItemOrderTarget::End,
+        });
+    }
+    let added = h.library.apply(h.command(), None, mutations).await.unwrap();
+    let product = h.product().await;
+    product
+        .show_directory(Some(added.created_items["folder"].clone()))
+        .await
+        .unwrap();
+    let rows = product.snapshot().entries;
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].entry_id, rows[1].entry_id);
+    assert_eq!(
+        product.open_item(item, file.hash, file.size).await.err(),
+        Some(LibraryError::InvalidInput)
+    );
+    let mut stale = rows[1].clone();
+    stale.entry_id = rows[0].entry_id.clone();
+    assert_eq!(
+        product.open_entry(stale).await.err(),
+        Some(LibraryError::VersionChanged)
+    );
+    let media = product.open_entry(rows[1].clone()).await.unwrap();
+    assert_eq!(media.info().entry_id, rows[1].entry_id);
+    assert_eq!(media.info().display_name, rows[1].display_name);
+    assert_eq!(read(&media, 0, 64).await.unwrap(), pattern(0, 64, 3));
+    media.close().await.unwrap();
+    drained(&product.close().await);
+    h.close().await;
+}
+
+#[tokio::test]
 async fn authenticated_directory_pages_and_child_entries_come_from_real_client() {
     let h = Harness::open().await;
     let file = h.import(1024, 3).await;

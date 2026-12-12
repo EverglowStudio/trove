@@ -89,9 +89,10 @@ or accumulated directory history. The command queue admits at most 16 requests.
 
 Each `LibraryEntry` keeps canonical Item ID, optional Entry ID, display name,
 kind and optional `LibraryFile { hash, size, media_type }`. Aliases remain separate
-directory entries. `open_item(item_id, expected_hash, expected_size)` selects a
-canonical file from the current page; its display metadata comes from the first
-matching entry on that page. Foreign hosts do not pick a filesystem path or
+directory entries. `open_entry(entry)` verifies the complete row against the
+current page and opens that exact alias. `open_item(item_id, expected_hash,
+expected_size)` requires a single matching row and rejects ambiguity with
+`InvalidInput`. Foreign hosts do not pick a filesystem path or
 construct a CAS identity. A stale selection returns `VersionChanged`, and a
 metadata version conflict also refreshes the page. A later page revision can
 supersede pending work with `Cancelled`; hosts render the new Rust view.

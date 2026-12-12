@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { entryKey } from "../src/library/selection.ts";
 import { expect, test } from "playwright/test";
 import { bootLibrary, closeLibrary, libraryOpened, presentFrames } from "./library-support/browser.ts";
 
@@ -36,7 +37,9 @@ async function choose(page: Parameters<typeof bootLibrary>[0], value: Input) {
     return entry?.file ? { hash: entry.file.hash, size: entry.file.size.toString() } : null;
   }, value.itemId)).toEqual(value.original);
   await page.getByText("Make an MP4", { exact: true }).click();
-  await page.getByLabel("Video file", { exact: true }).selectOption(value.itemId);
+  const rows = await page.evaluate(id => window.__troveLibrary.inspect().snapshot!.entries.filter(row => row.itemId === id), value.itemId);
+  expect(rows).toHaveLength(1);
+  await page.getByLabel("Video file", { exact: true }).selectOption(entryKey(rows[0]!));
   await page.getByRole("button", { name: "Inspect video tracks", exact: true }).click();
   await expect.poll(() => page.evaluate(() => window.__troveLibrary.inspect().video?.phase)).toBe("Choosing");
   const tracks = await page.evaluate(() => window.__troveLibrary.inspect().video!.tracks.map(({ index, kind, codec }) => ({ index, kind, codec })));

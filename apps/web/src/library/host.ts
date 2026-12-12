@@ -1,6 +1,7 @@
 import { ready } from "@trove/media-ui/bindings";
 import type { Api, ImageViewport, LibraryCloseReport, LibraryImageCloseReport, LibraryEntry, LibraryView, TroveLibrary } from "@trove/media-ui/bindings";
 import type { WebMediaHost } from "../host.ts";
+import type { LibrarySelection } from "./selection.ts";
 import type { LibraryBootstrap } from "./bootstrap.ts";
 import { createLibraryRangeIo } from "./range-io.ts";
 import { WebLibraryImage } from "./image.ts";
@@ -25,17 +26,12 @@ interface Connection {
   cancellingStates: boolean;
   thumbnails: WebLibraryThumbnails;
 }
-interface OriginalSelection {
-  connection: Connection;
-  entry: LibraryEntry;
-  mount: HTMLElement;
-}
 
 /** Owns browser handles; directory pages, versions, and close facts stay in Rust. */
 export class WebLibraryHost {
   private api: Api | null = null;
   private connection: Connection | null = null;
-  private selection: OriginalSelection | null = null;
+  private videoSelection: LibrarySelection | null = null;
   private image: WebLibraryImage | null = null;
   private video: WebLibraryVideo | null = null;
   private lastVideo: ReturnType<WebLibraryVideo["inspect"]> | null = null;
@@ -144,8 +140,9 @@ export class WebLibraryHost {
   }
 
   private navigate(operation: (library: TroveLibrary) => Promise<void>): Promise<void> {
-    const drain = Promise.all([this.closeImage(), this.closeVideo()]);
     return this.run(async ({ library, thumbnails }) => {
+      this.media.selections.clear(library);
+      const drain = Promise.all([this.closeImage(), this.closeVideo()]);
       const thumbnailsDrain = thumbnails.beginNavigation();
       try { await operation(library); }
       finally { await Promise.all([drain, thumbnailsDrain]); thumbnails.endNavigation(); }
@@ -162,17 +159,11 @@ export class WebLibraryHost {
 
   openItem(entry: LibraryEntry, mount: HTMLElement): Promise<void> {
     if (!entry.file) return Promise.resolve();
-    const { hash, size } = entry.file;
-    return this.run(async connection => {
+    return this.run(async ({ library }) => {
+      // Claim the surface before any drain. A later selection or close invalidates this open.
+      const selection = this.media.selections.select(library, entry, mount);
       await Promise.all([this.closeImage(), this.closeVideo()]);
-      const media = await connection.library.openItem(entry.itemId, hash, size);
-      if (this.retiring || this.stopped || this.connection !== connection || !mount.isConnected) {
-        try { await media.close(); } finally { media.dispose(); }
-        return;
-      }
-      const selection = { connection, entry, mount };
-      this.selection = selection;
-      await this.media.openLibrary(media, mount, () => this.selectionIsCurrent(selection));
+      if (this.media.selections.isCurrent(selection)) await this.media.openLibrary(selection);
     });
   }
 
@@ -186,11 +177,10 @@ export class WebLibraryHost {
     // Register before the first await, so navigation and Close own even a late Open result.
     this.video = owner;
     this.lastVideo = null;
-    this.selection = null;
+    const drain = this.media.closeLibrary(connection.library);
     this.publish({ video: owner.inspect() });
     return this.run(async () => {
-      await this.closeImage();
-      await this.media.closeLibrary();
+      await Promise.all([this.closeImage(), drain]);
       if (owner.retiring || this.retiring || this.stopped || this.connection !== connection || !mount.isConnected) {
         await owner.close();
         return;
@@ -204,12 +194,12 @@ export class WebLibraryHost {
   createMp4(mount: HTMLElement): Promise<void> {
     const owner = this.video;
     if (!owner) return Promise.resolve();
-    return this.run(async connection => {
-      await owner.create(output => {
-        const selection = { connection, entry: owner.entry, mount };
-        this.selection = selection;
-        return this.media.openLibrary(output, mount, () => !owner.retiring && this.selectionIsCurrent(selection));
-      });
+    return this.run(async ({ library }) => {
+      if (owner.retiring || this.videoSelection) return;
+      const selection = this.media.selections.select(library, owner.entry, mount);
+      this.videoSelection = selection;
+      await owner.create(output => this.media.openLibrary(selection, output));
+      this.videoSelection = null;
       if (owner.inspect().phase === "Opened") await this.closeVideo();
     });
   }
@@ -217,6 +207,7 @@ export class WebLibraryHost {
   async closeVideo(): Promise<void> {
     const owner = this.video;
     if (!owner) return;
+    if (this.videoSelection) this.media.selections.cancel(this.videoSelection);
     await owner.close();
     if (this.video === owner) {
       this.lastVideo = owner.inspect();
@@ -226,28 +217,18 @@ export class WebLibraryHost {
     }
   }
 
-  private selectionIsCurrent(selection: OriginalSelection): boolean {
-    if (this.retiring || this.stopped || this.selection !== selection || this.connection !== selection.connection
-      || !selection.mount.isConnected) return false;
-    const snapshot = selection.connection.library.snapshot();
-    return !snapshot.closing && !snapshot.closed;
-  }
-
-  private originalSelection(): OriginalSelection | null {
-    const selection = this.selection;
+  private originalSelection(): LibrarySelection | null {
+    if (!this.connection || this.retiring || this.stopped) return null;
+    const selection = this.media.selections.forLibrary(this.connection.library);
+    if (this.image) return selection;
     const info = this.media.getSnapshot().libraryInfo;
-    if (!selection || !info || !this.selectionIsCurrent(selection) || info.itemId !== selection.entry.itemId
-      || info.entryId !== selection.entry.entryId || !selection.entry.file) return null;
-    const { representation } = info;
-    const matches = representation.tag === "Original"
-      ? info.file.hash === selection.entry.file.hash && info.file.size === selection.entry.file.size
-      : representation.tag === "Preview" && representation.original.tag === "Cas"
-        && representation.original.hash === selection.entry.file.hash;
-    return matches ? selection : null;
+    if (!selection || !info || info.itemId !== selection.entry.itemId || info.entryId !== selection.entry.entryId
+      || !selection.entry.file || info.representation.tag !== "Original") return null;
+    return info.file.hash === selection.entry.file.hash && info.file.size === selection.entry.file.size ? selection : null;
   }
 
   canOpenOriginal(): boolean {
-    if (this.image) return this.selection !== null && this.selectionIsCurrent(this.selection) && !this.retiring;
+    if (this.image) return this.originalSelection() !== null;
     const media = this.media.getSnapshot();
     const image = media.route === "image" || media.libraryInfo?.file.mediaType.startsWith("image/");
     return !media.busy && Boolean(image) && !this.view.snapshot?.loading && this.originalSelection() !== null;
@@ -256,7 +237,7 @@ export class WebLibraryHost {
   canPreview(): boolean {
     if (this.image) {
       const view = this.image.inspect();
-      return !view.retiring && view.snapshot.phase === "Selected" && view.pending === 0 && !view.snapshot.sourceValidationPending;
+      return this.originalSelection() !== null && !view.retiring && view.snapshot.phase === "Selected" && view.pending === 0 && !view.snapshot.sourceValidationPending;
     }
     const media = this.media.getSnapshot();
     return this.canOpenOriginal() && media.route === "image" && media.libraryInfo?.representation.tag === "Original"
@@ -269,9 +250,9 @@ export class WebLibraryHost {
     const selection = this.originalSelection()!;
     let owner: WebLibraryImage | null = null;
     try {
-      owner = this.media.captureLibraryOriginal((original, drain) => {
+      owner = this.media.captureLibraryOriginal(selection, (original, drain) => {
         // This synchronous capture precedes any await or Original close.
-        const image = selection.connection.library.selectImage(original);
+        const image = selection.library.selectImage(original);
         let observed: ReturnType<typeof original.media> | null = null;
         try {
           observed = original.media();
@@ -299,6 +280,7 @@ export class WebLibraryHost {
       });
       if (!owner) return Promise.resolve();
       this.image = owner;
+      selection.onRetire = () => { if (this.image === owner) void this.closeImage(); };
       this.lastImage = null;
       this.captureFailure = null;
       owner.start();
@@ -329,22 +311,20 @@ export class WebLibraryHost {
   }
   openOriginal(): Promise<void> {
     if (!this.canOpenOriginal()) return Promise.resolve();
-    const selection = this.selection!;
-    return this.run(async connection => {
-      await this.closeImage();
-      // Reopen the captured original row, never the derived output's file/version.
-      await this.media.openLibraryOriginal(connection.library, selection.entry, selection.mount,
-        () => this.selectionIsCurrent(selection));
-    });
+    const selection = this.originalSelection()!;
+    return this.openItem(selection.entry, selection.mount);
   }
 
-  async closeMedia(): Promise<void> { await Promise.all([this.closeImage(), this.closeVideo()]); await this.media.close(); }
+  async closeMedia(): Promise<void> {
+    await Promise.all([this.media.close(), this.closeImage(), this.closeVideo()]);
+  }
 
   close(): Promise<LibraryCloseReport | null> {
     if (this.closing) return this.closing;
     this.retiring = true;
     // Release renderer resources concurrently with Rust's owned drain.
     this.connection?.library.beginClose();
+    if (this.connection) this.media.selections.clear(this.connection.library);
     void this.connection?.thumbnails.close();
     this.image?.beginClose();
     this.video?.beginClose();
@@ -358,9 +338,8 @@ export class WebLibraryHost {
     if (!connection) { this.retiring = false; return this.view.closeReport; }
     connection.library.beginClose();
     try {
-      await Promise.allSettled([connection.thumbnails.close(), this.closeImage().then(() => this.media.closeLibrary()), this.closeVideo(), ...this.pending]);
-      // Covers a media attachment that was already queued when Close arrived.
-      await this.media.closeLibrary();
+      await Promise.allSettled([connection.thumbnails.close(), this.closeImage(),
+        this.media.closeLibrary(connection.library), this.closeVideo(), ...this.pending]);
       const report = await connection.library.close();
       this.publish({ snapshot: connection.library.snapshot(), closeReport: report });
       if (report.firstError) this.publish({ issue: this.describe(report.firstError) });
@@ -375,7 +354,6 @@ export class WebLibraryHost {
       await connection.pump;
       connection.library.dispose();
       if (this.connection === connection) this.connection = null;
-      if (this.selection?.connection === connection) this.selection = null;
       this.retiring = false;
     }
   }

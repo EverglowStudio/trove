@@ -1,5 +1,6 @@
 import { ready } from "@trove/media-ui/bindings";
-import type { Api, LibraryEntry, MediaCloseResult, MediaCommand, MediaState, TroveLibrary, TroveLibraryMedia, TroveMediaSession } from "@trove/media-ui/bindings";
+import type { Api, MediaCloseResult, MediaCommand, MediaState, TroveLibrary, TroveLibraryMedia, TroveMediaSession } from "@trove/media-ui/bindings";
+import { LibrarySelections, type LibrarySelection } from "./library/selection.ts";
 import { createSource } from "./source.ts";
 import type { SourcePresentation, SourceInput } from "./source.ts";
 import { HtmlSurface } from "./surface.ts";
@@ -29,14 +30,13 @@ interface HostView {
   route: "source" | "image" | "comic" | "video";
   selectedId: string | null;
   libraryInfo: ReturnType<TroveLibraryMedia["info"]> | null;
-  previewPending: boolean;
   busy: boolean;
   issue: string | null;
 }
 interface Attachment {
   session: TroveMediaSession;
   source: SourcePresentation;
-  libraryMedia: TroveLibraryMedia | null;
+  library: { selection: LibrarySelection; media: TroveLibraryMedia } | null;
   surface: HtmlSurface | null;
   image: BrowserImageView | null;
   comic: BrowserComicReader | null;
@@ -52,21 +52,14 @@ interface Attachment {
   backendStreamReported: boolean;
   closing: Promise<SourceCloseResult> | null;
 }
-interface PreviewOperation {
-  attachment: Attachment;
-  original: TroveLibraryMedia;
-  cancelled: boolean;
-  drain: Promise<void> | null;
-  errors: string[];
-}
 
 /** Owns browser lifetimes and mirrors Rust snapshots; it stores no playback state. */
 export class WebMediaHost {
   private api: Api | null = null;
   private active: Attachment | null = null;
-  private preview: PreviewOperation | null = null;
+  readonly selections = new LibrarySelections();
   private view: HostView = { runtime: "loading", state: null, image: null, comic: null, route: "source", selectedId: null,
-    libraryInfo: null, previewPending: false, busy: false, issue: null };
+    libraryInfo: null, busy: false, issue: null };
   private listeners = new Set<() => void>();
   private lifecycle: Promise<void> = Promise.resolve();
   private lastSource: SourcePresentation | null = null;
@@ -99,7 +92,7 @@ export class WebMediaHost {
   }
 
   open(input: SourceInput, id: string, mount: HTMLElement): Promise<void> {
-    this.cancelPreview();
+    this.selections.clear();
     return this.enqueue(async () => {
       await this.boot;
       if (!this.api || this.stopped) return;
@@ -115,185 +108,41 @@ export class WebMediaHost {
     });
   }
 
-  /** Takes ownership of a real Library selection, including unused late handles. */
-  openLibrary(media: TroveLibraryMedia, mount: HTMLElement, isCurrent: () => boolean = () => true): Promise<void> {
-    this.cancelPreview();
-    return this.enqueue(async () => {
+  /** The queued open owns a supplied remux output even if the selection is already stale. */
+  openLibrary(selection: LibrarySelection, output: TroveLibraryMedia | null = null): Promise<void> {
+    return this.enqueue(() => this.selections.open(selection, output, async () => {
       await this.boot;
-      if (this.api && !this.stopped && mount.isConnected && isCurrent()) {
-        try { await this.closeActive(); }
-        catch (error) { this.publish({ issue: `The previous media closed with an error. ${this.describe(error)}` }); }
-        if (this.active) { try { await media.close(); } finally { media.dispose(); } return; }
-      }
-      await this.attachLibrary(media, mount, isCurrent);
-    });
-  }
-
-  private async attachLibrary(media: TroveLibraryMedia, mount: HTMLElement,
-    isCurrent: () => boolean = () => true, cleanupErrors?: string[]): Promise<Attachment | null> {
-    let session: TroveMediaSession | null = null;
-    let attached = false;
-    let failure: unknown = null;
-    try {
-      await this.boot;
-      if (!this.api || this.stopped || !mount.isConnected || !isCurrent()) return null;
+      if (!this.api || this.stopped || !this.selections.isCurrent(selection)) return false;
+      try { await this.closeActive(); }
+      catch (error) { this.publish({ issue: `The previous media closed with an error. ${this.describe(error)}` }); }
+      return !this.active;
+    }, media => {
       const info = media.info();
       const size = Number(info.file.size);
-      if (!Number.isSafeInteger(size) || size <= 0) throw new this.api.MediaError("Media size exceeds browser indexing limits", "Unsupported");
-      session = media.media();
-      const attachment = this.attach(session, { file: null, name: info.displayName, size, mediaType: info.file.mediaType }, info.itemId, mount, media, false);
-      attached = true;
-      return attachment;
-    } catch (error) {
-      failure = error;
-      return null;
-    } finally {
-      if (!attached) {
-        try { await media.close(); }
-        catch (error) {
-          if (failure) cleanupErrors?.push(this.describe(error));
-          else failure = error;
-        }
-        finally { session?.dispose(); media.dispose(); }
-      }
-      if (failure) throw failure;
-    }
-  }
-
-  /** Reopen the captured original row only after the current renderer has drained. */
-  openLibraryOriginal(library: TroveLibrary, entry: LibraryEntry, mount: HTMLElement, isCurrent: () => boolean): Promise<void> {
-    const file = entry.file;
-    if (!file) return Promise.resolve();
-    return this.enqueue(async () => {
-      if (this.stopped || !mount.isConnected || !isCurrent()) return;
-      await this.closeActive();
-      if (this.stopped || !mount.isConnected || !isCurrent()) return;
-      const original = await library.openItem(entry.itemId, file.hash, file.size);
-      await this.attachLibrary(original, mount, isCurrent);
-    });
-  }
-
-  previewLibrary(library: TroveLibrary, mount: HTMLElement, isCurrent: () => boolean): Promise<void> {
-    const attachment = this.active;
-    const original = attachment?.libraryMedia;
-    if (!attachment || !original || attachment.retiring || this.stopped || this.view.busy || this.preview
-      || this.view.route !== "image" || this.view.libraryInfo?.representation.tag !== "Original") return Promise.resolve();
-    const operation: PreviewOperation = { attachment, original, cancelled: false, drain: null, errors: [] };
-    this.preview = operation;
-    this.publish({ previewPending: true });
-    return this.enqueue(async () => {
+      if (!Number.isSafeInteger(size) || size <= 0) throw new this.api!.MediaError("Media size exceeds browser indexing limits", "Unsupported");
+      const session = media.media();
       try {
-        if (operation.cancelled || this.stopped || this.active !== attachment || !mount.isConnected || !isCurrent()) {
-          if (operation.cancelled) { this.drainPreview(operation); await operation.drain; }
-          return;
-        }
-        await this.replaceWithPreview(operation, library, mount, isCurrent);
-      } catch (error) {
-        operation.errors.unshift(this.describe(error));
-      } finally {
-        if (operation.errors.length) this.publish({ issue: operation.errors.join(" ") });
-        if (this.preview === operation) { this.preview = null; this.publish({ previewPending: false }); }
-      }
-    });
+        this.attach(session, { file: null, name: info.displayName, size, mediaType: info.file.mediaType },
+          info.itemId, selection.mount, { selection, media }, false);
+      } catch (error) { session.dispose(); throw error; }
+    }));
   }
 
   /** Capture synchronously while this exact Original is live; drain never queues behind its consumer. */
-  captureLibraryOriginal<T>(capture: (original: TroveLibraryMedia, drain: () => Promise<void>) => T): T | null {
+  captureLibraryOriginal<T>(selection: LibrarySelection,
+    capture: (original: TroveLibraryMedia, drain: () => Promise<void>) => T): T | null {
     const attachment = this.active;
-    const original = attachment?.libraryMedia;
-    if (!attachment || !original || attachment.retiring || this.stopped || this.view.busy || this.preview
+    if (attachment?.library?.selection !== selection || !this.selections.isCurrent(selection)
+      || attachment.retiring || this.stopped || this.view.busy
       || this.view.route !== "image" || this.view.libraryInfo?.representation.tag !== "Original") return null;
     let drain: Promise<void> | null = null;
-    return capture(original, () => drain ??= this.closeActive(attachment));
-  }
-
-  private cancelPreview(): void {
-    const operation = this.preview;
-    if (!operation) return;
-    operation.cancelled = true;
-    try {
-      // closeActive disposes its wrapper; once drain starts, close is already signalled.
-      if (!operation.attachment.retiring) operation.original.beginClose();
-      if (this.active !== operation.attachment) this.active?.libraryMedia?.beginClose();
-    } catch (error) { operation.errors.push(this.describe(error)); }
-  }
-
-  private drainPreview(operation: PreviewOperation): void {
-    // Never queue this behind the preview future that needs these renderer leases.
-    operation.drain ??= this.closeActive(operation.attachment).catch(error => { operation.errors.push(this.describe(error)); });
-  }
-
-  private async replaceWithPreview(operation: PreviewOperation, library: TroveLibrary, mount: HTMLElement,
-    isCurrent: () => boolean): Promise<void> {
-    // Keep a separate handle to the same Media: closeActive disposes the attachment's handle.
-    const observed = operation.original.media();
-    let states: ReturnType<TroveMediaSession["states"]> | null = null;
-    let observer = Promise.resolve();
-    let stoppingObserver = false;
-    let preview: TroveLibraryMedia | null = null;
-    let failure: unknown = null;
-    try {
-      states = observed.states();
-      const updates = states;
-      observer = (async () => {
-        try {
-          for await (const state of updates) {
-            if (state.phase === "Closing" || state.phase === "Closed") { this.drainPreview(operation); return; }
-          }
-          if (!stoppingObserver) {
-            operation.errors.push("Original media state stream ended before Closing/Closed.");
-            this.cancelPreview();
-            this.drainPreview(operation);
-          }
-        } catch (error) {
-          if (stoppingObserver && this.api && error instanceof this.api.UniffiError && error.errorName === "UniffiCancelled") return;
-          operation.errors.push(this.describe(error));
-          this.cancelPreview();
-          this.drainPreview(operation);
-        }
-      })();
-      try { preview = await library.previewImage(operation.original); }
-      catch (error) { failure = error; }
-      const phase = observed.snapshot().phase;
-      if (phase === "Closing" || phase === "Closed") this.drainPreview(operation);
-    } catch (error) { failure ??= error; }
-    finally {
-      stoppingObserver = true;
-      try { await states?.cancel(); }
-      catch (error) {
-        operation.errors.push(this.describe(error));
-        this.cancelPreview();
-        this.drainPreview(operation);
-      }
-      await observer;
-      await operation.drain;
-      try { observed.dispose(); } catch (error) { operation.errors.push(this.describe(error)); }
-    }
-    const canAttach = () => !operation.cancelled && !this.stopped && mount.isConnected && isCurrent();
-    if (preview) {
-      if (!failure && !operation.errors.length && canAttach()) {
-        try {
-          const attachment = await this.attachLibrary(preview, mount, canAttach, operation.errors);
-          if (attachment) {
-            await attachment.dispatch;
-            if (!canAttach()) await this.closeActive(attachment);
-          }
-        } catch (error) { failure ??= error; }
-      } else {
-        try { await preview.close(); }
-        catch (error) { operation.errors.push(this.describe(error)); }
-        finally { try { preview.dispose(); } catch (error) { operation.errors.push(this.describe(error)); } }
-      }
-    }
-    // Early request failure leaves the original renderer alive. A drained source is
-    // reopened only by the explicit original action, never by an implicit fallback.
-    if (failure) operation.errors.unshift(this.describe(failure));
+    return capture(attachment.library.media, () => drain ??= this.closeActive(attachment));
   }
 
   private attach(session: TroveMediaSession, source: SourcePresentation, id: string, mount: HTMLElement,
-    libraryMedia: TroveLibraryMedia | null, videoHint: boolean): Attachment {
+    library: Attachment["library"], videoHint: boolean): Attachment {
     const attachment: Attachment = {
-      session, source, libraryMedia, surface: null, image: null, comic: null, states: session.states(), requests: null,
+      session, source, library, surface: null, image: null, comic: null, states: session.states(), requests: null,
       statePump: Promise.resolve(), backendPump: Promise.resolve(), dispatch: Promise.resolve(),
       retiring: false, cancellingStreams: false, streamErrors: new CloseErrors(), backendStreamError: null,
       backendStreamReported: false, closing: null,
@@ -302,7 +151,7 @@ export class WebMediaHost {
     this.lastClose = null;
     this.lastSource = source;
     this.publish({ state: session.snapshot(), image: null, comic: null, route: "source", selectedId: id,
-      libraryInfo: libraryMedia?.info() ?? null });
+      libraryInfo: library?.media.info() ?? null });
     attachment.statePump = this.consumeStates(attachment);
     attachment.dispatch = this.dispatch(attachment, videoHint, mount);
     return attachment;
@@ -316,6 +165,10 @@ export class WebMediaHost {
       const format = formats[extension];
       const classifiedImage = format ? false : await this.api!.isImageSource(session);
       if (attachment.retiring || this.active !== attachment) return;
+      if (attachment.library && !this.selections.isCurrent(attachment.library.selection)) {
+        void this.enqueue(() => this.closeActive(attachment));
+        return;
+      }
       if (format) {
         this.publish({ route: "comic" });
         attachment.comic = new BrowserComicReader(this.api!, session, format, mount,
@@ -385,12 +238,6 @@ export class WebMediaHost {
       } catch (closeError) { attachment.streamErrors.add(closeError); }
     }
     if (attachment.retiring) return;
-    const preview = this.preview;
-    if (preview?.attachment === attachment) {
-      this.cancelPreview();
-      this.drainPreview(preview);
-      return;
-    }
     // A replacement may already be queued. Keep the close bound to the source
     // of this failure, never whichever attachment is active when the queue runs.
     void this.enqueue(() => this.closeActive(attachment));
@@ -410,7 +257,7 @@ export class WebMediaHost {
   comicIndex(start: number): void { this.active?.comic?.index(start); }
 
   close(): Promise<void> {
-    this.cancelPreview();
+    this.selections.clear();
     return this.enqueue(() => this.closeActive());
   }
 
@@ -481,7 +328,7 @@ export class WebMediaHost {
     for (const result of streams) if (result.status === "rejected") { host.add(result.reason); complete = false; }
     const pumps = await Promise.allSettled([attachment.statePump, attachment.backendPump]);
     for (const result of pumps) if (result.status === "rejected") { host.add(result.reason); complete = false; }
-    try { await attachment.libraryMedia?.close(); } catch (error) {
+    try { await attachment.library?.media.close(); } catch (error) {
       // LibraryMedia.close observes this same session and projects its first
       // error. Retain that observation without counting the media error twice.
       libraryObservationError = error;
@@ -490,10 +337,13 @@ export class WebMediaHost {
     if (complete) {
       attachment.source.file = null;
       attachment.source.videoSubtitles = [];
-      for (const dispose of [() => attachment.session.dispose(), () => attachment.libraryMedia?.dispose()]) {
+      for (const dispose of [() => attachment.session.dispose(), () => attachment.library?.media.dispose()]) {
         try { dispose(); } catch (error) { host.add(error); complete = false; }
       }
-      if (complete && this.active === attachment) this.active = null;
+      if (complete && this.active === attachment) {
+        this.active = null;
+        if (attachment.library) this.publish({ libraryInfo: null });
+      }
     }
     return receipt(complete);
   }
@@ -504,9 +354,9 @@ export class WebMediaHost {
   }
 
   /** Close just this Library's renderer; an ordinary file may already be active. */
-  closeLibrary(): Promise<void> {
-    this.cancelPreview();
-    return this.enqueue(() => this.active?.libraryMedia ? this.closeActive(this.active) : Promise.resolve());
+  closeLibrary(library: TroveLibrary): Promise<void> {
+    this.selections.clear(library);
+    return this.enqueue(() => this.active?.library?.selection.library === library ? this.closeActive(this.active) : Promise.resolve());
   }
 
   private describe(error: unknown): string {

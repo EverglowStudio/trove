@@ -143,7 +143,7 @@ test("a stale page selection reports VersionChanged after real Item replacement"
   expect(original.file!.hash).toBe(input.media.hash);
   try {
     await replaceVersion(input, true);
-    // The real watch refresh must finish before openItem can admit a selection.
+    // The real watch refresh must finish before openEntry can admit a selection.
     // Retain the original tuple to exercise VersionChanged after that refresh.
     await expect.poll(() => page.evaluate(id => {
       const state = window.__troveLibrary.library()!.snapshot();
@@ -153,7 +153,7 @@ test("a stale page selection reports VersionChanged after real Item replacement"
     const error = await page.evaluate(async entry => {
       const api = (await window.__troveMedia.ready).trove_ffi;
       try {
-        const media = await window.__troveLibrary.library()!.openItem(entry.itemId, entry.file!.hash, entry.file!.size);
+        const media = await window.__troveLibrary.library()!.openEntry(entry);
         try { await media.close(); } finally { media.dispose(); }
         return null;
       } catch (error) { return error instanceof api.LibraryError ? error.variant : "Unexpected"; }
@@ -181,7 +181,7 @@ test("an opened version stays fixed through Item replacement and ticket renewal"
     const nextHash = await page.evaluate(async id => {
       const library = window.__troveLibrary.library()!;
       const entry = library.snapshot().entries.find(entry => entry.itemId === id)!;
-      const media = await library.openItem(id, entry.file!.hash, entry.file!.size);
+      const media = await library.openEntry(entry);
       try { return media.info().file.hash; }
       finally { try { await media.close(); } finally { media.dispose(); } }
     }, input.media.itemId);

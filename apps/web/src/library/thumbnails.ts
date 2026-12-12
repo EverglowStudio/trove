@@ -1,8 +1,7 @@
 import type { Api, LibraryEntry, LibraryThumbnailsCloseReport, LibraryView, TroveLibrary } from "@trove/media-ui/bindings";
 import { LibraryThumbnailLayer } from "./thumbnail-layer.ts";
 import { isImageFileName } from "../images/selection.ts";
-
-export const thumbnailKey = (entry: Pick<LibraryEntry, "itemId" | "entryId">): string => JSON.stringify([entry.itemId, entry.entryId]);
+import { entryKey } from "./selection.ts";
 
 export function isLibraryThumbnailImage(entry: Pick<LibraryEntry, "kind" | "file" | "displayName">): boolean {
   return entry.kind === "File" && entry.file !== null
@@ -49,7 +48,7 @@ export class WebLibraryThumbnails {
   }
   mount(entry: Pick<LibraryEntry, "itemId" | "entryId">, node: HTMLElement): () => void {
     if (this.stopped) return () => {};
-    const key = thumbnailKey(entry);
+    const key = entryKey(entry);
     this.mounts.set(key, node);
     this.intersections.observe(node);
     this.sizes.observe(node);
@@ -80,7 +79,7 @@ export class WebLibraryThumbnails {
   }
   private visibleEntries(view: LibraryView): LibraryEntry[] {
     return view.entries.filter(entry => {
-      const mount = this.mounts.get(thumbnailKey(entry));
+      const mount = this.mounts.get(entryKey(entry));
       return isLibraryThumbnailImage(entry) && mount && this.visible(mount);
     }).slice(0, 4);
   }
@@ -88,9 +87,9 @@ export class WebLibraryThumbnails {
     if (this.stopped || this.navigating) return;
     this.view = this.library.snapshot();
     const entries = this.visibleEntries(this.view);
-    const intent = JSON.stringify(entries.map(thumbnailKey));
+    const intent = JSON.stringify(entries.map(entryKey));
     // Hide immediately, even while a new DOM intent must await Rust validation.
-    const visible = new Set(entries.map(thumbnailKey));
+    const visible = new Set(entries.map(entryKey));
     for (const [key, layer] of this.layers) if (!visible.has(key)) layer.hide();
     if (!entries.length) {
       if (this.lastIntent !== intent || this.view.thumbnails.rows.length) void this.withdraw();
@@ -119,9 +118,9 @@ export class WebLibraryThumbnails {
     if (this.stopped || this.navigating) return;
     const window = this.view.thumbnails;
     const targets = this.visibleEntries(this.view);
-    const visible = new Set(targets.map(thumbnailKey));
+    const visible = new Set(targets.map(entryKey));
     for (const [key, layer] of this.layers) {
-      const row = window.rows.find(row => thumbnailKey(row.source) === key);
+      const row = window.rows.find(row => entryKey(row.source) === key);
       if (!row || row.phase !== "Ready") {
         if (row?.error) this.issue ??= this.describe(row.error);
         this.retire(layer);
@@ -130,7 +129,7 @@ export class WebLibraryThumbnails {
     }
     if (!this.windowClose && !this.view.loading && !window.validationPending && !window.closing) {
       window.rows.forEach((row, index) => {
-        const key = thumbnailKey(row.source);
+        const key = entryKey(row.source);
         if (row.error) this.issue ??= this.describe(row.error);
         if (row.phase !== "Ready" || !visible.has(key) || this.layers.has(key)) return;
         // Closed Media may have returned its Rust slot while its JS observer
@@ -146,7 +145,7 @@ export class WebLibraryThumbnails {
               const view = this.library.snapshot();
               const mount = this.mounts.get(key);
               if (view.closing || view.closed || !mount || !this.visible(mount)
-                || !this.visibleEntries(view).some(entry => thumbnailKey(entry) === key)) return null;
+                || !this.visibleEntries(view).some(entry => entryKey(entry) === key)) return null;
               const rect = mount.getBoundingClientRect();
               const physical = (value: number) => Math.max(1, Math.min(4096, Math.round(value * devicePixelRatio)));
               return { epoch: view.thumbnails.visibleEpoch, mount,
@@ -188,7 +187,7 @@ export class WebLibraryThumbnails {
   private retire(layer: LibraryThumbnailLayer): void {
     if (this.draining.has(layer)) return;
     const key = [...this.layers].find(([, value]) => value === layer)?.[0];
-    if (this.library.snapshot().thumbnails.rows.some(row => thumbnailKey(row.source) === key && row.phase === "Yielded")) this.counts.yielded++;
+    if (this.library.snapshot().thumbnails.rows.some(row => entryKey(row.source) === key && row.phase === "Yielded")) this.counts.yielded++;
     const work = layer.close().catch(error => [error] as unknown[]).then(errors => {
       for (const error of errors) this.platformError(error);
       for (const [key, value] of this.layers) if (value === layer) this.layers.delete(key);
