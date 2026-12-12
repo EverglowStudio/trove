@@ -818,7 +818,7 @@ export function initUnifiedUi({
   }
 
   function relayProgress(state) {
-    if (state.phase === "published") return `已确认发布入库 (作品 ${state.publishedWorkId})。`;
+    if (state.phase === "published") return `已发布文件（Item ID ${state.publishedWorkId}）。`;
     if (state.errorMessage) return state.errorMessage;
     if (state.phase === "publishing") return "已提交入库，请核对原任务的发布结果。";
     if (state.phase === "accepted") {
@@ -1017,6 +1017,7 @@ export function initUnifiedUi({
   }
 
   async function runQuoteOnOperation(relay, req, operationId, expectedRevision, targetNodeId, node) {
+    const state = relayRequestStates.get(req.id);
     const feedback = el("relay-feedback");
     const quoteOp = {
       op: "quote",
@@ -1035,11 +1036,22 @@ export function initUnifiedUi({
         provider: relay.provider,
         operation: quoteOp
       }
-    });
-    const quoted = quoteResp?.result?.result;
-    if (quoteResp?.result?.type !== "external_operation" || quoted?.operation_id !== operationId
+    }).catch(() => null);
+    const result = quoteResp?.result;
+    const code = result?.code ?? "host_unavailable";
+    // A committed quote advances the revision even if its reply never arrives.
+    // Recover the original receipt before offering another action.
+    if (result?.type !== "external_operation" && (isUncertainExternalResult(result)
+        || ["host_unavailable", "node_offline", "unconfirmed", "conflict"].includes(code))) {
+      if (!state || state !== relayRequestStates.get(req.id)) return;
+      state.operationId = operationId;
+      state.revision = expectedRevision;
+      await runRelayStep(relay, state, targetNodeId, { op: "get", operation_id: operationId });
+      return;
+    }
+    const quoted = result?.result;
+    if (result?.type !== "external_operation" || quoted?.operation_id !== operationId
         || quoted.provider !== relay.provider || quoted.target_node_id !== targetNodeId) {
-      const code = quoteResp?.result?.code ?? "host_unavailable";
       relayRequestStates.set(req.id, {
         ...emptyRelayState(),
         phase: "needs_requote",
@@ -1201,12 +1213,27 @@ export function initUnifiedUi({
     return Boolean(matched);
   }
 
+  function relayPublicationName(name) {
+    // Fit the host's 240-byte entry name within the bridge's 256-byte limit.
+    // encodeInto stops at a complete Unicode scalar and reports UTF-16 units read.
+    const encoder = new TextEncoder();
+    const limit = 240;
+    if (encoder.encode(name).length <= limit) return name;
+    const dot = name.lastIndexOf(".");
+    const extension = dot > 0 ? name.slice(dot) : "";
+    const available = limit - encoder.encode(extension).length;
+    if (available <= 0) return undefined;
+    const { read } = encoder.encodeInto(name, new Uint8Array(available));
+    return read ? name.slice(0, read) + extension : undefined;
+  }
+
   async function runPublishForAcceptedState(relay, req, state, targetNodeId, node) {
     if (state.phase !== "accepted" || !state.readyDigest || state.jobCommandId || state.errorMessage
         || !state.quote?.display_name) return;
     const publish = {
       op: "publish", command_id: uuidv7(), operation_id: state.operationId,
-      expected_revision: state.revision, ready_digest: state.readyDigest, name: state.quote.display_name
+      expected_revision: state.revision, ready_digest: state.readyDigest,
+      name: relayPublicationName(state.quote.display_name)
     };
     if (req.route_mode || node?.default_route_mode) publish.route_mode = req.route_mode || node.default_route_mode;
     state.phase = "publishing";
@@ -1637,7 +1664,7 @@ export function initUnifiedUi({
           if (st.publishedWorkId) {
             const pubNote = doc.createElement("p");
             pubNote.className = "detail";
-            pubNote.textContent = `已入库作品 ID: ${st.publishedWorkId}`;
+            pubNote.textContent = `已发布文件 Item ID: ${st.publishedWorkId}`;
             box.append(pubNote);
           }
 

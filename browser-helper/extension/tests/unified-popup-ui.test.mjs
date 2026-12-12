@@ -785,7 +785,7 @@ test("Inline Relay Card prioritizes reusable_links direct capture and enforces e
     quote_id: "q-1",
     quote_digest: "a".repeat(64),
     confirmation_digest: "b".repeat(64),
-    display_name: "archive-900.zip",
+    display_name: "图📁".repeat(40) + ".zip",
     size_bytes: 52_428_800,
     cost: "50",
     rate: "1.0x",
@@ -893,7 +893,7 @@ test("Inline Relay Card prioritizes reusable_links direct capture and enforces e
                     revision: 6,
                     state: "accepted",
                     quote,
-                    published_work_id: "work-published-900",
+                    published_work_id: "file-900",
                     job_command_id: "job-pub-900"
                   }
                 }
@@ -943,7 +943,8 @@ test("Inline Relay Card prioritizes reusable_links direct capture and enforces e
   assert.equal("format_version" in selected, false);
   const quoteBoxes = reqSection.findAll((el) => el.className === "relay-quote-box");
   assert.equal(quoteBoxes.length, 1);
-  assert.ok(quoteBoxes[0].textContent.includes("archive-900.zip"));
+  assert.ok(new TextEncoder().encode(quote.display_name).length > 256);
+  assert.ok(quoteBoxes[0].textContent.includes(quote.display_name));
   assert.ok(quoteBoxes[0].textContent.includes("50 MB"));
   assert.ok(quoteBoxes[0].textContent.includes("1.0x"));
 
@@ -957,11 +958,65 @@ test("Inline Relay Card prioritizes reusable_links direct capture and enforces e
   assert.deepEqual(extOpsAfterConfirm, ["list", "select", "quote", "confirm", "dispatch", "inspect", "publish"]);
   const publication = rpcs.find((r) => r.operation?.op === "publish").operation;
   assert.equal(publication.operation_id, confirmBtn.dataset.operationId);
-  assert.equal(publication.name, "archive-900.zip");
+  // The next four-byte character cannot fit in the two remaining bytes.
+  assert.equal(publication.name, "图📁".repeat(33) + "图.zip");
+  assert.equal(new TextEncoder().encode(publication.name).length, 238);
   assert.equal(publication.expected_revision, 5);
   assert.equal(publication.ready_digest, "c".repeat(64));
   assert.equal(controller.getState().relayRequestStates["req-1"].phase, "published");
-  assert.equal(controller.getState().relayRequestStates["req-1"].publishedWorkId, "work-published-900");
+  assert.equal(controller.getState().relayRequestStates["req-1"].publishedWorkId, "file-900");
+  assert.equal(elements.get("relay-feedback").textContent, "已发布文件（Item ID file-900）。");
+  assert.ok(reqSection.findAll((el) => el.textContent === "已发布文件 Item ID: file-900").length);
+
+  for (const code of ["node_offline", "host_unavailable", "channel_closed"]) {
+    await t.test(`Quote ${code} recovers the committed revision via Get and waits for consent`, async () => {
+      const popup = await createDomFromPopupHtml();
+      const operations = [];
+      let committed;
+      let offline = code === "host_unavailable";
+      const api = {
+        ...fakeApi,
+        runtime: {
+          async sendMessage(message) {
+            const op = message.action?.operation;
+            if (op) operations.push(op);
+            if (op?.op === "quote") {
+              committed = await fakeApi.runtime.sendMessage(message);
+              if (code === "channel_closed") throw new Error("Quote reply lost");
+              return { result: { type: "error", code } };
+            }
+            if (op?.op === "get") {
+              if (offline) return { result: { type: "error", code } };
+              return committed;
+            }
+            return fakeApi.runtime.sendMessage(message);
+          }
+        }
+      };
+      const ui = initUnifiedUi({ doc: popup.doc, api, win: { location: { search: "" } } });
+      await ui.ready;
+      const requests = popup.elements.get("relay-requests-section");
+      await requests.findAll((el) => el.dataset.relayQuoteReqId === "req-1")[0].emit("click");
+      const id = operations.find((op) => op.op === "select").operation_id;
+      assert.deepEqual(operations.map((op) => op.op), ["list", "select", "quote", "get"]);
+      assert.deepEqual(operations.at(-1), { op: "get", operation_id: id });
+      if (offline) {
+        assert.equal(ui.getState().relayRequestStates["req-1"].phase, "unconfirmed");
+        assert.equal(requests.findAll((el) => el.dataset.relayRequoteReqId || el.dataset.relayQuoteReqId
+          || el.dataset.relayDispatchReqId || el.dataset.relayConfirmReqId).length, 0);
+        offline = false;
+        await requests.findAll((el) => el.dataset.relayReconcileReqId === "req-1")[0].emit("click");
+        assert.deepEqual(operations.map((op) => op.op), ["list", "select", "quote", "get", "get"]);
+        assert.deepEqual(operations.at(-1), { op: "get", operation_id: id });
+      }
+      const recovered = ui.getState().relayRequestStates["req-1"];
+      assert.equal(recovered.phase, "quoted");
+      assert.equal(recovered.operationId, id);
+      assert.equal(recovered.revision, 2);
+      assert.equal(recovered.quote.quote_digest, quote.quote_digest);
+      assert.equal(requests.findAll((el) => el.dataset.relayConfirmReqId === "req-1")[0].disabled, false);
+    });
+  }
 });
 
 test("On-demand deepSearch never auto-runs, inline HLS probe populates variants/size, and dedup updates across node changes", async (t) => {
@@ -1425,6 +1480,7 @@ test("Relay paid safety: incomplete preview disables Confirm (#6), uncertain dis
   assert.equal(publishing.phase, "publishing");
   assert.equal(publishing.publishedWorkId, null);
   assert.equal(publishing.jobCommandId, rpcs[start].operation.command_id);
+  assert.equal(rpcs[start].operation.name, "safe.zip");
   assert.equal(reqSec2.findAll((el) => el.dataset.relayPublishReqId || el.dataset.relayInspectReqId).length, 0);
   await pubBtn.emit("click"); // stale button cannot submit another job
   getOverride = { ...persistedOps[0], revision: publishing.revision + 1, published_work_id: "work-501-ok" };
