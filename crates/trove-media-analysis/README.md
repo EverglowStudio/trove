@@ -28,6 +28,18 @@ sub-clip/re-edit matching, and NAS batch analysis crate (`trove-media-analyzer`)
   `ChangeSummaryBatchPacker`-bounded single-flight CRDT synchronization over
   Weft `platform.sock`.
 
+## State format
+
+The catalog owns all similarity declarations. Its three durable commands together
+define the current schema. Partial, duplicate or incompatible definitions stop
+analysis before publication. Cluster identity requires a matching numeric ID,
+canonical key and external ID. Display titles do not identify clusters.
+
+The rebuildable SQLite cache uses `user_version = 3` and the exact current
+table and index definitions. Only an empty database is initialized. Use a new
+state path for an incompatible cache. The analyzer hydrates published clusters
+before allocating keys and recomputes local fingerprints and pair matches.
+
 ## Usage
 
 ```bash

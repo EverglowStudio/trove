@@ -5,19 +5,8 @@
 use crate::{
     cluster::build_clusters,
     contract::{
-        ALGO_VERSION, MediaKind, PROP_MEDIA_ANALYSIS_VERSION, PROP_MEDIA_ANALYZED_HASH,
-        PROP_MEDIA_BITRATE_BPS, PROP_MEDIA_CLARITY_FLAGS, PROP_MEDIA_CLARITY_GRADE,
-        PROP_MEDIA_CLARITY_SCORE, PROP_MEDIA_CODEC, PROP_MEDIA_EFFECTIVE_RESOLUTION,
-        PROP_MEDIA_FP_ALGO, PROP_MEDIA_FP_DIGEST, PROP_MEDIA_FPS_MILLI, PROP_MEDIA_PDQ_HEX,
-        PROP_MEDIA_VPDQ_SUMMARY, PROP_SIM_ALGO_VERSION, PROP_SIM_CLARITY_GRADE,
-        PROP_SIM_CLARITY_SCORE, PROP_SIM_CLUSTER_KEY, PROP_SIM_CLUSTER_NUM,
-        PROP_SIM_EFFECTIVE_RESOLUTION, PROP_SIM_IGNORE_SIGNATURE, PROP_SIM_MATCH_NOTE,
-        PROP_SIM_MEDIA_KIND, PROP_SIM_MEMBER_COUNT, PROP_SIM_OVERLAP_MS, PROP_SIM_RANK,
-        PROP_SIM_RECLAIMABLE_BYTES, PROP_SIM_SAVINGS_BAND, PROP_SIM_SIMILARITY_BPS,
-        PROP_SIM_SORT_ORDINAL, PROP_SIM_TIER, SIMILARITY_CLUSTER_EXT_NS, SIMILARITY_CLUSTER_TYPE,
-        SIMILARITY_IGNORE_TYPE, SIMILARITY_MEMBER_RELATION, SIMILARITY_SOURCE, SimilarityTier,
-        clarity_grade, ensure_similarity_schema, format_cluster_key, is_empty_media_file,
-        similarity_cluster_types, sort_ordinal,
+        ALGO_VERSION, MediaKind, SIMILARITY_SOURCE, SimilarityTier, clarity_grade,
+        format_cluster_key, is_empty_media_file, similarity_cluster_types, sort_ordinal,
     },
     extract::{AnalyzedMedia, ExtractConfig, ExtractError, analyze_media},
     index::{IndexedMedia, MihConfig, MihIndex, PairMatch},
@@ -37,11 +26,23 @@ use tokio::sync::{Mutex, mpsc, watch};
 use trove_core::library::{
     ItemContentKind, ItemEdge, ItemEdgePredicate, ItemFilter, ItemMutation, ItemOrderTarget,
     ItemPredicate, ItemProperties, ItemPropertyFilter, ItemPropertyOperator, ItemQuery,
-    ItemQueryPageRequest, ItemQueryScope, ItemRef, ItemRelationDirection, ItemScalar, Library,
+    ItemQueryScope, ItemRef, ItemRelationDirection, ItemScalar, Library,
     catalog::{
         ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, CATALOG_TYPE, CONFIRMED_PROPERTY,
         ChangeSummaryBatchPacker, ChangeSummaryBudgetLimits, EXTERNAL_ID_PROPERTY, ExternalId,
-        FILE_TYPE, SOURCE_PROPERTY, facts::MEDIA_KIND,
+        FILE_TYPE, SOURCE_PROPERTY,
+        facts::MEDIA_KIND,
+        schema::{
+            MEDIA_ANALYSIS_VERSION, MEDIA_ANALYZED_HASH, MEDIA_BITRATE_BPS, MEDIA_CLARITY_FLAGS,
+            MEDIA_CLARITY_GRADE, MEDIA_CLARITY_SCORE, MEDIA_CODEC, MEDIA_EFFECTIVE_RESOLUTION,
+            MEDIA_FP_ALGO, MEDIA_FP_DIGEST, MEDIA_FPS_MILLI, MEDIA_PDQ_HEX, MEDIA_VPDQ_SUMMARY,
+            SIM_ALGO_VERSION, SIM_CLARITY_GRADE, SIM_CLARITY_SCORE, SIM_CLUSTER_KEY,
+            SIM_CLUSTER_NUM, SIM_EFFECTIVE_RESOLUTION, SIM_IGNORE_SIGNATURE, SIM_MATCH_NOTE,
+            SIM_MEDIA_KIND, SIM_MEMBER_COUNT, SIM_OVERLAP_MS, SIM_RANK, SIM_RECLAIMABLE_BYTES,
+            SIM_SAVINGS_BAND, SIM_SIMILARITY_BPS, SIM_SORT_ORDINAL, SIM_TIER,
+            SIMILARITY_CLUSTER_NAMESPACE, SIMILARITY_CLUSTER_TYPE, SIMILARITY_IGNORE_TYPE,
+            SIMILARITY_MEMBER_RELATION, ensure_similarity_schema,
+        },
     },
 };
 use weft_core::{
@@ -128,7 +129,6 @@ pub struct CycleReport {
     pub discovered_files: usize,
     pub hydrated_clusters: usize,
     pub phase0_clusters_flushed: usize,
-    pub backfilled_cluster_nums: usize,
     pub analyzed_ok: usize,
     pub analyzed_errors: usize,
     pub lane1_files_flushed: usize,
@@ -386,6 +386,7 @@ pub async fn hydrate_existing_clusters_from_crdt(
     state: &mut StateDb,
 ) -> Result<usize, SyncError> {
     let mut hydrated = Vec::new();
+    let mut seen = HashSet::new();
     let mut after = String::new();
 
     loop {
@@ -410,25 +411,39 @@ pub async fn hydrate_existing_clusters_from_crdt(
                 continue;
             }
             let item = library.get(entry.item.id.clone()).await?;
-            let Some(cluster_num) = item
+            let cluster_num = item
                 .properties
-                .get(PROP_SIM_CLUSTER_KEY)
-                .and_then(Value::as_str)
-                .and_then(parse_cluster_num)
-                .or_else(|| parse_cluster_num(&item.summary.title))
-                .or_else(|| {
-                    item.properties
-                        .get(PROP_SIM_CLUSTER_NUM)
-                        .and_then(Value::as_i64)
-                        .filter(|&n| n > 0)
-                })
-            else {
-                continue;
-            };
+                .get(SIM_CLUSTER_NUM)
+                .and_then(Value::as_i64)
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    ConnectError::failed_precondition(
+                        "missing or invalid similarity cluster number",
+                    )
+                })?;
             let cluster_key = format_cluster_key(cluster_num);
+            let external_key = ExternalId {
+                namespace: SIMILARITY_CLUSTER_NAMESPACE.into(),
+                value: cluster_key.clone(),
+            }
+            .key()?;
+            if item
+                .properties
+                .get(EXTERNAL_ID_PROPERTY)
+                .and_then(Value::as_str)
+                != Some(external_key.as_str())
+                || item.properties.get(SIM_CLUSTER_KEY).and_then(Value::as_str)
+                    != Some(cluster_key.as_str())
+                || !seen.insert(cluster_num)
+            {
+                return Err(ConnectError::failed_precondition(
+                    "inconsistent or duplicate similarity cluster key",
+                )
+                .into());
+            }
             let Some(tier) = item
                 .properties
-                .get(PROP_SIM_TIER)
+                .get(SIM_TIER)
                 .and_then(Value::as_str)
                 .and_then(SimilarityTier::parse)
             else {
@@ -436,7 +451,7 @@ pub async fn hydrate_existing_clusters_from_crdt(
             };
             let Some(media_kind) = item
                 .properties
-                .get(PROP_SIM_MEDIA_KIND)
+                .get(SIM_MEDIA_KIND)
                 .and_then(Value::as_str)
                 .and_then(MediaKind::parse)
             else {
@@ -448,42 +463,39 @@ pub async fn hydrate_existing_clusters_from_crdt(
             for edge in edges {
                 let rank = edge
                     .properties
-                    .get(PROP_SIM_RANK)
+                    .get(SIM_RANK)
                     .and_then(Value::as_i64)
                     .unwrap_or(1);
                 let ord = edge
                     .properties
-                    .get(PROP_SIM_SORT_ORDINAL)
+                    .get(SIM_SORT_ORDINAL)
                     .and_then(Value::as_i64)
                     .unwrap_or_else(|| sort_ordinal(cluster_num, rank));
                 let cs = edge
                     .properties
-                    .get(PROP_SIM_CLARITY_SCORE)
+                    .get(SIM_CLARITY_SCORE)
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
                 let grade = edge
                     .properties
-                    .get(PROP_SIM_CLARITY_GRADE)
+                    .get(SIM_CLARITY_GRADE)
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .unwrap_or_else(|| clarity_grade(cs).to_owned());
                 let eff_res = edge
                     .properties
-                    .get(PROP_SIM_EFFECTIVE_RESOLUTION)
+                    .get(SIM_EFFECTIVE_RESOLUTION)
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
                 let sim_bps = edge
                     .properties
-                    .get(PROP_SIM_SIMILARITY_BPS)
+                    .get(SIM_SIMILARITY_BPS)
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
-                let overlap_ms = edge
-                    .properties
-                    .get(PROP_SIM_OVERLAP_MS)
-                    .and_then(Value::as_i64);
+                let overlap_ms = edge.properties.get(SIM_OVERLAP_MS).and_then(Value::as_i64);
                 let match_note = edge
                     .properties
-                    .get(PROP_SIM_MATCH_NOTE)
+                    .get(SIM_MATCH_NOTE)
                     .and_then(Value::as_str)
                     .map(str::to_owned);
                 members.push(StoredClusterMember {
@@ -506,14 +518,14 @@ pub async fn hydrate_existing_clusters_from_crdt(
 
             let reclaimable_bytes = item
                 .properties
-                .get(PROP_SIM_RECLAIMABLE_BYTES)
+                .get(SIM_RECLAIMABLE_BYTES)
                 .and_then(Value::as_i64)
                 .filter(|&v| v >= 0)
                 .map(|v| v as u64)
                 .unwrap_or(0);
             let savings_band = item
                 .properties
-                .get(PROP_SIM_SAVINGS_BAND)
+                .get(SIM_SAVINGS_BAND)
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
@@ -568,7 +580,7 @@ pub async fn load_ignored_signatures(library: &Library) -> Result<HashSet<String
             let item = library.get(entry.item.id.clone()).await?;
             if let Some(sig) = item
                 .properties
-                .get(PROP_SIM_IGNORE_SIGNATURE)
+                .get(SIM_IGNORE_SIGNATURE)
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty())
@@ -637,8 +649,7 @@ pub fn update_pair_matches_for_kind(
     let stop_limit_shifted_materially = match cached_stop_limit {
         None => true,
         Some(prev) => {
-            prev != current_stop_limit
-                && current_stop_limit.abs_diff(prev) >= (prev / 10).max(5)
+            prev != current_stop_limit && current_stop_limit.abs_diff(prev) >= (prev / 10).max(5)
         }
     };
 
@@ -724,12 +735,6 @@ pub fn update_pair_matches_for_kind(
             total_pairs,
         },
     ))
-}
-
-fn parse_cluster_num(cluster_key: &str) -> Option<i64> {
-    let digits = cluster_key.strip_prefix('G')?;
-    let num = digits.parse::<i64>().ok()?;
-    (num > 0).then_some(num)
 }
 
 /// Bounded worker pool helper with shutdown-safe `tx.send()` and explicit receiver drop
@@ -840,20 +845,27 @@ pub async fn run_analysis_cycle(
     config: &AnalyzerConfig,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<CycleReport, SyncError> {
+    if *shutdown.borrow() {
+        return Err(SyncError::Cancelled);
+    }
     let mut report = CycleReport::default();
     let mut pacer = AdaptivePacer::new(config.batch_interval_ms);
 
     if !config.dry_run {
         let installed = ensure_similarity_schema(library).await?;
         if installed {
-            tracing::info!("installed additive media similarity SchemaSets (v1/v2/v3)");
+            tracing::info!("installed current media similarity schema");
         }
     }
 
     // Hydrate existing CRDT clusters before allocating any new `G00001..` keys
     // so a fresh or recreated `media_analysis.sqlite` never collides with existing keys.
     if !state.has_any_clusters()? {
-        report.hydrated_clusters = hydrate_existing_clusters_from_crdt(library, state).await?;
+        report.hydrated_clusters = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(shutdown) => return Err(SyncError::Cancelled),
+            result = hydrate_existing_clusters_from_crdt(library, state) => result?,
+        };
         if report.hydrated_clusters > 0 {
             tracing::info!(
                 hydrated_clusters = report.hydrated_clusters,
@@ -921,14 +933,6 @@ pub async fn run_analysis_cycle(
     }
 
     if !config.dry_run {
-        report.backfilled_cluster_nums =
-            backfill_existing_cluster_nums(library, &mut pacer, shutdown).await?;
-        if report.backfilled_cluster_nums > 0 {
-            tracing::info!(
-                backfilled_cluster_nums = report.backfilled_cluster_nums,
-                "backfilled indexed trove:sim:cluster_num on existing CRDT similarity clusters"
-            );
-        }
         report.lane1_files_flushed += flush_lane1_files(
             library,
             state,
@@ -1203,27 +1207,21 @@ pub fn build_lane1_file_mutation(file: &PendingLane1File) -> Result<ItemMutation
         .map_err(|e| ConnectError::invalid_argument(format!("invalid vpdq_summary json: {e}")))?;
     let mut mutations = Vec::with_capacity(13);
     for (key, val) in [
-        (PROP_MEDIA_ANALYZED_HASH, Value::from(file.cas_hash.clone())),
+        (MEDIA_ANALYZED_HASH, Value::from(file.cas_hash.clone())),
+        (MEDIA_ANALYSIS_VERSION, Value::from(file.analysis_version)),
+        (MEDIA_FP_ALGO, Value::from(file.fp_algo.clone())),
+        (MEDIA_FP_DIGEST, Value::from(file.fp_digest.clone())),
+        (MEDIA_PDQ_HEX, Value::from(file.pdq_hex.clone())),
+        (MEDIA_CLARITY_SCORE, Value::from(file.clarity_score)),
+        (MEDIA_CLARITY_GRADE, Value::from(file.clarity_grade.clone())),
+        (MEDIA_CLARITY_FLAGS, Value::from(file.clarity_flags)),
         (
-            PROP_MEDIA_ANALYSIS_VERSION,
-            Value::from(file.analysis_version),
-        ),
-        (PROP_MEDIA_FP_ALGO, Value::from(file.fp_algo.clone())),
-        (PROP_MEDIA_FP_DIGEST, Value::from(file.fp_digest.clone())),
-        (PROP_MEDIA_PDQ_HEX, Value::from(file.pdq_hex.clone())),
-        (PROP_MEDIA_CLARITY_SCORE, Value::from(file.clarity_score)),
-        (
-            PROP_MEDIA_CLARITY_GRADE,
-            Value::from(file.clarity_grade.clone()),
-        ),
-        (PROP_MEDIA_CLARITY_FLAGS, Value::from(file.clarity_flags)),
-        (
-            PROP_MEDIA_EFFECTIVE_RESOLUTION,
+            MEDIA_EFFECTIVE_RESOLUTION,
             Value::from(file.effective_resolution),
         ),
-        (PROP_MEDIA_CODEC, Value::from(file.codec.clone())),
-        (PROP_MEDIA_BITRATE_BPS, Value::from(file.bitrate_bps)),
-        (PROP_MEDIA_FPS_MILLI, Value::from(file.fps_milli)),
+        (MEDIA_CODEC, Value::from(file.codec.clone())),
+        (MEDIA_BITRATE_BPS, Value::from(file.bitrate_bps)),
+        (MEDIA_FPS_MILLI, Value::from(file.fps_milli)),
     ] {
         mutations.push(ItemPropertyMutation::MapSet {
             path: Vec::new(),
@@ -1234,7 +1232,7 @@ pub fn build_lane1_file_mutation(file: &PendingLane1File) -> Result<ItemMutation
     // Store `vpdq_summary` as a single atomic register so re-analysis creates zero CRDT list churn.
     mutations.push(ItemPropertyMutation::MapSet {
         path: Vec::new(),
-        key: PROP_MEDIA_VPDQ_SUMMARY.into(),
+        key: MEDIA_VPDQ_SUMMARY.into(),
         value: ItemPropertyValue::Atomic(summary_val),
     });
 
@@ -1325,6 +1323,9 @@ pub async fn flush_lane2_clusters(
     // Resolve any missing `crdt_item_id` via `trove:sim-cluster` ExternalId lookup first
     // and refuse to silently overwrite an unrelated existing CRDT cluster key.
     for cluster in &mut dirty {
+        if *shutdown.borrow() {
+            return Err(SyncError::Cancelled);
+        }
         if cluster.crdt_item_id.is_none()
             && let Some(existing_id) = lookup_cluster_item_id(library, &cluster.cluster_key).await?
         {
@@ -1512,8 +1513,12 @@ pub async fn flush_lane2_clusters(
                 continue;
             }
             let existing_edges = list_cluster_member_edges(library, &existing).await?;
-            let units =
-                compute_existing_cluster_diff(&existing, &item.properties, existing_edges, cluster)?;
+            let units = compute_existing_cluster_diff(
+                &existing,
+                &item.properties,
+                existing_edges,
+                cluster,
+            )?;
             if units.is_empty() {
                 state.mark_cluster_synced(
                     cluster.cluster_num,
@@ -1720,22 +1725,22 @@ async fn verify_compatible_crdt_cluster(
     existing_item_id: &str,
     cluster: &StoredCluster,
 ) -> Result<(), SyncError> {
-    if !cluster.active {
-        return Ok(());
-    }
     let item = library.get(existing_item_id.into()).await?;
-    let existing_tier = item.properties.get(PROP_SIM_TIER).and_then(Value::as_str);
-    let existing_kind = item
-        .properties
-        .get(PROP_SIM_MEDIA_KIND)
-        .and_then(Value::as_str);
+    let existing_tier = item.properties.get(SIM_TIER).and_then(Value::as_str);
+    let existing_kind = item.properties.get(SIM_MEDIA_KIND).and_then(Value::as_str);
     if existing_tier != Some(cluster.tier.as_str())
         || existing_kind != Some(cluster.media_kind.as_str())
+        || item.properties.get(SIM_CLUSTER_NUM).and_then(Value::as_i64) != Some(cluster.cluster_num)
+        || item.properties.get(SIM_CLUSTER_KEY).and_then(Value::as_str)
+            != Some(cluster.cluster_key.as_str())
     {
         return Err(SyncError::ClusterKeyCollision {
             cluster_key: cluster.cluster_key.clone(),
             existing_item_id: existing_item_id.to_owned(),
         });
+    }
+    if !cluster.active {
+        return Ok(());
     }
     let existing_edges = list_cluster_member_edges(library, existing_item_id).await?;
     if !existing_edges.is_empty() {
@@ -1762,7 +1767,7 @@ async fn lookup_cluster_item_id(
     cluster_key: &str,
 ) -> Result<Option<String>, ConnectError> {
     let ext = ExternalId {
-        namespace: SIMILARITY_CLUSTER_EXT_NS.into(),
+        namespace: SIMILARITY_CLUSTER_NAMESPACE.into(),
         value: cluster_key.into(),
     };
     let page = library
@@ -1784,11 +1789,12 @@ async fn lookup_cluster_item_id(
             8,
         )
         .await?;
-    Ok(page
-        .entries
-        .into_iter()
-        .find(|e| e.item.alive)
-        .map(|e| e.item.id))
+    if page.has_more || page.entries.len() > 1 {
+        return Err(ConnectError::failed_precondition(
+            "ambiguous similarity cluster identity",
+        ));
+    }
+    Ok(page.entries.into_iter().next().map(|entry| entry.item.id))
 }
 
 async fn list_cluster_member_edges(
@@ -1947,34 +1953,33 @@ async fn crdt_cluster_has_drifted(
         return Ok(true);
     }
 
-    // Check key cluster properties (leaving legacy `cluster_num` / `cluster_key` repair
-    // to `backfill_existing_cluster_nums` when the cluster is alive and otherwise intact).
+    // Reconcile drift only against this database's known cluster identity.
     let expected_reclaimable = cluster.reclaimable_bytes.min(i64::MAX as u64) as i64;
-    let props_match = item.properties.get(PROP_SIM_TIER).and_then(Value::as_str)
-        == Some(cluster.tier.as_str())
-        && item
-            .properties
-            .get(PROP_SIM_MEDIA_KIND)
-            .and_then(Value::as_str)
+    let props_match = item.properties.get(SIM_CLUSTER_NUM).and_then(Value::as_i64)
+        == Some(cluster.cluster_num)
+        && item.properties.get(SIM_CLUSTER_KEY).and_then(Value::as_str)
+            == Some(cluster.cluster_key.as_str())
+        && item.properties.get(SIM_TIER).and_then(Value::as_str) == Some(cluster.tier.as_str())
+        && item.properties.get(SIM_MEDIA_KIND).and_then(Value::as_str)
             == Some(cluster.media_kind.as_str())
         && item
             .properties
-            .get(PROP_SIM_MEMBER_COUNT)
+            .get(SIM_MEMBER_COUNT)
             .and_then(Value::as_i64)
             == Some(cluster.members.len() as i64)
         && item
             .properties
-            .get(PROP_SIM_RECLAIMABLE_BYTES)
+            .get(SIM_RECLAIMABLE_BYTES)
             .and_then(Value::as_i64)
             == Some(expected_reclaimable)
         && item
             .properties
-            .get(PROP_SIM_SAVINGS_BAND)
+            .get(SIM_SAVINGS_BAND)
             .and_then(Value::as_str)
             == Some(cluster.savings_band.as_str())
         && item
             .properties
-            .get(PROP_SIM_ALGO_VERSION)
+            .get(SIM_ALGO_VERSION)
             .and_then(Value::as_i64)
             == Some(ALGO_VERSION);
     if !props_match {
@@ -2001,7 +2006,7 @@ async fn crdt_cluster_has_drifted(
                 return Ok(true);
             }
         }
-        for opt_key in [PROP_SIM_OVERLAP_MS, PROP_SIM_MATCH_NOTE] {
+        for opt_key in [SIM_OVERLAP_MS, SIM_MATCH_NOTE] {
             if !desired_edge_props.contains_key(opt_key) && edge.properties.contains_key(opt_key) {
                 return Ok(true);
             }
@@ -2067,7 +2072,7 @@ fn compute_existing_cluster_diff(
                     });
                 }
             }
-            for opt_key in [PROP_SIM_OVERLAP_MS, PROP_SIM_MATCH_NOTE] {
+            for opt_key in [SIM_OVERLAP_MS, SIM_MATCH_NOTE] {
                 if !desired_edge_props.contains_key(opt_key)
                     && edge.properties.contains_key(opt_key)
                 {
@@ -2133,12 +2138,8 @@ async fn reconcile_existing_cluster_in_crdt(
     }
 
     let existing_edges = list_cluster_member_edges(library, cluster_item_id).await?;
-    let units = compute_existing_cluster_diff(
-        cluster_item_id,
-        &item.properties,
-        existing_edges,
-        cluster,
-    )?;
+    let units =
+        compute_existing_cluster_diff(cluster_item_id, &item.properties, existing_edges, cluster)?;
 
     if units.is_empty() {
         return Ok(());
@@ -2234,189 +2235,27 @@ async fn delete_cluster_in_crdt(
     Ok(())
 }
 
-/// Scan all live `trove:similarity_cluster` items in CRDT and idempotently backfill or
-/// repair `trove:sim:cluster_num` (and keep `trove:sim:cluster_key` in lockstep) inside
-/// `ChangeSummaryBatchPacker`-bounded single-flight batches.
-pub async fn backfill_existing_cluster_nums(
-    library: &Library,
-    pacer: &mut AdaptivePacer,
-    shutdown: &mut watch::Receiver<bool>,
-) -> Result<usize, SyncError> {
-    let mut to_update: Vec<(String, i64, String, bool, String)> = Vec::new();
-    let mut after = String::new();
-    let paths = vec![
-        vec![PROP_SIM_CLUSTER_KEY.to_owned()],
-        vec![PROP_SIM_CLUSTER_NUM.to_owned()],
-    ];
-
-    loop {
-        if *shutdown.borrow() {
-            return Err(SyncError::Cancelled);
-        }
-        let page = library
-            .query_page(ItemQueryPageRequest {
-                query: ItemQuery {
-                    scope: ItemQueryScope::All,
-                    predicate: ItemFilter {
-                        types: vec![SIMILARITY_CLUSTER_TYPE.into()],
-                        properties: Vec::new(),
-                    }
-                    .into(),
-                    order: Vec::new(),
-                },
-                after,
-                limit: 128,
-                paths: paths.clone(),
-            })
-            .await?;
-
-        let page_ver = format!("{}@{}", page.version.epoch, page.version.change_head);
-        for (entry, prop_entry) in page.page.entries.iter().zip(&page.properties) {
-            if !entry.item.alive {
-                continue;
-            }
-            let mut prop_key: Option<&str> = None;
-            let mut prop_num: Option<i64> = None;
-            let mut prop_num_present = false;
-            for rv in &prop_entry.values {
-                if rv.path.len() == 1 {
-                    if rv.path[0] == PROP_SIM_CLUSTER_KEY {
-                        prop_key = rv.value.as_ref().and_then(Value::as_str);
-                    } else if rv.path[0] == PROP_SIM_CLUSTER_NUM {
-                        prop_num_present = rv.value.is_some();
-                        prop_num = rv.value.as_ref().and_then(Value::as_i64);
-                    }
-                }
-            }
-
-            let Some(cluster_num) = prop_key
-                .and_then(parse_cluster_num)
-                .or_else(|| parse_cluster_num(&entry.item.title))
-            else {
-                continue;
-            };
-            let canonical_key = format_cluster_key(cluster_num);
-            let needs_num = prop_num != Some(cluster_num);
-            let needs_key = prop_key != Some(canonical_key.as_str());
-            if !needs_num && !needs_key {
-                continue;
-            }
-
-            let observed_key = prop_key.unwrap_or("missing");
-            let observed_num = if let Some(n) = prop_num {
-                n.to_string()
-            } else if prop_num_present {
-                "invalid".to_owned()
-            } else {
-                "missing".to_owned()
-            };
-            let observed_tag = format!("{page_ver}:{observed_key}:{observed_num}");
-            to_update.push((
-                entry.item.id.clone(),
-                cluster_num,
-                canonical_key,
-                needs_key,
-                observed_tag,
-            ));
-        }
-
-        if !page.page.has_more || page.page.through.is_empty() {
-            break;
-        }
-        after = page.page.through;
-    }
-
-    if to_update.is_empty() {
-        return Ok(0);
-    }
-
-    let mut packer: ChangeSummaryBatchPacker<(String, i64)> =
-        ChangeSummaryBatchPacker::new(ChangeSummaryBudgetLimits::default())?;
-    for (item_id, cluster_num, canonical_key, needs_key, observed_tag) in to_update {
-        let mut prop_muts = Vec::with_capacity(if needs_key { 2 } else { 1 });
-        if needs_key {
-            prop_muts.push(ItemPropertyMutation::MapSet {
-                path: Vec::new(),
-                key: PROP_SIM_CLUSTER_KEY.into(),
-                value: ItemPropertyValue::Json(Value::from(canonical_key)),
-            });
-        }
-        prop_muts.push(ItemPropertyMutation::MapSet {
-            path: Vec::new(),
-            key: PROP_SIM_CLUSTER_NUM.into(),
-            value: ItemPropertyValue::Json(Value::from(cluster_num)),
-        });
-        let scope_key = format!("{item_id}:{observed_tag}");
-        packer.push(
-            (scope_key, cluster_num),
-            vec![ItemMutation::EditProperties {
-                item: ItemRef::Id(item_id),
-                mutations: prop_muts,
-            }],
-        )?;
-    }
-
-    let mut backfilled = 0usize;
-    for batch in packer.finish() {
-        if *shutdown.borrow() {
-            return Err(SyncError::Cancelled);
-        }
-        let mutations = batch.flattened_mutations();
-        let revisions: Vec<(&str, i64)> = batch
-            .units
-            .iter()
-            .map(|((scope_key, num), _)| (scope_key.as_str(), *num))
-            .collect();
-        let command_id = deterministic_command_id(
-            "trove:media-analysis:cluster-num-v1",
-            &revisions,
-            &mutations,
-        )?;
-        let started = Instant::now();
-        let result = library.apply(command_id, None, mutations).await?;
-        let rtt = started.elapsed();
-        if !result.receipt.applied || !result.receipt.durable {
-            return Err(SyncError::Connect(ConnectError::internal(
-                "cluster_num backfill Apply was not durably acknowledged",
-            )));
-        }
-        backfilled += batch.units.len();
-        pacer.pace_after_apply(rtt, shutdown).await?;
-    }
-
-    Ok(backfilled)
-}
-
 fn build_cluster_properties(cluster: &StoredCluster) -> Result<ItemProperties, ConnectError> {
     let ext = ExternalId {
-        namespace: SIMILARITY_CLUSTER_EXT_NS.into(),
+        namespace: SIMILARITY_CLUSTER_NAMESPACE.into(),
         value: cluster.cluster_key.clone(),
     };
     let mut props = ItemProperties::new();
     props.insert(EXTERNAL_ID_PROPERTY.into(), ext.key()?.into());
-    props.insert(PROP_SIM_TIER.into(), cluster.tier.as_str().into());
+    props.insert(SIM_TIER.into(), cluster.tier.as_str().into());
+    props.insert(SIM_MEDIA_KIND.into(), cluster.media_kind.as_str().into());
+    props.insert(SIM_CLUSTER_KEY.into(), cluster.cluster_key.clone().into());
+    props.insert(SIM_CLUSTER_NUM.into(), cluster.cluster_num.into());
     props.insert(
-        PROP_SIM_MEDIA_KIND.into(),
-        cluster.media_kind.as_str().into(),
-    );
-    props.insert(
-        PROP_SIM_CLUSTER_KEY.into(),
-        cluster.cluster_key.clone().into(),
-    );
-    props.insert(PROP_SIM_CLUSTER_NUM.into(), cluster.cluster_num.into());
-    props.insert(
-        PROP_SIM_MEMBER_COUNT.into(),
+        SIM_MEMBER_COUNT.into(),
         (cluster.members.len() as i64).into(),
     );
     props.insert(
-        PROP_SIM_RECLAIMABLE_BYTES.into(),
+        SIM_RECLAIMABLE_BYTES.into(),
         (cluster.reclaimable_bytes.min(i64::MAX as u64) as i64).into(),
     );
-    props.insert(
-        PROP_SIM_SAVINGS_BAND.into(),
-        cluster.savings_band.clone().into(),
-    );
-    props.insert(PROP_SIM_ALGO_VERSION.into(), ALGO_VERSION.into());
+    props.insert(SIM_SAVINGS_BAND.into(), cluster.savings_band.clone().into());
+    props.insert(SIM_ALGO_VERSION.into(), ALGO_VERSION.into());
     Ok(props)
 }
 
@@ -2441,31 +2280,25 @@ fn build_member_edge_properties(
     let mut props = ItemProperties::new();
     props.insert(SOURCE_PROPERTY.into(), SIMILARITY_SOURCE.into());
     props.insert(CONFIRMED_PROPERTY.into(), false.into());
+    props.insert(SIM_CLUSTER_KEY.into(), cluster.cluster_key.clone().into());
+    props.insert(SIM_RANK.into(), member.rank.into());
+    props.insert(SIM_SORT_ORDINAL.into(), member.sort_ordinal.into());
+    props.insert(SIM_CLARITY_SCORE.into(), member.clarity_score.into());
     props.insert(
-        PROP_SIM_CLUSTER_KEY.into(),
-        cluster.cluster_key.clone().into(),
-    );
-    props.insert(PROP_SIM_RANK.into(), member.rank.into());
-    props.insert(PROP_SIM_SORT_ORDINAL.into(), member.sort_ordinal.into());
-    props.insert(PROP_SIM_CLARITY_SCORE.into(), member.clarity_score.into());
-    props.insert(
-        PROP_SIM_CLARITY_GRADE.into(),
+        SIM_CLARITY_GRADE.into(),
         member.clarity_grade.clone().into(),
     );
     props.insert(
-        PROP_SIM_EFFECTIVE_RESOLUTION.into(),
+        SIM_EFFECTIVE_RESOLUTION.into(),
         member.effective_resolution.into(),
     );
-    props.insert(PROP_SIM_SIMILARITY_BPS.into(), member.similarity_bps.into());
-    props.insert(
-        PROP_SIM_MEDIA_KIND.into(),
-        cluster.media_kind.as_str().into(),
-    );
+    props.insert(SIM_SIMILARITY_BPS.into(), member.similarity_bps.into());
+    props.insert(SIM_MEDIA_KIND.into(), cluster.media_kind.as_str().into());
     if let Some(ov) = member.overlap_ms {
-        props.insert(PROP_SIM_OVERLAP_MS.into(), ov.into());
+        props.insert(SIM_OVERLAP_MS.into(), ov.into());
     }
     if let Some(ref note) = member.match_note {
-        props.insert(PROP_SIM_MATCH_NOTE.into(), note.clone().into());
+        props.insert(SIM_MATCH_NOTE.into(), note.clone().into());
     }
     props
 }

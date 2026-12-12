@@ -20,25 +20,25 @@ use trove_core::library::{
     catalog::{
         ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, CATALOG_TYPE, CONFIRMED_PROPERTY,
         ChangeSummaryBatchPacker, ChangeSummaryBudgetLimits, EXTERNAL_ID_PROPERTY, ExternalId,
-        MEDIA_SIMILARITY_SCHEMA_ID, MEDIA_SIMILARITY_SCHEMA_V2_ID,
-        MEDIA_SIMILARITY_SCHEMA_V3_ID, Record, SIMILARITY_CANONICALIZE_NAMESPACE,
-        SIMILARITY_CANONICALIZE_TYPE, SIMILARITY_CLUSTER_NAMESPACE, SIMILARITY_CLUSTER_TYPE,
-        SIMILARITY_IGNORE_NAMESPACE, SIMILARITY_IGNORE_TYPE, SIMILARITY_MEMBER_RELATION,
-        SOURCE_PROPERTY, WORK_ARTIFACT_RELATION, WORK_TYPE,
+        Record, SIMILARITY_CANONICALIZE_NAMESPACE, SIMILARITY_CANONICALIZE_TYPE,
+        SIMILARITY_CLUSTER_NAMESPACE, SIMILARITY_CLUSTER_TYPE, SIMILARITY_IGNORE_NAMESPACE,
+        SIMILARITY_IGNORE_TYPE, SIMILARITY_MEMBER_RELATION, SOURCE_PROPERTY,
+        WORK_ARTIFACT_RELATION, WORK_TYPE,
         facts::{
             DATE_FACTS, DEFAULT_VARIANT_KEY, DISPLAY_UNIT_REF, EXT_PROPERTY, IS_PREFERRED,
             MEDIA_CLARITY_FLAGS, MEDIA_CLARITY_GRADE, MEDIA_CLARITY_SCORE,
             MEDIA_EFFECTIVE_RESOLUTION, MEDIA_KIND, MEDIA_MIME, MEDIA_ROLE, PAGE_ORDINAL,
-            PRESENTATION_FACTS, SIM_CLARITY_GRADE, SIM_CLARITY_SCORE, SIM_CLUSTER_KEY,
-            SIM_CLUSTER_NUM, SIM_EFFECTIVE_RESOLUTION, SIM_IGNORE_SIGNATURE, SIM_IGNORED_AT_MS,
-            SIM_MATCH_NOTE, SIM_MEDIA_KIND, SIM_MEMBER_COUNT, SIM_OVERLAP_MS, SIM_RANK,
-            SIM_RECLAIMABLE_BYTES, SIM_SAVINGS_BAND, SIM_SIMILARITY_BPS, SIM_TIER, SIM_TIER_EXACT,
-            SIM_CANONICALIZE_CREATED_AT_MS, SIM_CANONICALIZE_ID, SIM_CANONICALIZE_KEEP_FILE,
-            SIM_CANONICALIZE_RECEIPT, SIM_CANONICALIZE_UNDONE, SOURCE_HOST, SOURCE_KEY,
-            SOURCE_PROVIDER, SOURCE_URL, TimeField, VARIANT_KEY, sim_ignore_signature,
+            PRESENTATION_FACTS, SIM_CANONICALIZE_CREATED_AT_MS, SIM_CANONICALIZE_ID,
+            SIM_CANONICALIZE_KEEP_FILE, SIM_CANONICALIZE_RECEIPT, SIM_CANONICALIZE_UNDONE,
+            SIM_CLARITY_GRADE, SIM_CLARITY_SCORE, SIM_CLUSTER_KEY, SIM_CLUSTER_NUM,
+            SIM_EFFECTIVE_RESOLUTION, SIM_IGNORE_SIGNATURE, SIM_IGNORED_AT_MS, SIM_MATCH_NOTE,
+            SIM_MEDIA_KIND, SIM_MEMBER_COUNT, SIM_OVERLAP_MS, SIM_RANK, SIM_RECLAIMABLE_BYTES,
+            SIM_SAVINGS_BAND, SIM_SIMILARITY_BPS, SIM_TIER, SIM_TIER_EXACT, SOURCE_HOST,
+            SOURCE_KEY, SOURCE_PROVIDER, SOURCE_URL, TimeField, VARIANT_KEY, sim_ignore_signature,
             sim_savings_band, validate_edge_properties,
         },
-        media_similarity, media_similarity_v2, media_similarity_v3, record_mutation,
+        record_mutation,
+        schema::{ensure_similarity_schema, similarity_schema_installed},
     },
     views::{
         DirectoryKey,
@@ -48,10 +48,7 @@ use trove_core::library::{
 use unicode_normalization::UnicodeNormalization;
 use weft_core::{
     ConnectError,
-    items::{
-        ItemPropertyMutation, ItemPropertyValue, PROPERTY_SCHEMA_TYPE, SCHEMA_DEFINITION_PROPERTY,
-        TYPE_SCHEMA_TYPE, schema::SchemaSet,
-    },
+    items::{ItemPropertyMutation, ItemPropertyValue},
 };
 
 const CANONICALIZE_SOURCE: &str = "similar-media-canonicalize";
@@ -291,132 +288,60 @@ fn canonicalize_request_digest(params: &CanonicalizeParams) -> Result<String> {
     Ok(blake3::hash(&payload).to_hex().to_string())
 }
 
-async fn query_schema_definition_names(
+// A current similarity record carries both identities. Never choose between
+// conflicting external and indexed keys or arbitrarily take the first match.
+async fn lookup_record(
     library: &Library,
-    schema_type: &str,
-) -> Result<BTreeSet<String>> {
-    let mut names = BTreeSet::new();
-    let mut after = String::new();
-    loop {
-        let page = library
-            .query(
-                ItemQuery {
-                    scope: ItemQueryScope::All,
-                    predicate: ItemFilter {
-                        types: vec![schema_type.into()],
-                        properties: Vec::new(),
-                    }
-                    .into(),
-                    order: Vec::new(),
+    ty: &str,
+    property: &str,
+    ext: &ExternalId,
+) -> Result<Option<Item>> {
+    let external_key = ext.key().map_err(catalog_err)?;
+    let page = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::All,
+                predicate: ItemPredicate::Or {
+                    predicates: [
+                        (property, &ext.value),
+                        (EXTERNAL_ID_PROPERTY, &external_key),
+                    ]
+                    .into_iter()
+                    .map(|(name, key)| {
+                        ItemFilter {
+                            types: vec![ty.into()],
+                            properties: vec![equal(name, ItemScalar::String(key.clone()))],
+                        }
+                        .into()
+                    })
+                    .collect(),
                 },
-                after,
-                128,
-            )
-            .await
-            .map_err(catalog_err)?;
-        for entry in &page.entries {
-            if !entry.item.title.is_empty() {
-                names.insert(entry.item.title.clone());
-            } else if let Ok(item) = library.get(entry.item.id.clone()).await
-                && let Some(name) = item
-                    .properties
-                    .get(SCHEMA_DEFINITION_PROPERTY)
-                    .and_then(|v| v.get("name"))
-                    .and_then(Value::as_str)
-            {
-                names.insert(name.to_owned());
-            }
-        }
-        if !page.has_more || page.through.is_empty() {
-            break;
-        }
-        after = page.through;
-    }
-    Ok(names)
-}
-
-async fn is_v1_schema_installed(library: &Library) -> Result<bool> {
-    let types = query_schema_definition_names(library, TYPE_SCHEMA_TYPE).await?;
-    Ok(types.contains(SIMILARITY_CLUSTER_TYPE))
-}
-
-async fn is_v2_schema_installed(library: &Library) -> Result<bool> {
-    let props = query_schema_definition_names(library, PROPERTY_SCHEMA_TYPE).await?;
-    Ok(props.contains(SIM_CLUSTER_NUM))
-}
-
-async fn is_v3_schema_installed(library: &Library) -> Result<bool> {
-    let types = query_schema_definition_names(library, TYPE_SCHEMA_TYPE).await?;
-    if !types.contains(SIMILARITY_IGNORE_TYPE) || !types.contains(SIMILARITY_CANONICALIZE_TYPE) {
-        return Ok(false);
-    }
-    let props = query_schema_definition_names(library, PROPERTY_SCHEMA_TYPE).await?;
-    Ok(props.contains(SIM_RECLAIMABLE_BYTES)
-        && props.contains(SIM_SAVINGS_BAND)
-        && props.contains(SIM_IGNORE_SIGNATURE)
-        && props.contains(SIM_CANONICALIZE_ID)
-        && props.contains(SIM_CANONICALIZE_RECEIPT))
-}
-
-async fn apply_schema_set_idempotent<F, Fut>(
-    library: &Library,
-    schema_id: &str,
-    schema: SchemaSet,
-    verify: F,
-) -> Result<()>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<bool>>,
-{
-    let mutations = schema.mutations().map_err(catalog_err)?;
-    match library.apply(schema_id.into(), None, mutations).await {
-        Ok(result) if result.receipt.applied && result.receipt.durable => Ok(()),
-        Ok(_) => Err(Error::Schema),
-        Err(err)
-            if matches!(
-                err.code,
-                connectrpc::ErrorCode::Aborted | connectrpc::ErrorCode::AlreadyExists
-            ) =>
-        {
-            if verify().await? {
-                Ok(())
-            } else {
-                Err(catalog_err(err))
-            }
-        }
-        Err(err) => Err(catalog_err(err)),
-    }
-}
-
-async fn ensure_similarity_schema_v3(library: &Library) -> Result<()> {
-    if !is_v1_schema_installed(library).await? {
-        apply_schema_set_idempotent(
-            library,
-            MEDIA_SIMILARITY_SCHEMA_ID,
-            media_similarity(),
-            || is_v1_schema_installed(library),
+                order: Vec::new(),
+            },
+            String::new(),
+            2,
         )
-        .await?;
+        .await
+        .map_err(catalog_err)?;
+    if page.has_more || page.entries.len() > 1 {
+        return Err(Error::Conflict);
     }
-    if !is_v2_schema_installed(library).await? {
-        apply_schema_set_idempotent(
-            library,
-            MEDIA_SIMILARITY_SCHEMA_V2_ID,
-            media_similarity_v2(),
-            || is_v2_schema_installed(library),
-        )
-        .await?;
+    let Some(entry) = page.entries.into_iter().next() else {
+        return Ok(None);
+    };
+    let item = library.get(entry.item.id).await.map_err(catalog_err)?;
+    if !item.summary.alive
+        || !item.summary.types.iter().any(|kind| kind == CATALOG_TYPE)
+        || item.properties.get(property).and_then(Value::as_str) != Some(ext.value.as_str())
+        || item
+            .properties
+            .get(EXTERNAL_ID_PROPERTY)
+            .and_then(Value::as_str)
+            != Some(external_key.as_str())
+    {
+        return Err(Error::Conflict);
     }
-    if !is_v3_schema_installed(library).await? {
-        apply_schema_set_idempotent(
-            library,
-            MEDIA_SIMILARITY_SCHEMA_V3_ID,
-            media_similarity_v3(),
-            || is_v3_schema_installed(library),
-        )
-        .await?;
-    }
-    Ok(())
+    Ok(Some(item))
 }
 
 async fn resolve_cluster_item(
@@ -434,100 +359,35 @@ async fn resolve_cluster_item(
         store::uuid(id)?;
     }
 
-    let item = if let Some(id) = cluster_id {
-        let item = library.get(id.to_owned()).await.map_err(|err| {
-            if err.code == connectrpc::ErrorCode::NotFound {
-                Error::NotFound
-            } else {
-                catalog_err(err)
-            }
-        })?;
-        if !item.summary.alive
-            || !item
-                .summary
-                .types
-                .iter()
-                .any(|ty| ty == SIMILARITY_CLUSTER_TYPE)
-        {
-            return Err(Error::NotFound);
-        }
-        item
-    } else {
-        let key = cluster_key.expect("validated above");
-        if !is_v1_schema_installed(library).await? {
-            return Err(Error::NotFound);
-        }
-        let mut found_ids = BTreeSet::new();
-        let page = library
-            .query(
-                ItemQuery {
-                    scope: ItemQueryScope::All,
-                    predicate: ItemFilter {
-                        types: vec![SIMILARITY_CLUSTER_TYPE.into()],
-                        properties: vec![equal(SIM_CLUSTER_KEY, ItemScalar::String(key.into()))],
-                    }
-                    .into(),
-                    order: Vec::new(),
-                },
-                String::new(),
-                8,
-            )
-            .await
-            .map_err(catalog_err)?;
-        for entry in page.entries {
-            if entry.item.alive {
-                found_ids.insert(entry.item.id);
-            }
-        }
-        if found_ids.is_empty() {
-            let ext = ExternalId {
-                namespace: SIMILARITY_CLUSTER_NAMESPACE.into(),
-                value: key.into(),
-            };
-            let ext_page = library
-                .query(
-                    ItemQuery {
-                        scope: ItemQueryScope::All,
-                        predicate: ItemFilter {
-                            types: vec![CATALOG_TYPE.into(), SIMILARITY_CLUSTER_TYPE.into()],
-                            properties: vec![equal(
-                                EXTERNAL_ID_PROPERTY,
-                                ItemScalar::String(ext.key().map_err(catalog_err)?),
-                            )],
-                        }
-                        .into(),
-                        order: Vec::new(),
-                    },
-                    String::new(),
-                    8,
-                )
-                .await
-                .map_err(catalog_err)?;
-            for entry in ext_page.entries {
-                if entry.item.alive {
-                    found_ids.insert(entry.item.id);
-                }
-            }
-        }
-        match found_ids.len() {
-            0 => return Err(Error::NotFound),
-            1 => {
-                let id = found_ids.into_iter().next().expect("checked len == 1");
-                library.get(id).await.map_err(catalog_err)?
-            }
-            _ => return Err(Error::Conflict),
-        }
-    };
-
-    if let Some(expected_key) = cluster_key {
-        let actual_key = item
-            .properties
-            .get(SIM_CLUSTER_KEY)
-            .and_then(Value::as_str)
-            .unwrap_or(&item.summary.title);
-        if actual_key != expected_key {
+    if let Some(key) = cluster_key {
+        let ext = ExternalId {
+            namespace: SIMILARITY_CLUSTER_NAMESPACE.into(),
+            value: key.into(),
+        };
+        let item = lookup_record(library, SIMILARITY_CLUSTER_TYPE, SIM_CLUSTER_KEY, &ext)
+            .await?
+            .ok_or(Error::NotFound)?;
+        if cluster_id.is_some_and(|id| id != item.summary.id) {
             return Err(Error::Conflict);
         }
+        return Ok(item);
+    }
+    let id = cluster_id.ok_or(Error::NotFound)?;
+    let item = library.get(id.to_owned()).await.map_err(|err| {
+        if err.code == connectrpc::ErrorCode::NotFound {
+            Error::NotFound
+        } else {
+            catalog_err(err)
+        }
+    })?;
+    if !item.summary.alive
+        || !item
+            .summary
+            .types
+            .iter()
+            .any(|ty| ty == SIMILARITY_CLUSTER_TYPE)
+    {
+        return Err(Error::NotFound);
     }
     Ok(item)
 }
@@ -656,17 +516,22 @@ async fn live_file_owners(
     ))
 }
 
-async fn load_cluster(
-    library: &Library,
-    cluster_item: &Item,
-) -> Result<LoadedCluster> {
-    let cluster_key = cluster_item
+async fn load_cluster(library: &Library, cluster_item: &Item) -> Result<LoadedCluster> {
+    let num = cluster_item
+        .properties
+        .get(SIM_CLUSTER_NUM)
+        .and_then(Value::as_i64)
+        .filter(|n| *n > 0)
+        .ok_or(Error::Schema)?;
+    let cluster_key = format!("G{num:05}");
+    if cluster_item
         .properties
         .get(SIM_CLUSTER_KEY)
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&cluster_item.summary.title)
-        .to_owned();
+        != Some(cluster_key.as_str())
+    {
+        return Err(Error::Conflict);
+    }
     let tier = cluster_item
         .properties
         .get(SIM_TIER)
@@ -680,10 +545,16 @@ async fn load_cluster(
         .unwrap_or("")
         .to_owned();
 
-    let children =
-        list_live_edges_from(library, &cluster_item.summary.id, SIMILARITY_MEMBER_RELATION).await?;
+    let children = list_live_edges_from(
+        library,
+        &cluster_item.summary.id,
+        SIMILARITY_MEMBER_RELATION,
+    )
+    .await?;
     let mut all_edges = Vec::with_capacity(children.len());
     let mut members = Vec::with_capacity(children.len());
+    let mut ranks = BTreeSet::new();
+    let mut files = BTreeSet::new();
 
     for (summary, edge) in children {
         all_edges.push(edge.clone());
@@ -705,7 +576,11 @@ async fn load_cluster(
             .properties
             .get(SIM_RANK)
             .and_then(Value::as_i64)
-            .unwrap_or(0);
+            .filter(|&rank| rank > 0)
+            .ok_or(Error::Schema)?;
+        if !ranks.insert(rank) || !files.insert(summary.id.clone()) {
+            return Err(Error::Conflict);
+        }
         let clarity_score = edge
             .properties
             .get(SIM_CLARITY_SCORE)
@@ -845,11 +720,7 @@ async fn find_alive_files_by_hash(library: &Library, cas_hash: &str) -> Result<V
         for entry in &page.entries {
             if entry.item.alive
                 && entry.item.kind == ItemContentKind::File
-                && entry
-                    .item
-                    .file
-                    .as_ref()
-                    .is_some_and(|f| f.hash == cas_hash)
+                && entry.item.file.as_ref().is_some_and(|f| f.hash == cas_hash)
             {
                 file_ids.insert(entry.item.id.clone());
             }
@@ -876,10 +747,7 @@ async fn find_alive_files_by_hash(library: &Library, cas_hash: &str) -> Result<V
     Ok(items)
 }
 
-fn choose_non_colliding_variant_key(
-    old_binding: &ItemEdge,
-    occupied: &BTreeSet<String>,
-) -> String {
+fn choose_non_colliding_variant_key(old_binding: &ItemEdge, occupied: &BTreeSet<String>) -> String {
     let base = edge_variant_key(old_binding);
     let base = if base.trim().is_empty() {
         DEFAULT_VARIANT_KEY
@@ -1022,65 +890,27 @@ async fn lookup_canonicalize_receipt_item(
     library: &Library,
     canonicalize_id: &str,
 ) -> Result<Option<Item>> {
-    if !is_v3_schema_installed(library).await? {
-        return Ok(None);
-    }
     let ext = ExternalId {
         namespace: SIMILARITY_CANONICALIZE_NAMESPACE.into(),
         value: canonicalize_id.into(),
     };
-    let page = library
-        .query(
-            ItemQuery {
-                scope: ItemQueryScope::All,
-                predicate: ItemFilter {
-                    types: vec![CATALOG_TYPE.into(), SIMILARITY_CANONICALIZE_TYPE.into()],
-                    properties: vec![equal(
-                        EXTERNAL_ID_PROPERTY,
-                        ItemScalar::String(ext.key().map_err(catalog_err)?),
-                    )],
-                }
-                .into(),
-                order: Vec::new(),
-            },
-            String::new(),
-            4,
-        )
-        .await
-        .map_err(catalog_err)?;
-    if let Some(entry) = page.entries.into_iter().find(|e| e.item.alive) {
-        return Ok(Some(library.get(entry.item.id).await.map_err(catalog_err)?));
-    }
-    let by_prop = library
-        .query(
-            ItemQuery {
-                scope: ItemQueryScope::All,
-                predicate: ItemFilter {
-                    types: vec![SIMILARITY_CANONICALIZE_TYPE.into()],
-                    properties: vec![equal(
-                        SIM_CANONICALIZE_ID,
-                        ItemScalar::String(canonicalize_id.into()),
-                    )],
-                }
-                .into(),
-                order: Vec::new(),
-            },
-            String::new(),
-            4,
-        )
-        .await
-        .map_err(catalog_err)?;
-    if let Some(entry) = by_prop.entries.into_iter().find(|e| e.item.alive) {
-        return Ok(Some(library.get(entry.item.id).await.map_err(catalog_err)?));
-    }
-    Ok(None)
+    lookup_record(
+        library,
+        SIMILARITY_CANONICALIZE_TYPE,
+        SIM_CANONICALIZE_ID,
+        &ext,
+    )
+    .await
 }
 
 async fn list_canonicalize_receipt_items(
     library: &Library,
     undone: Option<bool>,
 ) -> Result<Vec<Item>> {
-    if !is_v3_schema_installed(library).await? {
+    if !similarity_schema_installed(library)
+        .await
+        .map_err(catalog_err)?
+    {
         return Ok(Vec::new());
     }
     let mut properties = Vec::new();
@@ -1241,8 +1071,7 @@ async fn apply_canonicalize_cluster_cleanup(
         .await?;
     } else {
         let updated_member_count = snapshot.updated_member_count.ok_or(Error::Schema)?;
-        let updated_reclaimable_bytes =
-            snapshot.updated_reclaimable_bytes.ok_or(Error::Schema)?;
+        let updated_reclaimable_bytes = snapshot.updated_reclaimable_bytes.ok_or(Error::Schema)?;
         let updated_savings_band = snapshot
             .updated_savings_band
             .as_deref()
@@ -1399,6 +1228,12 @@ impl Management {
             return Err(Error::Invalid("rank must be positive"));
         }
         let library = self.store.library(workspace_id)?;
+        if !similarity_schema_installed(&library)
+            .await
+            .map_err(catalog_err)?
+        {
+            return Err(Error::NotFound);
+        }
         let cluster_item = resolve_cluster_item(&library, cluster_key, cluster_id).await?;
         let loaded = load_cluster(&library, &cluster_item).await?;
 
@@ -1408,7 +1243,11 @@ impl Management {
                 .iter()
                 .find(|m| m.info.rank == target_rank)
                 .ok_or(Error::NotFound)?;
-            Some((member.info.rank, member.info.file_id.clone(), member.info.cas_hash.as_str()))
+            Some((
+                member.info.rank,
+                member.info.file_id.clone(),
+                member.info.cas_hash.as_str(),
+            ))
         } else {
             None
         };
@@ -1480,6 +1319,9 @@ impl Management {
         }
 
         let request_digest = canonicalize_request_digest(params)?;
+        ensure_similarity_schema(library)
+            .await
+            .map_err(catalog_err)?;
 
         // Idempotent replay or crash-recovery resume via durable CRDT canonicalize receipt lookup.
         if let Some(existing_item) =
@@ -1499,8 +1341,6 @@ impl Management {
                 },
             });
         }
-
-        ensure_similarity_schema_v3(library).await?;
 
         let cluster_item = resolve_cluster_item(
             library,
@@ -1681,12 +1521,9 @@ impl Management {
                 }
 
                 if !artifact_outgoing_cache.contains_key(&artifact.summary.id) {
-                    let outgoing = list_live_edges_from(
-                        library,
-                        &artifact.summary.id,
-                        ARTIFACT_FILE_RELATION,
-                    )
-                    .await?;
+                    let outgoing =
+                        list_live_edges_from(library, &artifact.summary.id, ARTIFACT_FILE_RELATION)
+                            .await?;
                     artifact_outgoing_cache.insert(artifact.summary.id.clone(), outgoing);
                 }
                 let outgoing = artifact_outgoing_cache
@@ -1902,7 +1739,10 @@ impl Management {
             losing_cas_hashes: pending_receipt.losing_cas_hashes.clone(),
             planned_repoints: Vec::new(),
             planned_trashes: Vec::new(),
-            added_rep_edge_ids: vec![placeholder_uuid.clone(); pending_receipt.planned_repoints.len()],
+            added_rep_edge_ids: vec![
+                placeholder_uuid.clone();
+                pending_receipt.planned_repoints.len()
+            ],
             trashed_members: pending_receipt
                 .planned_trashes
                 .iter()
@@ -2144,6 +1984,12 @@ impl Management {
         let library = self.store.library(workspace_id)?;
 
         let (receipt_item, mut stored, undone) = if let Some(target_id) = canonicalize_id {
+            if !similarity_schema_installed(&library)
+                .await
+                .map_err(catalog_err)?
+            {
+                return Err(Error::NotFound);
+            }
             let item = lookup_canonicalize_receipt_item(&library, target_id)
                 .await?
                 .ok_or(Error::NotFound)?;
@@ -2314,7 +2160,9 @@ impl Management {
         store::uuid(command_id)?;
 
         let library = self.store.library(workspace_id)?;
-        ensure_similarity_schema_v3(&library).await?;
+        ensure_similarity_schema(&library)
+            .await
+            .map_err(catalog_err)?;
 
         let cluster_item = resolve_cluster_item(&library, cluster_key, cluster_id).await?;
         let loaded = load_cluster(&library, &cluster_item).await?;
@@ -2340,28 +2188,10 @@ impl Management {
             value: ignore_signature.clone(),
         };
 
-        // Check whether an alive ignore marker for this exact signature already exists.
-        let existing_ignore = library
-            .query(
-                ItemQuery {
-                    scope: ItemQueryScope::All,
-                    predicate: ItemFilter {
-                        types: vec![CATALOG_TYPE.into(), SIMILARITY_IGNORE_TYPE.into()],
-                        properties: vec![equal(
-                            EXTERNAL_ID_PROPERTY,
-                            ItemScalar::String(ext.key().map_err(catalog_err)?),
-                        )],
-                    }
-                    .into(),
-                    order: Vec::new(),
-                },
-                String::new(),
-                4,
-            )
-            .await
-            .map_err(catalog_err)?;
-
-        if !existing_ignore.entries.iter().any(|e| e.item.alive) {
+        if lookup_record(&library, SIMILARITY_IGNORE_TYPE, SIM_IGNORE_SIGNATURE, &ext)
+            .await?
+            .is_none()
+        {
             let ignored_at_ms = now_ms()?;
             let mut props = ItemProperties::new();
             props.insert(SIM_TIER.into(), loaded.tier.clone().into());
@@ -2421,6 +2251,12 @@ impl Management {
 
         let library = self.store.library(workspace_id)?;
         let receipts: Vec<StoredCanonicalizeReceipt> = if let Some(id) = canonicalize_id {
+            if !similarity_schema_installed(&library)
+                .await
+                .map_err(catalog_err)?
+            {
+                return Err(Error::NotFound);
+            }
             let item = lookup_canonicalize_receipt_item(&library, id)
                 .await?
                 .ok_or(Error::NotFound)?;
@@ -2553,7 +2389,10 @@ impl Management {
         }
 
         let library = self.store.library(workspace_id)?;
-        if !is_v1_schema_installed(&library).await? {
+        if !similarity_schema_installed(&library)
+            .await
+            .map_err(catalog_err)?
+        {
             return Ok(Reply::PreviewAuto {
                 candidates: Vec::new(),
                 total_clusters: 0,

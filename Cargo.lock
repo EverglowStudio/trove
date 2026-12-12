@@ -4835,6 +4835,7 @@ dependencies = [
  "image",
  "rusqlite",
  "rustfft",
+ "sea-query",
  "serde",
  "serde_json",
  "tempfile",

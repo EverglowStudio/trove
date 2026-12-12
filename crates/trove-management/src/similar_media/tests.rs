@@ -8,26 +8,25 @@ use std::{
     time::Duration,
 };
 use trove_core::library::{
-    ItemContentKind, ItemFilter, ItemFile, ItemMutation, ItemOrderTarget, ItemProperties,
-    ItemPropertyFilter, ItemPropertyOperator, ItemQuery, ItemQueryScope, ItemRef, ItemScalar,
-    Library,
+    ItemContentKind, ItemFile, ItemFilter, ItemMutation, ItemOrderTarget, ItemProperties,
+    ItemQuery, ItemQueryScope, ItemRef, Library,
     catalog::{
         ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, CATALOG_TYPE, CONFIRMED_PROPERTY, ExternalId,
-        FILE_TYPE, SIMILARITY_CANONICALIZE_NAMESPACE,
-        SIMILARITY_CANONICALIZE_TYPE, SIMILARITY_CLUSTER_NAMESPACE, SIMILARITY_CLUSTER_TYPE,
-        SIMILARITY_IGNORE_NAMESPACE, SIMILARITY_IGNORE_TYPE, SIMILARITY_MEMBER_RELATION,
-        SOURCE_PROPERTY, WORK_ARTIFACT_RELATION, WORK_TYPE,
+        FILE_TYPE, Record, SIMILARITY_CANONICALIZE_NAMESPACE, SIMILARITY_CANONICALIZE_TYPE,
+        SIMILARITY_CLUSTER_NAMESPACE, SIMILARITY_CLUSTER_TYPE, SIMILARITY_IGNORE_NAMESPACE,
+        SIMILARITY_IGNORE_TYPE, SIMILARITY_MEMBER_RELATION, SOURCE_PROPERTY,
+        WORK_ARTIFACT_RELATION, WORK_TYPE,
         facts::{
             IS_PREFERRED, MEDIA_CLARITY_FLAGS, MEDIA_CLARITY_GRADE, MEDIA_CLARITY_SCORE,
             MEDIA_EFFECTIVE_RESOLUTION, MEDIA_KIND, MEDIA_MIME, MEDIA_ROLE, PRESENTATION_FACTS,
             SIM_CANONICALIZE_UNDONE, SIM_CLARITY_GRADE, SIM_CLARITY_SCORE, SIM_CLUSTER_KEY,
             SIM_CLUSTER_NUM, SIM_EFFECTIVE_RESOLUTION, SIM_IGNORE_SIGNATURE, SIM_IGNORED_AT_MS,
             SIM_MATCH_NOTE, SIM_MEDIA_KIND, SIM_MEMBER_COUNT, SIM_RANK, SIM_RECLAIMABLE_BYTES,
-            SIM_SAVINGS_BAND, SIM_SIMILARITY_BPS, SIM_SORT_ORDINAL, SIM_TIER, SIM_TIER_CLIP_OVERLAP,
-            SIM_TIER_EXACT, SIM_TIER_HIGH_SIMILAR, TimeField, VARIANT_KEY, sim_ignore_signature,
-            sim_savings_band,
+            SIM_SAVINGS_BAND, SIM_SIMILARITY_BPS, SIM_SORT_ORDINAL, SIM_TIER,
+            SIM_TIER_CLIP_OVERLAP, SIM_TIER_EXACT, SIM_TIER_HIGH_SIMILAR, TimeField, VARIANT_KEY,
+            sim_ignore_signature, sim_savings_band,
         },
-        record_mutation, Record,
+        record_mutation,
     },
 };
 use uuid::Uuid;
@@ -135,7 +134,10 @@ impl Harness {
         Library::local(self.owner.clone(), WORKSPACE)
     }
 
-    async fn call_rpc(&self, command: Command) -> std::result::Result<Reply, connectrpc::ConnectError> {
+    async fn call_rpc(
+        &self,
+        command: Command,
+    ) -> std::result::Result<Reply, connectrpc::ConnectError> {
         let response = self
             .control
             .similar_media(SimilarMediaInput {
@@ -150,7 +152,13 @@ impl Harness {
     async fn import_bytes(&self, name: &str, bytes: &[u8]) -> ItemFile {
         let path = self._root.path().join(format!("{}-{name}", Uuid::now_v7()));
         fs::write(&path, bytes).unwrap();
-        let manifest = self.owner.files().unwrap().import_file(&path).await.unwrap();
+        let manifest = self
+            .owner
+            .files()
+            .unwrap()
+            .import_file(&path)
+            .await
+            .unwrap();
         ItemFile {
             hash: manifest.hash,
             size: manifest.size,
@@ -173,7 +181,10 @@ impl Harness {
         let mut file_props = ItemProperties::new();
         file_props.insert(MEDIA_CLARITY_SCORE.into(), clarity_score.into());
         file_props.insert(MEDIA_CLARITY_GRADE.into(), clarity_grade.into());
-        file_props.insert(MEDIA_EFFECTIVE_RESOLUTION.into(), effective_resolution.into());
+        file_props.insert(
+            MEDIA_EFFECTIVE_RESOLUTION.into(),
+            effective_resolution.into(),
+        );
         file_props.insert(MEDIA_CLARITY_FLAGS.into(), clarity_flags.into());
 
         let mut art_props = ItemProperties::new();
@@ -323,7 +334,10 @@ impl Harness {
             );
             edge_props.insert(SIM_CLARITY_SCORE.into(), m.clarity_score.into());
             edge_props.insert(SIM_CLARITY_GRADE.into(), m.clarity_grade.into());
-            edge_props.insert(SIM_EFFECTIVE_RESOLUTION.into(), m.effective_resolution.into());
+            edge_props.insert(
+                SIM_EFFECTIVE_RESOLUTION.into(),
+                m.effective_resolution.into(),
+            );
             edge_props.insert(SIM_SIMILARITY_BPS.into(), m.similarity_bps.into());
             if let Some(note) = m.match_note {
                 edge_props.insert(SIM_MATCH_NOTE.into(), note.into());
@@ -348,7 +362,10 @@ impl Harness {
         res.created_items["cluster"].clone()
     }
 
-    async fn live_reps_for_artifact(&self, artifact_id: &str) -> Vec<(String, weft_core::items::ItemEdge)> {
+    async fn live_reps_for_artifact(
+        &self,
+        artifact_id: &str,
+    ) -> Vec<(String, weft_core::items::ItemEdge)> {
         let page = self
             .library()
             .query(
@@ -412,7 +429,9 @@ fn mounted_basename_parser_and_strict_serde_contract() {
         Ok(("G123456".to_owned(), 102))
     );
     assert_eq!(
-        parse_mounted_path(Path::new("/Volumes/Trove/similar-media/01-exact/G00001-G00100/G00007 #02 [B 720p Q68] foo.mp4")),
+        parse_mounted_path(Path::new(
+            "/Volumes/Trove/similar-media/01-exact/G00001-G00100/G00007 #02 [B 720p Q68] foo.mp4"
+        )),
         Ok(("G00007".to_owned(), 2))
     );
     for invalid in [
@@ -422,7 +441,10 @@ fn mounted_basename_parser_and_strict_serde_contract() {
         "G00012 #01 missing-bracket.mp4",
         "plain-file.mp4",
     ] {
-        assert!(parse_mounted_basename(invalid).is_err(), "expected failure for {invalid}");
+        assert!(
+            parse_mounted_basename(invalid).is_err(),
+            "expected failure for {invalid}"
+        );
     }
 
     // Command rejects unknown fields.
@@ -449,10 +471,28 @@ async fn invariant_1_multi_work_canonicalize_inspect_replay_and_partial_merge() 
     let f_win = h.import_bytes("win.mp4", &vec![0x11; 2048]).await;
     let f_lose = h.import_bytes("lose.mp4", &vec![0x22; 1536]).await;
     let m_win = h
-        .create_member("Work Win", &f_win, "original", 9200, "S", 1080, 0, Some(1_700_000_000_000))
+        .create_member(
+            "Work Win",
+            &f_win,
+            "original",
+            9200,
+            "S",
+            1080,
+            0,
+            Some(1_700_000_000_000),
+        )
         .await;
     let m_lose = h
-        .create_member("Work Lose", &f_lose, "720p", 7400, "A", 720, 0, Some(1_700_000_123_000))
+        .create_member(
+            "Work Lose",
+            &f_lose,
+            "720p",
+            7400,
+            "A",
+            720,
+            0,
+            Some(1_700_000_123_000),
+        )
         .await;
     let cluster_id = h
         .create_cluster(
@@ -577,7 +617,11 @@ async fn invariant_1_multi_work_canonicalize_inspect_replay_and_partial_merge() 
     assert_eq!(reps.len(), 1);
     assert_eq!(reps[0].0, m_win.file_id);
     assert_eq!(
-        reps[0].1.properties.get(VARIANT_KEY).and_then(Value::as_str),
+        reps[0]
+            .1
+            .properties
+            .get(VARIANT_KEY)
+            .and_then(Value::as_str),
         Some("720p")
     );
     assert_eq!(
@@ -657,9 +701,15 @@ async fn invariant_1_multi_work_canonicalize_inspect_replay_and_partial_merge() 
     let f1 = h.import_bytes("c1.mp4", &vec![0x31; 3000]).await;
     let f2 = h.import_bytes("c2.mp4", &vec![0x32; 2000]).await;
     let f3 = h.import_bytes("c3.mp4", &vec![0x33; 1000]).await;
-    let m1 = h.create_member("Clip 1", &f1, "original", 9000, "S", 1080, 0, None).await;
-    let m2 = h.create_member("Clip 2", &f2, "original", 8000, "A", 720, 0, None).await;
-    let m3 = h.create_member("Clip 3", &f3, "original", 7000, "A", 720, 0, None).await;
+    let m1 = h
+        .create_member("Clip 1", &f1, "original", 9000, "S", 1080, 0, None)
+        .await;
+    let m2 = h
+        .create_member("Clip 2", &f2, "original", 8000, "A", 720, 0, None)
+        .await;
+    let m3 = h
+        .create_member("Clip 3", &f3, "original", 7000, "A", 720, 0, None)
+        .await;
     let c2_id = h
         .create_cluster(
             2,
@@ -722,7 +772,10 @@ async fn invariant_1_multi_work_canonicalize_inspect_replay_and_partial_merge() 
     let updated_cluster = h.library().get(c2_id).await.unwrap();
     assert!(updated_cluster.summary.alive);
     assert_eq!(
-        updated_cluster.properties.get(SIM_MEMBER_COUNT).and_then(Value::as_i64),
+        updated_cluster
+            .properties
+            .get(SIM_MEMBER_COUNT)
+            .and_then(Value::as_i64),
         Some(2)
     );
     assert_eq!(
@@ -883,7 +936,14 @@ async fn invariant_2_shared_cas_canonicalize_and_purge_physically_deletes_losing
     assert_eq!(already_absent_count, 0);
 
     assert!(!h.cas_blob_path(&cas_lose.hash).exists());
-    assert!(h.owner.files().unwrap().open_reader(&cas_lose.hash).await.is_err());
+    assert!(
+        h.owner
+            .files()
+            .unwrap()
+            .open_reader(&cas_lose.hash)
+            .await
+            .is_err()
+    );
     assert!(h.cas_blob_path(&cas_win.hash).exists());
     assert_eq!(
         h.owner
@@ -1034,11 +1094,20 @@ async fn invariant_3_undo_restores_losing_edges_removes_repoints_and_retains_cas
     let page = h
         .library()
         .catalog()
-        .lookup(Some(SIMILARITY_CANONICALIZE_TYPE.into()), ext, String::new(), 4)
+        .lookup(
+            Some(SIMILARITY_CANONICALIZE_TYPE.into()),
+            ext,
+            String::new(),
+            4,
+        )
         .await
         .unwrap();
     assert_eq!(page.entries.len(), 1);
-    let receipt_item = h.library().get(page.entries[0].item.id.clone()).await.unwrap();
+    let receipt_item = h
+        .library()
+        .get(page.entries[0].item.id.clone())
+        .await
+        .unwrap();
     assert_eq!(
         receipt_item
             .properties
@@ -1149,7 +1218,11 @@ async fn invariant_4_ignore_writes_deterministic_marker_and_dissolves_cluster() 
         .await
         .unwrap();
     assert_eq!(found.entries.len(), 1);
-    let ignore_item = h.library().get(found.entries[0].item.id.clone()).await.unwrap();
+    let ignore_item = h
+        .library()
+        .get(found.entries[0].item.id.clone())
+        .await
+        .unwrap();
     assert_eq!(
         ignore_item.properties.get(SIM_TIER).and_then(Value::as_str),
         Some(SIM_TIER_HIGH_SIMILAR)
@@ -1179,8 +1252,12 @@ async fn invariant_5_preview_auto_excludes_upscale_and_sorts_by_reclaimable_desc
     // G00031 (01-exact): eligible, reclaimable = 5000.
     let c31_w = h.import_bytes("31w.mp4", &vec![1; 1000]).await;
     let c31_l = h.import_bytes("31l.mp4", &vec![2; 5000]).await;
-    let m31_w = h.create_member("31W", &c31_w, "original", 9200, "S", 1080, 0, None).await;
-    let m31_l = h.create_member("31L", &c31_l, "original", 7500, "A", 720, 0, None).await;
+    let m31_w = h
+        .create_member("31W", &c31_w, "original", 9200, "S", 1080, 0, None)
+        .await;
+    let m31_l = h
+        .create_member("31L", &c31_l, "original", 7500, "A", 720, 0, None)
+        .await;
     h.create_cluster(
         31,
         SIM_TIER_EXACT,
@@ -1212,9 +1289,15 @@ async fn invariant_5_preview_auto_excludes_upscale_and_sorts_by_reclaimable_desc
     let c32_w = h.import_bytes("32w.mp4", &vec![3; 2000]).await;
     let c32_l1 = h.import_bytes("32l1.mp4", &vec![4; 9000]).await;
     let c32_l2 = h.import_bytes("32l2.mp4", &vec![5; 3000]).await;
-    let m32_w = h.create_member("32W", &c32_w, "original", 9500, "S", 1080, 0, None).await;
-    let m32_l1 = h.create_member("32L1", &c32_l1, "original", 8000, "A", 1080, 0, None).await;
-    let m32_l2 = h.create_member("32L2", &c32_l2, "original", 7000, "A", 720, 0, None).await;
+    let m32_w = h
+        .create_member("32W", &c32_w, "original", 9500, "S", 1080, 0, None)
+        .await;
+    let m32_l1 = h
+        .create_member("32L1", &c32_l1, "original", 8000, "A", 1080, 0, None)
+        .await;
+    let m32_l2 = h
+        .create_member("32L2", &c32_l2, "original", 7000, "A", 720, 0, None)
+        .await;
     h.create_cluster(
         32,
         SIM_TIER_EXACT,
@@ -1266,7 +1349,9 @@ async fn invariant_5_preview_auto_excludes_upscale_and_sorts_by_reclaimable_desc
             None,
         )
         .await;
-    let m33_l = h.create_member("33L", &c33_l, "original", 8000, "A", 1080, 0, None).await;
+    let m33_l = h
+        .create_member("33L", &c33_l, "original", 8000, "A", 1080, 0, None)
+        .await;
     h.create_cluster(
         33,
         SIM_TIER_EXACT,
@@ -1297,8 +1382,12 @@ async fn invariant_5_preview_auto_excludes_upscale_and_sorts_by_reclaimable_desc
     // G00034 (01-exact): EXCLUDED because winner effective_resolution (720) < loser (1080).
     let c34_w = h.import_bytes("34w.mp4", &vec![8; 2000]).await;
     let c34_l = h.import_bytes("34l.mp4", &vec![9; 15000]).await;
-    let m34_w = h.create_member("34W", &c34_w, "original", 9000, "S", 720, 0, None).await;
-    let m34_l = h.create_member("34L", &c34_l, "original", 8500, "S", 1080, 0, None).await;
+    let m34_w = h
+        .create_member("34W", &c34_w, "original", 9000, "S", 720, 0, None)
+        .await;
+    let m34_l = h
+        .create_member("34L", &c34_l, "original", 8500, "S", 1080, 0, None)
+        .await;
     h.create_cluster(
         34,
         SIM_TIER_EXACT,
@@ -1329,8 +1418,12 @@ async fn invariant_5_preview_auto_excludes_upscale_and_sorts_by_reclaimable_desc
     // G00035 (02-high-similar): EXCLUDED because tier != 01-exact.
     let c35_w = h.import_bytes("35w.mp4", &vec![10; 2000]).await;
     let c35_l = h.import_bytes("35l.mp4", &vec![11; 16000]).await;
-    let m35_w = h.create_member("35W", &c35_w, "original", 9200, "S", 1080, 0, None).await;
-    let m35_l = h.create_member("35L", &c35_l, "original", 7000, "A", 720, 0, None).await;
+    let m35_w = h
+        .create_member("35W", &c35_w, "original", 9200, "S", 1080, 0, None)
+        .await;
+    let m35_l = h
+        .create_member("35L", &c35_l, "original", 7000, "A", 720, 0, None)
+        .await;
     h.create_cluster(
         35,
         SIM_TIER_HIGH_SIMILAR,
@@ -1360,8 +1453,12 @@ async fn invariant_5_preview_auto_excludes_upscale_and_sorts_by_reclaimable_desc
 
     // G00036 (01-exact): EXCLUDED because both files share the same CAS hash (< 2 distinct CAS).
     let c36 = h.import_bytes("36.mp4", &vec![12; 8000]).await;
-    let m36_1 = h.create_member("36A", &c36, "original", 9000, "S", 1080, 0, None).await;
-    let m36_2 = h.create_member("36B", &c36, "original", 9000, "S", 1080, 0, None).await;
+    let m36_1 = h
+        .create_member("36A", &c36, "original", 9000, "S", 1080, 0, None)
+        .await;
+    let m36_2 = h
+        .create_member("36B", &c36, "original", 9000, "S", 1080, 0, None)
+        .await;
     h.create_cluster(
         36,
         SIM_TIER_EXACT,
@@ -1517,7 +1614,10 @@ async fn remote_scoped_rpc_enforces_authorizer_and_workspace_scope() {
 
     // Missing auth header fails closed with PermissionDenied.
     let unauth = unauth_client.similar_media(payload.clone()).await;
-    assert_eq!(unauth.unwrap_err().code, connectrpc::ErrorCode::PermissionDenied);
+    assert_eq!(
+        unauth.unwrap_err().code,
+        connectrpc::ErrorCode::PermissionDenied
+    );
 
     // Authorized header with matching workspace succeeds!
     let ok = auth_client.similar_media(payload).await;
@@ -1533,7 +1633,10 @@ async fn remote_scoped_rpc_enforces_authorizer_and_workspace_scope() {
         ..Default::default()
     };
     let denied = auth_client.similar_media(wrong_ws).await;
-    assert_eq!(denied.unwrap_err().code, connectrpc::ErrorCode::PermissionDenied);
+    assert_eq!(
+        denied.unwrap_err().code,
+        connectrpc::ErrorCode::PermissionDenied
+    );
 
     stop.cancel();
     server.await.unwrap();
@@ -1542,236 +1645,61 @@ async fn remote_scoped_rpc_enforces_authorizer_and_workspace_scope() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn schema_v3_is_installed_idempotently_on_pre_v3_workspace() {
+async fn incomplete_similarity_schema_blocks_reads_and_writes_without_upgrade() {
     let h = Harness::open().await;
-    // Open a separate workspace where ONLY base v4 + media_similarity v1 + v2 are installed (NO v3!).
-    let pre_v3_ws = "pre-v3-workspace";
-    let lib = Library::local(h.owner.clone(), pre_v3_ws);
-    for (id, set) in [
-        ("weft:directories:v1", weft_core::items::schema::SchemaSet::directories()),
-        ("trove:catalog:schema:v4", trove_core::library::catalog::schema()),
-        (
-            trove_core::library::catalog::MEDIA_SIMILARITY_SCHEMA_ID,
-            trove_core::library::catalog::media_similarity(),
-        ),
-        (
-            trove_core::library::catalog::MEDIA_SIMILARITY_SCHEMA_V2_ID,
-            trove_core::library::catalog::media_similarity_v2(),
-        ),
+    let workspace_id = "incomplete-similarity";
+    let library = Library::local(h.owner.clone(), workspace_id);
+    for set in [
+        trove_core::library::catalog::media_similarity(),
+        trove_core::library::catalog::media_similarity_v2(),
     ] {
-        lib.apply(id.into(), None, set.mutations().unwrap())
+        let command = set.command(library.space()).unwrap();
+        library
+            .apply(command.command_id, None, command.mutations)
             .await
             .unwrap();
     }
-
-    // Create 2 represented files (Work -> Artifact -> File) + cluster in pre-v3 workspace.
-    let f1 = h.import_bytes("p1.mp4", &vec![0x91; 1200]).await;
-    let f2 = h.import_bytes("p2.mp4", &vec![0x92; 1100]).await;
-    let res = lib
-        .apply(
-            Uuid::now_v7().to_string(),
-            None,
-            vec![
-                ItemMutation::Create {
-                    temp_id: "w1".into(),
-                    kind: ItemContentKind::Metadata,
-                    types: vec![CATALOG_TYPE.into(), WORK_TYPE.into()],
-                    title: "Pre V3 Work 1".into(),
-                    properties: Default::default(),
-                    file: None,
-                },
-                ItemMutation::Create {
-                    temp_id: "a1".into(),
-                    kind: ItemContentKind::Metadata,
-                    types: vec![CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
-                    title: "Pre V3 Artifact 1".into(),
-                    properties: [(MEDIA_ROLE.into(), "primary".into())].into(),
-                    file: None,
-                },
-                ItemMutation::Create {
-                    temp_id: "f1".into(),
-                    kind: ItemContentKind::File,
-                    types: vec![CATALOG_TYPE.into(), FILE_TYPE.into()],
-                    title: "p1.mp4".into(),
-                    properties: Default::default(),
-                    file: Some(f1.clone()),
-                },
-                ItemMutation::Link {
-                    temp_id: "wa1".into(),
-                    parent: ItemRef::Temp("w1".into()),
-                    child: ItemRef::Temp("a1".into()),
-                    relation: WORK_ARTIFACT_RELATION.into(),
-                    types: Vec::new(),
-                    name: String::new(),
-                    properties: [
-                        (SOURCE_PROPERTY.into(), "test-fixture".into()),
-                        (CONFIRMED_PROPERTY.into(), true.into()),
-                    ]
-                    .into(),
-                    order: ItemOrderTarget::End,
-                },
-                ItemMutation::Link {
-                    temp_id: "af1".into(),
-                    parent: ItemRef::Temp("a1".into()),
-                    child: ItemRef::Temp("f1".into()),
-                    relation: ARTIFACT_FILE_RELATION.into(),
-                    types: Vec::new(),
-                    name: "p1.mp4".into(),
-                    properties: [
-                        (SOURCE_PROPERTY.into(), "test-fixture".into()),
-                        (CONFIRMED_PROPERTY.into(), true.into()),
-                        (MEDIA_ROLE.into(), "primary".into()),
-                        (VARIANT_KEY.into(), "original".into()),
-                    ]
-                    .into(),
-                    order: ItemOrderTarget::End,
-                },
-                ItemMutation::Create {
-                    temp_id: "w2".into(),
-                    kind: ItemContentKind::Metadata,
-                    types: vec![CATALOG_TYPE.into(), WORK_TYPE.into()],
-                    title: "Pre V3 Work 2".into(),
-                    properties: Default::default(),
-                    file: None,
-                },
-                ItemMutation::Create {
-                    temp_id: "a2".into(),
-                    kind: ItemContentKind::Metadata,
-                    types: vec![CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
-                    title: "Pre V3 Artifact 2".into(),
-                    properties: [(MEDIA_ROLE.into(), "primary".into())].into(),
-                    file: None,
-                },
-                ItemMutation::Create {
-                    temp_id: "f2".into(),
-                    kind: ItemContentKind::File,
-                    types: vec![CATALOG_TYPE.into(), FILE_TYPE.into()],
-                    title: "p2.mp4".into(),
-                    properties: Default::default(),
-                    file: Some(f2.clone()),
-                },
-                ItemMutation::Link {
-                    temp_id: "wa2".into(),
-                    parent: ItemRef::Temp("w2".into()),
-                    child: ItemRef::Temp("a2".into()),
-                    relation: WORK_ARTIFACT_RELATION.into(),
-                    types: Vec::new(),
-                    name: String::new(),
-                    properties: [
-                        (SOURCE_PROPERTY.into(), "test-fixture".into()),
-                        (CONFIRMED_PROPERTY.into(), true.into()),
-                    ]
-                    .into(),
-                    order: ItemOrderTarget::End,
-                },
-                ItemMutation::Link {
-                    temp_id: "af2".into(),
-                    parent: ItemRef::Temp("a2".into()),
-                    child: ItemRef::Temp("f2".into()),
-                    relation: ARTIFACT_FILE_RELATION.into(),
-                    types: Vec::new(),
-                    name: "p2.mp4".into(),
-                    properties: [
-                        (SOURCE_PROPERTY.into(), "test-fixture".into()),
-                        (CONFIRMED_PROPERTY.into(), true.into()),
-                        (MEDIA_ROLE.into(), "primary".into()),
-                        (VARIANT_KEY.into(), "original".into()),
-                    ]
-                    .into(),
-                    order: ItemOrderTarget::End,
-                },
-                record_mutation(
-                    "c".into(),
-                    Record {
-                        type_id: SIMILARITY_CLUSTER_TYPE.into(),
-                        title: "G00099".into(),
-                        external_id: Some(ExternalId {
-                            namespace: SIMILARITY_CLUSTER_NAMESPACE.into(),
-                            value: "G00099".into(),
-                        }),
-                        properties: [
-                            (SIM_TIER.into(), SIM_TIER_EXACT.into()),
-                            (SIM_MEDIA_KIND.into(), "video".into()),
-                            (SIM_CLUSTER_KEY.into(), "G00099".into()),
-                            (SIM_CLUSTER_NUM.into(), 99.into()),
-                            (SIM_MEMBER_COUNT.into(), 2.into()),
-                        ]
-                        .into(),
-                    },
-                )
-                .unwrap(),
-                ItemMutation::Link {
-                    temp_id: "e1".into(),
-                    parent: ItemRef::Temp("c".into()),
-                    child: ItemRef::Temp("f1".into()),
-                    relation: SIMILARITY_MEMBER_RELATION.into(),
-                    types: Vec::new(),
-                    name: String::new(),
-                    properties: [(SIM_RANK.into(), 1.into())].into(),
-                    order: ItemOrderTarget::End,
-                },
-                ItemMutation::Link {
-                    temp_id: "e2".into(),
-                    parent: ItemRef::Temp("c".into()),
-                    child: ItemRef::Temp("f2".into()),
-                    relation: SIMILARITY_MEMBER_RELATION.into(),
-                    types: Vec::new(),
-                    name: String::new(),
-                    properties: [(SIM_RANK.into(), 2.into())].into(),
-                    order: ItemOrderTarget::End,
-                },
-            ],
-        )
-        .await
-        .unwrap();
-    let _ = res;
-
-    // Ignore automatically installs SchemaSet v3 idempotently and succeeds!
-    let Reply::Ignore {
-        ignore_signature,
-        cluster_dissolved,
-        ..
-    } = h
-        .call_rpc(Command::Ignore {
-            workspace_id: pre_v3_ws.into(),
+    let before = library.state().await.unwrap().applied_version;
+    for command in [
+        Command::PreviewAuto {
+            workspace_id: workspace_id.into(),
+            limit: None,
+        },
+        Command::Ignore {
+            workspace_id: workspace_id.into(),
             command_id: Uuid::now_v7().to_string(),
             cluster_key: Some("G00099".into()),
             cluster_id: None,
+        },
+    ] {
+        assert_eq!(
+            h.call_rpc(command).await.unwrap_err().code,
+            connectrpc::ErrorCode::FailedPrecondition
+        );
+        assert_eq!(library.state().await.unwrap().applied_version, before);
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_cluster_keys_are_ambiguous() {
+    let h = Harness::open().await;
+    h.create_cluster(99, SIM_TIER_EXACT, "video", &[]).await;
+    h.create_cluster(99, SIM_TIER_EXACT, "video", &[]).await;
+    let before = h.library().state().await.unwrap().applied_version;
+    assert_eq!(
+        h.call_rpc(Command::Inspect {
+            workspace_id: WORKSPACE.into(),
+            cluster_key: Some("G00099".into()),
+            cluster_id: None,
+            rank: None
         })
         .await
-        .unwrap()
-    else {
-        panic!("expected Ignore reply");
-    };
-    assert_eq!(
-        ignore_signature,
-        sim_ignore_signature(SIM_TIER_EXACT, [&f1.hash, &f2.hash])
+        .unwrap_err()
+        .code,
+        connectrpc::ErrorCode::Aborted
     );
-    assert!(cluster_dissolved);
-
-    // Querying v3 type confirms it was durably created.
-    let ignores = lib
-        .query(
-            ItemQuery {
-                scope: ItemQueryScope::All,
-                predicate: ItemFilter {
-                    types: vec![SIMILARITY_IGNORE_TYPE.into()],
-                    properties: vec![ItemPropertyFilter {
-                        path: vec![SIM_IGNORE_SIGNATURE.into()],
-                        operator: ItemPropertyOperator::Eq,
-                        value: ItemScalar::String(ignore_signature),
-                    }],
-                }
-                .into(),
-                order: Vec::new(),
-            },
-            String::new(),
-            4,
-        )
-        .await
-        .unwrap();
-    assert_eq!(ignores.entries.len(), 1);
-
+    assert_eq!(h.library().state().await.unwrap().applied_version, before);
     h.close().await;
 }
 
@@ -1787,7 +1715,16 @@ async fn regression_p0_rejects_soft_deleted_keep_file_and_filters_ignore_signatu
     let f2 = h.import_bytes("live-a.mp4", &vec![0xA2; 2000]).await;
     let f3 = h.import_bytes("live-b.mp4", &vec![0xA3; 1500]).await;
     let m1 = h
-        .create_member("Soft Deleted Winner", &f1, "original", 9500, "S", 1080, 0, None)
+        .create_member(
+            "Soft Deleted Winner",
+            &f1,
+            "original",
+            9500,
+            "S",
+            1080,
+            0,
+            None,
+        )
         .await;
     let m2 = h
         .create_member("Live A", &f2, "original", 8500, "A", 1080, 0, None)
@@ -1877,7 +1814,14 @@ async fn regression_p0_rejects_soft_deleted_keep_file_and_filters_ignore_signatu
         .unwrap();
 
     // Confirm file item is still alive in CRDT, yet has zero live work/artifact owners.
-    assert!(h.library().get(m1.file_id.clone()).await.unwrap().summary.alive);
+    assert!(
+        h.library()
+            .get(m1.file_id.clone())
+            .await
+            .unwrap()
+            .summary
+            .alive
+    );
     let Reply::Inspect { members, .. } = h
         .call_rpc(Command::Inspect {
             workspace_id: WORKSPACE.into(),
@@ -1925,8 +1869,14 @@ async fn regression_p0_rejects_soft_deleted_keep_file_and_filters_ignore_signatu
     assert_eq!(by_file_id.unwrap_err().code, connectrpc::ErrorCode::Aborted);
 
     // Zero mutations happened to m2/m3.
-    assert_eq!(h.live_reps_for_artifact(&m2.artifact_id).await[0].0, m2.file_id);
-    assert_eq!(h.live_reps_for_artifact(&m3.artifact_id).await[0].0, m3.file_id);
+    assert_eq!(
+        h.live_reps_for_artifact(&m2.artifact_id).await[0].0,
+        m2.file_id
+    );
+    assert_eq!(
+        h.live_reps_for_artifact(&m3.artifact_id).await[0].0,
+        m3.file_id
+    );
 
     // Ignore MUST exclude soft-deleted m1 (`work_count == 0`) from `sim_ignore_signature`.
     let expected_live_sig = sim_ignore_signature(SIM_TIER_EXACT, [&f2.hash, &f3.hash]);
@@ -1954,8 +1904,12 @@ async fn regression_p0_rejects_soft_deleted_keep_file_and_filters_ignore_signatu
     // Cluster whose members are ALL soft-deleted fails closed on Ignore with Conflict (Aborted).
     let g1 = h.import_bytes("gone1.mp4", &vec![0xB1; 1000]).await;
     let g2 = h.import_bytes("gone2.mp4", &vec![0xB2; 1100]).await;
-    let mg1 = h.create_member("Gone 1", &g1, "original", 8000, "A", 720, 0, None).await;
-    let mg2 = h.create_member("Gone 2", &g2, "original", 7000, "B", 720, 0, None).await;
+    let mg1 = h
+        .create_member("Gone 1", &g1, "original", 8000, "A", 720, 0, None)
+        .await;
+    let mg2 = h
+        .create_member("Gone 2", &g2, "original", 7000, "B", 720, 0, None)
+        .await;
     h.create_cluster(
         52,
         SIM_TIER_EXACT,
@@ -2025,7 +1979,10 @@ async fn regression_p0_rejects_soft_deleted_keep_file_and_filters_ignore_signatu
             cluster_id: None,
         })
         .await;
-    assert_eq!(empty_ignore.unwrap_err().code, connectrpc::ErrorCode::Aborted);
+    assert_eq!(
+        empty_ignore.unwrap_err().code,
+        connectrpc::ErrorCode::Aborted
+    );
 
     h.close().await;
 }
@@ -2249,8 +2206,14 @@ async fn regression_p1_canonicalize_crash_resume_and_full_undo() {
     };
     assert_eq!(restored_members, 2);
     assert_eq!(removed_repoints, 2);
-    assert_eq!(h.live_reps_for_artifact(&m_l1.artifact_id).await[0].0, m_l1.file_id);
-    assert_eq!(h.live_reps_for_artifact(&m_l2.artifact_id).await[0].0, m_l2.file_id);
+    assert_eq!(
+        h.live_reps_for_artifact(&m_l1.artifact_id).await[0].0,
+        m_l1.file_id
+    );
+    assert_eq!(
+        h.live_reps_for_artifact(&m_l2.artifact_id).await[0].0,
+        m_l2.file_id
+    );
     let Reply::Inspect { members, .. } = h
         .call_rpc(Command::Inspect {
             workspace_id: WORKSPACE.into(),
@@ -2345,7 +2308,10 @@ async fn regression_p1_canonicalize_crash_resume_and_full_undo() {
         )
         .await
         .unwrap();
-    assert_eq!(h.live_reps_for_artifact(&mb_lose.artifact_id).await.len(), 2);
+    assert_eq!(
+        h.live_reps_for_artifact(&mb_lose.artifact_id).await.len(),
+        2
+    );
 
     // Third crash right after cluster dissolve (before Step 6 completes receipt).
     h.management
@@ -2403,7 +2369,10 @@ async fn regression_p1_canonicalize_crash_resume_and_full_undo() {
     else {
         panic!("expected Canonicalize reply");
     };
-    assert_eq!((repointed_artifacts, trashed_count, cluster_dissolved), (1, 1, true));
+    assert_eq!(
+        (repointed_artifacts, trashed_count, cluster_dissolved),
+        (1, 1, true)
+    );
 
     // Undo rolls back 100% cleanly and restores cluster G00062!
     h.call_rpc(Command::Undo {
@@ -2438,8 +2407,12 @@ async fn regression_p1_undo_immediately_restores_dissolved_and_partial_clusters(
     // 1. Dissolved cluster (01-exact, 2 members).
     let d1 = h.import_bytes("d1.mp4", &vec![0xE1; 3500]).await;
     let d2 = h.import_bytes("d2.mp4", &vec![0xE2; 2100]).await;
-    let md1 = h.create_member("Dissolve 1", &d1, "original", 9400, "S", 1080, 0, None).await;
-    let md2 = h.create_member("Dissolve 2", &d2, "original", 7600, "A", 720, 0, None).await;
+    let md1 = h
+        .create_member("Dissolve 1", &d1, "original", 9400, "S", 1080, 0, None)
+        .await;
+    let md2 = h
+        .create_member("Dissolve 2", &d2, "original", 7600, "A", 720, 0, None)
+        .await;
     let dissolved_cid = h
         .create_cluster(
             71,
@@ -2541,9 +2514,15 @@ async fn regression_p1_undo_immediately_restores_dissolved_and_partial_clusters(
     let p1 = h.import_bytes("p1.mp4", &vec![0xF1; 4000]).await;
     let p2 = h.import_bytes("p2.mp4", &vec![0xF2; 2000]).await;
     let p3 = h.import_bytes("p3.mp4", &vec![0xF3; 1000]).await;
-    let mp1 = h.create_member("Partial 1", &p1, "original", 9200, "S", 1080, 0, None).await;
-    let mp2 = h.create_member("Partial 2", &p2, "original", 8200, "A", 720, 0, None).await;
-    let mp3 = h.create_member("Partial 3", &p3, "original", 7200, "B", 720, 0, None).await;
+    let mp1 = h
+        .create_member("Partial 1", &p1, "original", 9200, "S", 1080, 0, None)
+        .await;
+    let mp2 = h
+        .create_member("Partial 2", &p2, "original", 8200, "A", 720, 0, None)
+        .await;
+    let mp3 = h
+        .create_member("Partial 3", &p3, "original", 7200, "B", 720, 0, None)
+        .await;
     let partial_cid = h
         .create_cluster(
             72,
@@ -2678,7 +2657,10 @@ async fn regression_p1_undo_immediately_restores_dissolved_and_partial_clusters(
     assert_eq!(member_count, 3);
     assert_eq!(distinct_cas_count, 3);
     assert_eq!(reclaimable_bytes, 3000);
-    assert_eq!(members.iter().map(|m| m.rank).collect::<Vec<_>>(), vec![1, 2, 3]);
+    assert_eq!(
+        members.iter().map(|m| m.rank).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
     assert_eq!(members[1].file_id, mp2.file_id);
     assert_eq!(members[1].match_note.as_deref(), Some("CLIP 45s"));
     assert_eq!(members[1].work_count, 1);

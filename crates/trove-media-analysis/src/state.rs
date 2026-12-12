@@ -2,21 +2,28 @@
 //! tracking discovered files, per-CAS analysis results with retryable backoff,
 //! reconciliation revisions, and stable monotonic similarity clusters.
 
+mod schema;
+
 use crate::{
     cluster::{ClusterInputItem, ComputedCluster, compute_cluster_signature},
     contract::{
         ANALYSIS_VERSION, EMPTY_BLAKE3_HASH, MediaKind, SimilarityTier, clarity_grade,
-        format_cluster_key, is_empty_media_file, sim_ignore_signature, sort_ordinal,
+        format_cluster_key, is_empty_media_file, sort_ordinal,
     },
     extract::{AnalyzedMedia, decode_vpdq_blob},
     index::{IndexedMedia, PairMatch},
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use sea_query::{
+    Asterisk, Expr, ExprTrait, Func, InsertStatement, OnConflict, Order, Query, SelectStatement,
+    SqliteQueryBuilder as Sqlite,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+use trove_core::library::catalog::facts::sim_ignore_signature;
 
 /// Maximum transient extraction retries before transitioning to `permanent_error`.
 pub const MAX_EXTRACTION_RETRIES: i64 = 5;
@@ -46,9 +53,10 @@ pub fn current_epoch_ms() -> i64 {
 /// Compute exponential backoff delay in milliseconds for 1-based `retry_count`.
 pub fn retry_backoff_ms(retry_count: i64) -> i64 {
     let exp = (retry_count.saturating_sub(1)).clamp(0, 6) as u32;
-    BASE_RETRY_BACKOFF_MS
-        .saturating_mul(1i64 << exp)
-        .min(MAX_RETRY_BACKOFF_MS)
+    std::cmp::min(
+        BASE_RETRY_BACKOFF_MS.saturating_mul(1i64 << exp),
+        MAX_RETRY_BACKOFF_MS,
+    )
 }
 
 /// One discovered `trove:file` record synced from Weft `platform.sock`.
@@ -163,6 +171,56 @@ pub struct StateDb {
     _lock_file: Option<ExclusiveLockFile>,
 }
 
+// The only custom expression is a positional parameter for rusqlite. Prepare
+// once per batch and bind borrowed strings and fingerprints without copying.
+fn param() -> Expr {
+    Expr::cust("?")
+}
+fn col(name: &'static str) -> Expr {
+    Expr::col(name)
+}
+fn file(name: &'static str) -> Expr {
+    Expr::col(("discovered_files", name))
+}
+fn analysis(name: &'static str) -> Expr {
+    Expr::col(("cas_analysis", name))
+}
+
+fn insert(table: &'static str, columns: &[&'static str]) -> InsertStatement {
+    let mut statement = Query::insert();
+    statement
+        .into_table(table)
+        .columns(columns.iter().copied())
+        .values_panic(columns.iter().map(|_| param()));
+    statement
+}
+
+fn live_files(media_kind: Option<MediaKind>) -> SelectStatement {
+    let mut query = Query::select();
+    query
+        .from("discovered_files")
+        .and_where(file("alive").eq(1))
+        .and_where(file("file_size").gt(0))
+        .and_where(Func::lower(file("cas_hash")).ne(EMPTY_BLAKE3_HASH));
+    if let Some(kind) = media_kind {
+        query.and_where(file("media_kind").eq(kind.as_str()));
+    }
+    query
+}
+
+const MEMBER_COLUMNS: [&str; 10] = [
+    "cluster_num",
+    "file_item_id",
+    "rank",
+    "sort_ordinal",
+    "clarity_score",
+    "clarity_grade",
+    "eff_res",
+    "similarity_bps",
+    "overlap_ms",
+    "match_note",
+];
+
 impl StateDb {
     /// Open or create `media_analysis.sqlite` exclusively (`<path>.lock` +
     /// `PRAGMA locking_mode = EXCLUSIVE` + WAL mode) and apply DDL.
@@ -197,148 +255,14 @@ impl StateDb {
     }
 
     fn init_connection(
-        conn: Connection,
+        mut conn: Connection,
         lock_file: Option<ExclusiveLockFile>,
     ) -> Result<Self, StateError> {
+        schema::initialize(&mut conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
-
-        conn.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS discovered_files (
-                file_item_id TEXT PRIMARY KEY,
-                cas_hash TEXT NOT NULL,
-                file_size INTEGER NOT NULL,
-                media_kind TEXT NOT NULL,
-                title TEXT NOT NULL,
-                synced_analysis_version INTEGER NOT NULL DEFAULT 0,
-                synced_hash TEXT,
-                synced_digest TEXT,
-                sync_revision INTEGER NOT NULL DEFAULT 1,
-                alive INTEGER NOT NULL DEFAULT 1
-            );
-            CREATE INDEX IF NOT EXISTS idx_discovered_cas
-                ON discovered_files (cas_hash);
-            CREATE INDEX IF NOT EXISTS idx_discovered_alive_kind
-                ON discovered_files (alive, media_kind);
-
-            CREATE TABLE IF NOT EXISTS cas_analysis (
-                cas_hash TEXT PRIMARY KEY,
-                analysis_version INTEGER NOT NULL,
-                media_kind TEXT NOT NULL,
-                status TEXT NOT NULL,
-                duration_ms INTEGER NOT NULL DEFAULT 0,
-                width INTEGER NOT NULL DEFAULT 0,
-                height INTEGER NOT NULL DEFAULT 0,
-                eff_height INTEGER NOT NULL DEFAULT 0,
-                codec TEXT NOT NULL DEFAULT 'unknown',
-                bitrate_bps INTEGER NOT NULL DEFAULT 0,
-                fps_milli INTEGER NOT NULL DEFAULT 0,
-                clarity_score INTEGER NOT NULL DEFAULT 0,
-                clarity_grade TEXT NOT NULL DEFAULT 'D',
-                clarity_flags INTEGER NOT NULL DEFAULT 0,
-                pdq_hex TEXT NOT NULL DEFAULT '',
-                fp_digest TEXT NOT NULL DEFAULT '',
-                vpdq_blob BLOB,
-                vpdq_summary_json TEXT NOT NULL DEFAULT '{}',
-                analysis_digest TEXT NOT NULL DEFAULT '',
-                retry_count INTEGER NOT NULL DEFAULT 0,
-                next_retry_at_ms INTEGER NOT NULL DEFAULT 0,
-                error TEXT
-            );
-
-            CREATE TABLE IF NOT EXISTS clusters (
-                cluster_num INTEGER PRIMARY KEY AUTOINCREMENT,
-                cluster_key TEXT NOT NULL UNIQUE,
-                tier TEXT NOT NULL,
-                media_kind TEXT NOT NULL,
-                signature TEXT NOT NULL,
-                reclaimable_bytes INTEGER NOT NULL DEFAULT 0,
-                savings_band TEXT NOT NULL DEFAULT '05-under-50MB',
-                dirty INTEGER NOT NULL DEFAULT 1,
-                synced_digest TEXT,
-                dirty_digest TEXT,
-                sync_revision INTEGER NOT NULL DEFAULT 1,
-                active INTEGER NOT NULL DEFAULT 1,
-                crdt_item_id TEXT
-            );
-            CREATE INDEX IF NOT EXISTS idx_clusters_dirty
-                ON clusters (dirty);
-            CREATE INDEX IF NOT EXISTS idx_clusters_active
-                ON clusters (active, tier, media_kind);
-
-            CREATE TABLE IF NOT EXISTS cluster_members (
-                cluster_num INTEGER NOT NULL,
-                file_item_id TEXT NOT NULL,
-                rank INTEGER NOT NULL,
-                sort_ordinal INTEGER NOT NULL,
-                clarity_score INTEGER NOT NULL,
-                clarity_grade TEXT NOT NULL,
-                eff_res INTEGER NOT NULL,
-                similarity_bps INTEGER NOT NULL,
-                overlap_ms INTEGER,
-                match_note TEXT,
-                PRIMARY KEY (cluster_num, file_item_id),
-                FOREIGN KEY (cluster_num) REFERENCES clusters(cluster_num) ON DELETE CASCADE
-            );
-            CREATE INDEX IF NOT EXISTS idx_cluster_members_ordinal
-                ON cluster_members (sort_ordinal);
-
-            CREATE TABLE IF NOT EXISTS pair_matches (
-                media_kind TEXT NOT NULL,
-                cas_a TEXT NOT NULL,
-                cas_b TEXT NOT NULL,
-                tier TEXT NOT NULL,
-                similarity_bps INTEGER NOT NULL,
-                overlap_ms INTEGER,
-                match_note TEXT,
-                a_is_longer_hub INTEGER NOT NULL,
-                flipped INTEGER NOT NULL,
-                mean_hamming_x10 INTEGER NOT NULL,
-                PRIMARY KEY (media_kind, cas_a, cas_b)
-            );
-            CREATE INDEX IF NOT EXISTS idx_pair_matches_cas_a
-                ON pair_matches (media_kind, cas_a);
-            CREATE INDEX IF NOT EXISTS idx_pair_matches_cas_b
-                ON pair_matches (media_kind, cas_b);
-
-            CREATE TABLE IF NOT EXISTS pair_cache_cas (
-                media_kind TEXT NOT NULL,
-                cas_hash TEXT NOT NULL,
-                analysis_digest TEXT NOT NULL,
-                PRIMARY KEY (media_kind, cas_hash)
-            );
-            "#,
-        )?;
-
-        // Additive migration for pre-v3 `media_analysis.sqlite` databases.
-        let mut cluster_cols = HashSet::new();
-        {
-            let mut stmt = conn.prepare("PRAGMA table_info(clusters)")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
-            for col in rows {
-                cluster_cols.insert(col?);
-            }
-        }
-        if !cluster_cols.contains("reclaimable_bytes") {
-            conn.execute(
-                "ALTER TABLE clusters ADD COLUMN reclaimable_bytes INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-        }
-        if !cluster_cols.contains("savings_band") {
-            conn.execute(
-                "ALTER TABLE clusters ADD COLUMN savings_band TEXT NOT NULL DEFAULT '05-under-50MB'",
-                [],
-            )?;
-        }
 
         Ok(Self {
             conn,
@@ -348,9 +272,14 @@ impl StateDb {
 
     /// Return whether any cluster rows have ever been recorded in this state DB.
     pub fn has_any_clusters(&self) -> Result<bool, StateError> {
-        let count: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM clusters", [], |r| r.get(0))?;
+        let count: i64 = self.conn.query_row(
+            &Query::select()
+                .expr(Expr::col(Asterisk).count())
+                .from("clusters")
+                .to_string(Sqlite),
+            [],
+            |r| r.get(0),
+        )?;
         Ok(count > 0)
     }
 
@@ -366,10 +295,28 @@ impl StateDb {
         }
         let tx = self.conn.transaction()?;
         let mut inserted = 0usize;
-        let mut max_num = 0i64;
-
+        let mut cluster = tx.prepare(
+            &insert(
+                "clusters",
+                &[
+                    "cluster_num",
+                    "cluster_key",
+                    "tier",
+                    "media_kind",
+                    "signature",
+                    "reclaimable_bytes",
+                    "savings_band",
+                    "dirty",
+                    "synced_digest",
+                    "dirty_digest",
+                    "crdt_item_id",
+                ],
+            )
+            .on_conflict(OnConflict::column("cluster_num").do_nothing().to_owned())
+            .to_string(Sqlite),
+        )?;
+        let mut ins = tx.prepare(&insert("cluster_members", &MEMBER_COLUMNS).to_string(Sqlite))?;
         for h in hydrated {
-            max_num = max_num.max(h.cluster_num);
             let signature = compute_cluster_signature(
                 h.tier,
                 h.media_kind,
@@ -383,37 +330,21 @@ impl StateDb {
                 &h.savings_band,
                 &h.members,
             );
-            let changed = tx.execute(
-                r#"
-                INSERT OR IGNORE INTO clusters (
-                    cluster_num, cluster_key, tier, media_kind, signature,
-                    reclaimable_bytes, savings_band,
-                    dirty, synced_digest, dirty_digest, sync_revision, active, crdt_item_id
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?8, 1, 1, ?9)
-                "#,
-                params![
-                    h.cluster_num,
-                    h.cluster_key,
-                    h.tier.as_str(),
-                    h.media_kind.as_str(),
-                    signature,
-                    h.reclaimable_bytes.min(i64::MAX as u64) as i64,
-                    h.savings_band,
-                    digest,
-                    h.crdt_item_id,
-                ],
-            )?;
+            let changed = cluster.execute(params![
+                h.cluster_num,
+                h.cluster_key,
+                h.tier.as_str(),
+                h.media_kind.as_str(),
+                signature,
+                std::cmp::min(h.reclaimable_bytes, i64::MAX as u64) as i64,
+                h.savings_band,
+                0,
+                digest,
+                digest,
+                h.crdt_item_id,
+            ])?;
             if changed > 0 {
                 inserted += 1;
-                let mut ins = tx.prepare(
-                    r#"
-                    INSERT OR REPLACE INTO cluster_members (
-                        cluster_num, file_item_id, rank, sort_ordinal,
-                        clarity_score, clarity_grade, eff_res,
-                        similarity_bps, overlap_ms, match_note
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                    "#,
-                )?;
                 for m in &h.members {
                     ins.execute(params![
                         h.cluster_num,
@@ -431,31 +362,9 @@ impl StateDb {
             }
         }
 
-        if max_num > 0 {
-            let existing_seq: Option<i64> = tx
-                .query_row(
-                    "SELECT seq FROM sqlite_sequence WHERE name = 'clusters'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match existing_seq {
-                Some(seq) if seq < max_num => {
-                    tx.execute(
-                        "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'clusters'",
-                        params![max_num],
-                    )?;
-                }
-                None => {
-                    tx.execute(
-                        "INSERT INTO sqlite_sequence (name, seq) VALUES ('clusters', ?1)",
-                        params![max_num],
-                    )?;
-                }
-                _ => {}
-            }
-        }
-
+        // SQLite advances AUTOINCREMENT for every explicitly inserted rowid.
+        drop(ins);
+        drop(cluster);
         tx.commit()?;
         Ok(inserted)
     }
@@ -470,48 +379,63 @@ impl StateDb {
         let tx = self.conn.transaction()?;
         for &kind in scanned_kinds {
             tx.execute(
-                "UPDATE discovered_files SET alive = 0 WHERE media_kind = ?1",
+                &Query::update()
+                    .table("discovered_files")
+                    .value("alive", 0)
+                    .and_where(col("media_kind").eq(param()))
+                    .to_string(Sqlite),
                 params![kind.as_str()],
             )?;
             tx.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '1')",
-                params![format!("discovered_kind:{}", kind.as_str())],
+                &insert("meta", &["key", "value"])
+                    .replace()
+                    .to_string(Sqlite),
+                params![format!("discovered_kind:{}", kind.as_str()), "1"],
             )?;
         }
 
+        let same_hash = file("cas_hash").eq(Expr::col(("excluded", "cas_hash")));
+        let observed = Expr::col(("excluded", "synced_analysis_version"));
+        let version = Expr::case(
+            same_hash.clone(),
+            Func::cust("MAX")
+                .arg(file("synced_analysis_version"))
+                .arg(observed.clone()),
+        )
+        .finally(observed);
+        let on_conflict = OnConflict::column("file_item_id")
+            .update_columns(["cas_hash", "file_size", "media_kind", "title"])
+            .value(
+                "synced_hash",
+                Expr::case(version.clone().gt(0), Expr::col(("excluded", "cas_hash")))
+                    .finally(Expr::null()),
+            )
+            .value("synced_analysis_version", version)
+            .value(
+                "synced_digest",
+                Expr::case(same_hash.clone(), file("synced_digest")).finally(Expr::null()),
+            )
+            .value(
+                "sync_revision",
+                Expr::case(same_hash, file("sync_revision")).finally(file("sync_revision").add(1)),
+            )
+            .value("alive", 1)
+            .to_owned();
         let mut stmt = tx.prepare(
-            r#"
-            INSERT INTO discovered_files (
-                file_item_id, cas_hash, file_size, media_kind, title,
-                synced_analysis_version, synced_hash, sync_revision, alive
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, CASE WHEN ?6 > 0 THEN ?2 ELSE NULL END, 1, 1)
-            ON CONFLICT(file_item_id) DO UPDATE SET
-                cas_hash = excluded.cas_hash,
-                file_size = excluded.file_size,
-                media_kind = excluded.media_kind,
-                title = excluded.title,
-                synced_analysis_version = CASE
-                    WHEN discovered_files.cas_hash = excluded.cas_hash
-                        THEN MAX(discovered_files.synced_analysis_version, excluded.synced_analysis_version)
-                    ELSE excluded.synced_analysis_version
-                END,
-                synced_hash = CASE
-                    WHEN discovered_files.cas_hash = excluded.cas_hash
-                        AND MAX(discovered_files.synced_analysis_version, excluded.synced_analysis_version) > 0
-                        THEN excluded.cas_hash
-                    WHEN excluded.synced_analysis_version > 0 THEN excluded.cas_hash
-                    ELSE NULL
-                END,
-                synced_digest = CASE
-                    WHEN discovered_files.cas_hash = excluded.cas_hash THEN discovered_files.synced_digest
-                    ELSE NULL
-                END,
-                sync_revision = CASE
-                    WHEN discovered_files.cas_hash = excluded.cas_hash THEN discovered_files.sync_revision
-                    ELSE discovered_files.sync_revision + 1
-                END,
-                alive = 1
-            "#,
+            &insert(
+                "discovered_files",
+                &[
+                    "file_item_id",
+                    "cas_hash",
+                    "file_size",
+                    "media_kind",
+                    "title",
+                    "synced_analysis_version",
+                    "synced_hash",
+                ],
+            )
+            .on_conflict(on_conflict)
+            .to_string(Sqlite),
         )?;
 
         let mut upserted = 0usize;
@@ -526,6 +450,7 @@ impl StateDb {
                 f.media_kind.as_str(),
                 f.title,
                 f.observed_synced_version,
+                (f.observed_synced_version > 0).then_some(&f.cas_hash),
             ])?;
             upserted += 1;
         }
@@ -545,65 +470,42 @@ impl StateDb {
         now_ms: i64,
     ) -> Result<Vec<PendingCas>, StateError> {
         let mut out = Vec::new();
-        let sql = match media_kind {
-            Some(_) => {
-                r#"
-                SELECT d.cas_hash, d.media_kind
-                FROM discovered_files d
-                LEFT JOIN cas_analysis a ON a.cas_hash = d.cas_hash
-                WHERE d.alive = 1
-                  AND d.file_size > 0
-                  AND LOWER(d.cas_hash) != ?1
-                  AND d.media_kind = ?2
-                  AND (
-                      a.cas_hash IS NULL
-                      OR a.analysis_version < ?3
-                      OR (a.status = 'retryable_error' AND a.next_retry_at_ms <= ?4)
-                  )
-                GROUP BY d.cas_hash, d.media_kind
-                ORDER BY
-                  CASE WHEN MIN(d.file_size) <= 209715200 THEN 0 ELSE 1 END ASC,
-                  LOWER(TRIM(MIN(d.title))) ASC,
-                  MIN(d.file_size) ASC,
-                  d.cas_hash ASC
-                "#
-            }
-            None => {
-                r#"
-                SELECT d.cas_hash, d.media_kind
-                FROM discovered_files d
-                LEFT JOIN cas_analysis a ON a.cas_hash = d.cas_hash
-                WHERE d.alive = 1
-                  AND d.file_size > 0
-                  AND LOWER(d.cas_hash) != ?1
-                  AND (
-                      a.cas_hash IS NULL
-                      OR a.analysis_version < ?2
-                      OR (a.status = 'retryable_error' AND a.next_retry_at_ms <= ?3)
-                  )
-                GROUP BY d.cas_hash, d.media_kind
-                ORDER BY
-                  CASE WHEN MIN(d.file_size) <= 209715200 THEN 0 ELSE 1 END ASC,
-                  LOWER(TRIM(MIN(d.title))) ASC,
-                  MIN(d.file_size) ASC,
-                  d.cas_hash ASC
-                "#
-            }
-        };
-        let mut stmt = self.conn.prepare(sql)?;
-        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String)> {
+        let size = file("file_size").min();
+        let query = live_files(media_kind)
+            .columns([
+                ("discovered_files", "cas_hash"),
+                ("discovered_files", "media_kind"),
+            ])
+            .left_join("cas_analysis", analysis("cas_hash").eq(file("cas_hash")))
+            .and_where(
+                analysis("cas_hash")
+                    .is_null()
+                    .or(analysis("analysis_version").lt(ANALYSIS_VERSION))
+                    .or(analysis("status")
+                        .eq("retryable_error")
+                        .and(analysis("next_retry_at_ms").lte(param()))),
+            )
+            .group_by_columns([
+                ("discovered_files", "cas_hash"),
+                ("discovered_files", "media_kind"),
+            ])
+            .order_by_expr(
+                Expr::case(size.clone().lte(200 * 1024 * 1024), 0)
+                    .finally(1)
+                    .into(),
+                Order::Asc,
+            )
+            .order_by_expr(
+                Func::lower(Func::cust("TRIM").arg(file("title").min())).into(),
+                Order::Asc,
+            )
+            .order_by_expr(size, Order::Asc)
+            .order_by(("discovered_files", "cas_hash"), Order::Asc)
+            .to_string(Sqlite);
+        let mut stmt = self.conn.prepare(&query)?;
+        let rows = stmt.query_map(params![now_ms], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        };
-        let rows = match media_kind {
-            Some(kind) => stmt.query_map(
-                params![EMPTY_BLAKE3_HASH, kind.as_str(), ANALYSIS_VERSION, now_ms],
-                map_row,
-            )?,
-            None => stmt.query_map(
-                params![EMPTY_BLAKE3_HASH, ANALYSIS_VERSION, now_ms],
-                map_row,
-            )?,
-        };
+        })?;
         for row in rows {
             let (cas_hash, kind_s) = row?;
             let kind = MediaKind::parse(&kind_s)
@@ -627,48 +529,54 @@ impl StateDb {
         let tx = self.conn.transaction()?;
         let prev_digest: Option<String> = tx
             .query_row(
-                "SELECT analysis_digest FROM cas_analysis WHERE cas_hash = ?1 AND status = 'ok'",
+                &Query::select()
+                    .column("analysis_digest")
+                    .from("cas_analysis")
+                    .and_where(col("cas_hash").eq(param()))
+                    .and_where(col("status").eq("ok"))
+                    .to_string(Sqlite),
                 params![cas_hash],
                 |r| r.get(0),
             )
             .optional()?;
 
+        let columns = [
+            "cas_hash",
+            "analysis_version",
+            "media_kind",
+            "status",
+            "duration_ms",
+            "width",
+            "height",
+            "eff_height",
+            "codec",
+            "bitrate_bps",
+            "fps_milli",
+            "clarity_score",
+            "clarity_grade",
+            "clarity_flags",
+            "pdq_hex",
+            "fp_digest",
+            "vpdq_blob",
+            "vpdq_summary_json",
+            "analysis_digest",
+        ];
         tx.execute(
-            r#"
-            INSERT INTO cas_analysis (
-                cas_hash, analysis_version, media_kind, status,
-                duration_ms, width, height, eff_height, codec,
-                bitrate_bps, fps_milli, clarity_score, clarity_grade,
-                clarity_flags, pdq_hex, fp_digest, vpdq_blob, vpdq_summary_json,
-                analysis_digest, retry_count, next_retry_at_ms, error
-            ) VALUES (?1, ?2, ?3, 'ok', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0, 0, NULL)
-            ON CONFLICT(cas_hash) DO UPDATE SET
-                analysis_version = excluded.analysis_version,
-                media_kind = excluded.media_kind,
-                status = 'ok',
-                duration_ms = excluded.duration_ms,
-                width = excluded.width,
-                height = excluded.height,
-                eff_height = excluded.eff_height,
-                codec = excluded.codec,
-                bitrate_bps = excluded.bitrate_bps,
-                fps_milli = excluded.fps_milli,
-                clarity_score = excluded.clarity_score,
-                clarity_grade = excluded.clarity_grade,
-                clarity_flags = excluded.clarity_flags,
-                pdq_hex = excluded.pdq_hex,
-                fp_digest = excluded.fp_digest,
-                vpdq_blob = excluded.vpdq_blob,
-                vpdq_summary_json = excluded.vpdq_summary_json,
-                analysis_digest = excluded.analysis_digest,
-                retry_count = 0,
-                next_retry_at_ms = 0,
-                error = NULL
-            "#,
+            &insert("cas_analysis", &columns)
+                .on_conflict(
+                    OnConflict::column("cas_hash")
+                        .update_columns(columns.into_iter().skip(1))
+                        .value("retry_count", 0)
+                        .value("next_retry_at_ms", 0)
+                        .value("error", Expr::null())
+                        .to_owned(),
+                )
+                .to_string(Sqlite),
             params![
                 cas_hash,
                 media.analysis_version,
                 media.media_kind.as_str(),
+                "ok",
                 media.duration_ms as i64,
                 i64::from(media.width),
                 i64::from(media.height),
@@ -689,21 +597,31 @@ impl StateDb {
 
         if prev_digest.as_deref() != Some(digest.as_str()) {
             tx.execute(
-                r#"
-                UPDATE discovered_files
-                SET sync_revision = sync_revision + 1
-                WHERE cas_hash = ?1
-                  AND (synced_digest IS NULL OR synced_digest != ?2)
-                "#,
+                &Query::update()
+                    .table("discovered_files")
+                    .value("sync_revision", col("sync_revision").add(1))
+                    .and_where(col("cas_hash").eq(param()))
+                    .and_where(
+                        col("synced_digest")
+                            .is_null()
+                            .or(col("synced_digest").ne(param())),
+                    )
+                    .to_string(Sqlite),
                 params![cas_hash, digest],
             )?;
-            // Invalidate any cached MIH pair matches involving a newly analyzed or changed CAS.
+            // Invalidate MIH cache entries for a newly analyzed or changed CAS.
             tx.execute(
-                "DELETE FROM pair_matches WHERE cas_a = ?1 OR cas_b = ?1",
-                params![cas_hash],
+                &Query::delete()
+                    .from_table("pair_matches")
+                    .and_where(col("cas_a").eq(param()).or(col("cas_b").eq(param())))
+                    .to_string(Sqlite),
+                params![cas_hash, cas_hash],
             )?;
             tx.execute(
-                "DELETE FROM pair_cache_cas WHERE cas_hash = ?1",
+                &Query::delete()
+                    .from_table("pair_cache_cas")
+                    .and_where(col("cas_hash").eq(param()))
+                    .to_string(Sqlite),
                 params![cas_hash],
             )?;
         }
@@ -726,7 +644,11 @@ impl StateDb {
         let prev_retries: i64 = self
             .conn
             .query_row(
-                "SELECT retry_count FROM cas_analysis WHERE cas_hash = ?1",
+                &Query::select()
+                    .column("retry_count")
+                    .from("cas_analysis")
+                    .and_where(col("cas_hash").eq(param()))
+                    .to_string(Sqlite),
                 params![cas_hash],
                 |r| r.get(0),
             )
@@ -748,20 +670,23 @@ impl StateDb {
             ("permanent_error", prev_retries.saturating_add(1), 0)
         };
 
+        let columns = [
+            "cas_hash",
+            "analysis_version",
+            "media_kind",
+            "status",
+            "retry_count",
+            "next_retry_at_ms",
+            "error",
+        ];
         self.conn.execute(
-            r#"
-            INSERT INTO cas_analysis (
-                cas_hash, analysis_version, media_kind, status,
-                retry_count, next_retry_at_ms, error
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-            ON CONFLICT(cas_hash) DO UPDATE SET
-                analysis_version = excluded.analysis_version,
-                media_kind = excluded.media_kind,
-                status = excluded.status,
-                retry_count = excluded.retry_count,
-                next_retry_at_ms = excluded.next_retry_at_ms,
-                error = excluded.error
-            "#,
+            &insert("cas_analysis", &columns)
+                .on_conflict(
+                    OnConflict::column("cas_hash")
+                        .update_columns(columns.into_iter().skip(1))
+                        .to_owned(),
+                )
+                .to_string(Sqlite),
             params![
                 cas_hash,
                 ANALYSIS_VERSION,
@@ -781,48 +706,28 @@ impl StateDb {
         &self,
         media_kind: Option<MediaKind>,
     ) -> Result<Vec<ClusterInputItem>, StateError> {
-        let sql = match media_kind {
-            Some(_) => {
-                r#"
-                SELECT
-                    d.file_item_id, d.cas_hash, d.media_kind, d.file_size,
-                    COALESCE(a.duration_ms, 0),
-                    COALESCE(a.clarity_score, 0),
-                    COALESCE(a.clarity_grade, 'D'),
-                    COALESCE(a.clarity_flags, 0),
-                    COALESCE(a.eff_height, 0),
-                    COALESCE(a.bitrate_bps, 0)
-                FROM discovered_files d
-                LEFT JOIN cas_analysis a
-                    ON a.cas_hash = d.cas_hash AND a.status = 'ok'
-                WHERE d.alive = 1
-                  AND d.file_size > 0
-                  AND LOWER(d.cas_hash) != ?1
-                  AND d.media_kind = ?2
-                ORDER BY d.file_item_id ASC
-                "#
-            }
-            None => {
-                r#"
-                SELECT
-                    d.file_item_id, d.cas_hash, d.media_kind, d.file_size,
-                    COALESCE(a.duration_ms, 0),
-                    COALESCE(a.clarity_score, 0),
-                    COALESCE(a.clarity_grade, 'D'),
-                    COALESCE(a.clarity_flags, 0),
-                    COALESCE(a.eff_height, 0),
-                    COALESCE(a.bitrate_bps, 0)
-                FROM discovered_files d
-                LEFT JOIN cas_analysis a
-                    ON a.cas_hash = d.cas_hash AND a.status = 'ok'
-                WHERE d.alive = 1
-                  AND d.file_size > 0
-                  AND LOWER(d.cas_hash) != ?1
-                ORDER BY d.file_item_id ASC
-                "#
-            }
-        };
-        let mut stmt = self.conn.prepare(sql)?;
+        let query = live_files(media_kind)
+            .exprs([
+                file("file_item_id"),
+                file("cas_hash"),
+                file("media_kind"),
+                file("file_size"),
+                analysis("duration_ms").if_null(0),
+                analysis("clarity_score").if_null(0),
+                analysis("clarity_grade").if_null("D"),
+                analysis("clarity_flags").if_null(0),
+                analysis("eff_height").if_null(0),
+                analysis("bitrate_bps").if_null(0),
+            ])
+            .left_join(
+                "cas_analysis",
+                analysis("cas_hash")
+                    .eq(file("cas_hash"))
+                    .and(analysis("status").eq("ok")),
+            )
+            .order_by(("discovered_files", "file_item_id"), Order::Asc)
+            .to_string(Sqlite);
+        let mut stmt = self.conn.prepare(&query)?;
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(ClusterInputItem, String)> {
             let clarity_score: i64 = r.get(5)?;
             let grade: String = r.get(6)?;
@@ -832,8 +737,8 @@ impl StateDb {
                     file_item_id: r.get(0)?,
                     cas_hash: r.get(1)?,
                     media_kind: MediaKind::Video,
-                    file_size: r.get::<_, i64>(3)?.max(0) as u64,
-                    duration_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                    file_size: std::cmp::max(r.get::<_, i64>(3)?, 0) as u64,
+                    duration_ms: std::cmp::max(r.get::<_, i64>(4)?, 0) as u64,
                     clarity_score,
                     clarity_grade: if grade.is_empty() {
                         clarity_grade(clarity_score).to_owned()
@@ -842,17 +747,14 @@ impl StateDb {
                     },
                     clarity_flags: r.get(7)?,
                     effective_resolution: r.get(8)?,
-                    bitrate_bps: r.get::<_, i64>(9)?.max(0) as u64,
+                    bitrate_bps: std::cmp::max(r.get::<_, i64>(9)?, 0) as u64,
                 },
                 kind_s,
             ))
         };
 
         let mut out = Vec::new();
-        let rows = match media_kind {
-            Some(k) => stmt.query_map(params![EMPTY_BLAKE3_HASH, k.as_str()], map_row)?,
-            None => stmt.query_map(params![EMPTY_BLAKE3_HASH], map_row)?,
-        };
+        let rows = stmt.query_map([], map_row)?;
         for row in rows {
             let (mut item, kind_s) = row?;
             item.media_kind = MediaKind::parse(&kind_s)
@@ -867,78 +769,42 @@ impl StateDb {
         &self,
         media_kind: Option<MediaKind>,
     ) -> Result<Vec<IndexedMedia>, StateError> {
-        let sql = match media_kind {
-            Some(_) => {
-                r#"
-                SELECT DISTINCT a.cas_hash, a.vpdq_blob
-                FROM cas_analysis a
-                INNER JOIN discovered_files d
-                    ON d.cas_hash = a.cas_hash
-                   AND d.alive = 1
-                   AND d.file_size > 0
-                   AND LOWER(d.cas_hash) != ?1
-                WHERE a.status = 'ok' AND a.vpdq_blob IS NOT NULL AND a.media_kind = ?2
-                ORDER BY a.cas_hash ASC
-                "#
-            }
-            None => {
-                r#"
-                SELECT DISTINCT a.cas_hash, a.vpdq_blob
-                FROM cas_analysis a
-                INNER JOIN discovered_files d
-                    ON d.cas_hash = a.cas_hash
-                   AND d.alive = 1
-                   AND d.file_size > 0
-                   AND LOWER(d.cas_hash) != ?1
-                WHERE a.status = 'ok' AND a.vpdq_blob IS NOT NULL
-                ORDER BY a.cas_hash ASC
-                "#
-            }
-        };
-        let mut stmt = self.conn.prepare(sql)?;
-        let mut out = Vec::new();
-        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(String, Vec<u8>)> {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-        };
-        let rows = match media_kind {
-            Some(k) => stmt.query_map(params![EMPTY_BLAKE3_HASH, k.as_str()], map_row)?,
-            None => stmt.query_map(params![EMPTY_BLAKE3_HASH], map_row)?,
-        };
-        for row in rows {
-            let (cas_hash, blob) = row?;
-            if let Ok(track) = decode_vpdq_blob(&blob) {
-                out.push(IndexedMedia {
-                    id: cas_hash,
-                    media_kind: track.media_kind,
-                    duration_ms: track.duration_ms,
-                    crop: track.crop,
-                    frames: track.frames,
-                });
-            }
-        }
-        Ok(out)
+        Ok(self
+            .indexed_tracks(media_kind)?
+            .into_iter()
+            .map(|(track, _)| track)
+            .collect())
     }
 
-    /// Load all analyzed `vpdq_blob` tracks along with their `analysis_digest` for a single
-    /// `MediaKind`, ordered deterministically by `cas_hash ASC`.
+    /// Load fingerprints with the digests used for incremental matching.
     pub fn load_indexed_media_with_digests(
         &self,
         media_kind: MediaKind,
     ) -> Result<Vec<(IndexedMedia, String)>, StateError> {
-        let mut stmt = self.conn.prepare(
-            r#"
-            SELECT DISTINCT a.cas_hash, a.vpdq_blob, a.analysis_digest
-            FROM cas_analysis a
-            INNER JOIN discovered_files d
-                ON d.cas_hash = a.cas_hash
-               AND d.alive = 1
-               AND d.file_size > 0
-               AND LOWER(d.cas_hash) != ?1
-            WHERE a.status = 'ok' AND a.vpdq_blob IS NOT NULL AND a.media_kind = ?2
-            ORDER BY a.cas_hash ASC
-            "#,
-        )?;
-        let rows = stmt.query_map(params![EMPTY_BLAKE3_HASH, media_kind.as_str()], |r| {
+        self.indexed_tracks(Some(media_kind))
+    }
+
+    fn indexed_tracks(
+        &self,
+        media_kind: Option<MediaKind>,
+    ) -> Result<Vec<(IndexedMedia, String)>, StateError> {
+        let mut query = live_files(None);
+        query
+            .distinct()
+            .exprs([
+                analysis("cas_hash"),
+                analysis("vpdq_blob"),
+                analysis("analysis_digest"),
+            ])
+            .inner_join("cas_analysis", analysis("cas_hash").eq(file("cas_hash")))
+            .and_where(analysis("status").eq("ok"))
+            .and_where(analysis("vpdq_blob").is_not_null())
+            .order_by(("cas_analysis", "cas_hash"), Order::Asc);
+        if let Some(kind) = media_kind {
+            query.and_where(analysis("media_kind").eq(kind.as_str()));
+        }
+        let mut stmt = self.conn.prepare(&query.to_string(Sqlite))?;
+        let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, Vec<u8>>(1)?,
@@ -974,7 +840,11 @@ impl StateDb {
         let stop_limit: Option<usize> = self
             .conn
             .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
+                &Query::select()
+                    .column("value")
+                    .from("meta")
+                    .and_where(col("key").eq(param()))
+                    .to_string(Sqlite),
                 params![stop_key],
                 |r| r.get::<_, String>(0),
             )
@@ -983,7 +853,11 @@ impl StateDb {
 
         let mut cached = HashMap::new();
         let mut stmt = self.conn.prepare(
-            "SELECT cas_hash, analysis_digest FROM pair_cache_cas WHERE media_kind = ?1",
+            &Query::select()
+                .columns(["cas_hash", "analysis_digest"])
+                .from("pair_cache_cas")
+                .and_where(col("media_kind").eq(param()))
+                .to_string(Sqlite),
         )?;
         let rows = stmt.query_map(params![media_kind.as_str()], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -1001,24 +875,7 @@ impl StateDb {
         media_kind: MediaKind,
         stop_video_limit: usize,
     ) -> Result<(), StateError> {
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM pair_matches WHERE media_kind = ?1",
-            params![media_kind.as_str()],
-        )?;
-        tx.execute(
-            "DELETE FROM pair_cache_cas WHERE media_kind = ?1",
-            params![media_kind.as_str()],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![
-                format!("pair_cache_stop_limit:{}", media_kind.as_str()),
-                stop_video_limit.to_string(),
-            ],
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.replace_pair_matches(media_kind, stop_video_limit, &[], &[])
     }
 
     /// Replace all persisted MIH `pair_matches` and `pair_cache_cas` for `media_kind`
@@ -1031,25 +888,21 @@ impl StateDb {
         matches: &[PairMatch],
     ) -> Result<(), StateError> {
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM pair_matches WHERE media_kind = ?1",
-            params![media_kind.as_str()],
-        )?;
-        tx.execute(
-            "DELETE FROM pair_cache_cas WHERE media_kind = ?1",
-            params![media_kind.as_str()],
-        )?;
-        {
-            let mut cas_stmt = tx.prepare(
-                "INSERT INTO pair_cache_cas (media_kind, cas_hash, analysis_digest) VALUES (?1, ?2, ?3)",
+        for table in ["pair_matches", "pair_cache_cas"] {
+            tx.execute(
+                &Query::delete()
+                    .from_table(table)
+                    .and_where(col("media_kind").eq(param()))
+                    .to_string(Sqlite),
+                params![media_kind.as_str()],
             )?;
-            for (cas, digest) in indexed_cas {
-                cas_stmt.execute(params![media_kind.as_str(), cas, digest])?;
-            }
         }
+        insert_pair_cache(&tx, media_kind, indexed_cas)?;
         insert_pair_matches_in_tx(&tx, media_kind, matches)?;
         tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            &insert("meta", &["key", "value"])
+                .replace()
+                .to_string(Sqlite),
             params![
                 format!("pair_cache_stop_limit:{}", media_kind.as_str()),
                 stop_video_limit.to_string(),
@@ -1071,24 +924,25 @@ impl StateDb {
         let tx = self.conn.transaction()?;
         if !removed_or_changed_cas.is_empty() {
             let mut del_pair = tx.prepare(
-                "DELETE FROM pair_matches WHERE media_kind = ?1 AND (cas_a = ?2 OR cas_b = ?2)",
+                &Query::delete()
+                    .from_table("pair_matches")
+                    .and_where(col("media_kind").eq(param()))
+                    .and_where(col("cas_a").eq(param()).or(col("cas_b").eq(param())))
+                    .to_string(Sqlite),
             )?;
             let mut del_cas = tx.prepare(
-                "DELETE FROM pair_cache_cas WHERE media_kind = ?1 AND cas_hash = ?2",
+                &Query::delete()
+                    .from_table("pair_cache_cas")
+                    .and_where(col("media_kind").eq(param()))
+                    .and_where(col("cas_hash").eq(param()))
+                    .to_string(Sqlite),
             )?;
             for cas in removed_or_changed_cas {
-                del_pair.execute(params![media_kind.as_str(), cas])?;
+                del_pair.execute(params![media_kind.as_str(), cas, cas])?;
                 del_cas.execute(params![media_kind.as_str(), cas])?;
             }
         }
-        if !updated_cas.is_empty() {
-            let mut ins_cas = tx.prepare(
-                "INSERT OR REPLACE INTO pair_cache_cas (media_kind, cas_hash, analysis_digest) VALUES (?1, ?2, ?3)",
-            )?;
-            for (cas, digest) in updated_cas {
-                ins_cas.execute(params![media_kind.as_str(), cas, digest])?;
-            }
-        }
+        insert_pair_cache(&tx, media_kind, updated_cas)?;
         insert_pair_matches_in_tx(&tx, media_kind, new_matches)?;
         tx.commit()?;
         Ok(())
@@ -1101,13 +955,23 @@ impl StateDb {
         idx_by_cas: &HashMap<String, usize>,
     ) -> Result<Vec<PairMatch>, StateError> {
         let mut stmt = self.conn.prepare(
-            r#"
-            SELECT cas_a, cas_b, tier, similarity_bps, overlap_ms, match_note,
-                   a_is_longer_hub, flipped, mean_hamming_x10
-            FROM pair_matches
-            WHERE media_kind = ?1
-            ORDER BY cas_a ASC, cas_b ASC
-            "#,
+            &Query::select()
+                .columns([
+                    "cas_a",
+                    "cas_b",
+                    "tier",
+                    "similarity_bps",
+                    "overlap_ms",
+                    "match_note",
+                    "a_is_longer_hub",
+                    "flipped",
+                    "mean_hamming_x10",
+                ])
+                .from("pair_matches")
+                .and_where(col("media_kind").eq(param()))
+                .order_by("cas_a", Order::Asc)
+                .order_by("cas_b", Order::Asc)
+                .to_string(Sqlite),
         )?;
         let rows = stmt.query_map(params![media_kind.as_str()], |r| {
             Ok((
@@ -1151,7 +1015,7 @@ impl StateDb {
                 match_note,
                 a_is_longer_hub,
                 flipped,
-                mean_hamming_x10: mean_hamming_x10.max(0) as u32,
+                mean_hamming_x10: std::cmp::max(mean_hamming_x10, 0) as u32,
             });
         }
         Ok(out)
@@ -1207,12 +1071,19 @@ impl StateDb {
         let mut existing: Vec<ExistingCluster> = Vec::new();
         {
             let mut stmt = tx.prepare(
-                r#"
-                SELECT cluster_num, tier, media_kind, signature, synced_digest, dirty_digest
-                FROM clusters
-                WHERE active = 1
-                ORDER BY cluster_num ASC
-                "#,
+                &Query::select()
+                    .columns([
+                        "cluster_num",
+                        "tier",
+                        "media_kind",
+                        "signature",
+                        "synced_digest",
+                        "dirty_digest",
+                    ])
+                    .from("clusters")
+                    .and_where(col("active").eq(1))
+                    .order_by("cluster_num", Order::Asc)
+                    .to_string(Sqlite),
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
@@ -1247,8 +1118,13 @@ impl StateDb {
             }
         }
         {
-            let mut m_stmt =
-                tx.prepare("SELECT file_item_id FROM cluster_members WHERE cluster_num = ?1")?;
+            let mut m_stmt = tx.prepare(
+                &Query::select()
+                    .column("file_item_id")
+                    .from("cluster_members")
+                    .and_where(col("cluster_num").eq(param()))
+                    .to_string(Sqlite),
+            )?;
             for ex in &mut existing {
                 let rows = m_stmt.query_map(params![ex.cluster_num], |r| r.get::<_, String>(0))?;
                 for r in rows {
@@ -1316,7 +1192,7 @@ impl StateDb {
                     continue;
                 }
                 let union_len = ex.member_ids.len() + comp_ids.len() - overlap;
-                let jaccard_bp = (overlap * 10_000) / union_len.max(1);
+                let jaccard_bp = (overlap * 10_000) / std::cmp::max(union_len, 1);
                 let cand = (overlap, jaccard_bp, -ex.cluster_num, ex_idx);
                 if best.is_none_or(|cur| cand > cur) {
                     best = Some(cand);
@@ -1329,7 +1205,51 @@ impl StateDb {
             }
         }
 
-        // Persist updated & newly created clusters.
+        // Keep the hot reconciliation loop free of SQL construction and preparation.
+        let mut create = tx.prepare(
+            &insert(
+                "clusters",
+                &[
+                    "cluster_key",
+                    "tier",
+                    "media_kind",
+                    "signature",
+                    "reclaimable_bytes",
+                    "savings_band",
+                ],
+            )
+            .to_string(Sqlite),
+        )?;
+        let mut set_key = tx.prepare(
+            &Query::update()
+                .table("clusters")
+                .value("cluster_key", param())
+                .and_where(col("cluster_num").eq(param()))
+                .to_string(Sqlite),
+        )?;
+        let mut update = tx.prepare(
+            &Query::update()
+                .table("clusters")
+                .value("tier", param())
+                .value("media_kind", param())
+                .value("signature", param())
+                .value("reclaimable_bytes", param())
+                .value("savings_band", param())
+                .value("active", 1)
+                .value("dirty", Expr::case(param().eq(1), 1).finally(col("dirty")))
+                .value("dirty_digest", Func::if_null(param(), col("dirty_digest")))
+                .value("sync_revision", col("sync_revision").add(param()))
+                .and_where(col("cluster_num").eq(param()))
+                .to_string(Sqlite),
+        )?;
+        let mut remove_members = tx.prepare(
+            &Query::delete()
+                .from_table("cluster_members")
+                .and_where(col("cluster_num").eq(param()))
+                .to_string(Sqlite),
+        )?;
+        let mut ins = tx.prepare(&insert("cluster_members", &MEMBER_COLUMNS).to_string(Sqlite))?;
+
         for (c_idx, comp) in computed.iter().enumerate() {
             let (cluster_num, prev_synced, prev_dirty, is_new) = match assigned_existing[c_idx] {
                 Some(ex_idx) => (
@@ -1340,29 +1260,17 @@ impl StateDb {
                 ),
                 None => {
                     let placeholder = format!("__pending_{c_idx}");
-                    tx.execute(
-                        r#"
-                        INSERT INTO clusters (
-                            cluster_key, tier, media_kind, signature,
-                            reclaimable_bytes, savings_band,
-                            dirty, sync_revision, active
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 1, 1)
-                        "#,
-                        params![
-                            placeholder,
-                            comp.tier.as_str(),
-                            comp.media_kind.as_str(),
-                            comp.signature,
-                            comp.reclaimable_bytes.min(i64::MAX as u64) as i64,
-                            comp.savings_band,
-                        ],
-                    )?;
+                    create.execute(params![
+                        placeholder,
+                        comp.tier.as_str(),
+                        comp.media_kind.as_str(),
+                        comp.signature,
+                        std::cmp::min(comp.reclaimable_bytes, i64::MAX as u64) as i64,
+                        comp.savings_band,
+                    ])?;
                     let num = tx.last_insert_rowid();
                     let key = format_cluster_key(num);
-                    tx.execute(
-                        "UPDATE clusters SET cluster_key = ?1 WHERE cluster_num = ?2",
-                        params![key, num],
-                    )?;
+                    set_key.execute(params![key, num])?;
                     stats.created += 1;
                     (num, None, None, true)
                 }
@@ -1376,46 +1284,19 @@ impl StateDb {
                 stats.marked_dirty += 1;
             }
 
-            tx.execute(
-                r#"
-                UPDATE clusters
-                SET tier = ?1,
-                    media_kind = ?2,
-                    signature = ?3,
-                    reclaimable_bytes = ?4,
-                    savings_band = ?5,
-                    active = 1,
-                    dirty = CASE WHEN ?6 THEN 1 ELSE dirty END,
-                    dirty_digest = CASE WHEN ?6 THEN ?7 ELSE dirty_digest END,
-                    sync_revision = CASE WHEN ?8 THEN sync_revision + 1 ELSE sync_revision END
-                WHERE cluster_num = ?9
-                "#,
-                params![
-                    comp.tier.as_str(),
-                    comp.media_kind.as_str(),
-                    comp.signature,
-                    comp.reclaimable_bytes.min(i64::MAX as u64) as i64,
-                    comp.savings_band,
-                    is_dirty,
-                    desired_digest,
-                    content_transitioned,
-                    cluster_num,
-                ],
-            )?;
+            update.execute(params![
+                comp.tier.as_str(),
+                comp.media_kind.as_str(),
+                comp.signature,
+                std::cmp::min(comp.reclaimable_bytes, i64::MAX as u64) as i64,
+                comp.savings_band,
+                is_dirty,
+                is_dirty.then_some(&desired_digest),
+                content_transitioned,
+                cluster_num,
+            ])?;
 
-            tx.execute(
-                "DELETE FROM cluster_members WHERE cluster_num = ?1",
-                params![cluster_num],
-            )?;
-            let mut ins = tx.prepare(
-                r#"
-                INSERT INTO cluster_members (
-                    cluster_num, file_item_id, rank, sort_ordinal,
-                    clarity_score, clarity_grade, eff_res,
-                    similarity_bps, overlap_ms, match_note
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                "#,
-            )?;
+            remove_members.execute(params![cluster_num])?;
             for m in &comp.members {
                 ins.execute(params![
                     cluster_num,
@@ -1447,7 +1328,12 @@ impl StateDb {
         if !dissolve_unclaimed {
             {
                 let mut m_stmt = tx.prepare(
-                    "SELECT key FROM meta WHERE key LIKE 'discovered_kind:%' AND value = '1'",
+                    &Query::select()
+                        .column("key")
+                        .from("meta")
+                        .and_where(col("key").like("discovered_kind:%"))
+                        .and_where(col("value").eq("1"))
+                        .to_string(Sqlite),
                 )?;
                 let rows = m_stmt.query_map([], |r| r.get::<_, String>(0))?;
                 for row in rows {
@@ -1460,7 +1346,13 @@ impl StateDb {
                 }
             }
             {
-                let mut k_stmt = tx.prepare("SELECT DISTINCT media_kind FROM discovered_files")?;
+                let mut k_stmt = tx.prepare(
+                    &Query::select()
+                        .distinct()
+                        .column("media_kind")
+                        .from("discovered_files")
+                        .to_string(Sqlite),
+                )?;
                 let rows = k_stmt.query_map([], |r| r.get::<_, String>(0))?;
                 for row in rows {
                     if let Some(kind) = MediaKind::parse(&row?) {
@@ -1470,17 +1362,12 @@ impl StateDb {
             }
             if !discovered_kinds.is_empty() {
                 let mut v_stmt = tx.prepare(
-                    r#"
-                    SELECT file_item_id, cas_hash
-                    FROM discovered_files
-                    WHERE alive = 1
-                      AND file_size > 0
-                      AND LOWER(cas_hash) != ?1
-                    "#,
+                    &live_files(None)
+                        .columns(["file_item_id", "cas_hash"])
+                        .to_string(Sqlite),
                 )?;
-                let rows = v_stmt.query_map(params![EMPTY_BLAKE3_HASH], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?;
+                let rows = v_stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
                 for row in rows {
                     let (file_id, cas_hash) = row?;
                     valid_alive_cas_by_file.insert(file_id, cas_hash);
@@ -1488,6 +1375,16 @@ impl StateDb {
             }
         }
 
+        let mut dissolve = tx.prepare(
+            &Query::update()
+                .table("clusters")
+                .value("active", 0)
+                .value("dirty", 1)
+                .value("dirty_digest", "__dissolved__")
+                .value("sync_revision", col("sync_revision").add(1))
+                .and_where(col("cluster_num").eq(param()))
+                .to_string(Sqlite),
+        )?;
         for (ex_idx, ex) in existing.iter().enumerate() {
             if claimed_existing[ex_idx] {
                 continue;
@@ -1512,25 +1409,13 @@ impl StateDb {
             if !should_dissolve {
                 continue;
             }
-            tx.execute(
-                r#"
-                UPDATE clusters
-                SET active = 0,
-                    dirty = 1,
-                    dirty_digest = '__dissolved__',
-                    sync_revision = sync_revision + 1
-                WHERE cluster_num = ?1
-                "#,
-                params![ex.cluster_num],
-            )?;
-            tx.execute(
-                "DELETE FROM cluster_members WHERE cluster_num = ?1",
-                params![ex.cluster_num],
-            )?;
+            dissolve.execute(params![ex.cluster_num])?;
+            remove_members.execute(params![ex.cluster_num])?;
             stats.dissolved += 1;
             stats.marked_dirty += 1;
         }
 
+        drop((create, set_key, update, remove_members, ins, dissolve));
         tx.commit()?;
         Ok(stats)
     }
@@ -1540,54 +1425,41 @@ impl StateDb {
         &self,
         media_kind: Option<MediaKind>,
     ) -> Result<Vec<PendingLane1File>, StateError> {
-        let sql = match media_kind {
-            Some(_) => {
-                r#"
-                SELECT
-                    d.file_item_id, d.cas_hash, a.analysis_version, a.media_kind,
-                    d.sync_revision, a.analysis_digest,
-                    a.fp_digest, a.pdq_hex, a.vpdq_summary_json,
-                    a.clarity_score, a.clarity_grade, a.clarity_flags,
-                    a.eff_height, a.codec, a.bitrate_bps, a.fps_milli
-                FROM discovered_files d
-                INNER JOIN cas_analysis a ON a.cas_hash = d.cas_hash AND a.status = 'ok'
-                WHERE d.alive = 1
-                  AND d.file_size > 0
-                  AND LOWER(d.cas_hash) != ?1
-                  AND d.media_kind = ?2
-                  AND (
-                      d.synced_analysis_version < a.analysis_version
-                      OR d.synced_hash IS NULL
-                      OR d.synced_hash != d.cas_hash
-                      OR (d.synced_digest IS NOT NULL AND d.synced_digest != a.analysis_digest)
-                  )
-                ORDER BY d.file_item_id ASC
-                "#
-            }
-            None => {
-                r#"
-                SELECT
-                    d.file_item_id, d.cas_hash, a.analysis_version, a.media_kind,
-                    d.sync_revision, a.analysis_digest,
-                    a.fp_digest, a.pdq_hex, a.vpdq_summary_json,
-                    a.clarity_score, a.clarity_grade, a.clarity_flags,
-                    a.eff_height, a.codec, a.bitrate_bps, a.fps_milli
-                FROM discovered_files d
-                INNER JOIN cas_analysis a ON a.cas_hash = d.cas_hash AND a.status = 'ok'
-                WHERE d.alive = 1
-                  AND d.file_size > 0
-                  AND LOWER(d.cas_hash) != ?1
-                  AND (
-                      d.synced_analysis_version < a.analysis_version
-                      OR d.synced_hash IS NULL
-                      OR d.synced_hash != d.cas_hash
-                      OR (d.synced_digest IS NOT NULL AND d.synced_digest != a.analysis_digest)
-                  )
-                ORDER BY d.file_item_id ASC
-                "#
-            }
-        };
-        let mut stmt = self.conn.prepare(sql)?;
+        let query = live_files(media_kind)
+            .exprs([
+                file("file_item_id"),
+                file("cas_hash"),
+                analysis("analysis_version"),
+                analysis("media_kind"),
+                file("sync_revision"),
+                analysis("analysis_digest"),
+                analysis("fp_digest"),
+                analysis("pdq_hex"),
+                analysis("vpdq_summary_json"),
+                analysis("clarity_score"),
+                analysis("clarity_grade"),
+                analysis("clarity_flags"),
+                analysis("eff_height"),
+                analysis("codec"),
+                analysis("bitrate_bps"),
+                analysis("fps_milli"),
+            ])
+            .inner_join(
+                "cas_analysis",
+                analysis("cas_hash")
+                    .eq(file("cas_hash"))
+                    .and(analysis("status").eq("ok")),
+            )
+            .and_where(
+                file("synced_analysis_version")
+                    .lt(analysis("analysis_version"))
+                    .or(file("synced_hash").is_null())
+                    .or(file("synced_hash").ne(file("cas_hash")))
+                    .or(file("synced_digest").ne(analysis("analysis_digest"))),
+            )
+            .order_by(("discovered_files", "file_item_id"), Order::Asc)
+            .to_string(Sqlite);
+        let mut stmt = self.conn.prepare(&query)?;
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(PendingLane1File, String)> {
             let kind_s: String = r.get(3)?;
             Ok((
@@ -1614,10 +1486,7 @@ impl StateDb {
         };
 
         let mut out = Vec::new();
-        let rows = match media_kind {
-            Some(k) => stmt.query_map(params![EMPTY_BLAKE3_HASH, k.as_str()], map_row)?,
-            None => stmt.query_map(params![EMPTY_BLAKE3_HASH], map_row)?,
-        };
+        let rows = stmt.query_map([], map_row)?;
         for row in rows {
             let (mut item, kind_s) = row?;
             let kind = MediaKind::parse(&kind_s)
@@ -1635,16 +1504,17 @@ impl StateDb {
     ) -> Result<(), StateError> {
         let tx = self.conn.transaction()?;
         let mut stmt = tx.prepare(
-            r#"
-            UPDATE discovered_files
-            SET synced_analysis_version = ?1,
-                synced_hash = ?2,
-                synced_digest = ?3
-            WHERE file_item_id = ?4 AND cas_hash = ?2
-            "#,
+            &Query::update()
+                .table("discovered_files")
+                .value("synced_analysis_version", param())
+                .value("synced_hash", col("cas_hash"))
+                .value("synced_digest", param())
+                .and_where(col("file_item_id").eq(param()))
+                .and_where(col("cas_hash").eq(param()))
+                .to_string(Sqlite),
         )?;
         for (file_id, cas_hash, version, digest) in synced {
-            stmt.execute(params![version, cas_hash, digest, file_id])?;
+            stmt.execute(params![version, digest, file_id, cas_hash])?;
         }
         drop(stmt);
         tx.commit()?;
@@ -1653,26 +1523,35 @@ impl StateDb {
 
     /// Load all dirty clusters (`dirty = 1`) along with their ranked members.
     pub fn list_dirty_clusters(&self) -> Result<Vec<StoredCluster>, StateError> {
-        self.load_clusters_where("WHERE dirty = 1")
+        self.load_clusters_where(col("dirty").eq(1))
     }
 
     /// Load all currently active clusters (`active = 1`) along with their ranked members.
     pub fn list_active_clusters(&self) -> Result<Vec<StoredCluster>, StateError> {
-        self.load_clusters_where("WHERE active = 1")
+        self.load_clusters_where(col("active").eq(1))
     }
 
-    fn load_clusters_where(&self, where_clause: &str) -> Result<Vec<StoredCluster>, StateError> {
-        let query = format!(
-            r#"
-            SELECT cluster_num, cluster_key, tier, media_kind, signature,
-                   reclaimable_bytes, savings_band,
-                   sync_revision, dirty, active, crdt_item_id
-            FROM clusters
-            {where_clause}
-            ORDER BY cluster_num ASC
-            "#
-        );
-        let mut stmt = self.conn.prepare(&query)?;
+    fn load_clusters_where(&self, condition: Expr) -> Result<Vec<StoredCluster>, StateError> {
+        let mut stmt = self.conn.prepare(
+            &Query::select()
+                .columns([
+                    "cluster_num",
+                    "cluster_key",
+                    "tier",
+                    "media_kind",
+                    "signature",
+                    "reclaimable_bytes",
+                    "savings_band",
+                    "sync_revision",
+                    "dirty",
+                    "active",
+                    "crdt_item_id",
+                ])
+                .from("clusters")
+                .and_where(condition)
+                .order_by("cluster_num", Order::Asc)
+                .to_string(Sqlite),
+        )?;
         let mut clusters = Vec::new();
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -1713,7 +1592,7 @@ impl StateDb {
                 tier,
                 media_kind,
                 signature,
-                reclaimable_bytes: reclaimable_bytes.max(0) as u64,
+                reclaimable_bytes: std::cmp::max(reclaimable_bytes, 0) as u64,
                 savings_band,
                 desired_digest: String::new(),
                 sync_revision,
@@ -1725,13 +1604,13 @@ impl StateDb {
         }
 
         let mut m_stmt = self.conn.prepare(
-            r#"
-            SELECT file_item_id, rank, sort_ordinal, clarity_score, clarity_grade,
-                   eff_res, similarity_bps, overlap_ms, match_note
-            FROM cluster_members
-            WHERE cluster_num = ?1
-            ORDER BY rank ASC, file_item_id ASC
-            "#,
+            &Query::select()
+                .columns(MEMBER_COLUMNS.into_iter().skip(1))
+                .from("cluster_members")
+                .and_where(col("cluster_num").eq(param()))
+                .order_by("rank", Order::Asc)
+                .order_by("file_item_id", Order::Asc)
+                .to_string(Sqlite),
         )?;
         for c in &mut clusters {
             let rows = m_stmt.query_map(params![c.cluster_num], |r| {
@@ -1763,7 +1642,11 @@ impl StateDb {
         crdt_item_id: &str,
     ) -> Result<(), StateError> {
         self.conn.execute(
-            "UPDATE clusters SET crdt_item_id = ?1 WHERE cluster_num = ?2",
+            &Query::update()
+                .table("clusters")
+                .value("crdt_item_id", param())
+                .and_where(col("cluster_num").eq(param()))
+                .to_string(Sqlite),
             params![crdt_item_id, cluster_num],
         )?;
         Ok(())
@@ -1780,12 +1663,14 @@ impl StateDb {
         let mut updated = 0usize;
         {
             let mut stmt = tx.prepare(
-                r#"
-                UPDATE clusters
-                SET dirty = 1,
-                    sync_revision = sync_revision + 1
-                WHERE cluster_num = ?1 AND active = 1 AND dirty = 0
-                "#,
+                &Query::update()
+                    .table("clusters")
+                    .value("dirty", 1)
+                    .value("sync_revision", col("sync_revision").add(1))
+                    .and_where(col("cluster_num").eq(param()))
+                    .and_where(col("active").eq(1))
+                    .and_where(col("dirty").eq(0))
+                    .to_string(Sqlite),
             )?;
             for &cluster_num in cluster_nums {
                 updated += stmt.execute(params![cluster_num])?;
@@ -1815,11 +1700,12 @@ impl StateDb {
         let mut to_reactivate = Vec::new();
         {
             let mut stmt = tx.prepare(
-                r#"
-                SELECT cluster_num, media_kind, crdt_item_id
-                FROM clusters
-                WHERE active = 0 AND crdt_item_id IS NOT NULL
-                "#,
+                &Query::select()
+                    .columns(["cluster_num", "media_kind", "crdt_item_id"])
+                    .from("clusters")
+                    .and_where(col("active").eq(0))
+                    .and_where(col("crdt_item_id").is_not_null())
+                    .to_string(Sqlite),
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
@@ -1834,13 +1720,14 @@ impl StateDb {
         let mut updated = 0usize;
         if !to_reactivate.is_empty() {
             let mut upd = tx.prepare(
-                r#"
-                UPDATE clusters
-                SET active = 1,
-                    dirty = 1,
-                    sync_revision = sync_revision + 1
-                WHERE cluster_num = ?1 AND active = 0
-                "#,
+                &Query::update()
+                    .table("clusters")
+                    .value("active", 1)
+                    .value("dirty", 1)
+                    .value("sync_revision", col("sync_revision").add(1))
+                    .and_where(col("cluster_num").eq(param()))
+                    .and_where(col("active").eq(0))
+                    .to_string(Sqlite),
             )?;
             for cluster_num in to_reactivate {
                 updated += upd.execute(params![cluster_num])?;
@@ -1858,13 +1745,13 @@ impl StateDb {
         synced_digest: Option<&str>,
     ) -> Result<(), StateError> {
         self.conn.execute(
-            r#"
-            UPDATE clusters
-            SET dirty = 0,
-                crdt_item_id = COALESCE(?1, crdt_item_id),
-                synced_digest = ?2
-            WHERE cluster_num = ?3
-            "#,
+            &Query::update()
+                .table("clusters")
+                .value("dirty", 0)
+                .value("crdt_item_id", Func::if_null(param(), col("crdt_item_id")))
+                .value("synced_digest", param())
+                .and_where(col("cluster_num").eq(param()))
+                .to_string(Sqlite),
             params![crdt_item_id, synced_digest, cluster_num],
         )?;
         Ok(())
@@ -1872,39 +1759,31 @@ impl StateDb {
 
     /// Return counts `(alive_files, cas_ok, cas_error, active_clusters)` for logging.
     pub fn summary_counts(&self) -> Result<(usize, usize, usize, usize), StateError> {
-        let alive: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM discovered_files WHERE alive = 1",
-            [],
-            |r| r.get(0),
-        )?;
-        let ok: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM cas_analysis WHERE status = 'ok'",
-            [],
-            |r| r.get(0),
-        )?;
-        let err: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM cas_analysis WHERE status IN ('retryable_error', 'permanent_error')",
-            [],
-            |r| r.get(0),
-        )?;
-        let clusters: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM clusters WHERE active = 1", [], |r| {
-                    r.get(0)
-                })?;
-        Ok((alive as usize, ok as usize, err as usize, clusters as usize))
+        let count = |table: &'static str, condition: Expr| {
+            self.conn.query_row(
+                &Query::select()
+                    .expr(Expr::col(Asterisk).count())
+                    .from(table)
+                    .and_where(condition)
+                    .to_string(Sqlite),
+                [],
+                |r| r.get::<_, usize>(0),
+            )
+        };
+        Ok((
+            count("discovered_files", col("alive").eq(1))?,
+            count("cas_analysis", col("status").eq("ok"))?,
+            count(
+                "cas_analysis",
+                col("status").is_in(["retryable_error", "permanent_error"]),
+            )?,
+            count("clusters", col("active").eq(1))?,
+        ))
     }
 
     /// Look up one `cas_analysis` row's status (`"ok"` | `"retryable_error"` | `"permanent_error"`).
     pub fn cas_status(&self, cas_hash: &str) -> Result<Option<String>, StateError> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT status FROM cas_analysis WHERE cas_hash = ?1",
-                params![cas_hash],
-                |r| r.get(0),
-            )
-            .optional()?)
+        Ok(self.cas_retry_info(cas_hash)?.map(|(status, _, _)| status))
     }
 
     /// Look up `(status, retry_count, next_retry_at_ms)` for a CAS hash (diagnostics/tests).
@@ -1912,7 +1791,11 @@ impl StateDb {
         Ok(self
             .conn
             .query_row(
-                "SELECT status, retry_count, next_retry_at_ms FROM cas_analysis WHERE cas_hash = ?1",
+                &Query::select()
+                    .columns(["status", "retry_count", "next_retry_at_ms"])
+                    .from("cas_analysis")
+                    .and_where(col("cas_hash").eq(param()))
+                    .to_string(Sqlite),
                 params![cas_hash],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -1956,6 +1839,27 @@ fn compute_analysis_digest(cas_hash: &str, media: &AnalyzedMedia) -> String {
     h.finalize().to_hex().to_string()
 }
 
+fn insert_pair_cache(
+    tx: &rusqlite::Transaction<'_>,
+    kind: MediaKind,
+    entries: &[(String, String)],
+) -> Result<(), StateError> {
+    if !entries.is_empty() {
+        let mut stmt = tx.prepare(
+            &insert(
+                "pair_cache_cas",
+                &["media_kind", "cas_hash", "analysis_digest"],
+            )
+            .replace()
+            .to_string(Sqlite),
+        )?;
+        for (cas, digest) in entries {
+            stmt.execute(params![kind.as_str(), cas, digest])?;
+        }
+    }
+    Ok(())
+}
+
 fn insert_pair_matches_in_tx(
     tx: &rusqlite::Transaction<'_>,
     media_kind: MediaKind,
@@ -1965,12 +1869,23 @@ fn insert_pair_matches_in_tx(
         return Ok(());
     }
     let mut stmt = tx.prepare(
-        r#"
-        INSERT OR REPLACE INTO pair_matches (
-            media_kind, cas_a, cas_b, tier, similarity_bps, overlap_ms,
-            match_note, a_is_longer_hub, flipped, mean_hamming_x10
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-        "#,
+        &insert(
+            "pair_matches",
+            &[
+                "media_kind",
+                "cas_a",
+                "cas_b",
+                "tier",
+                "similarity_bps",
+                "overlap_ms",
+                "match_note",
+                "a_is_longer_hub",
+                "flipped",
+                "mean_hamming_x10",
+            ],
+        )
+        .replace()
+        .to_string(Sqlite),
     )?;
     for pm in matches {
         if pm.media_kind != media_kind || pm.id_a == pm.id_b {

@@ -21,13 +21,11 @@
 //!   `file_size` of rank #1 (the highest-clarity winning `CasGroup`).
 
 use crate::{
-    contract::{
-        CLARITY_FLAG_UPSCALE_SUSPECTED, MediaKind, SimilarityTier, is_empty_media_file,
-        sim_ignore_signature, sim_savings_band,
-    },
+    contract::{CLARITY_FLAG_UPSCALE_SUSPECTED, MediaKind, SimilarityTier, is_empty_media_file},
     index::PairMatch,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use trove_core::library::catalog::facts::{sim_ignore_signature, sim_savings_band};
 
 /// File-level metadata supplied to the clusterer.
 #[derive(Clone, Debug)]

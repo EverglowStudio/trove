@@ -2,9 +2,9 @@ use super::facts::*;
 use super::*;
 use std::collections::BTreeMap;
 use weft_core::items::{
-    ItemPropertyDefinition, ItemPropertyMutation, ItemPropertyValue, ItemRelationDefinition,
-    ItemSchemaCardinality, ItemSchemaValueType, ItemTypeDefinition, PROPERTY_SCHEMA_TYPE,
-    RELATION_SCHEMA_TYPE, SCHEMA_DEFINITION_PROPERTY, TYPE_SCHEMA_TYPE, schema::SchemaSet,
+    ItemPropertyDefinition, ItemPropertyMutation, ItemPropertyValue, ItemSchemaCardinality,
+    ItemSchemaValueType, PROPERTY_SCHEMA_TYPE, RELATION_SCHEMA_TYPE, SCHEMA_DEFINITION_PROPERTY,
+    TYPE_SCHEMA_TYPE, schema::SchemaSet,
 };
 
 pub const MEDIA_SIMILARITY_SCHEMA_ID: &str = "trove:catalog:media-similarity-schema:v1";
@@ -33,155 +33,185 @@ pub use super::{
 
 const RETIRED_CATALOG_RELATIONS: &[&str] = &[WORK_FILE_RELATION, "trove:related_to"];
 
-/// Fail closed before issuing any schema or index mutations when the workspace
-/// already contains an older or incompatible base Catalog schema (e.g. schema v3).
-pub(super) async fn assert_v4_compatible(library: &Library) -> Result<(), ConnectError> {
-    let mut expected_types: BTreeMap<String, ItemTypeDefinition> = BTreeMap::new();
-    let mut expected_relations: BTreeMap<String, ItemRelationDefinition> = BTreeMap::new();
-    let mut expected_properties: BTreeMap<String, ItemPropertyDefinition> = BTreeMap::new();
+// An Item's title is user-editable. Only its schema kind and atomic definition
+// identify a declaration. Preserve duplicates so conflicts cannot be masked.
+type Definitions = BTreeMap<(String, String), Vec<serde_json::Value>>;
 
-    for mutation in schema().mutations()? {
-        let ItemMutation::Create {
-            types, properties, ..
-        } = mutation
-        else {
-            continue;
-        };
-        let Some(def) = properties.get(SCHEMA_DEFINITION_PROPERTY) else {
-            continue;
-        };
-        if types.iter().any(|ty| ty == TYPE_SCHEMA_TYPE) {
-            let parsed: ItemTypeDefinition = serde_json::from_value(def.clone())
-                .map_err(|_| ConnectError::internal("invalid catalog type schema"))?;
-            expected_types.insert(parsed.name.clone(), parsed);
-        } else if types.iter().any(|ty| ty == RELATION_SCHEMA_TYPE) {
-            let parsed: ItemRelationDefinition = serde_json::from_value(def.clone())
-                .map_err(|_| ConnectError::internal("invalid catalog relation schema"))?;
-            expected_relations.insert(parsed.name.clone(), parsed);
-        } else if types.iter().any(|ty| ty == PROPERTY_SCHEMA_TYPE) {
-            let mut parsed: ItemPropertyDefinition = serde_json::from_value(def.clone())
-                .map_err(|_| ConnectError::internal("invalid catalog property schema"))?;
-            if parsed.name == PRESENTATION_FACTS {
-                parsed.value_index = false;
-            }
-            expected_properties.insert(parsed.name.clone(), parsed);
-        }
-    }
-
-    let existing_type_items = query_all_schema_items(library, TYPE_SCHEMA_TYPE).await?;
-    let existing_relation_items = query_all_schema_items(library, RELATION_SCHEMA_TYPE).await?;
-    let existing_property_items = query_all_schema_items(library, PROPERTY_SCHEMA_TYPE).await?;
-
-    let mut found_types: BTreeMap<String, ItemTypeDefinition> = BTreeMap::new();
-    let mut found_relations: BTreeMap<String, ItemRelationDefinition> = BTreeMap::new();
-    let mut found_properties: BTreeMap<String, ItemPropertyDefinition> = BTreeMap::new();
-    let mut has_incompatible = false;
-
-    for item in existing_type_items {
-        let Some(raw) = item.properties.get(SCHEMA_DEFINITION_PROPERTY) else {
-            continue;
-        };
-        let Ok(parsed) = serde_json::from_value::<ItemTypeDefinition>(raw.clone()) else {
-            continue;
-        };
-        if expected_types.contains_key(&parsed.name)
-            && found_types.insert(parsed.name.clone(), parsed).is_some()
-        {
-            has_incompatible = true;
-        }
-    }
-
-    for item in existing_relation_items {
-        let Some(raw) = item.properties.get(SCHEMA_DEFINITION_PROPERTY) else {
-            continue;
-        };
-        let Ok(parsed) = serde_json::from_value::<ItemRelationDefinition>(raw.clone()) else {
-            continue;
-        };
-        if RETIRED_CATALOG_RELATIONS.contains(&parsed.name.as_str()) {
-            has_incompatible = true;
-            continue;
-        }
-        if expected_relations.contains_key(&parsed.name)
-            && found_relations
-                .insert(parsed.name.clone(), parsed)
-                .is_some()
-        {
-            has_incompatible = true;
-        }
-    }
-
-    for item in existing_property_items {
-        let Some(raw) = item.properties.get(SCHEMA_DEFINITION_PROPERTY) else {
-            continue;
-        };
-        let Ok(mut parsed) = serde_json::from_value::<ItemPropertyDefinition>(raw.clone()) else {
-            continue;
-        };
-        if expected_properties.contains_key(&parsed.name) {
-            if parsed.name == PRESENTATION_FACTS {
-                parsed.value_index = false;
-            }
-            if found_properties
-                .insert(parsed.name.clone(), parsed)
-                .is_some()
-            {
-                has_incompatible = true;
-            }
-        }
-    }
-
-    if !has_incompatible
-        && found_types.is_empty()
-        && found_relations.is_empty()
-        && found_properties.is_empty()
-    {
-        return Ok(());
-    }
-
-    if has_incompatible
-        || found_types != expected_types
-        || found_relations != expected_relations
-        || found_properties != expected_properties
-    {
-        return Err(ConnectError::failed_precondition(
-            "incompatible existing catalog schema detected; rebuild library for current schema v4",
-        ));
-    }
-    Ok(())
-}
-
-async fn query_all_schema_items(
-    library: &Library,
-    schema_type: &str,
-) -> Result<Vec<weft_core::items::Item>, ConnectError> {
-    let mut items = Vec::new();
+async fn definitions(library: &Library) -> Result<Definitions, ConnectError> {
+    let kinds = [TYPE_SCHEMA_TYPE, RELATION_SCHEMA_TYPE, PROPERTY_SCHEMA_TYPE];
+    let mut definitions = Definitions::new();
     let mut after = String::new();
     loop {
         let page = library
-            .query(
-                ItemQuery {
+            .query_page(ItemQueryPageRequest {
+                query: ItemQuery {
                     scope: ItemQueryScope::All,
-                    predicate: ItemFilter {
-                        types: vec![schema_type.into()],
-                        properties: Vec::new(),
-                    }
-                    .into(),
+                    predicate: ItemPredicate::Or {
+                        predicates: kinds
+                            .into_iter()
+                            .map(|kind| {
+                                ItemFilter {
+                                    types: vec![kind.into()],
+                                    properties: Vec::new(),
+                                }
+                                .into()
+                            })
+                            .collect(),
+                    },
                     order: Vec::new(),
                 },
-                after,
-                128,
-            )
+                paths: vec![vec![SCHEMA_DEFINITION_PROPERTY.into()]],
+                after: after.clone(),
+                limit: 128,
+            })
             .await?;
-        for entry in &page.entries {
-            items.push(library.get(entry.item.id.clone()).await?);
+        for (entry, properties) in page.page.entries.into_iter().zip(page.properties) {
+            let Some(kind) = entry
+                .item
+                .types
+                .into_iter()
+                .find(|ty| kinds.contains(&ty.as_str()))
+            else {
+                return Err(ConnectError::internal("missing schema definition kind"));
+            };
+            let Some(mut value) = properties.values.into_iter().next().and_then(|v| v.value) else {
+                return Err(ConnectError::failed_precondition(
+                    "missing schema definition",
+                ));
+            };
+            let name = value
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| ConnectError::failed_precondition("unnamed schema definition"))?
+                .to_owned();
+            // The presentation index is installed by a separate durable command.
+            if kind == PROPERTY_SCHEMA_TYPE
+                && name == PRESENTATION_FACTS
+                && value["value_index"] == true
+            {
+                value["value_index"] = false.into();
+            }
+            definitions.entry((kind, name)).or_default().push(value);
         }
-        if !page.has_more || page.through.is_empty() {
+        if !page.page.has_more {
             break;
         }
-        after = page.through;
+        if page.page.through.is_empty() || page.page.through == after {
+            return Err(ConnectError::internal("schema pagination did not advance"));
+        }
+        after = page.page.through;
     }
-    Ok(items)
+    Ok(definitions)
+}
+
+/// A schema may be entirely absent. Any partial, conflicting or duplicate
+/// declaration is incompatible and must never trigger an attempted upgrade.
+fn installed(
+    existing: &Definitions,
+    sets: &[SchemaSet],
+    message: &'static str,
+) -> Result<bool, ConnectError> {
+    let mut found = false;
+    let mut missing = false;
+    for set in sets {
+        for mutation in set.mutations()? {
+            let ItemMutation::Create {
+                types, properties, ..
+            } = mutation
+            else {
+                continue;
+            };
+            let expected = &properties[SCHEMA_DEFINITION_PROPERTY];
+            let key = (
+                types[0].clone(),
+                expected["name"]
+                    .as_str()
+                    .expect("named schema declaration")
+                    .to_owned(),
+            );
+            match existing.get(&key).map(Vec::as_slice) {
+                None => missing = true,
+                Some([actual]) if actual == expected => found = true,
+                _ => return Err(ConnectError::failed_precondition(message)),
+            }
+        }
+    }
+    if found && missing {
+        return Err(ConnectError::failed_precondition(message));
+    }
+    Ok(found)
+}
+
+const INCOMPATIBLE_CATALOG: &str =
+    "incompatible existing catalog schema detected; rebuild library for current schema v4";
+const INCOMPATIBLE_SIMILARITY: &str =
+    "incompatible media similarity schema; rebuild library with the complete current declarations";
+
+// All three immutable commands form the current contract. Keep their payloads,
+// order and receipt identities identical to Catalog::initialize.
+fn similarity_sets() -> [SchemaSet; 3] {
+    [
+        media_similarity(),
+        media_similarity_v2(),
+        media_similarity_v3(),
+    ]
+}
+
+pub(super) async fn assert_v4_compatible(library: &Library) -> Result<(), ConnectError> {
+    let existing = definitions(library).await?;
+    if RETIRED_CATALOG_RELATIONS
+        .iter()
+        .any(|name| existing.contains_key(&(RELATION_SCHEMA_TYPE.into(), (*name).into())))
+    {
+        return Err(ConnectError::failed_precondition(INCOMPATIBLE_CATALOG));
+    }
+    installed(&existing, &[schema()], INCOMPATIBLE_CATALOG)?;
+    installed(&existing, &similarity_sets(), INCOMPATIBLE_SIMILARITY)?;
+    Ok(())
+}
+
+/// Check the complete current similarity contract without mutating the workspace.
+pub async fn similarity_schema_installed(library: &Library) -> Result<bool, ConnectError> {
+    installed(
+        &definitions(library).await?,
+        &similarity_sets(),
+        INCOMPATIBLE_SIMILARITY,
+    )
+}
+
+/// Install the current contract on an empty workspace. A replay receipt alone
+/// cannot prove that the original definitions are still live and unchanged.
+pub async fn ensure_similarity_schema(library: &Library) -> Result<bool, ConnectError> {
+    if similarity_schema_installed(library).await? {
+        return Ok(false);
+    }
+    let mut changed = false;
+    for set in similarity_sets() {
+        let command = set.command(library.space())?;
+        match library.client.item_apply(command).await {
+            Ok(result) if result.receipt.applied && result.receipt.durable => {
+                changed |= !result.receipt.duplicate;
+            }
+            Ok(_) => {
+                return Err(ConnectError::internal(
+                    "media similarity schema was not durably applied",
+                ));
+            }
+            Err(error)
+                if matches!(
+                    error.code,
+                    connectrpc::ErrorCode::Aborted | connectrpc::ErrorCode::AlreadyExists
+                ) && similarity_schema_installed(library).await? =>
+            {
+                return Ok(changed);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if !similarity_schema_installed(library).await? {
+        return Err(ConnectError::failed_precondition(INCOMPATIBLE_SIMILARITY));
+    }
+    Ok(changed)
 }
 
 /// The base Catalog seed is a durable command. Install the subscription declarations
@@ -211,8 +241,7 @@ pub(super) fn enrichment_properties() -> SchemaSet {
     set
 }
 
-/// Additive media-similarity schema declarations installed alongside base Catalog v4
-/// so existing v4 workspaces upgrade idempotently without mutating `trove:catalog:schema:v4`.
+/// First durable command of the current media similarity contract.
 pub fn media_similarity() -> SchemaSet {
     let mut set = SchemaSet::new(MEDIA_SIMILARITY_SCHEMA_ID);
     set.item_type(SIMILARITY_CLUSTER_TYPE);
@@ -287,7 +316,11 @@ pub fn media_similarity_v3() -> SchemaSet {
         (SIM_IGNORE_SIGNATURE, ItemSchemaValueType::String, true),
         (SIM_IGNORED_AT_MS, ItemSchemaValueType::Integer, true),
         (SIM_CANONICALIZE_ID, ItemSchemaValueType::String, true),
-        (SIM_CANONICALIZE_KEEP_FILE, ItemSchemaValueType::String, true),
+        (
+            SIM_CANONICALIZE_KEEP_FILE,
+            ItemSchemaValueType::String,
+            true,
+        ),
         (SIM_CANONICALIZE_UNDONE, ItemSchemaValueType::Bool, true),
         (
             SIM_CANONICALIZE_CREATED_AT_MS,

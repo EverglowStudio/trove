@@ -154,7 +154,6 @@ async fn main() -> Result<()> {
                 tracing::info!(
                     discovered = report.discovered_files,
                     phase0_clusters = report.phase0_clusters_flushed,
-                    backfilled_cluster_nums = report.backfilled_cluster_nums,
                     analyzed_ok = report.analyzed_ok,
                     analyzed_err = report.analyzed_errors,
                     lane1_flushed = report.lane1_files_flushed,
