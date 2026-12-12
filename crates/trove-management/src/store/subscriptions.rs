@@ -1473,9 +1473,24 @@ impl ManagementStore {
     }
 }
 
-pub(crate) enum SubscriptionEnabledCommandState {
-    Pending,
-    AlreadyApplied,
+async fn credential_pause(
+    tx: &DatabaseTransaction,
+    key: &SubscriptionKey,
+) -> Result<Option<(states::Model, String)>> {
+    let Some(row) = states::Entity::find_by_id(&key.item_id)
+        .filter(states::Column::WorkspaceId.eq(&key.workspace_id))
+        .filter(states::Column::PausedReason.eq("credentials"))
+        .one(tx)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let id =
+        records::read_subscription_ext_in(tx, &key.workspace_id, &row.provider_id, &key.item_id)
+            .await?
+            .and_then(|ext| ext.last_credential_pause_id)
+            .ok_or(Error::Schema)?;
+    Ok(Some((row, id)))
 }
 
 impl ManagementStore {
@@ -1487,7 +1502,7 @@ impl ManagementStore {
         key: &SubscriptionKey,
         enabled: bool,
         clear_credential_pause: bool,
-    ) -> Result<SubscriptionEnabledCommandState> {
+    ) -> Result<records::SubscriptionEnabledCommandReceipt> {
         uuid(command_id)?;
         validate_key(key)?;
         if clear_credential_pause && !enabled {
@@ -1508,96 +1523,48 @@ impl ManagementStore {
                 ) {
                     return Err(Error::Conflict);
                 }
-                return Ok(if existing.applied {
-                    SubscriptionEnabledCommandState::AlreadyApplied
-                } else {
-                    SubscriptionEnabledCommandState::Pending
-                });
+                return Ok(existing);
             }
+            // Freeze the target before the separate Catalog commit, including a no-op.
+            let target = if clear_credential_pause {
+                credential_pause(&tx, key).await?.map(|(_, id)| id)
+            } else {
+                None
+            };
             let receipt = records::SubscriptionEnabledCommandReceipt::new(
                 command_id.to_owned(),
                 key.workspace_id.clone(),
                 key.item_id.clone(),
                 enabled,
                 clear_credential_pause,
-                false,
+                target,
             );
             records::upsert_subscription_enabled_cmd_in(&tx, &receipt).await?;
-            Ok(SubscriptionEnabledCommandState::Pending)
+            Ok(receipt)
         }
         .await;
         finish(tx, result).await
     }
 
-    /// Remove an unapplied pending `SetSubscriptionEnabled` receipt when the catalog write fails.
-    pub(crate) async fn abort_subscription_enabled_command(&self, command_id: &str) -> Result<()> {
-        uuid(command_id)?;
-        let tx = self.begin().await?;
-        let result = async {
-            Self::lock(&tx).await?;
-            if let Some(existing) = records::read_subscription_enabled_cmd_in(&tx, command_id).await?
-                && !existing.applied
-            {
-                records::delete_subscription_enabled_cmd_in(&tx, command_id).await?;
-            }
-            Ok(())
-        }
-        .await;
-        finish(tx, result).await
-    }
-
-    /// Mark a non-clearing `SetSubscriptionEnabled` receipt applied after catalog commit.
+    /// Commit the receipt and any matching pause settlement in one transaction.
     pub(crate) async fn complete_subscription_enabled_command(
         &self,
-        command_id: &str,
         key: &SubscriptionKey,
-        enabled: bool,
-    ) -> Result<()> {
-        uuid(command_id)?;
-        validate_key(key)?;
-        let tx = self.begin().await?;
-        let result = async {
-            Self::lock(&tx).await?;
-            let Some(mut receipt) =
-                records::read_subscription_enabled_cmd_in(&tx, command_id).await?
-            else {
-                return Err(Error::Conflict);
-            };
-            if !receipt.matches_intent(&key.workspace_id, &key.item_id, enabled, false) {
-                return Err(Error::Conflict);
-            }
-            if !receipt.applied {
-                receipt.applied = true;
-                records::upsert_subscription_enabled_cmd_in(&tx, &receipt).await?;
-            }
-            Ok(())
-        }
-        .await;
-        finish(tx, result).await
-    }
-
-    /// Explicitly clear a credential pause once for `command_id` (for example after unlocking
-    /// an account without rotating credentials) by marking the receipt applied unconditionally
-    /// in the same SQL transaction, settling any abandoned failed run, and re-scheduling the
-    /// subscription for a fresh occurrence. Returns the abandoned local command ID when its
-    /// local stages should be reclaimed outside the lock.
-    pub(crate) async fn clear_credential_pause(
-        &self,
-        command_id: &str,
-        key: &SubscriptionKey,
-        now: i64,
+        prepared: &records::SubscriptionEnabledCommandReceipt,
     ) -> Result<Option<String>> {
-        uuid(command_id)?;
-        validate_key(key)?;
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
-            let Some(mut receipt) =
-                records::read_subscription_enabled_cmd_in(&tx, command_id).await?
-            else {
-                return Err(Error::Conflict);
-            };
-            if !receipt.matches_intent(&key.workspace_id, &key.item_id, true, true) {
+            let mut receipt = records::read_subscription_enabled_cmd_in(&tx, &prepared.command_id)
+                .await?
+                .ok_or(Error::Conflict)?;
+            if !receipt.matches_intent(
+                &key.workspace_id,
+                &key.item_id,
+                prepared.enabled,
+                prepared.clear_credential_pause,
+            ) || receipt.target_pause_id != prepared.target_pause_id
+            {
                 return Err(Error::Conflict);
             }
             if receipt.applied {
@@ -1605,16 +1572,16 @@ impl ManagementStore {
             }
             receipt.applied = true;
             records::upsert_subscription_enabled_cmd_in(&tx, &receipt).await?;
-            let Some(row) = states::Entity::find_by_id(&key.item_id)
-                .filter(states::Column::WorkspaceId.eq(&key.workspace_id))
-                .one(&tx)
-                .await?
-            else {
+            let Some(target) = receipt.target_pause_id else {
                 return Ok((false, None));
             };
-            if row.paused_reason.as_deref() != Some("credentials") {
+            let Some((row, current)) = credential_pause(&tx, key).await? else {
+                return Ok((false, None));
+            };
+            if target != current {
                 return Ok((false, None));
             }
+            let now = self.now_ms();
             let active_command_id = row.active_command_id.clone();
             let mut runtime = row.into_active_model();
             runtime.paused_reason = Set(None);
@@ -1775,6 +1742,9 @@ impl ManagementStore {
                     .unwrap_or_else(|| {
                         SubscriptionRuntimeExt::empty(&workspace_id, &provider_id, &item_id)
                     });
+            if auth_failed {
+                ext.last_credential_pause_id = Some(::uuid::Uuid::now_v7().to_string());
+            }
             let active_proof = ext
                 .active_run_proof
                 .take()

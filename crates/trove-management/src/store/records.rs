@@ -239,6 +239,9 @@ pub struct SubscriptionRuntimeExt {
     pub pending_filter_rebind: Option<PendingFilterRebind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run_proof: Option<ActiveRunCredentialProof>,
+    /// A retry can pause again on the same command. Previews have no active command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_credential_pause_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_proof: Option<LastRunExecutionProof>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -272,6 +275,7 @@ impl SubscriptionRuntimeExt {
             committed_filters: None,
             pending_filter_rebind: None,
             active_run_proof: None,
+            last_credential_pause_id: None,
             last_run_proof: None,
             retained_run_proofs: std::collections::BTreeMap::new(),
             completed_targets: std::collections::BTreeMap::new(),
@@ -308,6 +312,9 @@ impl SubscriptionRuntimeExt {
             if rebind.target_revision == 0 {
                 return Err(Error::Schema);
             }
+        }
+        if let Some(id) = &self.last_credential_pause_id {
+            uuid(id)?;
         }
         if let Some(active) = &self.active_run_proof {
             uuid(&active.command_id)?;
@@ -894,6 +901,7 @@ pub(crate) struct SubscriptionEnabledCommandReceipt {
     pub item_id: String,
     pub enabled: bool,
     pub clear_credential_pause: bool,
+    pub target_pause_id: Option<String>,
     pub applied: bool,
 }
 
@@ -904,7 +912,7 @@ impl SubscriptionEnabledCommandReceipt {
         item_id: String,
         enabled: bool,
         clear_credential_pause: bool,
-        applied: bool,
+        target_pause_id: Option<String>,
     ) -> Self {
         Self {
             version: EXT_VERSION,
@@ -913,7 +921,8 @@ impl SubscriptionEnabledCommandReceipt {
             item_id,
             enabled,
             clear_credential_pause,
-            applied,
+            target_pause_id,
+            applied: false,
         }
     }
 
@@ -926,6 +935,12 @@ impl SubscriptionEnabledCommandReceipt {
         uuid(&self.item_id)?;
         if self.clear_credential_pause && !self.enabled {
             return Err(Error::Schema);
+        }
+        if let Some(id) = &self.target_pause_id {
+            if !self.clear_credential_pause {
+                return Err(Error::Schema);
+            }
+            uuid(id)?;
         }
         Ok(())
     }
@@ -1508,13 +1523,6 @@ pub(crate) async fn upsert_subscription_enabled_cmd_in(
         receipt,
     )
     .await
-}
-
-pub(crate) async fn delete_subscription_enabled_cmd_in(
-    tx: &DatabaseTransaction,
-    command_id: &str,
-) -> Result<()> {
-    delete_ext_in(tx, KIND_SUBSCRIPTION_ENABLED_CMD, "", "", command_id).await
 }
 
 pub(crate) fn pending_mirror_pause_key(

@@ -457,14 +457,6 @@ impl Management {
         &self,
         r: SetSubscriptionEnabledRequest,
     ) -> Result<SubscriptionEntry> {
-        use crate::store::subscriptions::SubscriptionEnabledCommandState;
-
-        store::uuid(&r.command_id)?;
-        if r.clear_credential_pause && !r.enabled {
-            return Err(Error::Invalid(
-                "clear_credential_pause requires enabled = true",
-            ));
-        }
         let key = r
             .key
             .into_option()
@@ -473,7 +465,7 @@ impl Management {
         let library = self.store.library(&key.workspace_id)?;
         let (entry, reclaim_abandoned, should_wake) = {
             let _gate = self.store.subscription_gate.lock().await;
-            let cmd_state = self
+            let prepared = self
                 .store
                 .prepare_subscription_enabled_command(
                     &r.command_id,
@@ -482,40 +474,21 @@ impl Management {
                     r.clear_credential_pause,
                 )
                 .await?;
-            let item = match library
+            // Keep the pending intent across an interrupted or uncertain Catalog write.
+            let item = library
                 .catalog()
-                .set_subscription_enabled(r.command_id.clone(), key.item_id.clone(), r.enabled)
+                .set_subscription_enabled(r.command_id, key.item_id.clone(), r.enabled)
                 .await
-            {
-                Ok(item) => item,
-                Err(error) => {
-                    if matches!(cmd_state, SubscriptionEnabledCommandState::Pending) {
-                        let _ = self
-                            .store
-                            .abort_subscription_enabled_command(&r.command_id)
-                            .await;
-                    }
-                    return Err(catalog_error(error));
-                }
-            };
-            let (reclaim_abandoned, should_wake) = match cmd_state {
-                SubscriptionEnabledCommandState::AlreadyApplied => (None, false),
-                SubscriptionEnabledCommandState::Pending => {
-                    let reclaim = if r.clear_credential_pause {
-                        self.store
-                            .clear_credential_pause(&r.command_id, &key, self.store.now_ms())
-                            .await?
-                    } else {
-                        self.store
-                            .complete_subscription_enabled_command(&r.command_id, &key, r.enabled)
-                            .await?;
-                        None
-                    };
-                    (reclaim, true)
-                }
+                .map_err(catalog_error)?;
+            let reclaim = if prepared.applied {
+                None
+            } else {
+                self.store
+                    .complete_subscription_enabled_command(&key, &prepared)
+                    .await?
             };
             let entry = self.subscription_receipt(&library, item).await?;
-            (entry, reclaim_abandoned, should_wake)
+            (entry, reclaim, !prepared.applied)
         };
         if let Some(command_id) = reclaim_abandoned {
             self.reclaim_settled_subscription_stages(&command_id).await;

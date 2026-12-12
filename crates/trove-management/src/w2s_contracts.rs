@@ -3277,6 +3277,7 @@ async fn initial_window_edit_recovery_on_replay_and_direct_admission() {
         committed_filters: None,
         pending_filter_rebind: None,
         active_run_proof: None,
+        last_credential_pause_id: None,
         last_run_proof: None,
         retained_run_proofs: BTreeMap::new(),
         completed_targets: BTreeMap::new(),
@@ -4545,6 +4546,22 @@ async fn wait_returns_persisted_failure_after_reopen_with_recovery_selectors() {
 async fn clear_credential_pause_command_id_replay_and_conflict_safety() {
     use weft_ingest::jobs::{FailureKind, JobFailure, SourceTarget};
 
+    // Stop at the durable boundary between the Catalog and local receipt commits.
+    async fn interrupted_clear(host: &TestHost, key: &SubscriptionKey) -> String {
+        let command = id();
+        host.management
+            .store
+            .prepare_subscription_enabled_command(&command, key, true, true)
+            .await
+            .unwrap();
+        Library::local(host.owner.clone(), SPACE)
+            .catalog()
+            .set_subscription_enabled(command.clone(), key.item_id.clone(), true)
+            .await
+            .unwrap();
+        command
+    }
+
     let mut host = TestHost::open().await;
     host.attach_stub(CAPABLE_PROVIDER, "v1", None).await;
     let node = host.management.store.node_id.clone();
@@ -4737,7 +4754,8 @@ async fn clear_credential_pause_command_id_replay_and_conflict_safety() {
     assert!(staging_root.join(&stage1).exists());
 
     // 2. First clear_credential_pause = true clears R1 and reclaims stage1.
-    let clear_cmd = id();
+    let stale_clear = interrupted_clear(&host, &key1).await;
+    let clear_cmd = interrupted_clear(&host, &key1).await;
     let cleared = host
         .management
         .set_subscription_enabled(SetSubscriptionEnabledRequest {
@@ -4789,28 +4807,30 @@ async fn clear_credential_pause_command_id_replay_and_conflict_safety() {
         .unwrap();
     assert_eq!(host._ingest.reserved_staging_bytes(), 1536);
 
-    let replayed = host
-        .management
-        .set_subscription_enabled(SetSubscriptionEnabledRequest {
-            command_id: clear_cmd.clone(),
-            key: Some(key1.clone()).into(),
-            enabled: true,
-            clear_credential_pause: true,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        replayed.runtime.paused_reason.as_deref(),
-        Some("credentials"),
-        "replaying an already-applied clear_credential_pause command must not clobber R2"
-    );
-    assert_eq!(
-        replayed.runtime.active_command_id.as_deref(),
-        Some(run2.command_id.as_str())
-    );
-    assert_eq!(host._ingest.reserved_staging_bytes(), 1536);
-    assert!(staging_root.join(&stage2).exists());
+    for command_id in [stale_clear, clear_cmd.clone()] {
+        let replayed = host
+            .management
+            .set_subscription_enabled(SetSubscriptionEnabledRequest {
+                command_id,
+                key: Some(key1.clone()).into(),
+                enabled: true,
+                clear_credential_pause: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            replayed.runtime.paused_reason.as_deref(),
+            Some("credentials"),
+            "replaying a clear command for R1 must not clobber R2"
+        );
+        assert_eq!(
+            replayed.runtime.active_command_id.as_deref(),
+            Some(run2.command_id.as_str())
+        );
+        assert_eq!(host._ingest.reserved_staging_bytes(), 1536);
+        assert!(staging_root.join(&stage2).exists());
+    }
 
     // Disable subscription, then replay `clear_cmd` again: must preserve disabled state AND R2!
     host.management
@@ -4866,6 +4886,7 @@ async fn clear_credential_pause_command_id_replay_and_conflict_safety() {
         .await
         .unwrap();
     let key2 = entry2.key.into_option().unwrap();
+    let pending_noop = interrupted_clear(&host, &key2).await;
     let noop_clear_cmd = id();
     host.management
         .set_subscription_enabled(SetSubscriptionEnabledRequest {
@@ -4909,23 +4930,25 @@ async fn clear_credential_pause_command_id_replay_and_conflict_safety() {
         .unwrap();
     assert_eq!(host._ingest.reserved_staging_bytes(), 1536 + 512);
 
-    let replayed_noop = host
-        .management
-        .set_subscription_enabled(SetSubscriptionEnabledRequest {
-            command_id: noop_clear_cmd,
-            key: Some(key2.clone()).into(),
-            enabled: true,
-            clear_credential_pause: true,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        replayed_noop.runtime.paused_reason.as_deref(),
-        Some("credentials"),
-        "replaying a no-op clear command must not clear a later credential pause"
-    );
-    assert_eq!(host._ingest.reserved_staging_bytes(), 1536 + 512);
+    for command_id in [pending_noop, noop_clear_cmd] {
+        let replayed_noop = host
+            .management
+            .set_subscription_enabled(SetSubscriptionEnabledRequest {
+                command_id,
+                key: Some(key2.clone()).into(),
+                enabled: true,
+                clear_credential_pause: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            replayed_noop.runtime.paused_reason.as_deref(),
+            Some("credentials"),
+            "replaying a no-op clear command must not clear a later credential pause"
+        );
+        assert_eq!(host._ingest.reserved_staging_bytes(), 1536 + 512);
+    }
 
     // Verify check_offline accepts all persisted subscription-enabled-cmd receipts.
     let url = host.url.clone();
