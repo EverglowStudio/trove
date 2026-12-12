@@ -126,6 +126,78 @@ pub(crate) fn validate_policy(policy: &AutoCancelPolicy) -> Result<()> {
     Ok(())
 }
 
+const TARGET_DISABLED: &str = "auto_cancel_target_disabled";
+
+impl AutoCancelPolicy {
+    fn enabled_for(&self, target_key: &str) -> bool {
+        self.target_overrides
+            .get(target_key)
+            .copied()
+            .unwrap_or(self.enabled)
+    }
+
+    fn explicitly_disabled(&self, target_key: &str) -> bool {
+        self.target_overrides.get(target_key) == Some(&false)
+    }
+}
+
+/// A target opt-out applies to all scheduled sends, including manually scheduled ones.
+/// Explicit billing confirmations use a separate path. Never discard a verification fence.
+pub(super) async fn apply_target_overrides_in(
+    tx: &DatabaseTransaction,
+    account_id: &str,
+    provider_id: &str,
+    collection: &str,
+    policy: &AutoCancelPolicy,
+) -> Result<()> {
+    if !policy.target_overrides.values().any(|enabled| !enabled) {
+        return Ok(());
+    }
+    for effect in records::list_pending_effects_in(tx, Some(account_id)).await? {
+        if let records::PendingInventoryEffectPayload::AutoCancelCandidate {
+            provider_id: provider,
+            collection: source,
+            membership,
+            ..
+        } = &effect.payload
+            && provider == provider_id
+            && source == collection
+            && policy.explicitly_disabled(&membership.key.target.key)
+        {
+            records::delete_pending_effect_in(tx, provider_id, &effect.effect_key).await?;
+        }
+    }
+    for (workspace, mut res) in
+        records::list_inventory_auto_cancels_in(tx, Some(account_id), None).await?
+    {
+        if res.provider_id == provider_id
+            && res.collection.as_deref() == Some(collection)
+            && policy.explicitly_disabled(&res.target_key)
+            && matches!(
+                res.state,
+                AutoCancelState::Scheduled | AutoCancelState::Pulling | AutoCancelState::Reviewing
+            )
+        {
+            res.state = AutoCancelState::Revoked;
+            res.revoked_reason = Some(TARGET_DISABLED.into());
+            records::upsert_inventory_auto_cancel_in(tx, &workspace, &res).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn target_disabled_in(
+    tx: &DatabaseTransaction,
+    account_id: Uuid,
+    collection: &str,
+    target_key: &str,
+) -> Result<bool> {
+    Ok(super::publication::read_rule(tx, account_id, collection)
+        .await?
+        .and_then(|receipt| receipt.rule.auto_cancel)
+        .is_some_and(|policy| policy.explicitly_disabled(target_key)))
+}
+
 fn membership_eligible_charge_ms(membership: &p::Membership, now_ms: i64) -> Option<i64> {
     if membership.state != p::MembershipState::Active
         || membership.paid != Some(true)
@@ -142,7 +214,7 @@ fn membership_eligible_charge_ms(membership: &p::Membership, now_ms: i64) -> Opt
 /// 1. Revokes non-fenced reservations (and deletes obsolete pending candidates) whose membership
 ///    ended, turned off renewal, became unpaid, disappeared in a complete snapshot, or rolled over
 ///    to a different billing cycle.
-/// 2. When `rule.auto_cancel` is explicitly enabled, collects newly observed eligible memberships
+/// 2. When auto-cancel is enabled for the target, collects newly observed eligible memberships
 ///    that do not yet have a reservation across ANY workspace for
 ///    `(account_id, target_key, plan_key, billing_cycle_at_ms)`.
 ///    Rule-created candidates ALWAYS start with `anti_renewal_priority = false`.
@@ -260,7 +332,7 @@ pub(super) async fn reconcile_on_apply_in(
     let Some(rule) = rule.filter(|r| r.enabled) else {
         return Ok(Vec::new());
     };
-    let Some(policy) = rule.auto_cancel.as_ref().filter(|p| p.enabled) else {
+    let Some(policy) = rule.auto_cancel.as_ref() else {
         return Ok(Vec::new());
     };
 
@@ -273,7 +345,7 @@ pub(super) async fn reconcile_on_apply_in(
         let selected = (rule.include_targets.is_empty()
             || rule.include_targets.contains(target_key))
             && !rule.exclude_targets.contains(target_key);
-        if !selected {
+        if !selected || !policy.enabled_for(target_key) {
             continue;
         }
         let Some(charge_ms) = membership_eligible_charge_ms(membership, now_ms) else {
@@ -477,6 +549,17 @@ impl ManagementStore {
                 &terms.membership,
             )
             .await?;
+            // A worker may have fetched the pending effect before SetRule removed it.
+            if target_disabled_in(
+                &tx,
+                access.account.id,
+                &authoritative_collection,
+                target_key,
+            )
+            .await?
+            {
+                return Err(Error::Invalid(TARGET_DISABLED));
+            }
             if let Some(existing) = records::read_inventory_auto_cancel_in(
                 &tx,
                 workspace_id,
@@ -1633,6 +1716,16 @@ impl ManagementStore {
                         AutoCancelFenceOutcome::AlreadyTerminal(res),
                     ));
                 };
+                if target_disabled_in(&tx, access.account.id, &assoc.collection, &res.target_key)
+                    .await?
+                {
+                    res.state = AutoCancelState::Revoked;
+                    res.revoked_reason = Some(TARGET_DISABLED.into());
+                    records::upsert_inventory_auto_cancel_in(&tx, workspace_id, &res).await?;
+                    return Ok(AttemptOutcome::Done(
+                        AutoCancelFenceOutcome::AlreadyTerminal(res),
+                    ));
+                }
                 if assoc.item_id != item_id || assoc.created_config_revision != expected_rev {
                     res.state = AutoCancelState::Alerted;
                     res.alert = Some("subscription_config_revision_changed".into());

@@ -2018,6 +2018,7 @@ async fn w3a_mirror_cascade_pause_and_cross_account_shared_catalog() {
         ReconciliationMode::Mirror,
         Some(AutoCancelPolicy {
             enabled: true,
+            target_overrides: BTreeMap::new(),
             route: direct_route(),
             reason_id: None,
             anti_renewal_priority: false,
@@ -2616,6 +2617,7 @@ async fn w3a_auto_cancel_reservation_eligibility_and_charge_time() {
         ReconciliationMode::Conservative,
         Some(AutoCancelPolicy {
             enabled: true,
+            target_overrides: BTreeMap::new(),
             route: direct_route(),
             reason_id: Some("too_expensive".into()),
             anti_renewal_priority: false,
@@ -2817,6 +2819,7 @@ async fn run_settlement_gates_for_effect(effect: p::CancellationEffect, clock: V
         ReconciliationMode::Conservative,
         Some(AutoCancelPolicy {
             enabled: true,
+            target_overrides: BTreeMap::new(),
             route: direct_route(),
             reason_id: None,
             anti_renewal_priority: false,
@@ -3107,6 +3110,7 @@ async fn run_settlement_gates_for_effect(effect: p::CancellationEffect, clock: V
             ReconciliationMode::Conservative,
             Some(AutoCancelPolicy {
                 enabled: true,
+                target_overrides: BTreeMap::new(),
                 route: direct_route(),
                 reason_id: None,
                 anti_renewal_priority: false,
@@ -3430,6 +3434,7 @@ async fn run_failure_and_override_for_effect(effect: p::CancellationEffect, cloc
         ReconciliationMode::Conservative,
         Some(AutoCancelPolicy {
             enabled: true,
+            target_overrides: BTreeMap::new(),
             route: direct_route(),
             reason_id: Some("reason-a".into()),
             anti_renewal_priority: false,
@@ -3454,6 +3459,7 @@ async fn run_failure_and_override_for_effect(effect: p::CancellationEffect, cloc
                 ReconciliationMode::Conservative,
                 Some(AutoCancelPolicy {
                     enabled: true,
+                    target_overrides: BTreeMap::new(),
                     route: direct_route(),
                     reason_id: None,
                     anti_renewal_priority: true,
@@ -3474,6 +3480,7 @@ async fn run_failure_and_override_for_effect(effect: p::CancellationEffect, cloc
         ReconciliationMode::Conservative,
         Some(AutoCancelPolicy {
             enabled: true,
+            target_overrides: BTreeMap::new(),
             route: direct_route(),
             reason_id: None,
             anti_renewal_priority: false,
@@ -3491,6 +3498,7 @@ async fn run_failure_and_override_for_effect(effect: p::CancellationEffect, cloc
         ReconciliationMode::Conservative,
         Some(AutoCancelPolicy {
             enabled: true,
+            target_overrides: BTreeMap::new(),
             route: direct_route(),
             reason_id: None,
             anti_renewal_priority: false,
@@ -3512,6 +3520,7 @@ async fn run_failure_and_override_for_effect(effect: p::CancellationEffect, cloc
         ReconciliationMode::Conservative,
         Some(AutoCancelPolicy {
             enabled: true,
+            target_overrides: BTreeMap::new(),
             route: direct_route(),
             reason_id: Some("reason-a".into()),
             anti_renewal_priority: false,
@@ -3531,6 +3540,7 @@ async fn run_failure_and_override_for_effect(effect: p::CancellationEffect, cloc
         ReconciliationMode::Conservative,
         Some(AutoCancelPolicy {
             enabled: true,
+            target_overrides: BTreeMap::new(),
             route: direct_route(),
             reason_id: Some("reason-a".into()),
             anti_renewal_priority: false,
@@ -4039,6 +4049,7 @@ async fn run_single_send_and_restart_for_effect(
         ReconciliationMode::Conservative,
         Some(AutoCancelPolicy {
             enabled: true,
+            target_overrides: BTreeMap::new(),
             route: direct_route(),
             reason_id: Some("done".into()),
             anti_renewal_priority: false,
@@ -4460,6 +4471,7 @@ async fn w3a_p1_auth_revision_paused_and_collection_gates() {
         ReconciliationMode::Conservative,
         Some(AutoCancelPolicy {
             enabled: true,
+            target_overrides: BTreeMap::new(),
             route: direct_route(),
             reason_id: None,
             anti_renewal_priority: false,
@@ -4488,6 +4500,7 @@ async fn w3a_p1_auth_revision_paused_and_collection_gates() {
         ReconciliationMode::Conservative,
         Some(AutoCancelPolicy {
             enabled: true,
+            target_overrides: BTreeMap::new(),
             route: direct_route(),
             reason_id: None,
             anti_renewal_priority: false,
@@ -4505,6 +4518,7 @@ async fn w3a_p1_auth_revision_paused_and_collection_gates() {
         ReconciliationMode::Conservative,
         Some(AutoCancelPolicy {
             enabled: true,
+            target_overrides: BTreeMap::new(),
             route: direct_route(),
             reason_id: None,
             anti_renewal_priority: false,
@@ -4916,6 +4930,7 @@ async fn w3a_p1_checkpoint_proof_retention_and_finished_cutoff() {
         ReconciliationMode::Conservative,
         Some(AutoCancelPolicy {
             enabled: true,
+            target_overrides: BTreeMap::new(),
             route: direct_route(),
             reason_id: None,
             anti_renewal_priority: false,
@@ -4937,6 +4952,7 @@ async fn w3a_p1_checkpoint_proof_retention_and_finished_cutoff() {
         ReconciliationMode::Conservative,
         Some(AutoCancelPolicy {
             enabled: true,
+            target_overrides: BTreeMap::new(),
             route: direct_route(),
             reason_id: None,
             anti_renewal_priority: false,
@@ -4956,6 +4972,7 @@ async fn w3a_p1_checkpoint_proof_retention_and_finished_cutoff() {
         ReconciliationMode::Conservative,
         Some(AutoCancelPolicy {
             enabled: true,
+            target_overrides: BTreeMap::new(),
             route: direct_route(),
             reason_id: None,
             anti_renewal_priority: false,
@@ -5490,6 +5507,7 @@ async fn w3a_p1_fences_dedup_collection_pin_replay_and_durable_effects() {
         ReconciliationMode::Mirror,
         Some(AutoCancelPolicy {
             enabled: true,
+            target_overrides: BTreeMap::new(),
             route: direct_route(),
             reason_id: Some("done".into()),
             anti_renewal_priority: false,
@@ -6140,6 +6158,7 @@ async fn w3a_p1_large_retry_hash_bounded_audit_isolation_and_startup() {
         ReconciliationMode::Conservative,
         Some(AutoCancelPolicy {
             enabled: true,
+            target_overrides: BTreeMap::new(),
             route: direct_route(),
             reason_id: None,
             anti_renewal_priority: false,
@@ -6764,3 +6783,5 @@ async fn w3a_p1_whoami_guards_inflight_wake_and_mirror_filter_exclusion() {
     let (_root, url) = host.close().await;
     check_offline_url(&url).await;
 }
+
+mod target_overrides;

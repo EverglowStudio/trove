@@ -248,6 +248,9 @@ pub enum ReconciliationMode {
 #[serde(deny_unknown_fields)]
 pub struct AutoCancelPolicy {
     pub enabled: bool,
+    /// Exact membership target keys override the default across plans and billing cycles.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub target_overrides: std::collections::BTreeMap<String, bool>,
     pub route: RouteChoice,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_id: Option<String>,

@@ -102,7 +102,16 @@ impl ManagementStore {
             None,
             None,
         )?;
-        for target in rule.include_targets.iter().chain(&rule.exclude_targets) {
+        for target in rule
+            .include_targets
+            .iter()
+            .chain(&rule.exclude_targets)
+            .chain(
+                rule.auto_cancel
+                    .iter()
+                    .flat_map(|policy| policy.target_overrides.keys()),
+            )
+        {
             make_draft(
                 &rule,
                 &access.provider.provider_id,
@@ -126,6 +135,16 @@ impl ManagementStore {
             }
             if prior.as_ref().map_or(0, |rule| rule.revision) != expected_revision {
                 return Err(Error::Conflict);
+            }
+            if let Some(policy) = &rule.auto_cancel {
+                super::auto_cancel::apply_target_overrides_in(
+                    &tx,
+                    &account,
+                    &access.provider.provider_id,
+                    collection,
+                    policy,
+                )
+                .await?;
             }
             let revision = expected_revision.checked_add(1).ok_or(Error::Capacity)?;
             let next_pull_at_ms = if rule.enabled && rule.pull.is_some() {
