@@ -628,48 +628,42 @@ impl Management {
             }
             let mut parsed = Vec::with_capacity(succeeded.len());
             let mut batch_view_ids = std::collections::BTreeSet::new();
-            for (
-                plugin,
-                restart_spec,
-                uses_scratch,
-                browser_credentials,
-                capture_account_policy,
-            ) in succeeded
+            for (plugin, restart_spec, uses_scratch, browser_credentials, capture_account_policy) in
+                succeeded
             {
                 let plugin_id = plugin.manifest().plugin_id.clone();
-                let validation_error = if plugins.contains_key(&plugin_id)
-                    || plugins.len() + parsed.len() >= 64
-                {
-                    Some(Error::Conflict)
-                } else {
-                    match ProviderManifestMetadata::parse(&plugin.manifest().metadata) {
-                        Err(_) => Some(Error::Invalid("invalid plugin manifest metadata")),
-                        Ok(metadata) => {
-                            if let Some(view) = &metadata.view
-                                && (!batch_view_ids.insert(view.id.clone())
-                                    || plugins.values().any(|existing| {
-                                        existing
-                                            .metadata
-                                            .view
-                                            .as_ref()
-                                            .is_some_and(|v| v.id == view.id)
-                                    }))
-                            {
-                                Some(Error::Conflict)
-                            } else {
-                                parsed.push((
-                                    plugin,
-                                    restart_spec,
-                                    uses_scratch,
-                                    browser_credentials,
-                                    capture_account_policy,
-                                    metadata,
-                                ));
-                                continue;
+                let validation_error =
+                    if plugins.contains_key(&plugin_id) || plugins.len() + parsed.len() >= 64 {
+                        Some(Error::Conflict)
+                    } else {
+                        match ProviderManifestMetadata::parse(&plugin.manifest().metadata) {
+                            Err(_) => Some(Error::Invalid("invalid plugin manifest metadata")),
+                            Ok(metadata) => {
+                                if let Some(view) = &metadata.view
+                                    && (!batch_view_ids.insert(view.id.clone())
+                                        || plugins.values().any(|existing| {
+                                            existing
+                                                .metadata
+                                                .view
+                                                .as_ref()
+                                                .is_some_and(|v| v.id == view.id)
+                                        }))
+                                {
+                                    Some(Error::Conflict)
+                                } else {
+                                    parsed.push((
+                                        plugin,
+                                        restart_spec,
+                                        uses_scratch,
+                                        browser_credentials,
+                                        capture_account_policy,
+                                        metadata,
+                                    ));
+                                    continue;
+                                }
                             }
                         }
-                    }
-                };
+                    };
                 if let Some(error) = validation_error {
                     drop(plugins);
                     for id in attempted_ids {

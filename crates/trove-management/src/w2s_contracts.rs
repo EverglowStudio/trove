@@ -3994,7 +3994,10 @@ async fn scheduler_reclaims_settled_subscription_stages_and_preserves_credential
         let stage_name = stage_name.to_owned();
         async move {
             let key = crate::store::job_key(&command_id).unwrap();
-            let claim = jobs.claim(&key, &node, "test-worker", 60_000).await.unwrap();
+            let claim = jobs
+                .claim(&key, &node, "test-worker", 60_000)
+                .await
+                .unwrap();
             let root = jobs
                 .record_root(
                     &claim,
@@ -4068,11 +4071,19 @@ async fn scheduler_reclaims_settled_subscription_stages_and_preserves_credential
         .subscription(fail_sub_id.clone())
         .await
         .unwrap();
-    let caps = meta.subscription_capabilities(SubscriptionKind::PublicIdentity, "creator/terminal-fail");
+    let caps =
+        meta.subscription_capabilities(SubscriptionKind::PublicIdentity, "creator/terminal-fail");
     let run_fail = host
         .management
         .store
-        .admit_subscription(SPACE, &fail_item, "v1", None, caps, host.management.store.now_ms())
+        .admit_subscription(
+            SPACE,
+            &fail_item,
+            "v1",
+            None,
+            caps,
+            host.management.store.now_ms(),
+        )
         .await
         .unwrap()
         .unwrap();
@@ -4135,7 +4146,14 @@ async fn scheduler_reclaims_settled_subscription_stages_and_preserves_credential
     let run_auth = host
         .management
         .store
-        .admit_subscription(SPACE, &auth_item, "v1", None, caps, host.management.store.now_ms())
+        .admit_subscription(
+            SPACE,
+            &auth_item,
+            "v1",
+            None,
+            caps,
+            host.management.store.now_ms(),
+        )
         .await
         .unwrap()
         .unwrap();
@@ -4193,7 +4211,13 @@ async fn scheduler_reclaims_settled_subscription_stages_and_preserves_credential
     next_cfg.filters.video_quality = Some(SubscriptionVideoQuality::Best);
     library
         .catalog()
-        .update_subscription(id(), auth_sub_id.clone(), auth_item.revision, next_cfg, false)
+        .update_subscription(
+            id(),
+            auth_sub_id.clone(),
+            auth_item.revision,
+            next_cfg,
+            false,
+        )
         .await
         .unwrap();
 
@@ -4358,7 +4382,11 @@ async fn pull_claims_serialize_pre_admitted_same_account_runs_per_node() {
             .await
             .unwrap();
         let item_id = entry.key.into_option().unwrap().item_id;
-        let item = library.catalog().subscription(item_id.clone()).await.unwrap();
+        let item = library
+            .catalog()
+            .subscription(item_id.clone())
+            .await
+            .unwrap();
         host.management
             .store
             .admit_subscription(
@@ -4720,7 +4748,10 @@ async fn clear_credential_pause_command_id_replay_and_conflict_safety() {
         let stage_name = stage_name.to_owned();
         async move {
             let key = crate::store::job_key(&command_id).unwrap();
-            let claim = jobs.claim(&key, &node, "test-worker", 60_000).await.unwrap();
+            let claim = jobs
+                .claim(&key, &node, "test-worker", 60_000)
+                .await
+                .unwrap();
             let root = jobs
                 .record_root(
                     &claim,

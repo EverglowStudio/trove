@@ -1171,11 +1171,7 @@ async fn scheduler_serializes_same_account_while_running_other_accounts_and_anon
 
     // Releasing the first acct_a subscription MUST wake and run the second acct_a subscription
     // immediately while acct_b and anonymous are STILL open.
-    open.remove(first_a)
-        .unwrap()
-        .write_u8(b'r')
-        .await
-        .unwrap();
+    open.remove(first_a).unwrap().write_u8(b'r').await.unwrap();
     let (next_tag, mut second_a_gate) = accept_tagged_gate(&h).await;
     assert_eq!(next_tag, second_a_tag);
     second_a_gate.write_u8(b'r').await.unwrap();
@@ -1189,8 +1185,7 @@ async fn scheduler_serializes_same_account_while_running_other_accounts_and_anon
                 .await
                 .unwrap()
                 .into_owned();
-            (entry.runtime.active_command_id.is_none()
-                && entry.runtime.checkpoint == b"gated-head")
+            (entry.runtime.active_command_id.is_none() && entry.runtime.checkpoint == b"gated-head")
                 .then_some(())
         })
         .await;
@@ -1201,7 +1196,7 @@ async fn scheduler_serializes_same_account_while_running_other_accounts_and_anon
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn credential_pause_does_not_starve_account_and_unlock_recovery_resumes_without_revision_bump()
-{
+ {
     let h = Harness::open().await;
     let client = rpc::connect(&h.socket).await.unwrap();
     let (acct_a, rev1) = fixture_account_named(&h, "unlock-a", "ready").await;
@@ -1246,7 +1241,7 @@ async fn credential_pause_does_not_starve_account_and_unlock_recovery_resumes_wi
                 .into_owned();
             (entry.runtime.paused_reason.as_deref() == Some("credentials")
                 && entry.runtime.next_check_at_ms.is_none())
-                .then_some(())
+            .then_some(())
         })
         .await;
     }
@@ -1556,7 +1551,10 @@ async fn scheduler_serializes_remote_pull_admissions_per_account_on_same_node() 
             )
             .await
             .unwrap();
-        h.management.complete_subscription_pull(&proof).await.unwrap();
+        h.management
+            .complete_subscription_pull(&proof)
+            .await
+            .unwrap();
     };
     let PullClaim::Assigned((first_sub, first_start, first_claim)) = h
         .management

@@ -545,7 +545,11 @@ impl Management {
                     };
                     if self
                         .store
-                        .has_active_account_run(&config.execution_node_id, account_id, &item.item_id)
+                        .has_active_account_run(
+                            &config.execution_node_id,
+                            account_id,
+                            &item.item_id,
+                        )
                         .await?
                     {
                         guard.suppress_wake();
@@ -574,10 +578,9 @@ impl Management {
                 .store
                 .leave_credential_pause(&run, failed_revision, now, false)
                 .await?;
-            let abandoned = (left
-                && run.dry_request.is_none()
-                && run.execution_node_id == self.store.node_id)
-                .then_some(run.command_id);
+            let abandoned =
+                (left && run.dry_request.is_none() && run.execution_node_id == self.store.node_id)
+                    .then_some(run.command_id);
             Ok((left, abandoned, None))
         }
     }
@@ -601,7 +604,11 @@ impl Management {
     }
 
     #[cfg(test)]
-    pub(crate) async fn check_subscription_for_test(&self, workspace: &str, id: &str) -> Result<()> {
+    pub(crate) async fn check_subscription_for_test(
+        &self,
+        workspace: &str,
+        id: &str,
+    ) -> Result<()> {
         let library = self.store.library(workspace)?;
         if let Some(prepared) = self
             .prepare_subscription_check(workspace, &library, id)
