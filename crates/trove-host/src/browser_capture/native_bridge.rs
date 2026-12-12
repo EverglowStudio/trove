@@ -2231,7 +2231,9 @@ impl BridgeRuntime {
                     .as_option()
                     .is_some_and(|c| c.confirmation_id == cid)
         });
-        if !is_fresh_confirm && !is_exact_idempotent_replay {
+        if (!is_fresh_confirm && !is_exact_idempotent_replay)
+            || (is_fresh_confirm && !extract_quote_summary(&proto_quote).preview_complete)
+        {
             return Err(ExternalOpOutcomeError::Code(BridgeErrorCode::Conflict));
         }
         let quote = try_from_with_anchor(
@@ -3387,8 +3389,9 @@ fn populate_quote_summary_from_map(
                 "charge",
                 "debit",
             ],
-            64,
-        );
+            65,
+        )
+        .filter(|s| s.len() <= 64);
     }
     if summary.rate.is_none() {
         summary.rate = json_string_or_number(
@@ -3418,6 +3421,47 @@ fn populate_quote_summary_from_map(
     }
 }
 
+// Preserve the wire spelling of decimal numbers for display. Let serde_json delimit
+// strings (including escapes) and numbers, without ever parsing prices through f64.
+// Only this display copy changes. All digests use the original material.
+fn quote_display_json(mut bytes: &[u8]) -> Option<serde_json::Value> {
+    use serde::de::IgnoredAny;
+    serde_json::from_slice::<IgnoredAny>(bytes).ok()?;
+    let mut display = Vec::with_capacity(bytes.len());
+    while let Some(&first) = bytes.first() {
+        if !matches!(first, b'"' | b'-' | b'0'..=b'9') {
+            display.push(first);
+            bytes = &bytes[1..];
+            continue;
+        }
+        let mut tokens = serde_json::Deserializer::from_slice(bytes).into_iter::<IgnoredAny>();
+        tokens.next()?.ok()?;
+        let (token, rest) = bytes.split_at(tokens.byte_offset());
+        if first == b'"' {
+            display.extend_from_slice(token);
+        } else {
+            display.push(b'"');
+            display.extend_from_slice(token);
+            display.push(b'"');
+        }
+        bytes = rest;
+    }
+    serde_json::from_slice(&display).ok()
+}
+
+fn quote_decimal(text: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mantissa = match text.split_once(['e', 'E']) {
+        Some((m, e)) if e.parse::<i32>().is_ok() => m,
+        Some(_) => return false,
+        None => text,
+    };
+    match mantissa.split_once('.') {
+        Some((whole, fraction)) => digits(whole) && digits(fraction),
+        None => digits(mantissa),
+    }
+}
+
 fn extract_quote_summary(quote: &api::ExternalQuoteProposal) -> ExternalQuoteSummary {
     let (quote_digest, confirmation_digest) = try_from_with_anchor(
         |r: &OperationReceipt| r.quote.as_ref().expect("anchor type"),
@@ -3443,9 +3487,20 @@ fn extract_quote_summary(quote: &api::ExternalQuoteProposal) -> ExternalQuoteSum
     if let Some(bytes) = quote.confirmation.as_option().map(|m| m.value.as_slice())
         && !bytes.is_empty()
         && bytes.len() <= 32 * 1024
-        && let Ok(serde_json::Value::Object(map)) =
-            serde_json::from_slice::<serde_json::Value>(bytes)
+        && let Some(serde_json::Value::Object(mut map)) = quote_display_json(bytes)
     {
+        if map.get("additional_confirmation").and_then(|v| v.as_bool()) == Some(true) {
+            push_quote_field(&mut summary.fields, "additional_confirmation", "true");
+        }
+        if let Some(serde_json::Value::Object(fields)) = map.get("fields") {
+            // Structured terms take precedence over descriptive metadata. Do not
+            // echo private identifiers or duplicate the paid fields as raw rows.
+            populate_quote_summary_from_map(fields, &mut summary);
+            if let Some(minimum) = json_string_or_number(fields, &["min_fz"], 64) {
+                push_quote_field(&mut summary.fields, "min_fz", &minimum);
+            }
+            map.remove("fields");
+        }
         populate_quote_summary_from_map(&map, &mut summary);
         for nested_key in [
             "preview",
@@ -3462,16 +3517,41 @@ fn extract_quote_summary(quote: &api::ExternalQuoteProposal) -> ExternalQuoteSum
     }
 
     let has_digests = summary.quote_digest.is_some() && summary.confirmation_digest.is_some();
-    let has_paid_terms = summary.cost.is_some() || !summary.fields.is_empty();
-    let has_target_info = summary.display_name.is_some()
-        || summary.size_bytes.is_some()
-        || summary.size_label.is_some()
-        || summary.fields.len() >= 2;
-    summary.preview_complete = has_digests && has_paid_terms && has_target_info;
+    summary.preview_complete = has_digests
+        && summary.cost.as_deref().is_some_and(quote_decimal)
+        && summary.display_name.is_some()
+        && (summary.size_bytes.is_some() || summary.size_label.is_some())
+        && summary.rate.is_some();
     summary
 }
 
 fn extract_external_error_message(receipt: &ExternalReceipt) -> Option<String> {
+    if let Some(api::publication_job_record::Record::Full(job)) = receipt
+        .publication
+        .as_option()
+        .and_then(|p| p.job.as_option())
+        .and_then(|job| job.record.as_ref())
+    {
+        use api::PublicationJobState;
+        if job.state.to_i32() == PublicationJobState::PUBLICATION_JOB_STATE_CANCELLED as i32 {
+            return Some("publication_cancelled".into());
+        }
+        if job.state.to_i32() == PublicationJobState::PUBLICATION_JOB_STATE_FAILED as i32 {
+            return Some("publication_failed".into());
+        }
+    }
+    // The dispatch remains accepted even after inspection reports a failure.
+    match receipt
+        .observation
+        .as_option()
+        .and_then(|o| o.outcome.as_ref())
+    {
+        Some(external_inspection::Outcome::Rejected(_)) => {
+            return Some("inspection_rejected".into());
+        }
+        Some(external_inspection::Outcome::Unknown(_)) => return Some("inspection_unknown".into()),
+        _ => {}
+    }
     if let Some(diag) = receipt.last_dispatch_diagnostic.as_option() {
         let label = match diag.reason.to_i32() {
             r if r == ExternalDispatchReason::EXTERNAL_DISPATCH_REASON_NEED_CONFIRM as i32 => {
@@ -3508,14 +3588,6 @@ fn extract_external_error_message(receipt: &ExternalReceipt) -> Option<String> {
                 None => base.to_owned(),
             });
         }
-    }
-    if let Some(obs) = receipt.observation.as_option()
-        && let Some(external_inspection::Outcome::Rejected(mat)) = &obs.outcome
-        && mat.value.len() <= 32 * 1024
-        && let Ok(serde_json::Value::Object(map)) =
-            serde_json::from_slice::<serde_json::Value>(&mat.value)
-    {
-        return json_string_or_number(&map, &["error", "message", "reason"], 256);
     }
     None
 }
@@ -4216,6 +4288,81 @@ mod tests {
     }
 
     #[test]
+    fn external_operation_quote_preserves_decimal_spelling_and_escaped_names() {
+        let display = quote_display_json(
+            br#"{"fields":{"html_file_name":"part \"123\".zip","consume":1.234500E-42,"rate":"0.0010"}}"#,
+        )
+        .unwrap();
+        assert_eq!(display["fields"]["html_file_name"], r#"part "123".zip"#);
+        assert_eq!(display["fields"]["consume"], "1.234500E-42");
+        assert_eq!(display["fields"]["rate"], "0.0010");
+        assert!(quote_decimal("1.234500E-42"));
+        assert!(quote_decimal("0.00"));
+        assert!(!quote_decimal("unknown"));
+        assert!(!quote_decimal("-5"));
+        assert!(quote_display_json(br#"{"consume":01}"#).is_none());
+    }
+
+    #[test]
+    fn external_operation_receipt_projection_distinguishes_inspection_and_publication_failures() {
+        let mut receipt = ExternalReceipt {
+            state: ExternalState::EXTERNAL_STATE_ACCEPTED.into(),
+            ..Default::default()
+        };
+        for (outcome, expected) in [
+            (
+                external_inspection::Outcome::Pending(Default::default()),
+                None,
+            ),
+            (
+                external_inspection::Outcome::Rejected(Default::default()),
+                Some("inspection_rejected"),
+            ),
+            (
+                external_inspection::Outcome::Unknown(Default::default()),
+                Some("inspection_unknown"),
+            ),
+        ] {
+            receipt.observation = Some(api::ExternalInspection {
+                outcome: Some(outcome),
+                ..Default::default()
+            })
+            .into();
+            let result = project_external_receipt("node", "relay", &receipt, None);
+            assert_eq!(result.error_message.as_deref(), expected);
+            assert!(result.ready_digest.is_none());
+        }
+        receipt.observation = Default::default();
+        receipt.publication = Some(api::ExternalPublication {
+            request: Some(api::PublicationSubmitJob {
+                key: Some(api::PublicationJobKey {
+                    command_id: "original-job".into(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .into(),
+            job: Some(api::PublicationJobRecord {
+                record: Some(api::publication_job_record::Record::Full(Box::new(
+                    api::PublicationSnapshot {
+                        state: api::PublicationJobState::PUBLICATION_JOB_STATE_FAILED.into(),
+                        ..Default::default()
+                    },
+                ))),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .into();
+        let result = project_external_receipt("node", "relay", &receipt, None);
+        assert_eq!(result.job_command_id.as_deref(), Some("original-job"));
+        assert_eq!(result.error_message.as_deref(), Some("publication_failed"));
+        assert!(result.published_work_id.is_none());
+    }
+
+    #[test]
     fn external_operation_receipt_projection_sanitizes_quote_summary_ready_digest_publication_and_diagnostics()
      {
         let op_id = uuid::Uuid::now_v7().to_string();
@@ -4896,21 +5043,21 @@ mod tests {
                                     let conf_bytes = if incomplete_quote
                                         .load(std::sync::atomic::Ordering::SeqCst)
                                     {
-                                        b"{}".to_vec()
+                                        br#"{"fields":{"file_id":"opaque","rate":"1","min_fz":"9"}}"#.to_vec()
                                     } else {
-                                        serde_json::to_vec(&serde_json::json!({
-                                            "html_file_name": "bundle.zip",
-                                            "size_bytes": 10_485_760,
-                                            "html_file_size": "10.0 MB",
-                                            "consume": "10",
-                                            "rate": "1.0x",
-                                            "unit": "MB",
-                                            "expires_at_ms": 1_900_000_000_000_u64,
-                                            "fields": [
-                                                { "label": "Route", "value": "Direct" }
-                                            ]
-                                        }))
-                                        .unwrap()
+                                        br#"{
+                                            "fields": {
+                                                "html_file_name": "bundle.zip",
+                                                "html_file_size": 10.00000000000000000001,
+                                                "consume": 0.123456789012345678900,
+                                                "rate": "1.00",
+                                                "min_fz": 0.100,
+                                                "file_id": "opaque",
+                                                "secret_token": "private"
+                                            },
+                                            "additional_confirmation": true
+                                        }"#
+                                        .to_vec()
                                     };
                                     let req_mat = IntegrationMaterial {
                                         format: Some(fmt.clone()).into(),
@@ -5490,7 +5637,7 @@ mod tests {
         assert_eq!(selected.state, ExternalOperationState::Selected);
         assert_eq!(selected.revision, 1);
 
-        // #6: Bare/empty quote confirmation sets preview_complete = false!
+        // Ancillary fields alone are not a price or a target.
         return_incomplete_quote.store(true, std::sync::atomic::Ordering::SeqCst);
         let incomplete_quote_resp = send(BridgeAction::ExternalOperation {
             target_node_id: "nas-remote-1".into(),
@@ -5512,6 +5659,24 @@ mod tests {
         };
         assert!(!incomplete_quoted.quote.as_ref().unwrap().preview_complete);
         assert_eq!(incomplete_quoted.revision, 2);
+        let blocked = send(BridgeAction::ExternalOperation {
+            target_node_id: "nas-remote-1".into(),
+            provider: "trove.relay-provider".into(),
+            operation: ExternalOperationAction::Confirm {
+                command_id: None,
+                operation_id: op_id.clone(),
+                expected_revision: 2,
+                accept_exact_request: true,
+            },
+        })
+        .await;
+        assert!(matches!(
+            blocked.result,
+            BridgeResult::Error {
+                code: BridgeErrorCode::Conflict,
+                ..
+            }
+        ));
 
         // Full verified quote preview sets preview_complete = true and populates structured fields!
         let quote_resp = send(BridgeAction::ExternalOperation {
@@ -5536,10 +5701,18 @@ mod tests {
         let q = quoted.quote.as_ref().expect("quote summary");
         assert!(q.preview_complete);
         assert_eq!(q.display_name.as_deref(), Some("bundle.zip"));
-        assert_eq!(q.size_bytes, Some(10_485_760));
-        assert_eq!(q.size_label.as_deref(), Some("10.0 MB"));
-        assert_eq!(q.cost.as_deref(), Some("10"));
-        assert_eq!(q.fields.len(), 1);
+        assert_eq!(q.size_bytes, None);
+        assert_eq!(q.size_label.as_deref(), Some("10.00000000000000000001"));
+        assert_eq!(q.cost.as_deref(), Some("0.123456789012345678900"));
+        assert_eq!(q.rate.as_deref(), Some("1.00"));
+        assert_eq!(q.unit, None);
+        assert_eq!(
+            q.fields
+                .iter()
+                .map(|f| (f.label.as_str(), f.value.as_str()))
+                .collect::<Vec<_>>(),
+            [("additional_confirmation", "true"), ("min_fz", "0.100")]
+        );
         assert_eq!(q.quote_digest.as_deref().map(str::len), Some(64));
         assert_eq!(q.confirmation_digest.as_deref().map(str::len), Some(64));
 

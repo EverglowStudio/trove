@@ -809,6 +809,26 @@ export function initUnifiedUi({
     };
   }
 
+  function hasPaidPreview(quote) {
+    return quote?.preview_complete === true && Boolean(
+      quote.quote_digest && quote.confirmation_digest && quote.display_name?.trim()
+      && quote.cost?.trim() && quote.rate?.trim()
+      && (quote.size_label?.trim() || quote.size_bytes != null)
+    );
+  }
+
+  function relayProgress(state) {
+    if (state.phase === "published") return `已确认发布入库 (作品 ${state.publishedWorkId})。`;
+    if (state.errorMessage) return state.errorMessage;
+    if (state.phase === "publishing") return "已提交入库，请核对原任务的发布结果。";
+    if (state.phase === "accepted") {
+      return state.readyDigest ? "文件已就绪，请点击「入库 (Publish)」。" : "上游处理中，请稍后再次刷新。";
+    }
+    if (state.phase === "confirmed") return "该报价已确认，可直接点击「继续派发 (Dispatch)」。";
+    if (state.quoteChangedOnReconcile) return "报价条款已更新，请重新核对最新费用后再确认。";
+    return "已同步操作状态。";
+  }
+
   function applyExternalReceiptToRelayState(prevState, receipt, { isReconcile = false } = {}) {
     const prev = prevState ?? emptyRelayState();
     const nextQuote = receipt.quote ?? null;
@@ -835,8 +855,19 @@ export function initUnifiedUi({
 
     if (next.publishedWorkId) {
       next.phase = "published";
+      next.errorMessage = null;
+    } else if (next.jobCommandId) {
+      next.phase = next.errorMessage ? "failed" : "publishing";
+      if (next.errorMessage === "publication_failed") next.errorMessage = "入库任务失败，请核对原任务。";
+      if (next.errorMessage === "publication_cancelled") next.errorMessage = "入库任务已取消。";
     } else if (receipt.state === "accepted") {
-      next.phase = "accepted";
+      if (next.errorMessage === "inspection_rejected") {
+        next.phase = "failed";
+        next.errorMessage = "上游任务失败或已过期，无法入库。";
+      } else {
+        next.phase = "accepted";
+        if (next.errorMessage === "inspection_unknown") next.errorMessage = "上游状态未知，请再次检查。";
+      }
     } else if (receipt.state === "quoted") {
       if (next.confirmationId) {
         // Already confirmed durably: resume directly at Dispatch using existing confirmation_id.
@@ -1005,7 +1036,9 @@ export function initUnifiedUi({
         operation: quoteOp
       }
     });
-    if (quoteResp?.result?.type !== "external_operation") {
+    const quoted = quoteResp?.result?.result;
+    if (quoteResp?.result?.type !== "external_operation" || quoted?.operation_id !== operationId
+        || quoted.provider !== relay.provider || quoted.target_node_id !== targetNodeId) {
       const code = quoteResp?.result?.code ?? "host_unavailable";
       relayRequestStates.set(req.id, {
         ...emptyRelayState(),
@@ -1017,11 +1050,10 @@ export function initUnifiedUi({
       if (feedback) feedback.textContent = `获取报价失败 (${code})`;
       return;
     }
-    const quoted = quoteResp.result.result;
     const nextState = applyExternalReceiptToRelayState(relayRequestStates.get(req.id), quoted);
     relayRequestStates.set(req.id, nextState);
     if (feedback) {
-      feedback.textContent = nextState.quote?.preview_complete
+      feedback.textContent = hasPaidPreview(nextState.quote)
         ? "已获取报价，请核对详情后点击「确认并派发」。"
         : "已获取报价，但报价确认详情不完整，暂不可启用付费确认。";
     }
@@ -1065,8 +1097,6 @@ export function initUnifiedUi({
       if (req.selected_ref_format_name) selectOp.selected_ref_format_name = req.selected_ref_format_name;
       if (req.selected_ref_format_version) selectOp.selected_ref_format_version = req.selected_ref_format_version;
       if (req.selected_key) selectOp.selected_key = req.selected_key;
-      if (req.format_name) selectOp.format_name = req.format_name;
-      if (req.format_version) selectOp.format_version = req.format_version;
 
       const selectResp = await api.runtime.sendMessage({
         type: "bridge_rpc",
@@ -1130,155 +1160,85 @@ export function initUnifiedUi({
     }
   }
 
-  async function runPublishForAcceptedState(relay, req, state, targetNodeId, node) {
+  // A lost response may follow a committed write. Only Get may reconcile it.
+  async function runRelayStep(relay, state, targetNodeId, operation) {
     const feedback = el("relay-feedback");
-    if (!state.readyDigest) return;
-    const publishCmdId = uuidv7();
-    const publishOp = {
-      op: "publish",
-      command_id: publishCmdId,
-      operation_id: state.operationId,
-      expected_revision: state.revision,
-      ready_digest: state.readyDigest,
-      name: state.quote?.display_name || req.label
-    };
-    if (req.route_mode || node?.default_route_mode) {
-      publishOp.route_mode = req.route_mode || node.default_route_mode;
-    }
-    const pubResp = await api.runtime.sendMessage({
-      type: "bridge_rpc",
-      action: {
-        kind: "external_operation",
-        target_node_id: targetNodeId,
-        provider: relay.provider,
-        operation: publishOp
+    const action = { kind: "external_operation", target_node_id: targetNodeId, provider: relay.provider, operation };
+    const response = await api.runtime.sendMessage({ type: "bridge_rpc", action }).catch(() => null);
+    const result = response?.result;
+    const receipt = result?.type === "external_operation" ? result.result : null;
+    const matched = receipt && receipt.operation_id === state.operationId
+      && receipt.provider === relay.provider && receipt.target_node_id === targetNodeId
+      && (!state.jobCommandId || receipt.job_command_id === state.jobCommandId)
+      && Number.isSafeInteger(receipt.revision) && receipt.revision >= (state.revision ?? 0);
+    if (!matched) {
+      if (isUncertainExternalResult(result)) {
+        recordUncertainExternalOpInUi(response.request_id, result, {
+          external_op: operation.op, operation_id: state.operationId, command_id: operation.command_id,
+          provider: relay.provider, target_node_id: targetNodeId
+        });
       }
-    });
-    if (isUncertainExternalResult(pubResp?.result)) {
       state.phase = "unconfirmed";
-      state.errorMessage = "发布入库结果未确认 (unconfirmed)，请先核对操作状态。";
-      recordUncertainExternalOpInUi(pubResp.request_id, pubResp.result, {
-        external_op: "publish",
-        provider: relay.provider,
-        operation_id: state.operationId,
-        command_id: publishCmdId,
-        target_node_id: targetNodeId
-      });
-      if (feedback) feedback.textContent = state.errorMessage;
-      return;
-    }
-    if (pubResp?.result?.type !== "external_operation") {
-      state.phase = "accepted";
-      state.errorMessage = `入库失败 (${pubResp?.result?.code ?? "host_unavailable"})，可稍后重试入库。`;
-      if (feedback) feedback.textContent = state.errorMessage;
-      return;
-    }
-    const pubRes = pubResp.result.result;
-    state.revision = pubRes.revision;
-    state.readyDigest = pubRes.ready_digest ?? state.readyDigest;
-    state.jobCommandId = pubRes.job_command_id ?? state.jobCommandId;
-    state.errorMessage = pubRes.error_message ?? null;
-    // Only report "已入库" when Rust actually proves publication with `published_work_id`.
-    if (pubRes.published_work_id) {
-      state.publishedWorkId = pubRes.published_work_id;
-      state.phase = "published";
-      if (feedback) feedback.textContent = `已确认发布入库 (作品 ${pubRes.published_work_id})。`;
-    } else if (pubRes.state === "rejected" || pubRes.error_message) {
-      state.phase = "error";
-      state.errorMessage = pubRes.error_message || "发布入库失败，未生成作品记录。";
-      if (feedback) feedback.textContent = state.errorMessage;
+      state.errorMessage = operation.op === "publish"
+        ? "入库结果未确认，节点可能仍在执行，请核对原操作，切勿重复提交。"
+        : `操作结果未确认 (${result?.code ?? "unconfirmed"})，请核对原操作，切勿重复提交。`;
+    } else if (operation.op === "confirm" && (
+      receipt.state !== "quoted" || receipt.confirmation_id !== operation.command_id
+      || receipt.quote?.quote_digest !== state.quote.quote_digest
+      || receipt.quote?.confirmation_digest !== state.quote.confirmation_digest
+      || !hasPaidPreview(receipt.quote)
+    )) {
+      state.phase = "unconfirmed";
+      state.errorMessage = "确认回执与报价不符，已停止派发，请核对原操作。";
     } else {
-      state.phase = "accepted";
-      state.errorMessage = "入库尚未完成，请点击「刷新状态 (Inspect)」核对。";
-      if (feedback) feedback.textContent = state.errorMessage;
+      Object.assign(state, applyExternalReceiptToRelayState(state, receipt, { isReconcile: operation.op === "get" }));
+      if (operation.op === "publish" && !state.jobCommandId && !state.publishedWorkId) {
+        state.phase = "unconfirmed";
+        state.errorMessage ||= "尚未收到入库回执，请核对原操作。";
+      }
     }
+    if (feedback) feedback.textContent = relayProgress(state);
+    return Boolean(matched);
+  }
+
+  async function runPublishForAcceptedState(relay, req, state, targetNodeId, node) {
+    if (state.phase !== "accepted" || !state.readyDigest || state.jobCommandId || state.errorMessage
+        || !state.quote?.display_name) return;
+    const publish = {
+      op: "publish", command_id: uuidv7(), operation_id: state.operationId,
+      expected_revision: state.revision, ready_digest: state.readyDigest, name: state.quote.display_name
+    };
+    if (req.route_mode || node?.default_route_mode) publish.route_mode = req.route_mode || node.default_route_mode;
+    state.phase = "publishing";
+    renderRelayCard();
+    await runRelayStep(relay, state, targetNodeId, publish);
     await refreshBridgeState();
   }
 
-  async function runDispatchForConfirmedState(relay, req, state, targetNodeId, node) {
-    const feedback = el("relay-feedback");
-    const dispatchCmdId = uuidv7();
-    const dispatchOp = {
-      op: "dispatch",
-      command_id: dispatchCmdId,
-      operation_id: state.operationId,
-      expected_revision: state.revision,
-      confirmation_id: state.confirmationId
+  async function runInspectForAcceptedState(relay, req, state, targetNodeId, node) {
+    if (state.phase !== "accepted" || state.jobCommandId) return;
+    const inspect = {
+      op: "inspect", command_id: uuidv7(), operation_id: state.operationId, expected_revision: state.revision
     };
-    if (req.route_mode || node?.default_route_mode) {
-      dispatchOp.route_mode = req.route_mode || node.default_route_mode;
-    }
-    const dispatchResp = await api.runtime.sendMessage({
-      type: "bridge_rpc",
-      action: {
-        kind: "external_operation",
-        target_node_id: targetNodeId,
-        provider: relay.provider,
-        operation: dispatchOp
-      }
-    });
-    if (isUncertainExternalResult(dispatchResp?.result)) {
-      state.phase = "unconfirmed";
-      state.errorMessage = "派发结果未确认 (unconfirmed)，请先核对操作状态，切勿重复提交。";
-      recordUncertainExternalOpInUi(dispatchResp.request_id, dispatchResp.result, {
-        external_op: "dispatch",
-        provider: relay.provider,
-        operation_id: state.operationId,
-        command_id: dispatchCmdId,
-        target_node_id: targetNodeId
-      });
-      if (feedback) feedback.textContent = state.errorMessage;
-      return;
-    }
-    if (dispatchResp?.result?.type !== "external_operation") {
-      state.phase = "error";
-      state.errorMessage = `派发失败 (${dispatchResp?.result?.code ?? "host_unavailable"})`;
-      if (feedback) feedback.textContent = state.errorMessage;
-      return;
-    }
+    if (req.route_mode || node?.default_route_mode) inspect.route_mode = req.route_mode || node.default_route_mode;
+    renderRelayCard();
+    await runRelayStep(relay, state, targetNodeId, inspect);
+  }
 
-    let latest = dispatchResp.result.result;
-    const mapped = applyExternalReceiptToRelayState(state, latest);
-    Object.assign(state, mapped);
-
-    if (latest.state === "accepted") {
-      // Optionally inspect once immediately if not yet ready, then publish only if ready.
-      if (!state.readyDigest && !state.publishedWorkId) {
-        const inspectOp = {
-          op: "inspect",
-          command_id: uuidv7(),
-          operation_id: state.operationId,
-          expected_revision: state.revision
-        };
-        if (req.route_mode || node?.default_route_mode) {
-          inspectOp.route_mode = req.route_mode || node.default_route_mode;
-        }
-        const inspectResp = await api.runtime.sendMessage({
-          type: "bridge_rpc",
-          action: {
-            kind: "external_operation",
-            target_node_id: targetNodeId,
-            provider: relay.provider,
-            operation: inspectOp
-          }
-        }).catch(() => null);
-        if (inspectResp?.result?.type === "external_operation") {
-          latest = inspectResp.result.result;
-          Object.assign(state, applyExternalReceiptToRelayState(state, latest));
-        }
-      }
-      if (state.readyDigest && !state.publishedWorkId) {
-        await runPublishForAcceptedState(relay, req, state, targetNodeId, node);
-        return;
-      }
-      if (feedback) {
-        feedback.textContent = state.publishedWorkId
-          ? `已确认发布入库 (作品 ${state.publishedWorkId})。`
-          : "上游已受理，尚未就绪。可点击「刷新状态 (Inspect)」检查进度并入库。";
-      }
-      await refreshBridgeState();
-    } else if (feedback) {
-      feedback.textContent = state.errorMessage || `操作状态：${latest.state}`;
+  async function runDispatchForConfirmedState(relay, req, state, targetNodeId, node) {
+    const dispatch = {
+      op: "dispatch", command_id: uuidv7(), operation_id: state.operationId,
+      expected_revision: state.revision, confirmation_id: state.confirmationId
+    };
+    if (req.route_mode || node?.default_route_mode) dispatch.route_mode = req.route_mode || node.default_route_mode;
+    state.phase = "dispatching";
+    renderRelayCard();
+    await runRelayStep(relay, state, targetNodeId, dispatch);
+    if (state.phase === "accepted" && !state.readyDigest && !state.errorMessage) {
+      await runInspectForAcceptedState(relay, req, state, targetNodeId, node);
+    }
+    if (state.phase === "accepted" && state.readyDigest && !state.errorMessage) {
+      await runPublishForAcceptedState(relay, req, state, targetNodeId, node);
     }
   }
 
@@ -1288,7 +1248,7 @@ export function initUnifiedUi({
     if (!state || state.phase !== "quoted" || !state.operationId || !state.revision) return;
     const feedback = el("relay-feedback");
     // Require a verified complete price preview bound to this quote revision before enabling paid consent.
-    if (!state.quote?.preview_complete) {
+    if (!hasPaidPreview(state.quote)) {
       state.errorMessage = "报价确认详情不完整，无法启用付费确认。";
       if (feedback) feedback.textContent = state.errorMessage;
       renderRelayCard();
@@ -1308,49 +1268,17 @@ export function initUnifiedUi({
     }
     const node = (bridgeState.nodes ?? []).find((n) => n.node_id === targetNodeId);
     relayBusy = true;
-    state.phase = "dispatching";
+    state.phase = "confirming";
     state.quoteChangedOnReconcile = false;
     renderRelayCard();
     try {
-      const confirmCmdId = uuidv7();
-      const confirmResp = await api.runtime.sendMessage({
-        type: "bridge_rpc",
-        action: {
-          kind: "external_operation",
-          target_node_id: targetNodeId,
-          provider: relay.provider,
-          operation: {
-            op: "confirm",
-            command_id: confirmCmdId,
-            operation_id: state.operationId,
-            expected_revision: state.revision,
-            accept_exact_request: true
-          }
-        }
+      await runRelayStep(relay, state, targetNodeId, {
+        op: "confirm", command_id: uuidv7(), operation_id: state.operationId,
+        expected_revision: state.revision, accept_exact_request: true
       });
-      if (isUncertainExternalResult(confirmResp?.result)) {
-        state.phase = "unconfirmed";
-        state.errorMessage = "确认请求结果未确认 (unconfirmed)，请先核对操作状态。";
-        recordUncertainExternalOpInUi(confirmResp.request_id, confirmResp.result, {
-          external_op: "confirm",
-          provider: relay.provider,
-          operation_id: state.operationId,
-          command_id: confirmCmdId,
-          target_node_id: targetNodeId
-        });
-        if (feedback) feedback.textContent = state.errorMessage;
-        return;
+      if (state.phase === "confirmed") {
+        await runDispatchForConfirmedState(relay, req, state, targetNodeId, node);
       }
-      if (confirmResp?.result?.type !== "external_operation") {
-        state.phase = "error";
-        state.errorMessage = `确认失败 (${confirmResp?.result?.code ?? "host_unavailable"})`;
-        if (feedback) feedback.textContent = state.errorMessage;
-        return;
-      }
-      const confirmed = confirmResp.result.result;
-      state.revision = confirmed.revision;
-      state.confirmationId = confirmed.confirmation_id || confirmCmdId;
-      await runDispatchForConfirmedState(relay, req, state, targetNodeId, node);
     } finally {
       relayBusy = false;
       renderRelayCard();
@@ -1360,7 +1288,7 @@ export function initUnifiedUi({
   async function dispatchConfirmedRelayRequest(relay, req) {
     if (relayBusy || !relay || !req) return;
     const state = relayRequestStates.get(req.id);
-    if (!state || state.phase !== "confirmed" || !state.operationId || !state.revision || !state.confirmationId) return;
+    if (!state || state.phase !== "confirmed" || !state.operationId || !state.revision || !state.confirmationId || !hasPaidPreview(state.quote)) return;
     const feedback = el("relay-feedback");
     const targetNodeId = effectiveCaptureNodeId();
     if (!targetNodeId) {
@@ -1369,8 +1297,6 @@ export function initUnifiedUi({
     }
     const node = (bridgeState.nodes ?? []).find((n) => n.node_id === targetNodeId);
     relayBusy = true;
-    state.phase = "dispatching";
-    renderRelayCard();
     try {
       // Resume directly at Dispatch using the existing durable confirmation_id (never re-confirming).
       await runDispatchForConfirmedState(relay, req, state, targetNodeId, node);
@@ -1387,38 +1313,10 @@ export function initUnifiedUi({
     const targetNodeId = effectiveCaptureNodeId();
     if (!targetNodeId) return;
     const node = (bridgeState.nodes ?? []).find((n) => n.node_id === targetNodeId);
-    const feedback = el("relay-feedback");
     relayBusy = true;
     renderRelayCard();
     try {
-      const inspectOp = {
-        op: "inspect",
-        command_id: uuidv7(),
-        operation_id: state.operationId,
-        expected_revision: state.revision
-      };
-      if (req.route_mode || node?.default_route_mode) {
-        inspectOp.route_mode = req.route_mode || node.default_route_mode;
-      }
-      const resp = await api.runtime.sendMessage({
-        type: "bridge_rpc",
-        action: {
-          kind: "external_operation",
-          target_node_id: targetNodeId,
-          provider: relay.provider,
-          operation: inspectOp
-        }
-      });
-      if (resp?.result?.type === "external_operation") {
-        Object.assign(state, applyExternalReceiptToRelayState(state, resp.result.result));
-        if (feedback) {
-          feedback.textContent = state.publishedWorkId
-            ? `已确认发布入库 (作品 ${state.publishedWorkId})。`
-            : (state.readyDigest ? "文件已就绪，请点击「入库 (Publish)」。" : "上游处理中，请稍后再次刷新。");
-        }
-      } else if (feedback) {
-        feedback.textContent = `刷新状态失败 (${resp?.result?.code ?? "host_unavailable"})`;
-      }
+      await runInspectForAcceptedState(relay, req, state, targetNodeId, node);
     } finally {
       relayBusy = false;
       renderRelayCard();
@@ -1484,36 +1382,11 @@ export function initUnifiedUi({
     relayBusy = true;
     renderRelayCard();
     try {
-      const resp = await api.runtime.sendMessage({
-        type: "bridge_rpc",
-        action: {
-          kind: "external_operation",
-          target_node_id: targetNodeId,
-          provider: relay.provider,
-          operation: {
-            op: "get",
-            operation_id: state.operationId
-          }
-        }
-      });
-      if (resp?.result?.type === "external_operation") {
-        const current = resp.result.result;
-        const nextState = applyExternalReceiptToRelayState(state, current, { isReconcile: true });
-        relayRequestStates.set(req.id, nextState);
-        // Clear reconciled unconfirmed entries for this exact operation_id.
+      const matched = await runRelayStep(relay, state, targetNodeId, { op: "get", operation_id: state.operationId });
+      if (matched) {
         unconfirmedOps = unconfirmedOps.filter(
           (op) => !(op.action_kind === "external_operation" && op.operation_id === state.operationId)
         );
-        const feedback = el("relay-feedback");
-        if (feedback) {
-          if (nextState.phase === "confirmed") {
-            feedback.textContent = "该报价已确认，可直接点击「继续派发 (Dispatch)」。";
-          } else if (nextState.quoteChangedOnReconcile) {
-            feedback.textContent = "报价条款已更新，请重新核对最新费用后再确认。";
-          } else {
-            feedback.textContent = `已同步操作状态：${current.state}`;
-          }
-        }
         await refreshBridgeState();
       }
     } finally {
@@ -1686,8 +1559,11 @@ export function initUnifiedUi({
           quoted: ["待确认", "pending"],
           confirmed: ["已确认待派发", "pending"],
           needs_requote: ["需重新报价", "attention"],
+          confirming: ["确认中…", "pending"],
           dispatching: ["派发中…", "pending"],
           accepted: ["已受理", "pending"],
+          publishing: ["入库待核对", "pending"],
+          failed: ["失败", "attention"],
           published: ["已入库", "positive"],
           unconfirmed: ["状态未确认", "attention"],
           cancelled: ["已取消", "neutral"],
@@ -1709,26 +1585,30 @@ export function initUnifiedUi({
           head.append(title, badge);
           box.append(head);
 
-          if (st.quote && ["quoted", "confirmed", "dispatching", "accepted", "published"].includes(st.phase)) {
+          if (st.quote && ["quoted", "confirming", "confirmed", "dispatching", "accepted", "publishing", "published", "unconfirmed", "failed"].includes(st.phase)) {
             const qBox = doc.createElement("div");
             qBox.className = "relay-quote-box";
             const qParts = [];
             if (st.quote.display_name) qParts.push(`文件: ${st.quote.display_name}`);
             if (st.quote.size_label) qParts.push(`大小: ${st.quote.size_label}`);
-            else if (st.quote.size_bytes) qParts.push(`大小: ${formatBytes(st.quote.size_bytes)}`);
+            else if (st.quote.size_bytes != null) qParts.push(`大小: ${formatBytes(st.quote.size_bytes)}`);
             if (st.quote.cost) qParts.push(`消耗: ${st.quote.cost}${st.quote.unit ? ` ${st.quote.unit}` : ""}`);
             if (st.quote.rate) qParts.push(`倍率: ${st.quote.rate}`);
             if (st.quote.expires_at_ms) qParts.push(`有效期: ${formatExpiry(st.quote.expires_at_ms)}`);
             if (Array.isArray(st.quote.fields)) {
               for (const field of st.quote.fields) {
-                if (field?.label && field?.value) qParts.push(`${field.label}: ${field.value}`);
+                if (field?.label === "additional_confirmation" && field.value === "true") {
+                  qParts.unshift("上游要求追加确认，请重新核对费用");
+                } else if (field?.label && field?.value) qParts.push(`${field.label}: ${field.value}`);
               }
             }
-            qBox.textContent = qParts.join(" · ") || "报价详情不可用";
+            qBox.style.whiteSpace = "pre-wrap";
+            qBox.style.overflowWrap = "anywhere";
+            qBox.textContent = qParts.join("\n") || "报价详情不可用";
             box.append(qBox);
           }
 
-          if (st.phase === "quoted" && !st.quote?.preview_complete) {
+          if (["quoted", "confirmed"].includes(st.phase) && !hasPaidPreview(st.quote)) {
             const incompleteWarn = doc.createElement("p");
             incompleteWarn.className = "detail warn-text";
             incompleteWarn.textContent = "报价确认详情不完整，无法启用付费确认。";
@@ -1748,6 +1628,12 @@ export function initUnifiedUi({
             box.append(err);
           }
 
+          if (st.jobCommandId && !st.publishedWorkId) {
+            const jobNote = doc.createElement("p");
+            jobNote.className = "detail";
+            jobNote.textContent = `入库任务 ID: ${st.jobCommandId}`;
+            box.append(jobNote);
+          }
           if (st.publishedWorkId) {
             const pubNote = doc.createElement("p");
             pubNote.className = "detail";
@@ -1789,7 +1675,7 @@ export function initUnifiedUi({
             confirmBtn.dataset.relayConfirmReqId = req.id;
             confirmBtn.dataset.operationId = st.operationId ?? "";
             confirmBtn.textContent = "确认并派发 (Confirm & Dispatch)";
-            confirmBtn.disabled = relayBusy || !effectiveCaptureNodeId() || !st.quote?.preview_complete;
+            confirmBtn.disabled = relayBusy || !effectiveCaptureNodeId() || !hasPaidPreview(st.quote);
             confirmBtn.addEventListener("click", async () => { await confirmAndDispatchRelayRequest(relay, req); });
             const cancelBtn = doc.createElement("button");
             cancelBtn.type = "button";
@@ -1806,7 +1692,7 @@ export function initUnifiedUi({
             dispatchBtn.dataset.operationId = st.operationId ?? "";
             dispatchBtn.dataset.confirmationId = st.confirmationId ?? "";
             dispatchBtn.textContent = "继续派发 (Dispatch)";
-            dispatchBtn.disabled = relayBusy || !effectiveCaptureNodeId();
+            dispatchBtn.disabled = relayBusy || !effectiveCaptureNodeId() || !hasPaidPreview(st.quote);
             dispatchBtn.addEventListener("click", async () => { await dispatchConfirmedRelayRequest(relay, req); });
             const cancelBtn = doc.createElement("button");
             cancelBtn.type = "button";
@@ -1815,13 +1701,13 @@ export function initUnifiedUi({
             cancelBtn.disabled = relayBusy;
             cancelBtn.addEventListener("click", async () => { await cancelRelayRequest(relay, req); });
             actions.append(dispatchBtn, cancelBtn);
-          } else if (st.phase === "unconfirmed") {
+          } else if (["unconfirmed", "publishing", "failed"].includes(st.phase)) {
             const recBtn = doc.createElement("button");
             recBtn.type = "button";
             recBtn.className = "primary-btn small-btn";
             recBtn.dataset.relayReconcileReqId = req.id;
             recBtn.dataset.operationId = st.operationId ?? "";
-            recBtn.textContent = "核对操作状态";
+            recBtn.textContent = st.jobCommandId ? "核对入库结果" : "核对操作状态";
             recBtn.disabled = relayBusy;
             recBtn.addEventListener("click", async () => { await reconcileRelayRequest(relay, req); });
             actions.append(recBtn);
@@ -1836,7 +1722,7 @@ export function initUnifiedUi({
             inspectBtn.addEventListener("click", async () => { await inspectRelayRequest(relay, req); });
             actions.append(inspectBtn);
 
-            if (st.readyDigest) {
+            if (st.readyDigest && st.quote?.display_name && !st.errorMessage && !st.jobCommandId) {
               const publishBtn = doc.createElement("button");
               publishBtn.type = "button";
               publishBtn.className = "primary-btn small-btn";

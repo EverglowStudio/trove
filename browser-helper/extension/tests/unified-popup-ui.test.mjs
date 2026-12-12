@@ -731,6 +731,12 @@ test("Quality pills select default variant, update card metadata & capture paylo
   assert.equal(submitted[0].media[0].source_key, "sk-720");
 });
 
+const relayFormats = {
+  source_format_name: "relay.source.v1", source_format_version: 1,
+  selection_format_name: "relay.selection.v2", selection_format_version: 2,
+  selected_ref_format_name: "relay.ref.v3", selected_ref_format_version: 3
+};
+
 test("Inline Relay Card prioritizes reusable_links direct capture and enforces explicit two-step Quote -> Confirm & Dispatch -> Publish flow", async (t) => {
   t.after(() => resetSiteAdapters());
   resetSiteAdapters();
@@ -762,6 +768,7 @@ test("Inline Relay Card prioritizes reusable_links direct capture and enforces e
               label: "Archive Bundle",
               target: "relay:archive:900",
               action_kind: "relay_download",
+              ...relayFormats,
               input_json: '{"mode":"original"}',
               source_label: "Archive Bundle"
             }
@@ -774,6 +781,18 @@ test("Inline Relay Card prioritizes reusable_links direct capture and enforces e
   const { elements, doc } = await createDomFromPopupHtml();
   const state = sampleBridgeState();
   const rpcs = [];
+  const quote = {
+    quote_id: "q-1",
+    quote_digest: "a".repeat(64),
+    confirmation_digest: "b".repeat(64),
+    display_name: "archive-900.zip",
+    size_bytes: 52_428_800,
+    cost: "50",
+    rate: "1.0x",
+    unit: "MB",
+    expires_at_ms: futureMs,
+    preview_complete: true
+  };
   const fakeApi = {
     tabs: {
       async query() {
@@ -816,18 +835,7 @@ test("Inline Relay Card prioritizes reusable_links direct capture and enforces e
                     command_id: op.command_id,
                     revision: 2,
                     state: "quoted",
-                    quote: {
-                      quote_id: "q-1",
-                      quote_digest: "a".repeat(64),
-                      confirmation_digest: "b".repeat(64),
-                      display_name: "archive-900.zip",
-                      size_bytes: 52_428_800,
-                      cost: "50",
-                      rate: "1.0x",
-                      unit: "MB",
-                      expires_at_ms: futureMs,
-                      preview_complete: true
-                    }
+                    quote
                   }
                 }
               };
@@ -844,6 +852,7 @@ test("Inline Relay Card prioritizes reusable_links direct capture and enforces e
                     command_id: op.command_id,
                     revision: 3,
                     state: "quoted",
+                    quote,
                     confirmation_id: op.command_id
                   }
                 }
@@ -860,10 +869,17 @@ test("Inline Relay Card prioritizes reusable_links direct capture and enforces e
                     command_id: op.command_id,
                     revision: 4,
                     state: "accepted",
-                    ready_digest: "c".repeat(64)
+                    quote
                   }
                 }
               };
+            }
+            if (op.op === "inspect") {
+              return { result: { type: "external_operation", result: {
+                target_node_id: message.action.target_node_id, provider: message.action.provider,
+                operation_id: op.operation_id, command_id: op.command_id, revision: 5,
+                state: "accepted", quote, ready_digest: "c".repeat(64)
+              } } };
             }
             if (op.op === "publish") {
               return {
@@ -874,8 +890,9 @@ test("Inline Relay Card prioritizes reusable_links direct capture and enforces e
                     provider: message.action.provider,
                     operation_id: op.operation_id,
                     command_id: op.command_id,
-                    revision: 5,
+                    revision: 6,
                     state: "accepted",
+                    quote,
                     published_work_id: "work-published-900",
                     job_command_id: "job-pub-900"
                   }
@@ -920,20 +937,29 @@ test("Inline Relay Card prioritizes reusable_links direct capture and enforces e
   await quoteBtn.emit("click");
   const extOpsAfterQuote = rpcs.filter((r) => r.kind === "external_operation").map((r) => r.operation.op);
   assert.deepEqual(extOpsAfterQuote, ["list", "select", "quote"]);
+  const selected = rpcs.find((r) => r.operation?.op === "select").operation;
+  for (const [key, value] of Object.entries(relayFormats)) assert.equal(selected[key], value);
+  assert.equal("format_name" in selected, false);
+  assert.equal("format_version" in selected, false);
   const quoteBoxes = reqSection.findAll((el) => el.className === "relay-quote-box");
   assert.equal(quoteBoxes.length, 1);
   assert.ok(quoteBoxes[0].textContent.includes("archive-900.zip"));
   assert.ok(quoteBoxes[0].textContent.includes("50 MB"));
   assert.ok(quoteBoxes[0].textContent.includes("1.0x"));
 
-  // Step 2: Explicit click on "确认并派发 (Confirm & Dispatch)" -> calls confirm -> dispatch -> publish!
+  // Step 2: Explicit click on "确认并派发 (Confirm & Dispatch)" -> calls confirm -> dispatch -> inspect -> publish!
   const confirmBtn = reqSection.findAll((el) => el.dataset.relayConfirmReqId === "req-1")[0];
   assert.ok(confirmBtn);
   assert.equal(confirmBtn.disabled, false);
   assert.ok(confirmBtn.dataset.operationId);
   await confirmBtn.emit("click");
   const extOpsAfterConfirm = rpcs.filter((r) => r.kind === "external_operation").map((r) => r.operation.op);
-  assert.deepEqual(extOpsAfterConfirm, ["list", "select", "quote", "confirm", "dispatch", "publish"]);
+  assert.deepEqual(extOpsAfterConfirm, ["list", "select", "quote", "confirm", "dispatch", "inspect", "publish"]);
+  const publication = rpcs.find((r) => r.operation?.op === "publish").operation;
+  assert.equal(publication.operation_id, confirmBtn.dataset.operationId);
+  assert.equal(publication.name, "archive-900.zip");
+  assert.equal(publication.expected_revision, 5);
+  assert.equal(publication.ready_digest, "c".repeat(64));
   assert.equal(controller.getState().relayRequestStates["req-1"].phase, "published");
   assert.equal(controller.getState().relayRequestStates["req-1"].publishedWorkId, "work-published-900");
 });
@@ -1109,6 +1135,7 @@ test("Relay paid safety: incomplete preview disables Confirm (#6), uncertain dis
               label: "Archive Safe",
               target: "relay:archive:501",
               action_kind: "relay_download",
+              ...relayFormats,
               selection_json: '{"raw":true}'
             }
           ]
@@ -1123,7 +1150,7 @@ test("Relay paid safety: incomplete preview disables Confirm (#6), uncertain dis
   let quoteMode = "incomplete"; // "incomplete" | "complete_v1" | "complete_v2"
   let dispatchMode = "need_confirm"; // "need_confirm" | "uncertain" | "accepted_pending"
   let inspectReady = false;
-  let publishWithProof = false;
+  let inspectFailure = null;
   let getOverride = null;
 
   const makeApi = (initialUnconfirmed = []) => ({
@@ -1168,8 +1195,10 @@ test("Relay paid safety: incomplete preview disables Confirm (#6), uncertain dis
               const quote = quoteMode === "incomplete"
                 ? { quote_id: "q-inc", preview_complete: false }
                 : quoteMode === "complete_v1"
-                  ? { quote_id: "q-v1", quote_digest: "1".repeat(64), confirmation_digest: "2".repeat(64), display_name: "safe.zip", cost: "10", unit: "MB", expires_at_ms: futureMs, preview_complete: true }
-                  : { quote_id: "q-v2", quote_digest: "3".repeat(64), confirmation_digest: "4".repeat(64), display_name: "safe.zip", cost: "20", unit: "MB", expires_at_ms: futureMs, preview_complete: true };
+                  ? { quote_id: "q-v1", quote_digest: "1".repeat(64), confirmation_digest: "2".repeat(64), display_name: "safe.zip", size_label: "1", rate: "1", cost: "10", unit: "MB", expires_at_ms: futureMs, preview_complete: true }
+                  : { quote_id: "q-v2", quote_digest: "3".repeat(64), confirmation_digest: "4".repeat(64), display_name: "safe.zip",
+                    size_label: "10.00000000000000000001", rate: "1.00", cost: "0.123456789012345678900",
+                    fields: [{ label: "additional_confirmation", value: "true" }], expires_at_ms: futureMs, preview_complete: true };
               const rec = {
                 target_node_id: message.action.target_node_id,
                 provider: message.action.provider,
@@ -1238,6 +1267,7 @@ test("Relay paid safety: incomplete preview disables Confirm (#6), uncertain dis
                 ...persistedOps[0],
                 revision: op.expected_revision + 1,
                 state: "accepted",
+                error_message: inspectFailure,
                 ready_digest: inspectReady ? "d".repeat(64) : null
               };
               persistedOps = [rec];
@@ -1248,11 +1278,15 @@ test("Relay paid safety: incomplete preview disables Confirm (#6), uncertain dis
                 ...persistedOps[0],
                 revision: op.expected_revision + 1,
                 state: "accepted",
-                published_work_id: publishWithProof ? "work-501-ok" : null,
-                job_command_id: "job-501"
+                published_work_id: null,
+                job_command_id: op.command_id
               };
               persistedOps = [rec];
-              return { result: { type: "external_operation", result: rec } };
+              return { request_id: "publish-timeout", result: {
+                type: "external_operation_uncertain", code: "unconfirmed", external_op: "publish",
+                target_node_id: rec.target_node_id, provider: rec.provider,
+                operation_id: op.operation_id, command_id: op.command_id
+              } };
             }
           }
         }
@@ -1289,6 +1323,8 @@ test("Relay paid safety: incomplete preview disables Confirm (#6), uncertain dis
       quote_digest: "3".repeat(64),
       confirmation_digest: "4".repeat(64),
       display_name: "safe.zip",
+      size_label: "1",
+      rate: "1",
       cost: "20",
       unit: "MB",
       expires_at_ms: futureMs,
@@ -1333,6 +1369,10 @@ test("Relay paid safety: incomplete preview disables Confirm (#6), uncertain dis
   assert.equal(c2.getState().relayRequestStates["req-safe"].operationId, originalOpId);
   assert.equal(c2.getState().relayRequestStates["req-safe"].phase, "quoted");
 
+  const terms = reqSec2.findAll((el) => el.className === "relay-quote-box")[0].textContent.split("\n");
+  assert.deepEqual(terms.slice(0, 5), ["上游要求追加确认，请重新核对费用", "文件: safe.zip", "大小: 10.00000000000000000001",
+    "消耗: 0.123456789012345678900", "倍率: 1.00"]);
+
   // 4) #8 & #10: Uncertain Dispatch transitions to `unconfirmed`; Get returns `quoted` with existing `confirmation_id` -> UI enters `confirmed` and resumes directly at `dispatch` WITHOUT re-confirming!
   dispatchMode = "uncertain";
   const confirmCountBefore = rpcs.filter((r) => r.operation?.op === "confirm").length;
@@ -1358,23 +1398,41 @@ test("Relay paid safety: incomplete preview disables Confirm (#6), uncertain dis
   assert.equal(reqSec2.findAll((el) => el.dataset.relayInspectReqId === "req-safe").length, 1);
   assert.equal(reqSec2.findAll((el) => el.dataset.relayPublishReqId === "req-safe").length, 0);
 
+  const pending = persistedOps[0];
+  inspectFailure = "inspection_rejected";
+  await reqSec2.findAll((el) => el.dataset.relayInspectReqId === "req-safe")[0].emit("click");
+  assert.equal(c2.getState().relayRequestStates["req-safe"].phase, "failed");
+  assert.match(dom2.elements.get("relay-feedback").textContent, /失败/);
+  assert.equal(reqSec2.findAll((el) => el.dataset.relayQuoteReqId || el.dataset.relayPublishReqId).length, 0);
+  inspectFailure = null;
+  getOverride = { ...pending, revision: persistedOps[0].revision + 1 };
+  await reqSec2.findAll((el) => el.dataset.relayReconcileReqId === "req-safe")[0].emit("click");
+  getOverride = null;
   inspectReady = true;
   await reqSec2.findAll((el) => el.dataset.relayInspectReqId === "req-safe")[0].emit("click");
   assert.equal(c2.getState().relayRequestStates["req-safe"].phase, "accepted");
   const pubBtn = reqSec2.findAll((el) => el.dataset.relayPublishReqId === "req-safe")[0];
   assert.ok(pubBtn);
 
-  // #14: Publish WITHOUT `published_work_id` MUST NOT transition to `published`!
-  publishWithProof = false;
+  // The publication was committed before the reply was lost. Get must be read-only.
+  const start = rpcs.length;
   await pubBtn.emit("click");
-  assert.equal(c2.getState().relayRequestStates["req-safe"].phase, "accepted");
-  assert.equal(c2.getState().relayRequestStates["req-safe"].publishedWorkId, null);
-
-  // Publish WITH `published_work_id` transitions cleanly to `published`!
-  publishWithProof = true;
-  await reqSec2.findAll((el) => el.dataset.relayPublishReqId === "req-safe")[0].emit("click");
+  assert.equal(c2.getState().relayRequestStates["req-safe"].phase, "unconfirmed");
+  assert.match(dom2.elements.get("relay-feedback").textContent, /节点可能仍在执行/);
+  assert.equal(reqSec2.findAll((el) => el.dataset.relayPublishReqId || el.dataset.relayQuoteReqId).length, 0);
+  await reqSec2.findAll((el) => el.dataset.relayReconcileReqId === "req-safe")[0].emit("click");
+  const publishing = c2.getState().relayRequestStates["req-safe"];
+  assert.equal(publishing.phase, "publishing");
+  assert.equal(publishing.publishedWorkId, null);
+  assert.equal(publishing.jobCommandId, rpcs[start].operation.command_id);
+  assert.equal(reqSec2.findAll((el) => el.dataset.relayPublishReqId || el.dataset.relayInspectReqId).length, 0);
+  await pubBtn.emit("click"); // stale button cannot submit another job
+  getOverride = { ...persistedOps[0], revision: publishing.revision + 1, published_work_id: "work-501-ok" };
+  await reqSec2.findAll((el) => el.dataset.relayReconcileReqId === "req-safe")[0].emit("click");
   assert.equal(c2.getState().relayRequestStates["req-safe"].phase, "published");
   assert.equal(c2.getState().relayRequestStates["req-safe"].publishedWorkId, "work-501-ok");
+  assert.deepEqual(rpcs.slice(start).filter((r) => r.operation).map((r) => [r.operation.op, r.operation.operation_id]),
+    [["publish", originalOpId], ["get", originalOpId], ["get", originalOpId]]);
 });
 
 test("Reusable link guard (#15,#16), adapter HLS read-only probe (#17), registered-only dedup & stale node guard (#19,#20), stale deepSearch discard & observedSnapshot split (#21,#22)", async (t) => {
