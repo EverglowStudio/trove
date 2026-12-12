@@ -86,7 +86,13 @@ default to `ephemeral=false` and an empty session ID. The workspace
 `just trove-nas` entry point creates a dedicated session, provisioned bind
 directories, credentials and immutable releases. Its `plugin-update` copies
 the active manifest and hard-links existing binaries and browser declarations
-into a new release before replacing the requested plugin.
+into a new release before replacing the requested plugin. A change of UID or GID
+uses independent plugin copies. Staging checks scratch space and permissions
+against the current owner. Activation verifies that jobs and route leases have
+drained and the old containers have stopped before changing shared ownership.
+If activation fails, the script stops any running candidate and restores the
+previous ownership before restarting the old release. Unchanged identities
+skip recursive ownership checks on shared data.
 Pass `--volume-root` during `--init` to place `VOLUME_ROOT` on a disjoint data
 volume while keeping PostgreSQL and release state on SSD, and optionally pass
 `--scratch-root` (default `${ROOT}/remux-scratch`) to bind a dedicated `0700`
