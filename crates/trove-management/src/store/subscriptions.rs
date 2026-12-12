@@ -1850,6 +1850,46 @@ impl ManagementStore {
             .await
     }
 
+    /// Undo only the interrupted resume. The normal pause check must revalidate
+    /// the current binding and credentials before settling the frozen command.
+    pub(crate) async fn restore_credential_pause(
+        &self,
+        run: &runs::Model,
+        failed_revision: i64,
+    ) -> Result<bool> {
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let Some(row) = states::Entity::find_by_id(&run.subscription_item_id)
+                .filter(states::Column::ActiveCommandId.eq(&run.command_id))
+                .filter(states::Column::PausedReason.is_null())
+                .filter(states::Column::PausedCredentialRevision.eq(failed_revision))
+                .one(&tx)
+                .await?
+            else {
+                return Ok(false);
+            };
+            let changed = runs::Entity::update_many()
+                .col_expr(runs::Column::State, Expr::val("failed"))
+                .filter(runs::Column::CommandId.eq(&run.command_id))
+                .filter(runs::Column::ExecutionNodeId.eq(&self.node_id))
+                .filter(runs::Column::State.eq("retrying"))
+                .filter(runs::Column::FinishedAtMs.is_null())
+                .exec(&tx)
+                .await?;
+            if changed.rows_affected == 0 {
+                return Ok(false);
+            }
+            let mut runtime = row.into_active_model();
+            runtime.paused_reason = Set(Some("credentials".into()));
+            runtime.next_check_at_ms = Set(None);
+            runtime.update(&tx).await?;
+            Ok(true)
+        }
+        .await;
+        finish(tx, result).await
+    }
+
     /// A changed account or plugin artifact needs a fresh occurrence.
     pub(crate) async fn leave_credential_pause(
         &self,
@@ -1865,7 +1905,8 @@ impl ManagementStore {
                 .one(&tx)
                 .await?
                 .ok_or(Error::Schema)?;
-            if row.paused_credential_revision != Some(failed_revision)
+            if row.paused_reason.as_deref() != Some("credentials")
+                || row.paused_credential_revision != Some(failed_revision)
                 || row
                     .active_command_id
                     .as_ref()
@@ -1873,21 +1914,11 @@ impl ManagementStore {
             {
                 return Ok(false);
             }
-            let current = runs::Entity::find_by_id(&run.command_id)
+            let mut history = runs::Entity::find_by_id(&run.command_id)
                 .one(&tx)
                 .await?
-                .ok_or(Error::Schema)?;
-            let interrupted_retry = !reuse
-                && row.paused_reason.is_none()
-                && row.active_command_id.as_ref() == Some(&current.command_id)
-                && current.execution_node_id == self.node_id
-                && run.state == "retrying"
-                && current.state == "retrying"
-                && current.finished_at_ms.is_none();
-            if row.paused_reason.as_deref() != Some("credentials") && !interrupted_retry {
-                return Ok(false);
-            }
-            let mut history = current.into_active_model();
+                .ok_or(Error::Schema)?
+                .into_active_model();
             let mut runtime = row.into_active_model();
             runtime.paused_reason = Set(None);
             runtime.next_check_at_ms = Set(Some(now));
@@ -1898,9 +1929,6 @@ impl ManagementStore {
             } else {
                 runtime.active_command_id = Set(None);
                 runtime.paused_credential_revision = Set(None);
-                if interrupted_retry {
-                    history.state = Set("failed".into());
-                }
                 if run.finished_at_ms.is_none() {
                     history.finished_at_ms = Set(Some(now));
                 }

@@ -737,8 +737,7 @@ impl Management {
                             && self.retry_artifact_changed(job).await
                         {
                             let revision = state.paused_credential_revision.ok_or(Error::Schema)?;
-                            if self.store.leave_credential_pause(&run, revision, now, false).await? {
-                                reclaim_abandoned = Some(run.command_id);
+                            if self.store.restore_credential_pause(&run, revision).await? {
                                 self.wake_subscription_scheduler();
                             }
                             return Ok(None);

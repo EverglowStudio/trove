@@ -4466,8 +4466,39 @@ async fn credential_pause_replaces_changed_artifacts_including_interrupted_retri
                 .unwrap();
             assert_eq!(retry.state, "retrying");
             assert!(retry.finished_at_ms.is_none());
+            let deleted = management
+                .store
+                .delete_credential(&account, 2, &id())
+                .await
+                .unwrap();
             host = TestHost::open_in(host.close().await).await;
             host.attach_stub(CAPABLE_PROVIDER, artifact, None).await;
+            let management = &host.management;
+            for _ in 0..2 {
+                management
+                    .check_subscription_for_test(SPACE, &key.item_id)
+                    .await
+                    .unwrap();
+                let blocked = management.get_subscription(key.clone()).await.unwrap();
+                assert_eq!(blocked.runtime, paused.runtime);
+                let history = runs::Entity::find()
+                    .all(&management.store.connection)
+                    .await
+                    .unwrap();
+                assert_eq!(history.len(), 1);
+                assert_eq!(history[0].state, "failed");
+                assert!(history[0].finished_at_ms.is_none());
+            }
+            management
+                .store
+                .restore_credential(
+                    &account,
+                    deleted.revision,
+                    br#"{"version":4}"#.to_vec(),
+                    &id(),
+                )
+                .await
+                .unwrap();
         }
         let management = &host.management;
         let store = &management.store;
