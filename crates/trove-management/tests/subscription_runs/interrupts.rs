@@ -288,6 +288,88 @@ async fn queued_preview_prevents_reassignment_until_previewed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn cold_start_dispatches_a_disabled_preview_restored_after_deletion() {
+    use trove_core::library::{ItemMutation, ItemRef, Library};
+
+    let disk = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", disk.path().join("db").display());
+    let h = Harness::database(Some(url.clone())).await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let key = gated_subscription(&h, &client, "restored-preview", None, false).await;
+    drop(client);
+    let window_id = id();
+    let queued = h
+        .management
+        .put_subscription_backfill(PutSubscriptionBackfillRequest {
+            key: Some(key.clone()).into(),
+            window_id: window_id.clone(),
+            after: b"lo".to_vec(),
+            through: b"hi".to_vec(),
+            dry_run: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(queued.runtime.next_check_at_ms.is_some());
+    assert!(!queued.runtime.backfills[0].previewed);
+
+    // Delete before the first scheduler can admit the preview. The SQL-only digest
+    // observes cleanup without consulting or reconciling the Catalog.
+    let item = ItemRef::Id(key.item_id.clone());
+    Library::local(h.route_owner.clone(), SPACE)
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Delete { item: item.clone() }],
+        )
+        .await
+        .unwrap();
+    h.management.start_scheduler(SPACE);
+    let cleared = until(async || {
+        h.management
+            .store
+            .subscription_digests("", 1)
+            .await
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|row| row.subscription_id == key.item_id && row.next_run_at_ms.is_none())
+    })
+    .await;
+    assert_eq!(cleared.backfill_pending, 1);
+    assert!(cleared.last_run_at_ms.is_none());
+    assert!(h.finish().await.is_none());
+
+    let h = Harness::database(Some(url)).await;
+    Library::local(h.route_owner.clone(), SPACE)
+        .apply(id(), None, vec![ItemMutation::Restore { item }])
+        .await
+        .unwrap();
+    // No Management reads or wakeups between cold start and the actual provider request.
+    h.management.start_scheduler(SPACE);
+    let (tag, mut preview) = accept_tagged_gate(&h).await;
+    assert_eq!(tag, "restored-preview");
+    preview.write_u8(b'r').await.unwrap();
+    let runs = until(async || {
+        let history = h
+            .management
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(key.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        history.runs.first()?.finished_at_ms.map(|_| history.runs)
+    })
+    .await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].window_id.as_ref(), Some(&window_id));
+    assert_eq!(runs[0].state, "previewed");
+    assert!(runs[0].committed_checkpoint.is_empty());
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn pause_history_retains_partial_publication() {
     let h = Harness::open().await;
     interrupt_after_publication(&h, "paused").await;
