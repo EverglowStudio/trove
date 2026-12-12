@@ -803,7 +803,7 @@ export function initUnifiedUi({
       quote: null,
       quoteChangedOnReconcile: false,
       readyDigest: null,
-      publishedWorkId: null,
+      publishedFileId: null,
       jobCommandId: null,
       errorMessage: null
     };
@@ -818,7 +818,7 @@ export function initUnifiedUi({
   }
 
   function relayProgress(state) {
-    if (state.phase === "published") return `已发布文件（Item ID ${state.publishedWorkId}）。`;
+    if (state.phase === "published") return `已发布文件（Item ID ${state.publishedFileId}）。`;
     if (state.errorMessage) return state.errorMessage;
     if (state.phase === "publishing") return "已提交入库，请核对原任务的发布结果。";
     if (state.phase === "accepted") {
@@ -848,12 +848,12 @@ export function initUnifiedUi({
       quote: nextQuote,
       quoteChangedOnReconcile: false,
       readyDigest: receipt.ready_digest ?? null,
-      publishedWorkId: receipt.published_work_id ?? null,
+      publishedFileId: receipt.published_file_id ?? null,
       jobCommandId: receipt.job_command_id ?? null,
       errorMessage: receipt.error_message ?? null
     };
 
-    if (next.publishedWorkId) {
+    if (next.publishedFileId) {
       next.phase = "published";
       next.errorMessage = null;
     } else if (next.jobCommandId) {
@@ -1204,7 +1204,7 @@ export function initUnifiedUi({
       state.errorMessage = "确认回执与报价不符，已停止派发，请核对原操作。";
     } else {
       Object.assign(state, applyExternalReceiptToRelayState(state, receipt, { isReconcile: operation.op === "get" }));
-      if (operation.op === "publish" && !state.jobCommandId && !state.publishedWorkId) {
+      if (operation.op === "publish" && !state.jobCommandId && !state.publishedFileId) {
         state.phase = "unconfirmed";
         state.errorMessage ||= "尚未收到入库回执，请核对原操作。";
       }
@@ -1452,6 +1452,10 @@ export function initUnifiedUi({
             operation: {
               op: "list",
               target: req.target,
+              ...(req.origin_provider && req.origin_source_target ? {
+                origin_provider: req.origin_provider,
+                origin_source_target: req.origin_source_target
+              } : {}),
               limit: 16
             }
           }
@@ -1655,16 +1659,16 @@ export function initUnifiedUi({
             box.append(err);
           }
 
-          if (st.jobCommandId && !st.publishedWorkId) {
+          if (st.jobCommandId && !st.publishedFileId) {
             const jobNote = doc.createElement("p");
             jobNote.className = "detail";
             jobNote.textContent = `入库任务 ID: ${st.jobCommandId}`;
             box.append(jobNote);
           }
-          if (st.publishedWorkId) {
+          if (st.publishedFileId) {
             const pubNote = doc.createElement("p");
             pubNote.className = "detail";
-            pubNote.textContent = `已发布文件 Item ID: ${st.publishedWorkId}`;
+            pubNote.textContent = `已发布文件 Item ID: ${st.publishedFileId}`;
             box.append(pubNote);
           }
 

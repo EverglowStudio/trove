@@ -1004,6 +1004,8 @@ fn external_operation_validation_enforces_uuids_revisions_explicit_consent_and_j
     );
 
     let valid_list = ExternalOperationAction::List {
+        origin_provider: Some("trove.publisher".into()),
+        origin_source_target: Some("work:1".into()),
         target: Some("relay:item:42".into()),
         limit: Some(16),
     };
@@ -1079,6 +1081,8 @@ fn external_operation_validation_enforces_uuids_revisions_explicit_consent_and_j
                 "nas-remote-1",
                 "trove.relay-provider",
                 ExternalOperationAction::List {
+                    origin_provider: None,
+                    origin_source_target: None,
                     target: None,
                     limit: Some(bad_limit),
                 }
@@ -1256,7 +1260,7 @@ async fn native_bridge_routes_external_operation_lifecycle_and_rejects_unknown_o
                                         confirmation_id: Some(Uuid::now_v7().to_string()),
                                         quote: None,
                                         ready_digest: None,
-                                        published_work_id: None,
+                                        published_file_id: None,
                                         job_command_id: None,
                                         error_message: None,
                                         cancel_requested: false,
@@ -1418,7 +1422,7 @@ async fn native_bridge_routes_external_operation_lifecycle_and_rejects_unknown_o
                                         confirmation_id: conf_id,
                                         quote,
                                         ready_digest: Some("b".repeat(64)),
-                                        published_work_id: published,
+                                        published_file_id: published,
                                         job_command_id: None,
                                         error_message: None,
                                         cancel_requested: state
@@ -1623,7 +1627,7 @@ async fn native_bridge_routes_external_operation_lifecycle_and_rejects_unknown_o
                     assert_eq!(quote.fields.len(), 1);
                 }
                 if expected_rev == 5 {
-                    assert_eq!(result.published_work_id.as_deref(), Some("work-item-99"));
+                    assert_eq!(result.published_file_id.as_deref(), Some("work-item-99"));
                 }
             }
             other => panic!("unexpected external operation result: {other:?}"),
@@ -1642,6 +1646,8 @@ async fn native_bridge_routes_external_operation_lifecycle_and_rejects_unknown_o
                 provider: "trove.relay-provider".into(),
                 operation: ExternalOperationAction::List {
                     target: Some("relay:file:99".into()),
+                    origin_provider: None,
+                    origin_source_target: None,
                     limit: Some(16),
                 },
             },

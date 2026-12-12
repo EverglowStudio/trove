@@ -51,7 +51,7 @@ impl ManagementStore {
             {
                 return Err(Error::Conflict);
             }
-            let _ = selection_delegated_owner(&input.selection, &b.provider.provider_id)?;
+            let owner = selection_delegated_owner(&input.selection, &b.provider.provider_id)?;
             // The originating provider's typed selection is an observation,
             // never payment authority. Its local owners must still exist.
             let origin = &input.selection.origin;
@@ -69,6 +69,10 @@ impl ManagementStore {
                     Some(crate::api::record::Value::Account(account)),
                 ) if source.enabled
                     && account.enabled
+                    && owner
+                        .as_ref()
+                        .and_then(|value| value.source_key.as_ref())
+                        .is_none_or(|key| key == &source.remote_id)
                     && source.provider == origin.provider.provider_id
                     && account.provider == origin.provider.provider_id
                     && source.workspace_id == b.workspace_id => {}

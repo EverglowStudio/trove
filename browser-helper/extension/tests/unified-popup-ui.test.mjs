@@ -893,7 +893,7 @@ test("Inline Relay Card prioritizes reusable_links direct capture and enforces e
                     revision: 6,
                     state: "accepted",
                     quote,
-                    published_work_id: "file-900",
+                    published_file_id: "file-900",
                     job_command_id: "job-pub-900"
                   }
                 }
@@ -964,7 +964,7 @@ test("Inline Relay Card prioritizes reusable_links direct capture and enforces e
   assert.equal(publication.expected_revision, 5);
   assert.equal(publication.ready_digest, "c".repeat(64));
   assert.equal(controller.getState().relayRequestStates["req-1"].phase, "published");
-  assert.equal(controller.getState().relayRequestStates["req-1"].publishedWorkId, "file-900");
+  assert.equal(controller.getState().relayRequestStates["req-1"].publishedFileId, "file-900");
   assert.equal(elements.get("relay-feedback").textContent, "已发布文件（Item ID file-900）。");
   assert.ok(reqSection.findAll((el) => el.textContent === "已发布文件 Item ID: file-900").length);
 
@@ -1189,6 +1189,8 @@ test("Relay paid safety: incomplete preview disables Confirm (#6), uncertain dis
               id: "req-safe",
               label: "Archive Safe",
               target: "relay:archive:501",
+              origin_provider: "trove.publisher",
+              origin_source_target: "publisher:post:501",
               action_kind: "relay_download",
               ...relayFormats,
               selection_json: '{"raw":true}'
@@ -1231,6 +1233,8 @@ test("Relay paid safety: incomplete preview disables Confirm (#6), uncertain dis
           if (message.action.kind === "external_operation") {
             const op = message.action.operation;
             if (op.op === "list") {
+              assert.equal(op.origin_provider, "trove.publisher");
+              assert.equal(op.origin_source_target, "publisher:post:501");
               return { result: { type: "external_operations", operations: persistedOps } };
             }
             if (op.op === "select") {
@@ -1333,7 +1337,7 @@ test("Relay paid safety: incomplete preview disables Confirm (#6), uncertain dis
                 ...persistedOps[0],
                 revision: op.expected_revision + 1,
                 state: "accepted",
-                published_work_id: null,
+                published_file_id: null,
                 job_command_id: op.command_id
               };
               persistedOps = [rec];
@@ -1444,7 +1448,7 @@ test("Relay paid safety: incomplete preview disables Confirm (#6), uncertain dis
   assert.ok(dispatchResumeBtn);
   assert.equal(dispatchResumeBtn.dataset.confirmationId, existingConfId);
 
-  // 5) #13 & #14: Resumed Dispatch returns `accepted` (not yet ready) -> NEVER calls Confirm again, stays `accepted` with Inspect button; Inspect ready -> Publish without `published_work_id` does NOT report `published`; Publish WITH `published_work_id` reports `published`!
+  // 5) #13 & #14: Resumed Dispatch returns `accepted` (not yet ready) -> NEVER calls Confirm again, stays `accepted` with Inspect button; Inspect ready -> Publish without `published_file_id` does NOT report `published`; Publish WITH `published_file_id` reports `published`!
   dispatchMode = "accepted_pending";
   inspectReady = false;
   await dispatchResumeBtn.emit("click");
@@ -1478,15 +1482,15 @@ test("Relay paid safety: incomplete preview disables Confirm (#6), uncertain dis
   await reqSec2.findAll((el) => el.dataset.relayReconcileReqId === "req-safe")[0].emit("click");
   const publishing = c2.getState().relayRequestStates["req-safe"];
   assert.equal(publishing.phase, "publishing");
-  assert.equal(publishing.publishedWorkId, null);
+  assert.equal(publishing.publishedFileId, null);
   assert.equal(publishing.jobCommandId, rpcs[start].operation.command_id);
   assert.equal(rpcs[start].operation.name, "safe.zip");
   assert.equal(reqSec2.findAll((el) => el.dataset.relayPublishReqId || el.dataset.relayInspectReqId).length, 0);
   await pubBtn.emit("click"); // stale button cannot submit another job
-  getOverride = { ...persistedOps[0], revision: publishing.revision + 1, published_work_id: "work-501-ok" };
+  getOverride = { ...persistedOps[0], revision: publishing.revision + 1, published_file_id: "file-501-ok" };
   await reqSec2.findAll((el) => el.dataset.relayReconcileReqId === "req-safe")[0].emit("click");
   assert.equal(c2.getState().relayRequestStates["req-safe"].phase, "published");
-  assert.equal(c2.getState().relayRequestStates["req-safe"].publishedWorkId, "work-501-ok");
+  assert.equal(c2.getState().relayRequestStates["req-safe"].publishedFileId, "file-501-ok");
   assert.deepEqual(rpcs.slice(start).filter((r) => r.operation).map((r) => [r.operation.op, r.operation.operation_id]),
     [["publish", originalOpId], ["get", originalOpId], ["get", originalOpId]]);
 });

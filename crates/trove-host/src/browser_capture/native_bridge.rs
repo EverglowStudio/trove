@@ -987,12 +987,12 @@ impl BridgeRuntime {
         let mut work_matches: Vec<(String, String)> = Vec::new();
         let mut media_matches: Vec<(String, String)> = Vec::new();
         for id in &work_external_ids {
-            if let Some(src_id) = self.lookup_source_id_for_dedup(target, provider, id).await {
+            if let Some(src_id) = self.lookup_source_id(target, provider, id).await {
                 work_matches.push((id.clone(), src_id));
             }
         }
         for id in &media_external_ids {
-            if let Some(src_id) = self.lookup_source_id_for_dedup(target, provider, id).await {
+            if let Some(src_id) = self.lookup_source_id(target, provider, id).await {
                 media_matches.push((id.clone(), src_id));
             }
         }
@@ -1071,7 +1071,7 @@ impl BridgeRuntime {
         }
     }
 
-    async fn lookup_source_id_for_dedup(
+    async fn lookup_source_id(
         &self,
         target: ExternalTarget<'_>,
         provider: &str,
@@ -1547,6 +1547,8 @@ impl BridgeRuntime {
 
         if let ExternalOperationAction::List {
             target: op_target,
+            origin_provider,
+            origin_source_target,
             limit,
         } = operation
         {
@@ -1556,6 +1558,9 @@ impl BridgeRuntime {
                     target_node_id,
                     provider,
                     op_target.as_deref(),
+                    origin_provider
+                        .as_deref()
+                        .zip(origin_source_target.as_deref()),
                     limit,
                 )
                 .await
@@ -1904,6 +1909,12 @@ impl BridgeRuntime {
             params.input_json,
             params.work_external_id,
         )?;
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&selection_bytes)
+            && let Some(key) = value.pointer("/owner/source_key")
+            && key.as_str() != Some(origin_target)
+        {
+            return Err(BridgeErrorCode::Conflict);
+        }
         let route = self.external_route_choice(target, params.route_mode);
         let session_inspect = build_session_inspect_proto(
             node_id,
@@ -2421,9 +2432,18 @@ impl BridgeRuntime {
         target_node_id: &str,
         provider: &str,
         op_target: Option<&str>,
+        origin: Option<(&str, &str)>,
         limit: Option<u32>,
     ) -> std::result::Result<Vec<ExternalOperationResult>, BridgeErrorCode> {
         let cap = limit.unwrap_or(32).clamp(1, 128);
+        let expected_origin = if let Some((owner, key)) = origin {
+            let Some(id) = self.lookup_source_id(target, owner, key).await else {
+                return Ok(Vec::new());
+            };
+            Some((owner, id))
+        } else {
+            None
+        };
         let mut sources: Vec<(String, String)> = Vec::new();
         if let Some(remote_id) = op_target {
             let lookup = match target {
@@ -2557,6 +2577,27 @@ impl BridgeRuntime {
                 }
             };
             for receipt in receipts {
+                // Two works can share a download target. Resume only this origin's operation.
+                if let Some((provider_id, source_id)) = &expected_origin {
+                    let Some(origin) = receipt
+                        .selection
+                        .as_option()
+                        .and_then(|s| s.origin.as_option())
+                    else {
+                        continue;
+                    };
+                    if !origin
+                        .provider
+                        .as_option()
+                        .is_some_and(|p| p.provider_id == *provider_id)
+                        || !origin
+                            .source
+                            .as_option()
+                            .is_some_and(|s| &s.id == source_id)
+                    {
+                        continue;
+                    }
+                }
                 results.push(project_external_receipt(
                     target_node_id,
                     provider,
@@ -3637,7 +3678,7 @@ fn project_external_receipt(
             .map(|d| encode_hex_digest(&d)),
             _ => None,
         });
-    let (job_command_id, published_work_id) = match receipt.publication.as_option() {
+    let (job_command_id, published_file_id) = match receipt.publication.as_option() {
         Some(pub_info) => {
             let job_id = pub_info
                 .request
@@ -3672,7 +3713,7 @@ fn project_external_receipt(
         confirmation_id,
         quote,
         ready_digest,
-        published_work_id,
+        published_file_id,
         job_command_id,
         error_message: extract_external_error_message(receipt),
         cancel_requested: receipt.cancel_requested,
@@ -4359,7 +4400,7 @@ mod tests {
         let result = project_external_receipt("node", "relay", &receipt, None);
         assert_eq!(result.job_command_id.as_deref(), Some("original-job"));
         assert_eq!(result.error_message.as_deref(), Some("publication_failed"));
-        assert!(result.published_work_id.is_none());
+        assert!(result.published_file_id.is_none());
     }
 
     #[test]
@@ -4529,7 +4570,7 @@ mod tests {
         assert_eq!(quote.unit.as_deref(), Some("MB"));
         assert_eq!(quote.expires_at_ms, Some(1_900_000_000_000));
         assert_eq!(projected.ready_digest.as_deref().map(str::len), Some(64));
-        assert_eq!(projected.published_work_id.as_deref(), Some("item-work-42"));
+        assert_eq!(projected.published_file_id.as_deref(), Some("item-work-42"));
         assert_eq!(projected.job_command_id.as_deref(), Some("pub-job-1"));
         assert_eq!(
             projected.error_message.as_deref(),
@@ -5843,6 +5884,8 @@ mod tests {
             provider: "trove.relay-provider".into(),
             operation: ExternalOperationAction::List {
                 target: Some("relay:target:99".into()),
+                origin_provider: Some("trove.site-a".into()),
+                origin_source_target: Some("work:origin:99".into()),
                 limit: Some(16),
             },
         })
@@ -5854,11 +5897,28 @@ mod tests {
         assert_eq!(operations[0].operation_id, op_id);
         assert_eq!(operations[0].target.as_deref(), Some("relay:target:99"));
 
+        let different_origin = send(BridgeAction::ExternalOperation {
+            target_node_id: "nas-remote-1".into(),
+            provider: "trove.relay-provider".into(),
+            operation: ExternalOperationAction::List {
+                target: Some("relay:target:99".into()),
+                origin_provider: Some("trove.site-a".into()),
+                origin_source_target: Some("work:registered:2".into()),
+                limit: Some(16),
+            },
+        })
+        .await;
+        assert_eq!(
+            different_origin.result,
+            BridgeResult::ExternalOperations { operations: vec![] }
+        );
         let empty_list_resp = send(BridgeAction::ExternalOperation {
             target_node_id: "nas-remote-1".into(),
             provider: "trove.relay-provider".into(),
             operation: ExternalOperationAction::List {
                 target: Some("relay:target:missing".into()),
+                origin_provider: None,
+                origin_source_target: None,
                 limit: Some(16),
             },
         })
@@ -5910,7 +5970,7 @@ mod tests {
             );
         };
         assert_eq!(
-            published.published_work_id.as_deref(),
+            published.published_file_id.as_deref(),
             Some("published-work-99")
         );
 

@@ -351,7 +351,7 @@ pub struct ExternalOperationResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub published_work_id: Option<String>,
+    pub published_file_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_command_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -443,6 +443,10 @@ pub enum ExternalOperationAction {
     List {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_source_target: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
@@ -1457,7 +1461,20 @@ fn validate_external_operation_action(action: &ExternalOperationAction) -> Resul
             validate_optional_route_mode(route_mode.as_deref())
         }
         ExternalOperationAction::Get { operation_id } => wire::uuid(operation_id),
-        ExternalOperationAction::List { target, limit } => {
+        ExternalOperationAction::List {
+            target,
+            origin_provider,
+            origin_source_target,
+            limit,
+        } => {
+            match (origin_provider, origin_source_target) {
+                (Some(provider), Some(key)) if target.is_some() => {
+                    text(provider, 128).map_err(|_| Error::InvalidRequest)?;
+                    text(key, 4096).map_err(|_| Error::InvalidRequest)?;
+                }
+                (None, None) => {}
+                _ => return Err(Error::InvalidRequest),
+            }
             if let Some(t) = target {
                 text(t, 4096).map_err(|_| Error::InvalidRequest)?;
             }

@@ -890,6 +890,18 @@ async fn delegated_selection_owner_is_authorized_and_spoofed_owner_is_rejected()
         Err(crate::Error::Conflict)
     ));
 
+    // A different work on the same provider is not this source.
+    let wrong_work = serde_json::to_vec(&serde_json::json!({
+        "owner": {"provider": "trove.alpha", "source_key": "alpha:post:43"}
+    }))
+    .unwrap();
+    assert!(matches!(
+        store
+            .external_select(build_select(wrong_work), descriptor.clone())
+            .await,
+        Err(crate::Error::Conflict)
+    ));
+
     // Reserved or malformed owner payloads must also be rejected.
     for bad in [
         serde_json::json!({"owner": {"provider": "weft.local-import"}}),
