@@ -68,6 +68,34 @@ fn scheduled(row: &states::Model, enabled: bool) -> Result<bool> {
     Ok(row.paused_reason.is_none() && (enabled || has_pending_preview(row)?))
 }
 
+struct ManualCheck<'a> {
+    due: i64,
+    workspace: &'a str,
+    item: &'a SubscriptionItem,
+    artifact: &'a str,
+}
+
+impl ManualCheck<'_> {
+    async fn artifact_changed(&self, tx: &DatabaseTransaction, command: &str) -> Result<bool> {
+        let Some(row) = binding::Entity::find_by_id(command).one(tx).await? else {
+            return Ok(false);
+        };
+        let Ok(binding) = binding_projection::decode(&row) else {
+            return Ok(false);
+        };
+        let request = binding.request;
+        Ok(binding.source_id == self.item.item_id
+            && request.space.workspace_id == self.workspace
+            && request.plugin_id == self.item.subscription.source_provider
+            && request.source == self.item.subscription.external_id.value
+            && matches!(
+                request.incremental,
+                Some(IncrementalDiscovery::Initial | IncrementalDiscovery::Checkpoint(_))
+            )
+            && request.artifact != self.artifact)
+    }
+}
+
 /// Disabling a subscription clears its next check, and backfills can move it
 /// forward. Only a settled run proves when the provider will allow another call.
 /// A manual admission must also respect the current network retry schedule.
@@ -75,22 +103,31 @@ async fn earliest_check(
     tx: &DatabaseTransaction,
     id: &str,
     now: i64,
-    manual_due: Option<i64>,
+    manual: Option<ManualCheck<'_>>,
 ) -> Result<i64> {
-    let Some((Some(error), label, Some(finished))) = runs::Entity::find()
-        .select_only()
-        .columns([
-            runs::Column::Error,
-            runs::Column::DiagnosticLabel,
-            runs::Column::FinishedAtMs,
-        ])
-        .filter(runs::Column::SubscriptionItemId.eq(id))
-        .filter(runs::Column::FinishedAtMs.is_not_null())
-        .order_by_desc(runs::Column::CommandId)
-        .limit(1)
-        .into_tuple::<(Option<i32>, Option<String>, Option<i64>)>()
-        .one(tx)
-        .await?
+    let Some((Some(error), label, Some(finished), command, ordinary_failure)) =
+        runs::Entity::find()
+            .select_only()
+            .columns([
+                runs::Column::Error,
+                runs::Column::DiagnosticLabel,
+                runs::Column::FinishedAtMs,
+                runs::Column::CommandId,
+            ])
+            .expr_as(
+                runs::Column::State
+                    .eq("failed")
+                    .and(runs::Column::WindowId.is_null())
+                    .and(runs::Column::DryRequest.is_null()),
+                "ordinary_failure",
+            )
+            .filter(runs::Column::SubscriptionItemId.eq(id))
+            .filter(runs::Column::FinishedAtMs.is_not_null())
+            .order_by_desc(runs::Column::CommandId)
+            .limit(1)
+            .into_tuple::<(Option<i32>, Option<String>, Option<i64>, String, bool)>()
+            .one(tx)
+            .await?
     else {
         return Ok(now);
     };
@@ -98,16 +135,25 @@ async fn earliest_check(
     if let Some(wait) = label.as_deref().and_then(retry::provider_wait_ms) {
         earliest = std::cmp::max(earliest, finished.saturating_add(wait));
     }
-    if let Some(due) = manual_due
-        && due > earliest
-        && !retry::allows_manual(
-            connectrpc::ErrorCode::from_grpc_code(error as u32).ok_or(Error::Schema)?,
-            label.as_deref(),
-            finished,
-            now,
-        )
+    if let Some(manual) = manual
+        && manual.due > earliest
     {
-        earliest = due;
+        let code = connectrpc::ErrorCode::from_grpc_code(error as u32).ok_or(Error::Schema)?;
+        if retry::allows_manual(code, label.as_deref(), finished, now) {
+            return Ok(earliest);
+        }
+        // Only the latest settled occurrence can prove a replacement. Never
+        // skip a newer preview, backfill or provider hold to find a match.
+        if earliest == now
+            && code == connectrpc::ErrorCode::Unimplemented
+            && retry::Fault::classify(code, label.as_deref()) == retry::Fault::Other
+            && ordinary_failure
+            && manual.item.item_id == id
+            && manual.artifact_changed(tx, &command).await?
+        {
+            return Ok(now);
+        }
+        earliest = manual.due;
     }
     Ok(earliest)
 }
@@ -1439,12 +1485,17 @@ impl ManagementStore {
         {
             return Ok(None);
         }
-        let manual_due = if matches!(admission, Admission::Manual) {
-            state.next_check_at_ms
+        let manual = if matches!(admission, Admission::Manual) {
+            state.next_check_at_ms.map(|due| ManualCheck {
+                due,
+                workspace,
+                item,
+                artifact,
+            })
         } else {
             None
         };
-        let earliest = earliest_check(tx, &key.item_id, now, manual_due).await?;
+        let earliest = earliest_check(tx, &key.item_id, now, manual).await?;
         if earliest > now {
             // Avoid rechecking a prematurely woken schedule on every tick.
             if matches!(admission, Admission::Scheduled) {

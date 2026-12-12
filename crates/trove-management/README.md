@@ -44,6 +44,7 @@ subscription update ITEM_UUID --workspace WORKSPACE --command-id COMMAND_UUID < 
 subscription list --workspace WORKSPACE --limit 32
 subscription seed ITEM_UUID --workspace WORKSPACE < seed.json
 subscription backfill ITEM_UUID --workspace WORKSPACE < window.json
+subscription run-now ITEM_UUID --workspace WORKSPACE --command-id COMMAND_UUID --expected-revision REVISION
 subscription runs ITEM_UUID --workspace WORKSPACE --limit 32
 ```
 
@@ -56,6 +57,13 @@ Ensure and update read the original UTF-8 Catalog draft or config JSON from
 stdin, limited to 16 KiB. Get and list return the typed subscription entry
 with base64 `draftJson` and the node-local runtime state. List and runs accept
 an exclusive `--after` cursor. Reuse the original command ID for a retry.
+
+After an ordinary run fails with `Unimplemented`, use `run-now` with a fresh
+command ID and the current revision to check a replacement plugin before the
+next scheduled run. The subscription must be enabled and the latest settled
+run's binding must verify a different artifact for the same source and
+subscription. Automatic scheduling, network backoff, HTTP 429 and explicit
+`Retry-After` delays still apply.
 
 Window stdin uses `windowId`, base64 `after` and `through`, optional `dryRun`
 and `expectedRevision` (zero creates a window). Seed stdin uses base64

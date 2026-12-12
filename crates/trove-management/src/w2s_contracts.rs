@@ -844,6 +844,207 @@ async fn schedule_retry_subscription_uses_history_and_the_persisted_diagnostic()
     host.close().await;
 }
 
+async fn manual_retry_fixture(
+    host: &TestHost,
+) -> (
+    trove_core::library::catalog::SubscriptionItem,
+    RunSubscriptionNowRequest,
+    i64,
+) {
+    let draft = base_draft("fixture-peer", CAPABLE_PROVIDER, "creator/recheck", None);
+    let entry = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            command_id: id(),
+            workspace_id: SPACE.into(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let key = entry.key.into_option().unwrap();
+    let store = &host.management.store;
+    let item = store
+        .library(SPACE)
+        .unwrap()
+        .catalog()
+        .subscription(key.item_id.clone())
+        .await
+        .unwrap();
+    let manual = RunSubscriptionNowRequest {
+        command_id: id(),
+        key: Some(key).into(),
+        expected_revision: item.revision,
+        ..Default::default()
+    };
+    (item, manual, entry.runtime.next_check_at_ms.unwrap())
+}
+
+#[tokio::test]
+async fn schedule_retry_changed_artifact_preserves_holds_and_requires_valid_binding() {
+    use crate::store::entities::binding;
+    use connectrpc::ErrorCode;
+    use sea_orm::sea_query::Expr;
+    let host = TestHost::open().await;
+    let (item, manual, mut now) = manual_retry_fixture(&host).await;
+    let store = &host.management.store;
+    for (code, label, after) in [
+        (ErrorCode::Unimplemented, Some("fixture.http_429"), 0),
+        (ErrorCode::Unimplemented, None, 900_000),
+        (ErrorCode::Unavailable, None, 0),
+    ] {
+        let run = store
+            .admit_subscription(SPACE, &item, "v1", None, None, now)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut outcome = empty_outcome("failed", Some(code), None);
+        outcome.diagnostic_label = label.map(str::to_owned);
+        outcome.retry_after_ms = after;
+        store
+            .finish_subscription(Some(&item), &run, outcome, now)
+            .await
+            .unwrap();
+        let early = store.clone().with_clock(Arc::new(move || now + 1));
+        assert!(matches!(
+            early
+                .admit_manual_run(&manual, &item, "v2", None, None, None)
+                .await,
+            Err(Error::Conflict)
+        ));
+        assert!(store.manual_run_receipt(&manual).await.unwrap().is_none());
+        now = host
+            .management
+            .get_subscription((*manual.key).clone())
+            .await
+            .unwrap()
+            .runtime
+            .next_check_at_ms
+            .unwrap();
+    }
+    let run = store
+        .admit_subscription(SPACE, &item, "v1", None, None, now)
+        .await
+        .unwrap()
+        .unwrap();
+    let failure = empty_outcome("failed", Some(ErrorCode::Unimplemented), None);
+    store
+        .finish_subscription(Some(&item), &run, failure, now)
+        .await
+        .unwrap();
+    let early = store.clone().with_clock(Arc::new(move || now + 1));
+    let mut other = item.clone();
+    other.subscription.external_id.value = "creator/other".into();
+    assert!(matches!(
+        early
+            .admit_manual_run(&manual, &other, "v2", None, None, None)
+            .await,
+        Err(Error::Conflict)
+    ));
+    binding::Entity::update_many()
+        .col_expr(binding::Column::Digest, Expr::val("invalid"))
+        .filter(binding::Column::CommandId.eq(&run.command_id))
+        .exec(&store.connection)
+        .await
+        .unwrap();
+    assert!(matches!(
+        early
+            .admit_manual_run(&manual, &item, "v2", None, None, None)
+            .await,
+        Err(Error::Conflict)
+    ));
+    binding::Entity::delete_by_id(&run.command_id)
+        .exec(&store.connection)
+        .await
+        .unwrap();
+    assert!(matches!(
+        early
+            .admit_manual_run(&manual, &item, "v2", None, None, None)
+            .await,
+        Err(Error::Conflict)
+    ));
+    assert!(store.manual_run_receipt(&manual).await.unwrap().is_none());
+    drop(early);
+    host.close().await;
+}
+
+#[tokio::test]
+async fn schedule_retry_manual_rechecks_changed_artifact_after_unimplemented() {
+    use weft_ingest::jobs::IncrementalDiscovery;
+    let host = TestHost::open().await;
+    let (item, manual, now) = manual_retry_fixture(&host).await;
+    let key = &*manual.key;
+    let store = &host.management.store;
+    store
+        .seed_subscription(
+            key,
+            &item.subscription.config.filters,
+            SeedSubscriptionRuntimeRequest {
+                key: manual.key.clone(),
+                checkpoint: b"head".to_vec(),
+                retry_keys: vec!["pending".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let run = store
+        .admit_subscription(SPACE, &item, "v1", None, None, now)
+        .await
+        .unwrap()
+        .unwrap();
+    let failure = empty_outcome("failed", Some(connectrpc::ErrorCode::Unimplemented), None);
+    store
+        .finish_subscription(Some(&item), &run, failure, now)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .admit_manual_run(&manual, &item, "v1", None, None, None)
+            .await,
+        Err(Error::Conflict)
+    ));
+    assert!(store.manual_run_receipt(&manual).await.unwrap().is_none());
+    assert!(
+        store
+            .admit_subscription(SPACE, &item, "v2", None, None, now + 3_600_000 - 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let mut host = TestHost::open_in(host.close().await).await;
+    host.attach_stub(CAPABLE_PROVIDER, "v2", None).await;
+    host.management.start_scheduler(SPACE);
+    let receipt = host
+        .management
+        .run_subscription_now(manual.clone())
+        .await
+        .unwrap();
+    assert!(!receipt.duplicate);
+    let binding = host
+        .management
+        .store
+        .binding(&receipt.run_command_id)
+        .await
+        .unwrap();
+    assert_eq!(binding.request.artifact, "v2");
+    assert_eq!(binding.source_id, key.item_id);
+    assert_eq!(
+        binding.request.incremental,
+        Some(IncrementalDiscovery::Checkpoint(b"head".to_vec()))
+    );
+    let entry = host.management.get_subscription(key.clone()).await.unwrap();
+    assert_eq!(entry.revision, item.revision);
+    assert_eq!(entry.runtime.checkpoint, b"head");
+    assert_eq!(entry.runtime.retry_keys, ["pending"]);
+    assert_eq!(entry.runtime.next_check_at_ms, Some(now + 3_600_000));
+    let replay = host.management.run_subscription_now(manual).await.unwrap();
+    assert!(replay.duplicate);
+    assert_eq!(replay.run_command_id, receipt.run_command_id);
+    host.close().await;
+}
+
 async fn sqlite_tables_and_columns(
     conn: &sea_orm::DatabaseConnection,
 ) -> BTreeMap<String, Vec<String>> {
