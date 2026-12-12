@@ -1513,7 +1513,8 @@ impl ManagementStore {
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
-            if let Some(existing) = records::read_subscription_enabled_cmd_in(&tx, command_id).await?
+            if let Some(existing) =
+                records::read_subscription_enabled_cmd_in(&tx, command_id).await?
             {
                 if !existing.matches_intent(
                     &key.workspace_id,
@@ -1622,9 +1623,46 @@ impl ManagementStore {
         Ok(reclaim)
     }
 
+    /// Keep history for a removed Item, but stop polling it once its last run drains.
+    pub(crate) async fn deleted_subscription_run(
+        &self,
+        workspace: &str,
+        id: &str,
+    ) -> Result<Option<(String, runs::Model)>> {
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let Some(row) = states::Entity::find_by_id(id)
+                .filter(states::Column::WorkspaceId.eq(workspace))
+                .one(&tx)
+                .await?
+            else {
+                return Ok(None);
+            };
+            if let Some(command) = &row.active_command_id {
+                let run = runs::Entity::find_by_id(command)
+                    .filter(runs::Column::SubscriptionItemId.eq(id))
+                    .one(&tx)
+                    .await?
+                    .ok_or(Error::Schema)?;
+                return Ok(Some((row.provider_id, run)));
+            }
+            if row.next_check_at_ms.is_some() || row.paused_reason.is_some() {
+                let mut runtime = row.into_active_model();
+                runtime.next_check_at_ms = Set(None);
+                runtime.paused_reason = Set(None);
+                runtime.paused_credential_revision = Set(None);
+                runtime.update(&tx).await?;
+            }
+            Ok(None)
+        }
+        .await;
+        finish(tx, result).await
+    }
+
     pub(crate) async fn finish_subscription(
         &self,
-        item: &SubscriptionItem,
+        item: Option<&SubscriptionItem>,
         run: &runs::Model,
         outcome: RunOutcome,
         now: i64,
@@ -1670,19 +1708,20 @@ impl ManagementStore {
                 checkpoint = candidate;
                 checkpoint_settled = !checkpoint.is_empty();
             }
-            let auth_failed = outcome.error == Some(connectrpc::ErrorCode::Unauthenticated);
-            let retry_job = auth_failed && run.dry_request.is_none();
-            let next = if auth_failed
-                || (!item.subscription.config.enabled && next_window(&queue, false).is_none())
-            {
-                None
-            } else if (completed || outcome.state == "previewed")
-                && next_window(&queue, item.subscription.config.enabled).is_some()
-            {
-                Some(now)
-            } else {
-                Some(now.saturating_add(i64::from(item.subscription.config.interval_secs) * 1000))
-            };
+            let pause =
+                item.is_some() && outcome.error == Some(connectrpc::ErrorCode::Unauthenticated);
+            let retry_job = pause && run.dry_request.is_none();
+            let next = item.and_then(|item| {
+                let config = &item.subscription.config;
+                let pending = next_window(&queue, config.enabled).is_some();
+                if pause || (!config.enabled && !pending) {
+                    None
+                } else if (completed || outcome.state == "previewed") && pending {
+                    Some(now)
+                } else {
+                    Some(now.saturating_add(i64::from(config.interval_secs) * 1000))
+                }
+            });
             let skip: BTreeSet<String> = unpack(&state.skip_keys)?;
             let quarantined_targets = outcome.files.quarantined;
             let failed = outcome
@@ -1733,8 +1772,8 @@ impl ManagementStore {
             model.active_command_id = Set(retry_job.then(|| run.command_id.clone()));
             model.backfill_windows = Set(pack(&queue)?);
             model.next_check_at_ms = Set(next);
-            model.paused_reason = Set(auth_failed.then(|| "credentials".into()));
-            model.paused_credential_revision = Set(auth_failed.then_some(failed_revision));
+            model.paused_reason = Set(pause.then(|| "credentials".into()));
+            model.paused_credential_revision = Set(pause.then_some(failed_revision));
             model.update(&tx).await?;
             let mut ext =
                 records::read_subscription_ext_in(&tx, &workspace_id, &provider_id, &item_id)
@@ -1742,7 +1781,7 @@ impl ManagementStore {
                     .unwrap_or_else(|| {
                         SubscriptionRuntimeExt::empty(&workspace_id, &provider_id, &item_id)
                     });
-            if auth_failed {
+            if pause {
                 ext.last_credential_pause_id = Some(::uuid::Uuid::now_v7().to_string());
             }
             let active_proof = ext

@@ -13,6 +13,7 @@ use std::{
 };
 use tokio::task::JoinSet;
 use tracing::instrument::WithSubscriber;
+use trove_core::library::{Library, catalog::SubscriptionItem};
 use weft_ingest::jobs::{FailureKind, JobSnapshot};
 
 pub(crate) fn now_ms() -> i64 {
@@ -111,10 +112,18 @@ fn schedule_order_key(row: &DueRow) -> (u8, i64, Option<&str>, &str) {
 }
 
 struct PreparedCheck {
-    id: String,
-    item: trove_core::library::catalog::SubscriptionItem,
+    provider_id: String,
+    deleted: bool,
     run: runs::Model,
     account_guard: Option<AccountRunGuard>,
+}
+
+async fn current_subscription(library: &Library, id: &str) -> Result<Option<SubscriptionItem>> {
+    match library.catalog().subscription(id.to_owned()).await {
+        Ok(item) => Ok(Some(item)),
+        Err(error) if error.code == connectrpc::ErrorCode::NotFound => Ok(None),
+        Err(error) => Err(super::subscriptions::catalog_error(error)),
+    }
 }
 
 fn release_replaced_commands(
@@ -283,11 +292,9 @@ impl Management {
                                     .map_err(super::subscriptions::catalog_error)?;
                                 for entry in page.entries {
                                     let _gate = store.subscription_gate.lock().await;
-                                    let item = library
-                                        .catalog()
-                                        .subscription(entry.item.id)
-                                        .await
-                                        .map_err(super::subscriptions::catalog_error)?;
+                                    let Some(item) = current_subscription(&library, &entry.item.id).await? else {
+                                        continue;
+                                    };
                                     store
                                         .observe_subscription(&workspace, &item, store.now_ms())
                                         .await?;
@@ -616,11 +623,20 @@ impl Management {
             if self.stop.is_cancelled() {
                 return Ok(None);
             }
-            let item = library
-                .catalog()
-                .subscription(id.to_owned())
-                .await
-                .map_err(super::subscriptions::catalog_error)?;
+            let Some(item) = current_subscription(library, id).await? else {
+                // Recovery must settle the frozen occurrence even after Catalog deletion.
+                let Some((provider_id, run)) =
+                    self.store.deleted_subscription_run(workspace, id).await?
+                else {
+                    return Ok(None);
+                };
+                return Ok(Some(PreparedCheck {
+                    provider_id,
+                    deleted: true,
+                    run,
+                    account_guard: None,
+                }));
+            };
             let now = self.store.now_ms();
             let state = self
                 .store
@@ -681,8 +697,8 @@ impl Management {
                         guard.suppress_wake();
                     }
                     return Ok(Some(PreparedCheck {
-                        id: id.to_owned(),
-                        item,
+                        provider_id: item.subscription.source_provider,
+                        deleted: false,
                         run,
                         account_guard,
                     }));
@@ -746,8 +762,8 @@ impl Management {
                 if let Some(run) = run {
                     tracing::info!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,phase=TaskPhase::Queued as i32,"subscription admitted");
                     Ok(Some(PreparedCheck {
-                        id: id.to_owned(),
-                        item,
+                        provider_id: item.subscription.source_provider,
+                        deleted: false,
                         run,
                         account_guard,
                     }))
@@ -773,15 +789,20 @@ impl Management {
         prepared: PreparedCheck,
     ) -> Result<Option<BlockedCommand>> {
         let PreparedCheck {
-            id,
-            item,
+            provider_id,
+            deleted,
             run,
             mut account_guard,
         } = prepared;
-        let id = id.as_str();
+        let id = run.subscription_item_id.as_str();
         let key = store::job_key(&run.command_id)?;
         let start = storage::selectors(&run)?;
-        let outcome = if let Some(request) = storage::preview_request(&run)? {
+        let outcome = if deleted && run.dry_request.is_some() {
+            failure_outcome(
+                connectrpc::ErrorCode::Canceled,
+                "subscription_deleted".into(),
+            )
+        } else if let Some(request) = storage::preview_request(&run)? {
             match self.preview_subscription(&request, start).await {
                 Ok((discovered, skipped)) => RunOutcome {
                     state: "previewed",
@@ -804,7 +825,7 @@ impl Management {
                     let job = operations::JobLog {
                         job_id: run.command_id.clone(),
                         subscription_id: Some(id.into()),
-                        provider_id: item.subscription.source_provider.clone(),
+                        provider_id: provider_id.clone(),
                         diagnostics: Some(self.diagnostics.clone()),
                     };
                     let (_, label) = Failure::record_for(e, "subscription_preview", Some(&job));
@@ -813,11 +834,15 @@ impl Management {
             }
         } else {
             let mut record = self.ingest.jobs().query(&key).await?;
+            if deleted && !record.state().is_terminal() {
+                record = self.ingest.cancel_and_wait(&key).await?;
+            }
             let mut failure = None;
             let binding = self.store.binding(&run.command_id).await?;
             let mut publications =
                 Publications::new(&self.store, &self.platform, binding.view.clone());
             if let JobRecord::Full(job) = &record
+                && !deleted
                 && should_run_local_job(&run, job, &self.store.node_id)
             {
                 if self.stop.is_cancelled() {
@@ -875,7 +900,7 @@ impl Management {
                     )
                     .await;
                 if let Err(e) = result {
-                    tracing::warn!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,error_id=%e.id,error_code=e.cause.code().grpc_code(),phase=TaskPhase::Failed as i32,"subscription execution failed");
+                    tracing::warn!(target:"trove::management",subscription_id=%id,provider_id=%provider_id,job_id=%run.command_id,error_id=%e.id,error_code=e.cause.code().grpc_code(),phase=TaskPhase::Failed as i32,"subscription execution failed");
                     failure = Some(subscription_error_code(&e.cause));
                 }
                 if self.stop.is_cancelled() {
@@ -901,7 +926,8 @@ impl Management {
                 JobState::Completed => None,
                 _ => failure.or_else(|| saved_projection_error(&run)),
             };
-            let retry_pending = job.state == JobState::Failed
+            let retry_pending = !deleted
+                && job.state == JobState::Failed
                 && run.state == "retrying"
                 && run.execution_node_id != self.store.node_id;
             let settling = !retry_pending
@@ -940,7 +966,7 @@ impl Management {
                     let log = operations::JobLog {
                         job_id: run.command_id.clone(),
                         subscription_id: Some(id.into()),
-                        provider_id: item.subscription.source_provider.clone(),
+                        provider_id: provider_id.clone(),
                         diagnostics: Some(self.diagnostics.clone()),
                     };
                     let (event, label) =
@@ -951,7 +977,7 @@ impl Management {
                     } else {
                         record_projection_error(&self.store, &run.command_id, code, &label).await?;
                     }
-                    tracing::warn!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,error_id=%event.id,error_code=projection_code.grpc_code(),diagnostic_label=%label,phase=TaskPhase::Publish as i32,"subscription projection awaits retry");
+                    tracing::warn!(target:"trove::management",subscription_id=%id,provider_id=%provider_id,job_id=%run.command_id,error_id=%event.id,error_code=projection_code.grpc_code(),diagnostic_label=%label,phase=TaskPhase::Publish as i32,"subscription projection awaits retry");
                 }
                 return Ok(blocked);
             }
@@ -1000,11 +1026,7 @@ impl Management {
             }
         };
         let _gate = self.store.subscription_gate.lock().await;
-        let current = library
-            .catalog()
-            .subscription(id.to_owned())
-            .await
-            .map_err(super::subscriptions::catalog_error)?;
+        let current = current_subscription(library, id).await?;
         let stage = match outcome.state {
             "failed" => TaskPhase::Failed,
             "cancelled" => TaskPhase::Cancelled,
@@ -1012,7 +1034,7 @@ impl Management {
             _ => TaskPhase::Done,
         };
         self.store
-            .finish_subscription(&current, &run, outcome, self.store.now_ms())
+            .finish_subscription(current.as_ref(), &run, outcome, self.store.now_ms())
             .await?;
         drop(_gate);
         if run.dry_request.is_none()
@@ -1031,7 +1053,7 @@ impl Management {
             guard.suppress_wake();
             guard.release();
         }
-        tracing::info!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,phase=stage as i32,"subscription finished");
+        tracing::info!(target:"trove::management",subscription_id=%id,provider_id=%provider_id,job_id=%run.command_id,phase=stage as i32,"subscription finished");
         self.wake_subscription_scheduler();
         Ok(None)
     }

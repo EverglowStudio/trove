@@ -1023,6 +1023,77 @@ async fn accept_tagged_gate(h: &Harness) -> (String, tokio::net::UnixStream) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_running_subscription_settles_history_and_releases_its_account() {
+    use trove_core::library::{ItemMutation, ItemRef, Library};
+
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let (account, _) = fixture_account_named(&h, "delete-running", "ready").await;
+    let removed = gated_subscription(&h, &client, "removed", Some(&account), true).await;
+    h.management.start_scheduler(SPACE);
+    let (tag, mut gate) = accept_tagged_gate(&h).await;
+    assert_eq!(tag, "removed");
+    let command = h
+        .management
+        .get_subscription(removed.clone())
+        .await
+        .unwrap()
+        .runtime
+        .active_command_id
+        .clone()
+        .unwrap();
+    let peer = gated_subscription(&h, &client, "peer", Some(&account), true).await;
+    Library::local(h.route_owner.clone(), SPACE)
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(removed.item_id.clone()),
+            }],
+        )
+        .await
+        .unwrap();
+    gate.write_u8(b'r').await.unwrap();
+
+    let (tag, mut next) = accept_tagged_gate(&h).await;
+    assert_eq!(tag, "peer");
+    let history = h
+        .management
+        .list_subscription_runs(SubscriptionHistoryRequest {
+            key: Some(removed.clone()).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(history.runs.len(), 1);
+    let run = &history.runs[0];
+    assert_eq!(run.command_id, command);
+    assert_eq!(run.state, "completed");
+    assert!(run.finished_at_ms.is_some());
+    assert_eq!(run.committed_checkpoint, b"gated-head");
+    let (digests, _) = h
+        .management
+        .store
+        .subscription_digests("", 8)
+        .await
+        .unwrap();
+    let digest = digests
+        .iter()
+        .find(|row| row.subscription_id == removed.item_id)
+        .unwrap();
+    assert!(digest.next_run_at_ms.is_none() && !digest.paused_for_credentials);
+    next.write_u8(b'r').await.unwrap();
+    until(async || {
+        let entry = h.management.get_subscription(peer.clone()).await.unwrap();
+        (entry.runtime.active_command_id.is_none() && entry.runtime.checkpoint == b"gated-head")
+            .then_some(())
+    })
+    .await;
+    drop(client);
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scheduler_serializes_same_account_while_running_other_accounts_and_anonymous_concurrently()
 {
     let h = Harness::open().await;

@@ -1015,7 +1015,7 @@ async fn initial_window_five_modes_utc_freezing_cross_month_retry_and_backfill_i
     host.management
         .store
         .finish_subscription(
-            &default_item,
+            Some(&default_item),
             &run_dec,
             empty_outcome("failed", Some(connectrpc::ErrorCode::Unavailable), None),
             utc_ms("2027-01-01T00:00:01Z"),
@@ -1056,7 +1056,7 @@ async fn initial_window_five_modes_utc_freezing_cross_month_retry_and_backfill_i
     host.management
         .store
         .finish_subscription(
-            &default_item,
+            Some(&default_item),
             &run_jan_retry,
             empty_outcome("completed", None, Some(b"cp-head-1".to_vec())),
             utc_ms("2027-01-15T12:01:00Z"),
@@ -1102,7 +1102,7 @@ async fn initial_window_five_modes_utc_freezing_cross_month_retry_and_backfill_i
     host.management
         .store
         .finish_subscription(
-            &default_item,
+            Some(&default_item),
             &backfill_run,
             empty_outcome(
                 "completed",
@@ -2139,7 +2139,7 @@ async fn versioned_updates_cas_replay_and_controlled_filter_rebind() {
     host.management
         .store
         .finish_subscription(
-            &item,
+            Some(&item),
             &run1,
             empty_outcome("failed", Some(connectrpc::ErrorCode::Unavailable), None),
             utc_ms("2026-12-15T10:01:00Z"),
@@ -2180,7 +2180,7 @@ async fn versioned_updates_cas_replay_and_controlled_filter_rebind() {
     host.management
         .store
         .finish_subscription(
-            &item,
+            Some(&item),
             &run2,
             empty_outcome("completed", None, Some(b"cp-2".to_vec())),
             utc_ms("2026-12-15T12:01:00Z"),
@@ -3232,7 +3232,7 @@ async fn initial_window_edit_recovery_on_replay_and_direct_admission() {
     host.management
         .store
         .finish_subscription(
-            &item,
+            Some(&item),
             &run1,
             empty_outcome("failed", Some(connectrpc::ErrorCode::Unavailable), None),
             utc_ms("2026-12-15T10:01:00Z"),
@@ -3343,7 +3343,7 @@ async fn initial_window_edit_recovery_on_replay_and_direct_admission() {
     host.management
         .store
         .finish_subscription(
-            &item_after,
+            Some(&item_after),
             &run2,
             empty_outcome("failed", Some(connectrpc::ErrorCode::Unavailable), None),
             utc_ms("2026-12-20T12:01:00Z"),
@@ -4467,7 +4467,117 @@ async fn pull_claims_serialize_pre_admitted_same_account_runs_per_node() {
     host.close().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleted_subscriptions_settle_after_reopen_without_dispatching_a_provider() {
+    use crate::store::subscriptions::state_in;
+    use weft_ingest::jobs::{FailureKind, JobFailure};
+
+    for failed in [false, true] {
+        let host = TestHost::open().await;
+        let store = &host.management.store;
+        let node = store.node_id.clone();
+        let account = id();
+        let draft = base_draft(
+            &node,
+            CAPABLE_PROVIDER,
+            "creator/removed",
+            Some(account.clone()),
+        );
+        let key = host
+            .management
+            .ensure_subscription(EnsureSubscriptionRequest {
+                command_id: id(),
+                workspace_id: SPACE.into(),
+                draft_json: serde_json::to_vec(&draft).unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .key
+            .into_option()
+            .unwrap();
+        let library = Library::local(host.owner.clone(), SPACE);
+        let item = library
+            .catalog()
+            .subscription(key.item_id.clone())
+            .await
+            .unwrap();
+        let run = store
+            .admit_subscription(SPACE, &item, "v1", None, None, store.now_ms())
+            .await
+            .unwrap()
+            .unwrap();
+        if failed {
+            let jobs = host._ingest.jobs();
+            let job = crate::store::job_key(&run.command_id).unwrap();
+            let claim = jobs
+                .claim(&job, &node, "test-worker", 60_000)
+                .await
+                .unwrap();
+            jobs.fail(
+                &claim,
+                JobFailure {
+                    kind: FailureKind::Authentication,
+                    operation: "pull".into(),
+                    detail: "1".into(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        library
+            .apply(
+                id(),
+                None,
+                vec![ItemMutation::Delete {
+                    item: ItemRef::Id(key.item_id.clone()),
+                }],
+            )
+            .await
+            .unwrap();
+        drop(library);
+        let host = TestHost::open_in(host.close().await).await;
+        let store = &host.management.store;
+        let peer = id();
+        assert!(
+            store
+                .has_active_account_run(&node, &account, &peer)
+                .await
+                .unwrap()
+        );
+        for _ in 0..2 {
+            host.management
+                .check_subscription_for_test(SPACE, &key.item_id)
+                .await
+                .unwrap();
+        }
+        assert!(
+            !store
+                .has_active_account_run(&node, &account, &peer)
+                .await
+                .unwrap()
+        );
+        let runtime = state_in(&store.connection, &key).await.unwrap();
+        assert!(runtime.active_command_id.is_none());
+        assert!(runtime.paused_reason.is_none() && runtime.next_check_at_ms.is_none());
+        let history = store
+            .subscription_history(&key, "", 4, false)
+            .await
+            .unwrap();
+        assert_eq!(history.runs.len(), 1);
+        let settled = &history.runs[0];
+        assert_eq!(settled.command_id, run.command_id);
+        assert!(settled.finished_at_ms.is_some());
+        assert_eq!(settled.state, if failed { "failed" } else { "cancelled" });
+        assert_eq!(
+            host.management.job(&run.command_id).await.unwrap().state,
+            settled.state
+        );
+        host.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wait_returns_persisted_failure_after_reopen_with_recovery_selectors() {
     use weft_ingest::jobs::{FailureKind, JobFailure};
 
