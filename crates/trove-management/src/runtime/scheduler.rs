@@ -113,6 +113,19 @@ fn schedule_order_key(row: &DueRow) -> (u8, i64, Option<&str>, &str) {
     }
 }
 
+// A credential retry keeps the original command open. Only the pause UUID
+// is renewed on each rejection, including after a scheduler restart.
+fn denied_retry_at_ms(pause_id: Option<&str>, interval_secs: u32) -> Option<i64> {
+    let id = uuid::Uuid::parse_str(pause_id?).ok()?;
+    if id.get_version_num() != 7 || id.get_variant() != uuid::Variant::RFC4122 {
+        return None;
+    }
+    let (secs, nanos) = id.get_timestamp()?.to_unix();
+    let paused_at = i64::try_from(Duration::new(secs, nanos).as_millis()).ok()?;
+    let wait = store::retry::Fault::Other.plan(interval_secs, 0, 0).wait_ms;
+    Some(paused_at.saturating_add(wait))
+}
+
 enum QueueEvent {
     Dispatched,
     AccountBusy,
@@ -542,6 +555,7 @@ impl Management {
             .await?
             .ok_or(Error::Schema)?;
         let mut artifact_changed = false;
+        let mut repeated_failure = false;
         if state.active_command_id.is_some()
             && run.dry_request.is_none()
             && let JobRecord::Full(job) = self
@@ -553,6 +567,7 @@ impl Management {
             if job.state == JobState::Cancelled || job.paused_by_user {
                 return Ok((true, None, None));
             }
+            repeated_failure = job.state == JobState::Failed && job.attempt >= 2;
             artifact_changed = run.execution_node_id == self.store.node_id
                 && self.retry_artifact_changed(&job).await;
         }
@@ -584,6 +599,28 @@ impl Management {
             && store::json_context(&selectors.context_json)?.contains_key("retry_scan");
         if same_binding && run.dry_request.is_none() && !repair && !artifact_changed {
             let guard = if config.execution_node_id == self.store.node_id {
+                if repeated_failure
+                    && run.window_id.is_none()
+                    && run
+                        .diagnostic_label
+                        .as_deref()
+                        .is_some_and(|label| label.starts_with("plugin.rpc/permission_denied/"))
+                {
+                    let pause_id = self
+                        .store
+                        .read_subscription_ext(
+                            &state.workspace_id,
+                            &state.provider_id,
+                            &item.item_id,
+                        )
+                        .await?
+                        .and_then(|ext| ext.last_credential_pause_id);
+                    if denied_retry_at_ms(pause_id.as_deref(), config.interval_secs)
+                        .is_none_or(|due| now < due)
+                    {
+                        return Ok((false, None, None));
+                    }
+                }
                 if let Some(account_id) = config.account_ref.as_deref() {
                     let Some(mut guard) = self.try_acquire_account_slot(account_id, &item.item_id)
                     else {
@@ -1247,6 +1284,21 @@ fn failure_outcome(code: connectrpc::ErrorCode, label: String) -> RunOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_pause_requires_a_v7_timestamp_and_respects_the_interval_floor() {
+        let pause = Some("00000000-04d2-7000-8000-000000000000");
+        assert_eq!(denied_retry_at_ms(pause, 1), Some(301_234));
+        assert_eq!(denied_retry_at_ms(pause, 3600), Some(3_601_234));
+        for missing in [
+            None,
+            Some("invalid"),
+            Some("00000000-04d2-1000-8000-000000000000"),
+            Some("00000000-04d2-7000-0000-000000000000"),
+        ] {
+            assert_eq!(denied_retry_at_ms(missing, 1), None);
+        }
+    }
 
     #[test]
     fn releases_replaced_commands_and_keeps_unseen_rows_until_a_complete_scan() {

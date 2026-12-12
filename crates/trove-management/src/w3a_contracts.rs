@@ -60,6 +60,7 @@ const PROVIDER: &str = "fixture.w3a";
 const ARTIFACT: &str = "fixture-w3a-v1";
 const WHOAMI_PRIVATE_ERROR: &str = "synthetic private identity detail";
 const WHOAMI_DIAGNOSTIC: &str = "plugin.rpc/invalid_argument/fixture.identity";
+const DENIED_DIAGNOSTIC: &str = "plugin.rpc/permission_denied/fixture.access";
 const LEGACY_PROVIDER: &str = "fixture.w3a-legacy";
 const LEGACY_ARTIFACT: &str = "fixture-w3a-legacy-v1";
 const COLLECTION_MEMBERSHIPS: &str = "memberships";
@@ -435,13 +436,22 @@ impl MockProvider {
     fn new(state: Arc<Mutex<MockState>>, provider_id: &str, artifact: &str, whoami: bool) -> Self {
         let metadata = serde_json::to_vec(&ProviderManifestMetadata {
             view: None,
-            diagnostics: vec![ProviderDiagnosticRule {
-                code: "invalid_argument".into(),
-                message_exact: Some(WHOAMI_PRIVATE_ERROR.into()),
-                message_prefix: None,
-                label: WHOAMI_DIAGNOSTIC.into(),
-                http_status: None,
-            }],
+            diagnostics: vec![
+                ProviderDiagnosticRule {
+                    code: "invalid_argument".into(),
+                    message_exact: Some(WHOAMI_PRIVATE_ERROR.into()),
+                    message_prefix: None,
+                    label: WHOAMI_DIAGNOSTIC.into(),
+                    http_status: None,
+                },
+                ProviderDiagnosticRule {
+                    code: "permission_denied".into(),
+                    message_exact: Some("fixture access denied".into()),
+                    message_prefix: None,
+                    label: DENIED_DIAGNOSTIC.into(),
+                    http_status: None,
+                },
+            ],
             subscriptions: Some(ProviderSubscriptionCapabilities {
                 targets: vec![mock_target_caps()],
             }),
@@ -1352,6 +1362,229 @@ async fn check_offline_url(url: &str) {
     let db = sea_orm::Database::connect(url).await.unwrap();
     ManagementStore::check_offline(&db).await.unwrap();
     db.close().await.unwrap();
+}
+
+async fn pause_after_credential_retry(
+    host: &mut VirtualHost,
+    second_error: connectrpc::ErrorCode,
+) -> (Uuid, SubscriptionKey, Arc<Mutex<MockState>>) {
+    let state = Arc::new(Mutex::new(MockState::new(PROVIDER, ARTIFACT, false)));
+    host.attach_provider(state.clone(), None).await;
+    let account = host
+        .create_account(PROVIDER, "subscriber", "Subscriber")
+        .await;
+    host.save_credential(account, 0, "sid=one").await;
+    let target = "creator/denied";
+    for code in [connectrpc::ErrorCode::PermissionDenied, second_error] {
+        state.lock().await.push_discover(
+            target,
+            DiscoverStep::Error {
+                code,
+                message: "fixture access denied".into(),
+            },
+        );
+    }
+    let config = host
+        .build_rule(account, ReconciliationMode::Conservative, None, None)
+        .subscription;
+    let item = host
+        .library()
+        .catalog()
+        .ensure_subscription(
+            id(),
+            SubscriptionDraft {
+                source_provider: PROVIDER.into(),
+                kind: SubscriptionKind::PublicIdentity,
+                external_id: ExternalId {
+                    namespace: format!("{PROVIDER}:creator"),
+                    value: target.into(),
+                },
+                title: "Denied".into(),
+                config,
+            },
+        )
+        .await
+        .unwrap();
+    let key = SubscriptionKey {
+        workspace_id: SPACE.into(),
+        item_id: item.item_id.clone(),
+        ..Default::default()
+    };
+    let management = &host.management;
+    let store = &management.store;
+    store
+        .observe_subscription(SPACE, &item, store.now_ms())
+        .await
+        .unwrap();
+    store
+        .seed_subscription(
+            &key,
+            &item.subscription.config.filters,
+            SeedSubscriptionRuntimeRequest {
+                key: Some(key.clone()).into(),
+                checkpoint: b"prior-head".to_vec(),
+                retry_keys: vec!["pending".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let check = || management.check_subscription_for_test(SPACE, &item.item_id);
+    check().await.unwrap();
+    let first = management
+        .get_subscription(key.clone())
+        .await
+        .unwrap()
+        .runtime;
+    assert_eq!(first.paused_reason.as_deref(), Some("credentials"));
+    let command = first.active_command_id.as_deref().unwrap();
+    assert_eq!(management.job(command).await.unwrap().attempt, Some(1));
+    host.save_credential(account, 1, "sid=two").await;
+    check().await.unwrap();
+    let paused = management
+        .get_subscription(key.clone())
+        .await
+        .unwrap()
+        .runtime;
+    assert_eq!(paused.active_command_id.as_deref(), Some(command));
+    assert_eq!(paused.paused_reason.as_deref(), Some("credentials"));
+    assert_eq!(paused.checkpoint, b"prior-head");
+    assert_eq!(paused.retry_keys, ["pending"]);
+    let job = management.job(command).await.unwrap();
+    assert_eq!(job.attempt, Some(2));
+    if second_error == connectrpc::ErrorCode::PermissionDenied {
+        assert_eq!(
+            job.failure.diagnostic_label.as_deref(),
+            Some(DENIED_DIAGNOSTIC)
+        );
+    }
+    (account, key, state)
+}
+
+#[tokio::test(start_paused = true)]
+async fn credential_pause_repeated_denial_requires_new_credentials_and_latest_pause_interval() {
+    let clock = VirtualClock::new(base_time_ms());
+    let mut host = VirtualHost::open(clock.clone()).await;
+    let (account, key, state) =
+        pause_after_credential_retry(&mut host, connectrpc::ErrorCode::PermissionDenied).await;
+    let (root, _) = host.close().await;
+    let mut host = VirtualHost::open_in(root, clock.clone()).await;
+    host.attach_provider(state.clone(), None).await;
+    let management = &host.management;
+    let check = || management.check_subscription_for_test(SPACE, &key.item_id);
+    let paused = management
+        .get_subscription(key.clone())
+        .await
+        .unwrap()
+        .runtime;
+    let command = paused.active_command_id.as_deref().unwrap();
+    let ext = management
+        .store
+        .read_subscription_ext(SPACE, PROVIDER, &key.item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let pause = Uuid::parse_str(ext.last_credential_pause_id.as_deref().unwrap()).unwrap();
+    // RFC 9562 stores Unix milliseconds in the first 48 bits.
+    let due = (pause.as_u128() >> 80) as i64 + 86_400_000;
+    clock.reset(due);
+    check().await.unwrap();
+    assert_eq!(
+        management
+            .get_subscription(key.clone())
+            .await
+            .unwrap()
+            .runtime,
+        paused
+    );
+    clock.reset(due - 1);
+    for (revision, cookie) in [(2, "sid=three"), (3, "sid=four")] {
+        host.save_credential(account, revision, cookie).await;
+        check().await.unwrap();
+        assert_eq!(
+            management
+                .get_subscription(key.clone())
+                .await
+                .unwrap()
+                .runtime,
+            paused
+        );
+        assert_eq!(management.job(command).await.unwrap().attempt, Some(2));
+    }
+    clock.reset(due);
+    check().await.unwrap();
+    let settled = management.get_subscription(key).await.unwrap().runtime;
+    assert!(settled.paused_reason.is_none());
+    assert!(settled.active_command_id.is_none());
+    assert_eq!(settled.checkpoint, b"cp-default");
+    assert_eq!(settled.retry_keys, ["pending"]);
+    assert_eq!(management.job(command).await.unwrap().attempt, Some(3));
+    assert_eq!(
+        state.lock().await.discover_calls.last().unwrap().cookie,
+        "sid=four"
+    );
+    host.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn credential_pause_previous_denial_does_not_delay_a_sign_in_refresh() {
+    let mut host = VirtualHost::open(VirtualClock::new(base_time_ms())).await;
+    let (account, key, _) =
+        pause_after_credential_retry(&mut host, connectrpc::ErrorCode::Unauthenticated).await;
+    host.save_credential(account, 2, "sid=three").await;
+    host.management
+        .check_subscription_for_test(SPACE, &key.item_id)
+        .await
+        .unwrap();
+    let settled = host.management.get_subscription(key).await.unwrap().runtime;
+    assert_eq!(settled.checkpoint, b"cp-default");
+    host.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn credential_pause_repeated_denial_allows_explicit_clear_and_replacement_artifact() {
+    let clock = VirtualClock::new(base_time_ms());
+    for manual in [false, true] {
+        let mut host = VirtualHost::open(clock.clone()).await;
+        let (account, key, state) =
+            pause_after_credential_retry(&mut host, connectrpc::ErrorCode::PermissionDenied).await;
+        let paused = host
+            .management
+            .get_subscription(key.clone())
+            .await
+            .unwrap()
+            .runtime;
+        let old = paused.active_command_id.as_deref().unwrap();
+        if manual {
+            let cleared = host
+                .management
+                .set_subscription_enabled(SetSubscriptionEnabledRequest {
+                    command_id: id(),
+                    key: Some(key.clone()).into(),
+                    enabled: true,
+                    clear_credential_pause: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(cleared.runtime.paused_reason.is_none());
+            assert!(cleared.runtime.active_command_id.is_none());
+        } else {
+            let (root, _) = host.close().await;
+            host = VirtualHost::open_in(root, clock.clone()).await;
+            state.lock().await.artifact = "fixture-w3a-v2".into();
+            host.attach_provider(state, None).await;
+            host.save_credential(account, 2, "sid=three").await;
+        }
+        host.management
+            .check_subscription_for_test(SPACE, &key.item_id)
+            .await
+            .unwrap();
+        let settled = host.management.get_subscription(key).await.unwrap().runtime;
+        assert_eq!(settled.checkpoint, b"cp-default");
+        assert_eq!(host.management.job(old).await.unwrap().attempt, Some(2));
+        host.close().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

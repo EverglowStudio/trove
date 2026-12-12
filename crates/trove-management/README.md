@@ -591,6 +591,22 @@ committed head and retry queue, respecting provider delays. A disabled
 subscription can finish an explicit discovery preview after refresh.
 Each preview records its own history.
 
+For an ordinary local job, the first credential refresh can trigger an immediate
+recheck. From attempt 2 onward, a credential pause with a diagnostic starting
+with `plugin.rpc/permission_denied/` requires both a newer ready credential
+revision and one subscription interval (at least five minutes) since the latest
+pause. More refreshes during the wait do not restart the interval. The scheduler
+uses the time in the persisted pause UUIDv7 and keeps the job paused if that
+time is unavailable. This wait applies only to reuse of the same binding and
+artifact. Explicit `subscription resume ITEM_UUID --clear-credential-pause`,
+sign-in failures, remote execution, previews and backfills keep their usual rules.
+
+To investigate, compare the active command's attempt and diagnostic with the
+credential status on the execution node. An unchanged revision and an interval
+still in progress both show a credential pause with no next check in the digest.
+This wait does not populate `retryDecision` or `retryWaitMs`. The poller emits
+no per-check retry event.
+
 The scheduler acknowledges each durable File publication and projects any
 provider-supplied public metadata before committing the run and checkpoint. An
 invalid envelope retains the active command for retry. A file-only publication
