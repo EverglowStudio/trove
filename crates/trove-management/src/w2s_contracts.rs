@@ -4357,6 +4357,196 @@ async fn inventory_auto_cancel_keys_distinct_targets_sharing_plan_and_cycle() {
     reopened.close().await;
 }
 
+#[tokio::test]
+async fn credential_pause_replaces_changed_artifacts_including_interrupted_retries() {
+    use crate::store::entities::subscription_run as runs;
+    use weft_ingest::jobs::{FailureKind, IncrementalDiscovery, JobFailure};
+
+    for (interrupted, artifact) in [(false, "v2"), (true, "v2"), (false, "v1")] {
+        let mut host = TestHost::open().await;
+        host.attach_stub(CAPABLE_PROVIDER, "v1", None).await;
+        let store = &host.management.store;
+        let account = create_account(store, CAPABLE_PROVIDER, "retry")
+            .await
+            .account
+            .id
+            .to_string();
+        let draft = base_draft(
+            &store.node_id,
+            CAPABLE_PROVIDER,
+            "creator/retry",
+            Some(account.clone()),
+        );
+        let entry = host
+            .management
+            .ensure_subscription(EnsureSubscriptionRequest {
+                workspace_id: SPACE.into(),
+                command_id: id(),
+                draft_json: serde_json::to_vec(&draft).unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let key = entry.key.into_option().unwrap();
+        let item = store
+            .library(SPACE)
+            .unwrap()
+            .catalog()
+            .subscription(key.item_id.clone())
+            .await
+            .unwrap();
+        let now = store.now_ms();
+        let run = store
+            .admit_subscription(SPACE, &item, "v1", None, None, now)
+            .await
+            .unwrap()
+            .unwrap();
+        let jobs = host._ingest.jobs();
+        let job_key = crate::store::job_key(&run.command_id).unwrap();
+        let claim = jobs
+            .claim(&job_key, &store.node_id, "fixture", 60_000)
+            .await
+            .unwrap();
+        jobs.fail(
+            &claim,
+            JobFailure {
+                kind: FailureKind::Authentication,
+                operation: "discover".into(),
+                detail: "1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut outcome = empty_outcome(
+            "failed",
+            Some(connectrpc::ErrorCode::Unauthenticated),
+            Some(b"head".to_vec()),
+        );
+        outcome.paused_credential_revision = Some(1);
+        outcome.files.failed.insert("hole".into());
+        if !interrupted && artifact == "v2" {
+            outcome.retry_after_ms = 900_000;
+        }
+        store
+            .finish_subscription(Some(&item), &run, outcome, now)
+            .await
+            .unwrap();
+
+        let mut host = TestHost::open_in(host.close().await).await;
+        if !interrupted {
+            host.attach_stub(CAPABLE_PROVIDER, artifact, None).await;
+        }
+        let management = &host.management;
+        management
+            .check_subscription_for_test(SPACE, &key.item_id)
+            .await
+            .unwrap();
+        let paused = management.get_subscription(key.clone()).await.unwrap();
+        assert_eq!(paused.runtime.paused_reason.as_deref(), Some("credentials"));
+        assert_eq!(
+            paused.runtime.active_command_id.as_ref(),
+            Some(&run.command_id)
+        );
+
+        management
+            .store
+            .put_credential(&account, 1, br#"{"version":2}"#.to_vec(), &id())
+            .await
+            .unwrap();
+        if interrupted {
+            // Resume while the plugin is absent, then restart before the claim.
+            management
+                .check_subscription_for_test(SPACE, &key.item_id)
+                .await
+                .unwrap();
+            let retry = runs::Entity::find_by_id(&run.command_id)
+                .one(&management.store.connection)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(retry.state, "retrying");
+            assert!(retry.finished_at_ms.is_none());
+            host = TestHost::open_in(host.close().await).await;
+            host.attach_stub(CAPABLE_PROVIDER, artifact, None).await;
+        }
+        let management = &host.management;
+        let store = &management.store;
+        management
+            .check_subscription_for_test(SPACE, &key.item_id)
+            .await
+            .unwrap();
+        let old = runs::Entity::find_by_id(&run.command_id)
+            .one(&store.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.state, "failed");
+        let finished = old.finished_at_ms.unwrap();
+        if artifact == "v1" {
+            // The stub fails discovery on the original command after a successful claim.
+            assert_ne!(
+                old.error,
+                Some(connectrpc::ErrorCode::Unauthenticated.grpc_code() as i32)
+            );
+            assert_eq!(
+                runs::Entity::find().all(&store.connection).await.unwrap(),
+                [old]
+            );
+            host.close().await;
+            continue;
+        }
+        assert_eq!(
+            old.error,
+            Some(connectrpc::ErrorCode::Unauthenticated.grpc_code() as i32)
+        );
+        let after = management.get_subscription(key.clone()).await.unwrap();
+        assert_eq!(after.draft_json, paused.draft_json);
+        assert_eq!(after.runtime.checkpoint, b"head");
+        assert_eq!(after.runtime.retry_keys, ["hole"]);
+        assert!(after.runtime.active_command_id.is_none());
+        assert!(after.runtime.paused_reason.is_none());
+        let fresh = if interrupted {
+            management
+                .check_subscription_for_test(SPACE, &key.item_id)
+                .await
+                .unwrap();
+            runs::Entity::find()
+                .filter(runs::Column::CommandId.ne(&run.command_id))
+                .one(&store.connection)
+                .await
+                .unwrap()
+                .unwrap()
+        } else {
+            let due = finished + 900_000;
+            assert_eq!(after.runtime.next_check_at_ms, Some(due));
+            assert!(
+                store
+                    .admit_subscription(SPACE, &item, "v2", None, None, due - 1)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            store
+                .admit_subscription(SPACE, &item, "v2", None, None, due)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        assert_ne!(fresh.command_id, run.command_id);
+        let request = store.binding(&fresh.command_id).await.unwrap().request;
+        assert_eq!(request.artifact, "v2");
+        assert_eq!(
+            request.incremental,
+            Some(IncrementalDiscovery::Checkpoint(b"head".to_vec()))
+        );
+        assert_eq!(
+            run_start_context(&fresh)["retry_keys"],
+            serde_json::json!(["hole"])
+        );
+        host.close().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scheduler_reclaims_settled_subscription_stages_and_preserves_credential_pause() {
     use weft_ingest::jobs::{

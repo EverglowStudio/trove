@@ -1850,7 +1850,7 @@ impl ManagementStore {
             .await
     }
 
-    /// A refresh retries the frozen occurrence. A changed account needs a new binding.
+    /// A changed account or plugin artifact needs a fresh occurrence.
     pub(crate) async fn leave_credential_pause(
         &self,
         run: &runs::Model,
@@ -1865,8 +1865,7 @@ impl ManagementStore {
                 .one(&tx)
                 .await?
                 .ok_or(Error::Schema)?;
-            if row.paused_reason.as_deref() != Some("credentials")
-                || row.paused_credential_revision != Some(failed_revision)
+            if row.paused_credential_revision != Some(failed_revision)
                 || row
                     .active_command_id
                     .as_ref()
@@ -1874,11 +1873,21 @@ impl ManagementStore {
             {
                 return Ok(false);
             }
-            let mut history = runs::Entity::find_by_id(&run.command_id)
+            let current = runs::Entity::find_by_id(&run.command_id)
                 .one(&tx)
                 .await?
-                .ok_or(Error::Schema)?
-                .into_active_model();
+                .ok_or(Error::Schema)?;
+            let interrupted_retry = !reuse
+                && row.paused_reason.is_none()
+                && row.active_command_id.as_ref() == Some(&current.command_id)
+                && current.execution_node_id == self.node_id
+                && run.state == "retrying"
+                && current.state == "retrying"
+                && current.finished_at_ms.is_none();
+            if row.paused_reason.as_deref() != Some("credentials") && !interrupted_retry {
+                return Ok(false);
+            }
+            let mut history = current.into_active_model();
             let mut runtime = row.into_active_model();
             runtime.paused_reason = Set(None);
             runtime.next_check_at_ms = Set(Some(now));
@@ -1889,6 +1898,9 @@ impl ManagementStore {
             } else {
                 runtime.active_command_id = Set(None);
                 runtime.paused_credential_revision = Set(None);
+                if interrupted_retry {
+                    history.state = Set("failed".into());
+                }
                 if run.finished_at_ms.is_none() {
                     history.finished_at_ms = Set(Some(now));
                 }

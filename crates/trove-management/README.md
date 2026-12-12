@@ -577,8 +577,11 @@ revision can schedule that window again.
 An authentication failure records the credential revision read for that
 attempt. The subscription digest shows the pause and clears its next check.
 Refreshing credentials on the execution node lets the same file job reclaim
-its original command and quota slot. A disabled subscription can finish an
-explicit discovery preview after refresh. Each preview records its own history.
+its original command and quota slot. If the locally registered provider artifact
+changed, the scheduler settles the failed job and admits a new command from the
+committed head and retry queue, respecting provider delays. A disabled
+subscription can finish an explicit discovery preview after refresh.
+Each preview records its own history.
 
 The scheduler acknowledges each durable File publication and projects any
 provider-supplied public metadata before committing the run and checkpoint. An

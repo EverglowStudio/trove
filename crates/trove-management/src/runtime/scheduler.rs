@@ -514,6 +514,17 @@ impl Management {
         }
     }
 
+    async fn retry_artifact_changed(&self, job: &JobSnapshot) -> bool {
+        job.state == JobState::Failed
+            && !job.paused_by_user
+            && self
+                .plugins
+                .lock()
+                .await
+                .get(&job.request.plugin_id)
+                .is_some_and(|plugin| plugin.handle.manifest().artifact != job.request.artifact)
+    }
+
     async fn check_credential_pause(
         &self,
         item: &trove_core::library::catalog::SubscriptionItem,
@@ -530,16 +541,20 @@ impl Management {
             .one(&self.store.connection)
             .await?
             .ok_or(Error::Schema)?;
-        if state.active_command_id.is_some() && run.dry_request.is_none() {
-            let job = self
+        let mut artifact_changed = false;
+        if state.active_command_id.is_some()
+            && run.dry_request.is_none()
+            && let JobRecord::Full(job) = self
                 .ingest
                 .jobs()
                 .query(&store::job_key(&run.command_id)?)
-                .await?;
-            if matches!(job, JobRecord::Full(ref j) if j.state == JobState::Cancelled || j.paused_by_user)
-            {
+                .await?
+        {
+            if job.state == JobState::Cancelled || job.paused_by_user {
                 return Ok((true, None, None));
             }
+            artifact_changed = run.execution_node_id == self.store.node_id
+                && self.retry_artifact_changed(&job).await;
         }
         let config = &item.subscription.config;
         if !config.enabled && !storage::has_pending_preview(state)? {
@@ -567,7 +582,7 @@ impl Management {
         // must not resume a partially enumerated page or reuse that boundary.
         let repair = !selectors.context_json.is_empty()
             && store::json_context(&selectors.context_json)?.contains_key("retry_scan");
-        if same_binding && run.dry_request.is_none() && !repair {
+        if same_binding && run.dry_request.is_none() && !repair && !artifact_changed {
             let guard = if config.execution_node_id == self.store.node_id {
                 if let Some(account_id) = config.account_ref.as_deref() {
                     let Some(mut guard) = self.try_acquire_account_slot(account_id, &item.item_id)
@@ -715,6 +730,19 @@ impl Management {
                     {
                         let key = store::job_key(&run.command_id)?;
                         let record = self.ingest.jobs().query(&key).await?;
+                        // A restart can land after the credential resume committed but
+                        // before the failed job was claimed with its frozen artifact.
+                        if !left_pause && run.state == "retrying"
+                            && let JobRecord::Full(job) = &record
+                            && self.retry_artifact_changed(job).await
+                        {
+                            let revision = state.paused_credential_revision.ok_or(Error::Schema)?;
+                            if self.store.leave_credential_pause(&run, revision, now, false).await? {
+                                reclaim_abandoned = Some(run.command_id);
+                                self.wake_subscription_scheduler();
+                            }
+                            return Ok(None);
+                        }
                         pending = record.state() == JobState::Pending;
                         matches!(
                             &record,
