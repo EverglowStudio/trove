@@ -1,6 +1,10 @@
 use super::*;
 use receiver::{cas_error, file_error};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::{io::AsyncWriteExt, net::TcpListener};
 use tokio_util::sync::CancellationToken;
 use trove_management::{
@@ -21,7 +25,9 @@ use weft_plugin_host::{Attempt, PluginHandle};
 use weft_plugin_sdk::{DiscoverRequest, ReadRequest, Target};
 
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(300);
-const WINDOW: u64 = 64 * 1024 * 1024;
+
+#[cfg(test)]
+mod tests;
 
 /// This worker's FileService exposes only the temporary CAS for claimed
 /// subscriptions. The daemon's ordinary library and CAS are separate.
@@ -493,12 +499,16 @@ impl Execution<'_> {
         {
             return Ok(());
         }
-        let scratch =
-            tempfile::NamedTempFile::new_in(self.worker.scratch.path()).map_err(io_error)?;
-        let mut file = tokio::fs::File::from_std(scratch.reopen().map_err(io_error)?);
-        self.read(&resolved, pinned.size, limit, &mut file).await?;
-        file.flush().await.map_err(io_error)?;
-        drop(file);
+        let scratch = stage_file(
+            &self.plugin,
+            &self.attempt,
+            &self.context,
+            resolved,
+            pinned.size,
+            limit,
+            self.worker.scratch.path(),
+        )
+        .await?;
         let stop = weft_core::CancellationToken::new();
         let manifest = {
             let import = self
@@ -560,67 +570,70 @@ impl Execution<'_> {
         cleanup?;
         result.map_err(FileError::Job)
     }
-    async fn read(
-        &self,
-        target: &Target,
-        size: Option<u64>,
-        limit: u64,
-        destination: &mut tokio::fs::File,
-    ) -> Result<(), FileError> {
-        let mut offset = 0u64;
-        loop {
-            let length = size.map(|size| (size - offset).min(WINDOW));
-            let end = length.map(|n| offset + n);
-            let mut stream = self
-                .plugin
-                .read(
-                    &self.attempt,
-                    ReadRequest {
-                        target: Some(target.clone()).into(),
-                        offset,
-                        length,
-                        context: self.context.clone(),
-                        ..Default::default()
-                    },
-                    PROVIDER_TIMEOUT,
-                )
-                .map_err(FileError::provider)?;
-            let result = async {
-                let mut complete = false;
-                while let Some(frame) = stream.message().await.map_err(FileError::provider)? {
-                    if complete || frame.offset != offset {
-                        return Err(FileError::Target(ErrorCode::DataLoss));
-                    }
-                    offset = offset
-                        .checked_add(frame.data.len() as u64)
-                        .ok_or(FileError::Target(ErrorCode::DataLoss))?;
-                    if offset > limit {
-                        return Err(FileError::Target(ErrorCode::OutOfRange));
-                    }
-                    if end.is_some_and(|n| offset > n) {
-                        return Err(FileError::Target(ErrorCode::DataLoss));
-                    }
-                    destination.write_all(&frame.data).await.map_err(io_error)?;
-                    complete = frame.complete;
-                }
-                if !complete || end.is_some_and(|n| offset != n) {
-                    return Err(FileError::Target(ErrorCode::DataLoss));
-                }
-                Ok(())
-            }
-            .await;
-            let closed = stream.cancel_and_wait().await.map_err(FileError::provider);
-            if let Err(FileError::Job(e)) = closed {
-                return Err(FileError::Job(e));
-            }
-            result.and(closed)?;
-            if end == size {
-                return Ok(());
-            }
-        }
-    }
 }
 
+// The NAS checkpoints delivered files. Each pending file starts with empty
+// scratch and one pinned Read, including empty files and unknown-length bodies.
+async fn stage_file(
+    plugin: &PluginHandle,
+    attempt: &Attempt,
+    context: &[u8],
+    target: Target,
+    size: Option<u64>,
+    limit: u64,
+    directory: &Path,
+) -> Result<tempfile::NamedTempFile, FileError> {
+    let scratch = tempfile::NamedTempFile::new_in(directory).map_err(io_error)?;
+    let mut file = tokio::fs::File::from_std(scratch.reopen().map_err(io_error)?);
+    let mut stream = plugin
+        .read(
+            attempt,
+            ReadRequest {
+                target: Some(target).into(),
+                offset: 0,
+                length: size,
+                context: context.to_vec(),
+                ..Default::default()
+            },
+            PROVIDER_TIMEOUT,
+        )
+        .map_err(FileError::provider)?;
+    let result = async {
+        let mut offset = 0u64;
+        let mut complete = false;
+        while let Some(frame) = stream.message().await.map_err(FileError::provider)? {
+            if complete || frame.offset != offset {
+                return Err(FileError::Target(ErrorCode::DataLoss));
+            }
+            offset = offset
+                .checked_add(frame.data.len() as u64)
+                .ok_or(FileError::Target(ErrorCode::DataLoss))?;
+            if offset > limit {
+                return Err(FileError::Target(ErrorCode::OutOfRange));
+            }
+            if size.is_some_and(|n| offset > n) {
+                return Err(FileError::Target(ErrorCode::DataLoss));
+            }
+            file.write_all(&frame.data).await.map_err(io_error)?;
+            complete = frame.complete;
+        }
+        if !complete || size.is_some_and(|n| offset != n) {
+            return Err(FileError::Target(ErrorCode::DataLoss));
+        }
+        Ok(())
+    }
+    .await;
+    let closed = stream.cancel_and_wait().await.map_err(FileError::provider);
+    // Drain outstanding disk writes even when the provider failed or was cancelled.
+    file.flush().await.map_err(io_error)?;
+    if let Err(FileError::Job(e)) = closed {
+        return Err(FileError::Job(e));
+    }
+    result.and(closed)?;
+    Ok(scratch)
+}
+
+#[derive(Debug)]
 enum FileError {
     // Only a known failure of the current source may advance the NAS frontier.
     Target(ErrorCode),
