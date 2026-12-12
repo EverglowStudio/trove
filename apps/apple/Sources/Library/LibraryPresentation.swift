@@ -53,7 +53,7 @@ final class LibraryPresentation: ObservableObject {
         reader = Task { [weak self] in
             do {
                 for try await next in updates {
-                    self?.thumbnails.update(next)
+                    self?.thumbnails.update()
                     self?.state = next
                 }
             } catch {

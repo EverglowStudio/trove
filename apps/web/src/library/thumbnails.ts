@@ -103,13 +103,14 @@ export class WebLibraryThumbnails {
         this.counts.submissions++;
       } catch (error) { this.issue = this.describe(error); }
     }
-    this.receive(this.library.snapshot(), false);
+    this.receive(false);
   }
   retry(): void { this.lastIntent = null; this.measureSoon(); }
 
   /** Called directly by the existing Library pump, never awaited by foreground work. */
-  receive(view: LibraryView, measure = true): void {
-    this.view = view;
+  receive(measure = true): void {
+    // A measurement can install a Ready layer before an older stream event arrives.
+    this.view = this.library.snapshot();
     if (this.view.closing || this.view.closed) { void this.close(); return; }
     if (this.stopped || this.navigating) return;
     const window = this.view.thumbnails;
@@ -191,7 +192,7 @@ export class WebLibraryThumbnails {
       catch (error) { this.platformError(error); }
       this.counts.retired++;
       this.draining.delete(layer);
-      if (!this.stopped) this.receive(this.library.snapshot());
+      if (!this.stopped) this.receive();
       this.changed();
     });
     this.draining.set(layer, work);

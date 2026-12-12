@@ -115,7 +115,7 @@ export class WebLibraryHost {
         if (this.connection === connection) {
           // Yielded/Closing releases browser leases while a foreground future
           // is still pending. Never await that future in this stream pump.
-          connection.thumbnails.receive(snapshot);
+          connection.thumbnails.receive();
           this.publish({ snapshot });
           // Rust can also initiate shutdown after a connection/watch failure.
           // Its media drain still needs the browser to release renderer leases.

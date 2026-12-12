@@ -59,11 +59,16 @@ final class LibraryThumbnailPresentation: ObservableObject {
             do { _ = try library.setVisibleThumbnails(expectedPageRevision: view.revision, entries: []) }
             catch { reportOperation(error) }
         }
+        update()
+    }
+
+    // A delayed stream event can predate a Ready surface created by show()
+    // in the same visible epoch. Retire outputs only from current Rust state.
+    func update() {
         update(library.snapshot())
     }
 
-    /// Called by the existing Library stream, never by a second Library observer.
-    func update(_ snapshot: LibraryView) {
+    private func update(_ snapshot: LibraryView) {
         var view = snapshot
         // Reconcile measured geometry on real stream events, including completion
         // of a prior window drain. SwiftUI may coalesce those events in one frame.

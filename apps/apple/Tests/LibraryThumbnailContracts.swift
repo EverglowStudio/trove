@@ -174,6 +174,12 @@ final class LibraryThumbnailContracts: XCTestCase {
         XCTAssertEqual(first.output.info().representation, .preview(original: .cas(hash: source.hash)))
         try assertPixels(first, fixture: fixture)
 
+        // A delayed stream notification after a geometry refresh must keep the live output.
+        admit([entries[0]], in: presentation)
+        presentation.thumbnails.update()
+        XCTAssertFalse(first.retiring)
+        XCTAssertTrue(try surface(entries[0], in: presentation) === first)
+
         // Adding an actual second edge/publication must reuse the first live
         // output and CPU surface. A lifted FFI wrapper's Swift identity is not a key.
         admit(Array(entries.prefix(2)), in: presentation)
