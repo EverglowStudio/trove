@@ -4466,6 +4466,81 @@ async fn pull_claims_serialize_pre_admitted_same_account_runs_per_node() {
     host.close().await;
 }
 
+#[tokio::test]
+async fn wait_returns_persisted_failure_after_reopen_with_recovery_selectors() {
+    use weft_ingest::jobs::{FailureKind, JobFailure};
+
+    let host = TestHost::open().await;
+    let store = &host.management.store;
+    let source_id = id();
+    store
+        .mutate(Mutation {
+            command_id: id(),
+            record: Some(Record {
+                value: Some(record::Value::Source(
+                    Source {
+                        id: source_id.clone(),
+                        workspace_id: SPACE.into(),
+                        provider: CAPABLE_PROVIDER.into(),
+                        execution_node_id: store.node_id.clone(),
+                        remote_id: "wait-failure".into(),
+                        label: "Wait".into(),
+                        entry_name: "wait.bin".into(),
+                        enabled: true,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let command_id = id();
+    let (binding, _) = store
+        .bind_job(Submit {
+            source_id,
+            command_id: command_id.clone(),
+            artifact: "v1".into(),
+            max_file_bytes: 1024,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(binding.recovery_start.is_some());
+    let jobs = host._ingest.jobs();
+    let claim = jobs
+        .claim(&binding.request.key, &store.node_id, "test-worker", 60_000)
+        .await
+        .unwrap();
+    jobs.fail(
+        &claim,
+        JobFailure {
+            kind: FailureKind::Provider,
+            operation: "discover".into(),
+            detail: "failed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let expected = host.management.job(&command_id).await.unwrap();
+    assert_eq!(expected.state, "failed");
+
+    let mut host = TestHost::open_in(host.close().await).await;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", None).await;
+    let result = tokio::time::timeout(Duration::from_secs(5), host.management.wait(&command_id))
+        .await
+        .expect("failed jobs have no pending admission")
+        .unwrap();
+    assert_eq!(result, expected);
+    let cancelled = host.management.cancel(&command_id).await.unwrap();
+    assert_eq!(cancelled.state, "cancelled");
+    assert_eq!(host.management.wait(&command_id).await.unwrap(), cancelled);
+    host.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clear_credential_pause_command_id_replay_and_conflict_safety() {
     use weft_ingest::jobs::{FailureKind, JobFailure, SourceTarget};

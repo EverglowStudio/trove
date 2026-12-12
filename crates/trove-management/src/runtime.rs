@@ -1135,7 +1135,11 @@ impl Management {
                 .job(command_id)
                 .await
                 .map_err(|e| Failure::record(e, "get_job"))?;
-            if matches!(job.state.as_str(), "completed" | "cancelled" | "paused") {
+            // Recovery selectors do not schedule another attempt after a failure.
+            if matches!(
+                job.state.as_str(),
+                "completed" | "cancelled" | "failed" | "paused"
+            ) {
                 return Ok(job);
             }
             let binding = self
