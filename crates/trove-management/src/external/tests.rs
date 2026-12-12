@@ -527,13 +527,12 @@ async fn postgres_separate_pools_grant_one_fence_and_recover_without_dispatch() 
     second.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn publication_requires_the_original_ready_pin_before_any_job_is_submitted() {
-    let platform = Store::open("sqlite::memory:").await.unwrap();
-    let store = ManagementStore::open(&platform).await.unwrap();
-    let selected = selected(&store).await;
-    let confirmed = confirmed(&store, &selected, 1).await;
-    let request = fence(&store, &confirmed).await;
+pub(crate) async fn ready_publication(
+    store: &ManagementStore,
+) -> (PublishOperation, wire::ReadyVersion) {
+    let selected = selected(store).await;
+    let confirmed = confirmed(store, &selected, 1).await;
+    let request = fence(store, &confirmed).await;
     let reference = wire::TypedRef {
         format: format(),
         key: "task:101".into(),
@@ -600,11 +599,11 @@ async fn publication_requires_the_original_ready_pin_before_any_job_is_submitted
         )
         .await
         .unwrap();
-    let mut publish = PublishOperation {
+    let publish = PublishOperation {
         command_id: id(),
         operation_id: selected.operation.id,
         expected_revision: receipt.revision,
-        ready_digest: wire::digest_bytes(b"wrong pin"),
+        ready_digest: wire::digest(&ready).unwrap(),
         publication_scope: "fixture-publication".into(),
         parent_item_id: None,
         name: "download.bin".into(),
@@ -612,6 +611,15 @@ async fn publication_requires_the_original_ready_pin_before_any_job_is_submitted
         route: route(),
         context: Vec::new(),
     };
+    (publish, ready)
+}
+
+#[tokio::test]
+async fn publication_requires_the_original_ready_pin_before_any_job_is_submitted() {
+    let platform = Store::open("sqlite::memory:").await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let (mut publish, ready) = Box::pin(ready_publication(&store)).await;
+    publish.ready_digest = wire::digest_bytes(b"wrong pin");
     assert!(
         store
             .external_publication_plan(&publish, wire::digest_bytes(b"bad publication"), None)

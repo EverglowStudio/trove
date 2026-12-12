@@ -30,7 +30,16 @@ impl Worker {
             .store
             .external_publication_plan(&input, input_digest, view)
             .await?;
-        if plan.completed.is_some() {
+        let key = store::job_key(&input.command_id.to_string())?;
+        if plan.request.key != key {
+            return Err(Error::Conflict);
+        }
+        if plan.completed.is_some()
+            || plan
+                .job
+                .as_ref()
+                .is_some_and(|job| job.state() == JobState::Failed)
+        {
             return self.store.external_command(input.command_id).await;
         }
         if let Some(root) = plan.request.expected_root.as_ref() {
@@ -43,9 +52,8 @@ impl Worker {
                 )
                 .await?;
         }
-        let key = plan.request.key.clone();
         let mut record = self.ingest.submit(plan.request.clone()).await?;
-        if record.request_digest() != plan.request.digest()? {
+        if record.key() != &key || record.request_digest() != plan.request.digest()? {
             return Err(Error::Conflict);
         }
         if !matches!(
@@ -188,7 +196,15 @@ impl Worker {
                     Some(permit) => permit.release().await.map_err(Error::from),
                     None => Ok(()),
                 };
-                record = Error::combine(running, release)?;
+                record = match Error::combine(running, release) {
+                    Ok(record) => record,
+                    Err(error) => {
+                        // Ingest may have committed Failed before returning the run error.
+                        // Keep that error primary even if saving the receipt also fails.
+                        let saved = self.save_failed_publication(input.operation_id, plan).await;
+                        return Error::combine(Err(error), saved);
+                    }
+                };
             }
         }
         plan.job = Some(record.clone());
@@ -243,5 +259,23 @@ impl Worker {
         self.store
             .external_publication_saved(input.operation_id, &plan, finished)
             .await
+    }
+
+    async fn save_failed_publication(
+        &self,
+        operation_id: Uuid,
+        mut plan: OperationPublication,
+    ) -> Result<()> {
+        let job = self.ingest.jobs().query(&plan.request.key).await?;
+        if job.key() != &plan.request.key || job.request_digest() != plan.request.digest()? {
+            return Err(Error::Conflict);
+        }
+        if job.state() == JobState::Failed {
+            plan.job = Some(job);
+            self.store
+                .external_publication_saved(operation_id, &plan, true)
+                .await?;
+        }
+        Ok(())
     }
 }

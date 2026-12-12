@@ -1,20 +1,11 @@
-//! The real Management owner drains an admitted database write after its observer drops.
+//! External operation contracts with a real Management owner and SQLite.
 use super::*;
 use weft_core::{files::FileStore, managed_files::ManagedFiles};
 
-#[tokio::test]
-async fn close_drains_admitted_cancel_before_the_platform_pool_can_close() {
-    let root = tempfile::tempdir().unwrap();
-    let platform = Arc::new(
-        Store::open(&format!(
-            "sqlite:{}",
-            root.path().join("owner.db").display()
-        ))
-        .await
-        .unwrap(),
-    );
-    let store = ManagementStore::open(&platform).await.unwrap();
-    let input = crate::external::tests::selected(&store).await;
+async fn open_ingest(
+    root: &tempfile::TempDir,
+    platform: &Arc<Store>,
+) -> (Arc<ManagedFiles>, Arc<IngestRuntime>) {
     let files = Arc::new(ManagedFiles::new(
         FileStore::open(root.path().join("cas")).unwrap(),
     ));
@@ -33,6 +24,23 @@ async fn close_drains_admitted_cancel_before_the_platform_pool_can_close() {
         .await
         .unwrap(),
     );
+    (files, ingest)
+}
+
+#[tokio::test]
+async fn close_drains_admitted_cancel_before_the_platform_pool_can_close() {
+    let root = tempfile::tempdir().unwrap();
+    let platform = Arc::new(
+        Store::open(&format!(
+            "sqlite:{}",
+            root.path().join("owner.db").display()
+        ))
+        .await
+        .unwrap(),
+    );
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let input = crate::external::tests::selected(&store).await;
+    let (files, ingest) = open_ingest(&root, &platform).await;
     let host = Arc::new(Host::new());
     let logging = Arc::new(Logging::open(root.path().join("logs"), "info").unwrap());
     let management = Management::new(
@@ -79,6 +87,123 @@ async fn close_drains_admitted_cancel_before_the_platform_pool_can_close() {
     drop(management);
     drop(store);
     drop(ingest);
+    Arc::try_unwrap(platform)
+        .ok()
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+}
+
+#[test]
+fn publication_error_saves_only_the_original_failed_job_before_replay() {
+    // The full debug publish path exceeds the default libtest thread stack.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(check_failed_publication)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn check_failed_publication() {
+    use weft_ingest::jobs::{FailureKind, JobFailure};
+
+    let root = tempfile::tempdir().unwrap();
+    let platform = Arc::new(Store::open("sqlite::memory:").await.unwrap());
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let (publish, ready) = crate::external::tests::ready_publication(&store).await;
+    let id = publish.operation_id;
+    let key = store::job_key(&publish.command_id.to_string()).unwrap();
+    let (files, ingest) = open_ingest(&root, &platform).await;
+    let host = Arc::new(Host::new());
+    let logging = Arc::new(Logging::open(root.path().join("logs"), "info").unwrap());
+    let failure = JobFailure {
+        kind: FailureKind::Provider,
+        operation: "download".into(),
+        detail: "remote plugin call deadline exceeded".into(),
+    };
+    // The admission hook runs after submit. Commit a real failure there, then let
+    // the missing fixture plugin return an error without a RunHandle snapshot.
+    let admit: DownloadAdmission = {
+        let jobs = ingest.jobs().clone();
+        let key = key.clone();
+        let node = store.node_id.clone();
+        let failure = failure.clone();
+        Arc::new(move || {
+            tokio::runtime::Handle::current().block_on(async {
+                if jobs.query(&key).await.unwrap().state() == JobState::Pending {
+                    let claim = jobs.claim(&key, &node, "worker", 60_000).await.unwrap();
+                    jobs.fail(&claim, failure.clone()).await.unwrap();
+                }
+            });
+            Ok(())
+        })
+    };
+    let management = Management::new_with_download_admission(
+        store,
+        platform.clone(),
+        ingest.clone(),
+        host.clone(),
+        None,
+        logging.clone(),
+        Some(admit),
+    );
+    let error = management
+        .publish_operation(publish.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error.cause, Error::NotFound));
+    let original = ingest.jobs().query(&key).await.unwrap();
+    assert!(
+        matches!(&original, JobRecord::Full(job) if job.state == JobState::Failed
+        && job.attempt == 1 && job.failure.as_ref() == Some(&failure))
+    );
+    let current = management.get_operation(id).await.unwrap();
+    let saved = current.publication.as_ref().unwrap();
+    assert_eq!(saved.job.as_ref(), Some(&original));
+    assert_eq!(saved.ready, ready);
+    assert!(saved.completed.is_none() && saved.proof.is_none());
+    let list = management
+        .list_operations(OperationPage {
+            source_id: current.binding.source.id,
+            after: None,
+            limit: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(list.operations[0].publication, current.publication);
+
+    // A new publish on the same accepted order has no durable failure.
+    let retry = PublishOperation {
+        command_id: Uuid::now_v7(),
+        expected_revision: current.revision,
+        ..publish.clone()
+    };
+    let retry_key = store::job_key(&retry.command_id.to_string()).unwrap();
+    assert!(matches!(
+        management.publish_operation(retry).await.unwrap_err().cause,
+        Error::NotFound
+    ));
+    assert_eq!(
+        ingest.jobs().query(&retry_key).await.unwrap().state(),
+        JobState::Pending
+    );
+    let pending = management.get_operation(id).await.unwrap();
+    assert!(pending.publication.as_ref().unwrap().job.is_none());
+    assert_eq!(pending.last_dispatch, current.last_dispatch);
+    assert_eq!(pending.accepted, current.accepted);
+
+    let replay = management.publish_operation(publish).await.unwrap();
+    assert_eq!(replay.publication, current.publication);
+    assert_eq!(management.get_operation(id).await.unwrap(), pending);
+    assert_eq!(ingest.jobs().query(&key).await.unwrap(), original);
+    assert_eq!(management.close().await.unwrap_err().id, error.id);
+    host.close().await.unwrap();
+    files.close().await.unwrap();
+    logging.close().await.unwrap();
+    drop((management, ingest));
     Arc::try_unwrap(platform)
         .ok()
         .unwrap()
