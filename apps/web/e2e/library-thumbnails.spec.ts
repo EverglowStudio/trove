@@ -95,7 +95,8 @@ test("held real thumbnail bytes detach and drain on Library close", async ({ pag
   await bootLibrary(page, input.roi, http.url);
   await thumbnailFolder(page, input);
   await readyThumbnails(page, 4);
-  await page.locator(".server-library summary").click();
+  const folderSummary = page.locator("details").filter({ has: page.getByTestId("library-entries") }).locator("summary");
+  await folderSummary.click();
   await expect.poll(() => page.evaluate(() => window.__troveLibrary.inspect().thumbnails)).toMatchObject({ layers: [], draining: 0, windowClosing: false });
   await page.getByTestId("library-entries").evaluate(list => {
     (list as HTMLElement).style.gridTemplateColumns = "240px";
@@ -105,7 +106,7 @@ test("held real thumbnail bytes detach and drain on Library close", async ({ pag
   const id = await page.evaluate(() => window.__troveLibrary.library()!.snapshot().entries[0]!.itemId);
   const first = input.images.find(image => image.itemId === id)!;
   http.arm("hold-body", `bytes=0-${Math.min(Number(first.preview.size), 65_536) - 1}`);
-  await page.locator(".server-library summary").click();
+  await folderSummary.click();
   await expect.poll(() => http.inspect().held, { timeout: 240_000 }).toBe(true);
   expect(http.rows.at(-1)?.hash).toBe(first.preview.hash);
   expect(await page.evaluate(() => window.__troveLibrary.inspect().io!.activeBodies)).toBeGreaterThan(0);
