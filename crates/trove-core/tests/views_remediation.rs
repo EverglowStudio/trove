@@ -904,6 +904,24 @@ async fn native_partitioning_scopes_creator_rename_move_delete_top_groups_and_fa
     let base_plan = views.open(&native_id).await.unwrap();
     let mut prev_ver = ItemReadVersion::from(&library.state().await.unwrap());
 
+    let ownership = |ver: ItemReadVersion, work: String| {
+        let owner = Arc::clone(&owner);
+        let space = library.space();
+        let plan = base_plan.clone();
+        async move {
+            owner
+                .storage(move |store| {
+                    Box::pin(async move {
+                        read_native_work_ownership(store, &space, &ver, &plan, &[work])
+                            .await
+                            .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))
+                    })
+                })
+                .await
+                .unwrap()
+                .expect("old ownership must be readable before mutation")
+        }
+    };
     let localize =
         |from: ItemReadVersion,
          to: ItemReadVersion,
@@ -1067,6 +1085,7 @@ async fn native_partitioning_scopes_creator_rename_move_delete_top_groups_and_fa
     prev_ver = next_ver;
 
     // Case 3: Work move (`Unlink(A1 -> W_A1)` + `Link(A2 -> W_A1)`), emptying Creator A1's bucket!
+    let old_creator = ownership(prev_ver.clone(), w_a1.clone()).await;
     library
         .apply(
             "move-work-empty-a1".into(),
@@ -1085,10 +1104,29 @@ async fn native_partitioning_scopes_creator_rename_move_delete_top_groups_and_fa
         .await
         .unwrap();
     let next_ver = ItemReadVersion::from(&library.state().await.unwrap());
-    let NativeRefreshPlan::Partial(p3) = localize(prev_ver.clone(), next_ver.clone(), None).await
+    // Without prior ownership, the retained edges cannot rule out a former unowned entry.
+    let NativeRefreshPlan::Partial(unproven) =
+        localize(prev_ver.clone(), next_ver.clone(), None).await
+    else {
+        panic!("expected scoped refresh even without prior ownership");
+    };
+    let NativeRefreshPlan::Partial(p3) =
+        localize(prev_ver.clone(), next_ver.clone(), Some(old_creator)).await
     else {
         panic!("expected Partial refresh for work move across creators");
     };
+    assert_eq!(p3.dirty_subtrees.len(), 2);
+    assert_eq!(unproven.dirty_subtrees.len(), 3);
+    assert!(
+        p3.dirty_subtrees
+            .iter()
+            .all(|key| unproven.dirty_subtrees.contains(key))
+    );
+    assert!(unproven.dirty_subtrees.iter().any(|key| matches!(
+        key.groups.as_slice(),
+        [.., missing, work] if missing.value == GroupValue::Missing
+            && matches!(&work.value, GroupValue::Item { id } if id == &w_a1)
+    )));
     let moved_subtrees: BTreeSet<String> = directory_last_values(&p3.dirty_subtrees)
         .into_iter()
         .filter_map(|v| match v {
@@ -1325,23 +1363,7 @@ async fn native_partitioning_scopes_creator_rename_move_delete_top_groups_and_fa
     // is absent, vs `Partial` covering BOTH old & new providers when `old_ownership` is supplied!
     let w_a3 = seed.created_items["w-a3"].clone();
     let a3 = seed.created_items["a3"].clone();
-    let old_owner = owner
-        .storage({
-            let space = library.space();
-            let ver = prev_ver.clone();
-            let plan = base_plan.clone();
-            let ids = vec![w_a3.clone()];
-            move |store| {
-                Box::pin(async move {
-                    read_native_work_ownership(store, &space, &ver, &plan, &ids)
-                        .await
-                        .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))
-                })
-            }
-        })
-        .await
-        .unwrap()
-        .expect("old ownership must be readable before mutation");
+    let old_owner = ownership(prev_ver.clone(), w_a3.clone()).await;
     assert_eq!(old_owner[0].provider.as_deref(), Some("alpha"));
     assert_eq!(old_owner[0].creator_ids, BTreeSet::from([a3]));
 

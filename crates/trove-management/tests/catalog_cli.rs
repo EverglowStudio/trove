@@ -79,7 +79,14 @@ async fn existing_trove_cli_runs_catalog_over_the_platform_connect_transport() {
         true
     );
     let definitions = cli(&socket, &["views"], None).await;
-    assert_eq!(definitions.as_array().unwrap().len(), 2);
+    assert_eq!(
+        definitions,
+        json!([
+            presets::native(),
+            presets::date_type(),
+            presets::similar_media()
+        ])
+    );
     let date = cli(&socket, &["view-open", presets::DATE_TYPE_VIEW], None).await;
     let saved = cli(
         &socket,

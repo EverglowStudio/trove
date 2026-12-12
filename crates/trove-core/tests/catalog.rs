@@ -86,10 +86,11 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
     let library = Library::new(client.clone(), "catalog-test");
     let catalog = library.catalog();
     let initialized = catalog.initialize().await.unwrap();
-    // The receipt preserves the base Catalog v4 schema IDs. Its state also
-    // includes the directory, subscription, and additive enrichment declarations.
+    // The receipt preserves the 82 base Catalog v4 IDs. The state also includes
+    // five directory, subscription and enrichment declarations and 40 similarity declarations.
     assert_eq!(initialized.created_items.len(), 82);
-    assert_eq!(initialized.state.item_count, 87);
+    assert_eq!(initialized.state.item_count, 127);
+    assert!(schema::similarity_schema_installed(&library).await.unwrap());
     let registered_types = library
         .query(
             query(ItemQueryScope::All, TYPE_SCHEMA_TYPE),
@@ -98,7 +99,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         )
         .await
         .unwrap();
-    assert_eq!(registered_types.entries.len(), 13);
+    assert_eq!(registered_types.entries.len(), 16);
     assert!(!registered_types.has_more);
     let mut type_names = std::collections::BTreeSet::new();
     for entry in registered_types.entries {
@@ -122,6 +123,9 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             FILE_TYPE,
             SOURCE_LOCATION_TYPE,
             TAG_TYPE,
+            SIMILARITY_CLUSTER_TYPE,
+            SIMILARITY_IGNORE_TYPE,
+            SIMILARITY_CANONICALIZE_TYPE,
             DIRECTORY_TYPE
         ]
         .map(str::to_owned)
@@ -153,6 +157,10 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
                     | facts::USER_NOTE_PROPERTY
                     | facts::LOCKED_FIELDS_PROPERTY
                     | facts::MOVED_FROM_BINDINGS_PROPERTY
+                    | facts::MEDIA_VPDQ_SUMMARY
+                    | facts::SIM_OVERLAP_MS
+                    | facts::SIM_MATCH_NOTE
+                    | facts::SIM_CANONICALIZE_RECEIPT
                     | SUBSCRIPTION_CONFIG_PROPERTY
             )
         );
@@ -172,6 +180,17 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         }
         property_names.insert(definition.name);
     }
+    let similarity_properties = [
+        media_similarity(),
+        media_similarity_v2(),
+        media_similarity_v3(),
+    ]
+    .into_iter()
+    .flat_map(|set| set.mutations().unwrap())
+    .filter_map(|mutation| match mutation {
+        ItemMutation::Create { types, title, .. } if types == [PROPERTY_SCHEMA_TYPE] => Some(title),
+        _ => None,
+    });
     assert_eq!(
         property_names,
         [
@@ -222,6 +241,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
                 .flat_map(|field| [field.property(), field.civil_property()])
         )
         .map(str::to_owned)
+        .chain(similarity_properties)
         .collect()
     );
     let retry = catalog.initialize().await.unwrap();
