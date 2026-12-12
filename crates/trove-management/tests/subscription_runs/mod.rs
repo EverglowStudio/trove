@@ -1022,6 +1022,136 @@ async fn accept_tagged_gate(h: &Harness) -> (String, tokio::net::UnixStream) {
     (String::from_utf8(buf).unwrap(), stream)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn scheduler_discovers_external_enable_and_reports_manual_queue_and_settlement() {
+    // Keep tracing callsite registration independent of concurrently closing fixture hosts.
+    let status = tokio::time::timeout(
+        Duration::from_secs(60),
+        tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "subscription_runs::queue_log_host",
+                "--ignored",
+                "--nocapture",
+            ])
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(status.success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "isolated scheduler log contract host"]
+async fn queue_log_host() {
+    use trove_core::library::{ItemMutation, ItemRef, Library};
+
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let library = Library::local(h.route_owner.clone(), SPACE);
+    let catalog = library.catalog();
+    catalog.initialize().await.unwrap();
+    let mut draft = draft(&h.platform.identity().await.unwrap());
+    draft.external_id.value = "subscription-gated:queue".into();
+    let item = catalog.ensure_subscription(id(), draft).await.unwrap();
+    let key = SubscriptionKey {
+        workspace_id: SPACE.into(),
+        item_id: item.item_id.clone(),
+        ..Default::default()
+    };
+    h.management.start_scheduler(SPACE);
+    // Observe only local SQL, without implicitly reconciling the Catalog via get_subscription.
+    let digest = async || {
+        h.management
+            .store
+            .subscription_digests("", 8)
+            .await
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|row| row.subscription_id == item.item_id)
+    };
+    assert!(until(&digest).await.next_run_at_ms.is_none());
+    let enabled = catalog
+        .set_subscription_enabled(id(), item.item_id.clone(), true)
+        .await
+        .unwrap();
+    let (tag, mut first) = accept_tagged_gate(&h).await;
+    assert_eq!(tag, "queue");
+    first.write_u8(b'r').await.unwrap();
+    until(async || {
+        let entry = h.management.get_subscription(key.clone()).await.unwrap();
+        (entry.runtime.active_command_id.is_none() && entry.runtime.checkpoint == b"gated-head")
+            .then_some(())
+    })
+    .await;
+    let receipt = h
+        .management
+        .run_subscription_now(RunSubscriptionNowRequest {
+            command_id: id(),
+            key: Some(key.clone()).into(),
+            expected_revision: enabled.revision,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let (tag, mut manual) = accept_tagged_gate(&h).await;
+    assert_eq!(tag, "queue");
+    manual.write_u8(b'r').await.unwrap();
+    let (wait, total) = until(async || {
+        let logs = client
+            .query_logs(QueryLogsRequest {
+                filter: Some(HostLogFilter {
+                    job_id: Some(receipt.run_command_id.clone()),
+                    subscription_id: Some(item.item_id.clone()),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        let duration = |phase: TaskPhase, state: &str| {
+            logs.entries
+                .iter()
+                .find(|e| {
+                    e.target_key.is_none()
+                        && e.stage_id.is_none()
+                        && e.phase == Some(phase.into())
+                        && e.stage_state.as_deref() == Some(state)
+                })
+                .and_then(|e| e.duration_ms)
+        };
+        let wait = duration(TaskPhase::Publish, "queued")?;
+        let total = duration(TaskPhase::Cleanup, "completed")?;
+        logs.entries.iter().find(|e| {
+            e.diagnostic_label.as_deref() == Some("scheduler/dispatched")
+                && e.phase == Some(TaskPhase::Queued.into())
+                && e.duration_ms.is_some()
+        })?;
+        Some((wait, total))
+    })
+    .await;
+    assert!(wait <= total);
+    assert!(digest().await.unwrap().next_run_at_ms.is_some());
+    library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(item.item_id.clone()),
+            }],
+        )
+        .await
+        .unwrap();
+    until(async || digest().await?.next_run_at_ms.is_none().then_some(())).await;
+    drop(client);
+    assert!(h.finish().await.is_none());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deleting_a_running_subscription_settles_history_and_releases_its_account() {
     use trove_core::library::{ItemMutation, ItemRef, Library};
