@@ -332,6 +332,7 @@ impl Services {
             Some(scratch_location),
             trove_management::scratch::resolve_db_volume_shared_path(),
         );
+        let promotion_policy = config.promotion_policy()?;
         let management = Management::new_with_admissions(
             store,
             platform.clone(),
@@ -343,8 +344,23 @@ impl Services {
             Some(scratch_admission),
         );
         management.set_enrichment_data_root(layout.root.clone());
-        management.set_promotion_policy(config.promotion_policy()?);
+        management.set_promotion_policy(promotion_policy);
         self.management = Some(management);
+        if !initialize {
+            let reclaimed = self
+                .management
+                .as_ref()
+                .expect("opened management")
+                .reconcile_route_attempts()
+                .await?;
+            if reclaimed > 0 {
+                tracing::info!(
+                    target: "trove::nas",
+                    reclaimed,
+                    "reconciled stale route attempts at startup"
+                );
+            }
+        }
         if let Some(manifest) = manifest {
             manifest
                 .restore(self.management.as_ref().expect("opened management"))

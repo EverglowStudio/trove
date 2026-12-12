@@ -223,6 +223,18 @@ impl Preparation {
             None => Ok(()),
         }
     }
+
+    pub(crate) async fn release_and_retire(&self) -> Result<()> {
+        let permit = self.state.lock().expect("job context").permit.take();
+        match permit {
+            Some(permit) => permit.release_and_retire().await.map_err(Error::from),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn routes(&self) -> Option<&Arc<RouteRuntime>> {
+        self.routes.as_ref()
+    }
 }
 
 pub(super) async fn account_context(

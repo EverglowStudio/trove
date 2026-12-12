@@ -479,6 +479,25 @@ async fn run(
     .await;
     // Preparation and provider work have joined before the explicit Release ACK.
     let release = prepared.release().await;
+    if release.is_ok()
+        && let Ok(ref record) = result
+        && matches!(record.state(), JobState::Completed | JobState::Cancelled)
+        && let Some(routes) = prepared.routes()
+    {
+        let attempt = match record {
+            JobRecord::Full(snapshot) => snapshot.attempt,
+            JobRecord::Compacting(_) | JobRecord::Compacted(_) => i64::MAX as u64,
+        };
+        if attempt > 0
+            && let Ok(request_id) = binding.request.key.request_id()
+            && let Err(error) = routes
+                .retire_attempt(binding.request.plugin_id.clone(), request_id, attempt)
+                .await
+            && !control.shutdown.is_cancelled()
+        {
+            Failure::record(error.into(), "retire_route_attempt");
+        }
+    }
     Error::combine(result, release)
 }
 async fn execute(
@@ -772,7 +791,7 @@ impl Management {
             ))
         }
         .await;
-        Error::combine(result, prepared.release().await)
+        Error::combine(result, prepared.release_and_retire().await)
     }
 }
 

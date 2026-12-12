@@ -218,9 +218,9 @@ impl TroveHost {
             } else {
                 execution_placement::CasOrigin::External
             };
-            let fixed_route = route
-                .as_ref()
-                .and_then(|cfg| weft_account_private::TrustedFixedRoute::from_route_config(cfg).ok());
+            let fixed_route = route.as_ref().and_then(|cfg| {
+                weft_account_private::TrustedFixedRoute::from_route_config(cfg).ok()
+            });
             let files = if initialize {
                 FileHost::initialize_checked(config.files, cas_root, check).await?
             } else {
@@ -271,15 +271,33 @@ impl TroveHost {
                     scratch_admission,
                 );
                 management.set_enrichment_data_root(files.root().to_owned());
-                execution_placement::ExecutionPlacement::new(
-                    management.clone(),
-                    files.owner(),
-                    files.ingest(),
-                    None,
-                    cas_origin,
-                )
-                .enable_recovery()
-                .await?;
+                let prepared = async {
+                    let reclaimed = management.reconcile_route_attempts().await?;
+                    if reclaimed > 0 {
+                        tracing::info!(
+                            target: "trove::host",
+                            reclaimed,
+                            "reconciled stale route attempts at startup"
+                        );
+                    }
+                    execution_placement::ExecutionPlacement::new(
+                        management.clone(),
+                        files.owner(),
+                        files.ingest(),
+                        None,
+                        cas_origin,
+                    )
+                    .enable_recovery()
+                    .await?;
+                    Ok::<_, Error>(())
+                }
+                .await;
+                if let Err(error) = prepared {
+                    return Error::combine(
+                        Err(error),
+                        management.close().await.map_err(Error::from),
+                    );
+                }
                 Ok::<_, Error>(management)
             }
             .await;

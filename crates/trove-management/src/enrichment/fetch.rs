@@ -164,10 +164,9 @@ impl AuthenticatedLookupBinder for ManagementAccountLookupBinder {
             else {
                 return Err(Error::Invalid("provider lacks metadata_lookup capability"));
             };
-            let state_format = formats
-                .first()
-                .cloned()
-                .ok_or(Error::Invalid("provider metadata_lookup has no state format"))?;
+            let state_format = formats.first().cloned().ok_or(Error::Invalid(
+                "provider metadata_lookup has no state format",
+            ))?;
 
             let attempt = Attempt::new(Uuid::now_v7().to_string(), 1)?;
             attempt.bind_account_ref(Some(&account.id))?;
@@ -189,7 +188,7 @@ impl AuthenticatedLookupBinder for ManagementAccountLookupBinder {
                 Err(_) => {
                     return Error::combine(
                         Err(Error::Schema),
-                        permit.release().await.map_err(Error::from),
+                        permit.release_and_retire().await.map_err(Error::from),
                     );
                 }
             };
@@ -199,13 +198,13 @@ impl AuthenticatedLookupBinder for ManagementAccountLookupBinder {
                 Ok(_) => {
                     return Error::combine(
                         Err(Error::Capacity),
-                        permit.release().await.map_err(Error::from),
+                        permit.release_and_retire().await.map_err(Error::from),
                     );
                 }
                 Err(_) => {
                     return Error::combine(
                         Err(Error::Schema),
-                        permit.release().await.map_err(Error::from),
+                        permit.release_and_retire().await.map_err(Error::from),
                     );
                 }
             };
@@ -299,10 +298,7 @@ impl PluginMetadataLookup {
         }
     }
 
-    pub fn with_authenticated_binder(
-        mut self,
-        binder: Arc<dyn AuthenticatedLookupBinder>,
-    ) -> Self {
+    pub fn with_authenticated_binder(mut self, binder: Arc<dyn AuthenticatedLookupBinder>) -> Self {
         self.auth_binder = binder;
         self
     }
@@ -345,7 +341,7 @@ async fn acquire_route_cancellable(
                 Ok(permit) => {
                     return Error::combine(
                         Err(Error::Ingest(weft_ingest::Error::Cancelled)),
-                        permit.release().await.map_err(Error::from),
+                        permit.release_and_retire().await.map_err(Error::from),
                     );
                 }
                 Err(error) => Err(error),
@@ -427,91 +423,91 @@ impl MetadataLookupBackend for PluginMetadataLookup {
                 .max_response_bytes
                 .clamp(MIN_METADATA_RESPONSE_BYTES, MAX_METADATA_RESPONSE_BYTES);
 
-            let (attempt, permit, binding, context, effective_auth_scope) =
-                match &invocation.auth_scope {
-                    AuthScopeKey::Anonymous => {
-                        if cap_auth_mode == MetadataLookupAuthMode::RequiredAccount {
-                            return Err(Error::Invalid(
-                                "provider requires authenticated account binding",
-                            ));
-                        }
-                        let attempt = Attempt::new(Uuid::now_v7().to_string(), 1)?;
-                        let inv = attempt.invocation();
-                        let permit = acquire_route_cancellable(
-                            routes,
-                            &invocation.provider_id,
-                            inv.request_id,
-                            inv.attempt,
+            let (attempt, permit, binding, context, effective_auth_scope) = match &invocation
+                .auth_scope
+            {
+                AuthScopeKey::Anonymous => {
+                    if cap_auth_mode == MetadataLookupAuthMode::RequiredAccount {
+                        return Err(Error::Invalid(
+                            "provider requires authenticated account binding",
+                        ));
+                    }
+                    let attempt = Attempt::new(Uuid::now_v7().to_string(), 1)?;
+                    let inv = attempt.invocation();
+                    let permit = acquire_route_cancellable(
+                        routes,
+                        &invocation.provider_id,
+                        inv.request_id,
+                        inv.attempt,
+                        &self.route_selection,
+                        &invocation.cancel,
+                    )
+                    .await?;
+                    let (context, route_digest) =
+                        match trove_integration_sdk::encode_anonymous_route_context(permit.lease())
+                        {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                return Error::combine(
+                                    Err(Error::from(err)),
+                                    permit.release_and_retire().await.map_err(Error::from),
+                                );
+                            }
+                        };
+                    (
+                        attempt,
+                        permit,
+                        ExecutionBinding::Anonymous(AnonymousBinding {
+                            workspace_id: invocation.workspace_id.clone(),
+                            route_digest,
+                            capability_version: cap_version,
+                        }),
+                        context,
+                        AuthScopeKey::Anonymous,
+                    )
+                }
+                scope @ AuthScopeKey::Account { .. } => {
+                    if cap_auth_mode == MetadataLookupAuthMode::Anonymous {
+                        return Err(Error::Invalid(
+                            "provider only supports anonymous metadata lookup",
+                        ));
+                    }
+                    let bound = self
+                        .auth_binder
+                        .bind_authenticated_lookup(
+                            &invocation.workspace_id,
+                            &descriptor,
+                            cap_version,
+                            scope,
                             &self.route_selection,
-                            &invocation.cancel,
+                            invocation.cancel.clone(),
                         )
                         .await?;
-                        let (context, route_digest) =
-                            match trove_integration_sdk::encode_anonymous_route_context(
-                                permit.lease(),
-                            ) {
-                                Ok(pair) => pair,
-                                Err(err) => {
-                                    return Error::combine(
-                                        Err(Error::from(err)),
-                                        permit.release().await.map_err(Error::from),
-                                    );
-                                }
-                            };
-                        (
-                            attempt,
-                            permit,
-                            ExecutionBinding::Anonymous(AnonymousBinding {
-                                workspace_id: invocation.workspace_id.clone(),
-                                route_digest,
-                                capability_version: cap_version,
-                            }),
-                            context,
-                            AuthScopeKey::Anonymous,
-                        )
+                    // Verify bound auth_scope agrees with FrozenBinding & workspace.
+                    let expected_scope = AuthScopeKey::Account {
+                        library_id: bound.binding.workspace_id.clone(),
+                        account_id: bound.binding.account.id.to_string(),
+                        credential_revision: bound.binding.credential_revision,
+                    };
+                    if bound.binding.workspace_id != invocation.workspace_id
+                        || bound.auth_scope != expected_scope
+                    {
+                        return Error::combine(
+                            Err(Error::Invalid(
+                                "authenticated lookup binding disagrees with effective auth_scope",
+                            )),
+                            bound.permit.release_and_retire().await.map_err(Error::from),
+                        );
                     }
-                    scope @ AuthScopeKey::Account { .. } => {
-                        if cap_auth_mode == MetadataLookupAuthMode::Anonymous {
-                            return Err(Error::Invalid(
-                                "provider only supports anonymous metadata lookup",
-                            ));
-                        }
-                        let bound = self
-                            .auth_binder
-                            .bind_authenticated_lookup(
-                                &invocation.workspace_id,
-                                &descriptor,
-                                cap_version,
-                                scope,
-                                &self.route_selection,
-                                invocation.cancel.clone(),
-                            )
-                            .await?;
-                        // Verify bound auth_scope agrees with FrozenBinding & workspace.
-                        let expected_scope = AuthScopeKey::Account {
-                            library_id: bound.binding.workspace_id.clone(),
-                            account_id: bound.binding.account.id.to_string(),
-                            credential_revision: bound.binding.credential_revision,
-                        };
-                        if bound.binding.workspace_id != invocation.workspace_id
-                            || bound.auth_scope != expected_scope
-                        {
-                            return Error::combine(
-                                Err(Error::Invalid(
-                                    "authenticated lookup binding disagrees with effective auth_scope",
-                                )),
-                                bound.permit.release().await.map_err(Error::from),
-                            );
-                        }
-                        (
-                            bound.attempt,
-                            bound.permit,
-                            ExecutionBinding::Account(bound.binding),
-                            bound.context,
-                            bound.auth_scope,
-                        )
-                    }
-                };
+                    (
+                        bound.attempt,
+                        bound.permit,
+                        ExecutionBinding::Account(bound.binding),
+                        bound.context,
+                        bound.auth_scope,
+                    )
+                }
+            };
 
             let request = MetadataLookupRequest {
                 binding,
@@ -519,13 +515,8 @@ impl MetadataLookupBackend for PluginMetadataLookup {
                 max_response_bytes,
             };
             let call_res = {
-                let call = client.lookup_metadata(
-                    &attempt,
-                    &permit,
-                    request,
-                    context,
-                    self.call_timeout,
-                );
+                let call =
+                    client.lookup_metadata(&attempt, &permit, request, context, self.call_timeout);
                 tokio::pin!(call);
                 tokio::select! { biased;
                     _ = invocation.cancel.cancelled() => {
@@ -537,7 +528,7 @@ impl MetadataLookupBackend for PluginMetadataLookup {
                 }
             };
 
-            let release = permit.release().await.map_err(Error::from);
+            let release = permit.release_and_retire().await.map_err(Error::from);
             let response = Error::combine(call_res, release)?;
             Ok(MetadataLookupResult {
                 response,
@@ -647,7 +638,11 @@ impl EnrichmentEngine {
         // a uniform provider capability and auth scope boundary.
         let mut pending_batches: BTreeMap<
             (String, String),
-            (MetadataLookupProviderInfo, AuthScopeKey, Vec<PendingBatchItem>),
+            (
+                MetadataLookupProviderInfo,
+                AuthScopeKey,
+                Vec<PendingBatchItem>,
+            ),
         > = BTreeMap::new();
         let mut touched_works = BTreeSet::new();
         let mut queued_backend_queries = 0usize;
@@ -697,14 +692,13 @@ impl EnrichmentEngine {
                 let matched_keys = select_keys_for_provider(&derived_keys, provider, &auth_scope);
                 for (key, exact_canonical_key) in matched_keys {
                     let canonical_key = canonical_lookup_key_string(&key)?;
-                    let clue_cache_key =
-                        if !exact_canonical_key
-                            && matches!(key, MetadataLookupKey::CanonicalExternalId { .. })
-                        {
-                            Some(format!("clue:{canonical_key}"))
-                        } else {
-                            None
-                        };
+                    let clue_cache_key = if !exact_canonical_key
+                        && matches!(key, MetadataLookupKey::CanonicalExternalId { .. })
+                    {
+                        Some(format!("clue:{canonical_key}"))
+                    } else {
+                        None
+                    };
                     let digest_key = clue_cache_key.as_deref().unwrap_or(&canonical_key);
                     let q_digest = fetch_query_digest(
                         &target.target_id,
@@ -814,9 +808,9 @@ impl EnrichmentEngine {
                     queued_backend_queries += 1;
                     report.cache_misses += 1;
                     let batch_key = (provider.provider_id.clone(), auth_scope_str.clone());
-                    let (_, _, items) = pending_batches.entry(batch_key).or_insert_with(|| {
-                        (provider.clone(), auth_scope.clone(), Vec::new())
-                    });
+                    let (_, _, items) = pending_batches
+                        .entry(batch_key)
+                        .or_insert_with(|| (provider.clone(), auth_scope.clone(), Vec::new()));
                     let query_id = format!("q-{}", items.len());
                     items.push(PendingBatchItem {
                         target_id: target.target_id.clone(),
@@ -886,11 +880,9 @@ impl EnrichmentEngine {
                     let response = lookup_result.response;
 
                     let consumed = if response.truncated {
-                        let next_idx = response
-                            .next_query_index
-                            .ok_or(Error::Evidence(
-                                "truncated metadata response missing next_query_index",
-                            ))? as usize;
+                        let next_idx = response.next_query_index.ok_or(Error::Evidence(
+                            "truncated metadata response missing next_query_index",
+                        ))? as usize;
                         if next_idx == 0
                             || next_idx != response.entries.len()
                             || next_idx >= slice.len()
@@ -954,12 +946,14 @@ impl EnrichmentEngine {
                         };
 
                         let (expires_at_ms, retry_after_abs) = match entry.status {
-                            MetadataLookupStatus::Verified | MetadataLookupStatus::Conflict => {
-                                (now.saturating_add(self.routing_policy.verified_ttl_ms), None)
-                            }
-                            MetadataLookupStatus::Unavailable => {
-                                (now.saturating_add(self.routing_policy.negative_ttl_ms), None)
-                            }
+                            MetadataLookupStatus::Verified | MetadataLookupStatus::Conflict => (
+                                now.saturating_add(self.routing_policy.verified_ttl_ms),
+                                None,
+                            ),
+                            MetadataLookupStatus::Unavailable => (
+                                now.saturating_add(self.routing_policy.negative_ttl_ms),
+                                None,
+                            ),
                             MetadataLookupStatus::Retryable => {
                                 let delay = entry
                                     .retry_after_ms
@@ -1151,7 +1145,12 @@ impl EnrichmentEngine {
             if cand.lossy {
                 continue;
             }
-            if !candidate_matches_active_auth_scope(&cand.source_kind, &cand.source_id, &cand.auth_scope, active_auth_scopes) {
+            if !candidate_matches_active_auth_scope(
+                &cand.source_kind,
+                &cand.source_id,
+                &cand.auth_scope,
+                active_auth_scopes,
+            ) {
                 continue;
             }
             let tier = parse_source_tier(&cand.source_tier)?;
@@ -1192,9 +1191,9 @@ impl EnrichmentEngine {
             "published_ms",
             "source_url",
         ];
-        Ok(requested_fields.iter().all(|f| {
-            SCALAR_FIELDS.contains(&f.as_str()) && official_fields.contains(f.as_str())
-        }))
+        Ok(requested_fields
+            .iter()
+            .all(|f| SCALAR_FIELDS.contains(&f.as_str()) && official_fields.contains(f.as_str())))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1274,8 +1273,7 @@ pub(crate) fn validate_auth_scope_for_library(
 }
 
 pub(crate) fn canonical_provider_scope_key(provider_id: &str) -> String {
-    identity::canonical_publication_provider(provider_id)
-        .unwrap_or_else(|_| provider_id.to_owned())
+    identity::canonical_publication_provider(provider_id).unwrap_or_else(|_| provider_id.to_owned())
 }
 
 pub(crate) fn candidate_matches_active_auth_scope(
@@ -1309,8 +1307,9 @@ fn detect_entry_lossiness(
     }
     let entry_bytes = serde_json::to_vec(entry).map_err(|_| Error::Schema)?.len();
     let budget = max_response_bytes as usize;
-    let budget_saturated_first =
-        entry_idx == 0 && (returned_entries == 1 || truncated) && entry_bytes.saturating_add(512) >= budget;
+    let budget_saturated_first = entry_idx == 0
+        && (returned_entries == 1 || truncated)
+        && entry_bytes.saturating_add(512) >= budget;
     let missing_body_with_format = entry
         .candidates
         .iter()
@@ -1381,8 +1380,11 @@ fn validate_entry_candidates(
                 "metadata lookup candidate missing canonical_external_id",
             ));
         }
-        facts::validate_public_text(&cand.canonical_external_id, "candidate canonical_external_id")
-            .map_err(|e| Error::Catalog(Arc::new(e)))?;
+        facts::validate_public_text(
+            &cand.canonical_external_id,
+            "candidate canonical_external_id",
+        )
+        .map_err(|e| Error::Catalog(Arc::new(e)))?;
 
         // P1-9: For exact `work_external_id` `CanonicalExternalId` lookups, verify returned
         // canonical identity matches the queried provider AND key byte-for-byte.
@@ -1412,8 +1414,11 @@ fn validate_entry_candidates(
         }
 
         // P1-4: Validate provenance fields recursively before caching!
-        facts::validate_public_text(&cand.provenance.provider_id, "candidate provenance provider")
-            .map_err(|e| Error::Catalog(Arc::new(e)))?;
+        facts::validate_public_text(
+            &cand.provenance.provider_id,
+            "candidate provenance provider",
+        )
+        .map_err(|e| Error::Catalog(Arc::new(e)))?;
         facts::validate_public_text(
             &cand.provenance.endpoint_kind,
             "candidate provenance endpoint_kind",
@@ -1663,11 +1668,7 @@ fn resolve_provider_auth_scope(
 
 fn url_patterns_claim_clue_provider(url_patterns: &[String], clue_provider: &str) -> bool {
     let slug = clue_provider.trim().to_ascii_lowercase();
-    if slug.len() < 2
-        || !slug
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    {
+    if slug.len() < 2 || !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return false;
     }
     let prefix = format!("{slug}.");
@@ -1989,7 +1990,11 @@ mod pattern_tests {
         // Site-A receives its raw clue (`exact_canonical_key = false`), explicit canonical clue
         // (`exact_canonical_key = true`), and exact work key (`exact_canonical_key = true`).
         let a_keys = select_keys_for_provider(
-            &[clue_for_site_a.clone(), exact_clue.clone(), exact_work.clone()],
+            &[
+                clue_for_site_a.clone(),
+                exact_clue.clone(),
+                exact_work.clone(),
+            ],
             &site_a,
             &AuthScopeKey::Anonymous,
         );

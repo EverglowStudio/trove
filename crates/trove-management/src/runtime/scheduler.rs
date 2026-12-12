@@ -475,13 +475,30 @@ impl Management {
 
     pub(super) async fn reclaim_settled_subscription_stages(&self, command_id: &str) {
         match store::job_key(command_id) {
-            Ok(key) => {
-                if let Err(error) = self.ingest.reclaim_settled_stages(&key).await
-                    && !self.stop.is_cancelled()
-                {
+            Ok(key) => match self.ingest.reclaim_settled_stages(&key).await {
+                Ok(reclaimed) => {
+                    if reclaimed
+                        && let Some(routes) = &self.routes
+                        && let Ok(JobRecord::Full(snapshot)) = self.ingest.jobs().query(&key).await
+                        && let Ok(request_id) = key.request_id()
+                        && snapshot.attempt > 0
+                        && let Err(error) = routes
+                            .retire_attempt(
+                                snapshot.request.plugin_id,
+                                request_id,
+                                snapshot.attempt,
+                            )
+                            .await
+                        && !self.stop.is_cancelled()
+                    {
+                        Failure::record(error.into(), "retire_route_attempt");
+                    }
+                }
+                Err(error) if !self.stop.is_cancelled() => {
                     Failure::record(error.into(), "reclaim_settled_stages");
                 }
-            }
+                Err(_) => {}
+            },
             Err(error) => {
                 Failure::record(error, "reclaim_settled_stages");
             }

@@ -406,6 +406,22 @@ impl Management {
         this.start_maintenance();
         this
     }
+
+    /// Reclaim persisted route attempt fences for settled or ephemeral requests while
+    /// preserving all claimable ingest jobs, active/queued route leases, and any claims
+    /// admitted after the pre-scan watermark.
+    pub async fn reconcile_route_attempts(&self) -> Result<u64> {
+        let Some(routes) = &self.routes else {
+            return Ok(0);
+        };
+        let watermark = routes.attempt_watermark();
+        let keep = self.ingest.claimable_route_attempts().await?;
+        routes
+            .prune_attempts_except(keep, watermark)
+            .await
+            .map_err(Error::from)
+    }
+
     pub async fn register(
         &self,
         registration: Registration,
