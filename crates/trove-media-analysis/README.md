@@ -31,8 +31,10 @@ sub-clip/re-edit matching, and NAS batch analysis crate (`trove-media-analyzer`)
 ## State format
 
 The catalog owns all similarity declarations. Its three durable commands together
-define the current schema. Partial, duplicate or incompatible definitions stop
-analysis before publication. Cluster identity requires a matching numeric ID,
+define the current schema. Installation can resume after the first or second
+command if both the live definitions and their IDs match the durable prefix.
+All other partial, duplicate or incompatible declarations block publication.
+Cluster identity requires a matching numeric ID,
 canonical key and external ID. Display titles do not identify clusters.
 
 The rebuildable SQLite cache uses `user_version = 3` and the exact current

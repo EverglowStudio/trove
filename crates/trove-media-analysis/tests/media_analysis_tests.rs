@@ -2685,6 +2685,101 @@ async fn similarity_schema_is_idempotent_in_either_install_order() {
 }
 
 #[tokio::test]
+async fn similarity_schema_resumes_durable_prefixes_after_reopen() {
+    use trove_core::library::catalog::schema::{
+        media_similarity, media_similarity_v2, similarity_schema_installed,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", tmp.path().join("interrupted.sqlite").display());
+    let owner = Owner::open(&url).await.unwrap();
+    for (space, count) in [("catalog", 1), ("worker", 2)] {
+        let library = Library::local(owner.clone(), space);
+        for set in [media_similarity(), media_similarity_v2()]
+            .into_iter()
+            .take(count)
+        {
+            let command = set.command(library.space()).unwrap();
+            let result = library
+                .apply(command.command_id, None, command.mutations)
+                .await
+                .unwrap();
+            assert!(result.receipt.durable && result.receipt.applied);
+        }
+    }
+    owner.close().await.unwrap();
+
+    let owner = Owner::open_existing(&url).await.unwrap();
+    for space in ["catalog", "worker"] {
+        let library = Library::local(owner.clone(), space);
+        assert_eq!(
+            similarity_schema_installed(&library)
+                .await
+                .unwrap_err()
+                .code,
+            connectrpc::ErrorCode::FailedPrecondition
+        );
+        if space == "worker" {
+            assert!(ensure_similarity_schema(&library).await.unwrap());
+            assert_eq!(library.state().await.unwrap().head, 3);
+        }
+        library.catalog().initialize().await.unwrap();
+        assert!(similarity_schema_installed(&library).await.unwrap());
+        let before = library.state().await.unwrap().applied_version;
+        assert!(!ensure_similarity_schema(&library).await.unwrap());
+        assert_eq!(library.state().await.unwrap().applied_version, before);
+        assert!(
+            library
+                .schema_issues(String::new(), 128)
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+    }
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn similarity_schema_rejects_unrelated_or_partial_commands_without_writing() {
+    use trove_core::library::catalog::schema::{media_similarity, media_similarity_v2};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", tmp.path().join("unrelated.sqlite").display());
+    let owner = Owner::open(&url).await.unwrap();
+    for space in ["unrelated", "partial", "reversed"] {
+        let library = Library::local(owner.clone(), space);
+        let mut command = media_similarity().command(library.space()).unwrap();
+        match space {
+            "unrelated" => command.command_id = "other-schema-command".into(),
+            "partial" => command.mutations.truncate(2),
+            _ => {
+                let second = media_similarity_v2().command(library.space()).unwrap();
+                library
+                    .apply(second.command_id, None, second.mutations)
+                    .await
+                    .unwrap();
+            }
+        }
+        library
+            .apply(command.command_id, None, command.mutations)
+            .await
+            .unwrap();
+        let before = library.state().await.unwrap().applied_version;
+        assert_eq!(
+            ensure_similarity_schema(&library).await.unwrap_err().code,
+            connectrpc::ErrorCode::FailedPrecondition
+        );
+        assert_eq!(
+            library.catalog().initialize().await.unwrap_err().code,
+            connectrpc::ErrorCode::FailedPrecondition
+        );
+        assert_eq!(library.state().await.unwrap().applied_version, before);
+    }
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn similarity_schema_checks_the_definition_and_index_instead_of_the_title() {
     use trove_core::library::catalog::schema::{media_similarity_v2, similarity_schema_installed};
     use weft_core::items::{ItemPropertyMutation, ItemPropertyValue, SCHEMA_DEFINITION_PROPERTY};

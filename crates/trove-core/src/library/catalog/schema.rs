@@ -3,8 +3,8 @@ use super::*;
 use std::collections::BTreeMap;
 use weft_core::items::{
     ItemPropertyDefinition, ItemPropertyMutation, ItemPropertyValue, ItemSchemaCardinality,
-    ItemSchemaValueType, PROPERTY_SCHEMA_TYPE, RELATION_SCHEMA_TYPE, SCHEMA_DEFINITION_PROPERTY,
-    TYPE_SCHEMA_TYPE, schema::SchemaSet,
+    ItemSchemaValueType, PROPERTY_SCHEMA_TYPE, PageItems, RELATION_SCHEMA_TYPE,
+    SCHEMA_DEFINITION_PROPERTY, TYPE_SCHEMA_TYPE, schema::SchemaSet,
 };
 
 pub const MEDIA_SIMILARITY_SCHEMA_ID: &str = "trove:catalog:media-similarity-schema:v1";
@@ -35,7 +35,7 @@ const RETIRED_CATALOG_RELATIONS: &[&str] = &[WORK_FILE_RELATION, "trove:related_
 
 // An Item's title is user-editable. Only its schema kind and atomic definition
 // identify a declaration. Preserve duplicates so conflicts cannot be masked.
-type Definitions = BTreeMap<(String, String), Vec<serde_json::Value>>;
+type Definitions = BTreeMap<(String, String), Vec<(String, serde_json::Value)>>;
 
 async fn definitions(library: &Library) -> Result<Definitions, ConnectError> {
     let kinds = [TYPE_SCHEMA_TYPE, RELATION_SCHEMA_TYPE, PROPERTY_SCHEMA_TYPE];
@@ -91,7 +91,10 @@ async fn definitions(library: &Library) -> Result<Definitions, ConnectError> {
             {
                 value["value_index"] = false.into();
             }
-            definitions.entry((kind, name)).or_default().push(value);
+            definitions
+                .entry((kind, name))
+                .or_default()
+                .push((entry.item.id, value));
         }
         if !page.page.has_more {
             break;
@@ -104,42 +107,45 @@ async fn definitions(library: &Library) -> Result<Definitions, ConnectError> {
     Ok(definitions)
 }
 
-/// A schema may be entirely absent. Any partial, conflicting or duplicate
-/// declaration is incompatible and must never trigger an attempted upgrade.
-fn installed(
+/// Each durable command creates all its declarations together. Keep their
+/// identities so an interrupted installation can be matched to its manifest.
+fn installed_items(
     existing: &Definitions,
-    sets: &[SchemaSet],
+    mutations: Vec<ItemMutation>,
     message: &'static str,
-) -> Result<bool, ConnectError> {
-    let mut found = false;
+) -> Result<BTreeMap<String, String>, ConnectError> {
+    let mut items = BTreeMap::new();
     let mut missing = false;
-    for set in sets {
-        for mutation in set.mutations()? {
-            let ItemMutation::Create {
-                types, properties, ..
-            } = mutation
-            else {
-                continue;
-            };
-            let expected = &properties[SCHEMA_DEFINITION_PROPERTY];
-            let key = (
-                types[0].clone(),
-                expected["name"]
-                    .as_str()
-                    .expect("named schema declaration")
-                    .to_owned(),
-            );
-            match existing.get(&key).map(Vec::as_slice) {
-                None => missing = true,
-                Some([actual]) if actual == expected => found = true,
-                _ => return Err(ConnectError::failed_precondition(message)),
+    for mutation in mutations {
+        let ItemMutation::Create {
+            temp_id,
+            types,
+            properties,
+            ..
+        } = mutation
+        else {
+            continue;
+        };
+        let expected = &properties[SCHEMA_DEFINITION_PROPERTY];
+        let key = (
+            types[0].clone(),
+            expected["name"]
+                .as_str()
+                .expect("named schema declaration")
+                .to_owned(),
+        );
+        match existing.get(&key).map(Vec::as_slice) {
+            None => missing = true,
+            Some([(id, actual)]) if actual == expected => {
+                items.insert(temp_id, id.clone());
             }
+            _ => return Err(ConnectError::failed_precondition(message)),
         }
     }
-    if found && missing {
+    if missing && !items.is_empty() {
         return Err(ConnectError::failed_precondition(message));
     }
-    Ok(found)
+    Ok(items)
 }
 
 const INCOMPATIBLE_CATALOG: &str =
@@ -157,6 +163,69 @@ fn similarity_sets() -> [SchemaSet; 3] {
     ]
 }
 
+async fn similarity_ready(
+    library: &Library,
+    existing: &Definitions,
+    allow_resume: bool,
+) -> Result<bool, ConnectError> {
+    let mut commands = Vec::new();
+    let mut prefix = 0;
+    for set in similarity_sets() {
+        let command = set.command(library.space())?;
+        let items = installed_items(existing, command.mutations, INCOMPATIBLE_SIMILARITY)?;
+        if !items.is_empty() {
+            if commands.len() != prefix {
+                return Err(ConnectError::failed_precondition(INCOMPATIBLE_SIMILARITY));
+            }
+            prefix += 1;
+        }
+        commands.push((command.command_id, items));
+    }
+    if prefix == 0 || prefix == commands.len() {
+        return Ok(prefix != 0);
+    }
+    if !allow_resume {
+        return Err(ConnectError::failed_precondition(INCOMPATIBLE_SIMILARITY));
+    }
+
+    // Only an interrupted install needs the journal. Replaying an unknown
+    // command ID would create duplicates, so verify the live IDs before writing.
+    let state = library.state().await?;
+    let mut matched = 0;
+    let mut after = 0;
+    while after < state.head {
+        let page = library
+            .client
+            .item_page(PageItems {
+                space: library.space(),
+                epoch: Some(state.epoch.clone()),
+                after,
+                limit: 128,
+            })
+            .await?;
+        for batch in page.entries {
+            let manifest = batch.manifest;
+            if !commands.iter().any(|(id, _)| id == &manifest.command_id) {
+                continue;
+            }
+            if matched == prefix
+                || commands[matched] != (manifest.command_id, manifest.created_items)
+            {
+                return Err(ConnectError::failed_precondition(INCOMPATIBLE_SIMILARITY));
+            }
+            matched += 1;
+        }
+        if page.through <= after {
+            return Err(ConnectError::internal("schema journal did not advance"));
+        }
+        after = page.through;
+    }
+    if matched != prefix {
+        return Err(ConnectError::failed_precondition(INCOMPATIBLE_SIMILARITY));
+    }
+    Ok(false)
+}
+
 pub(super) async fn assert_v4_compatible(library: &Library) -> Result<(), ConnectError> {
     let existing = definitions(library).await?;
     if RETIRED_CATALOG_RELATIONS
@@ -165,24 +234,20 @@ pub(super) async fn assert_v4_compatible(library: &Library) -> Result<(), Connec
     {
         return Err(ConnectError::failed_precondition(INCOMPATIBLE_CATALOG));
     }
-    installed(&existing, &[schema()], INCOMPATIBLE_CATALOG)?;
-    installed(&existing, &similarity_sets(), INCOMPATIBLE_SIMILARITY)?;
+    installed_items(&existing, schema().mutations()?, INCOMPATIBLE_CATALOG)?;
+    similarity_ready(library, &existing, true).await?;
     Ok(())
 }
 
 /// Check the complete current similarity contract without mutating the workspace.
 pub async fn similarity_schema_installed(library: &Library) -> Result<bool, ConnectError> {
-    installed(
-        &definitions(library).await?,
-        &similarity_sets(),
-        INCOMPATIBLE_SIMILARITY,
-    )
+    similarity_ready(library, &definitions(library).await?, false).await
 }
 
-/// Install the current contract on an empty workspace. A replay receipt alone
+/// Install or resume the current contract. A replay receipt alone
 /// cannot prove that the original definitions are still live and unchanged.
 pub async fn ensure_similarity_schema(library: &Library) -> Result<bool, ConnectError> {
-    if similarity_schema_installed(library).await? {
+    if similarity_ready(library, &definitions(library).await?, true).await? {
         return Ok(false);
     }
     let mut changed = false;

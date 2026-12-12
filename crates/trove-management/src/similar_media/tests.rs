@@ -1645,13 +1645,13 @@ async fn remote_scoped_rpc_enforces_authorizer_and_workspace_scope() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn incomplete_similarity_schema_blocks_reads_and_writes_without_upgrade() {
+async fn gapped_similarity_schema_blocks_reads_and_writes_without_upgrade() {
     let h = Harness::open().await;
     let workspace_id = "incomplete-similarity";
     let library = Library::local(h.owner.clone(), workspace_id);
     for set in [
         trove_core::library::catalog::media_similarity(),
-        trove_core::library::catalog::media_similarity_v2(),
+        trove_core::library::catalog::media_similarity_v3(),
     ] {
         let command = set.command(library.space()).unwrap();
         library
