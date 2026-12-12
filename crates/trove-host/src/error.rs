@@ -1,3 +1,5 @@
+pub(crate) mod preview_failure;
+
 use std::sync::Arc;
 
 #[derive(Clone, Debug, thiserror::Error)]
