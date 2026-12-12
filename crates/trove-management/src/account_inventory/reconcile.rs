@@ -321,6 +321,7 @@ impl ManagementStore {
                     &receipt,
                     &row.provider_id,
                     metadata,
+                    now_ms,
                     staged.values(),
                 ))
                 .await?;

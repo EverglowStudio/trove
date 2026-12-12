@@ -1341,6 +1341,70 @@ async fn check_offline_url(url: &str) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn paid_inventory_publishes_only_confirmed_current_memberships() {
+    let now = base_time_ms();
+    let mut host = VirtualHost::open(VirtualClock::new(now)).await;
+    let state = Arc::new(Mutex::new(MockState::new(PROVIDER, ARTIFACT, false)));
+    let mut observations = Vec::new();
+    for (name, status, expiry, paid) in [
+        (
+            "live",
+            p::MembershipState::Active,
+            Some(now + 100_000),
+            Some(true),
+        ),
+        ("expired", p::MembershipState::Active, Some(now), Some(true)),
+        ("unknown", p::MembershipState::Unknown, None, Some(true)),
+        ("ended", p::MembershipState::Ended, None, Some(true)),
+        ("free", p::MembershipState::Active, None, Some(false)),
+    ] {
+        let mut membership =
+            active_membership(&format!("creator/{name}"), name, name, None, expiry, false);
+        membership.state = status;
+        membership.paid = paid;
+        membership.renews = Some(false);
+        observations.push(p::InventoryObservation::Membership { membership });
+    }
+    state
+        .lock()
+        .await
+        .set_page("subscriber", COLLECTION_MEMBERSHIPS, observations, true);
+    host.attach_provider(state, None).await;
+    let account = host
+        .create_account(PROVIDER, "subscriber", "Subscriber")
+        .await;
+    host.save_credential(account, 0, "sid=live").await;
+    let mut rule = host.build_rule(account, ReconciliationMode::Conservative, None, None);
+    rule.paid_only = true;
+    host.inventory(Action::SetRule {
+        account_id: account,
+        collection: COLLECTION_MEMBERSHIPS.into(),
+        expected_revision: 0,
+        rule: Box::new(rule),
+    })
+    .await
+    .unwrap();
+    let batch = host
+        .refresh_and_apply(account, COLLECTION_MEMBERSHIPS)
+        .await;
+    assert_eq!(batch.observed, 5);
+    let Reply::Associations(rows) = host
+        .inventory(Action::ListAssociations {
+            account_id: account,
+            collection: COLLECTION_MEMBERSHIPS.into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].target_key, "creator/live");
+    let (_root, url) = host.close().await;
+    check_offline_url(&url).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn confirmed_inventory_login_keeps_private_binding_and_checks_revision_and_owner() {
     let mut host = VirtualHost::open(VirtualClock::new(base_time_ms())).await;
     let account = host.create_account(PROVIDER, "local-login", "First").await;

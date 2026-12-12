@@ -526,6 +526,7 @@ pub(super) async fn prepare_publication<'a>(
     batch: &BatchReceipt,
     provider: &str,
     metadata: Option<&ProviderManifestMetadata>,
+    now_ms: i64,
     observed: impl Iterator<Item = &'a p::InventoryObservation>,
 ) -> Result<(Option<PublicationRule>, Vec<MirrorPauseCandidate>)> {
     let rule = read_rule(tx, batch.account_id, &batch.collection).await?;
@@ -562,7 +563,9 @@ pub(super) async fn prepare_publication<'a>(
         let selected = (rule.include_targets.is_empty()
             || rule.include_targets.contains(&target.key))
             && !rule.exclude_targets.contains(&target.key);
-        let paid = matches!(observation, p::InventoryObservation::Membership { membership } if membership.paid == Some(true));
+        let paid = matches!(observation, p::InventoryObservation::Membership { membership }
+            if membership.paid == Some(true) && membership.state == p::MembershipState::Active
+                && membership.expires_at_ms.is_none_or(|end| end > now_ms));
         if selected && (!rule.paid_only || paid) {
             let entry = desired.entry(target_hash).or_insert_with(|| DesiredTarget {
                 target_key: target.key.clone(),
