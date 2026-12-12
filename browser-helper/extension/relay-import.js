@@ -1,0 +1,220 @@
+import { uuidv7 } from "./uuidv7.js";
+
+const LIST_LIMIT = 128;
+const INSPECT_WINDOW_MS = 15 * 60_000;
+
+function nonempty(value) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+export function hasPaidPreview(quote) {
+  return quote?.preview_complete === true
+    && [quote.quote_digest, quote.confirmation_digest, quote.display_name, quote.cost, quote.rate].every(nonempty)
+    && (nonempty(quote.size_label) || (Number.isSafeInteger(quote.size_bytes) && quote.size_bytes >= 0));
+}
+
+export function relayPublicationName(name) {
+  // Fit the host's 240-byte entry name within the bridge's 256-byte limit.
+  // encodeInto stops at a complete Unicode scalar and reports UTF-16 units read.
+  const encoder = new TextEncoder();
+  const limit = 240;
+  if (encoder.encode(name).length <= limit) return name;
+  const dot = name.lastIndexOf(".");
+  const extension = dot > 0 ? name.slice(dot) : "";
+  const available = limit - encoder.encode(extension).length;
+  if (available <= 0) return undefined;
+  const { read } = encoder.encodeInto(name, new Uint8Array(available));
+  return read ? name.slice(0, read) + extension : undefined;
+}
+
+function errorReply(code, operationId, frame) {
+  return {
+    version: 1, type: "bridge_response", request_id: frame?.request_id ?? uuidv7(),
+    result: { type: "error", code, ...(operationId && { operation_id: operationId }) }
+  };
+}
+
+function validSelection(action, routeMode) {
+  const select = action?.operation;
+  // List projects the executor source target and filters by the origin source.
+  // Get and command receipts project the selected key. Both must identify this item.
+  return action?.kind === "external_operation" && select?.op === "select"
+    && [action.target_node_id, action.provider, select.operation_id, select.command_id,
+      select.action_kind, select.target, select.origin_provider, select.origin_source_target, select.selection_json].every(nonempty)
+    && select.selected_key === select.target && select.work_external_id === select.origin_source_target
+    && (routeMode === undefined || (nonempty(routeMode) && routeMode === select.route_mode));
+}
+
+function currentQuote(quote, now) {
+  return hasPaidPreview(quote) && (quote.expires_at_ms == null
+    || (Number.isSafeInteger(quote.expires_at_ms) && quote.expires_at_ms > now()));
+}
+
+function stopped(receipt, manualInspection = false) {
+  return receipt.cancel_requested || receipt.job_command_id || receipt.published_file_id
+    || (receipt.error_message && receipt.state !== "need_confirm"
+      && !(manualInspection && receipt.error_message === "inspection_unknown" && !receipt.ready_digest));
+}
+
+// Share only the in-flight promise. Every later click consults the host again.
+export function createRelayImport({
+  sendBridgeRpc,
+  isUnconfirmed = () => false,
+  now = Date.now,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  commandId = uuidv7
+}) {
+  const pending = new Map();
+  return ({ action, route_mode }) => {
+    if (!validSelection(action, route_mode)) return Promise.resolve(errorReply("invalid_request"));
+    const select = action.operation;
+    const key = JSON.stringify([action.target_node_id, action.provider, select.target,
+      select.origin_provider, select.origin_source_target]);
+    if (!pending.has(key)) {
+      pending.set(key, run(action).finally(() => pending.delete(key)));
+    }
+    return pending.get(key);
+  };
+
+  async function run({ target_node_id, provider, operation: select }) {
+    const route = select.route_mode ? { route_mode: select.route_mode } : {};
+    const rpc = async (operation) => {
+      try {
+        return await sendBridgeRpc({ kind: "external_operation", target_node_id, provider, operation });
+      } catch {
+        return errorReply("host_unavailable", operation.operation_id);
+      }
+    };
+    const matches = (r) => r?.target_node_id === target_node_id && r.provider === provider
+      && r.target === select.selected_key && nonempty(r.operation_id) && nonempty(r.state)
+      && Number.isSafeInteger(r.revision) && r.revision > 0;
+
+    const list = { op: "list", target: select.target, limit: LIST_LIMIT };
+    const scoped = await rpc({ ...list, origin_provider: select.origin_provider,
+      origin_source_target: select.origin_source_target });
+    const listed = (frame) => frame?.result?.type === "external_operations"
+      && Array.isArray(frame.result.operations) && frame.result.operations.every(matches);
+    if (!listed(scoped)) return errorReply(scoped?.result?.code ?? "conflict", null, scoped);
+
+    // A prior charge, publication or uncertain outcome takes precedence over a newer selection.
+    const canQuoteOrDispatch = (r) => ["selected", "quoted", "need_confirm"].includes(r.state);
+    const active = scoped.result.operations.filter((r) => r.state !== "withdrawn");
+    active.sort((a, b) => Number(canQuoteOrDispatch(a)) - Number(canQuoteOrDispatch(b))
+      || b.operation_id.localeCompare(a.operation_id) || b.revision - a.revision);
+    let receipt = active[0];
+    let frame = { ...scoped, result: { type: "external_operation", result: receipt } };
+    const operation_id = receipt?.operation_id ?? select.operation_id;
+    const conflict = () => errorReply("conflict", operation_id, frame);
+
+    async function get() {
+      const answer = await rpc({ op: "get", operation_id });
+      const found = answer?.result?.type === "external_operation" && answer.result.result;
+      if (matches(found) && found.operation_id === operation_id && found.revision >= (receipt?.revision ?? 0)) {
+        return answer;
+      }
+      return errorReply(answer?.result?.code ?? "conflict", operation_id, answer);
+    }
+
+    // Never replay a write on a missing reply. Reconcile by original id, then stop.
+    async function advance(operation) {
+      frame = await rpc(operation);
+      const result = frame?.result;
+      const next = result?.type === "external_operation" && result.result;
+      if (!matches(next) || next.operation_id !== operation_id || next.command_id !== operation.command_id
+          || next.revision <= (receipt?.revision ?? 0)) {
+        if (!result || ["unconfirmed", "external_operation_uncertain"].includes(result.type)
+            || ["unconfirmed", "host_unavailable", "node_offline", "conflict"].includes(result.code)) {
+          const checked = await get();
+          if (checked.result.type === "external_operation") frame = checked;
+          else if (["unconfirmed", "external_operation_uncertain"].includes(result?.type)) {
+            frame = { ...frame, result: { ...result, operation_id, target_node_id, provider,
+              external_op: operation.op, command_id: operation.command_id } };
+          } else frame = errorReply(result?.code ?? "unconfirmed", operation_id, frame);
+        } else frame = errorReply(result.code ?? "conflict", operation_id, frame);
+        return false;
+      }
+      receipt = next;
+      return true;
+    }
+
+    const command = (op, fields) => ({
+      op, command_id: commandId(), operation_id, expected_revision: receipt.revision,
+      ...(op !== "confirm" && route), ...fields
+    });
+
+    if (!receipt) {
+      // Origin lookup failure can also yield an empty filtered list. Check the target
+      // without that filter before admitting a new selection, never adopting another origin.
+      const all = await rpc(list);
+      if (!listed(all)) return errorReply(all?.result?.code ?? "conflict", null, all);
+      if (all.result.operations.length >= LIST_LIMIT || all.result.operations.some((r) => r.state !== "withdrawn")) {
+        return errorReply("conflict", null, all);
+      }
+      if (!await advance(select)) return frame;
+      if (receipt.state !== "selected") return conflict();
+    } else if (isUnconfirmed(operation_id) || ["unknown", "dispatch_fenced"].includes(receipt.state)) {
+      return get();
+    } else if (!stopped(receipt) && (receipt.state === "quoted"
+        || (receipt.state === "accepted" && receipt.ready_digest))) {
+      // List hides the selected key. Check it before acting directly on old consent or readiness.
+      const checked = await get();
+      if (checked.result.type !== "external_operation" || checked.result.result.revision !== receipt.revision
+          || checked.result.result.state !== receipt.state) return checked;
+      // Get can attach the previous dispatch diagnostic to a newer quote. Use the
+      // matching List revision, which contains only the current operation's fields.
+      const found = checked.result.result;
+      if (found.job_command_id || found.published_file_id || found.cancel_requested) return checked;
+      if (found.confirmation_id !== receipt.confirmation_id || found.ready_digest !== receipt.ready_digest
+          || found.quote?.quote_digest !== receipt.quote?.quote_digest
+          || found.quote?.confirmation_digest !== receipt.quote?.confirmation_digest) return conflict();
+    }
+
+    let requoted = false;
+    while (!stopped(receipt) && canQuoteOrDispatch(receipt)) {
+      const expiry = receipt.quote?.expires_at_ms;
+      if (receipt.state !== "quoted" || (Number.isSafeInteger(expiry) && expiry <= now())) {
+        if (receipt.state === "need_confirm") {
+          if (requoted) return frame;
+          requoted = true;
+        }
+        if (!await advance(command("quote"))) return frame;
+        if (receipt.state !== "quoted" || receipt.confirmation_id) return conflict();
+      }
+      if (stopped(receipt) || !currentQuote(receipt.quote, now)) return frame;
+      if (!receipt.confirmation_id) {
+        const { quote } = receipt;
+        const confirm = command("confirm", { accept_exact_request: true });
+        if (!await advance(confirm)) return frame;
+        if (receipt.state !== "quoted" || receipt.confirmation_id !== confirm.command_id
+            || !currentQuote(receipt.quote, now) || receipt.quote.quote_digest !== quote.quote_digest
+            || receipt.quote.confirmation_digest !== quote.confirmation_digest) return conflict();
+      }
+      if (stopped(receipt) || !nonempty(receipt.confirmation_id)) return frame;
+      if (!await advance(command("dispatch", { confirmation_id: receipt.confirmation_id }))) return frame;
+      if (receipt.state !== "need_confirm") break;
+    }
+
+    const deadline = now() + INSPECT_WINDOW_MS;
+    let delay = 0;
+    while (receipt.state === "accepted" && !stopped(receipt, receipt === active[0])) {
+      if (nonempty(receipt.ready_digest)) {
+        if (!nonempty(receipt.quote?.display_name)) return frame;
+        const publish = command("publish", {
+          ready_digest: receipt.ready_digest, name: relayPublicationName(receipt.quote.display_name)
+        });
+        if (!await advance(publish)) return frame;
+        if (receipt.job_command_id && receipt.job_command_id !== publish.command_id) return conflict();
+        if (!receipt.published_file_id && !receipt.job_command_id) return get();
+        return frame;
+      }
+      if (delay) {
+        if (now() + delay >= deadline) break;
+        await sleep(delay);
+        if (now() >= deadline) break;
+      }
+      if (!await advance(command("inspect"))) return frame;
+      delay = Math.min(delay ? 2 * delay : 2_000, 20_000);
+    }
+    return frame;
+  }
+}

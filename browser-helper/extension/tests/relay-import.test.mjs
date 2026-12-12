@@ -1,0 +1,310 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createRelayImport, hasPaidPreview, relayPublicationName } from "../relay-import.js";
+
+const select = {
+  op: "select", command_id: "select-id", operation_id: "new", action_kind: "download",
+  target: "asset", selected_key: "asset", origin_provider: "source",
+  origin_source_target: "work", work_external_id: "work", route_mode: "direct",
+  selection_json: '{"bytes":  1}', source_label: "Title",
+  source_format_name: "state", source_format_version: 1,
+  selection_format_name: "selection", selection_format_version: 1,
+  selected_ref_format_name: "identity", selected_ref_format_version: 1
+};
+const action = { kind: "external_operation", target_node_id: "node", provider: "relay", operation: select };
+const message = { type: "relay_import", action, route_mode: "direct" };
+const quote = {
+  quote_digest: "a".repeat(64), confirmation_digest: "b".repeat(64), display_name: "item.zip",
+  preview_complete: true, cost: "0.10", rate: "1", size_bytes: 1024, expires_at_ms: 10_000
+};
+const prior = {
+  target_node_id: "node", provider: "relay", target: "asset", operation_id: "original",
+  command_id: "original", state: "quoted", revision: 5, quote
+};
+const ready = "d".repeat(64);
+const external = (result) => ({ type: "external_operation", result });
+const list = (...operations) => ({ type: "external_operations", operations });
+const click = (changes) => ({ ...message, action: { ...action, operation: { ...select, ...changes } } });
+
+function fixture({ existing, override, sleep, isUnconfirmed } = {}) {
+  const calls = [], delays = [];
+  let current = existing;
+  let time = 100, sequence = 0;
+  const sendBridgeRpc = async (request) => {
+    const op = request.operation;
+    calls.push(request);
+    const result = () => {
+      if (op.op === "list") return current ? list(current) : list();
+      if (op.op === "get") return external(current);
+      const patch = {
+        select: { state: "selected", target: op.target, provider: request.provider, target_node_id: request.target_node_id },
+        quote: { state: "quoted", confirmation_id: null, quote },
+        confirm: { confirmation_id: op.command_id },
+        dispatch: { state: "accepted" },
+        inspect: { ready_digest: ready },
+        publish: { job_command_id: op.command_id, published_file_id: "file" }
+      }[op.op];
+      current = { ...current, ...patch, command_id: op.command_id, operation_id: op.operation_id,
+        revision: (op.expected_revision ?? 0) + 1 };
+      return external(current);
+    };
+    const response = override?.(op, result, current) ?? result();
+    return { type: "bridge_response", version: 1, request_id: String(calls.length), result: response };
+  };
+  const run = createRelayImport({
+    sendBridgeRpc, commandId: () => "cmd-" + ++sequence, isUnconfirmed,
+    now: () => time, sleep: async (ms) => { delays.push(ms); time += ms; await sleep?.(); }
+  });
+  return { run, calls, delays, ops: () => calls.map((c) => c.operation.op), sendBridgeRpc };
+}
+
+test("one click forwards the exact selection, binds consent to the quote and publishes once", async () => {
+  const f = fixture();
+  const reply = await f.run(message);
+  assert.equal(reply.result.result.published_file_id, "file");
+  assert.deepEqual(f.ops(), ["list", "list", "select", "quote", "confirm", "dispatch", "inspect", "publish"]);
+  const [scoped, all, selection, pricing, confirm, dispatch, inspect, publish] = f.calls.map((c) => c.operation);
+  assert.deepEqual(all, { op: "list", target: "asset", limit: 128 });
+  assert.deepEqual(scoped, { ...all, origin_provider: "source", origin_source_target: "work" });
+  assert.deepEqual(selection, select);
+  for (const { kind, provider, target_node_id } of f.calls) {
+    assert.deepEqual([kind, provider, target_node_id], ["external_operation", "relay", "node"]);
+  }
+  assert.deepEqual(confirm, { op: "confirm", operation_id: "new", command_id: "cmd-2",
+    expected_revision: 2, accept_exact_request: true });
+  assert.equal(dispatch.confirmation_id, confirm.command_id);
+  assert.deepEqual([pricing, dispatch, inspect, publish].map((op) => op.route_mode), Array(4).fill("direct"));
+  assert.deepEqual([pricing, dispatch, inspect, publish].map((op) => op.expected_revision), [1, 3, 4, 5]);
+  assert.deepEqual([publish.name, publish.ready_digest], ["item.zip", ready]);
+  await f.run(click({ operation_id: "later" }));
+  assert.equal(f.ops().filter((op) => op === "publish").length, 1);
+  assert.equal(f.ops().at(-1), "list");
+});
+
+test("ambiguous source, missing list and malformed receipts never authorize a selection", async () => {
+  for (const change of [{ op: "dispatch" }, { target: "" }, { origin_provider: "" },
+    { work_external_id: "another" }, { selected_key: "another" }, { route_mode: "other" }]) {
+    const f = fixture();
+    assert.equal((await f.run(click(change))).result.code, "invalid_request");
+    assert.deepEqual(f.ops(), []);
+  }
+  for (const bad of [{ type: "error", code: "host_unavailable" }, list(null), list({ ...prior, target: "other" }),
+    { type: "external_operations" }, list({ ...prior, provider: "other" }), list({ ...prior, revision: 0 })]) {
+    const f = fixture({ override: () => bad });
+    assert.equal((await f.run(message)).result.type, "error");
+    assert.deepEqual(f.ops(), ["list"]);
+  }
+  for (const second of [list(prior), { type: "error", code: "node_offline" }]) {
+    const f = fixture({ override: (op) => op.origin_provider ? list() : second });
+    assert.equal((await f.run(message)).result.type, "error");
+    assert.deepEqual(f.ops(), ["list", "list"]);
+  }
+});
+
+test("resume only the persisted operation, including confirmed, uncertain, failed and published states", async () => {
+  for (const [patch, expected] of [
+    [{ state: "selected" }, ["quote", "confirm", "dispatch", "inspect", "publish"]],
+    [{}, ["get", "confirm", "dispatch", "inspect", "publish"]],
+    [{ confirmation_id: "consent" }, ["get", "dispatch", "inspect", "publish"]],
+    [{ quote: { ...quote, expires_at_ms: 100 }, confirmation_id: "old" },
+      ["get", "quote", "confirm", "dispatch", "inspect", "publish"]],
+    [{ state: "accepted" }, ["inspect", "publish"]],
+    [{ state: "accepted", ready_digest: ready }, ["get", "publish"]],
+    [{ state: "unknown" }, ["get"]], [{ state: "dispatch_fenced" }, ["get"]],
+    [{ state: "rejected" }, []], [{ state: "not_sent" }, []], [{ cancel_requested: true }, []],
+    [{ state: "accepted", error_message: "inspection_rejected" }, []],
+    [{ state: "accepted", error_message: "inspection_unknown" }, ["inspect"]],
+    [{ state: "accepted", job_command_id: "job" }, []],
+    [{ state: "accepted", published_file_id: "item" }, []]
+  ]) {
+    const f = fixture({ existing: { ...prior, ...patch } });
+    const reply = await f.run(message);
+    assert.deepEqual(f.ops(), ["list", ...expected]);
+    assert.equal(reply.result.result.operation_id, prior.operation_id);
+    assert.ok(f.calls.slice(1).every((c) => c.operation.operation_id === prior.operation_id));
+  }
+  const f = fixture({ existing: prior, isUnconfirmed: (id) => id === prior.operation_id });
+  await f.run(message);
+  assert.deepEqual(f.ops(), ["list", "get"]);
+});
+
+test("re-quote only an explicit need_confirm and at most once", async () => {
+  for (const repeat of [false, true]) {
+    let dispatched = 0;
+    const f = fixture({ existing: prior, override(op, result) {
+      if (op.op === "dispatch" && (++dispatched === 1 || repeat)) {
+        const response = result();
+        response.result.state = "need_confirm";
+        return response;
+      }
+    } });
+    const { result } = await f.run(message);
+    assert.equal(result.result.state, repeat ? "need_confirm" : "accepted");
+    assert.deepEqual(f.ops(), ["list", "get", "confirm", "dispatch", "quote", "confirm", "dispatch",
+      ...(repeat ? [] : ["inspect", "publish"])]);
+    assert.ok(f.calls.slice(1).every((c) => c.operation.operation_id === prior.operation_id));
+    assert.notEqual(f.calls[3].operation.confirmation_id, f.calls[6].operation.confirmation_id);
+  }
+});
+
+test("refuse stale, incomplete and mismatched paid terms and stop after a bad confirmation", async () => {
+  for (const patch of [{ cost: "" }, { preview_complete: false }, { rate: 1 }, { size_bytes: null },
+    { expires_at_ms: "100" }, { confirmation_digest: " " }]) {
+    const f = fixture({ existing: { ...prior, quote: { ...quote, ...patch } } });
+    await f.run(message);
+    assert.deepEqual(f.ops(), ["list", "get"]);
+  }
+  for (const patch of [{ target: "wrong" }, { operation_id: "wrong" }, { provider: "wrong" },
+    { target_node_id: "wrong" }, { confirmation_id: "wrong" }, { command_id: "wrong" },
+    { revision: prior.revision }, { quote: { ...quote, quote_digest: "wrong" } },
+    { quote: { ...quote, confirmation_digest: "wrong" } }, { quote: { ...quote, expires_at_ms: 1 } }]) {
+    const f = fixture({ existing: prior, override(op, result) {
+      if (op.op === "confirm") return external({ ...result().result, ...patch });
+    } });
+    const reply = await f.run(message);
+    assert.equal(reply.result.operation_id, prior.operation_id);
+    assert.deepEqual(f.ops(), ["list", "get", "confirm"]);
+  }
+  assert.ok(hasPaidPreview(quote));
+  const name = relayPublicationName("🔖".repeat(100) + ".zip");
+  assert.equal(name, "🔖".repeat(59) + ".zip");
+});
+
+test("uncertain writes only Get the original operation, with or without a lost job receipt", async () => {
+  for (const failed of ["select", "quote", "confirm", "dispatch", "inspect", "publish"]) {
+    const f = fixture({ override(op, result) {
+      if (op.op !== failed) return;
+      result();
+      return { type: "external_operation_uncertain", code: "unconfirmed", operation_id: "new" };
+    } });
+    const reply = await f.run(message);
+    assert.deepEqual(f.ops().slice(-2), [failed, "get"]);
+    assert.equal(f.ops().filter((op) => op === failed).length, 1);
+    assert.equal(reply.result.result.operation_id, "new");
+    if (failed === "publish") assert.equal(reply.result.result.published_file_id, "file");
+  }
+  const f = fixture({ existing: prior, override(op) {
+    if (op.op === "dispatch") return { type: "unconfirmed", code: "unconfirmed" };
+    if (op.op === "get" && f.ops().includes("dispatch")) throw new Error("offline");
+  } });
+  const reply = await f.run(message);
+  assert.equal(reply.result.operation_id, "original");
+  assert.equal(reply.result.type, "unconfirmed");
+  assert.deepEqual(f.ops(), ["list", "get", "confirm", "dispatch", "get"]);
+});
+
+test("back off pending inspections, coalesce concurrent clicks and let another item proceed", async () => {
+  const pause = Promise.withResolvers(), sleeping = Promise.withResolvers();
+  let inspections = 0;
+  const f = fixture({
+    override(op, result) {
+      if (op.op === "inspect" && ++inspections < 3) {
+        const response = result();
+        delete response.result.ready_digest;
+        return response;
+      }
+      if (op.op === "list" && op.target === "second") return list({ ...prior, target: "second", state: "rejected" });
+    },
+    sleep() { sleeping.resolve(); return pause.promise; }
+  });
+  const first = f.run(message);
+  await sleeping.promise;
+  const second = f.run(click({ command_id: "other", operation_id: "duplicate" }));
+  assert.equal(first, second);
+  await f.run(click({ target: "second", selected_key: "second" }));
+  pause.resolve();
+  assert.equal((await first).result.result.published_file_id, "file");
+  assert.deepEqual(f.delays, [2000, 4000]);
+  for (const step of ["select", "confirm", "dispatch", "publish"]) assert.equal(f.ops().filter((s) => s === step).length, 1);
+});
+
+test("stop pending inspections within 15 minutes, retaining the last real receipt", async () => {
+  const f = fixture({ existing: { ...prior, state: "accepted" }, override(op, result) {
+    if (op.op !== "inspect") return;
+    const response = result();
+    delete response.result.ready_digest;
+    return response;
+  } });
+  const reply = await f.run(message);
+  const wait = f.delays.reduce((total, ms) => total + ms, 0);
+  assert.ok(wait >= 880_000 && wait <= 900_000);
+  assert.equal(reply.result.result.state, "accepted");
+  assert.ok(f.ops().slice(1).every((op) => op === "inspect"));
+});
+
+test("worker accepts only an explicit extension page request and finishes without a popup consumer", async (t) => {
+  const saved = globalThis.chrome;
+  t.after(() => { globalThis.chrome = saved; });
+  const id = "a".repeat(32);
+  const url = "chrome-extension://" + id + "/popup.html";
+  const hello = Promise.withResolvers(), finished = Promise.withResolvers();
+  const noop = { addListener() {} };
+  const f = fixture({ override(op, result) {
+    if (op.op === "quote") {
+      const response = result();
+      response.result.quote = { ...quote, expires_at_ms: Date.now() + 60_000 };
+      return response;
+    }
+  } });
+  let receive, listener;
+  const port = {
+    onMessage: { addListener(fn) { receive = fn; } }, onDisconnect: noop,
+    async postMessage(frame) {
+      if (frame.type === "hello") return hello.resolve();
+      const response = await f.sendBridgeRpc(frame.action);
+      receive({ ...response, request_id: frame.request_id });
+      if (frame.action.operation.op === "publish") finished.resolve();
+    }
+  };
+  globalThis.chrome = {
+    runtime: {
+      id, onInstalled: noop, onStartup: noop, connectNative: () => port,
+      onMessage: { addListener(fn) { listener = fn; } }
+    },
+    storage: { local: { async setAccessLevel() {}, async get() { return {}; }, async set() {} } },
+    alarms: { onAlarm: noop }
+  };
+  await import("../background.js?relay");
+  await hello.promise;
+  const ignore = () => {};
+  for (const sender of [{ id, url, tab: { id: 8 } }, { id }, { id, url: "https://example.invalid/" },
+    { id: "foreign", url }]) {
+    assert.equal(listener(message, sender, ignore), false);
+  }
+  assert.deepEqual(f.calls, []);
+  const active = click({ operation_id: "active" });
+  assert.equal(listener(active, { id, url }, ignore), true);
+  await finished.promise;
+  assert.deepEqual(f.ops(), ["list", "list", "select", "quote", "confirm", "dispatch", "inspect", "publish"]);
+});
+
+test("a foreign selected key, changed revision or expired new quote never reaches dispatch", async () => {
+  for (const patch of [{ target: "other" }, { revision: 6 }, { confirmation_id: "foreign" },
+    { quote: { ...quote, quote_digest: "another" } }]) {
+    const f = fixture({ existing: prior, override(op) {
+      if (op.op === "get") return external({ ...prior, ...patch });
+    } });
+    await f.run(message);
+    assert.deepEqual(f.ops(), ["list", "get"]);
+  }
+  const f = fixture({ override(op, result) {
+    if (op.op === "quote") return external({ ...result().result, quote: { ...quote, expires_at_ms: 100 } });
+  } });
+  await f.run(message);
+  assert.deepEqual(f.ops(), ["list", "list", "select", "quote"]);
+});
+
+test("earlier dispatched operations outweigh a newer selection and foreign publication receipts are rejected", async () => {
+  const f = fixture({ override(op) {
+    if (op.op === "list") return list({ ...prior, operation_id: "z" }, { ...prior, state: "accepted", job_command_id: "job" });
+  } });
+  assert.equal((await f.run(message)).result.result.job_command_id, "job");
+  assert.deepEqual(f.ops(), ["list"]);
+  const g = fixture({ override(op, result) {
+    if (op.op === "publish") return external({ ...result().result, job_command_id: "other" });
+  } });
+  const response = await g.run(message);
+  assert.equal(response.result.code, "conflict");
+  assert.equal(response.result.operation_id, "new");
+  assert.equal(g.ops().filter((op) => op === "publish").length, 1);
+});

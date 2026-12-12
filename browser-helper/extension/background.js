@@ -1,4 +1,5 @@
 import { uuidv7 } from "./uuidv7.js";
+import { createRelayImport } from "./relay-import.js";
 import { networkUrl } from "./protocol.js";
 import { NATIVE_HOST, NativeSession, validBrowserId } from "./native-session.js";
 import { CredentialStatusView } from "./account-status.js";
@@ -68,6 +69,12 @@ let connection;
 let bridgeState = { host_connected: false, nodes: [], preferences: {}, jobs: [] };
 const pendingBridgeRpcs = new Map();
 const unconfirmedOps = new Map();
+const importRelay = createRelayImport({
+  sendBridgeRpc,
+  isUnconfirmed: (id) => [...unconfirmedOps.values()].some(
+    (entry) => entry.action_kind === "external_operation" && entry.operation_id === id
+  )
+});
 
 registerInstalledAdapters();
 const sniffer = new MediaSniffer(chrome, {
@@ -817,6 +824,10 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   }
   if (message?.type === "bridge_rpc" && message.action && typeof message.action === "object") {
     void sendBridgeRpc(message.action).then(respond);
+    return true;
+  }
+  if (message?.type === "relay_import" && typeof sender.url === "string") {
+    void hydrateUnconfirmedOps().then(() => importRelay(message)).then(respond);
     return true;
   }
   if (message?.type === "bridge_reconcile_unconfirmed") {
