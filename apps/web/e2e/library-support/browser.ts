@@ -127,16 +127,16 @@ export function tailRange(input: LibraryInput): { offset: string; length: number
 
 export async function readTail(page: Page, input: LibraryInput) {
   return page.evaluate(async ({ offset, length }) => {
-    const api = (await window.__troveMedia.ready).trove_ffi;
+    const api = await window.__troveMedia.ready;
     const session = window.__libraryContractSession;
     const task = session.readAt(session.snapshot().generation, BigInt(offset), length, "Visible");
     try {
       const buffer = await task.wait();
       try { return { bytes: buffer.length(), error: null }; }
-      finally { buffer.dispose(); }
+      finally { window.__troveMedia.releaseReference(buffer); }
     } catch (error) {
       return { bytes: 0, error: error instanceof api.MediaError ? error.variant : "Unexpected" };
-    } finally { task.dispose(); }
+    } finally { window.__troveMedia.releaseReference(task); }
   }, tailRange(input));
 }
 

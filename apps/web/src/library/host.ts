@@ -1,4 +1,4 @@
-import { ready } from "@trove/media-ui/bindings";
+import { ready, UniffiError, releaseReference } from "@trove/media-ui/bindings";
 import type { Api, ImageViewport, LibraryCloseReport, LibraryImageCloseReport, LibraryEntry, LibraryView, TroveLibrary } from "@trove/media-ui/bindings";
 import type { WebMediaHost } from "../host.ts";
 import type { LibrarySelection } from "./selection.ts";
@@ -74,7 +74,7 @@ export class WebLibraryHost {
     let library: TroveLibrary | null = null;
     let thumbnailOwner: WebLibraryThumbnails | null = null;
     try {
-      this.api = (await ready).trove_ffi;
+      this.api = await ready;
       if (this.retiring || this.stopped) return;
       range = createLibraryRangeIo(this.api);
       this.lastRange = range;
@@ -83,7 +83,8 @@ export class WebLibraryHost {
         ? await this.api.TroveLibrary.openLoopback(workspaceId, url, token, range.io)
         : await this.api.TroveLibrary.openPeer(workspaceId, url, token, range.io);
       library = owned;
-      const thumbnails = new WebLibraryThumbnails(this.api, owned, () => {
+      const snapshot = owned.snapshot();
+      const thumbnails = new WebLibraryThumbnails(this.api, owned, snapshot, () => {
         if (this.connection?.library === owned) this.publish({ thumbnails: thumbnails.inspect() });
       });
       thumbnailOwner = thumbnails;
@@ -91,7 +92,7 @@ export class WebLibraryHost {
         library: owned, range, states: owned.states(), pump: Promise.resolve(), cancellingStates: false, thumbnails,
       };
       this.connection = connection;
-      this.publish({ snapshot: owned.snapshot(), thumbnails: thumbnails.inspect() });
+      this.publish({ snapshot, thumbnails: thumbnails.inspect() });
       connection.pump = this.consume(connection);
       // Close may have arrived during the real authenticated constructor.
       if (this.retiring || this.stopped) owned.beginClose();
@@ -101,7 +102,7 @@ export class WebLibraryHost {
         library.beginClose();
         await thumbnailOwner?.close();
         try { this.publish({ closeReport: await library.close() }); }
-        finally { library.dispose(); }
+        finally { releaseReference(library); }
       }
       // A failed Client constructor may precede Rust ownership of the callback.
       try { await range?.io.close(); } catch { this.publish({ issue: "Library I/O cleanup failed." }); }
@@ -114,7 +115,7 @@ export class WebLibraryHost {
         if (this.connection === connection) {
           // Yielded/Closing releases browser leases while a foreground future
           // is still pending. Never await that future in this stream pump.
-          connection.thumbnails.receive();
+          connection.thumbnails.receive(snapshot);
           this.publish({ snapshot });
           // Rust can also initiate shutdown after a connection/watch failure.
           // Its media drain still needs the browser to release renderer leases.
@@ -122,7 +123,7 @@ export class WebLibraryHost {
         }
       }
     } catch (error) {
-      if (connection.cancellingStates && this.api && error instanceof this.api.UniffiError && error.errorName === "UniffiCancelled") return;
+      if (connection.cancellingStates && this.api && error instanceof UniffiError && error.errorName === "UniffiCancelled") return;
       this.publish({ issue: this.describe(error) });
       // The owned close does not await this observer before starting shutdown.
       void this.close();
@@ -268,7 +269,7 @@ export class WebLibraryHost {
             try { await drain(); } catch (cleanup) { failure.cleanupErrors.push(cleanup); }
             try { failure.closeReport = await image.ownedCancelAndWait(); }
             catch (cleanup) { failure.cleanupErrors.push(cleanup); }
-            for (const dispose of [() => handle?.dispose(), () => image.dispose()]) {
+            for (const dispose of [() => handle && releaseReference(handle), () => releaseReference(image)]) {
               try { dispose(); } catch (cleanup) { failure.cleanupErrors.push(cleanup); }
             }
             this.publish({ issue: this.describe(failure.firstError) });
@@ -352,7 +353,7 @@ export class WebLibraryHost {
       try { await connection.states.cancel(); }
       catch (error) { this.publish({ issue: this.describe(error) }); }
       await connection.pump;
-      connection.library.dispose();
+      releaseReference(connection.library);
       if (this.connection === connection) this.connection = null;
       this.retiring = false;
     }

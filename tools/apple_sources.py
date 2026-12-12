@@ -17,8 +17,8 @@ def output(argv: list[str], cwd: Path = ROOT, *, env=None) -> str:
     return result.stdout.strip()
 
 
-def metadata(manifest: Path, offline: bool) -> dict:
-    argv = ["cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", str(manifest)]
+def metadata(manifest: Path, offline: bool, *args: str) -> dict:
+    argv = ["cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", str(manifest), *args]
     if offline:
         argv.append("--offline")
     return json.loads(output(argv))

@@ -1,3 +1,4 @@
+import { UniffiError, releaseReference } from "@trove/media-ui/bindings";
 import type {
   Api, LibraryImageOutputInfo, LibraryImagePlacement, LibraryImageView, TroveLibraryImageOutput, TroveMediaSession,
 } from "@trove/media-ui/bindings";
@@ -43,7 +44,7 @@ export class LibraryImageLayer {
       });
     } catch (error) {
       this.host.failed(error);
-      try { this.media.dispose(); } catch (cleanup) { this.host.failed(cleanup); }
+      try { releaseReference(this.media); } catch (cleanup) { this.host.failed(cleanup); }
       throw error;
     }
     this.pipeline.canvas.style.maxWidth = "none";
@@ -77,7 +78,7 @@ export class LibraryImageLayer {
     } catch (error) { this.streamError(error); }
   }
   private streamError(error: unknown): void {
-    if (this.cancelling && error instanceof this.api.UniffiError && error.errorName === "UniffiCancelled") return;
+    if (this.cancelling && error instanceof UniffiError && error.errorName === "UniffiCancelled") return;
     this.failure ??= error;
     this.host.failed(error);
   }
@@ -139,7 +140,7 @@ export class LibraryImageLayer {
     const { width, height } = this.info.outputPixels;
     // Decode the complete returned PNG; never crop it using the original ROI.
     const work = this.pipeline.setView({ width, height, zoom: 1, centerX: .5, centerY: .5 }).catch(error => {
-      if (error instanceof this.api.MediaError && ["Cancelled", "Stale", "Closed"].includes(error.variant ?? "")) {
+      if (error instanceof this.api.MediaError && ["Cancelled", "Stale", "Closed"].includes(error.variant)) {
         const phase = this.media.snapshot().phase;
         if (this.retiring || phase === "Closing" || phase === "Closed") { this.host.retire(this); return; }
       }
@@ -174,7 +175,7 @@ export class LibraryImageLayer {
     }
     await Promise.all(this.pumps);
     this.final = this.liveReceipt();
-    for (const dispose of [() => this.pipeline.dispose(), () => this.media.dispose(), () => this.output.dispose()]) {
+    for (const dispose of [() => this.pipeline.dispose(), () => releaseReference(this.media), () => releaseReference(this.output)]) {
       try { dispose(); } catch (error) { errors.push(error); }
     }
     this.element.remove();

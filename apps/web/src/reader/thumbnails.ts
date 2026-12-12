@@ -1,4 +1,4 @@
-import { ready } from "@trove/media-ui/bindings";
+import { ready, releaseReference } from "@trove/media-ui/bindings";
 import type { MediaCloseResult, MediaError, TroveMediaSession } from "@trove/media-ui/bindings";
 import { CloseErrors } from "../close-result.ts";
 import { createSource } from "../source.ts";
@@ -12,6 +12,7 @@ export interface ThumbnailTarget { id: string; input: SourceInput; mount: HTMLEl
 export class BrowserThumbnails {
   private wanted: readonly ThumbnailTarget[] = [];
   private revision = 0;
+  private stopped = false;
   private running: Promise<void> | null = null;
   private held: Array<{ image: BrowserImageView; media: TroveMediaSession }> = [];
   private finished = 0;
@@ -26,8 +27,13 @@ export class BrowserThumbnails {
     if (result.firstError !== null) this.failure ??= String(result.firstError);
   }
 
+  shutdown(): Promise<void> {
+    this.stopped = true;
+    return this.set([]);
+  }
+
   set(targets: readonly ThumbnailTarget[]): Promise<void> {
-    this.wanted = targets.slice(0, 4);
+    this.wanted = this.stopped ? [] : targets.slice(0, 4);
     this.revision++;
     for (const entry of this.held) entry.image.beginClose();
     if (!this.running) {
@@ -37,7 +43,7 @@ export class BrowserThumbnails {
   }
   private async reconcile(): Promise<void> {
     try {
-      const api = (await ready).trove_ffi;
+      const api = await ready;
       while (this.finished !== this.revision) {
         const revision = this.revision;
         this.draining = this.held.length;
@@ -45,10 +51,10 @@ export class BrowserThumbnails {
         for (const entry of this.held.splice(0)) {
           try { await entry.image.close(); } catch (error) { this.failure ??= String(error); }
           try { await this.closeMedia(entry.media); } catch (error) { this.failure ??= String(error); }
-          const budget = entry.media.snapshot().budget;
+          const { budget, closeResult } = entry.media.snapshot();
           this.lastClosed.push({ compressed: String(budget.compressedBytes), decoded: String(budget.decodedBytes), resources: budget.resources,
-            inFlight: budget.inFlight, closeResult: entry.media.snapshot().closeResult });
-          entry.media.dispose();
+            inFlight: budget.inFlight, closeResult });
+          releaseReference(entry.media);
           this.draining--;
         }
         if (revision !== this.revision) continue;
@@ -61,14 +67,14 @@ export class BrowserThumbnails {
             const source = createSource(api, target.input);
             try { media = api.TroveMediaSession.openSource(source.callback); }
             catch (error) { await source.callback.close(); throw error; }
-            if (revision !== this.revision) { await this.closeMedia(media); media.dispose(); media = null; break; }
+            if (revision !== this.revision) { await this.closeMedia(media); releaseReference(media); media = null; break; }
             const image = new BrowserImageView(api, media, target.mount, state => {
               target.mount.dataset.phase = state.phase;
               target.mount.title = state.derivative ? "Preview requires a derived image" : state.phase;
             }, () => { target.mount.title = "Thumbnail unavailable"; }, { thumbnail: true });
             this.held.push({ image, media }); media = null;
           } catch (error) {
-            if (media) { try { await this.closeMedia(media); } catch (closeError) { this.failure ??= String(closeError); } media.dispose(); }
+            if (media) { try { await this.closeMedia(media); } catch (closeError) { this.failure ??= String(closeError); } releaseReference(media); }
             target.mount.title = "Thumbnail unavailable";
           }
         }

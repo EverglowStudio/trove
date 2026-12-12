@@ -16,6 +16,8 @@ from apple_sources import ROOT, build_generator, hashes, metadata, owned_target,
 
 PACKAGE = ROOT / "target/bindings/wasm"
 RECEIPT = ROOT / ".artifacts/web/bindings.json"
+HOST = Path("native/hosts/wasm/Cargo.toml")
+TARGET = "wasm32-unknown-unknown"
 
 
 def write(path: Path, value: dict) -> None:
@@ -30,18 +32,7 @@ def unique(graph: dict, name: str) -> dict:
     return matches[0]
 
 
-def artifacts(origin: dict, offline: bool) -> dict:
-    for relative in ("src/ffi/browser/index.js", "src/ffi/browser/index.d.ts",
-                     "src/ffi/components/trove_ffi/index.d.ts", "native/hosts/wasm/Cargo.toml"):
-        if not (PACKAGE / relative).is_file():
-            raise RuntimeError(f"缺少正式生成文件：{relative}")
-    wasm = list((PACKAGE / "artifacts/browser").rglob("*.wasm"))
-    if len(wasm) != 1:
-        raise RuntimeError("需要唯一实际 WASM 模块，不能使用占位制品")
-    with wasm[0].open("rb") as stream:
-        if stream.read(8) != b"\0asm\x01\0\0\0":
-            raise RuntimeError("WASM 制品头无效")
-    graph = metadata(PACKAGE / "native/hosts/wasm/Cargo.toml", offline)
+def validate_host(origin: dict, graph: dict) -> None:
     ffi = unique(graph, "trove-ffi")
     if Path(ffi["manifest_path"]).resolve() != ROOT / "crates/trove-ffi/Cargo.toml":
         raise RuntimeError("生成宿主未链接本仓 trove-ffi")
@@ -55,21 +46,83 @@ def artifacts(origin: dict, offline: bool) -> dict:
     if (Path(media["manifest_path"]).resolve() != Path(origin["platform"]["root"]) / "crates/weft-media/Cargo.toml"
             or media["source"] != origin["platform_source"]):
         raise RuntimeError("生成宿主未使用实际固定 Weft media 来源")
+
+
+def check_plan(plan: dict, origin: dict) -> None:
+    expected = {"schema_version": 1, "target": "wasm", "rust_target": TARGET,
+                "profile": "release", "crate": "trove_ffi", "package_dir": str(PACKAGE),
+                "manifest_path": str(ROOT / "crates/trove-ffi/Cargo.toml"), "config": None,
+                "metadata_no_deps": False, "javascript_support_dir": None, "wasm_platform_exports": [],
+                "host_manifest_path": str(HOST), "cargo_features": [], "host_feature_args": [],
+                "wasm_bindgen_target": "web"}
+    for field, value in expected.items():
+        if field not in plan or plan[field] != value:
+            raise RuntimeError(f"WASM 生成计划不匹配：{field}")
+    if not (ROOT / "crates/trove-ffi/uniffi.toml").is_file():
+        raise RuntimeError("缺少 trove-ffi 生命周期配置")
+    validate_host(origin, plan["host_metadata"])
+
+
+def host_graph(offline: bool) -> dict:
+    # Match the generator's format-1 plan. Only the temporary host changes path.
+    graph = metadata(PACKAGE / HOST, offline, "--filter-platform", TARGET)
+    root = graph["resolve"]["root"]
+    packages = [{key: p[key] for key in ("id", "name", "version", "manifest_path", "source")}
+                for p in graph["packages"]]
+    nodes = graph["resolve"]["nodes"]
+    for package in packages:
+        if package["id"] == root:
+            package.update(id="<generated-host>", manifest_path=str(HOST))
+    for node in nodes:
+        if node["id"] == root:
+            node["id"] = "<generated-host>"
+        for dep in node["deps"]:
+            kinds = {json.dumps(kind, sort_keys=True): kind for kind in dep["dep_kinds"]}
+            dep["dep_kinds"] = [kinds[key] for key in sorted(kinds)]
+    return {"packages": sorted(packages, key=lambda p: p["id"]),
+            "resolve": {"root": "<generated-host>", "nodes": sorted(nodes, key=lambda n: n["id"])}}
+
+
+def artifacts(origin: dict, offline: bool, plan: dict) -> dict:
+    check_plan(plan, origin)
+    for relative in ("src/ffi/browser/index.js", "src/ffi/browser/index.d.ts",
+                     "src/ffi/browser/platform.js", "src/ffi/browser/platform.d.ts",
+                     "src/ffi/components/trove_ffi/index.d.ts", HOST):
+        if not (PACKAGE / relative).is_file():
+            raise RuntimeError(f"缺少正式生成文件：{relative}")
+    wasm = list((PACKAGE / "artifacts/browser").rglob("*.wasm"))
+    if wasm != [PACKAGE / plan["artifact"]]:
+        raise RuntimeError("需要与计划一致的唯一实际 WASM 模块")
+    with wasm[0].open("rb") as stream:
+        if stream.read(8) != b"\0asm\x01\0\0\0":
+            raise RuntimeError("WASM 制品头无效")
+    if ((PACKAGE / HOST).read_text() != plan["host_manifest"]
+            or (PACKAGE / HOST).with_name("Cargo.lock").read_text() != plan["host_lock"]
+            or host_graph(offline) != plan["host_metadata"]):
+        raise RuntimeError("发布的 WASM 宿主清单、锁或依赖图与计划不匹配")
     return {"files": {f"{directory}/{name}": value
                       for directory in ("src", "native", "artifacts")
                       for name, value in hashes(PACKAGE / directory).items()},
-            "wasm": str(wasm[0].relative_to(PACKAGE)),
-            "host_packages": sorted(({"name": p["name"], "source": p["source"], "version": p["version"]}
-                                     for p in graph["packages"]), key=lambda p: (p["name"], p["version"]))}
+            "wasm": plan["artifact"]}
 
 
-def run(argv: list[str], evidence: Path, name: str, env: dict[str, str]) -> None:
-    print(f"执行 {name}；日志：{evidence / (name + '.log')}", file=sys.stderr, flush=True)
-    with (evidence / f"{name}.log").open("w") as log:
-        result = subprocess.run(argv, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
-    write(evidence / f"{name}.json", {"argv": argv, "exit_code": result.returncode})
-    if result.returncode:
-        raise RuntimeError(f"{name} 失败，查看 {evidence / (name + '.log')}")
+def run(argv: list[str], evidence: Path, env: dict[str, str], origin: dict) -> dict:
+    log_path = evidence / "bindings.log"
+    print(f"执行 bindings；日志：{log_path}", file=sys.stderr, flush=True)
+    with log_path.open("w") as log, subprocess.Popen(
+            argv, cwd=ROOT, env=env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
+    ) as process:
+        line = process.stdout.readline()
+        if not line:
+            raise RuntimeError(f"生成器未返回 WASM 计划，查看 {log_path}")
+        plan = json.loads(line)
+        check_plan(plan, origin)
+        stdout, _ = process.communicate("build\n")
+        log.write(stdout)
+    write(evidence / "bindings.json", {"argv": argv, "exit_code": process.returncode})
+    if process.returncode:
+        raise RuntimeError(f"bindings 失败，查看 {log_path}")
+    return plan
 
 
 def build(args: argparse.Namespace) -> None:
@@ -85,14 +138,15 @@ def build(args: argparse.Namespace) -> None:
         env["CARGO_NET_OFFLINE"] = "true"
     generator = build_generator(origin, env)
     write(evidence / "generator.json", {"manifest": origin["generator_manifest"], "executable": str(generator)})
-    run([str(generator), "artifacts", "build", "--release",
-         "--manifest-path", str(ROOT / "crates/trove-ffi/Cargo.toml"), "--target", "wasm",
-         "--managed-layout", "--package-dir", str(PACKAGE), "--no-format", "--crate", "trove_ffi",
-         "--wasm-target-dir", str(target / "binding-cache/trove-wasm")], evidence, "bindings", env)
-    generated = artifacts(origin, args.offline)
+    command = [str(generator), "artifacts", "build", "--plan-json", "--release",
+               "--manifest-path", str(ROOT / "crates/trove-ffi/Cargo.toml"), "--target", "wasm",
+               "--managed-layout", "--package-dir", str(PACKAGE), "--no-format", "--crate", "trove_ffi",
+               "--wasm-target-dir", str(target / "binding-cache/trove-wasm")]
+    plan = run(command, evidence, env, origin)
+    generated = artifacts(origin, args.offline, plan)
     if sources(args.offline) != origin:
         raise RuntimeError("生成期间来源发生变化；制品不能记为通过")
-    write(RECEIPT, {"schema": 1, "sources": origin, "artifacts": generated,
+    write(RECEIPT, {"schema": 2, "plan": plan, "sources": origin, "artifacts": generated,
                     "evidence": str(evidence), "build": "passed", "browser": "not run"})
     print(PACKAGE)
 
@@ -102,8 +156,8 @@ def check(offline: bool) -> None:
         raise RuntimeError("缺少 bindings 来源凭据；先由主 agent 运行 build 子命令")
     receipt = json.loads(RECEIPT.read_text())
     origin = sources(offline)
-    if (receipt.get("schema") != 1 or receipt["sources"] != origin
-            or receipt["artifacts"] != artifacts(origin, offline)):
+    if (receipt.get("schema") != 2 or receipt.get("build") != "passed" or receipt["sources"] != origin
+            or receipt["artifacts"] != artifacts(origin, offline, receipt["plan"])):
         raise RuntimeError("实际源码或生成制品已变化；请重新生成 bindings")
     fingerprint = hashlib.sha256(RECEIPT.read_bytes()).hexdigest()
     print(f"Trove WASM 来源与制品一致，receipt sha256={fingerprint}")

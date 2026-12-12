@@ -249,9 +249,18 @@ base("strip anchor: latest layout and Go cannot revive pages after Close during 
 
 async function observeRootClose(page: Page) {
   await page.evaluate(async () => {
-    const api = (await window.__troveMedia.ready).trove_ffi;
+    const api = await window.__troveMedia.ready;
     const session = window.__troveMedia.session()!;
-    const evidence: Window["__comicContractClose"] = window.__comicContractClose = { receipt: null as ClosedReceipt | null, disposed: false };
+    const evidence: Window["__comicContractClose"] = window.__comicContractClose = {
+      receipt: null,
+      get disposed() {
+        try { session.snapshot(); return false; }
+        catch (error) {
+          if (!(error instanceof window.__troveMedia.UniffiError)) throw error;
+          return error.errorName === "UniffiUseAfterDispose";
+        }
+      },
+    };
     const close = session.close.bind(session);
     session.close = async options => {
       let failure: unknown = null;
@@ -274,8 +283,6 @@ async function observeRootClose(page: Page) {
           resources: state.budget.resources, inFlight: state.budget.inFlight };
       }
     };
-    const dispose = session.dispose.bind(session);
-    session.dispose = () => { dispose(); evidence.disposed = true; };
   });
 }
 

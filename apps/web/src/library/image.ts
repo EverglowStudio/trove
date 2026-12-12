@@ -1,3 +1,4 @@
+import { UniffiError, releaseReference } from "@trove/media-ui/bindings";
 import type {
   Api, ImageViewport, LibraryImageCloseReport, LibraryImageView, TroveLibraryImage, TroveLibraryImageOutput,
   TroveMediaSession,
@@ -73,8 +74,7 @@ export class WebLibraryImage {
 
   private async consume(updates: ReturnType<TroveLibraryImage["states"]>): Promise<void> {
     try {
-      for await (const _view of updates) {
-        const view = this.selection.snapshot();
+      for await (const view of updates) {
         this.view = view;
         if (["Closing", "Closed", "Failed"].includes(view.phase)) void this.close();
         else this.reconcile();
@@ -96,7 +96,7 @@ export class WebLibraryImage {
     } catch (error) { this.streamError(error); }
   }
   private streamError(error: unknown): void {
-    if (this.cancelling && error instanceof this.api.UniffiError && error.errorName === "UniffiCancelled") return;
+    if (this.cancelling && error instanceof UniffiError && error.errorName === "UniffiCancelled") return;
     this.failed(error);
   }
   private startOriginalDrain(): void {
@@ -120,25 +120,21 @@ export class WebLibraryImage {
   }
 
   prepare(): Promise<void> { return this.request(() => this.selection.preparePreview()); }
-  detail(): Promise<void> {
-    if (this.retiring) return Promise.resolve();
-    const epoch = this.selection.snapshot().viewEpoch;
-    return this.request(() => this.selection.detail(epoch));
-  }
-  private request(operation: () => Promise<TroveLibraryImageOutput>): Promise<void> {
+  detail(): Promise<void> { return this.request(epoch => this.selection.detail(epoch)); }
+  private request(operation: (epoch: bigint) => Promise<TroveLibraryImageOutput>): Promise<void> {
     if (this.retiring) return Promise.resolve();
     this.issue = null;
     const epoch = this.selection.snapshot().viewEpoch;
     const work = (async () => {
       let output: TroveLibraryImageOutput | null = null;
       try {
-        output = await operation();
+        output = await operation(epoch);
         let admissible = !this.retiring;
         if (admissible) {
           try { output.ensureCurrent(this.selection.snapshot().viewEpoch); }
           catch (error) {
             if (!(error instanceof this.api.LibraryError)) throw error;
-            if (["Cancelled", "Closed"].includes(error.variant ?? "")) admissible = false;
+            if (["Cancelled", "Closed"].includes(error.variant)) admissible = false;
             else if (error.variant !== "NotReady") throw error;
           }
         }
@@ -146,7 +142,7 @@ export class WebLibraryImage {
           const unused = output;
           output = null;
           try { await unused.close(); } catch (error) { this.failed(error); }
-          finally { try { unused.dispose(); } catch (error) { this.failed(error); } }
+          finally { try { releaseReference(unused); } catch (error) { this.failed(error); } }
           return;
         }
         const layer = new LibraryImageLayer(this.api, output, {
@@ -163,7 +159,7 @@ export class WebLibraryImage {
           changed: () => this.update(),
           retire: value => this.retire(value),
           invalidated: (value, error) => {
-            if (error instanceof this.api.LibraryError && ["Cancelled", "Closed"].includes(error.variant ?? "")) this.retire(value);
+            if (error instanceof this.api.LibraryError && ["Cancelled", "Closed"].includes(error.variant)) this.retire(value);
             else this.failed(error);
           },
           failed: error => this.failed(error),
@@ -177,11 +173,11 @@ export class WebLibraryImage {
         if (output) {
           this.failed(error);
           try { await output.close(); } catch (cleanup) { this.failed(cleanup); }
-          finally { try { output.dispose(); } catch (cleanup) { this.failed(cleanup); } }
+          finally { try { releaseReference(output); } catch (cleanup) { this.failed(cleanup); } }
         }
         // Presentation only: an old cancelled request must not replace a new view's error.
         if (!this.retiring && this.selection.snapshot().viewEpoch === epoch
-          && !(error instanceof this.api.LibraryError && ["Cancelled", "Closed"].includes(error.variant ?? ""))) this.issue = error;
+          && !(error instanceof this.api.LibraryError && ["Cancelled", "Closed"].includes(error.variant))) this.issue = error;
       } finally { this.update(); }
     })();
     this.pending.add(work);
@@ -238,7 +234,7 @@ export class WebLibraryImage {
       if (result.status === "rejected") this.recordPlatform(result.reason);
     }
     await Promise.all(this.pumps);
-    for (const dispose of [() => this.original.dispose(), () => this.selection.dispose()]) {
+    for (const dispose of [() => releaseReference(this.original), () => releaseReference(this.selection)]) {
       try { dispose(); } catch (error) { this.recordPlatform(error); }
     }
     this.disposed = true;

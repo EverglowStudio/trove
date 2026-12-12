@@ -1,6 +1,5 @@
+import { releaseReference } from "@trove/media-ui/bindings";
 import type { LibraryEntry, TroveLibrary, TroveLibraryMedia } from "@trove/media-ui/bindings";
-
-export const entryKey = (entry: Pick<LibraryEntry, "itemId" | "entryId">): string => JSON.stringify([entry.itemId, entry.entryId]);
 
 export interface LibrarySelection {
   library: TroveLibrary;
@@ -51,7 +50,7 @@ export class LibrarySelections {
       media = null;
     } finally {
       if (media) {
-        try { await media.close(); } finally { media.dispose(); }
+        try { await media.close(); } finally { releaseReference(media); }
       }
     }
   }

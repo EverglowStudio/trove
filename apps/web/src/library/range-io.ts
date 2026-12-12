@@ -1,3 +1,4 @@
+import { releaseReference } from "@trove/media-ui/bindings";
 import type {
   Api, LibraryRangeIo, LibraryRangeIoError, LibraryRangeRequest, LibraryRangeResponse, MediaReadCancellation,
 } from "@trove/media-ui/bindings";
@@ -20,9 +21,13 @@ export function createLibraryRangeIo(api: Api): { io: LibraryRangeIo; counters: 
   const pending = new Set<Promise<LibraryRangeResponse>>();
   let closing: Promise<void> | null = null;
   let firstCleanup: LibraryRangeIoError | null = null;
-  const failure = (variant: "Aborted" | "Io" | "ByteLimit") => new api.LibraryRangeIoError(
-    { Aborted: "library byte request aborted", Io: "library byte I/O failed", ByteLimit: "library byte limit exceeded" }[variant], variant,
-  );
+  function failure(variant: LibraryRangeIoError["variant"]): LibraryRangeIoError {
+    switch (variant) {
+      case "Aborted": return new api.LibraryRangeIoError("library byte request aborted", variant, variant);
+      case "Io": return new api.LibraryRangeIoError("library byte I/O failed", variant, variant);
+      case "ByteLimit": return new api.LibraryRangeIoError("library byte limit exceeded", variant, variant);
+    }
+  }
   const wasAborted = (error: unknown, signal: AbortSignal): boolean => signal.aborted
     && (error === signal.reason || (error instanceof DOMException && error.name === "AbortError"));
   const classify = (error: unknown, signal: AbortSignal): LibraryRangeIoError =>
@@ -110,7 +115,7 @@ export function createLibraryRangeIo(api: Api): { io: LibraryRangeIo; counters: 
       stopObserver.abort();
       await observer;
       counters.cancellationObservers--;
-      try { cancellation.dispose(); } catch { recordCleanup(); }
+      try { releaseReference(cancellation); } catch { recordCleanup(); }
       controllers.delete(network);
       counters.activeReads--;
     }
@@ -121,7 +126,7 @@ export function createLibraryRangeIo(api: Api): { io: LibraryRangeIo; counters: 
   const io: LibraryRangeIo = {
     readRange(request, cancellation) {
       if (counters.closed) {
-        try { cancellation.dispose(); } catch { firstCleanup ??= failure("Io"); }
+        try { releaseReference(cancellation); } catch { firstCleanup ??= failure("Io"); }
         return Promise.reject(failure("Aborted"));
       }
       const operation = read(request, cancellation);

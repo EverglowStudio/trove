@@ -1,6 +1,6 @@
 import { expect, test } from "playwright/test";
 import { isImageExtension, isImageFileName } from "../src/images/selection.ts";
-import { isLibraryThumbnailImage } from "../src/library/thumbnails.ts";
+import { isLibraryThumbnailImage } from "../src/library/entry.ts";
 
 type Candidate = Parameters<typeof isLibraryThumbnailImage>[0];
 const entry = (displayName: string, mediaType = "application/octet-stream"): Candidate => ({

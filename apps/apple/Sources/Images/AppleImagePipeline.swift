@@ -49,20 +49,18 @@ final class AppleImagePipeline {
             guard let header = state.header else { throw MediaError.Integrity }
             inputLease = try image.reserveInput()
             var data = Data(capacity: Int(state.source.size))
+            var chunk = Data(capacity: Int(min(1024 * 1024, state.source.size)))
             var offset: UInt64 = 0
             while offset < state.source.size {
                 if isClosed { throw MediaError.Cancelled }
                 let length = UInt32(min(1024 * 1024, state.source.size - offset))
-                // Scoped references release each Rust buffer and FFI copy before
-                // the next read; reserveInput accounts for transient copies.
                 let task = try media.readAt(generation: state.sourceGeneration, offset: offset,
                     length: length, priority: .visible)
                 let buffer = try await task.wait()
-                try autoreleasepool {
-                    let copy = try buffer.copyBytes()
-                    guard copy.count == Int(length) else { throw MediaError.Integrity }
-                    data.append(copy)
-                }
+                // Reuse the charged scratch allocation, shortening only the final read.
+                chunk.count = Int(length)
+                try buffer.copyInto(destination: &chunk)
+                data.append(chunk)
                 maximumRead = max(maximumRead, Int(length))
                 offset += UInt64(length)
             }

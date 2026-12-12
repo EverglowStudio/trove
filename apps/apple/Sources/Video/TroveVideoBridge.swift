@@ -170,13 +170,12 @@ private final class TroveVideoRead: VideoRead {
         } onCancel: { handle.cancel() }
         guard !cancelled else { throw MediaError.Cancelled }
         let length = Int(buffer.length())
-        // Reserve before copyBytes: generated RustBuffer, [UInt8], Data and the
-        // final immutable allocation can overlap. The original read buffer
-        // remains separately charged by Rust. This is conservative, not RSS.
+        // Keep the existing admission limit for host copies. VideoBytes takes
+        // ownership of immutable storage independent of the mutable Data.
         let lease = try session.reserveResource(generation: buffer.generation(), kind: .compressed,
             bytes: UInt64(length) * 4, priority: .visible)
-        let data = try buffer.copyBytes()
-        guard data.count == length else { throw MediaError.Integrity }
+        var data = Data(count: length)
+        try buffer.copyInto(destination: &data)
         let pointer = UnsafeMutableRawPointer.allocate(byteCount: length, alignment: 16)
         data.withUnsafeBytes { bytes in
             if let address = bytes.baseAddress { pointer.copyMemory(from: address, byteCount: length) }

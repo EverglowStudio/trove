@@ -24,9 +24,9 @@ final class LibraryThumbnailPresentation: ObservableObject {
     private var visibleIDs: Set<String> = []
     private var measuredRevision: UInt64?
 
-    init(library: TroveLibrary) {
+    init(library: TroveLibrary, initial: LibraryThumbnailsView) {
         self.library = library
-        state = library.snapshot().thumbnails
+        state = initial
     }
 
     static func isImage(_ entry: LibraryEntry) -> Bool {
@@ -46,7 +46,7 @@ final class LibraryThumbnailPresentation: ObservableObject {
             orderedIDs: candidates.map(\.rowIdentity), frames: frames)
         visibleIDs = Set(ids)
         measuredRevision = pageRevision
-        update()
+        update(view)
     }
 
     func withdraw() {
@@ -59,12 +59,12 @@ final class LibraryThumbnailPresentation: ObservableObject {
             do { _ = try library.setVisibleThumbnails(expectedPageRevision: view.revision, entries: []) }
             catch { reportOperation(error) }
         }
-        update()
+        update(library.snapshot())
     }
 
     /// Called by the existing Library stream, never by a second Library observer.
-    func update() {
-        var view = library.snapshot()
+    func update(_ snapshot: LibraryView) {
+        var view = snapshot
         // Reconcile measured geometry on real stream events, including completion
         // of a prior window drain. SwiftUI may coalesce those events in one frame.
         // This is not a pending request: a different page needs new measurements.

@@ -16,8 +16,10 @@ test.describe.configure({ mode: "serial" });
 test.use({ trace: "off", screenshot: "off", video: "off", deviceScaleFactor: 2, viewport: { width: 1800, height: 1500 } });
 test.afterEach(async ({ page }) => {
   await page.evaluate(async () => {
-    window.__libraryContractThumbnailGuard?.dispose(); window.__libraryContractThumbnailGuard = null;
-    window.__libraryContractThumbnailMedia?.dispose(); window.__libraryContractThumbnailMedia = null;
+    if (window.__libraryContractThumbnailGuard) window.__troveMedia.releaseReference(window.__libraryContractThumbnailGuard);
+    window.__libraryContractThumbnailGuard = null;
+    if (window.__libraryContractThumbnailMedia) window.__troveMedia.releaseReference(window.__libraryContractThumbnailMedia);
+    window.__libraryContractThumbnailMedia = null;
     await window.__troveLibrary?.close();
   });
 });
@@ -51,9 +53,9 @@ test("four visible Library thumbnails keep real pixels through self-publication 
   const scrolled = await readyThumbnails(page, 1);
   expect(scrolled.snapshot.rows.some(row => row.source.itemId === first.id)).toBe(false);
   expect(await page.evaluate(() => window.__libraryContractThumbnailCanvas!.isConnected)).toBe(false);
-  const oldGuard = await page.evaluate(() => {
+  const oldGuard = await page.evaluate(async () => {
     try { window.__libraryContractThumbnailGuard!.ensureCurrent(window.__troveLibrary.library()!.snapshot().thumbnails.visibleEpoch); return null; }
-    catch (error) { return error && typeof error === "object" && "variant" in error ? error.variant : "Unexpected"; }
+    catch (error) { return error instanceof (await window.__troveMedia.ready).LibraryError ? error.variant : "Unexpected"; }
   });
   expect(oldGuard).toBe("Cancelled");
   const fifth = input.images.find(image => image.itemId === scrolled.snapshot.rows[0]!.source.itemId)!;
@@ -131,9 +133,9 @@ test("thumbnail full-file watch guard retains VersionChanged without automatic r
   try {
     await changeRoiSource(input.roi, true);
     await expect.poll(() => page.evaluate(id => window.__troveLibrary.library()!.snapshot().thumbnails.rows.find(row => row.source.itemId === id)?.error?.variant, input.roi.giant.itemId), { timeout: 240_000 }).toBe("VersionChanged");
-    const observed = await page.evaluate(() => {
+    const observed = await page.evaluate(async () => {
       try { window.__libraryContractThumbnailGuard!.ensureCurrent(window.__troveLibrary.library()!.snapshot().thumbnails.visibleEpoch); return null; }
-      catch (error) { return error && typeof error === "object" && "variant" in error ? error.variant : "Unexpected"; }
+      catch (error) { return error instanceof (await window.__troveMedia.ready).LibraryError ? error.variant : "Unexpected"; }
     });
     expect(observed).toBe("VersionChanged");
     await expect(page.getByTestId(`library-item-${input.roi.giant.itemId}`).locator(".library-thumbnail-layer")).toHaveCount(0);

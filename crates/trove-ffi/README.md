@@ -88,7 +88,7 @@ handwriting declarations; the Unix-only `open_file` is absent from WASM.
 - `renew_source().await -> Result<(), MediaError>`
 - `close().await -> Result<MediaCloseResult, MediaError>`
 - `TroveMediaReadTask.cancel()`; one-shot `wait().await -> Result<Arc<TroveMediaBuffer>, MediaError>`
-- `TroveMediaBuffer.generation() -> u64`, `length() -> u32`, `copy_bytes() -> Result<Vec<u8>, MediaError>`
+- `TroveMediaBuffer.generation() -> u64`, `length() -> u32`, `copy_into(destination: &mut [u8]) -> Result<(), MediaError>`
 - `TroveMediaLease.generation() -> Result<u64, MediaError>`, `reserved_bytes() -> Result<u64, MediaError>`,
   `cancellation() -> Result<Arc<MediaReadCancellation>, MediaError>`, `ensure_current()`, `finish()`
 - `MediaReadCancellation.is_cancelled() -> bool`, `cancelled().await -> ()`
@@ -147,28 +147,34 @@ session close from inside a read. `close` is idempotent,
 preserves cleanup errors and releases source-owned handles after the last read.
 There is no extra callback `dispose` method. The generated callback registration
 is retained by Rust and released when the session's callback reference is dropped.
-Dispose each received cancellation **opaque object** in `finally` after its
+Call `releaseReference` on each cancellation object in `finally` after its
 read/renewal and cancellation observer have finished; this releases a token handle,
 not the underlying operation's reservation. Swift uses ordinary ARC.
 
 Throw/reject a generated **declared `MediaError`** from callbacks, not a string,
 arbitrary JS Error or DOMException. The fixed generator represents declared errors
 as `UniffiError` with `errorName`, `variant`, `data` and message; use its generated
-error class to construct a variant: `new MediaError("read failed", "Io", null)`.
+error class to construct a variant: `new MediaError("read failed", "Io", "Io")`.
 The generated declarations are authoritative for constructor syntax.
 Catch platform exceptions at the source boundary and map
 to `Io`, `SourceChanged`, `Cancelled` or `Unsupported` as appropriate, after drain.
 
 ## Resource lifetime and close
 
-`copy_bytes` allocates a host-visible copy; it is not zero-copy. The real Rust
-ReadBuffer stays charged until its wrapper is destroyed. Before copying, reserve
+`copy_into` synchronously fills an exact-sized writable view. Invalid lengths
+return `InvalidInput` without touching the destination. The Rust lease validates
+the generation before any write. Swift passes exclusive `inout Data`. Web passes
+an unshared `Uint8Array` view, including its offset and length. WASM copies the
+view across the boundary. Do not alias the view or mutate it during the call.
+This API targets Apple and browser WASM. Electron and OHOS cannot write back
+mutable byte arguments. The Rust ReadBuffer stays charged until its wrapper is
+destroyed. Before copying, reserve
 a separate compressed lease for the host allocation. Reserve enough for every
 simultaneously live copy (for example chunks plus a constructed Blob); include
 temporary FFI copy peaks in the host's bounded strategy. Release copied bytes,
 object URLs, native surfaces and callback references before destroying the leases
 that account for them. Keep the read-buffer handle through its copied-byte use.
-JS `dispose()` on generated opaque objects is explicit and idempotent; Swift
+JS uses the browser platform’s `releaseReference(object)` for opaque objects. Swift
 releases the final strong reference. Garbage collection timing is not a budget
 release guarantee. Budget figures describe admitted allocations, not process RSS.
 
@@ -180,6 +186,9 @@ the worker still retains its full reservation. `close().await` waits for that dr
 There is no cancellation-driven early refund. Each read waiter is consumable once;
 another `wait` returns `InvalidInput`.
 
+The shared `uniffi.toml` shields cleanup calls from caller cancellation. Rust
+retains the result and owns repeated close. The binding keeps references alive
+so the backend can acknowledge Close and observers can read terminal snapshots.
 State streams are independent coalescing snapshots and do not retain the session.
 Exactly one backend can attach. It must retain the session, execute full desired
 requests and echo **both sequence and generation** with actual platform events.
@@ -293,10 +302,6 @@ detail. Existing resource-held timeouts remain unchanged. The Library contracts
 exercise both close observer orders, pruning, terminal aggregation, selection
 ownership and thumbnail reaping without importing one report twice.
 
-These close-report source changes have only installed-rustfmt and source/hash guards at
-worker handoff. Native/WASM compilation, generated Apple/Web bindings, contract
-execution and platform playback/cleanup remain central validation tasks. Image
-and archive public scalar close APIs remain unchanged; their shared MediaSession
-still retains the complete media report. Source callback close and the Read ABI
-are unchanged. Scalar Library close methods are explicitly first-classification
-projections; see [Library close ownership](src/library/README.md).
+Image and archive public scalar close APIs preserve their shared MediaSession's
+complete report. Scalar Library close methods project the first error classification;
+see [Library close ownership](src/library/README.md).

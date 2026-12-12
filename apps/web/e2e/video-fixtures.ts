@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { Page } from "playwright/test";
 import { boot, closed, expect, sample, test as base } from "./fixtures.ts";
 import type { VideoChannelInput } from "../src/video/channel.ts";
-import type { MediaCloseResult, TroveMediaLease, TroveMediaSession } from "@trove/media-ui/bindings";
+import type { MediaCloseResult, MediaError, TroveMediaLease, TroveMediaSession } from "@trove/media-ui/bindings";
 
 const corpus = process.env.TROVE_MEDIA_CORPUS!;
 const manifest = JSON.parse(readFileSync(join(corpus, "manifest.json"), "utf8")) as {
@@ -176,10 +176,10 @@ declare global {
 /** Capture real failure carriers before FFI serialization loses the JS stack. */
 export async function observeVideoFailures(page: Page) {
   await page.evaluate(async () => {
-    const api = (await window.__troveMedia.ready).trove_ffi;
+    const api = await window.__troveMedia.ready;
     const evidence: Window["__videoContractFailures"] = window.__videoContractFailures = { reports: [], native: [], dropped: 0 };
-    const describe = (error: InstanceType<typeof api.MediaError> | null): ErrorEvidence | null => error
-      ? { variant: error.variant ?? null, name: error.name, message: error.message.slice(0, 512), stack: error.stack?.slice(0, 4096) ?? null } : null;
+    const describe = (error: MediaError | null): ErrorEvidence | null => error
+      ? { variant: error.variant, name: error.name, message: error.message.slice(0, 512), stack: error.stack?.slice(0, 4096) ?? null } : null;
     const reportBackend = api.TroveMediaSession.prototype.reportBackend;
     api.TroveMediaSession.prototype.reportBackend = function(this: TroveMediaSession, report) {
       const event = report.event;

@@ -1,5 +1,5 @@
 import type { Page } from "playwright/test";
-import type { BackendReport, TroveMediaLease, TroveMediaSession } from "@trove/media-ui/bindings";
+import type { BackendReport, TroveMediaLease } from "@trove/media-ui/bindings";
 
 interface RenewalBodyError {
   operation: "read" | "cancel";
@@ -119,11 +119,12 @@ export async function observeRenewBody(page: Page) {
 
 /** Observe the owning generated session; preserve actual arguments and errors. */
 export async function observeRenewalSession(page: Page) {
-  await page.evaluate(() => {
+  await page.evaluate(async () => {
+    const api = await window.__troveMedia.ready;
     const session = window.__troveMedia.session()!;
     const evidence = window.__videoContractRenewSession = { events: [] as RenewalSessionEvent[], dropped: 0 };
-    const errorName = (error: unknown): string => error && typeof error === "object" && "variant" in error
-      ? String(error.variant) : error instanceof Error ? error.name : typeof error;
+    const errorName = (error: unknown): string => error instanceof api.MediaError
+      ? error.variant : error instanceof Error ? error.name : typeof error;
     const record = (stage: RenewalSessionEvent["stage"], report: BackendReport | null = null, thrown: string | null = null) => {
       if (evidence.events.length >= 64) { evidence.dropped++; return; }
       const state = session.snapshot();
@@ -175,7 +176,7 @@ export async function observeByteAllocations(page: Page) {
  */
 export async function observeRemoveWindow(page: Page) {
   await page.evaluate(async () => {
-    const api = (await window.__troveMedia.ready).trove_ffi;
+    const { VideoAllocation } = window.__troveMedia;
     const evidence: RemoveEvidence = window.__videoContractRemove = { armed: false, mode: "seek", triggered: false,
       generation: "", commandGeneration: "", retained: 0, updatingAtRequest: false, cancellationWhileRemoving: false,
       leaseLostWhileRemoving: false, abortsDuringRemove: 0, trustedUpdateend: false, trustedSourceclose: false,
@@ -220,30 +221,21 @@ export async function observeRemoveWindow(page: Page) {
     };
     const leases = new WeakMap<TroveMediaLease, RemoveLease>();
     let nextLease = 0;
-    const reserveResource = api.TroveMediaSession.prototype.reserveResource;
-    api.TroveMediaSession.prototype.reserveResource = function(this: TroveMediaSession, generation, kind, bytes, priority) {
-      const instance = reserveResource.call(this, generation, kind, bytes, priority);
-      // The public Namespace exposes the session factory, not a lease class.
-      // Observe the actual returned instance and keep its identity and disposal.
-      const dispose = instance.dispose;
-      instance.dispose = function(this: TroveMediaLease) {
-        if (!removing) return dispose.call(this);
-        let lease = leases.get(this);
-        if (!lease) {
-          lease = { id: ++nextLease, bytes: null, generation: null, inspectionError: null };
-          try { lease.bytes = this.reservedBytes().toString(); lease.generation = this.generation().toString(); }
-          catch (error) { lease.inspectionError = error instanceof Error ? error.name : typeof error; }
-          leases.set(this, lease);
-        }
-        // Follow old-generation leases through real disposal, including after the
-        // completion listener. Replacement-parser copies cannot flood this window.
-        if (lease.generation !== null && BigInt(lease.generation) > BigInt(evidence.generation)) return dispose.call(this);
-        sampleLease("dispose-before", null, lease);
-        let returned = false;
-        try { const result = dispose.call(this); returned = true; return result; }
-        finally { sampleLease(returned ? "dispose-return" : "dispose-throw", null, lease); }
-      };
-      return instance;
+    const dispose = VideoAllocation.prototype.dispose;
+    VideoAllocation.prototype.dispose = function() {
+      if (!removing) return dispose.call(this);
+      let lease = leases.get(this.lease);
+      if (!lease) {
+        lease = { id: ++nextLease, bytes: null, generation: null, inspectionError: null };
+        try { lease.bytes = this.lease.reservedBytes().toString(); lease.generation = this.lease.generation().toString(); }
+        catch (error) { lease.inspectionError = error instanceof Error ? error.name : typeof error; }
+        leases.set(this.lease, lease);
+      }
+      if (lease.generation !== null && BigInt(lease.generation) > BigInt(evidence.generation)) return dispose.call(this);
+      sampleLease("dispose-before", null, lease);
+      let returned = false;
+      try { dispose.call(this); returned = true; }
+      finally { sampleLease(returned ? "dispose-return" : "dispose-throw", null, lease); }
     };
     const remove = SourceBuffer.prototype.remove;
     SourceBuffer.prototype.remove = function(start, end) {

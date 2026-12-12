@@ -1,12 +1,7 @@
+import { releaseReference } from "@trove/media-ui/bindings";
 import type { Api, LibraryEntry, LibraryThumbnailsCloseReport, LibraryView, TroveLibrary } from "@trove/media-ui/bindings";
 import { LibraryThumbnailLayer } from "./thumbnail-layer.ts";
-import { isImageFileName } from "../images/selection.ts";
-import { entryKey } from "./selection.ts";
-
-export function isLibraryThumbnailImage(entry: Pick<LibraryEntry, "kind" | "file" | "displayName">): boolean {
-  return entry.kind === "File" && entry.file !== null
-    && (entry.file.mediaType.startsWith("image/") || isImageFileName(entry.displayName));
-}
+import { entryKey, isLibraryThumbnailImage } from "./entry.ts";
 
 /** Physical DOM membership and renderer drain. All work/epochs/capacity stay in Rust. */
 export class WebLibraryThumbnails {
@@ -34,8 +29,9 @@ export class WebLibraryThumbnails {
   private lastClosed: ReturnType<LibraryThumbnailLayer["inspect"]>[] = [];
   private counts = { submissions: 0, opened: 0, retired: 0, peakRenderers: 0, yielded: 0 };
 
-  constructor(private readonly api: Api, private readonly library: TroveLibrary, private readonly changed: () => void) {
-    this.view = library.snapshot();
+  constructor(private readonly api: Api, private readonly library: TroveLibrary, view: LibraryView,
+    private readonly changed: () => void) {
+    this.view = view;
     window.addEventListener("resize", this.onResize);
     window.addEventListener("scroll", this.measureSoon, true);
     document.addEventListener("visibilitychange", this.onVisibility);
@@ -107,13 +103,13 @@ export class WebLibraryThumbnails {
         this.counts.submissions++;
       } catch (error) { this.issue = this.describe(error); }
     }
-    this.receive(false);
+    this.receive(this.library.snapshot(), false);
   }
   retry(): void { this.lastIntent = null; this.measureSoon(); }
 
   /** Called directly by the existing Library pump, never awaited by foreground work. */
-  receive(measure = true): void {
-    this.view = this.library.snapshot();
+  receive(view: LibraryView, measure = true): void {
+    this.view = view;
     if (this.view.closing || this.view.closed) { void this.close(); return; }
     if (this.stopped || this.navigating) return;
     const window = this.view.thumbnails;
@@ -154,7 +150,7 @@ export class WebLibraryThumbnails {
             changed: this.changed,
             failed: error => this.platformError(error),
             retire: (value, error) => {
-              if (error && !(error instanceof this.api.LibraryError && ["Cancelled", "Closed"].includes(error.variant ?? ""))) {
+              if (error && !(error instanceof this.api.LibraryError && ["Cancelled", "Closed"].includes(error.variant))) {
                 this.issue ??= this.describe(error);
               }
               this.retire(value);
@@ -171,7 +167,7 @@ export class WebLibraryThumbnails {
             const unused = output;
             const work = (async () => {
               try { await unused.close(); } catch (cleanup) { this.platformError(cleanup); }
-              finally { try { unused.dispose(); } catch (cleanup) { this.platformError(cleanup); } }
+              finally { try { releaseReference(unused); } catch (cleanup) { this.platformError(cleanup); } }
             })();
             this.unused.add(work);
             void work.then(() => { this.unused.delete(work); this.changed(); });
@@ -188,14 +184,14 @@ export class WebLibraryThumbnails {
     if (this.draining.has(layer)) return;
     const key = [...this.layers].find(([, value]) => value === layer)?.[0];
     if (this.library.snapshot().thumbnails.rows.some(row => entryKey(row.source) === key && row.phase === "Yielded")) this.counts.yielded++;
-    const work = layer.close().catch(error => [error] as unknown[]).then(errors => {
+    const work = layer.close().catch((error: unknown) => [error]).then(errors => {
       for (const error of errors) this.platformError(error);
       for (const [key, value] of this.layers) if (value === layer) this.layers.delete(key);
       try { this.lastClosed = [...this.lastClosed.slice(-4), layer.inspect()]; }
       catch (error) { this.platformError(error); }
       this.counts.retired++;
       this.draining.delete(layer);
-      if (!this.stopped) this.receive();
+      if (!this.stopped) this.receive(this.library.snapshot());
       this.changed();
     });
     this.draining.set(layer, work);
@@ -239,8 +235,8 @@ export class WebLibraryThumbnails {
     return this.closing;
   }
   private describe(error: unknown): string {
-    if (error instanceof this.api.LibraryError) return `Library.${error.variant ?? "Unknown"}`;
-    if (error instanceof this.api.MediaError) return `Media.${error.variant ?? "Unknown"}`;
+    if (error instanceof this.api.LibraryError) return `Library.${error.variant}`;
+    if (error instanceof this.api.MediaError) return `Media.${error.variant}`;
     return "Platform";
   }
   private platformError(error: unknown): void {

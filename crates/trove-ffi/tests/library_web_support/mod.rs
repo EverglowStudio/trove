@@ -198,10 +198,10 @@ pub async fn read(
         length,
         WorkPriority::Visible,
     )?;
-    tokio::time::timeout(WAIT, task.wait())
-        .await
-        .unwrap()?
-        .copy_bytes()
+    let buffer = tokio::time::timeout(WAIT, task.wait()).await.unwrap()?;
+    let mut bytes = vec![0; length as usize];
+    buffer.copy_into(&mut bytes)?;
+    Ok(bytes)
 }
 
 pub fn drained(report: &LibraryCloseReport) {

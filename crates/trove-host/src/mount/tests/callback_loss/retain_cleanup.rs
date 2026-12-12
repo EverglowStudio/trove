@@ -393,7 +393,7 @@ async fn inject(
             "original callback did not report actual cleanup failure",
         ));
     };
-    let wire::MountError::Failure { code, message } = native_error;
+    let wire::MountError::Failure { code, message, .. } = native_error;
     require(
         complete.request.begin == captured.begin
             && *code == wire::FailureCode::Unavailable
@@ -551,7 +551,7 @@ fn projected_detach(first: &weft_file_host::Error, detached: &wire::MountError) 
         weft_file_host::Error::Native(error) => error == detached,
         weft_file_host::Error::Publisher(error) if reply_lost_primary(error) => matches!(
             detached,
-            wire::MountError::Failure { code: wire::FailureCode::ReplyLost, message }
+            wire::MountError::Failure { code: wire::FailureCode::ReplyLost, message, .. }
                 if message == "mount operation failed"
         ),
         weft_file_host::Error::Cleanup { cause, .. } => projected_detach(cause, detached),

@@ -151,7 +151,7 @@ not select another backend. Existing shared media runtime/shared media bindings/
   destroys decoder/bitmaps/surfaces, releases their handles, then awaits
   `image.close()`. **Never await media.close first while holding image resources.**
   Let image/media state streams drain to Closed, stop/dispose stream consumers,
-  call browser `pipeline.dispose()`, then `media.dispose()` and discard the
+  call browser `pipeline.dispose()`, then `releaseReference(media)` and discard the
   source wrapper. Swift releases image/media references after its close returns.
   A close failure is retained and must remain visible; cleanup still releases
   platform resources. Fast switching must await the previous close before

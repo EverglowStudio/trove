@@ -1,15 +1,17 @@
-import { ready } from "@trove/media-ui/bindings";
-import type { Api, MediaCloseResult, MediaCommand, MediaState, TroveLibrary, TroveLibraryMedia, TroveMediaSession } from "@trove/media-ui/bindings";
+import { mediaError } from "./errors.ts";
+import { ready, UniffiError, releaseReference } from "@trove/media-ui/bindings";
+import type {
+  Api, ComicDirection, ComicFormat, ComicMode, ComicTurn, ImageState, ImageViewport, MediaCloseResult,
+  MediaCommand, MediaState, TroveLibrary, TroveLibraryMedia, TroveMediaSession,
+} from "@trove/media-ui/bindings";
 import { LibrarySelections, type LibrarySelection } from "./library/selection.ts";
 import { createSource } from "./source.ts";
 import type { SourcePresentation, SourceInput } from "./source.ts";
 import { HtmlSurface } from "./surface.ts";
-import type { ImageState, ImageViewport } from "./images/bindings.ts";
 import { isImageExtension } from "./images/selection.ts";
 import { BrowserImageView } from "./reader/image-view.ts";
 import { BrowserComicReader } from "./reader/comic-reader.ts";
 import type { ComicViewState } from "./reader/comic-reader.ts";
-import type { ComicFormat, ComicMode, ComicDirection, ComicTurn } from "./reader/bindings.ts";
 import { CloseErrors } from "./close-result.ts";
 import type { BackendCloseResult } from "./close-result.ts";
 
@@ -66,7 +68,7 @@ export class WebMediaHost {
   private lastClose: SourceCloseResult | null = null;
   private stopped = false;
   private boot = ready.then(value => {
-    this.api = value.trove_ffi;
+    this.api = value;
     this.publish({ runtime: "ready" });
   }, () => this.publish({ runtime: "unavailable", issue: "The media runtime could not start. Reload this page after the application has been prepared." }));
 
@@ -119,12 +121,12 @@ export class WebMediaHost {
     }, media => {
       const info = media.info();
       const size = Number(info.file.size);
-      if (!Number.isSafeInteger(size) || size <= 0) throw new this.api!.MediaError("Media size exceeds browser indexing limits", "Unsupported");
+      if (!Number.isSafeInteger(size) || size <= 0) throw mediaError("Media size exceeds browser indexing limits", "Unsupported");
       const session = media.media();
       try {
         this.attach(session, { file: null, name: info.displayName, size, mediaType: info.file.mediaType },
           info.itemId, selection.mount, { selection, media }, false);
-      } catch (error) { session.dispose(); throw error; }
+      } catch (error) { releaseReference(session); throw error; }
     }));
   }
 
@@ -190,7 +192,7 @@ export class WebMediaHost {
       }
     } catch (error) {
       if (attachment.retiring && error instanceof this.api!.MediaError
-        && ["Cancelled", "Stale", "Closed"].includes(error.variant ?? "")) return;
+        && ["Cancelled", "Stale", "Closed"].includes(error.variant)) return;
       attachment.streamErrors.add(error);
       if (this.active === attachment) this.publish({ issue: this.describe(error) });
     }
@@ -220,7 +222,7 @@ export class WebMediaHost {
   private async streamFailed(attachment: Attachment, error: unknown, backend: boolean): Promise<void> {
     // Cancelling an in-flight next() rejects with the runtime's typed signal.
     // Suppress it only after this attachment explicitly cancels its streams.
-    if (attachment.cancellingStreams && this.api && error instanceof this.api.UniffiError
+    if (attachment.cancellingStreams && this.api && error instanceof UniffiError
       && error.errorName === "UniffiCancelled") return;
     if (backend) attachment.backendStreamError = error;
     else attachment.streamErrors.add(error);
@@ -231,7 +233,7 @@ export class WebMediaHost {
       try {
         if (attachment.session.snapshot().closeResult === null) {
           const request = attachment.session.command({ tag: "Close" });
-          const workerError = new this.api!.MediaError("Browser backend stream failed", "Worker");
+          const workerError = mediaError("Browser backend stream failed", "Worker");
           const closed = await attachment.surface!.closeBackend(request, workerError);
           attachment.backendStreamReported = closed.result.firstError === workerError;
         }
@@ -337,7 +339,7 @@ export class WebMediaHost {
     if (complete) {
       attachment.source.file = null;
       attachment.source.videoSubtitles = [];
-      for (const dispose of [() => attachment.session.dispose(), () => attachment.library?.media.dispose()]) {
+      for (const dispose of [() => releaseReference(attachment.session), () => attachment.library && releaseReference(attachment.library.media)]) {
         try { dispose(); } catch (error) { host.add(error); complete = false; }
       }
       if (complete && this.active === attachment) {
@@ -348,9 +350,11 @@ export class WebMediaHost {
     return receipt(complete);
   }
 
-  shutdown(): Promise<void> {
+  async shutdown(): Promise<boolean> {
     this.stopped = true;
-    return this.close();
+    await this.close();
+    // Rejected terminal ACKs deliberately retain the session and its streams.
+    return this.active === null;
   }
 
   /** Close just this Library's renderer; an ordinary file may already be active. */
@@ -360,7 +364,7 @@ export class WebMediaHost {
   }
 
   private describe(error: unknown): string {
-    if (this.api && error instanceof this.api.LibraryError) return `Library operation failed: ${error.variant ?? error.errorName}.`;
+    if (this.api && error instanceof this.api.LibraryError) return `Library operation failed: ${error.variant}.`;
     const variant = this.api && (error instanceof this.api.MediaError || error instanceof this.api.ComicError) ? error.variant : null;
     const messages: Record<string, string> = {
       InvalidInput: "Use a nonempty file, or a same-server channel with an exact version and size (up to 8 MB).",

@@ -287,7 +287,7 @@ final class LibraryRemuxContracts: XCTestCase {
         XCTAssertFalse(presentation.library.snapshot().closed)
         held = nil
         try await original.close()
-        _ = await observer.result
+        try await observer.value
         closeObserver = nil
         XCTAssertEqual(media.snapshot().phase, .closed)
         XCTAssertEqual(media.snapshot().budget.resources, 0)

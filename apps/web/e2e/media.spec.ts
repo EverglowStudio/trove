@@ -35,7 +35,7 @@ test("video reports actual playback/seek events and rejects old generations and 
   await page.getByRole("button", { name: "Pause", exact: true }).click();
   await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Paused");
   const stale = await page.evaluate(async () => {
-    const api = (await window.__troveMedia.ready).trove_ffi;
+    const api = await window.__troveMedia.ready;
     const session = window.__troveMedia.session()!;
     const oldElement = document.querySelector("video")!;
     const old = session.command({ tag: "Seek", positionUs: 500_000n });
@@ -52,7 +52,7 @@ test("video reports actual playback/seek events and rejects old generations and 
   await expect.poll(() => page.evaluate(() => Number(window.__troveMedia.session()!.snapshot().observedPositionUs))).toBeGreaterThanOrEqual(1_250_000);
   await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Ready");
   const sequence = await page.evaluate(async () => {
-    const api = (await window.__troveMedia.ready).trove_ffi;
+    const api = await window.__troveMedia.ready;
     const session = window.__troveMedia.session()!;
     const old = session.command({ tag: "Pause" });
     session.command({ tag: "Pause" });
@@ -132,7 +132,7 @@ test("corrupt input exposes a Rust failure and a 320px viewport remains usable",
   await page.getByLabel("Choose media files").setInputFiles({ name: "broken.png", mimeType: "image/png", buffer: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]) });
   await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Failed");
   expect(await page.evaluate(async () => {
-    const api = (await window.__troveMedia.ready).trove_ffi;
+    const api = await window.__troveMedia.ready;
     const error = window.__troveMedia.inspect().image!.error;
     return { declared: error instanceof api.MediaError, variant: error?.variant };
   })).toEqual({ declared: true, variant: "Integrity" });

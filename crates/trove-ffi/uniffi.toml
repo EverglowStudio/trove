@@ -1,0 +1,15 @@
+[bindings.lifecycle]
+# Rust owns shutdown and retains typed reports. These handles must stay usable for
+# final snapshots, backend acknowledgements and independent cleanup observers.
+cleanup_methods = [
+    "TroveMediaSession.close",
+    "TroveImageSession.close",
+    "TroveComicSession.close",
+    "TroveLibrary.close",
+    "TroveLibrary.close_thumbnails",
+    "TroveCaptureSession.close",
+    "TroveLibraryMedia.close",
+    "TroveLibraryImage.owned_cancel_and_wait",
+    "TroveLibraryImageOutput.close",
+    "TroveLibraryThumbnail.close",
+]

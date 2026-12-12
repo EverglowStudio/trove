@@ -236,7 +236,7 @@ for (const fixture of [
     await page.getByLabel("Choose media files").setInputFiles(path);
     await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Unsupported");
     expect(await page.evaluate(async () => {
-      const api = (await window.__troveMedia.ready).trove_ffi;
+      const api = await window.__troveMedia.ready;
       const error = window.__troveMedia.inspect().comic!.error;
       return { declared: error instanceof api.ComicError, variant: error?.variant,
         capabilities: window.__troveMedia.session()!.snapshot().capabilities };

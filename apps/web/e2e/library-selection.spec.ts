@@ -1,108 +1,67 @@
 import { expect, test } from "playwright/test";
-import type { LibraryEntry, TroveLibrary, TroveLibraryMedia } from "@trove/media-ui/bindings";
-import { entryKey, LibrarySelections } from "../src/library/selection.ts";
+import { entryKey } from "../src/library/entry.ts";
+import { bootLibrary, closeLibrary, libraryOpened } from "./library-support/browser.ts";
+import { libraryInput } from "./library-support/input.ts";
 
-const row = (entryId: string | null): LibraryEntry => ({
-  itemId: "item", entryId, displayName: entryId ?? "root", kind: "File",
-  file: { hash: "a".repeat(64), size: 10n, mediaType: "image/png" },
-});
-const mount = { isConnected: true } as HTMLElement;
+test.use({ trace: "off", screenshot: "off", video: "off" });
 
-function signal() {
-  let release!: () => void;
-  const wait = new Promise<void>(resolve => { release = resolve; });
-  return { wait, release };
-}
-
-// Only the browser handoff is exercised. No media state or Ready result is synthesized.
-function source() {
-  const opened = signal();
-  const deliver = signal();
-  const view = { closing: false, closed: false };
-  const events: string[] = [];
-  const handle = {
-    async close() { events.push("closed"); },
-    dispose() { events.push("disposed"); },
-  } as TroveLibraryMedia;
-  const library = {
-    snapshot: () => view,
-    async openEntry(entry: LibraryEntry) {
-      events.push(entryKey(entry));
-      opened.release();
-      await deliver.wait;
-      return handle;
-    },
-  } as TroveLibrary;
-  return { library, view, handle, events, opened, deliver };
-}
-
-test("the selected alias reaches the opener and late results cannot replace a different Library", async () => {
-  const slot = new LibrarySelections();
-  const first = source(), next = source();
-  const aliases = [row("one"), row("two"), row(null)];
-  expect(new Set(aliases.map(entryKey)).size).toBe(3);
-  const selected = aliases[1]!;
-  const old = slot.select(first.library, selected, mount);
-  const attached: TroveLibraryMedia[] = [];
-  const opening = slot.open(old, null, async () => true, media => attached.push(media));
-  await first.opened.wait;
-  const current = slot.select(next.library, selected, mount);
-  slot.clear(first.library);
-  next.deliver.release();
-  await slot.open(current, null, async () => true, media => attached.push(media));
-  first.deliver.release();
-  await opening;
-  expect(slot.forLibrary(first.library)).toBeNull();
-  expect(slot.forLibrary(next.library)).toBe(current);
-  expect(first.events).toEqual([entryKey(selected), "closed", "disposed"]);
-  expect(next.events).toEqual([entryKey(selected)]);
-  expect(attached).toEqual([next.handle]);
+test("aliases and the root of one item have distinct selection keys", () => {
+  expect(new Set(["one", "two", null].map(entryId => entryKey({ itemId: "item", entryId }))).size).toBe(3);
 });
 
-for (const reason of ["media close", "Library shutdown", "same row selected again", "mount removed"]) {
-  test(`a pending original drains without attachment after ${reason}`, async () => {
-    const slot = new LibrarySelections();
-    const owner = source();
-    const node = { isConnected: true };
-    const selection = slot.select(owner.library, row(null), node as HTMLElement);
-    const opening = slot.open(selection, null, async () => true, () => { throw new Error("stale attachment"); });
-    await owner.opened.wait;
-    if (reason === "media close") slot.clear();
-    if (reason === "Library shutdown") owner.view.closing = true;
-    if (reason === "same row selected again") slot.select(owner.library, selection.entry, mount);
-    if (reason === "mount removed") node.isConnected = false;
-    owner.deliver.release();
-    await opening;
-    expect(owner.events).toEqual([entryKey(selection.entry), "closed", "disposed"]);
+for (const reason of ["media close", "Library shutdown", "same row selected again", "mount removed", "backend failure"]) {
+  test(`a pending selection releases the real Rust output after ${reason}`, async ({ page }) => {
+    const input = libraryInput();
+    await bootLibrary(page, input);
+    await libraryOpened(page);
+    await page.evaluate(parent => window.__troveLibrary.library()!.showDirectory(parent), input.media.parentItemId);
+    await expect(page.getByTestId(`library-item-${input.media.itemId}`)).toBeVisible();
+    const result = await page.evaluate(async ({ itemId, reason }) => {
+      const { ready, LibrarySelections, releaseReference, UniffiError, mediaError } = window.__troveMedia;
+      const api = await ready;
+      const slot = new LibrarySelections();
+      const library = window.__troveLibrary.library()!;
+      const entry = library.snapshot().entries.find(value => value.itemId === itemId)!;
+      const mount = document.body.appendChild(document.createElement("div"));
+      const selection = slot.select(library, entry, mount);
+      const output = await library.openEntry(entry);
+      const info = output.info();
+      const session = output.media();
+      const events: string[] = [];
+      selection.onRetire = () => events.push("hidden");
+      try {
+        if (reason === "backend failure") {
+          const backend = session.attachBackend();
+          try {
+            const request = session.command({ tag: "Close" });
+            session.reportBackend({ sequence: request.sequence, generation: request.generation,
+              event: { tag: "Closed", result: { firstError: mediaError("Backend cleanup failed", "Backend"),
+                cleanupErrors: [], omittedCleanupErrors: 0 } } });
+          } finally { await backend.cancel(); }
+        }
+        let resume!: () => void;
+        const gate = new Promise<boolean>(resolve => { resume = () => resolve(true); });
+        const opening = slot.open(selection, output, () => gate, () => { throw new Error("stale attachment"); });
+        if (reason === "media close") slot.clear(library);
+        else if (reason === "Library shutdown") library.beginClose();
+        else if (reason === "mount removed") mount.remove();
+        else slot.select(library, entry, mount);
+        const before = [...events];
+        resume();
+        const failure = await opening.then(() => null, error => {
+          if (!(error instanceof api.LibraryError)) throw error;
+          return error.variant;
+        });
+        const state = session.snapshot();
+        let released = false;
+        try { output.info(); }
+        catch (error) { released = error instanceof UniffiError && error.errorName === "UniffiUseAfterDispose"; }
+        return { before, released, failure, phase: state.phase, resources: state.budget.resources,
+          selected: info.itemId === entry.itemId && info.entryId === entry.entryId };
+      } finally { mount.remove(); releaseReference(session); }
+    }, { itemId: input.media.itemId, reason });
+    expect(result).toEqual({ before: ["mount removed", "Library shutdown"].includes(reason) ? [] : ["hidden"],
+      released: true, failure: reason === "backend failure" ? "Media" : null, phase: "Closed", resources: 0, selected: true });
+    await closeLibrary(page, reason !== "backend failure");
   });
 }
-
-test("retirement hides the old preview immediately and waits for unused output cleanup", async () => {
-  const slot = new LibrarySelections();
-  const owner = source();
-  const selection = slot.select(owner.library, row("alias"), mount);
-  const drain = signal();
-  selection.onRetire = () => owner.events.push("hidden");
-  const opening = slot.open(selection, owner.handle, async () => {
-    await drain.wait;
-    return true;
-  }, () => { throw new Error("stale attachment"); });
-  slot.clear(owner.library);
-  expect(owner.events).toEqual(["hidden"]);
-  drain.release();
-  await opening;
-  expect(owner.events).toEqual(["hidden", "closed", "disposed"]);
-});
-
-test("a queued output is disposed even when its close fails after replacement", async () => {
-  const slot = new LibrarySelections();
-  const owner = source();
-  const selection = slot.select(owner.library, row("one"), mount);
-  const next = slot.select(owner.library, row("two"), mount);
-  const error = new Error("cleanup failed");
-  owner.handle.close = async () => { throw error; };
-  await expect(slot.open(selection, owner.handle, async () => true, () => { throw new Error("stale attachment"); }))
-    .rejects.toBe(error);
-  expect(owner.events).toEqual(["disposed"]);
-  expect(slot.forLibrary(owner.library)).toBe(next);
-});

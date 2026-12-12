@@ -2,6 +2,7 @@ import { uuidv7 } from "./uuidv7";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import { MediaPage } from "@trove/media-ui";
+import { closeRuntime } from "@trove/media-ui/bindings";
 import type { OpenItem, RemoteDraft } from "@trove/media-ui";
 import { WebMediaHost } from "./host.ts";
 import type { SourceInput } from "./source.ts";
@@ -15,6 +16,14 @@ import { BrowserThumbnails } from "./reader/thumbnails.ts";
 const thumbnails = new BrowserThumbnails();
 const host = new WebMediaHost();
 const library = new WebLibraryHost(host, takeLibraryBootstrap());
+// Only the page owns the platform. A single media or Library close must leave
+// it available to other owners and to post-close observers.
+async function shutdown() {
+  const [report, mediaDrained] = await Promise.all([library.shutdown(), host.shutdown(), thumbnails.shutdown()]);
+  const libraryDrained = report ? report.mediaDrained && report.clientLocalDrained : !library.getSnapshot().snapshot;
+  if (mediaDrained && libraryDrained) await closeRuntime();
+}
+
 if (import.meta.env.MODE === "contract") {
   void import("./reader/evidence.ts").then(({ installUiEvidence }) => installUiEvidence(host, thumbnails));
   void import("./contracts.ts").then(({ installContracts }) => installContracts(host));
@@ -62,9 +71,15 @@ function App() {
     open(choice);
   };
   useEffect(() => {
-    const hide = () => { void library.close(); void thumbnails.set([]); void library.closeMedia(); };
+    const hide = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        void library.close();
+        void thumbnails.set([]);
+        void library.closeMedia();
+      } else void shutdown();
+    };
     window.addEventListener("pagehide", hide);
-    return () => { window.removeEventListener("pagehide", hide); void library.shutdown(); void thumbnails.set([]); void library.closeMedia().then(() => host.shutdown()); };
+    return () => { window.removeEventListener("pagehide", hide); void shutdown(); };
   }, []);
   const items = useMemo(() => choices.map(choice => choice.item), [choices]);
   const presentation = libraryImagePresentation(library, libraryView.image);

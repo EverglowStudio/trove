@@ -1,5 +1,7 @@
+import { releaseReference } from "@trove/media-ui/bindings";
+import { mediaError } from "./errors.ts";
 import { uuidv7 } from "./uuidv7";
-import type { Api, MediaByteSource, MediaReadCancellation, SourceDescriptor, SourceRead, TroveMediaSession } from "@trove/media-ui/bindings";
+import type { Api, MediaByteSource, MediaError, MediaReadCancellation, SourceDescriptor, SourceRead, TroveMediaSession } from "@trove/media-ui/bindings";
 import type { RemoteDraft } from "@trove/media-ui";
 import { createVideoChannel } from "./video/channel.ts";
 import type { VideoChannelInput } from "./video/channel.ts";
@@ -27,7 +29,7 @@ export interface PlatformSource extends SourcePresentation {
 export type SourceInput = { file: File; videoSubtitles?: readonly VideoSubtitleInput[] }
   | { remote: RemoteDraft } | { videoChannel: VideoChannelInput; videoSubtitles?: readonly VideoSubtitleInput[] };
 
-function fail(api: Api, variant: string): never { throw new api.MediaError("Media source could not complete the request", variant); }
+function fail(variant: MediaError["variant"]): never { throw mediaError("Media source could not complete the request", variant); }
 
 export function createSource(api: Api, input: SourceInput): PlatformSource {
   if ("videoChannel" in input) {
@@ -39,11 +41,11 @@ export function createSource(api: Api, input: SourceInput): PlatformSource {
   let remote: { url: URL; version: string } | null = null;
   const name = "file" in input ? input.file.name : input.remote.name.trim();
   const size = "file" in input ? input.file.size : Number(input.remote.size);
-  if (!Number.isSafeInteger(size) || size <= 0 || !name) fail(api, "InvalidInput");
+  if (!Number.isSafeInteger(size) || size <= 0 || !name) fail("InvalidInput");
   if ("remote" in input) {
     const url = new URL(input.remote.path, location.origin);
     if (!input.remote.path.startsWith("/") || url.origin !== location.origin || url.username || url.password
-      || url.hash || url.search || !/^"[\x21\x23-\x7e]+"$/.test(input.remote.version) || size > MAX_REMOTE_BYTES) fail(api, "InvalidInput");
+      || url.hash || url.search || !/^"[\x21\x23-\x7e]+"$/.test(input.remote.version) || size > MAX_REMOTE_BYTES) fail("InvalidInput");
     remote = { url, version: input.remote.version };
   }
   // The identity is bound to this retained immutable File snapshot, never its filename/mtime.
@@ -63,9 +65,9 @@ export function createSource(api: Api, input: SourceInput): PlatformSource {
     const observer = cancellation.cancelled({ signal: stopObserver.signal }).then(() => network.abort(), () => {});
     counters.activeReads++;
     try {
-      if (counters.closed || cancellation.isCancelled()) fail(api, "Cancelled");
+      if (counters.closed || cancellation.isCancelled()) fail("Cancelled");
       if (length < 0 || length > MAX_CALLBACK_BYTES || !Number.isInteger(length) || offset < 0n
-        || offset + BigInt(length) > descriptor.size) fail(api, "InvalidInput");
+        || offset + BigInt(length) > descriptor.size) fail("InvalidInput");
       counters.reads++;
       counters.maxRead = Math.max(counters.maxRead, length);
       let bytes: Uint8Array;
@@ -74,12 +76,12 @@ export function createSource(api: Api, input: SourceInput): PlatformSource {
         bytes = new Uint8Array(await file.slice(Number(offset), Number(offset) + length).arrayBuffer());
       } else if (remote) {
         abortableRead = true;
-        bytes = await readRange(api, remote.url, remote.version, size, offset, length, network.signal);
+        bytes = await readRange(remote.url, remote.version, size, offset, length, network.signal);
       } else {
-        return fail(api, "Closed");
+        return fail("Closed");
       }
-      if (bytes.byteLength !== length) fail(api, "Integrity");
-      if (cancellation.isCancelled()) fail(api, "Cancelled");
+      if (bytes.byteLength !== length) fail("Integrity");
+      if (cancellation.isCancelled()) fail("Cancelled");
       return { source: descriptor, bytes };
     } catch (error) {
       // A cancelled token cannot erase a real failure from an unabortable File
@@ -87,12 +89,12 @@ export function createSource(api: Api, input: SourceInput): PlatformSource {
       if (error instanceof api.MediaError) throw error;
       // Only this adapter's actual fetch abort is cancellation evidence. File
       // reads have no abort operation; their rejected promises remain I/O errors.
-      if (abortableRead && network.signal.aborted && error === network.signal.reason) fail(api, "Cancelled");
-      return fail(api, "Io");
+      if (abortableRead && network.signal.aborted && error === network.signal.reason) fail("Cancelled");
+      return fail("Io");
     } finally {
       stopObserver.abort();
       await observer;
-      cancellation.dispose();
+      releaseReference(cancellation);
       counters.activeReads--;
     }
   };
@@ -106,8 +108,8 @@ export function createSource(api: Api, input: SourceInput): PlatformSource {
       return operation;
     },
     async renew(cancellation) {
-      try { return fail(api, cancellation.isCancelled() ? "Cancelled" : "Unsupported"); }
-      finally { cancellation.dispose(); }
+      try { return fail(cancellation.isCancelled() ? "Cancelled" : "Unsupported"); }
+      finally { releaseReference(cancellation); }
     },
     async close() {
       counters.closed = true;
@@ -121,19 +123,19 @@ export function createSource(api: Api, input: SourceInput): PlatformSource {
   return source;
 }
 
-async function readRange(api: Api, url: URL, version: string, size: number, offset: bigint, length: number, signal: AbortSignal): Promise<Uint8Array> {
+async function readRange(url: URL, version: string, size: number, offset: bigint, length: number, signal: AbortSignal): Promise<Uint8Array> {
   const end = offset + BigInt(length) - 1n;
   const response = await fetch(url, {
     method: "GET", mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store", signal,
     headers: { Range: `bytes=${offset}-${end}`, "If-Match": version },
   });
-  if (response.status === 412) { await response.body?.cancel(); return fail(api, "SourceChanged"); }
+  if (response.status === 412) { await response.body?.cancel(); return fail("SourceChanged"); }
   if (response.status !== 206 || response.headers.get("ETag") !== version
     || response.headers.get("Content-Range") !== `bytes ${offset}-${end}/${size}`
     || response.headers.get("Content-Length") !== String(length)
     || ![null, "identity"].includes(response.headers.get("Content-Encoding")) || !response.body) {
     await response.body?.cancel();
-    return fail(api, "Integrity");
+    return fail("Integrity");
   }
   const reader = response.body.getReader();
   const bytes = new Uint8Array(length);
@@ -143,11 +145,11 @@ async function readRange(api: Api, url: URL, version: string, size: number, offs
     while (true) {
       const next = await reader.read();
       if (next.done) break;
-      if (next.value.byteLength > length - received) fail(api, "Integrity");
+      if (next.value.byteLength > length - received) fail("Integrity");
       bytes.set(next.value, received);
       received += next.value.byteLength;
     }
-    if (received !== length) fail(api, "Integrity");
+    if (received !== length) fail("Integrity");
   } catch (error) { failure = { error }; }
   // Drain the actual reader without replacing the first read/content failure
   // with a second rejection from cancelling an already errored body.

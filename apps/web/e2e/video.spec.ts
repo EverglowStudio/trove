@@ -223,7 +223,7 @@ test("Rust budget refusal keeps a live lease charged until actual disposal", asy
   await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Closing");
   await expect.poll(() => page.evaluate(() => ({ closed: window.__videoContractClosed, compressed: Number(window.__troveMedia.inspect().budget!.compressed) })))
     .toEqual({ closed: false, compressed: 27_262_976 });
-  await page.evaluate(() => { window.__videoContractLease!.dispose(); window.__videoContractLease = null; });
+  await page.evaluate(() => { window.__troveMedia.releaseReference(window.__videoContractLease!); window.__videoContractLease = null; });
   await closeVideo(page);
   expect(await page.evaluate(() => window.__troveMedia.inspect().closeError)).toBe("Busy");
   expect(await page.evaluate(() => ({ waitError: window.__videoContractCloseWaitError,

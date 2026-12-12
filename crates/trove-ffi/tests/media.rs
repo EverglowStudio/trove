@@ -45,8 +45,17 @@ async fn real_file_buffers_and_host_copies_keep_close_pending_until_disposed() {
             WorkPriority::Visible,
         )
         .unwrap();
-    let copy = buffer.copy_bytes().unwrap();
-    assert_eq!(copy, input);
+    let mut copy = vec![0xaa; input.len() + 2];
+    for size in [0, input.len() - 1, input.len() + 1] {
+        assert_eq!(
+            buffer.copy_into(&mut copy[..size]),
+            Err(MediaError::InvalidInput)
+        );
+        assert!(copy.iter().all(|byte| *byte == 0xaa));
+    }
+    buffer.copy_into(&mut copy[1..=input.len()]).unwrap();
+    assert_eq!(copy[1..=input.len()], input);
+    assert_eq!((copy[0], copy[input.len() + 1]), (0xaa, 0xaa));
     lease.finish().unwrap();
     assert_eq!(
         session.snapshot().budget.compressed_bytes,
@@ -55,24 +64,24 @@ async fn real_file_buffers_and_host_copies_keep_close_pending_until_disposed() {
     assert_eq!(session.snapshot().budget.in_flight, 0);
 
     session.command(MediaCommand::Close).unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), session.close())
-            .await
-            .is_err()
+    copy.fill(0xaa);
+    assert_eq!(
+        buffer.copy_into(&mut copy[..input.len()]),
+        Err(MediaError::Closed)
     );
+    assert!(copy.iter().all(|byte| *byte == 0xaa));
+    let close = session.close();
+    futures::pin_mut!(close);
+    assert!(futures::poll!(&mut close).is_pending());
     drop(copy);
     drop(lease);
     assert_eq!(
         session.snapshot().budget.compressed_bytes,
         input.len() as u64
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), session.close())
-            .await
-            .is_err()
-    );
+    assert!(futures::poll!(&mut close).is_pending());
     drop(buffer);
-    let closed = session.close().await.unwrap();
+    let closed = close.await.unwrap();
     assert_eq!(closed, MediaCloseResult::default());
     assert_eq!(session.close().await.unwrap(), closed);
     assert_eq!(session.snapshot().phase, MediaPhase::Closed);

@@ -1,3 +1,4 @@
+import { releaseReference } from "@trove/media-ui/bindings";
 import type { LibraryEntry, LibraryVideoStream, MediaState, TroveLibrary, TroveLibraryMedia, TroveLibraryVideoProbe, TroveMediaSession } from "@trove/media-ui/bindings";
 
 /** Owns the source-only handles and UI draft. Rust owns the command and publication. */
@@ -59,7 +60,7 @@ export class WebLibraryVideo {
       } finally {
         if (!transferred) {
           try { await output.close(); } catch (error) { this.cleanupErrors.push(error); }
-          finally { output.dispose(); }
+          finally { releaseReference(output); }
         }
       }
     });
@@ -100,7 +101,7 @@ export class WebLibraryVideo {
     catch (error) { this.cleanupErrors.push(error); }
     try { if (this.observed) this.originalState = this.observed.snapshot(); }
     catch (error) { this.cleanupErrors.push(error); }
-    for (const dispose of [() => this.probe?.dispose(), () => this.observed?.dispose(), () => this.original?.dispose()]) {
+    for (const dispose of [() => this.probe && releaseReference(this.probe), () => this.observed && releaseReference(this.observed), () => this.original && releaseReference(this.original)]) {
       try { dispose(); } catch (error) { this.cleanupErrors.push(error); }
     }
     this.probe = null;

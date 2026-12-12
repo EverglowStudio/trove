@@ -98,7 +98,9 @@ final class LibraryMediaContracts: XCTestCase {
         let read = try media.readAt(generation: state.generation, offset: 0,
             length: UInt32(min(state.source.size, 256 * 1024)), priority: .visible)
         held = try await read.wait()
-        let data = try XCTUnwrap(held).copyBytes()
+        let buffer = try XCTUnwrap(held)
+        var data = Data(count: Int(buffer.length()))
+        try buffer.copyInto(destination: &data)
         held = nil
         return data
     }
@@ -182,7 +184,7 @@ final class LibraryMediaContracts: XCTestCase {
         XCTAssertFalse(presentation.library.snapshot().closed)
         held = nil
         try await selected.close()
-        _ = await observer.result
+        try await observer.value
         XCTAssertEqual(media.snapshot().phase, .closed)
         XCTAssertEqual(media.snapshot().budget.resources, 0)
         XCTAssertEqual(media.snapshot().budget.compressedBytes, 0)

@@ -1,9 +1,9 @@
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { RefObject } from "react";
-import type { LibraryEntry } from "@trove/media-ui/bindings";
+import { trove_ffi, type LibraryEntry } from "@trove/media-ui/bindings";
 import type { WebLibraryHost } from "./host.ts";
 import type { WebMediaHost } from "../host.ts";
-import { entryKey } from "./selection.ts";
+import { entryKey } from "./entry.ts";
 import "./style.css";
 
 export function LibraryPanel({ library, mount, mediaView }: {
@@ -130,8 +130,8 @@ function LibraryRow({ entry, library, mount, disabled, phase }: {
 }
 
 function imageIssue(error: unknown): string {
-  const variant = error && typeof error === "object" && "variant" in error ? error.variant : null;
-  return typeof variant === "string" ? `Image operation failed (${variant}).` : "The image renderer could not finish. Close it before opening another image.";
+  return error instanceof trove_ffi.LibraryError || error instanceof trove_ffi.MediaError
+    ? `Image operation failed (${error.variant}).` : "The image renderer could not finish. Close it before opening another image.";
 }
 
 export function LibraryImageControls({ library }: { library: WebLibraryHost }) {

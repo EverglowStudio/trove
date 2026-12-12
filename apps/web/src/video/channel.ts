@@ -1,4 +1,6 @@
-import type { Api, MediaReadCancellation, SourceDescriptor, SourceRead, TroveMediaSession } from "@trove/media-ui/bindings";
+import { releaseReference } from "@trove/media-ui/bindings";
+import { mediaError } from "../errors.ts";
+import type { Api, MediaError, MediaReadCancellation, SourceDescriptor, SourceRead, TroveMediaSession } from "@trove/media-ui/bindings";
 import type { PlatformSource } from "../source.ts";
 
 export interface VideoChannelInput {
@@ -14,7 +16,7 @@ export interface VideoChannelInput {
 /** A same-origin server session; cookies and authorization remain in that server. */
 export function createVideoChannel(api: Api, input: VideoChannelInput): PlatformSource {
   input = { ...input };
-  function fail(variant: string): never { throw new api.MediaError("Video channel could not complete the request", variant); }
+  function fail(variant: MediaError["variant"]): never { throw mediaError("Video channel could not complete the request", variant); }
   const path = (value: string): URL => {
     const url = new URL(value, location.origin);
     if (!value.startsWith("/") || url.origin !== location.origin || url.username || url.password
@@ -61,7 +63,7 @@ export function createVideoChannel(api: Api, input: VideoChannelInput): Platform
     } finally {
       observerStop.abort();
       await observer;
-      cancellation.dispose();
+      releaseReference(cancellation);
       networks.delete(network);
     }
   };

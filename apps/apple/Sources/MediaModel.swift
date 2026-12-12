@@ -17,7 +17,9 @@ private final class HeldBytes {
     init(buffer: TroveMediaBuffer, lease: TroveMediaLease) throws {
         self.buffer = buffer
         self.lease = lease
-        self.data = try buffer.copyBytes()
+        var data = Data(count: Int(buffer.length()))
+        try buffer.copyInto(destination: &data)
+        self.data = data
     }
 
     deinit {
@@ -710,7 +712,8 @@ final class MediaModel: ObservableObject {
 
     private func attachRenderer(_ opened: TroveMediaSession, comicFormat: ComicFormat?,
                                 videoContentType: String) async throws {
-        state = opened.snapshot()
+        let initial = opened.snapshot()
+        state = initial
         // A late open remains owned and is drained without attaching a new surface.
         if !shouldAttachMedia {
             isOpen = true
@@ -719,7 +722,7 @@ final class MediaModel: ObservableObject {
         let explicitVideo = explicitVideoIntent != nil
         if let intent = explicitVideoIntent {
             guard selectedVideoSelection == intent.selection else { throw MediaError.Stale }
-            guard opened.snapshot().source == intent.source else { throw MediaError.SourceChanged }
+            guard initial.source == intent.source else { throw MediaError.SourceChanged }
             selectionKind = .video
         }
         observation = makeUUIDv7()

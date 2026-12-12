@@ -7,9 +7,11 @@ surfaces and platform I/O. `TroveMediaSession` owns playback intent, observed
 state, request sequence, generation, cancellation, admission and close. There is
 no TypeScript business RPC, mock media runtime or handwritten binding declaration.
 
-The host imports `target/bindings/wasm/src/ffi/browser/index.js`. Its `ready`
-promise initializes the generated WASM host; the `trove_ffi` namespace is the
-actual generated API. Missing or stale artifacts fail the build. The generator
+The host awaits `initialize()` from the generated browser `platform.js` before
+using the `trove_ffi` namespace in `target/bindings/wasm/src/ffi/browser/index.js`.
+The binding build checks the live WASM plan before compilation and compares the
+published host manifest, lockfile, target dependency graph and artifact hashes
+against the receipt. Missing or stale artifacts fail the build. The generator
 comes from the Weft checkout selected by Cargo, through the shared
 `tools/apple_sources.py`; no sibling worktree or separately cloned fork is used.
 
@@ -48,7 +50,7 @@ in-flight cancellation.
 - Source callbacks return exactly the original descriptor and at most 256 KiB
   per call. File reads cannot be aborted, so cancellation waits for the actual
   `arrayBuffer()` operation. Range reads abort fetch and drain its reader before
-  completing. The generated cancellation object is disposed in `finally` after
+  completing. The host calls `releaseReference` on the cancellation object in `finally` after
   its observer finishes. A cancelled token does not erase a rejected File read
   or a typed integrity/version failure during drain. Only a rejection identical
   to this adapter's aborted fetch signal reason is classified as cancellation.
@@ -64,12 +66,13 @@ in-flight cancellation.
   accept or store credentials. Deployment must explicitly serve/proxy that
   stable channel on the application's origin.
 - Small remote media is materialized through Rust `readAt`, not handed to HTML
-  as a mutable URL. It keeps Rust buffers until their copied chunks have been
-  consumed, reserves compressed leases for chunks/FFI copy peaks and the second
-  Blob allocation, and drops temporary chunks before releasing their leases.
+  as a mutable URL. Each synchronous `copyInto` fills an exact subarray of one
+  caller-owned, unshared Uint8Array. The host keeps Rust buffers until the Blob
+  consumes the bytes and reserves compressed leases for the input, FFI copy
+  peaks and the second Blob allocation.
   The resident Blob lease remains charged after `finish()` until the element is
   detached, its source cleared, and the object URL revoked. At the 8 MiB limit,
-  eight retained Rust buffers + 8 MiB chunks + 8 MiB Blob + 2 MiB temporary copy
+  eight retained Rust buffers + 8 MiB input + 8 MiB Blob + 2 MiB temporary copy
   allowance + one source block remain below the 32 MiB compressed admission
   limit. This is not a browser RSS bound.
 - Native image/video decoding and GPU allocations are browser-owned and opaque.

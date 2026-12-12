@@ -231,7 +231,7 @@ async fn invalidate(
         "obsolete delivery changed the original Begin",
     )?;
     let CallbackDelivery::Failed {
-        error: MountError::Failure { code, message },
+        error: MountError::Failure { code, message, .. },
     } = &captured.delivery
     else {
         return Err(Error::Invalid(

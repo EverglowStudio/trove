@@ -229,7 +229,9 @@ pub async fn read(media: &TroveLibraryMedia, offset: u64, len: u32) -> Vec<u8> {
         )
         .unwrap();
     let buffer = task.wait().await.unwrap();
-    buffer.copy_bytes().unwrap()
+    let mut bytes = vec![0; len as usize];
+    buffer.copy_into(&mut bytes).unwrap();
+    bytes
 }
 
 pub fn drained(report: &LibraryCloseReport, owned: bool) {

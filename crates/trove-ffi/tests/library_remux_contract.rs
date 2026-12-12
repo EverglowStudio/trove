@@ -190,8 +190,14 @@ async fn actual_indices_opaque_probe_five_slots_original_identity_and_output_ran
             WorkPriority::Visible,
         )
         .unwrap();
+    let mut bytes_at_offset = [0; 13];
+    read.wait()
+        .await
+        .unwrap()
+        .copy_into(&mut bytes_at_offset)
+        .unwrap();
     assert_eq!(
-        read.wait().await.unwrap().copy_bytes().unwrap(),
+        bytes_at_offset,
         expected_bytes[offset as usize..offset as usize + 13]
     );
     drop(read);

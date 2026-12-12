@@ -60,8 +60,15 @@ impl TroveMediaBuffer {
     pub fn length(&self) -> u32 {
         self.inner.len() as u32
     }
-    pub fn copy_bytes(&self) -> Result<Vec<u8>, MediaError> {
-        Ok(self.inner.bytes()?.to_vec())
+
+    /// Copies one current read into an exact-sized caller view. Errors leave the view unchanged.
+    pub fn copy_into(&self, destination: &mut [u8]) -> Result<(), MediaError> {
+        let bytes = self.inner.bytes()?;
+        if destination.len() != bytes.len() {
+            return Err(MediaError::InvalidInput);
+        }
+        destination.copy_from_slice(bytes);
+        Ok(())
     }
 }
 

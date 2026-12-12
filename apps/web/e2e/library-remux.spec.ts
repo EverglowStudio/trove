@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { entryKey } from "../src/library/selection.ts";
+import { entryKey } from "../src/library/entry.ts";
 import { expect, test } from "playwright/test";
 import { bootLibrary, closeLibrary, libraryOpened, presentFrames } from "./library-support/browser.ts";
 

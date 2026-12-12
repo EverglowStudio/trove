@@ -43,16 +43,17 @@ final class LibraryPresentation: ObservableObject {
 
     private init(library: TroveLibrary, location: LibraryLocation, scopedRoot: URL?) {
         self.library = library
-        thumbnails = LibraryThumbnailPresentation(library: library)
+        let initial = library.snapshot()
+        thumbnails = LibraryThumbnailPresentation(library: library, initial: initial.thumbnails)
         capture = LibraryCapturePresentation(library: library, location: location)
         self.scopedRoot = scopedRoot
-        state = library.snapshot()
+        state = initial
         let updates = library.states()
         self.updates = updates
         reader = Task { [weak self] in
             do {
                 for try await next in updates {
-                    self?.thumbnails.update()
+                    self?.thumbnails.update(next)
                     self?.state = next
                 }
             } catch {

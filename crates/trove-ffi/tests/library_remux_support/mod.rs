@@ -175,9 +175,9 @@ pub async fn reached(token: &CancellationToken) {
 }
 
 pub async fn bytes(media: &TroveLibraryMedia) -> Vec<u8> {
-    let mut bytes = Vec::new();
     let session = media.media();
     let size = media.info().file.size;
+    let mut bytes = vec![0; size as usize];
     for offset in (0..size).step_by(weft_media::READ_BLOCK_BYTES) {
         let length = (size - offset).min(weft_media::READ_BLOCK_BYTES as u64) as u32;
         let task = session
@@ -188,7 +188,12 @@ pub async fn bytes(media: &TroveLibraryMedia) -> Vec<u8> {
                 WorkPriority::Visible,
             )
             .unwrap();
-        bytes.extend_from_slice(&task.wait().await.unwrap().copy_bytes().unwrap());
+        let start = offset as usize;
+        task.wait()
+            .await
+            .unwrap()
+            .copy_into(&mut bytes[start..start + length as usize])
+            .unwrap();
     }
     bytes
 }

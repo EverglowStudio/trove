@@ -1,7 +1,9 @@
-import type { Api, MediaError, TroveMediaSession } from "@trove/media-ui/bindings";
+import { UniffiError, releaseReference } from "@trove/media-ui/bindings";
 import { CloseErrors } from "../close-result.ts";
-import type { ComicDirection, ComicFormat, ComicInfo, ComicIndexPage, ComicMode, ComicReaderState,
-  ComicTurn, TroveComicPage, TroveComicSession } from "./bindings.ts";
+import type {
+  Api, ComicDirection, ComicFormat, ComicInfo, ComicIndexPage, ComicMode, ComicReaderState,
+  ComicTurn, MediaError, TroveComicPage, TroveComicSession, TroveMediaSession,
+} from "@trove/media-ui/bindings";
 import { BrowserImageView } from "./image-view.ts";
 
 import type { ComicViewState } from "@trove/media-ui";
@@ -64,7 +66,7 @@ export class BrowserComicReader {
   private async consume(): Promise<void> {
     try { for await (const state of this.stream!) this.accept(state); }
     catch (error) {
-      if (this.cancelling && error instanceof this.api.UniffiError && error.errorName === "UniffiCancelled") return;
+      if (this.cancelling && error instanceof UniffiError && error.errorName === "UniffiCancelled") return;
       this.failure ??= error;
       if (!this.closed) this.issue(error);
     }
@@ -80,7 +82,7 @@ export class BrowserComicReader {
   }
   private report(error: unknown): void {
     if ((error instanceof this.api.ComicError || error instanceof this.api.MediaError)
-      && ["Cancelled", "Stale", "Closed"].includes(error.variant ?? "")) return;
+      && ["Cancelled", "Stale", "Closed"].includes(error.variant)) return;
     this.failure ??= error;
     if (!this.closed) this.issue(error);
   }
@@ -90,8 +92,8 @@ export class BrowserComicReader {
     for (const page of pages) {
       try { await page.image.close(); } catch (error) { this.report(error); }
       try { await this.closeMedia(page.media); } catch (error) { this.closeFailed(error); }
-      page.media.dispose();
-      page.page.dispose();
+      releaseReference(page.media);
+      releaseReference(page.page);
     }
   }
   private closeFailed(error: unknown): void {
@@ -147,7 +149,7 @@ export class BrowserComicReader {
           page = await this.comic.openPage(rank);
           media = page.media();
           if (this.closed || page.generation() !== this.comic.snapshot().generation) {
-            await this.closeMedia(media); media.dispose(); media = null; page.dispose(); page = null; break;
+            await this.closeMedia(media); releaseReference(media); media = null; releaseReference(page); page = null; break;
           }
           const image = new BrowserImageView(this.api, media, cell, value => {
             if (this.closed || this.current.reader?.generation !== state.generation) return;
@@ -161,8 +163,8 @@ export class BrowserComicReader {
           this.pages.push({ page, media, image });
           page = null; media = null;
         } catch (error) {
-          if (media) { try { await this.closeMedia(media); } catch (closeError) { this.closeFailed(closeError); } media.dispose(); }
-          page?.dispose();
+          if (media) { try { await this.closeMedia(media); } catch (closeError) { this.closeFailed(closeError); } releaseReference(media); }
+          if (page) releaseReference(page);
           if (this.closed) { this.report(error); break; }
           if (this.comic?.snapshot().generation !== state.generation) break;
           cell.textContent = `Page ${rank + 1}: ${this.errorLabel(error)}`;
@@ -177,7 +179,7 @@ export class BrowserComicReader {
   }
   private errorLabel(error: unknown): string {
     return error instanceof this.api.ComicError || error instanceof this.api.MediaError
-      ? error.variant ?? "Unavailable" : "Unavailable";
+      ? error.variant : "Unavailable";
   }
   private measureStrip = (): void => {
     const state = this.comic?.snapshot();
@@ -260,7 +262,7 @@ export class BrowserComicReader {
     this.cancelling = true;
     try { await this.stream?.cancel(); } catch (error) { this.failure ??= error; }
     await this.pump;
-    this.comic?.dispose(); this.comic = null;
+    if (this.comic) releaseReference(this.comic); this.comic = null;
     if (this.failure) throw this.failure;
   }
   resources() { return { elements: this.pages.reduce((sum, page) => sum + page.image.resources().elements, 0), objectUrls: 0,

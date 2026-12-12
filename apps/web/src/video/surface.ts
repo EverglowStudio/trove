@@ -1,3 +1,5 @@
+import { releaseReference } from "@trove/media-ui/bindings";
+import { mediaError } from "../errors.ts";
 import { EncodedPacketSink, MseVideo, VideoInput } from "@weft-media/video";
 import type { VideoIO, VideoMetadata } from "@weft-media/video";
 import type { Api, BackendCapabilities, BackendEvent, BackendRequest, MediaError, TroveMediaLease, TroveMediaSession } from "@trove/media-ui/bindings";
@@ -162,14 +164,14 @@ export class VideoSurface {
       this.reportTracks();
       this.target();
     });
-    on("error", () => this.fail(new this.api.MediaError("Native video decode failed", "Backend")));
+    on("error", () => this.fail(mediaError("Native video decode failed", "Backend")));
     on("playing", () => { if (!this.element.paused && !this.element.seeking && !this.configuring) this.playback("Playing"); });
     on("pause", () => { if (this.element.paused && !this.configuring) this.playback("Paused"); });
     on("waiting", () => this.playback("Buffering"));
     on("ended", () => this.playback("Ended"));
     on("ratechange", () => {
       const phase = this.session.snapshot().phase;
-      if (["Playing", "Paused", "Buffering", "Ended"].includes(phase)) this.playback(phase as "Playing" | "Paused" | "Buffering" | "Ended");
+      if (phase === "Playing" || phase === "Paused" || phase === "Buffering" || phase === "Ended") this.playback(phase);
     });
     on("seeked", () => {
       const seek = this.seek;
@@ -271,7 +273,7 @@ export class VideoSurface {
             this.selectSubtitles();
           } catch (error) { this.fail(error); }
         });
-        element.addEventListener("error", () => { if (!this.stopped) this.fail(new this.api.MediaError("WebVTT could not load", "Backend")); });
+        element.addEventListener("error", () => { if (!this.stopped) this.fail(mediaError("WebVTT could not load", "Backend")); });
         this.element.append(element);
         element.track.mode = "hidden";
         lease.finish();
@@ -281,7 +283,7 @@ export class VideoSurface {
         if (!retained) {
           element.removeAttribute("src"); element.remove();
           if (url) URL.revokeObjectURL(url);
-          lease.dispose();
+          releaseReference(lease);
         }
       }
     }
@@ -335,9 +337,9 @@ export class VideoSurface {
       rate: this.element.paused ? 0 : this.element.playbackRate });
   }
   private cancelled(error: unknown): boolean {
-    return error instanceof this.api.MediaError && ["Stale", "Closed", "Cancelled"].includes(error.variant ?? "");
+    return error instanceof this.api.MediaError && ["Stale", "Closed", "Cancelled"].includes(error.variant);
   }
-  private error(error: unknown) { return error instanceof this.api.MediaError ? error : new this.api.MediaError("Video backend failed", "Backend"); }
+  private error(error: unknown) { return error instanceof this.api.MediaError ? error : mediaError("Video backend failed", "Backend"); }
   private report(request: BackendRequest, event: BackendEvent): boolean {
     try { this.session.reportBackend({ generation: request.generation, sequence: request.sequence, event }); return true; }
     catch (error) { if (!this.cancelled(error)) throw error; return false; }
@@ -390,7 +392,7 @@ export class VideoSurface {
         this.cleanup(() => sidecar.element.removeAttribute("src"));
         this.cleanup(() => sidecar.element.remove());
         this.cleanup(() => URL.revokeObjectURL(sidecar.url));
-        this.cleanup(() => sidecar.lease.dispose());
+        this.cleanup(() => releaseReference(sidecar.lease));
       }
       if (this.cleanupDrained) this.sidecars = [];
       this.seek = null;

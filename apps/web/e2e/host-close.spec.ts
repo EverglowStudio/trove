@@ -6,11 +6,11 @@ test("fulfilled media close retains first and cleanup errors before the host UI 
   await page.getByLabel("Choose media files").setInputFiles(sample("video-1080p").path);
   await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Ready");
   const result = await page.evaluate(async () => {
-    const api = (await window.__troveMedia.ready).trove_ffi;
+    const api = await window.__troveMedia.ready;
     const session = window.__troveMedia.session()!;
     const request = session.command({ tag: "Pause" });
     session.reportBackend({ sequence: request.sequence, generation: request.generation,
-      event: { tag: "Failed", error: new api.MediaError("Injected primary failure", "Io") } });
+      event: { tag: "Failed", error: window.__troveMedia.mediaError("Injected primary failure", "Io") } });
     const reportBackend = session.reportBackend.bind(session);
     let acknowledgements = 0;
     let injections = 0;
@@ -22,8 +22,8 @@ test("fulfilled media close retains first and cleanup errors before the host UI 
           && report.event.result.omittedCleanupErrors === 0) {
           injections++;
           report = { ...report, event: { tag: "Closed", result: {
-            firstError: new api.MediaError("Injected cleanup failure", "Backend"),
-            cleanupErrors: [new api.MediaError("Injected later cleanup", "Worker")], omittedCleanupErrors: 0,
+            firstError: window.__troveMedia.mediaError("Injected cleanup failure", "Backend"),
+            cleanupErrors: [window.__troveMedia.mediaError("Injected later cleanup", "Worker")], omittedCleanupErrors: 0,
           } } };
         }
       }
@@ -56,7 +56,7 @@ test("final Closed ACK rejection remains incomplete and is not swallowed as a st
   await page.getByLabel("Choose media files").setInputFiles(sample("video-1080p").path);
   await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Ready");
   const result = await page.evaluate(async () => {
-    const api = (await window.__troveMedia.ready).trove_ffi;
+    const api = await window.__troveMedia.ready;
     const session = window.__troveMedia.session()!;
     const reportBackend = session.reportBackend.bind(session);
     const close = session.close.bind(session);
@@ -68,7 +68,7 @@ test("final Closed ACK rejection remains incomplete and is not swallowed as a st
       if (report.event.tag !== "Closed") return reportBackend(report);
       blocked.report = report;
       blocked.acknowledgements++;
-      throw new api.MediaError("Injected final ACK rejection", "Stale");
+      throw window.__troveMedia.mediaError("Injected final ACK rejection", "Stale");
     };
     try {
       await window.__troveMedia.close();
@@ -94,7 +94,7 @@ test("final Closed ACK rejection remains incomplete and is not swallowed as a st
       if (final.firstError !== null || final.cleanupErrors.length || final.omittedCleanupErrors) {
         throw new Error("Negative ACK fixture cleanup returned an unexpected media failure");
       }
-      session.dispose();
+      window.__troveMedia.releaseReference(session);
     }
   });
   expect(result).toEqual({ complete: false, hostComplete: false, media: null, drained: true, acknowledged: false,

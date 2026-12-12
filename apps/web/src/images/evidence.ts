@@ -1,4 +1,4 @@
-import type { ImageViewport } from "./bindings.ts";
+import type { ImageViewport } from "@trove/media-ui/bindings";
 import type { BrowserImagePipeline } from "./pipeline.ts";
 
 /** Debug-only observation of the actual pipeline. Install in the existing host

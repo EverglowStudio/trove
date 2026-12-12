@@ -1,7 +1,9 @@
+import { releaseReference } from "@trove/media-ui/bindings";
+import { mediaError } from "../errors.ts";
 import type {
-  Api, ImageHeader, ImageViewport, TroveImageSession, TroveImageWork,
+  Api, ImageHeader, ImageViewport, MediaError, TroveImageSession, TroveImageWork,
   TroveMediaBuffer, TroveMediaLease, TroveMediaSession,
-} from "./bindings.ts";
+} from "@trove/media-ui/bindings";
 import { imageDecoder, type BrowserImageDecoder, type BrowserImageDecoderConstructor } from "./codecs.ts";
 
 const nowUs = () => BigInt(Math.floor(performance.now() * 1000));
@@ -79,18 +81,14 @@ export class BrowserImagePipeline {
       const length = Math.min(1024 * 1024, size - offset);
       const task = this.media.readAt(generation, BigInt(offset), length, "Visible");
       let buffer: TroveMediaBuffer | null = null;
-      let copy: Uint8Array | null = null;
       try {
         buffer = await task.wait();
-        copy = buffer.copyBytes();
-        if (copy.byteLength !== length) throw this.error("Integrity");
-        bytes.set(copy, offset);
+        buffer.copyInto(bytes.subarray(offset, offset + length));
         this.counters.sourceReads++;
         this.counters.maxReadBytes = Math.max(this.counters.maxReadBytes, length);
       } finally {
-        copy = null;
-        buffer?.dispose();
-        task.dispose();
+        if (buffer) releaseReference(buffer);
+        releaseReference(task);
       }
       offset += length;
     }
@@ -210,14 +208,14 @@ export class BrowserImagePipeline {
         this.counters.drawSubmissions++;
         this.counters.firstSubmissionLatencyMs ??= performance.now() - this.startedAt;
         // Resizing replaced the old backing store before its lease is released.
-        this.displayed?.dispose();
+        if (this.displayed) releaseReference(this.displayed);
         this.displayed = work;
         retained = true;
         this.submission?.afterDraw();
       } catch (error) {
         if (drew) {
           this.canvas.width = 0; this.canvas.height = 0;
-          this.displayed?.dispose(); this.displayed = null;
+          if (this.displayed) releaseReference(this.displayed); this.displayed = null;
         }
         work.failed(this.asMediaError(error));
         if (this.expectedCancellation(error)) this.counters.staleDrops++;
@@ -226,7 +224,7 @@ export class BrowserImagePipeline {
         frame?.close();
         this.decoder?.close(); this.decoder = null;
         if (candidate) { candidate.width = 0; candidate.height = 0; candidate = null; }
-        if (!retained) work.dispose();
+        if (!retained) releaseReference(work);
         this.counters.activeDecodes--;
       }
     }
@@ -250,21 +248,21 @@ export class BrowserImagePipeline {
       this.gifDecoderType = null;
       this.bitmap?.close(); this.bitmap = null;
       this.canvas.width = 0; this.canvas.height = 0; this.canvas.remove();
-      this.displayed?.dispose(); this.displayed = null;
-      this.probeLease?.dispose(); this.probeLease = null;
+      if (this.displayed) releaseReference(this.displayed); this.displayed = null;
+      if (this.probeLease) releaseReference(this.probeLease); this.probeLease = null;
       this.input = null;
-      this.inputLease?.dispose(); this.inputLease = null;
+      if (this.inputLease) releaseReference(this.inputLease); this.inputLease = null;
       await this.image.close();
     })();
     return this.closing;
   }
 
   /** Call after close and after all state consumers have stopped. */
-  dispose(): void { this.image.dispose(); }
+  dispose(): void { releaseReference(this.image); }
 
-  private error(variant: string) { return new this.api.MediaError("Image backend could not complete the operation", variant); }
+  private error(variant: MediaError["variant"]) { return mediaError("Image backend could not complete the operation", variant); }
   private asMediaError(error: unknown) { return error instanceof this.api.MediaError ? error : this.error("Backend"); }
   private expectedCancellation(error: unknown): boolean {
-    return error instanceof this.api.MediaError && ["Cancelled", "Stale", "Closed"].includes(error.variant ?? "");
+    return error instanceof this.api.MediaError && ["Cancelled", "Stale", "Closed"].includes(error.variant);
   }
 }

@@ -1,5 +1,6 @@
 import type { MediaCloseResult } from "@trove/media-ui/bindings";
-import { boot, expect, test } from "./fixtures.ts";
+import { expect, test } from "playwright/test";
+import { bootWasm as boot } from "./library-support/browser.ts";
 
 const cases = [
   { name: "File rejection without cancellation", cancel: false, reject: true, short: false, error: "Io" },
@@ -13,7 +14,7 @@ for (const scenario of cases) {
     await boot(page);
     const result = await page.evaluate(async scenario => {
       const { ready, createSource } = window.__troveMedia;
-      const api = (await ready).trove_ffi;
+      const api = await ready;
       let enterRead: () => void = () => {};
       let releaseRead: () => void = () => {};
       const entered = new Promise<void>(resolve => { enterRead = resolve; });
@@ -47,7 +48,7 @@ for (const scenario of cases) {
         firstError: report.firstError === null ? null : variant(report.firstError),
         cleanupErrors: report.cleanupErrors.map(variant), omittedCleanupErrors: report.omittedCleanupErrors,
       });
-      const read = task.wait().then(buffer => { buffer.dispose(); return null; }, variant);
+      const read = task.wait().then(buffer => { window.__troveMedia.releaseReference(buffer); return null; }, variant);
       let close: Promise<ReturnType<typeof describe>> | null = null;
       let closeSettled = false;
       let waiting = { phase: "", resources: 0, activeReads: 0, closeSettled: false };
@@ -56,7 +57,6 @@ for (const scenario of cases) {
         if (scenario.cancel) {
           session.command({ tag: "Close" });
           close = session.close().then(describe).then(value => { closeSettled = true; return value; });
-          await new Promise<void>(resolve => setTimeout(resolve, 0));
           const state = session.snapshot();
           waiting = { phase: state.phase, resources: state.budget.resources,
             activeReads: source.counters.activeReads, closeSettled };
@@ -75,7 +75,7 @@ for (const scenario of cases) {
       } finally {
         releaseRead();
         try { await read; describe(await session.close()); }
-        finally { task.dispose(); session.dispose(); }
+        finally { window.__troveMedia.releaseReference(task); window.__troveMedia.releaseReference(session); }
       }
     }, scenario);
     if (scenario.cancel) {

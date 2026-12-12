@@ -174,8 +174,8 @@ async function hashRoiOutput(page: Page, expected: Pick<RoiView, "sha256" | "siz
       const bytes = await page.evaluate(async ({ offset, length }) => {
         const media = window.__libraryContractHashMedia!;
         const task = media.readAt(media.snapshot().generation, BigInt(offset), length, "Visible");
-        try { const buffer = await task.wait(); try { return Array.from(buffer.copyBytes()); } finally { buffer.dispose(); } }
-        finally { task.dispose(); }
+        try { const buffer = await task.wait(); try { const bytes = new Uint8Array(length); buffer.copyInto(bytes); return Array.from(bytes); } finally { window.__troveMedia.releaseReference(buffer); } }
+        finally { window.__troveMedia.releaseReference(task); }
       }, { offset, length: Math.min(65_536, Number(expected.size) - offset) });
       const chunk = Buffer.from(bytes);
       if (!header) header = chunk.subarray(0, 24);
@@ -183,7 +183,8 @@ async function hashRoiOutput(page: Page, expected: Pick<RoiView, "sha256" | "siz
     }
   } finally {
     // This is another handle to the SAME Media. Its renderer owns close.
-    await page.evaluate(() => { window.__libraryContractHashMedia?.dispose(); window.__libraryContractHashMedia = null; });
+    await page.evaluate(() => { if (window.__libraryContractHashMedia) window.__troveMedia.releaseReference(window.__libraryContractHashMedia);
+    window.__libraryContractHashMedia = null; });
   }
   expect(hash.digest("hex")).toBe(expected.sha256);
   expect(header!.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");

@@ -96,7 +96,7 @@ export async function verifyThumbnail(page: Page, image: RoiImage, oracle: Buffe
       window.__libraryContractThumbnailMedia = output.media();
       return { info: output.info(), source: window.__libraryContractThumbnailMedia.snapshot().source,
         row: windowView.rows[index]!.source };
-    } finally { output.dispose(); }
+    } finally { window.__troveMedia.releaseReference(output); }
   }, image.itemId);
   expect(actual.row.file).toMatchObject({ hash: image.hash, size: BigInt(image.size) });
   expect(actual.info.file).toEqual({ hash: image.preview.hash, size: BigInt(image.preview.size), mediaType: "image/png" });
@@ -112,8 +112,8 @@ export async function verifyThumbnail(page: Page, image: RoiImage, oracle: Buffe
         const task = media.readAt(media.snapshot().generation, BigInt(offset), length, "Visible");
         try {
           const buffer = await task.wait();
-          try { return Array.from(buffer.copyBytes()); } finally { buffer.dispose(); }
-        } finally { task.dispose(); }
+          try { const bytes = new Uint8Array(length); buffer.copyInto(bytes); return Array.from(bytes); } finally { window.__troveMedia.releaseReference(buffer); }
+        } finally { window.__troveMedia.releaseReference(task); }
       }, { offset, length: Math.min(65_536, Number(image.preview.size) - offset) });
       const bytes = Buffer.from(values);
       expect(bytes.length).toBe(Math.min(65_536, Number(image.preview.size) - offset));
@@ -122,7 +122,8 @@ export async function verifyThumbnail(page: Page, image: RoiImage, oracle: Buffe
     }
   } finally {
     // Borrowed handle to the same Media: the real thumbnail renderer owns close.
-    await page.evaluate(() => { window.__libraryContractThumbnailMedia?.dispose(); window.__libraryContractThumbnailMedia = null; });
+    await page.evaluate(() => { if (window.__libraryContractThumbnailMedia) window.__troveMedia.releaseReference(window.__libraryContractThumbnailMedia);
+    window.__libraryContractThumbnailMedia = null; });
   }
   expect(digest.digest("hex")).toBe(image.preview.sha256);
   expect(header!.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");

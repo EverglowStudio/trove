@@ -526,29 +526,13 @@ impl Management {
             ));
         }
 
-        struct CancelOnDrop {
-            token: CancellationToken,
-            armed: bool,
-        }
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.token.cancel();
-                }
-            }
-        }
-
-        let cancel = self.stop.child_token();
-        let mut cancel_guard = CancelOnDrop {
-            token: cancel.clone(),
-            armed: true,
-        };
+        let task_cancel = self.stop.child_token();
+        let cancel_guard = task_cancel.clone().drop_guard();
         let host = self.host.clone();
         let plugins_map = self.plugins.clone();
         let registration_lock = self.registration_lock.clone();
         let registry = self.registry.clone();
         let diagnostics = self.diagnostics.clone();
-        let task_cancel = cancel.clone();
 
         let owned_commit = tokio::spawn(async move {
             let _reg_guard = registration_lock.lock_owned().await;
@@ -725,7 +709,7 @@ impl Management {
         });
 
         let (results, committed_ids) = owned_commit.await.map_err(|_| Error::WorkerLost)??;
-        cancel_guard.armed = false;
+        cancel_guard.disarm();
 
         for plugin_id in &committed_ids {
             if let Err(error) = self.dispatch_recovery(Some(plugin_id.clone())).await {

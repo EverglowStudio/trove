@@ -265,8 +265,8 @@ changing the original 18 Web host assertions or any existing timeout:
   recorded separately and does not decide whether the lease was lost.
   A 64-entry timeline (with a dropped count) records stage/time, native event type,
   trust and event phase, Rust phase/generation/sequence/charge, resident bytes,
-  attachment/updating and the completion boundary. Old-generation generated
-  `TroveMediaLease.dispose()` calls are observed before/after the original method;
+  attachment/updating and the completion boundary. For old-generation leases, the observer samples
+  `VideoAllocation.dispose()` before and after it calls `releaseReference`;
   each entry records a local object ID and its real `reservedBytes()`/`generation()`.
   This observes explicit disposal and Rust accounting, not native decoder memory
   or garbage collection. No completion event is held back, synthesized or

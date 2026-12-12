@@ -570,7 +570,7 @@ async fn verify_png(
     use sha2::{Digest, Sha256};
     let info = output.info();
     let media = output.media();
-    let mut bytes = Vec::new();
+    let mut bytes = vec![0; info.output.size as usize];
     for offset in (0..info.output.size).step_by(weft_media::READ_BLOCK_BYTES) {
         let length = (info.output.size - offset).min(weft_media::READ_BLOCK_BYTES as u64) as u32;
         let read = media
@@ -581,7 +581,12 @@ async fn verify_png(
                 crate::WorkPriority::Visible,
             )
             .unwrap();
-        bytes.extend_from_slice(&read.wait().await.unwrap().copy_bytes().unwrap());
+        let start = offset as usize;
+        read.wait()
+            .await
+            .unwrap()
+            .copy_into(&mut bytes[start..start + length as usize])
+            .unwrap();
     }
     let ready = output.inner.media.derivation.clone().unwrap();
     let path = fixture

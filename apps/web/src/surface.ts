@@ -1,3 +1,5 @@
+import { releaseReference } from "@trove/media-ui/bindings";
+import { mediaError } from "./errors.ts";
 import type {
   Api, BackendCapabilities, BackendEvent, BackendRequest, MediaError, TroveMediaBuffer, TroveMediaLease, TroveMediaSession,
 } from "@trove/media-ui/bindings";
@@ -68,13 +70,13 @@ export class HtmlSurface {
     } catch (error) {
       this.disposeSurface();
       if (!this.isCancelled(error)) {
-        this.report(request, { tag: "Failed", error: error instanceof this.api.MediaError ? error : new this.api.MediaError("Browser media failed", "Backend") });
+        this.report(request, { tag: "Failed", error: error instanceof this.api.MediaError ? error : mediaError("Browser media failed", "Backend") });
       }
     }
   }
 
   private isCancelled(error: unknown): boolean {
-    return error instanceof this.api.MediaError && ["Closed", "Cancelled", "Stale"].includes(error.variant ?? "");
+    return error instanceof this.api.MediaError && ["Closed", "Cancelled", "Stale"].includes(error.variant);
   }
 
   private report(request: BackendRequest, event: BackendEvent): void {
@@ -97,7 +99,7 @@ export class HtmlSurface {
     const listeners = new AbortController();
     this.listeners = listeners;
     element.addEventListener("error", () => this.report(request, {
-      tag: "Failed", error: new this.api.MediaError("Browser could not decode media", "Backend"),
+      tag: "Failed", error: mediaError("Browser could not decode media", "Backend"),
     }), { signal: listeners.signal });
     element.addEventListener("load", () => this.report(request, {
       tag: "Opened", capabilities: this.capabilities(),
@@ -109,12 +111,13 @@ export class HtmlSurface {
     const task = this.session.readAt(request.generation, 0n, length, "Visible");
     let buffer: TroveMediaBuffer | null = null;
     let copy: TroveMediaLease | null = null;
-    let bytes: Uint8Array | null = null;
+    let bytes: Uint8Array<ArrayBuffer> | null = null;
     try {
       buffer = await task.wait();
       // Cover the host copy and bounded temporary serialization copies at the FFI boundary.
       copy = this.session.reserveResource(request.generation, "Compressed", BigInt(length * 3), "Visible");
-      bytes = buffer.copyBytes();
+      bytes = new Uint8Array(length);
+      buffer.copyInto(bytes);
       const text = new TextDecoder("latin1").decode(bytes.subarray(0, 32));
       if (bytes[0] === 0x89 && text.slice(1, 4) === "PNG") return { kind: "Image", mime: "image/png" };
       if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return { kind: "Image", mime: "image/jpeg" };
@@ -126,9 +129,9 @@ export class HtmlSurface {
       return null;
     } finally {
       bytes = null;
-      buffer?.dispose();
-      copy?.dispose();
-      task.dispose();
+      if (buffer) releaseReference(buffer);
+      if (copy) releaseReference(copy);
+      releaseReference(task);
     }
   }
 
@@ -136,38 +139,36 @@ export class HtmlSurface {
     const bytes = BigInt(this.source.size);
     const scratch = this.session.reserveResource(request.generation, "Compressed", bytes + 2_097_152n, "Visible");
     let resident: TroveMediaLease | null = null;
-    let parts: BlobPart[] = [];
+    let input: Uint8Array<ArrayBuffer> | null = null;
     const buffers: TroveMediaBuffer[] = [];
     try {
       resident = this.session.reserveResource(request.generation, "Compressed", bytes, "Visible");
+      input = new Uint8Array(this.source.size);
       for (let offset = 0; offset < this.source.size; offset += 1_048_576) {
         scratch.ensureCurrent();
         const task = this.session.readAt(request.generation, BigInt(offset), Math.min(1_048_576, this.source.size - offset), "Visible");
         let buffer: TroveMediaBuffer | null = null;
         try {
           buffer = await task.wait();
-          let copy: Uint8Array | null = buffer.copyBytes();
-          if (!(copy.buffer instanceof ArrayBuffer)) { copy = null; throw new this.api.MediaError("Expected owned browser bytes", "Integrity"); }
-          parts.push(new Uint8Array(copy.buffer, copy.byteOffset, copy.byteLength));
-          copy = null;
+          buffer.copyInto(input.subarray(offset, offset + 1_048_576));
           buffers.push(buffer);
           buffer = null;
-        } finally { buffer?.dispose(); task.dispose(); }
+        } finally { if (buffer) releaseReference(buffer); releaseReference(task); }
       }
       resident.ensureCurrent();
-      const blob = new Blob(parts, { type: mime });
-      parts = [];
-      for (const buffer of buffers) buffer.dispose();
+      const blob = new Blob([input], { type: mime });
+      input = null;
+      for (const buffer of buffers) releaseReference(buffer);
       buffers.length = 0;
       resident.finish();
       this.blobLease = resident;
       resident = null;
       return blob;
     } finally {
-      parts = [];
-      for (const buffer of buffers) buffer.dispose();
-      scratch.dispose();
-      resident?.dispose();
+      input = null;
+      for (const buffer of buffers) releaseReference(buffer);
+      releaseReference(scratch);
+      if (resident) releaseReference(resident);
     }
   }
 
@@ -187,7 +188,7 @@ export class HtmlSurface {
     if (this.url) URL.revokeObjectURL(this.url);
     this.url = null;
     // Drop all platform consumers before releasing the allocation's Rust lease.
-    this.blobLease?.dispose();
+    if (this.blobLease) releaseReference(this.blobLease);
     this.blobLease = null;
   }
 
@@ -232,7 +233,7 @@ export class HtmlSurface {
 
   backendCloseResult(): BackendCloseResult | null { return this.closeResult; }
   private cleanupError(error: unknown): MediaError {
-    return error instanceof this.api.MediaError ? error : new this.api.MediaError("Browser media cleanup failed", "Backend");
+    return error instanceof this.api.MediaError ? error : mediaError("Browser media cleanup failed", "Backend");
   }
 
   resources(): { elements: number; objectUrls: number; video?: ReturnType<VideoSurface["resources"]>["video"] } {

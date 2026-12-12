@@ -63,9 +63,8 @@ for (const direction of [
       }
       expect(await previousSession.evaluate(async session => {
         if (!session) throw new Error("The previous Rust session is missing");
-        const api = (await window.__troveMedia.ready).trove_ffi;
         try { session.snapshot(); return "live"; }
-        catch (error) { if (!(error instanceof api.UniffiError)) throw error; return error.errorName; }
+        catch (error) { if (!(error instanceof window.__troveMedia.UniffiError)) throw error; return error.errorName; }
       })).toBe("UniffiUseAfterDispose");
       if (direction.to === "video-1080p") {
         await page.getByRole("button", { name: "Play", exact: true }).click();

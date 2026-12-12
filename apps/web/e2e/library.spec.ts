@@ -151,10 +151,10 @@ test("a stale page selection reports VersionChanged after real Item replacement"
         ? state.entries.find(entry => entry.itemId === id)?.file?.hash : null;
     }, input.media.itemId)).toBe(input.replacementHash);
     const error = await page.evaluate(async entry => {
-      const api = (await window.__troveMedia.ready).trove_ffi;
+      const api = await window.__troveMedia.ready;
       try {
         const media = await window.__troveLibrary.library()!.openEntry(entry);
-        try { await media.close(); } finally { media.dispose(); }
+        try { await media.close(); } finally { window.__troveMedia.releaseReference(media); }
         return null;
       } catch (error) { return error instanceof api.LibraryError ? error.variant : "Unexpected"; }
     }, original);
@@ -183,7 +183,7 @@ test("an opened version stays fixed through Item replacement and ticket renewal"
       const entry = library.snapshot().entries.find(entry => entry.itemId === id)!;
       const media = await library.openEntry(entry);
       try { return media.info().file.hash; }
-      finally { try { await media.close(); } finally { media.dispose(); } }
+      finally { try { await media.close(); } finally { window.__troveMedia.releaseReference(media); } }
     }, input.media.itemId);
     expect(nextHash).toBe(input.replacementHash);
     await closeLibrary(page);
@@ -220,39 +220,36 @@ for (const [fault, expected] of [
   });
 }
 
-test("dropping read and close observers still drains the real held response body", async ({ page, input, http }) => {
+test("aborting observers cancels a read and preserves the close report through response drain", async ({ page, input, http }) => {
   await bootLibrary(page, input, http.url);
   await openVideo(page, input);
   http.arm("hold-body", tailRange(input).range);
   await page.evaluate(async ({ offset, length }) => {
-    const api = (await window.__troveMedia.ready).trove_ffi;
     window.__libraryContractReadObserver = new AbortController();
     window.__libraryContractRead = window.__libraryContractSession.readAt(window.__libraryContractSession.snapshot().generation, BigInt(offset), length, "Visible");
-    window.__libraryContractReadDone = window.__libraryContractRead.wait({ signal: window.__libraryContractReadObserver.signal }).then(buffer => { buffer.dispose(); return false; },
-      error => error instanceof api.UniffiError && error.errorName === "UniffiCancelled");
+    window.__libraryContractReadDone = window.__libraryContractRead.wait({ signal: window.__libraryContractReadObserver.signal }).then(buffer => { window.__troveMedia.releaseReference(buffer); return false; },
+      error => error instanceof window.__troveMedia.UniffiError && error.errorName === "UniffiCancelled");
   }, tailRange(input));
   await expect.poll(() => http.inspect().held).toBe(true);
   await expect.poll(() => page.evaluate(() => window.__troveLibrary.inspect().io?.activeBodies)).toBeGreaterThan(0);
   const observers = await page.evaluate(async () => {
-    const api = (await window.__troveMedia.ready).trove_ffi;
     const library = window.__troveLibrary.library()!;
     window.__libraryContractReadObserver.abort();
-    window.__libraryContractRead.dispose();
+    window.__troveMedia.releaseReference(window.__libraryContractRead);
     library.beginClose();
     const abort = new AbortController();
-    const detached = library.close({ signal: abort.signal }).then(() => false,
-      error => error instanceof api.UniffiError && error.errorName === "UniffiCancelled");
+    const shielded = library.close({ signal: abort.signal });
     const first = library.close();
     const second = library.close();
     abort.abort();
     const finished = window.__troveLibrary.close();
-    const reports = await Promise.all([first, second]);
+    const reports = await Promise.all([shielded, first, second]);
     await finished;
-    return { readDropped: await window.__libraryContractReadDone, closeDropped: await detached,
+    return { readDropped: await window.__libraryContractReadDone,
       reports: reports.map(report => ({ error: report.firstError?.variant ?? null, drained: report.mediaDrained, client: report.clientLocalDrained })) };
   });
   expect(observers.readDropped).toBe(true);
-  expect(observers.closeDropped).toBe(true);
+  expect(observers.reports[0]).toEqual(observers.reports[2]);
   expect(observers.reports[0]).toEqual(observers.reports[1]);
   expect(observers.reports[0]).toEqual({ error: null, drained: true, client: true });
   await closeLibrary(page);

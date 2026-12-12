@@ -456,7 +456,7 @@ async fn verify_png(h: &Harness, output: &TroveLibraryThumbnail, original: &Item
         }
     );
     let media = output.media();
-    let mut data = Vec::new();
+    let mut data = vec![0; info.file.size as usize];
     for offset in (0..info.file.size).step_by(weft_media::READ_BLOCK_BYTES) {
         let length = (info.file.size - offset).min(weft_media::READ_BLOCK_BYTES as u64) as u32;
         let read = media
@@ -467,7 +467,12 @@ async fn verify_png(h: &Harness, output: &TroveLibraryThumbnail, original: &Item
                 WorkPriority::Visible,
             )
             .unwrap();
-        data.extend_from_slice(&read.wait().await.unwrap().copy_bytes().unwrap());
+        let start = offset as usize;
+        read.wait()
+            .await
+            .unwrap()
+            .copy_into(&mut data[start..start + length as usize])
+            .unwrap();
     }
     let path = h
         .host
