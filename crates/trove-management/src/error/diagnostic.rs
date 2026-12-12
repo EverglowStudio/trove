@@ -199,7 +199,12 @@ pub(crate) fn validate_diagnostic_label<'a>(
         .is_some_and(|code| code.parse::<connectrpc::ErrorCode>().is_ok())
         || matches!(
             label,
-            "publication/authentication"
+            "scheduler/dispatched"
+                | "scheduler/account_busy"
+                | "scheduler/capacity"
+                | "scheduler/provider_missing"
+                | "scheduler/storage"
+                | "publication/authentication"
                 | "publication/route"
                 | "publication/provider"
                 | "publication/protocol"

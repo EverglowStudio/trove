@@ -1,4 +1,5 @@
 //! The publishing node owns each occurrence through projection, history and compaction.
+mod discovery;
 pub(crate) mod publications;
 mod retry_scan;
 use super::*;
@@ -10,7 +11,7 @@ use publications::Publications;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, sea_query::Expr};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::task::JoinSet;
 use tracing::instrument::WithSubscriber;
@@ -109,6 +110,36 @@ fn schedule_order_key(row: &DueRow) -> (u8, i64, Option<&str>, &str) {
             None,
             &row.item_id,
         )
+    }
+}
+
+enum QueueEvent {
+    Dispatched,
+    AccountBusy,
+    Capacity,
+    ProviderMissing,
+    Storage,
+}
+
+impl QueueEvent {
+    fn record(&self, run: &runs::Model, provider: &str, now: i64) {
+        let reason = match self {
+            Self::Dispatched => "scheduler/dispatched",
+            Self::AccountBusy => "scheduler/account_busy",
+            Self::Capacity => "scheduler/capacity",
+            Self::ProviderMissing => "scheduler/provider_missing",
+            Self::Storage => "scheduler/storage",
+        };
+        let state = if matches!(self, Self::Dispatched) {
+            "completed"
+        } else {
+            "queued"
+        };
+        tracing::info!(target: "trove::management", event="subscription.queue",
+            subscription_id=%run.subscription_item_id, job_id=%run.command_id,
+            provider_id=provider, phase=TaskPhase::Queued as i32, stage_state=state,
+            diagnostic_label=reason, duration_ms=now.saturating_sub(run.started_at_ms).max(0) as u64,
+            "subscription queue");
     }
 }
 
@@ -215,11 +246,15 @@ impl Management {
         let manager = Arc::downgrade(self);
         let stop = self.stop.clone();
         let store = self.store.clone();
-        let task = owned(
+        let platform = self.platform.clone();
+        // Only this loop dispatches checks and owns account slots and completion observers.
+        let dispatch = {
+            let workspace = workspace.clone();
+            let store = store.clone();
+            let stop = stop.clone();
             async move {
                 let mut pending = JoinSet::new();
                 let mut active = BTreeMap::new();
-                let mut catalog_version = None;
                 let mut timer = tokio::time::interval(Duration::from_secs(2));
                 timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
@@ -271,42 +306,6 @@ impl Management {
                     let mut due_commands = BTreeMap::new();
                     let mut due_rows = Vec::new();
                     let refreshed = async {
-                        if catalog_version.is_none() {
-                            library
-                                .catalog()
-                                .initialize()
-                                .await
-                                .map_err(super::subscriptions::catalog_error)?;
-                        }
-                        let version = library
-                            .state()
-                            .await
-                            .map_err(super::subscriptions::catalog_error)?
-                            .applied_version;
-                        if catalog_version.as_ref() != Some(&version) {
-                            let mut after = String::new();
-                            loop {
-                                let page = library
-                                    .catalog()
-                                    .subscriptions(after, store::MAX_PAGE)
-                                    .await
-                                    .map_err(super::subscriptions::catalog_error)?;
-                                for entry in page.entries {
-                                    let _gate = store.subscription_gate.lock().await;
-                                    let Some(item) = current_subscription(&library, &entry.item.id).await? else {
-                                        continue;
-                                    };
-                                    store
-                                        .observe_subscription(&workspace, &item, store.now_ms())
-                                        .await?;
-                                }
-                                if !page.has_more {
-                                    break;
-                                }
-                                after = page.through;
-                            }
-                            catalog_version = Some(version);
-                        }
                         let mut after = String::new();
                         loop {
                             use sea_orm::Condition;
@@ -401,6 +400,15 @@ impl Management {
                         Failure::record(error, "drain_subscription");
                     }
                 }
+                Ok::<_, Error>(())
+            }
+        };
+        let task = owned(
+            async move {
+                tokio::try_join!(
+                    dispatch,
+                    discovery::watch(&store, &platform, &workspace, &stop)
+                )?;
                 Ok(())
             },
             "subscription_scheduler",
@@ -699,6 +707,7 @@ impl Management {
                         .one(&self.store.connection)
                         .await?
                         .ok_or(Error::Schema)?;
+                    let mut pending = false;
                     let needs_local_slot = if run.dry_request.is_some() {
                         true
                     } else if run.execution_node_id == self.store.node_id
@@ -706,6 +715,7 @@ impl Management {
                     {
                         let key = store::job_key(&run.command_id)?;
                         let record = self.ingest.jobs().query(&key).await?;
+                        pending = record.state() == JobState::Pending;
                         matches!(
                             &record,
                             JobRecord::Full(job)
@@ -719,6 +729,9 @@ impl Management {
                             && account_guard.is_none()
                         {
                             let Some(guard) = self.try_acquire_account_slot(&account_id, id) else {
+                                if pending {
+                                    QueueEvent::AccountBusy.record(&run, &item.subscription.source_provider, now);
+                                }
                                 return Ok(None);
                             };
                             account_guard = Some(guard);
@@ -834,6 +847,7 @@ impl Management {
         let id = run.subscription_item_id.as_str();
         let key = store::job_key(&run.command_id)?;
         let start = storage::selectors(&run)?;
+        let mut settlement_started = None;
         let outcome = if deleted && run.dry_request.is_some() {
             failure_outcome(
                 connectrpc::ErrorCode::Canceled,
@@ -913,14 +927,24 @@ impl Management {
                     .start_file(start, None, Some(binding), Some(previous))
                     .await
                 {
-                    Ok(execution) => execution,
-                    Err(Error::Capacity | Error::NotFound) => {
-                        if let Some(guard) = account_guard.as_mut() {
-                            guard.suppress_wake();
+                    Ok(execution) => {
+                        if job.state == JobState::Pending {
+                            QueueEvent::Dispatched.record(&run, &provider_id, self.store.now_ms());
                         }
-                        return Ok(None);
+                        execution
                     }
-                    Err(e) if storage_exhausted(&e) => {
+                    Err(e)
+                        if matches!(e, Error::Capacity | Error::NotFound)
+                            || storage_exhausted(&e) =>
+                    {
+                        if job.state == JobState::Pending {
+                            let reason = match e {
+                                Error::Capacity => QueueEvent::Capacity,
+                                Error::NotFound => QueueEvent::ProviderMissing,
+                                _ => QueueEvent::Storage,
+                            };
+                            reason.record(&run, &provider_id, self.store.now_ms());
+                        }
                         if let Some(guard) = account_guard.as_mut() {
                             guard.suppress_wake();
                         }
@@ -942,6 +966,7 @@ impl Management {
                         &job.request,
                     )
                     .await;
+                settlement_started = Some(Instant::now());
                 if let Err(e) = result {
                     tracing::warn!(target:"trove::management",subscription_id=%id,provider_id=%provider_id,job_id=%run.command_id,error_id=%e.id,error_code=e.cause.code().grpc_code(),phase=TaskPhase::Failed as i32,"subscription execution failed");
                     failure = Some(subscription_error_code(&e.cause));
@@ -1070,7 +1095,13 @@ impl Management {
                     .and_then(super::subscription_pull::failed_credential_revision),
             }
         };
+        let wait_started = Instant::now();
         let _gate = self.store.subscription_gate.lock().await;
+        if settlement_started.is_some() {
+            tracing::info!(target:"trove::management", subscription_id=%id, job_id=%run.command_id,
+                phase=TaskPhase::Publish as i32, stage_state="queued",
+                duration_ms=wait_started.elapsed().as_millis() as u64, "subscription settlement gate wait");
+        }
         let current = current_subscription(library, id).await?;
         let stage = match outcome.state {
             "failed" => TaskPhase::Failed,
@@ -1082,6 +1113,17 @@ impl Management {
             .finish_subscription(current.as_ref(), &run, outcome, self.store.now_ms())
             .await?;
         drop(_gate);
+        if let Some(started) = settlement_started {
+            let state = match stage {
+                TaskPhase::Done => "completed",
+                TaskPhase::Cancelled => "cancelled",
+                TaskPhase::Paused => "paused",
+                _ => "failed",
+            };
+            tracing::info!(target:"trove::management", subscription_id=%id, job_id=%run.command_id,
+                phase=TaskPhase::Cleanup as i32, stage_state=state,
+                duration_ms=started.elapsed().as_millis() as u64, "subscription settlement");
+        }
         if run.dry_request.is_none()
             && run.execution_node_id == self.store.node_id
             && stage != TaskPhase::Done
