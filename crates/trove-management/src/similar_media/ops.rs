@@ -223,6 +223,18 @@ struct LoadedCluster {
     members: Vec<LoadedClusterMember>,
 }
 
+impl LoadedCluster {
+    // Undo can restore an edge after analysis reassigned its rank.
+    fn member_at_rank(&self, rank: i64) -> Result<&LoadedClusterMember> {
+        let mut matches = self.members.iter().filter(|m| m.info.rank == rank);
+        let member = matches.next().ok_or(Error::NotFound)?;
+        if matches.next().is_some() {
+            return Err(Error::Conflict);
+        }
+        Ok(member)
+    }
+}
+
 struct LoadedClusterMember {
     info: ClusterMemberInfo,
     file_item: Item,
@@ -553,7 +565,6 @@ async fn load_cluster(library: &Library, cluster_item: &Item) -> Result<LoadedCl
     .await?;
     let mut all_edges = Vec::with_capacity(children.len());
     let mut members = Vec::with_capacity(children.len());
-    let mut ranks = BTreeSet::new();
     let mut files = BTreeSet::new();
 
     for (summary, edge) in children {
@@ -578,7 +589,7 @@ async fn load_cluster(library: &Library, cluster_item: &Item) -> Result<LoadedCl
             .and_then(Value::as_i64)
             .filter(|&rank| rank > 0)
             .ok_or(Error::Schema)?;
-        if !ranks.insert(rank) || !files.insert(summary.id.clone()) {
+        if !files.insert(summary.id.clone()) {
             return Err(Error::Conflict);
         }
         let clarity_score = edge
@@ -1238,11 +1249,7 @@ impl Management {
         let loaded = load_cluster(&library, &cluster_item).await?;
 
         let selected = if let Some(target_rank) = rank {
-            let member = loaded
-                .members
-                .iter()
-                .find(|m| m.info.rank == target_rank)
-                .ok_or(Error::NotFound)?;
+            let member = loaded.member_at_rank(target_rank)?;
             Some((
                 member.info.rank,
                 member.info.file_id.clone(),
@@ -1352,22 +1359,13 @@ impl Management {
 
         // 1. Resolve and validate keep_file.
         let keep_member = match (params.keep_rank, params.keep_file_id.as_deref()) {
-            (Some(r), Some(fid)) => {
-                let by_rank = loaded
-                    .members
-                    .iter()
-                    .find(|m| m.info.rank == r)
-                    .ok_or(Error::NotFound)?;
-                if by_rank.info.file_id != fid {
+            (Some(r), file_id) => {
+                let member = loaded.member_at_rank(r)?;
+                if file_id.is_some_and(|id| id != member.info.file_id.as_str()) {
                     return Err(Error::Conflict);
                 }
-                by_rank
+                member
             }
-            (Some(r), None) => loaded
-                .members
-                .iter()
-                .find(|m| m.info.rank == r)
-                .ok_or(Error::NotFound)?,
             (None, Some(fid)) => loaded
                 .members
                 .iter()
@@ -1416,11 +1414,7 @@ impl Management {
             }
         } else {
             for &rank in &params.merge_ranks {
-                let target = loaded
-                    .members
-                    .iter()
-                    .find(|m| m.info.rank == rank)
-                    .ok_or(Error::NotFound)?;
+                let target = loaded.member_at_rank(rank)?;
                 if target.info.file_id == keep_file_id || target.info.cas_hash == keep_cas_hash {
                     return Err(Error::Invalid(
                         "cannot merge the keep file or a member sharing keep CAS hash",
@@ -2432,6 +2426,14 @@ impl Management {
                     .await
                     .map_err(catalog_err)?;
                 let loaded = load_cluster(&library, &cluster_item).await?;
+
+                if loaded
+                    .members
+                    .windows(2)
+                    .any(|pair| pair[0].info.rank == pair[1].info.rank)
+                {
+                    continue;
+                }
 
                 // Only consider live non-empty represented members.
                 let live_members: Vec<&LoadedClusterMember> = loaded

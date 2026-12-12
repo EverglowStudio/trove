@@ -2690,3 +2690,146 @@ async fn regression_p1_undo_immediately_restores_dissolved_and_partial_clusters(
 
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_undo_isolates_rank_conflicts_to_ambiguous_selections_and_auto_preview() {
+    use weft_core::items::{ItemPropertyMutation, ItemPropertyValue};
+
+    let h = Harness::open().await;
+    for (num, count) in [(73_u8, 3), (74, 2)] {
+        let mut files = Vec::new();
+        for rank in 1..=count {
+            let name = format!("cluster-{num}-{rank}.mp4");
+            let file = h.import_bytes(&name, &[num + 2 * rank; 1024]).await;
+            let member = h
+                .create_member(&name, &file, "original", 9000, "S", 1080, 0, None)
+                .await;
+            files.push(member.file_id);
+        }
+        let specs: Vec<_> = files
+            .iter()
+            .enumerate()
+            .map(|(i, id)| ClusterMemberSpec {
+                file_id: id,
+                rank: i as i64 + 1,
+                clarity_score: 9000,
+                clarity_grade: "S",
+                effective_resolution: 1080,
+                similarity_bps: 10000,
+                match_note: None,
+            })
+            .collect();
+        h.create_cluster(i64::from(num), SIM_TIER_EXACT, "video", &specs)
+            .await;
+    }
+
+    let inspect = |rank| Command::Inspect {
+        workspace_id: WORKSPACE.into(),
+        cluster_key: Some("G00073".into()),
+        cluster_id: None,
+        rank,
+    };
+    let merge = |keep_rank, merge_rank| Command::Canonicalize {
+        workspace_id: WORKSPACE.into(),
+        command_id: Uuid::now_v7().to_string(),
+        cluster_key: Some("G00073".into()),
+        cluster_id: None,
+        keep_rank: Some(keep_rank),
+        keep_file_id: None,
+        merge_ranks: vec![merge_rank],
+        merge_file_ids: vec![],
+        expected_keep_size: None,
+    };
+    let Reply::Canonicalize {
+        canonicalize_id, ..
+    } = h.call_rpc(merge(1, 2)).await.unwrap()
+    else {
+        panic!("expected partial merge");
+    };
+    let Reply::Inspect { members, .. } = h.call_rpc(inspect(None)).await.unwrap() else {
+        panic!("expected surviving members");
+    };
+    assert_eq!(members[1].rank, 3);
+
+    // The next analysis cycle moves the surviving third member to rank two.
+    h.library()
+        .apply(
+            Uuid::now_v7().to_string(),
+            None,
+            vec![ItemMutation::EditEdgeProperties {
+                edge_id: members[1].edge_id.clone(),
+                mutations: [(SIM_RANK, 2), (SIM_SORT_ORDINAL, (73_i64 << 16) | 2)]
+                    .into_iter()
+                    .map(|(key, value)| ItemPropertyMutation::MapSet {
+                        path: vec![],
+                        key: key.into(),
+                        value: ItemPropertyValue::Json(value.into()),
+                    })
+                    .collect(),
+            }],
+        )
+        .await
+        .unwrap();
+    h.call_rpc(Command::Undo {
+        workspace_id: WORKSPACE.into(),
+        command_id: Uuid::now_v7().to_string(),
+        canonicalize_id: Some(canonicalize_id),
+    })
+    .await
+    .unwrap();
+
+    let before = h.library().state().await.unwrap().applied_version;
+    let Reply::Inspect { members, .. } = h.call_rpc(inspect(None)).await.unwrap() else {
+        panic!("expected restored cluster");
+    };
+    assert_eq!(
+        members.iter().map(|m| m.rank).collect::<Vec<_>>(),
+        [1, 2, 2]
+    );
+    assert!(matches!(
+        h.call_rpc(inspect(Some(1))).await.unwrap(),
+        Reply::Inspect {
+            selected_rank: Some(1),
+            ..
+        }
+    ));
+    for command in [inspect(Some(2)), merge(2, 1), merge(1, 2)] {
+        assert_eq!(
+            h.call_rpc(command).await.unwrap_err().code,
+            connectrpc::ErrorCode::Aborted
+        );
+    }
+    let Reply::PreviewAuto {
+        candidates,
+        total_clusters,
+        total_reclaimable_bytes,
+    } = h
+        .call_rpc(Command::PreviewAuto {
+            workspace_id: WORKSPACE.into(),
+            limit: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected preview of the unaffected cluster");
+    };
+    assert_eq!(total_clusters, 1);
+    assert_eq!(total_reclaimable_bytes, 1024);
+    assert_eq!(candidates[0].cluster_key, "G00074");
+    assert_eq!(h.library().state().await.unwrap().applied_version, before);
+
+    h.call_rpc(Command::Canonicalize {
+        workspace_id: WORKSPACE.into(),
+        command_id: Uuid::now_v7().to_string(),
+        cluster_key: Some("G00073".into()),
+        cluster_id: None,
+        keep_rank: None,
+        keep_file_id: Some(members[1].file_id.clone()),
+        merge_ranks: vec![],
+        merge_file_ids: vec![members[2].file_id.clone()],
+        expected_keep_size: None,
+    })
+    .await
+    .unwrap();
+    h.close().await;
+}
