@@ -424,10 +424,9 @@ final class MediaModel: ObservableObject {
             try await self.closeRuntime(preservingRemux: request)
             self.selectedLibraryEntry = request.entry
             try self.requireRemuxCurrent(request)
-            guard let file = request.entry.file else { throw LibraryError.InvalidInput }
+            guard request.entry.file != nil else { throw LibraryError.InvalidInput }
             self.lifecycle = "Opening original for probe"
-            let original = try await library.library.openItem(itemId: request.entry.itemId,
-                expectedHash: file.hash, expectedSize: file.size)
+            let original = try await library.library.openEntry(entry: request.entry)
             request.original = original
             self.libraryMedia = original
             let media = original.media()
@@ -658,11 +657,10 @@ final class MediaModel: ObservableObject {
             let comicFormat: ComicFormat?
             let videoContentType: String
             if let library {
-                guard let entry = selectedLibraryEntry, let file = entry.file else {
+                guard let entry = selectedLibraryEntry, entry.file != nil else {
                     throw LibraryError.InvalidInput
                 }
-                let selected = try await library.library.openItem(itemId: entry.itemId,
-                    expectedHash: file.hash, expectedSize: file.size)
+                let selected = try await library.library.openEntry(entry: entry)
                 // The selection owns the source even while the renderer holds media().
                 libraryMedia = selected
                 let info = selected.info()
