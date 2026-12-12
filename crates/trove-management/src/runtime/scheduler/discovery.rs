@@ -106,6 +106,12 @@ async fn refresh(
                 states::Column::NextCheckAtMs,
             ])
             .filter(states::Column::WorkspaceId.eq(&space.workspace_id))
+            // Only ordinary, unpaused schedules are determined by "enabled"
+            // alone. A restored disabled item can still have a dry-run window
+            // whose due time was cleared on deletion. Reconcile these under
+            // the gate using the same rule as admission.
+            .filter(states::Column::PausedReason.is_null())
+            .filter(states::Column::BackfillWindows.eq(b"[]".to_vec()))
             .filter(
                 states::Column::SubscriptionItemId
                     .is_in(page.page.entries.iter().map(|e| e.item.id.clone())),
