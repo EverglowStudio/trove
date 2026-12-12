@@ -15,7 +15,7 @@ const action = { kind: "external_operation", target_node_id: "node", provider: "
 const message = { type: "relay_import", action, route_mode: "direct" };
 const quote = {
   quote_digest: "a".repeat(64), confirmation_digest: "b".repeat(64), display_name: "item.zip",
-  preview_complete: true, cost: "0.10", rate: "1", size_bytes: 1024, expires_at_ms: 10_000
+  preview_complete: true, cost: "0.10", rate: "1", size_bytes: 1024, expires_at_ms: 60_000
 };
 const prior = {
   target_node_id: "node", provider: "relay", target: "asset", operation_id: "original",
@@ -111,7 +111,8 @@ test("resume only the persisted operation, including confirmed, uncertain, faile
     [{ state: "accepted" }, ["inspect", "publish"]],
     [{ state: "accepted", ready_digest: ready }, ["get", "publish"]],
     [{ state: "unknown" }, ["get"]], [{ state: "dispatch_fenced" }, ["get"]],
-    [{ state: "rejected" }, []], [{ state: "not_sent" }, []], [{ cancel_requested: true }, []],
+    [{ state: "rejected" }, []], [{ state: "not_sent" }, ["quote", "confirm", "dispatch", "inspect", "publish"]],
+    [{ cancel_requested: true }, []],
     [{ state: "accepted", error_message: "inspection_rejected" }, []],
     [{ state: "accepted", error_message: "inspection_unknown" }, ["inspect"]],
     [{ state: "accepted", job_command_id: "job" }, []],
@@ -145,6 +146,38 @@ test("re-quote only an explicit need_confirm and at most once", async () => {
     assert.ok(f.calls.slice(1).every((c) => c.operation.operation_id === prior.operation_id));
     assert.notEqual(f.calls[3].operation.confirmation_id, f.calls[6].operation.confirmation_id);
   }
+});
+
+test("resume requires the original target node and active operation; a missing receipt cannot create another order", async () => {
+  const resume = { target_node_id: "node", operation_id: "original" };
+  const f = fixture();
+  assert.equal((await f.run({ ...message, resume: { ...resume, target_node_id: "other" } })).result.code, "conflict");
+  assert.deepEqual(f.ops(), []);
+  assert.equal((await f.run({ ...message, resume })).result.code, "conflict");
+  assert.deepEqual(f.ops(), ["list"]);
+  const g = fixture({ existing: { ...prior, operation_id: "unrelated" } });
+  assert.equal((await g.run({ ...message, resume })).result.code, "conflict");
+  assert.deepEqual(g.ops(), ["list"]);
+});
+
+test("not_sent waits for another explicit click before requoting the same operation", async () => {
+  let first = true;
+  const f = fixture({ override(op, result) {
+    if (first && op.op === "dispatch") {
+      first = false;
+      const reply = result();
+      reply.result.state = "not_sent";
+      return reply;
+    }
+  } });
+  const initial = (await f.run(message)).result.result;
+  assert.equal(initial.state, "not_sent");
+  assert.equal(f.ops().at(-1), "dispatch");
+  const resume = { target_node_id: initial.target_node_id, operation_id: initial.operation_id };
+  const again = await f.run({ ...click({ operation_id: "unused" }), resume });
+  assert.equal(again.result.result.published_file_id, "file");
+  assert.equal(again.result.result.operation_id, initial.operation_id);
+  assert.deepEqual(f.ops().slice(6), ["list", "quote", "confirm", "dispatch", "inspect", "publish"]);
 });
 
 test("refuse stale, incomplete and mismatched paid terms and stop after a bad confirmation", async () => {
@@ -193,7 +226,7 @@ test("uncertain writes only Get the original operation, with or without a lost j
   assert.deepEqual(f.ops(), ["list", "get", "confirm", "dispatch", "get"]);
 });
 
-test("back off pending inspections, coalesce concurrent clicks and let another item proceed", async () => {
+test("space upstream calls, coalesce duplicate clicks and allow other items to progress while polling", async () => {
   const pause = Promise.withResolvers(), sleeping = Promise.withResolvers();
   let inspections = 0;
   const f = fixture({
@@ -214,7 +247,7 @@ test("back off pending inspections, coalesce concurrent clicks and let another i
   await f.run(click({ target: "second", selected_key: "second" }));
   pause.resolve();
   assert.equal((await first).result.result.published_file_id, "file");
-  assert.deepEqual(f.delays, [2000, 4000]);
+  assert.deepEqual(f.delays, [2000, 2000, 2000, 30_000, 30_000, 2000]);
   for (const step of ["select", "confirm", "dispatch", "publish"]) assert.equal(f.ops().filter((s) => s === step).length, 1);
 });
 
@@ -227,12 +260,14 @@ test("stop pending inspections within 15 minutes, retaining the last real receip
   } });
   const reply = await f.run(message);
   const wait = f.delays.reduce((total, ms) => total + ms, 0);
-  assert.ok(wait >= 880_000 && wait <= 900_000);
+  assert.equal(wait, 870_000);
   assert.equal(reply.result.result.state, "accepted");
   assert.ok(f.ops().slice(1).every((op) => op === "inspect"));
 });
 
 test("worker accepts only an explicit extension page request and finishes without a popup consumer", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now += 2_000);
   const saved = globalThis.chrome;
   t.after(() => { globalThis.chrome = saved; });
   const id = "a".repeat(32);

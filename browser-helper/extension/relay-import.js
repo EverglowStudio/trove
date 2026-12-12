@@ -2,6 +2,8 @@ import { uuidv7 } from "./uuidv7.js";
 
 const LIST_LIMIT = 128;
 const INSPECT_WINDOW_MS = 15 * 60_000;
+const POLL_INTERVAL_MS = 30_000;
+const REQUEST_INTERVAL_MS = 2_000;
 
 function nonempty(value) {
   return typeof value === "string" && value.trim().length > 0;
@@ -52,7 +54,7 @@ function currentQuote(quote, now) {
 
 function stopped(receipt, manualInspection = false) {
   return receipt.cancel_requested || receipt.job_command_id || receipt.published_file_id
-    || (receipt.error_message && receipt.state !== "need_confirm"
+    || (receipt.error_message && !["need_confirm", "not_sent"].includes(receipt.state)
       && !(manualInspection && receipt.error_message === "inspection_unknown" && !receipt.ready_digest));
 }
 
@@ -65,18 +67,37 @@ export function createRelayImport({
   commandId = uuidv7
 }) {
   const pending = new Map();
-  return ({ action, route_mode }) => {
+  const nextRequest = new Map();
+  // Space upstream calls from all open popups. Local receipt checks and
+  // downloads already running on the node are independent of this queue.
+  async function admit(key) {
+    for (;;) {
+      const start = now();
+      const wait = (nextRequest.get(key) ?? 0) - start;
+      if (wait <= 0) {
+        for (const [k, until] of nextRequest) if (until <= start) nextRequest.delete(k);
+        nextRequest.set(key, start + REQUEST_INTERVAL_MS);
+        return;
+      }
+      await sleep(wait);
+    }
+  }
+  return ({ action, route_mode, resume }) => {
     if (!validSelection(action, route_mode)) return Promise.resolve(errorReply("invalid_request"));
+    if (resume !== undefined && (!nonempty(resume?.operation_id) || resume.target_node_id !== action.target_node_id)) {
+      return Promise.resolve(errorReply("conflict"));
+    }
     const select = action.operation;
     const key = JSON.stringify([action.target_node_id, action.provider, select.target,
       select.origin_provider, select.origin_source_target]);
     if (!pending.has(key)) {
-      pending.set(key, run(action).finally(() => pending.delete(key)));
+      pending.set(key, run(action, resume?.operation_id).finally(() => pending.delete(key)));
     }
     return pending.get(key);
   };
 
-  async function run({ target_node_id, provider, operation: select }) {
+  async function run({ target_node_id, provider, operation: select }, resumeId) {
+    const accountKey = JSON.stringify([target_node_id, provider, select.account_id ?? null]);
     const route = select.route_mode ? { route_mode: select.route_mode } : {};
     const rpc = async (operation) => {
       try {
@@ -97,11 +118,12 @@ export function createRelayImport({
     if (!listed(scoped)) return errorReply(scoped?.result?.code ?? "conflict", null, scoped);
 
     // A prior charge, publication or uncertain outcome takes precedence over a newer selection.
-    const canQuoteOrDispatch = (r) => ["selected", "quoted", "need_confirm"].includes(r.state);
+    const canQuoteOrDispatch = (r) => ["selected", "quoted", "need_confirm", "not_sent"].includes(r.state);
     const active = scoped.result.operations.filter((r) => r.state !== "withdrawn");
     active.sort((a, b) => Number(canQuoteOrDispatch(a)) - Number(canQuoteOrDispatch(b))
       || b.operation_id.localeCompare(a.operation_id) || b.revision - a.revision);
     let receipt = active[0];
+    if (resumeId && receipt?.operation_id !== resumeId) return errorReply("conflict", resumeId, scoped);
     let frame = { ...scoped, result: { type: "external_operation", result: receipt } };
     const operation_id = receipt?.operation_id ?? select.operation_id;
     const conflict = () => errorReply("conflict", operation_id, frame);
@@ -117,6 +139,8 @@ export function createRelayImport({
 
     // Never replay a write on a missing reply. Reconcile by original id, then stop.
     async function advance(operation) {
+      if (operation.op !== "confirm") await admit(accountKey);
+      if (operation.op === "dispatch" && !currentQuote(receipt.quote, now)) return false;
       frame = await rpc(operation);
       const result = frame?.result;
       const next = result?.type === "external_operation" && result.result;
@@ -213,7 +237,7 @@ export function createRelayImport({
         if (now() >= deadline) break;
       }
       if (!await advance(command("inspect"))) return frame;
-      delay = Math.min(delay ? 2 * delay : 2_000, 20_000);
+      delay = POLL_INTERVAL_MS;
     }
     return frame;
   }

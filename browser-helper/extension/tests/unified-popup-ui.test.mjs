@@ -762,15 +762,20 @@ test("An adapter can offer a single background import per owned target without s
   const calls = [];
   const imports = [];
   let complete;
+  let push;
+  let restored;
+  let lastResume;
   const api = {
     tabs: { query: async () => [{ id: 91, url: "https://article.example/item/900", title: "Test article" }] },
     scripting: { executeScript: async () => [] },
     runtime: {
+      onMessage: { addListener(fn) { push = fn; } },
       async sendMessage(message) {
         if (message.type === "bridge_snapshot") return { connected: true, state, unconfirmed: [] };
         if (message.type === "tab_sniff_state") return { media: [], observations: [] };
         if (message.type === "relay_import") {
           imports.push(message.action);
+          lastResume = message.resume;
           return new Promise((resolve) => { complete = resolve; });
         }
         if (message.type === "bridge_rpc") {
@@ -779,7 +784,8 @@ test("An adapter can offer a single background import per owned target without s
           if (kind === "check_catalog_dedup") return { result: { type: "catalog_dedup",
             dedup: { existing_work_ids: [], existing_media_ids: [] } } };
           calls.push(operation?.op ?? kind);
-          return { result: { type: "external_operations", operations: [] } };
+          const operations = restored && operation?.target === restored.target ? [restored] : [];
+          return { result: { type: "external_operations", operations } };
         }
         return {};
       }
@@ -820,6 +826,22 @@ test("An adapter can offer a single background import per owned target without s
   await other;
   assert.equal(ui.getState().relayRequestStates["file:a"].phase, "unconfirmed");
   assert.deepEqual(calls, ["list", "list"]);
+  restored = { ...receipt, job_command_id: null, published_file_id: null };
+  const resumed = await open();
+  const continueBtn = resumed.section.findAll((b) => b.dataset.relayImportReqId === "file:b")[0];
+  assert.equal(continueBtn.textContent, "继续入库");
+  push({ type: "bridge_state_push", connected: true,
+    state: { ...state, preferences: { capture_target_node_id: "mac-local" } } });
+  assert.equal(resumed.section.findAll((b) => b.dataset.relayImportReqId === "file:b").length, 0);
+  await continueBtn.emit("click");
+  assert.equal(imports.length, 2);
+  push({ type: "bridge_state_push", connected: true, state });
+  const continuing = resumed.section.findAll((b) => b.dataset.relayImportReqId === "file:b")[0].emit("click");
+  assert.deepEqual(lastResume, { target_node_id, operation_id: operation.operation_id });
+  complete({ result: { type: "external_operation", result: receipt } });
+  await continuing;
+  assert.equal(resumed.ui.getState().relayRequestStates["file:b"].phase, "published");
+  restored = undefined;
   optIn = "true";
   const ordinary = await open();
   assert.equal(ordinary.section.findAll((b) => b.dataset.relayImportReqId).length, 0);

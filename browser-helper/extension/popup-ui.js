@@ -840,6 +840,7 @@ export function initUnifiedUi({
 
     const next = {
       phase: "error",
+      targetNodeId: receipt.target_node_id ?? prev.targetNodeId,
       operationId: receipt.operation_id || prev.operationId || null,
       revision: receipt.revision ?? prev.revision ?? null,
       confirmationId: receipt.confirmation_id ?? null,
@@ -1106,10 +1107,11 @@ export function initUnifiedUi({
     const previous = relayRequestStates.get(req.id);
     if (relayBusy || !node?.online || !bridgeConnected || !relay.import_on_click
         || currentDescriptor?.relay !== relay || currentDescriptor.workExternalId !== req.work_external_id
+        || (previous?.targetNodeId && previous.targetNodeId !== targetNodeId)
         || previous?.phase === "importing") return;
 
     // Keep only transient display state here. Closing the popup must not cancel the import.
-    const pending = { ...(previous ?? emptyRelayState()), phase: "importing", errorMessage: null };
+    const pending = { ...(previous ?? emptyRelayState()), targetNodeId, phase: "importing", errorMessage: null };
     relayRequestStates.set(req.id, pending);
     const feedback = el("relay-feedback");
     if (feedback) feedback.textContent = "正在中转并导入，可关闭弹窗。";
@@ -1118,24 +1120,30 @@ export function initUnifiedUi({
       kind: "external_operation", provider: relay.provider, target_node_id: targetNodeId,
       operation: relaySelection(req, node)
     };
-    const response = await api.runtime.sendMessage({ type: "relay_import", action }).catch(() => null);
-    if (relayRequestStates.get(req.id) !== pending || effectiveCaptureNodeId() !== targetNodeId) return;
+    const message = { type: "relay_import", action };
+    if (previous?.operationId) {
+      message.resume = { target_node_id: targetNodeId, operation_id: previous.operationId };
+    }
+    const response = await api.runtime.sendMessage(message).catch(() => null);
+    if (relayRequestStates.get(req.id) !== pending) return;
     const result = response?.result;
     const receipt = result?.type === "external_operation" ? result.result : null;
     let next;
     if (receipt?.operation_id && Number.isSafeInteger(receipt.revision) && receipt.revision > 0
         && receipt.target_node_id === targetNodeId
-        && receipt.provider === relay.provider && receipt.target === req.selected_key) {
+        && receipt.provider === relay.provider && receipt.target === req.selected_key
+        && (!message.resume || message.resume.operation_id === receipt.operation_id)) {
       next = applyExternalReceiptToRelayState(previous, receipt);
     } else if (isUncertainExternalResult(result) || !result || receipt) {
       const opId = isUncertainExternalResult(result) ? result.operation_id : previous?.operationId;
       next = { ...pending, phase: "unconfirmed", operationId: opId ?? null,
         errorMessage: "暂未收到匹配的导入回执，请查询原任务状态。" };
     } else {
-      next = { ...pending, phase: "error", operationId: result.operation_id ?? previous?.operationId ?? null,
+      next = { ...pending, phase: "error", operationId: previous?.operationId ?? null,
         errorMessage: `中转导入失败 (${result.code ?? "host_unavailable"})` };
     }
     relayRequestStates.set(req.id, next);
+    if (effectiveCaptureNodeId() !== targetNodeId) return;
     if (feedback) feedback.textContent = relayProgress(next);
     renderRelayCard();
     if (next.phase === "published") await queryCatalogDedup();
@@ -1710,7 +1718,12 @@ export function initUnifiedUi({
 
           const actions = doc.createElement("div");
           actions.className = "relay-actions";
-          if (oneClick && ["idle", "error", "cancelled", "quoted", "confirmed", "needs_requote", "accepted"].includes(st.phase)) {
+          if (oneClick && st.targetNodeId && st.targetNodeId !== effectiveCaptureNodeId()) {
+            const warning = doc.createElement("span");
+            warning.className = "detail warn-text";
+            warning.textContent = "目标节点已切换，请返回原节点查看任务。";
+            actions.append(warning);
+          } else if (oneClick && ["idle", "error", "cancelled", "quoted", "confirmed", "needs_requote", "accepted"].includes(st.phase)) {
             const importBtn = doc.createElement("button");
             importBtn.type = "button";
             importBtn.className = "primary-btn small-btn";
