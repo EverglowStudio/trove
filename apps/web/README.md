@@ -112,6 +112,17 @@ its required identities and checks are described in
 [`e2e/fixtures.ts`](e2e/fixtures.ts). Tests reject missing or mismatched inputs.
 Do not write to the same Cargo cache from concurrent builds.
 
+The full Chrome suite also needs these inputs before starting the build.
+
+- Set `TROVE_M11_NATIVE_ARCHIVES` to the [Komga archive fixtures](https://github.com/gotson/komga/tree/7f71808798923f91c2166c21d1f70ee31934cd40/komga/src/test/resources/archives). The suite checks both file digests.
+- Use the [authenticated Library fixture](../../crates/trove-ffi/examples/web_library_fixture/README.md) for `TROVE_LIBRARY_INPUT`. Pass its temporary credential as `TROVE_LIBRARY_TOKEN` in the test process environment only.
+- Provision [Library image and thumbnail inputs](e2e/library-support/README.md) in `TROVE_LIBRARY_ROI_INPUT` and a real remux probe receipt in `TROVE_M13_REMUX_INPUT`. All Library hosts must accept the same test credential.
+
+Run only one preview at a time on ports 4186, 4196 and 4197. For a focused
+local change, pass spec paths to `bun run --cwd apps/web test:browser`
+after building the contract app. The full suite includes a real five-minute
+ticket expiry and fails if any required input is missing.
+
 ```sh
 export CARGO_BUILD_JOBS=2
 export CARGO_INCREMENTAL=0

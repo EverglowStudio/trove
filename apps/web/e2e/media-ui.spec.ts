@@ -3,6 +3,10 @@ import type {} from "../src/images/evidence.ts";
 import type {} from "../src/reader/evidence.ts";
 
 const colors = [[220, 32, 32, 255], [32, 200, 32, 255], [32, 64, 220, 255], [230, 210, 32, 255]];
+const closedThumbnail = {
+  compressed: "0", decoded: "0", resources: 0, inFlight: 0,
+  closeResult: { firstError: null, cleanupErrors: [], omittedCleanupErrors: 0 },
+};
 
 for (const identity of ["image-rgb", "image-orientation", "image-alpha", "image-icc"]) {
   test(`${identity}: real canvas pixels, source-only image, viewport and close`, async ({ page }, info) => {
@@ -126,7 +130,7 @@ test.describe("high-DPI image presentation", () => {
       await expect(page.locator(".native-surface > canvas, .file-thumbnail canvas")).toHaveCount(0);
       await expect.poll(() => page.evaluate(() => window.__troveUi.thumbnails())).toMatchObject({ retained: 0, draining: 0, working: false, failure: null });
       for (const budget of await page.evaluate(() => window.__troveUi.thumbnails().lastClosed)) {
-        expect(budget).toEqual({ compressed: "0", decoded: "0", resources: 0, inFlight: 0 });
+        expect(budget).toEqual(closedThumbnail);
       }
     } finally {
       await info.attach("dpr2-presentation.json", { body: JSON.stringify(observations), contentType: "application/json" });
@@ -186,7 +190,7 @@ test("selected files paginate with at most four real thumbnail surfaces", async 
   await expect(page.locator(".file-thumbnail canvas")).toHaveCount(0);
   await expect.poll(() => page.evaluate(() => window.__troveUi.thumbnails())).toMatchObject({ retained: 0, draining: 0, working: false, failure: null });
   for (const budget of await page.evaluate(() => window.__troveUi.thumbnails().lastClosed)) {
-    expect(budget).toEqual({ compressed: "0", decoded: "0", resources: 0, inFlight: 0 });
+    expect(budget).toEqual(closedThumbnail);
   }
 });
 
