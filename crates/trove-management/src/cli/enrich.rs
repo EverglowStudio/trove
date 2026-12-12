@@ -6,7 +6,11 @@ use trove_management::api::*;
 
 #[derive(Args)]
 pub(super) struct EnrichArgs {
-    #[arg(long, global = true, help = "库的 workspace ID（scan 时默认从 profile 读取）")]
+    #[arg(
+        long,
+        global = true,
+        help = "库的 workspace ID（scan 时默认从 profile 读取）"
+    )]
     workspace: Option<String>,
     #[command(subcommand)]
     command: EnrichCommand,
@@ -339,7 +343,9 @@ pub(super) fn parse_account_bindings(raw: &[String]) -> Result<Vec<EnrichAccount
         let provider = provider.trim();
         let rhs = rhs.trim();
         if provider.is_empty() || rhs.is_empty() {
-            return Err(Failure::Local("--account 的 provider 和 account_id 不能为空"));
+            return Err(Failure::Local(
+                "--account 的 provider 和 account_id 不能为空",
+            ));
         }
         let (account_id, credential_revision) = match rhs.rsplit_once('@') {
             Some((acct, rev_str)) if !acct.is_empty() => {

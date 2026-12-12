@@ -2,8 +2,7 @@
 
 use std::sync::Arc;
 use trove_core::library::{
-    ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemProperties, ItemRef,
-    Library,
+    ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemProperties, ItemRef, Library,
     catalog::{
         self, ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, Assertion, CONFIRMED_PROPERTY, ExternalId,
         FILE_TYPE, MEDIA_SIMILARITY_SCHEMA_ID, MEDIA_SIMILARITY_SCHEMA_V2_ID,
@@ -233,7 +232,10 @@ async fn create_cluster_with_savings(
     cluster_props.insert(SIM_CLUSTER_KEY.into(), cluster_key.into());
     cluster_props.insert(SIM_CLUSTER_NUM.into(), cluster_num.into());
     cluster_props.insert(SIM_MEMBER_COUNT.into(), member_count.into());
-    cluster_props.insert(SIM_RECLAIMABLE_BYTES.into(), (reclaimable_bytes as i64).into());
+    cluster_props.insert(
+        SIM_RECLAIMABLE_BYTES.into(),
+        (reclaimable_bytes as i64).into(),
+    );
     cluster_props.insert(SIM_SAVINGS_BAND.into(), savings_band.into());
     cluster_props.insert(SIM_ALGO_VERSION.into(), 1.into());
 
@@ -510,9 +512,21 @@ async fn media_similarity_schema_is_additive_v4_compatible_and_isolated_from_hyd
         })
         .collect();
     assert_eq!(v3_defs.len(), 9);
-    assert!(v3_defs.iter().any(|d| d.name == SIM_RECLAIMABLE_BYTES && d.value_index));
-    assert!(v3_defs.iter().any(|d| d.name == SIM_SAVINGS_BAND && d.value_index));
-    assert!(v3_defs.iter().any(|d| d.name == SIM_CANONICALIZE_RECEIPT && !d.value_index));
+    assert!(
+        v3_defs
+            .iter()
+            .any(|d| d.name == SIM_RECLAIMABLE_BYTES && d.value_index)
+    );
+    assert!(
+        v3_defs
+            .iter()
+            .any(|d| d.name == SIM_SAVINGS_BAND && d.value_index)
+    );
+    assert!(
+        v3_defs
+            .iter()
+            .any(|d| d.name == SIM_CANONICALIZE_RECEIPT && !d.value_index)
+    );
 
     // 4. Edge allowlist accepts all similarity member properties and rejects foreign keys.
     let mut allowed = ItemProperties::new();
@@ -1123,10 +1137,7 @@ async fn similar_media_view_renders_four_tiers_orders_by_sort_ordinal_and_requir
         .unwrap();
     assert_eq!(clip_bands.entries.len(), 1);
     assert_eq!(clip_bands.entries[0].name, SIM_SAVINGS_UNDER_50MB);
-    let ViewTarget::Directory {
-        key: clip_band_dir,
-    } = clip_bands.entries[0].target.clone()
-    else {
+    let ViewTarget::Directory { key: clip_band_dir } = clip_bands.entries[0].target.clone() else {
         panic!("expected clip savings band directory");
     };
     let clip_page = saved
@@ -1177,10 +1188,7 @@ async fn similar_media_view_renders_four_tiers_orders_by_sort_ordinal_and_requir
         .unwrap();
     assert_eq!(edit_bands.entries.len(), 1);
     assert_eq!(edit_bands.entries[0].name, SIM_SAVINGS_UNDER_50MB);
-    let ViewTarget::Directory {
-        key: edit_band_dir,
-    } = edit_bands.entries[0].target.clone()
-    else {
+    let ViewTarget::Directory { key: edit_band_dir } = edit_bands.entries[0].target.clone() else {
         panic!("expected edit savings band directory");
     };
     let edit_page = saved
@@ -1217,22 +1225,48 @@ async fn similar_media_savings_bands_partition_clusters_and_filter_zero_byte_fil
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
 
-    let a1 = seed_work_file_with_size(&library, "Huge A", "a1.mp4", "video/mp4", b"a1", 3 * GIB).await;
-    let a2 = seed_work_file_with_size(&library, "Huge B", "a2.mp4", "video/mp4", b"a2", 2 * GIB + 512 * MIB).await;
+    let a1 =
+        seed_work_file_with_size(&library, "Huge A", "a1.mp4", "video/mp4", b"a1", 3 * GIB).await;
+    let a2 = seed_work_file_with_size(
+        &library,
+        "Huge B",
+        "a2.mp4",
+        "video/mp4",
+        b"a2",
+        2 * GIB + 512 * MIB,
+    )
+    .await;
     let zero_stub =
         seed_work_file_with_size(&library, "Empty Stub", "empty.mp4", "video/mp4", b"", 0).await;
     let zero_stub_2 =
         seed_work_file_with_size(&library, "Empty Stub 2", "empty2.mp4", "video/mp4", b"", 0).await;
-    let b1 = seed_work_file_with_size(&library, "Large A", "b1.mp4", "video/mp4", b"b1", 1200 * MIB).await;
-    let b2 = seed_work_file_with_size(&library, "Large B", "b2.mp4", "video/mp4", b"b2", 800 * MIB).await;
-    let c1 = seed_work_file_with_size(&library, "Med A", "c1.mp4", "video/mp4", b"c1", 400 * MIB).await;
-    let c2 = seed_work_file_with_size(&library, "Med B", "c2.mp4", "video/mp4", b"c2", 350 * MIB).await;
-    let d1 = seed_work_file_with_size(&library, "Small A", "d1.mp4", "video/mp4", b"d1", 100 * MIB).await;
-    let d2 = seed_work_file_with_size(&library, "Small B", "d2.mp4", "video/mp4", b"d2", 80 * MIB).await;
-    let e1 = seed_work_file_with_size(&library, "Tiny A", "e1.mp4", "video/mp4", b"e1", 20 * MIB).await;
-    let e2 = seed_work_file_with_size(&library, "Tiny B", "e2.mp4", "video/mp4", b"e2", 10 * MIB).await;
-    let m1 = seed_work_file_with_size(&library, "Moved A", "m1.mp4", "video/mp4", b"m1", 600 * MIB).await;
-    let m2 = seed_work_file_with_size(&library, "Moved B", "m2.mp4", "video/mp4", b"m2", 550 * MIB).await;
+    let b1 = seed_work_file_with_size(
+        &library,
+        "Large A",
+        "b1.mp4",
+        "video/mp4",
+        b"b1",
+        1200 * MIB,
+    )
+    .await;
+    let b2 = seed_work_file_with_size(&library, "Large B", "b2.mp4", "video/mp4", b"b2", 800 * MIB)
+        .await;
+    let c1 =
+        seed_work_file_with_size(&library, "Med A", "c1.mp4", "video/mp4", b"c1", 400 * MIB).await;
+    let c2 =
+        seed_work_file_with_size(&library, "Med B", "c2.mp4", "video/mp4", b"c2", 350 * MIB).await;
+    let d1 = seed_work_file_with_size(&library, "Small A", "d1.mp4", "video/mp4", b"d1", 100 * MIB)
+        .await;
+    let d2 =
+        seed_work_file_with_size(&library, "Small B", "d2.mp4", "video/mp4", b"d2", 80 * MIB).await;
+    let e1 =
+        seed_work_file_with_size(&library, "Tiny A", "e1.mp4", "video/mp4", b"e1", 20 * MIB).await;
+    let e2 =
+        seed_work_file_with_size(&library, "Tiny B", "e2.mp4", "video/mp4", b"e2", 10 * MIB).await;
+    let m1 = seed_work_file_with_size(&library, "Moved A", "m1.mp4", "video/mp4", b"m1", 600 * MIB)
+        .await;
+    let m2 = seed_work_file_with_size(&library, "Moved B", "m2.mp4", "video/mp4", b"m2", 550 * MIB)
+        .await;
 
     // Band 01-2GB+: G00001 with 2 real videos + 1 represented 0-byte empty stub (stub MUST be filtered out).
     create_cluster_with_savings(
@@ -2069,8 +2103,14 @@ async fn similar_media_refresh_localization_is_tier_scoped_and_isolated_from_med
     )
     .await;
     let v_after_cluster = version_of(&library).await;
-    let (res, cluster_summary) =
-        localize_step(&owner, &library, &sim_plan, &v_after_v3_aux, &v_after_cluster).await;
+    let (res, cluster_summary) = localize_step(
+        &owner,
+        &library,
+        &sim_plan,
+        &v_after_v3_aux,
+        &v_after_cluster,
+    )
+    .await;
     assert!(!date_fp.matches_change_summary(&cluster_summary));
     assert!(!native_fp.matches_change_summary(&cluster_summary));
     assert!(!rated_fp.matches_change_summary(&cluster_summary));

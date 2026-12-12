@@ -151,7 +151,9 @@ pub struct WorkMetadataPatchResult {
 enum BodyAction {
     None,
     /// Write full text to an existing or newly created `trove:work_body`.
-    Upsert { text: String },
+    Upsert {
+        text: String,
+    },
     /// Retire any obsolete `trove:work_body` because replacement text fits inline (`<= 2 KiB`).
     Retire,
 }
@@ -458,9 +460,7 @@ impl Catalog<'_> {
         let effective_inline_summary: Option<String> = if !summary_locked {
             if let Some(summary) = &patch.summary {
                 Some(facts::truncate_summary(summary).to_owned())
-            } else if !body_locked
-                && let WorkBodyPatch::Set { text } = &patch.body
-            {
+            } else if !body_locked && let WorkBodyPatch::Set { text } = &patch.body {
                 Some(facts::truncate_summary(text).to_owned())
             } else {
                 None
@@ -509,15 +509,14 @@ impl Catalog<'_> {
 
         // Verify positive body CAS BEFORE emitting any graph mutation when body is touched
         // (or when caller explicitly passed `expected_body_version`).
-        let existing_body =
-            if !matches!(body_action, BodyAction::None)
-                || expected_body_version.is_some()
-                || effective_body_format.is_some()
-            {
-                self.find_work_body_with_edge(work_id).await?
-            } else {
-                None
-            };
+        let existing_body = if !matches!(body_action, BodyAction::None)
+            || expected_body_version.is_some()
+            || effective_body_format.is_some()
+        {
+            self.find_work_body_with_edge(work_id).await?
+        } else {
+            None
+        };
         let pinned_body = self
             .verify_and_pin_body_state(existing_body.as_ref(), expected_body_version)
             .await?;
@@ -787,7 +786,11 @@ impl Catalog<'_> {
         if let Some(rating) = patch.rating100 {
             if is_locked("rating100") {
                 skipped_locked_fields.insert("rating100".to_owned());
-            } else if work.properties.get(facts::RATING100).and_then(Value::as_i64) != Some(rating)
+            } else if work
+                .properties
+                .get(facts::RATING100)
+                .and_then(Value::as_i64)
+                != Some(rating)
             {
                 mutations.push(ItemMutation::SetProperty {
                     item: ItemRef::Id(work_id.to_owned()),
@@ -1242,9 +1245,7 @@ impl Catalog<'_> {
         if let Some(expected) = expected {
             match (&expected.body_item_id, existing_body) {
                 (None, Some(_)) => {
-                    return Err(ConnectError::aborted(
-                        "work body was concurrently created",
-                    ));
+                    return Err(ConnectError::aborted("work body was concurrently created"));
                 }
                 (None, None) => {
                     let empty_hash = blake3::hash(b"").to_hex();
@@ -1259,9 +1260,7 @@ impl Catalog<'_> {
                     return Ok(None);
                 }
                 (Some(_), None) => {
-                    return Err(ConnectError::aborted(
-                        "work body was concurrently deleted",
-                    ));
+                    return Err(ConnectError::aborted("work body was concurrently deleted"));
                 }
                 (Some(expected_id), Some((edge_id, live_body))) => {
                     if live_body.summary.id != *expected_id {
@@ -1342,7 +1341,8 @@ impl Catalog<'_> {
         let post_hash = blake3::hash(post.text.as_deref().unwrap_or("").as_bytes())
             .to_hex()
             .to_string();
-        if post.state.applied_version == pinned.applied_version && post_hash == pinned.content_blake3
+        if post.state.applied_version == pinned.applied_version
+            && post_hash == pinned.content_blake3
         {
             return Ok(());
         }
@@ -1376,7 +1376,10 @@ impl Catalog<'_> {
             &restore,
         ))
         .map_err(|_| ConnectError::internal("invalid work body rollback command"))?;
-        let cmd = format!("trove:catalog:work-body-rollback:{}", blake3::hash(&payload));
+        let cmd = format!(
+            "trove:catalog:work-body-rollback:{}",
+            blake3::hash(&payload)
+        );
         if self
             .library
             .apply(cmd, Some(post_retire_graph_version.clone()), restore)
@@ -1432,8 +1435,9 @@ impl Catalog<'_> {
         if restore.is_empty() {
             return Ok(());
         }
-        let payload = serde_json::to_vec(&("summary-rollback", post_graph_version, work_id, &restore))
-            .map_err(|_| ConnectError::internal("invalid summary rollback command"))?;
+        let payload =
+            serde_json::to_vec(&("summary-rollback", post_graph_version, work_id, &restore))
+                .map_err(|_| ConnectError::internal("invalid summary rollback command"))?;
         let cmd = format!(
             "trove:catalog:work-summary-rollback:{}",
             blake3::hash(&payload)
@@ -1519,10 +1523,7 @@ fn validate_patch_inputs(patch: &WorkMetadataPatch) -> Result<(), ConnectError> 
 
 /// Filter incoming publication properties on an existing `trove:work` to skip
 /// fields protected by `trove:locked_fields` (Codex P1-4).
-pub(super) fn filter_locked_publication_properties(
-    item: &Item,
-    properties: &mut ItemProperties,
-) {
+pub(super) fn filter_locked_publication_properties(item: &Item, properties: &mut ItemProperties) {
     let locked = facts::read_locked_fields(item);
     if locked.is_empty() {
         return;
@@ -1584,9 +1585,12 @@ mod race_tests {
     #[tokio::test]
     async fn body_retirement_aborts_and_restores_when_concurrent_body_edit_races_before_delete() {
         let dir = tempdir().unwrap();
-        let owner = Owner::open(&format!("sqlite:{}", dir.path().join("retire-race.sqlite").display()))
-            .await
-            .unwrap();
+        let owner = Owner::open(&format!(
+            "sqlite:{}",
+            dir.path().join("retire-race.sqlite").display()
+        ))
+        .await
+        .unwrap();
         let library = Library::local(owner.clone(), "retire-race-space");
         let catalog = library.catalog();
         catalog.initialize().await.unwrap();
@@ -1661,7 +1665,11 @@ mod race_tests {
         assert_eq!(err.code, ErrorCode::Aborted);
 
         // Concurrent body edit MUST be live, linked, and completely intact!
-        let live_body = catalog.find_work_body(&work_id).await.unwrap().expect("body restored");
+        let live_body = catalog
+            .find_work_body(&work_id)
+            .await
+            .unwrap()
+            .expect("body restored");
         assert_eq!(live_body.summary.id, body_id);
         assert!(live_body.summary.alive);
         let snap = client.item_body_get(body_key.clone()).await.unwrap();
@@ -1713,7 +1721,7 @@ mod race_tests {
 
     #[tokio::test]
     async fn patch_work_metadata_with_extra_mutations_aborts_atomically_on_mid_flight_graph_conflict()
-    {
+     {
         let dir = tempdir().unwrap();
         let owner = Owner::open(&format!(
             "sqlite:{}",

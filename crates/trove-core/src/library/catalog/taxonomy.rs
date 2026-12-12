@@ -14,7 +14,8 @@
 
 use super::{
     Assertion, CONFIRMED_PROPERTY, Catalog, SOURCE_PROPERTY, TAG_ALIAS_RELATION,
-    TAG_PARENT_RELATION, TAG_TYPE, assertion_mutation, facts, nonempty, person::CONFIDENCE_PROPERTY,
+    TAG_PARENT_RELATION, TAG_TYPE, assertion_mutation, facts, nonempty,
+    person::CONFIDENCE_PROPERTY,
 };
 use crate::library::{Item, ItemMutation, ItemProperties, ItemRef};
 use serde::{Deserialize, Serialize};
@@ -425,9 +426,7 @@ impl Catalog<'_> {
     ) -> Result<String, ConnectError> {
         assertion.validate()?;
         if alias_tag_id == canonical_tag_id {
-            return Err(ConnectError::invalid_argument(
-                "tag cannot alias itself",
-            ));
+            return Err(ConnectError::invalid_argument("tag cannot alias itself"));
         }
         let observed_version = self.library.state().await?.applied_version;
         let alias_tag = self.get(alias_tag_id.to_owned()).await?;
@@ -835,7 +834,10 @@ impl Catalog<'_> {
             }];
             let payload = serde_json::to_vec(&(&observed_version, &mutations))
                 .map_err(|_| ConnectError::internal("invalid tag taxonomy update command"))?;
-            let cmd = format!("trove:catalog:tag-taxonomy-update:{}", blake3::hash(&payload));
+            let cmd = format!(
+                "trove:catalog:tag-taxonomy-update:{}",
+                blake3::hash(&payload)
+            );
             self.library
                 .apply(cmd, Some(observed_version), mutations)
                 .await?;

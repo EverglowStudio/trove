@@ -155,7 +155,8 @@ impl RpcHarness {
         let mgmt_clone = management.clone();
         let server_task = if let Some(auth) = authorize {
             tokio::spawn(async move {
-                let rpc = Rpc::new(mgmt_clone, auth).with_lock_override_allowed(allow_lock_override);
+                let rpc =
+                    Rpc::new(mgmt_clone, auth).with_lock_override_allowed(allow_lock_override);
                 let service = connectrpc::ConnectRpcService::new(
                     Arc::new(rpc).register(connectrpc::Router::new()),
                 )
@@ -249,16 +250,25 @@ impl RpcHarness {
     ) -> (String, String, String) {
         let file = self.import_bytes(file_name, "video/mp4", bytes).await;
         let mut work_props = extra_props.unwrap_or_default();
-        work_props.insert(SOURCE_PROVIDER.into(), Value::String(source_provider.into()));
+        work_props.insert(
+            SOURCE_PROVIDER.into(),
+            Value::String(source_provider.into()),
+        );
 
         let art_props = ItemProperties::from([
-            (SOURCE_PROVIDER.into(), Value::String(source_provider.into())),
+            (
+                SOURCE_PROVIDER.into(),
+                Value::String(source_provider.into()),
+            ),
             (MEDIA_KIND.into(), Value::String("video".into())),
             (MEDIA_MIME.into(), Value::String("video/mp4".into())),
             (MEDIA_ROLE.into(), Value::String("primary".into())),
         ]);
         let loc_props = ItemProperties::from([
-            (SOURCE_PROVIDER.into(), Value::String(source_provider.into())),
+            (
+                SOURCE_PROVIDER.into(),
+                Value::String(source_provider.into()),
+            ),
             (SOURCE_REL_PATH.into(), Value::String(file_name.into())),
         ]);
         let rep_props = ItemProperties::from([
@@ -359,7 +369,13 @@ impl RpcHarness {
         )
     }
 
-    async fn create_catalog_record(&self, type_id: &str, title: &str, ns: &str, val: &str) -> String {
+    async fn create_catalog_record(
+        &self,
+        type_id: &str,
+        title: &str,
+        ns: &str,
+        val: &str,
+    ) -> String {
         let applied = self
             .library()
             .catalog()
@@ -436,7 +452,11 @@ impl RpcHarness {
     }
 }
 
-fn fixture_backend_for_url(url: &str, canonical_ext: &str, title: &str) -> Arc<FixtureMetadataLookup> {
+fn fixture_backend_for_url(
+    url: &str,
+    canonical_ext: &str,
+    title: &str,
+) -> Arc<FixtureMetadataLookup> {
     let fixture = Arc::new(FixtureMetadataLookup::new());
     fixture.register_provider(MetadataLookupProviderInfo {
         provider_id: PROVIDER_A.into(),
@@ -635,7 +655,12 @@ async fn enrichment_pipeline_rpc_end_to_end_scan_fetch_preview_resolve_apply_sta
     assert!(dry.dry_run);
     assert_eq!(dry.applied_works, 0);
     assert!(dry.dry_run_preview.as_option().is_some());
-    let before_work = harness.library().catalog().get(work_id.clone()).await.unwrap();
+    let before_work = harness
+        .library()
+        .catalog()
+        .get(work_id.clone())
+        .await
+        .unwrap();
     assert!(!before_work.properties.contains_key(facts::SUMMARY_PROPERTY));
 
     // 5b. EnrichApply live commits metadata into Catalog.
@@ -653,7 +678,12 @@ async fn enrichment_pipeline_rpc_end_to_end_scan_fetch_preview_resolve_apply_sta
     assert_eq!(applied.applied_works, 2);
     assert!(!applied.cancelled);
 
-    let live_work = harness.library().catalog().get(work_id.clone()).await.unwrap();
+    let live_work = harness
+        .library()
+        .catalog()
+        .get(work_id.clone())
+        .await
+        .unwrap();
     assert_eq!(
         live_work
             .properties
@@ -727,8 +757,13 @@ struct BlockingLookupBackend {
 impl MetadataLookupBackend for BlockingLookupBackend {
     fn list_providers(
         &self,
-    ) -> Pin<Box<dyn Future<Output = trove_management::Result<Vec<MetadataLookupProviderInfo>>> + Send + '_>>
-    {
+    ) -> Pin<
+        Box<
+            dyn Future<Output = trove_management::Result<Vec<MetadataLookupProviderInfo>>>
+                + Send
+                + '_,
+        >,
+    > {
         Box::pin(async {
             Ok(vec![MetadataLookupProviderInfo {
                 provider_id: PROVIDER_A.into(),
@@ -745,7 +780,8 @@ impl MetadataLookupBackend for BlockingLookupBackend {
     fn lookup_metadata(
         &self,
         invocation: MetadataLookupInvocation,
-    ) -> Pin<Box<dyn Future<Output = trove_management::Result<MetadataLookupResult>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = trove_management::Result<MetadataLookupResult>> + Send + '_>>
+    {
         let started = self.started.clone();
         Box::pin(async move {
             started.notify_one();
@@ -917,7 +953,10 @@ async fn promotion_rpcs_enforce_host_owned_policy_and_reject_canonical_to_canoni
         })
         .await
         .unwrap_err();
-    assert_eq!(hijack_member_err.code, connectrpc::ErrorCode::FailedPrecondition);
+    assert_eq!(
+        hijack_member_err.code,
+        connectrpc::ErrorCode::FailedPrecondition
+    );
 
     let hijack_work_err = client
         .promote_work(PromoteWorkRequest {
@@ -929,7 +968,10 @@ async fn promotion_rpcs_enforce_host_owned_policy_and_reject_canonical_to_canoni
         })
         .await
         .unwrap_err();
-    assert_eq!(hijack_work_err.code, connectrpc::ErrorCode::FailedPrecondition);
+    assert_eq!(
+        hijack_work_err.code,
+        connectrpc::ErrorCode::FailedPrecondition
+    );
 
     // 3. PromoteWork: host-authorized legacy import shell -> PROVIDER_A succeeds with dry_run + post_promotion_patch!
     let (legacy_work, legacy_art, _) = harness
@@ -959,7 +1001,10 @@ async fn promotion_rpcs_enforce_host_owned_policy_and_reject_canonical_to_canoni
         dry.outcome.as_known(),
         Some(WorkPromotionOutcomeKind::WORK_PROMOTION_OUTCOME_KIND_DRY_RUN)
     );
-    assert_eq!(dry.source_class.as_deref(), Some("legacy_import_shell:legacy-importer"));
+    assert_eq!(
+        dry.source_class.as_deref(),
+        Some("legacy_import_shell:legacy-importer")
+    );
     assert_eq!(dry.planned_members.len(), 1);
     assert_eq!(dry.planned_members[0].source_artifact_id, legacy_art);
 
@@ -985,8 +1030,18 @@ async fn promotion_rpcs_enforce_host_owned_policy_and_reject_canonical_to_canoni
         Some(WorkPromotionOutcomeKind::WORK_PROMOTION_OUTCOME_KIND_PROMOTED)
     );
     assert!(promoted.retired_source_work);
-    assert!(promoted.metadata_applied_fields.iter().any(|f| f == "summary"));
-    assert!(promoted.metadata_applied_fields.iter().any(|f| f == "ext.origin_kind"));
+    assert!(
+        promoted
+            .metadata_applied_fields
+            .iter()
+            .any(|f| f == "summary")
+    );
+    assert!(
+        promoted
+            .metadata_applied_fields
+            .iter()
+            .any(|f| f == "ext.origin_kind")
+    );
 
     let canon_202 = harness
         .library()
@@ -1043,7 +1098,14 @@ async fn patch_catalog_metadata_rpc_covers_ext_locks_body_cas_dry_run_and_privac
     assert!(dry.applied_fields.iter().any(|f| f == "title"));
     assert!(dry.applied_fields.iter().any(|f| f == "ext.k1"));
     assert_eq!(
-        harness.library().catalog().get(work_id.clone()).await.unwrap().summary.title,
+        harness
+            .library()
+            .catalog()
+            .get(work_id.clone())
+            .await
+            .unwrap()
+            .summary
+            .title,
         "Initial Title"
     );
 
@@ -1099,12 +1161,27 @@ async fn patch_catalog_metadata_rpc_covers_ext_locks_body_cas_dry_run_and_privac
         .await
         .unwrap()
         .into_owned();
-    assert!(locked_try.skipped_locked_fields.iter().any(|f| f == "title"));
-    assert!(locked_try.skipped_locked_fields.iter().any(|f| f == "ext.alpha"));
+    assert!(
+        locked_try
+            .skipped_locked_fields
+            .iter()
+            .any(|f| f == "title")
+    );
+    assert!(
+        locked_try
+            .skipped_locked_fields
+            .iter()
+            .any(|f| f == "ext.alpha")
+    );
     assert!(locked_try.applied_fields.iter().any(|f| f == "ext.gamma"));
     assert!(locked_try.applied_fields.iter().any(|f| f == "ext.beta"));
 
-    let live = harness.library().catalog().get(work_id.clone()).await.unwrap();
+    let live = harness
+        .library()
+        .catalog()
+        .get(work_id.clone())
+        .await
+        .unwrap();
     assert_eq!(live.summary.title, "Locked Title");
     let ext = live.properties.get(facts::EXT_PROPERTY).unwrap();
     assert_eq!(ext["alpha"], json!(1));
@@ -1493,13 +1570,15 @@ async fn unauthorized_caller_is_rejected_on_all_18_new_rpcs() {
         run_id: dummy.clone(),
         ..Default::default()
     }));
-    assert_denied!(client.enrich_resolve_decision(EnrichResolveDecisionRequest {
-        run_id: dummy.clone(),
-        work_item_id: dummy.clone(),
-        field_path: "title".into(),
-        resolution: EnrichManualResolution::ENRICH_MANUAL_RESOLUTION_APPLY.into(),
-        ..Default::default()
-    }));
+    assert_denied!(
+        client.enrich_resolve_decision(EnrichResolveDecisionRequest {
+            run_id: dummy.clone(),
+            work_item_id: dummy.clone(),
+            field_path: "title".into(),
+            resolution: EnrichManualResolution::ENRICH_MANUAL_RESOLUTION_APPLY.into(),
+            ..Default::default()
+        })
+    );
     assert_denied!(client.enrich_apply(EnrichApplyRequest {
         run_id: dummy.clone(),
         ..Default::default()
@@ -1561,10 +1640,12 @@ async fn unauthorized_caller_is_rejected_on_all_18_new_rpcs() {
         parent_tag_id: id(),
         ..Default::default()
     }));
-    assert_denied!(client.list_tag_taxonomy_conflicts(ListTagTaxonomyConflictsRequest {
-        workspace_id: WORKSPACE.into(),
-        ..Default::default()
-    }));
+    assert_denied!(
+        client.list_tag_taxonomy_conflicts(ListTagTaxonomyConflictsRequest {
+            workspace_id: WORKSPACE.into(),
+            ..Default::default()
+        })
+    );
 
     harness.close().await;
 }
@@ -1640,7 +1721,14 @@ async fn trove_cli_executes_catalog_and_enrich_subcommands_against_live_server()
     );
     let batch_res = harness
         .run_cli_json(
-            &["catalog", "--workspace", WORKSPACE, "patch-ext", "--json", "-"],
+            &[
+                "catalog",
+                "--workspace",
+                WORKSPACE,
+                "patch-ext",
+                "--json",
+                "-",
+            ],
             Some(batch_jsonl.as_bytes()),
         )
         .await;
@@ -1743,7 +1831,10 @@ async fn trove_cli_executes_catalog_and_enrich_subcommands_against_live_server()
             None,
         )
         .await;
-    assert_eq!(promo_live["outcome"], "WORK_PROMOTION_OUTCOME_KIND_PROMOTED");
+    assert_eq!(
+        promo_live["outcome"],
+        "WORK_PROMOTION_OUTCOME_KIND_PROMOTED"
+    );
 
     // 6. `trove catalog person link|unlink|merge` and `trove catalog tag alias|unalias|parent|unparent|conflicts`.
     let p1 = harness
@@ -2201,9 +2292,17 @@ async fn p1_1_lock_override_rejected_on_promote_work_and_unauthorized_remote_pat
     assert_eq!(unlock_err.code, connectrpc::ErrorCode::PermissionDenied);
 
     // Verify title and lock remain intact.
-    let live = remote.library().catalog().get(work_id.clone()).await.unwrap();
+    let live = remote
+        .library()
+        .catalog()
+        .get(work_id.clone())
+        .await
+        .unwrap();
     assert_eq!(live.summary.title, "User Locked Title");
-    assert!(facts::is_field_locked(&facts::read_locked_fields(&live), "title"));
+    assert!(facts::is_field_locked(
+        &facts::read_locked_fields(&live),
+        "title"
+    ));
     remote.close().await;
 
     // Host-granted remote override (`with_lock_override_allowed(true)`) succeeds.
@@ -2403,7 +2502,12 @@ async fn p1_2_patch_catalog_metadata_commits_scalars_authors_and_tags_atomically
         .unwrap_err();
     assert_eq!(conflict_err.code, connectrpc::ErrorCode::Aborted);
 
-    let live = harness.library().catalog().get(work_id.clone()).await.unwrap();
+    let live = harness
+        .library()
+        .catalog()
+        .get(work_id.clone())
+        .await
+        .unwrap();
     assert_eq!(live.summary.title, "After Atomic");
     assert!(
         live.properties
@@ -2427,7 +2531,12 @@ async fn p1_2_patch_catalog_metadata_commits_scalars_authors_and_tags_atomically
         )
         .await
         .unwrap();
-    assert!(tag_page.entries.iter().all(|e| e.item.title != "never-land-tag"));
+    assert!(
+        tag_page
+            .entries
+            .iter()
+            .all(|e| e.item.title != "never-land-tag")
+    );
 
     harness.close().await;
 }
@@ -2591,15 +2700,21 @@ struct LateCancelRacingBackend {
 impl MetadataLookupBackend for LateCancelRacingBackend {
     fn list_providers<'a>(
         &'a self,
-    ) -> Pin<Box<dyn Future<Output = trove_management::Result<Vec<MetadataLookupProviderInfo>>> + Send + 'a>>
-    {
+    ) -> Pin<
+        Box<
+            dyn Future<Output = trove_management::Result<Vec<MetadataLookupProviderInfo>>>
+                + Send
+                + 'a,
+        >,
+    > {
         self.inner.list_providers()
     }
 
     fn lookup_metadata<'a>(
         &'a self,
         invocation: MetadataLookupInvocation,
-    ) -> Pin<Box<dyn Future<Output = trove_management::Result<MetadataLookupResult>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = trove_management::Result<MetadataLookupResult>> + Send + 'a>>
+    {
         Box::pin(async move {
             let result = self.inner.lookup_metadata(invocation).await?;
             // Simulate a late `EnrichCancel` landing right before fetch finalizes state!
@@ -2620,7 +2735,8 @@ impl MetadataLookupBackend for LateCancelRacingBackend {
 async fn p1_5_enrich_cancel_refuses_cancelled_runs_preserves_state_and_stops_apply_resume() {
     let url = "https://catalog-a.example/works/p1-5";
     let fixture = fixture_backend_for_url(url, "work:p1-5", "P1-5 Work");
-    let harness = RpcHarness::open_local(PromotionSourcePolicy::standard(), Some(fixture.clone())).await;
+    let harness =
+        RpcHarness::open_local(PromotionSourcePolicy::standard(), Some(fixture.clone())).await;
     let client = harness.client().await;
 
     let mut props = ItemProperties::new();
@@ -2743,8 +2859,8 @@ async fn p1_5_enrich_cancel_refuses_cancelled_runs_preserves_state_and_stops_app
         .create_run(WORKSPACE, "full", "{}", "{}")
         .await
         .unwrap();
-    let v_json = serde_json::to_string(&harness.library().state().await.unwrap().applied_version)
-        .unwrap();
+    let v_json =
+        serde_json::to_string(&harness.library().state().await.unwrap().applied_version).unwrap();
     let body_ver_json = serde_json::to_string(
         &harness
             .library()
@@ -3000,7 +3116,12 @@ async fn p1_6_enrich_apply_dry_run_is_read_only_and_run_mutations_are_mutually_e
         .unwrap()
         .into_owned();
     assert_eq!(applied.applied_works, 1);
-    let live = harness.library().catalog().get(work_id.clone()).await.unwrap();
+    let live = harness
+        .library()
+        .catalog()
+        .get(work_id.clone())
+        .await
+        .unwrap();
     assert_eq!(
         live.properties
             .get(facts::SUMMARY_PROPERTY)
@@ -3093,8 +3214,13 @@ struct CountingLookupBackend {
 impl MetadataLookupBackend for CountingLookupBackend {
     fn list_providers<'a>(
         &'a self,
-    ) -> Pin<Box<dyn Future<Output = trove_management::Result<Vec<MetadataLookupProviderInfo>>> + Send + 'a>>
-    {
+    ) -> Pin<
+        Box<
+            dyn Future<Output = trove_management::Result<Vec<MetadataLookupProviderInfo>>>
+                + Send
+                + 'a,
+        >,
+    > {
         Box::pin(async {
             Ok(vec![MetadataLookupProviderInfo {
                 provider_id: PROVIDER_A.into(),
@@ -3111,7 +3237,8 @@ impl MetadataLookupBackend for CountingLookupBackend {
     fn lookup_metadata<'a>(
         &'a self,
         _invocation: MetadataLookupInvocation,
-    ) -> Pin<Box<dyn Future<Output = trove_management::Result<MetadataLookupResult>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = trove_management::Result<MetadataLookupResult>> + Send + 'a>>
+    {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Err(trove_management::Error::Invalid("should never be called")) })
     }
@@ -3130,7 +3257,10 @@ async fn p1_7_enrich_fetch_rejects_unknown_json_route_fields_and_empty_route_cho
     let good_json = r#"{"runId":"01950000-0000-7000-8000-000000000001","route":{"direct":true}}"#;
     let parsed_ok = serde_json::from_str::<EnrichFetchRequest>(good_json).unwrap();
     assert!(matches!(
-        parsed_ok.route.as_option().and_then(|r| r.selection.as_ref()),
+        parsed_ok
+            .route
+            .as_option()
+            .and_then(|r| r.selection.as_ref()),
         Some(route_choice::Selection::Direct(true))
     ));
 
@@ -3346,7 +3476,11 @@ async fn p1_8_cli_catalog_promote_exits_nonzero_and_outputs_valid_json_on_confli
         )
     });
     assert_eq!(report["outcome"], "WORK_PROMOTION_OUTCOME_KIND_CONFLICT");
-    assert!(report["conflictReason"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(
+        report["conflictReason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
 
     harness.close().await;
 }

@@ -65,7 +65,9 @@ impl AuthScopeKey {
                         return Err(Error::Invalid("invalid enrichment auth_scope segment"));
                     }
                 }
-                Ok(format!("acct:{library_id}:{account_id}:{credential_revision}"))
+                Ok(format!(
+                    "acct:{library_id}:{account_id}:{credential_revision}"
+                ))
             }
         }
     }
@@ -236,9 +238,7 @@ impl EnrichmentStore {
             .connect_timeout(Duration::from_secs(5))
             .acquire_timeout(Duration::from_secs(5));
         options.map_sqlx_sqlite_opts(move |opts| {
-            let opts = opts
-                .busy_timeout(Duration::from_secs(5))
-                .foreign_keys(true);
+            let opts = opts.busy_timeout(Duration::from_secs(5)).foreign_keys(true);
             if file_backed {
                 opts.create_if_missing(true)
                     .journal_mode(SqliteJournalMode::Wal)
@@ -412,7 +412,10 @@ impl EnrichmentStore {
             .col_expr(run::Column::FetchedCount, Expr::value(next_fetched))
             .col_expr(run::Column::CacheHitCount, Expr::value(next_cache_hit))
             .col_expr(run::Column::CacheMissCount, Expr::value(next_cache_miss))
-            .col_expr(run::Column::NegativeCacheHitCount, Expr::value(next_neg_hit))
+            .col_expr(
+                run::Column::NegativeCacheHitCount,
+                Expr::value(next_neg_hit),
+            )
             .col_expr(run::Column::CandidateCount, Expr::value(next_candidates))
             .col_expr(run::Column::AppliedCount, Expr::value(next_applied))
             .col_expr(

@@ -315,13 +315,12 @@ async fn checkpoint_sqlite_wal(owner: &Arc<Owner>, wal_path: &Path, high_water_b
                         .map(|meta| meta.len())
                         .unwrap_or(0);
                     if high_water_bytes > 0 && current_wal >= high_water_bytes {
-                        let previous_timeout =
-                            sqlx::query_scalar::<_, i64>("PRAGMA busy_timeout")
-                                .fetch_optional(&mut *conn)
-                                .await
-                                .ok()
-                                .flatten()
-                                .unwrap_or(DEFAULT_SQLITE_BUSY_TIMEOUT_MS);
+                        let previous_timeout = sqlx::query_scalar::<_, i64>("PRAGMA busy_timeout")
+                            .fetch_optional(&mut *conn)
+                            .await
+                            .ok()
+                            .flatten()
+                            .unwrap_or(DEFAULT_SQLITE_BUSY_TIMEOUT_MS);
                         if sqlx::query(PRAGMA_WAL_TRUNCATE_BUSY_TIMEOUT)
                             .execute(&mut *conn)
                             .await
@@ -781,11 +780,9 @@ mod tests {
                         .unwrap();
                     let blob = "a".repeat(32 * 1024);
                     for _ in 0..20 {
-                        conn.execute_unprepared(&format!(
-                            "INSERT INTO wal_test VALUES ('{blob}')"
-                        ))
-                        .await
-                        .unwrap();
+                        conn.execute_unprepared(&format!("INSERT INTO wal_test VALUES ('{blob}')"))
+                            .await
+                            .unwrap();
                     }
                     Ok(())
                 })
@@ -799,14 +796,8 @@ mod tests {
         let pinned_guard = activity.begin_owned();
         assert!(activity.is_active());
         assert!(
-            !wal_allows_warmup_step(
-                &owner,
-                Some(&wal_path),
-                &activity,
-                128 * 1024,
-                64 * 1024,
-            )
-            .await
+            !wal_allows_warmup_step(&owner, Some(&wal_path), &activity, 128 * 1024, 64 * 1024,)
+                .await
         );
         drop(pinned_guard);
         assert!(!activity.is_active());
@@ -817,14 +808,8 @@ mod tests {
             *activity.last_activity.lock().unwrap() = None;
         }
         assert!(
-            wal_allows_warmup_step(
-                &owner,
-                Some(&wal_path),
-                &activity,
-                128 * 1024,
-                64 * 1024,
-            )
-            .await
+            wal_allows_warmup_step(&owner, Some(&wal_path), &activity, 128 * 1024, 64 * 1024,)
+                .await
         );
         assert!(read_wal_bytes(Some(&wal_path)) < 128 * 1024);
 

@@ -779,7 +779,10 @@ mod tests {
                 format!("3761.{expected_ext}"),
                 "work_file_leaf mime={mime}"
             );
-            assert_eq!(facts.presentation.original_name.as_deref(), Some("3761.bin"));
+            assert_eq!(
+                facts.presentation.original_name.as_deref(),
+                Some("3761.bin")
+            );
         }
 
         // Uppercase `.BIN` and double `.mp4.bin` titles never produce `.bin.mp4` or `.mp4.mp4`.

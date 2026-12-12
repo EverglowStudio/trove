@@ -229,10 +229,7 @@ pub fn parse_generic_json_with_map(
         }
     }
 
-    let default_role = map
-        .default_author_role
-        .as_deref()
-        .unwrap_or("author");
+    let default_role = map.default_author_role.as_deref().unwrap_or("author");
     if let Some(val) = ptr_value(&root, map.authors.as_deref()) {
         extract_mapped_authors(val, default_role, &mut out, &mut budget)?;
     }
@@ -325,13 +322,14 @@ fn extract_mapped_authors(
                     .and_then(Value::as_str)
                     .unwrap_or(default_role)
                     .to_owned();
-                let external_id = map.get("external_id").or_else(|| map.get("id")).and_then(|v| {
-                    match v {
+                let external_id = map
+                    .get("external_id")
+                    .or_else(|| map.get("id"))
+                    .and_then(|v| match v {
                         Value::String(s) => Some(s.clone()),
                         Value::Number(n) => Some(n.to_string()),
                         _ => None,
-                    }
-                });
+                    });
                 let source_url = map
                     .get("source_url")
                     .or_else(|| map.get("url"))

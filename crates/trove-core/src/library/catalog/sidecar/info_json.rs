@@ -39,9 +39,9 @@ pub fn parse_downloader_info_json(bytes: &[u8]) -> Result<ParsedSidecarMetadata,
 
     let root: Value = serde_json::from_slice(bytes)
         .map_err(|_| ConnectError::invalid_argument("invalid downloader info.json"))?;
-    let obj = root
-        .as_object()
-        .ok_or_else(|| ConnectError::invalid_argument("downloader info.json must be a JSON object"))?;
+    let obj = root.as_object().ok_or_else(|| {
+        ConnectError::invalid_argument("downloader info.json must be a JSON object")
+    })?;
 
     let mut out = ParsedSidecarMetadata {
         format: Some(SidecarFormat::DownloaderInfoJson),
@@ -75,7 +75,11 @@ fn parse_downie4(
     budget: &mut SidecarCollectionBudget,
 ) -> Result<(), ConnectError> {
     out.evidence.download_client = Some("downie4".into());
-    budget.insert_ext(out, "downloader_schema".into(), Value::String("downie4".into()))?;
+    budget.insert_ext(
+        out,
+        "downloader_schema".into(),
+        Value::String("downie4".into()),
+    )?;
 
     out.title = first_str(obj, &["title", "name", "pageTitle"]);
     if let Some(orig) = first_str(obj, &["originalFilename", "filename"]) {
@@ -129,7 +133,11 @@ fn parse_yt_dlp(
     budget: &mut SidecarCollectionBudget,
 ) -> Result<(), ConnectError> {
     out.evidence.download_client = Some("yt-dlp".into());
-    budget.insert_ext(out, "downloader_schema".into(), Value::String("yt-dlp".into()))?;
+    budget.insert_ext(
+        out,
+        "downloader_schema".into(),
+        Value::String("yt-dlp".into()),
+    )?;
 
     out.title = first_str(obj, &["title", "fulltitle"]);
     if let Some(alt) = first_str(obj, &["alt_title", "fulltitle"])
@@ -151,7 +159,10 @@ fn parse_yt_dlp(
     let description = first_str(obj, &["description"]);
     apply_summary_and_body(out, None, description);
 
-    if let Some(ts) = obj.get("timestamp").or_else(|| obj.get("release_timestamp")) {
+    if let Some(ts) = obj
+        .get("timestamp")
+        .or_else(|| obj.get("release_timestamp"))
+    {
         apply_json_timestamp(ts, &mut out.published_ms, &mut out.published_at);
     }
     if out.published_ms.is_none()
@@ -235,7 +246,10 @@ fn parse_gallery_dl(
         }
     }
 
-    out.source_url = first_str(obj, &["source", "post_url", "page_url", "gallery_url", "url"]);
+    out.source_url = first_str(
+        obj,
+        &["source", "post_url", "page_url", "gallery_url", "url"],
+    );
     if let Some(fname) = first_str(obj, &["filename"]) {
         let leaf = fname.rsplit(['/', '\\']).next().unwrap_or(&fname);
         if !leaf.is_empty() {
@@ -325,11 +339,7 @@ fn scalar_string(val: Option<&Value>) -> Option<String> {
     }
 }
 
-fn apply_json_timestamp(
-    value: &Value,
-    ms_out: &mut Option<i64>,
-    text_out: &mut Option<String>,
-) {
+fn apply_json_timestamp(value: &Value, ms_out: &mut Option<i64>, text_out: &mut Option<String>) {
     match value {
         Value::String(s) => {
             if let Some((ms, norm)) = parse_flexible_timestamp(s) {

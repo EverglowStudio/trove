@@ -216,10 +216,7 @@ pub(crate) fn reject_unsafe_xml_declarations(
                         if decl.contains('[')
                             || decl.contains(']')
                             || contains_ignore_ascii_case(decl, "entity")
-                            || !starts_with_ignore_ascii_case(
-                                decl[9..].trim_start(),
-                                "plist",
-                            )
+                            || !starts_with_ignore_ascii_case(decl[9..].trim_start(), "plist")
                         {
                             return Err(ConnectError::invalid_argument(format!(
                                 "{label} contains disallowed <!DOCTYPE declaration"
@@ -481,14 +478,12 @@ fn unescape_xml_entities(raw: &str, label: &str) -> Result<String, ConnectError>
             "quot" => out.push('"'),
             "apos" => out.push('\''),
             num if num.starts_with('#') => {
-                let code = if let Some(hex) = num
-                    .strip_prefix("#x")
-                    .or_else(|| num.strip_prefix("#X"))
-                {
-                    u32::from_str_radix(hex, 16).ok()
-                } else {
-                    num[1..].parse::<u32>().ok()
-                };
+                let code =
+                    if let Some(hex) = num.strip_prefix("#x").or_else(|| num.strip_prefix("#X")) {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else {
+                        num[1..].parse::<u32>().ok()
+                    };
                 let ch = code.and_then(char::from_u32).ok_or_else(|| {
                     ConnectError::invalid_argument(format!(
                         "invalid {label}: malformed numeric XML character reference"

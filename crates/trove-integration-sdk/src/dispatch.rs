@@ -352,8 +352,11 @@ mod tests {
             crate::encode_anonymous_route_context(&route_cancelled).unwrap();
         let call_cancelled = call_for("req-cancelled", None);
         call_cancelled.cancelled.cancel();
-        let action_cancelled =
-            action_for(&call_cancelled, anon_request(digest_cancelled), ctx_cancelled);
+        let action_cancelled = action_for(
+            &call_cancelled,
+            anon_request(digest_cancelled),
+            ctx_cancelled,
+        );
         let err = dispatch(&provider, call_cancelled, action_cancelled)
             .await
             .unwrap_err();

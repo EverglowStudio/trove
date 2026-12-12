@@ -82,14 +82,22 @@ pub(super) enum SimilarMediaCommand {
     },
     #[command(about = "撤销一次（或最近一次）相似媒体收敛操作")]
     Undo {
-        #[arg(long, value_name = "UUID", help = "指定要撤销的 canonicalize_id（省略则撤销最近一次）")]
+        #[arg(
+            long,
+            value_name = "UUID",
+            help = "指定要撤销的 canonicalize_id（省略则撤销最近一次）"
+        )]
         canonicalize_id: Option<String>,
         #[arg(long, value_name = "UUID", help = "幂等命令 UUID（省略时自动生成）")]
         command_id: Option<String>,
     },
     #[command(about = "立即过期并物理回收由相似媒体收敛产生的最近删除 CAS 对象")]
     PurgeTrash {
-        #[arg(long, value_name = "UUID", help = "仅针对指定 canonicalize_id（省略则针对全部未撤销收敛）")]
+        #[arg(
+            long,
+            value_name = "UUID",
+            help = "仅针对指定 canonicalize_id（省略则针对全部未撤销收敛）"
+        )]
         canonicalize_id: Option<String>,
         #[arg(long, help = "仅预演统计，不修改或删除任何数据")]
         dry_run: bool,
@@ -135,12 +143,13 @@ pub(super) fn build_command(
             rank,
         } => {
             let (cluster_key, cluster_id, rank) = if let Some(path) = path {
-                let (key, parsed_rank) =
-                    parse_mounted_path(&path).map_err(Failure::Local)?;
+                let (key, parsed_rank) = parse_mounted_path(&path).map_err(Failure::Local)?;
                 (Some(key), None, Some(parsed_rank))
             } else {
                 if cluster_key.is_none() && cluster_id.is_none() {
-                    return Err(Failure::Local("必须指定 --path、--cluster-key 或 --cluster-id"));
+                    return Err(Failure::Local(
+                        "必须指定 --path、--cluster-key 或 --cluster-id",
+                    ));
                 }
                 (cluster_key, cluster_id, rank)
             };
@@ -172,7 +181,9 @@ pub(super) fn build_command(
                     let (lose_key, lose_rank) =
                         parse_mounted_path(&lose_path).map_err(Failure::Local)?;
                     if lose_key != keep_key {
-                        return Err(Failure::Local("--merge-path 与 --path 必须属于同一个相似簇"));
+                        return Err(Failure::Local(
+                            "--merge-path 与 --path 必须属于同一个相似簇",
+                        ));
                     }
                     parsed_merge_ranks.push(lose_rank);
                 }
@@ -189,7 +200,9 @@ pub(super) fn build_command(
                 })
             } else {
                 if cluster_key.is_none() && cluster_id.is_none() {
-                    return Err(Failure::Local("必须指定 --path、--cluster-key 或 --cluster-id"));
+                    return Err(Failure::Local(
+                        "必须指定 --path、--cluster-key 或 --cluster-id",
+                    ));
                 }
                 if keep_rank.is_none() && keep_file_id.is_none() {
                     return Err(Failure::Local("必须指定 --keep-rank 或 --keep-file-id"));
@@ -219,7 +232,9 @@ pub(super) fn build_command(
                 (Some(key), None)
             } else {
                 if cluster_key.is_none() && cluster_id.is_none() {
-                    return Err(Failure::Local("必须指定 --path、--cluster-key 或 --cluster-id"));
+                    return Err(Failure::Local(
+                        "必须指定 --path、--cluster-key 或 --cluster-id",
+                    ));
                 }
                 (cluster_key, cluster_id)
             };
@@ -351,15 +366,9 @@ mod tests {
     #[test]
     fn cli_canonicalize_path_extracts_cluster_rank_and_local_file_size() {
         let dir = tempfile::tempdir().unwrap();
-        let keep_path = dir
-            .path()
-            .join("G00042 #01 [S 1080p Q94] Sample Video.mp4");
-        let lose_path = dir
-            .path()
-            .join("G00042 #02 [B 720p Q68] Sample Video.mp4");
-        let other_cluster_path = dir
-            .path()
-            .join("G00099 #02 [B 720p Q68] Other Video.mp4");
+        let keep_path = dir.path().join("G00042 #01 [S 1080p Q94] Sample Video.mp4");
+        let lose_path = dir.path().join("G00042 #02 [B 720p Q68] Sample Video.mp4");
+        let other_cluster_path = dir.path().join("G00099 #02 [B 720p Q68] Other Video.mp4");
         std::fs::write(&keep_path, vec![0u8; 4321]).unwrap();
         std::fs::write(&lose_path, vec![1u8; 1234]).unwrap();
 

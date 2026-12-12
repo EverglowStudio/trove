@@ -1585,7 +1585,12 @@ async fn exercise_preset_tree_upgrade_migration() {
         sorted.sort_by(|a, b| a.id.cmp(&b.id));
         sorted
             .iter()
-            .map(|spec| (format!("provider:{}", spec.id), serde_json::to_vec(spec).unwrap()))
+            .map(|spec| {
+                (
+                    format!("provider:{}", spec.id),
+                    serde_json::to_vec(spec).unwrap(),
+                )
+            })
             .collect()
     };
     let legacy_comp_refs: Vec<(&str, &[u8])> = legacy_components

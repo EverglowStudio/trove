@@ -388,7 +388,9 @@ where
     let mut changed_count = 0usize;
     for input in inputs {
         let Some(target_work_id) = input.work_id.clone() else {
-            return Err(Failure::Local("批量 apply-enrichment 每条记录必须包含 work_id"));
+            return Err(Failure::Local(
+                "批量 apply-enrichment 每条记录必须包含 work_id",
+            ));
         };
         let req = build_patch_request(
             workspace_id,
@@ -742,8 +744,8 @@ fn parse_version_arg(raw: Option<&str>) -> Result<Option<Vec<u8>>, Failure> {
     let Some(text) = raw else {
         return Ok(None);
     };
-    let val: Value = serde_json::from_str(text)
-        .map_err(|_| Failure::Local("预期版本参数必须为合法 JSON"))?;
+    let val: Value =
+        serde_json::from_str(text).map_err(|_| Failure::Local("预期版本参数必须为合法 JSON"))?;
     let bytes = serde_json::to_vec(&val).map_err(|_| Failure::Local("无法编码预期版本 JSON"))?;
     Ok(Some(bytes))
 }
@@ -764,7 +766,9 @@ fn read_file_or_stdin(path: &Path, limit: usize) -> Result<Vec<u8>, Failure> {
     Ok(bytes)
 }
 
-fn parse_single_array_or_jsonl<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<Vec<T>, Failure> {
+fn parse_single_array_or_jsonl<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<Vec<T>, Failure> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| Failure::Local("输入必须为 UTF-8 JSON 或 JSONL"))?
         .trim();

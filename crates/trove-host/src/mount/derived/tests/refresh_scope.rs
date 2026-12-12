@@ -2385,7 +2385,8 @@ async fn non_partitioned_rated_view_pages_pure_metadata_commits_as_unchanged() {
         let mut patch = serde_json::Map::new();
         patch.insert("enrichment_batch".into(), json!(1));
         patch.insert("ordinal".into(), json!(idx));
-        ext_batch_1.extend(ext_patch_mutations(ItemRef::Id(work_id.clone()), None, &patch).unwrap());
+        ext_batch_1
+            .extend(ext_patch_mutations(ItemRef::Id(work_id.clone()), None, &patch).unwrap());
     }
     apply(&lib, ext_batch_1).await;
 
@@ -2429,7 +2430,10 @@ async fn non_partitioned_rated_view_pages_pure_metadata_commits_as_unchanged() {
             .upsert_work_body(work_id, &long_body, Some("markdown"))
             .await
             .unwrap();
-        assert!(body_id.is_some(), "body > 2 KiB must create trove:work_body");
+        assert!(
+            body_id.is_some(),
+            "body > 2 KiB must create trove:work_body"
+        );
     }
 
     let after_meta = input(&lib).await;
@@ -2518,7 +2522,8 @@ async fn non_partitioned_rated_view_pages_pure_metadata_commits_as_unchanged() {
 }
 
 #[tokio::test]
-async fn additive_unrelated_schema_definitions_certify_unchanged_while_relevant_or_edited_fail_closed() {
+async fn additive_unrelated_schema_definitions_certify_unchanged_while_relevant_or_edited_fail_closed()
+ {
     let dir = tempfile::tempdir().unwrap();
     let owner = Owner::open(&format!(
         "sqlite:{}",
@@ -2599,12 +2604,7 @@ async fn additive_unrelated_schema_definitions_certify_unchanged_while_relevant_
     // footprint (`test:source` relation) must fail closed to Full for `source` while
     // staying Unchanged for `rated`.
     let mut overlapping = SchemaSet::new("test:overlap");
-    overlapping.relation(
-        "test:source",
-        &[],
-        &[],
-        ItemSchemaCardinality::Many,
-    );
+    overlapping.relation("test:source", &[], &[], ItemSchemaCardinality::Many);
     apply(&lib, overlapping.mutations().unwrap()).await;
     let overlap_source = step(&ns, &lib, &mut source).await;
     assert!(

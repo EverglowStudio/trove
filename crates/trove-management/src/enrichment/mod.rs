@@ -39,14 +39,9 @@ pub use store::{
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::{
-    collections::BTreeMap,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 use tokio_util::sync::CancellationToken;
-use trove_core::library::catalog::{
-    ChangeSummaryBudgetLimits, projection::PromotionSourcePolicy,
-};
+use trove_core::library::catalog::{ChangeSummaryBudgetLimits, projection::PromotionSourcePolicy};
 use trove_integration_protocol::MetadataLookupKey;
 use weft_core::files::FileStore;
 

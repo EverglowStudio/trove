@@ -868,23 +868,26 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                 }
             };
             let effective = overlay_runtime_providers(&base_providers, runtime_providers);
-            let new_plan =
-                match compile_preset_with_runtime_providers(&old_plan, preset_kind, &effective) {
-                    Ok(plan) => plan,
-                    Err(error) => {
-                        tracing::warn!(
-                            target: "trove::views",
-                            category = "derived_candidate_failed",
-                            view_name = %current.name,
-                            boundary_id = %current.boundary_id,
-                            generation = %current.binding.generation_id,
-                            stage = "rule_switch_plan",
-                            error = %error,
-                            "runtime provider view plan compilation failed; keeping active generation"
-                        );
-                        break;
-                    }
-                };
+            let new_plan = match compile_preset_with_runtime_providers(
+                &old_plan,
+                preset_kind,
+                &effective,
+            ) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "trove::views",
+                        category = "derived_candidate_failed",
+                        view_name = %current.name,
+                        boundary_id = %current.boundary_id,
+                        generation = %current.binding.generation_id,
+                        stage = "rule_switch_plan",
+                        error = %error,
+                        "runtime provider view plan compilation failed; keeping active generation"
+                    );
+                    break;
+                }
+            };
             if new_plan.node(&root).is_err() {
                 tracing::warn!(
                     target: "trove::views",
@@ -938,44 +941,41 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                 }
             }
 
-            let reuse = match native_rule_switch_reuse(
-                &old_plan,
-                &new_plan,
-                &root,
-                &desired.plan.root.key,
-            ) {
-                Ok(Some(mut sets)) => {
-                    let target = catalog
-                        .derived_input(&current.binding.input.space)
-                        .await
-                        .map_err(weft_file_host::Error::from)?;
-                    let mut sound = true;
-                    if target.version != current.binding.input.version {
-                        match namespace
-                            .native_data_dirty_sets(
-                                &new_plan,
-                                &root,
-                                &target,
-                                current.binding.input.version.clone(),
-                            )
+            let reuse =
+                match native_rule_switch_reuse(&old_plan, &new_plan, &root, &desired.plan.root.key)
+                {
+                    Ok(Some(mut sets)) => {
+                        let target = catalog
+                            .derived_input(&current.binding.input.space)
                             .await
-                        {
-                            Ok(Some((data_dirs, data_subtrees))) => {
-                                sets.dirty_directories.extend(data_dirs);
-                                sets.dirty_subtrees.extend(data_subtrees);
+                            .map_err(weft_file_host::Error::from)?;
+                        let mut sound = true;
+                        if target.version != current.binding.input.version {
+                            match namespace
+                                .native_data_dirty_sets(
+                                    &new_plan,
+                                    &root,
+                                    &target,
+                                    current.binding.input.version.clone(),
+                                )
+                                .await
+                            {
+                                Ok(Some((data_dirs, data_subtrees))) => {
+                                    sets.dirty_directories.extend(data_dirs);
+                                    sets.dirty_subtrees.extend(data_subtrees);
+                                }
+                                Ok(None) | Err(_) => sound = false,
                             }
-                            Ok(None) | Err(_) => sound = false,
                         }
+                        sound.then_some(DerivedRuleSwitchReuse {
+                            expected_previous: current.binding.clone(),
+                            expected_input: target,
+                            dirty_directories: sets.dirty_directories,
+                            dirty_subtrees: sets.dirty_subtrees,
+                        })
                     }
-                    sound.then_some(DerivedRuleSwitchReuse {
-                        expected_previous: current.binding.clone(),
-                        expected_input: target,
-                        dirty_directories: sets.dirty_directories,
-                        dirty_subtrees: sets.dirty_subtrees,
-                    })
-                }
-                Ok(None) | Err(_) => None,
-            };
+                    Ok(None) | Err(_) => None,
+                };
 
             last_desired = Some((current.clone(), desired.clone()));
             match mounted

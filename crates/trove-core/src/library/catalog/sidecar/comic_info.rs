@@ -52,12 +52,15 @@ pub fn parse_comic_info(bytes: &[u8]) -> Result<ParsedSidecarMetadata, ConnectEr
     let number = root.first_child_text("Number").map(str::to_owned);
     let volume = root.first_child_text("Volume").map(str::to_owned);
 
-    out.title = root.first_child_text("Title").map(str::to_owned).or_else(|| {
-        series.as_ref().map(|s| match &number {
-            Some(num) => format!("{s} #{num}"),
-            None => s.clone(),
-        })
-    });
+    out.title = root
+        .first_child_text("Title")
+        .map(str::to_owned)
+        .or_else(|| {
+            series.as_ref().map(|s| match &number {
+                Some(num) => format!("{s} #{num}"),
+                None => s.clone(),
+            })
+        });
     if let Some(alt) = root.first_child_text("LocalizedSeries") {
         budget.push_alias(&mut out, alt.to_owned())?;
     }
@@ -218,7 +221,8 @@ pub fn parse_comic_info(bytes: &[u8]) -> Result<ParsedSidecarMetadata, ConnectEr
         ("ScanInformation", "scan_information"),
     ] {
         if let Some(val) = root.first_child_text(tag_name) {
-            out.ext.insert(ext_key.into(), Value::String(val.to_owned()));
+            out.ext
+                .insert(ext_key.into(), Value::String(val.to_owned()));
         }
     }
 

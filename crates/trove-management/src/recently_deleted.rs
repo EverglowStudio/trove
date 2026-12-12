@@ -15,13 +15,13 @@ pub use promotion::{
     LocalPromotion, TransferredBinding, WorkMemberPromotionResult, WorkPromotionCrashPoint,
     WorkPromotionOutcome, WorkPromotionRequest,
 };
-pub use trove_core::library::catalog::projection::{PromotionSourceClass, PromotionSourcePolicy};
 pub use suppression_export::{
     ActiveDeletionSuppression, DeletionSuppressionExport, DeletionSuppressionState,
     ExportedMemberClass, ExportedTrashMember, ExportedTrashOrigin,
     SUPPRESSION_EXPORT_FORMAT_VERSION, SuppressionMismatch, SuppressionReplayReport,
     SuppressionScope, SuppressionVerificationReport, UnmappedDeletionEntry,
 };
+pub use trove_core::library::catalog::projection::{PromotionSourceClass, PromotionSourcePolicy};
 
 use crate::{
     Error, Management, ManagementStore, Result,
@@ -1021,8 +1021,7 @@ impl ManagementStore {
                 for row in rows {
                     if row.expires_at_ms > now {
                         let mut entry_val: RecentlyDeletedEntry = decode(&row.entry)?;
-                        let mut deletion =
-                            entry_val.deletion.into_option().ok_or(Error::Schema)?;
+                        let mut deletion = entry_val.deletion.into_option().ok_or(Error::Schema)?;
                         deletion.trashed_at_ms = adjusted_trashed_at_ms;
                         deletion.expires_at_ms = now;
                         entry_val.deletion = Some(deletion).into();

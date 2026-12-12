@@ -1,12 +1,7 @@
 #![cfg(unix)]
 
 use serde_json::{Map, json};
-use std::{
-    collections::BTreeMap,
-    path::Path,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 use trove_core::library::{
     ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemProperties, ItemQuery,
     ItemQueryScope, ItemReadVersion, ItemRef, Library,
@@ -148,7 +143,13 @@ impl TestHarness {
         Library::local(self.owner.clone(), WORKSPACE)
     }
 
-    async fn import_bytes(&self, root: &Path, name: &str, media_type: &str, bytes: &[u8]) -> ItemFile {
+    async fn import_bytes(
+        &self,
+        root: &Path,
+        name: &str,
+        media_type: &str,
+        bytes: &[u8],
+    ) -> ItemFile {
         let path = root.join(format!("{}-{name}", id()));
         std::fs::write(&path, bytes).unwrap();
         let manifest = self.files.import_file(&path).await.unwrap();
@@ -265,10 +266,8 @@ async fn seed_source_work(
     work_props_extra: ItemProperties,
     artifacts: Vec<(&str, &str, &str, ItemFile)>, // (filename, kind, role, file)
 ) -> SeededWork {
-    let mut work_props = ItemProperties::from([(
-        SOURCE_PROVIDER.into(),
-        source_provider_slug.into(),
-    )]);
+    let mut work_props =
+        ItemProperties::from([(SOURCE_PROVIDER.into(), source_provider_slug.into())]);
     for (k, v) in work_props_extra {
         work_props.insert(k, v);
     }
@@ -494,7 +493,10 @@ async fn seed_canonical_work(
     (work_id, art_id, file_id)
 }
 
-fn provider_a_info(auth_mode: MetadataLookupAuthMode, max_batch_size: u32) -> MetadataLookupProviderInfo {
+fn provider_a_info(
+    auth_mode: MetadataLookupAuthMode,
+    max_batch_size: u32,
+) -> MetadataLookupProviderInfo {
     MetadataLookupProviderInfo {
         provider_id: PROVIDER_A.into(),
         capability_version: 1,
@@ -530,7 +532,9 @@ fn sample_candidate(
             provider_id: provider_id.into(),
             endpoint_kind: "api".into(),
             fetched_at_ms: 1_765_000_000_000,
-            canonical_url: Some(format!("https://provider-a.example/works/{canonical_ext_id}")),
+            canonical_url: Some(format!(
+                "https://provider-a.example/works/{canonical_ext_id}"
+            )),
             raw_ref: None,
         },
         metadata: patch,
@@ -553,7 +557,10 @@ async fn management_store_v19_remains_untouched_alongside_independent_enrichment
 
     // Enrichment DB lives at `<data_root>/enrichment.sqlite` cleanly separated from `library.sqlite`.
     let enrich_db_path = dir.path().join(ENRICHMENT_DB_FILENAME);
-    assert!(enrich_db_path.exists(), "enrichment.sqlite must be created under data_root");
+    assert!(
+        enrich_db_path.exists(),
+        "enrichment.sqlite must be created under data_root"
+    );
 
     // Verify `library.sqlite` has schema_version == 19 and ZERO `trove_enrich_*` tables!
     let lib_conn = Database::connect(format!(
@@ -583,10 +590,7 @@ async fn management_store_v19_remains_untouched_alongside_independent_enrichment
         .and_where(Expr::col(Alias::new("name")).like("trove_enrich_%"))
         .order_by(Alias::new("name"), sea_orm::sea_query::Order::Asc)
         .to_owned();
-    let enrich_tables_in_lib = lib_conn
-        .query_all(&enrich_tables_query)
-        .await
-        .unwrap();
+    let enrich_tables_in_lib = lib_conn.query_all(&enrich_tables_query).await.unwrap();
     assert!(
         enrich_tables_in_lib.is_empty(),
         "ManagementStore database must contain ZERO enrichment tables"
@@ -594,12 +598,9 @@ async fn management_store_v19_remains_untouched_alongside_independent_enrichment
     lib_conn.close().await.unwrap();
 
     // Verify `enrichment.sqlite` has schema_version == 1 and all 7 enrichment tables + metadata.
-    let enrich_conn = Database::connect(format!(
-        "sqlite:{}?mode=ro",
-        enrich_db_path.display()
-    ))
-    .await
-    .unwrap();
+    let enrich_conn = Database::connect(format!("sqlite:{}?mode=ro", enrich_db_path.display()))
+        .await
+        .unwrap();
     let enrich_ver_query = Query::select()
         .column(Alias::new("schema_version"))
         .from(Alias::new("trove_enrich_metadata"))
@@ -637,7 +638,9 @@ async fn management_store_v19_remains_untouched_alongside_independent_enrichment
     enrich_conn.close().await.unwrap();
 
     // Reopen existing `enrichment.sqlite` cleanly without recreating.
-    let reopened = EnrichmentStore::open_in_data_root(dir.path()).await.unwrap();
+    let reopened = EnrichmentStore::open_in_data_root(dir.path())
+        .await
+        .unwrap();
     reopened.close().await.unwrap();
 
     harness.close().await;
@@ -662,7 +665,8 @@ async fn local_observation_accepts_4kib_and_rejects_tampered_blake3_and_unknown_
     let harness = TestHarness::open(dir.path()).await;
     let library = harness.library();
 
-    let nfo_bytes = b"<movie><title>Verified NFO Title</title><plot>Verified NFO Plot</plot></movie>";
+    let nfo_bytes =
+        b"<movie><title>Verified NFO Title</title><plot>Verified NFO Plot</plot></movie>";
     let nfo_file = harness
         .import_bytes(dir.path(), "sample.nfo", "application/xml", nfo_bytes)
         .await;
@@ -723,7 +727,10 @@ async fn local_observation_accepts_4kib_and_rejects_tampered_blake3_and_unknown_
         "local",
         "trove.local",
         "Tampered Companion Work",
-        ItemProperties::from([(facts::EXT_PROPERTY.into(), serde_json::Value::Object(tampered_ext))]),
+        ItemProperties::from([(
+            facts::EXT_PROPERTY.into(),
+            serde_json::Value::Object(tampered_ext),
+        )]),
         vec![
             ("sample.mp4", "video", "primary", media_file),
             ("sample.nfo", "document", "metadata", nfo_file),
@@ -846,12 +853,19 @@ async fn full_pipeline_sidecar_zip_continuation_and_fetch_cache_isolation() {
     // Force tight 16 KiB byte cap so 3 large-body entries MUST paginate via `truncated` + `next_query_index`!
     fixture.set_response_byte_cap_override(Some(MIN_METADATA_RESPONSE_BYTES));
 
-    for (code, label) in [("work:1001", "One"), ("work:1002", "Two"), ("work:1003", "Three")] {
+    for (code, label) in [
+        ("work:1001", "One"),
+        ("work:1002", "Two"),
+        ("work:1003", "Three"),
+    ] {
         let key = MetadataLookupKey::CanonicalExternalId {
             provider: "provider-a".into(),
             key: code.into(),
         };
-        let big_body = format!("Long body for {label}. {}", "Narrative sentence. ".repeat(420));
+        let big_body = format!(
+            "Long body for {label}. {}",
+            "Narrative sentence. ".repeat(420)
+        );
         // Anonymous response
         fixture
             .insert_response(
@@ -983,7 +997,10 @@ async fn full_pipeline_sidecar_zip_continuation_and_fetch_cache_isolation() {
     assert_eq!(scan.scanned_works, 3);
     assert_eq!(scan.sidecar_candidates, 1);
     assert_eq!(scan.archive_sidecar_candidates, 1);
-    assert!(fixture.recorded_calls().is_empty(), "scan must make ZERO network calls");
+    assert!(
+        fixture.recorded_calls().is_empty(),
+        "scan must make ZERO network calls"
+    );
 
     // 2. Fetch (anonymous) with tight response budget exercises `truncated` + `next_query_index` continuation!
     let fetch_anon = engine
@@ -1292,8 +1309,8 @@ async fn lane_a_pure_meta_slow_batch_preserves_bounded_summary_and_unchanged_vie
     let date_fp = ViewFootprint::of(&date_plan, &date_plan.root).unwrap();
     let rated_fp = ViewFootprint::of(&rated_plan, &rated_plan.root).unwrap();
 
-    let engine = EnrichmentEngine::new(harness.enrichment_store.clone())
-        .with_lookup_backend(fixture);
+    let engine =
+        EnrichmentEngine::new(harness.enrichment_store.clone()).with_lookup_backend(fixture);
 
     let scan = engine
         .scan(
@@ -1608,8 +1625,14 @@ async fn multi_source_promote_work_covers_all_three_branches_and_safety_rejectio
     };
     assert!(metadata_applied_fields.contains(&"summary".to_owned()));
     let b2_canon = library.get(b2_canon_id).await.unwrap();
-    assert_eq!(b2_canon.properties[facts::SUMMARY_PROPERTY], "Landed summary on Branch 2");
-    assert_eq!(b2_canon.properties[facts::EXT_PROPERTY]["origin_class"], "browser");
+    assert_eq!(
+        b2_canon.properties[facts::SUMMARY_PROPERTY],
+        "Landed summary on Branch 2"
+    );
+    assert_eq!(
+        b2_canon.properties[facts::EXT_PROPERTY]["origin_class"],
+        "browser"
+    );
 
     // --- 3. Branch 3 (MergedIntoExisting + candidate metadata landing respecting locked_fields!) ---
     let file_b3 = harness
@@ -2156,8 +2179,8 @@ async fn crdt_locked_fields_respected_by_both_enrichment_apply_and_live_publicat
         )
         .unwrap();
 
-    let engine = EnrichmentEngine::new(harness.enrichment_store.clone())
-        .with_lookup_backend(fixture);
+    let engine =
+        EnrichmentEngine::new(harness.enrichment_store.clone()).with_lookup_backend(fixture);
     let scan = engine
         .scan(
             &library,
@@ -2483,7 +2506,6 @@ async fn simulated_crash_after_graph_committed_resumes_work_body_write_idempoten
 
     harness.close().await;
 }
-
 
 // =============================================================================
 // P1-1: Account/library isolation across scan -> fetch -> preview
@@ -3084,10 +3106,13 @@ async fn p1_2_plugin_metadata_lookup_executes_authenticated_binding_and_propagat
     ));
     let providers = plugin_backend.list_providers().await.unwrap();
     assert_eq!(providers.len(), 1);
-    assert_eq!(providers[0].auth_mode, MetadataLookupAuthMode::RequiredAccount);
+    assert_eq!(
+        providers[0].auth_mode,
+        MetadataLookupAuthMode::RequiredAccount
+    );
 
-    let engine = EnrichmentEngine::new(enrichment_store.clone())
-        .with_lookup_backend(plugin_backend.clone());
+    let engine =
+        EnrichmentEngine::new(enrichment_store.clone()).with_lookup_backend(plugin_backend.clone());
     let scan = engine
         .scan(
             &library,
@@ -3154,7 +3179,12 @@ async fn p1_2_plugin_metadata_lookup_executes_authenticated_binding_and_propagat
     owner.close().await.unwrap();
     files.close().await.unwrap();
     logging.close().await.unwrap();
-    Arc::try_unwrap(platform).ok().unwrap().close().await.unwrap();
+    Arc::try_unwrap(platform)
+        .ok()
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
 }
 
 // =============================================================================
@@ -3170,7 +3200,8 @@ async fn p1_3_p1_4_p1_5_sidecar_isolation_public_hints_cache_validation_and_zip_
 
     // P1-3: Store an UNATTACHED sensitive `.nfo` blob in CAS, then plant its hash inside
     // an unrelated Work's `trove:ext.local_observation.sidecar_blake3` WITHOUT attaching it.
-    let secret_nfo = br#"<movie><title>Unattached Secret NFO</title><plot>Must never be read!</plot></movie>"#;
+    let secret_nfo =
+        br#"<movie><title>Unattached Secret NFO</title><plot>Must never be read!</plot></movie>"#;
     let secret_nfo_file = harness
         .import_bytes(dir.path(), "other.nfo", "application/xml", secret_nfo)
         .await;
@@ -3233,7 +3264,8 @@ async fn p1_3_p1_4_p1_5_sidecar_isolation_public_hints_cache_validation_and_zip_
 
     // P1-5: Build a crafted ZIP whose Central Directory claims `compressed_size` = 16 MiB
     // (> 8 MiB hard cap) for `ComicInfo.xml`!
-    let mut bad_zip = build_store_zip(&[("ComicInfo.xml", b"<ComicInfo><Title>X</Title></ComicInfo>")]);
+    let mut bad_zip =
+        build_store_zip(&[("ComicInfo.xml", b"<ComicInfo><Title>X</Title></ComicInfo>")]);
     let spoofed_compressed: u32 = 16 * 1024 * 1024;
     bad_zip[18..22].copy_from_slice(&spoofed_compressed.to_le_bytes());
     if let Some(cd_pos) = bad_zip.windows(4).position(|w| w == b"PK\x01\x02") {
@@ -3652,7 +3684,10 @@ async fn p1_6_p1_7_fetch_resume_never_skips_unfinished_providers_and_lossy_packi
         .await
         .unwrap();
     assert!(
-        !preview_lossy.decisions.iter().any(|d| d.field_path == "body"),
+        !preview_lossy
+            .decisions
+            .iter()
+            .any(|d| d.field_path == "body"),
         "lossy byte-trimmed entry must NEVER stage automatic body replacement!"
     );
 
@@ -3899,7 +3934,10 @@ async fn p1_8_p1_9_idempotent_preview_generation_cleanup_and_canonical_identity_
         .await
         .unwrap()[0]
         .confidence_bps;
-    assert_eq!(conf_1, conf_2, "repeated preview double-penalized candidate!");
+    assert_eq!(
+        conf_1, conf_2,
+        "repeated preview double-penalized candidate!"
+    );
 
     // P1-8b: Re-preview with `pure_meta_only = true` MUST purge old Lane B `source_url` decision!
     let p3 = engine
@@ -4614,11 +4652,19 @@ async fn p1_10_p1_11_p1_12_p1_13_pending_resume_guarded_body_race_and_oversized_
         )
         .await
         .unwrap();
-    let body_ver = library.catalog().work_body_version(&w_lock_body).await.unwrap();
+    let body_ver = library
+        .catalog()
+        .work_body_version(&w_lock_body)
+        .await
+        .unwrap();
     let body_id = body_ver.body_item_id.clone().unwrap();
     library
         .catalog()
-        .write_work_body_text(&body_id, "Original User Body", body_ver.body_version.as_ref())
+        .write_work_body_text(
+            &body_id,
+            "Original User Body",
+            body_ver.body_version.as_ref(),
+        )
         .await
         .unwrap();
     let lib_for_hook = Library::local(harness.owner.clone(), WORKSPACE);
@@ -5044,8 +5090,22 @@ async fn p1_14_p1_15_p1_16_work_promotion_validation_crash_recovery_and_canonica
         .await
         .unwrap();
     assert!(matches!(conflict, WorkPromotionOutcome::Conflict { .. }));
-    assert!(library.get(w_p14.artifact_ids[0].clone()).await.unwrap().summary.alive);
-    assert!(library.get(w_p14.artifact_ids[1].clone()).await.unwrap().summary.alive);
+    assert!(
+        library
+            .get(w_p14.artifact_ids[0].clone())
+            .await
+            .unwrap()
+            .summary
+            .alive
+    );
+    assert!(
+        library
+            .get(w_p14.artifact_ids[1].clone())
+            .await
+            .unwrap()
+            .summary
+            .alive
+    );
 
     // --- P1-15: Partial move crash (`AfterFirstMember`), then crash again right before
     //     `post_promotion_patch` (`BeforePostPromotionPatch`) after source Work is RETIRED,
@@ -5080,8 +5140,22 @@ async fn p1_14_p1_15_p1_16_work_promotion_validation_crash_recovery_and_canonica
             .await
             .is_err()
     );
-    assert!(!library.get(w_p14.artifact_ids[0].clone()).await.unwrap().summary.alive);
-    assert!(library.get(w_p14.artifact_ids[1].clone()).await.unwrap().summary.alive);
+    assert!(
+        !library
+            .get(w_p14.artifact_ids[0].clone())
+            .await
+            .unwrap()
+            .summary
+            .alive
+    );
+    assert!(
+        library
+            .get(w_p14.artifact_ids[1].clone())
+            .await
+            .unwrap()
+            .summary
+            .alive
+    );
 
     // Attempt 2: replays artifact 0, promotes artifact 1, retires source work, crashes BEFORE patch!
     assert!(
@@ -5094,7 +5168,14 @@ async fn p1_14_p1_15_p1_16_work_promotion_validation_crash_recovery_and_canonica
             .await
             .is_err()
     );
-    assert!(!library.get(w_p14.work_id.clone()).await.unwrap().summary.alive);
+    assert!(
+        !library
+            .get(w_p14.work_id.clone())
+            .await
+            .unwrap()
+            .summary
+            .alive
+    );
 
     // Attempt 3: normal retry AFTER source work is retired STILL succeeds, replays receipts,
     // AND lands `post_promotion_patch` on `canonical_work_id`!
@@ -5199,8 +5280,8 @@ async fn p1_14_p1_15_p1_16_work_promotion_validation_crash_recovery_and_canonica
         )
         .unwrap();
 
-    let engine = EnrichmentEngine::new(harness.enrichment_store.clone())
-        .with_lookup_backend(fixture);
+    let engine =
+        EnrichmentEngine::new(harness.enrichment_store.clone()).with_lookup_backend(fixture);
     let scan = engine
         .scan(
             &library,
@@ -5405,8 +5486,8 @@ async fn account_scoped_lookup_refreshes_unscoped_canonical_work_and_blocks_cros
     )
     .await;
 
-    let engine = EnrichmentEngine::new(harness.enrichment_store.clone())
-        .with_lookup_backend(fixture);
+    let engine =
+        EnrichmentEngine::new(harness.enrichment_store.clone()).with_lookup_backend(fixture);
     let scan = engine
         .scan(
             &library,
@@ -5546,7 +5627,10 @@ async fn account_scoped_lookup_refreshes_unscoped_canonical_work_and_blocks_cros
         Some(&json!("Enriched by acct-a"))
     );
     let untouched_other = library.get(other_acct_work_id.clone()).await.unwrap();
-    assert_eq!(untouched_other.properties.get(facts::SUMMARY_PROPERTY), None);
+    assert_eq!(
+        untouched_other.properties.get(facts::SUMMARY_PROPERTY),
+        None
+    );
     let untouched_mismatch = library.get(mismatch_work_id).await.unwrap();
     assert_eq!(
         untouched_mismatch.properties.get(facts::SUMMARY_PROPERTY),

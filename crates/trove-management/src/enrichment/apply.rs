@@ -454,7 +454,11 @@ impl EnrichmentEngine {
                         )
                         .await?;
                     self.store
-                        .set_target_status(&request.run_id, &intent.work_item_id, "conflict_pending")
+                        .set_target_status(
+                            &request.run_id,
+                            &intent.work_item_id,
+                            "conflict_pending",
+                        )
                         .await?;
                     report.conflicted_works += 1;
                     report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
@@ -508,7 +512,11 @@ impl EnrichmentEngine {
                         )
                         .await?;
                     self.store
-                        .set_target_status(&request.run_id, &intent.work_item_id, "conflict_pending")
+                        .set_target_status(
+                            &request.run_id,
+                            &intent.work_item_id,
+                            "conflict_pending",
+                        )
                         .await?;
                     report.conflicted_works += 1;
                     continue;
@@ -522,11 +530,17 @@ impl EnrichmentEngine {
                             &intent.intent_id,
                             "conflicted",
                             None,
-                            Some(Some("work_body detached from parent work before resume".into())),
+                            Some(Some(
+                                "work_body detached from parent work before resume".into(),
+                            )),
                         )
                         .await?;
                     self.store
-                        .set_target_status(&request.run_id, &intent.work_item_id, "conflict_pending")
+                        .set_target_status(
+                            &request.run_id,
+                            &intent.work_item_id,
+                            "conflict_pending",
+                        )
                         .await?;
                     report.conflicted_works += 1;
                     report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
@@ -581,7 +595,11 @@ impl EnrichmentEngine {
                         )
                         .await?;
                     self.store
-                        .set_target_status(&request.run_id, &intent.work_item_id, "conflict_pending")
+                        .set_target_status(
+                            &request.run_id,
+                            &intent.work_item_id,
+                            "conflict_pending",
+                        )
                         .await?;
                     report.conflicted_works += 1;
                     report.work_outcomes.push(ApplyWorkOutcome::Conflicted {
@@ -723,11 +741,9 @@ impl EnrichmentEngine {
                 }
 
                 // P1-9: Verify canonical Work identity matches candidate's scoped canonical ID!
-                if let Some(mismatch) = self.verify_canonical_work_identity_match(
-                    &work,
-                    &lane_a_decs,
-                    candidates_by_id,
-                ) {
+                if let Some(mismatch) =
+                    self.verify_canonical_work_identity_match(&work, &lane_a_decs, candidates_by_id)
+                {
                     self.store
                         .set_target_status(&request.run_id, work_id, "conflict_pending")
                         .await?;
@@ -896,7 +912,8 @@ impl EnrichmentEngine {
                         if sub_planned.mutations.is_empty() {
                             continue;
                         }
-                        let mut probe = ChangeSummaryBatchPacker::new(limits).map_err(catalog_err)?;
+                        let mut probe =
+                            ChangeSummaryBatchPacker::new(limits).map_err(catalog_err)?;
                         if probe
                             .push_with_snapshots((), sub_planned.mutations.clone(), &snapshots)
                             .is_err()
@@ -1397,11 +1414,9 @@ impl EnrichmentEngine {
                     continue;
                 }
                 // P1-9: Verify canonical Work identity matches candidate!
-                if let Some(mismatch) = self.verify_canonical_work_identity_match(
-                    &work,
-                    &lane_b_decs,
-                    candidates_by_id,
-                ) {
+                if let Some(mismatch) =
+                    self.verify_canonical_work_identity_match(&work, &lane_b_decs, candidates_by_id)
+                {
                     self.store
                         .set_target_status(&request.run_id, work_id, "conflict_pending")
                         .await?;
@@ -1481,11 +1496,8 @@ impl EnrichmentEngine {
                 if !muts.is_empty() {
                     let all_decision_paths: Vec<String> =
                         dec_writes.iter().map(|w| w.field_path.clone()).collect();
-                    let landed_owner_writes = filter_landed_owner_writes(
-                        &dec_writes,
-                        &applied_fields,
-                        &skipped_fields,
-                    );
+                    let landed_owner_writes =
+                        filter_landed_owner_writes(&dec_writes, &applied_fields, &skipped_fields);
                     snapshots_items.push(work);
                     prepared_units.push((
                         LaneBUnit {
@@ -1640,10 +1652,8 @@ impl EnrichmentEngine {
 
             // Combine ALL winning Lane A + Lane B scalar/ext/body/aliases decisions for
             // post-promotion metadata landing (covering BOTH Branch 2 & Branch 3!).
-            let non_promo_decs: Vec<&decision::Model> = decs
-                .iter()
-                .filter(|d| d.field_path != "promote")
-                .collect();
+            let non_promo_decs: Vec<&decision::Model> =
+                decs.iter().filter(|d| d.field_path != "promote").collect();
             let (post_patch, dec_writes, tags, authors) =
                 build_combined_patch(&non_promo_decs, candidates_by_id)?;
             let artifact_map = request
@@ -1681,7 +1691,8 @@ impl EnrichmentEngine {
                     // Also land winning tags & authors onto the surviving canonical Work UUID
                     // (respecting CRDT `trove:locked_fields`!).
                     if !tags.is_empty() || !authors.is_empty() {
-                        let pinned_ver = library.state().await.map_err(catalog_err)?.applied_version;
+                        let pinned_ver =
+                            library.state().await.map_err(catalog_err)?.applied_version;
                         let canonical_work = catalog
                             .get(canonical_work_id.clone())
                             .await
@@ -1784,9 +1795,11 @@ impl EnrichmentEngine {
                         )
                         .await?;
                     report.suppressed_promotions += 1;
-                    report.work_outcomes.push(ApplyWorkOutcome::SuppressedByDeletion {
-                        work_item_id: work_id.clone(),
-                    });
+                    report
+                        .work_outcomes
+                        .push(ApplyWorkOutcome::SuppressedByDeletion {
+                            work_item_id: work_id.clone(),
+                        });
                 }
                 WorkPromotionOutcome::Conflict { reason, .. } => {
                     self.store
@@ -1851,7 +1864,8 @@ impl EnrichmentEngine {
             if cand.source_kind != "provider_lookup" {
                 continue;
             }
-            let Ok(patch) = serde_json::from_str::<super::EnrichmentCandidatePatch>(&cand.patch_json)
+            let Ok(patch) =
+                serde_json::from_str::<super::EnrichmentCandidatePatch>(&cand.patch_json)
             else {
                 return Some("invalid candidate patch on canonical work refresh".into());
             };
@@ -1877,7 +1891,9 @@ impl EnrichmentEngine {
                 },
             )
             .and_then(|ext| ext.key()) else {
-                return Some("invalid candidate canonical identity on canonical work refresh".into());
+                return Some(
+                    "invalid candidate canonical identity on canonical work refresh".into(),
+                );
             };
             // Account-authenticated metadata lookups (`AccountScope::Account(_)`)
             // may refresh an existing shared/unscoped canonical Work of the exact
@@ -1945,9 +1961,7 @@ fn filter_landed_owner_writes(
                 if skipped.contains("ext") || skipped.contains(p) {
                     return false;
                 }
-                return applied.contains(p)
-                    || applied.contains("ext")
-                    || applied.contains(ext_key);
+                return applied.contains(p) || applied.contains("ext") || applied.contains(ext_key);
             }
             applied.contains(p)
         })
@@ -2024,7 +2038,10 @@ fn detect_scalar_drift(
     decisions: &[&decision::Model],
 ) -> Option<String> {
     for dec in decisions {
-        if matches!(dec.field_path.as_str(), "aliases" | "tags" | "authors" | "promote") {
+        if matches!(
+            dec.field_path.as_str(),
+            "aliases" | "tags" | "authors" | "promote"
+        ) {
             continue;
         }
         let Ok(expected_base) = serde_json::from_str::<Value>(&dec.base_value_json) else {
@@ -2246,7 +2263,10 @@ pub(crate) async fn append_tag_mutations(
                 Value::String(source_provider.clone()),
             )]);
             if !tag.aliases.is_empty() {
-                props.insert(facts::ALIASES_PROPERTY.into(), serde_json::json!(tag.aliases));
+                props.insert(
+                    facts::ALIASES_PROPERTY.into(),
+                    serde_json::json!(tag.aliases),
+                );
             }
             let title = tag
                 .display_name

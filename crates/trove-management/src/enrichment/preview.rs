@@ -6,8 +6,7 @@
 use super::{
     AcceptThreshold, EnrichmentAuthor, EnrichmentCandidatePatch, EnrichmentEngine, EnrichmentTag,
     ManualResolution, PreviewConflict, PreviewDecisionItem, PreviewLaneAItem, PreviewLaneBItem,
-    PreviewPromotionItem, PreviewReport, PreviewRequest, PromotionProposal,
-    ResolveDecisionRequest,
+    PreviewPromotionItem, PreviewReport, PreviewRequest, PromotionProposal, ResolveDecisionRequest,
     entities::candidate,
     fetch::{
         candidate_matches_active_auth_scope, canonical_provider_scope_key,
@@ -345,9 +344,7 @@ impl EnrichmentEngine {
             apply_dual_threshold_gate(&mut scored_pairs);
 
             let mut decoded = Vec::with_capacity(rows.len());
-            for ((mut row, patch), (_, score)) in
-                rows.into_iter().zip(patches).zip(scored_pairs)
-            {
+            for ((mut row, patch), (_, score)) in rows.into_iter().zip(patches).zip(scored_pairs) {
                 let penalty_json =
                     serde_json::to_string(&score.penalty_breakdown).map_err(|_| Error::Schema)?;
                 if persist {
@@ -532,9 +529,7 @@ impl EnrichmentEngine {
 
             let locked = facts::read_locked_fields(work);
             let field_owners = self.store.get_field_owners_for_work(work_id).await?;
-            let existing_body_text = live_body_texts
-                .get(work_id)
-                .and_then(|opt| opt.as_deref());
+            let existing_body_text = live_body_texts.get(work_id).and_then(|opt| opt.as_deref());
 
             let mut work_lane_a_fields = Vec::new();
             let mut work_lane_b_fields = Vec::new();
@@ -657,7 +652,12 @@ impl EnrichmentEngine {
                     .properties
                     .get(facts::ALIASES_PROPERTY)
                     .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let before_aliases = merged_aliases.clone();
                 let mut alias_cands = Vec::new();
@@ -914,9 +914,12 @@ impl EnrichmentEngine {
                         .provider_id
                         .clone()
                         .ok_or(Error::Invalid("candidate has no provider_id for promote"))?;
-                    let ext = patch.canonical_work_external_id.clone().ok_or(Error::Invalid(
-                        "candidate has no canonical_work_external_id for promote",
-                    ))?;
+                    let ext = patch
+                        .canonical_work_external_id
+                        .clone()
+                        .ok_or(Error::Invalid(
+                            "candidate has no canonical_work_external_id for promote",
+                        ))?;
                     serde_json::to_string(&PromotionProposal {
                         provider_id: prov,
                         target_work_external_id: ext,
@@ -1023,7 +1026,9 @@ impl EnrichmentEngine {
             && existing.decided_by == "user"
             && (existing.auth_scope == "local"
                 || existing.auth_scope == "conflict"
-                || active_auth_scopes.values().any(|s| s == &existing.auth_scope))
+                || active_auth_scopes
+                    .values()
+                    .any(|s| s == &existing.auth_scope))
         {
             if !persist {
                 return Ok(Some(decision_item_from_row(existing)));
@@ -1053,7 +1058,9 @@ impl EnrichmentEngine {
         let mut ranked: Vec<(&DecodedCandidate, &Value, u16, u16)> = candidates
             .iter()
             .map(|(cand, val)| {
-                let f_prio = self.routing_policy.field_priority(field_path, &cand.row.source_id);
+                let f_prio = self
+                    .routing_policy
+                    .field_priority(field_path, &cand.row.source_id);
                 let f_conf = cand
                     .patch
                     .field_confidence_bps
@@ -1354,8 +1361,7 @@ impl EnrichmentEngine {
             .copied()
             .filter(|c| {
                 c.patch.provider_id.as_deref().is_some_and(|p| {
-                    !identity::providers_equivalent(p, &src_slug)
-                        && !identity::is_local_provider(p)
+                    !identity::providers_equivalent(p, &src_slug) && !identity::is_local_provider(p)
                 }) && c.patch.canonical_work_external_id.is_some()
             })
             .collect();
@@ -1495,7 +1501,10 @@ pub(crate) fn read_live_scalar_value(
         "published_at" => work
             .properties
             .get(facts::TimeField::Published.property())
-            .or_else(|| work.properties.get(facts::TimeField::Published.civil_property()))
+            .or_else(|| {
+                work.properties
+                    .get(facts::TimeField::Published.civil_property())
+            })
             .cloned()
             .unwrap_or(Value::Null),
         "source_url" => work

@@ -229,7 +229,10 @@ impl Management {
     }
 
     /// Builder setter configuring the default [`FieldRoutingPolicy`] for enrichment runs.
-    pub fn with_enrichment_routing_policy(self: Arc<Self>, policy: FieldRoutingPolicy) -> Arc<Self> {
+    pub fn with_enrichment_routing_policy(
+        self: Arc<Self>,
+        policy: FieldRoutingPolicy,
+    ) -> Arc<Self> {
         self.set_enrichment_routing_policy(policy);
         self
     }
@@ -377,7 +380,9 @@ impl Management {
             return Err(Error::Conflict);
         }
         let token = self.stop.child_token();
-        registry.active_runs.insert(run_id.to_owned(), token.clone());
+        registry
+            .active_runs
+            .insert(run_id.to_owned(), token.clone());
         Ok((
             token,
             ActiveRunGuard {
@@ -801,9 +806,8 @@ impl Management {
             let final_version = if request.dry_run || !changed {
                 observed_version
             } else {
-                let payload =
-                    serde_json::to_vec(&(&observed_version, &request.item_id, &ext_muts))
-                        .map_err(|_| Error::Schema)?;
+                let payload = serde_json::to_vec(&(&observed_version, &request.item_id, &ext_muts))
+                    .map_err(|_| Error::Schema)?;
                 let cmd = format!("trove:catalog:item-ext-patch:{}", blake3::hash(&payload));
                 library
                     .apply(cmd, Some(observed_version), ext_muts)
@@ -853,7 +857,8 @@ impl Management {
             force_locked: request.force_locked,
         };
 
-        let pinned_graph_version = expected_graph_version.unwrap_or_else(|| observed_version.clone());
+        let pinned_graph_version =
+            expected_graph_version.unwrap_or_else(|| observed_version.clone());
 
         let locked = facts::read_locked_fields(&item);
         let mut skipped_locked: BTreeSet<String> = BTreeSet::new();
@@ -1318,8 +1323,7 @@ impl Management {
                         &library,
                         PreviewRequest {
                             run_id: request.run_id.clone(),
-                            accept_threshold: explicit_threshold
-                                .unwrap_or(AcceptThreshold::Strong),
+                            accept_threshold: explicit_threshold.unwrap_or(AcceptThreshold::Strong),
                             pure_meta_only: request.pure_meta_only,
                             active_auth_scopes: None,
                         },
@@ -1934,9 +1938,7 @@ fn encode_preview_report(report: PreviewReport, only_conflicts: bool) -> EnrichP
         let filtered_decisions = report
             .decisions
             .into_iter()
-            .filter(|d| {
-                d.action == "conflict_pending" || conflict_works.contains(&d.work_item_id)
-            })
+            .filter(|d| d.action == "conflict_pending" || conflict_works.contains(&d.work_item_id))
             .map(encode_decision_item)
             .collect();
         (Vec::new(), Vec::new(), Vec::new(), filtered_decisions)

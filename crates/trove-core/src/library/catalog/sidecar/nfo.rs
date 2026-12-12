@@ -17,7 +17,12 @@ use weft_core::ConnectError;
 
 /// Parse a Kodi/Jellyfin `.nfo` XML sidecar from raw bytes.
 pub fn parse_nfo(bytes: &[u8]) -> Result<ParsedSidecarMetadata, ConnectError> {
-    let root = parse_xml_document(bytes, MAX_NFO_BYTES, DoctypePolicy::ForbidAll, "NFO sidecar")?;
+    let root = parse_xml_document(
+        bytes,
+        MAX_NFO_BYTES,
+        DoctypePolicy::ForbidAll,
+        "NFO sidecar",
+    )?;
 
     let mut out = ParsedSidecarMetadata {
         format: Some(SidecarFormat::Nfo),
@@ -241,7 +246,8 @@ pub fn parse_nfo(bytes: &[u8]) -> Result<ParsedSidecarMetadata, ConnectError> {
         ("year", "year"),
     ] {
         if let Some(val) = root.first_child_text(tag_name) {
-            out.ext.insert(ext_key.into(), Value::String(val.to_owned()));
+            out.ext
+                .insert(ext_key.into(), Value::String(val.to_owned()));
         }
     }
     out.ext.insert(

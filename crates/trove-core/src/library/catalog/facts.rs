@@ -656,11 +656,7 @@ pub fn validate_public_url(raw: &str, field: &str) -> Result<(), ConnectError> {
 const MAX_PERCENT_DECODE_LAYERS: usize = 3;
 const MAX_NESTED_URL_VALIDATION_DEPTH: usize = 3;
 
-fn validate_public_url_at_depth(
-    raw: &str,
-    field: &str,
-    depth: usize,
-) -> Result<(), ConnectError> {
+fn validate_public_url_at_depth(raw: &str, field: &str, depth: usize) -> Result<(), ConnectError> {
     if depth > MAX_NESTED_URL_VALIDATION_DEPTH {
         return Err(ConnectError::invalid_argument(format!(
             "{field} exceeds maximum nested URL validation depth"
@@ -793,7 +789,8 @@ fn validate_public_url_at_depth(
                 "{field} must not contain credentials in URL path"
             )));
         }
-        if contains_disallowed_scheme(path_layer) || contains_local_filesystem_path_in_url_path(path_layer)
+        if contains_disallowed_scheme(path_layer)
+            || contains_local_filesystem_path_in_url_path(path_layer)
         {
             return Err(ConnectError::invalid_argument(format!(
                 "{field} must not contain private or local filesystem paths in URL path"
@@ -2258,7 +2255,7 @@ mod privacy_tests {
 
     #[test]
     fn privacy_guard_rejects_multilayer_encoded_secrets_embedded_local_paths_and_malicious_ext_keys()
-    {
+     {
         // Safe public URLs (including `/users/42` and `/home/feed`) and relative library paths MUST pass.
         for safe_url in [
             "https://example.org/users/42/posts",

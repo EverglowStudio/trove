@@ -27,9 +27,7 @@ use trove_core::library::{
         },
     },
 };
-use trove_integration_protocol::{
-    LookupHints, MetadataLookupKey, MetadataSourceTier, TitleHints,
-};
+use trove_integration_protocol::{LookupHints, MetadataLookupKey, MetadataSourceTier, TitleHints};
 use weft_core::files::{FileReader, FileStore};
 
 const MAX_ARCHIVE_INDEX_BYTES: u64 = 4 * 1024 * 1024;
@@ -139,7 +137,8 @@ impl EnrichmentEngine {
             // Collect attached artifacts, files, and source locations for this Work.
             let attached = inspect_work_attachments(library, &work_id).await?;
             let mut derived_keys = Vec::new();
-            let mut parsed_sidecars: Vec<(String, SidecarFormat, ParsedSidecarMetadata)> = Vec::new();
+            let mut parsed_sidecars: Vec<(String, SidecarFormat, ParsedSidecarMetadata)> =
+                Vec::new();
             let mut parsed_archive_sidecars: Vec<(String, SidecarFormat, ParsedSidecarMetadata)> =
                 Vec::new();
 
@@ -255,7 +254,11 @@ impl EnrichmentEngine {
                         matched_key_kind: "sidecar".into(),
                         reported_confidence_bps: 9_200,
                         candidate_title: patch.title.clone(),
-                        candidate_authors: patch.authors.iter().map(|a| a.display_name.clone()).collect(),
+                        candidate_authors: patch
+                            .authors
+                            .iter()
+                            .map(|a| a.display_name.clone())
+                            .collect(),
                         candidate_published_year: patch.published_ms.and_then(year_from_epoch_ms),
                         candidate_duration_ms: None,
                         candidate_source_url: patch.source_url.clone(),
@@ -300,7 +303,11 @@ impl EnrichmentEngine {
                         matched_key_kind: "sidecar".into(),
                         reported_confidence_bps: 9_100,
                         candidate_title: patch.title.clone(),
-                        candidate_authors: patch.authors.iter().map(|a| a.display_name.clone()).collect(),
+                        candidate_authors: patch
+                            .authors
+                            .iter()
+                            .map(|a| a.display_name.clone())
+                            .collect(),
                         candidate_published_year: patch.published_ms.and_then(year_from_epoch_ms),
                         candidate_duration_ms: None,
                         candidate_source_url: patch.source_url.clone(),
@@ -638,12 +645,13 @@ fn derive_keys_for_work(
         && !trove_core::library::catalog::identity::is_browser_provider(&ns)
     {
         let base_provider = ns.split(':').next().unwrap_or(&ns).to_owned();
-        let account_scope = trove_core::library::catalog::identity::resolve_namespace_account_scope(
-            &base_provider,
-            &ns,
-        )
-        .ok()
-        .and_then(|(_, scope)| scope.as_str().map(str::to_owned));
+        let account_scope =
+            trove_core::library::catalog::identity::resolve_namespace_account_scope(
+                &base_provider,
+                &ns,
+            )
+            .ok()
+            .and_then(|(_, scope)| scope.as_str().map(str::to_owned));
         work_required_account_scope = account_scope.clone();
         push_key_scoped(
             Some(base_provider.clone()),
@@ -662,7 +670,11 @@ fn derive_keys_for_work(
 
     // 2. Structured clues from `trove:ext.clues` (map of `"<provider>:<clue_kind>" -> value`
     //    or array of `{ "provider", "key_kind", "value" }`).
-    if let Some(ext) = work.properties.get(facts::EXT_PROPERTY).and_then(Value::as_object) {
+    if let Some(ext) = work
+        .properties
+        .get(facts::EXT_PROPERTY)
+        .and_then(Value::as_object)
+    {
         if let Some(clues) = ext.get("clues") {
             extract_keys_from_clues(clues, &mut push_key);
         }
@@ -686,7 +698,10 @@ fn derive_keys_for_work(
     }
 
     // 3. Work `trove:source_url`.
-    if let Some(url) = work.properties.get(facts::SOURCE_URL).and_then(Value::as_str)
+    if let Some(url) = work
+        .properties
+        .get(facts::SOURCE_URL)
+        .and_then(Value::as_str)
         && facts::validate_public_url(url, "work source url").is_ok()
     {
         push_key(
@@ -1127,9 +1142,7 @@ async fn read_cas_bounded(cas: &FileStore, hash: &str, max_bytes: usize) -> Resu
     let cas = cas.clone();
     let hash = hash.to_owned();
     tokio::task::spawn_blocking(move || {
-        let mut reader = cas
-            .open_reader(&hash)
-            .map_err(|_| Error::NotFound)?;
+        let mut reader = cas.open_reader(&hash).map_err(|_| Error::NotFound)?;
         let size = reader.manifest().size;
         if size > max_bytes as u64 {
             return Err(Error::Invalid("sidecar CAS blob exceeds format byte cap"));
@@ -1185,31 +1198,30 @@ impl CachedArchiveReader {
         while offset < end {
             let block_idx = offset / ARCHIVE_CACHE_BLOCK_BYTES;
             let block_start = block_idx * ARCHIVE_CACHE_BLOCK_BYTES;
-            let block_pos = if let Some(pos) =
-                self.blocks.iter().position(|(idx, _)| *idx == block_idx)
-            {
-                pos
-            } else {
-                let block_end = (block_start + ARCHIVE_CACHE_BLOCK_BYTES).min(self.total_size);
-                let mut buf = Vec::with_capacity((block_end - block_start) as usize);
-                let mut cursor = block_start;
-                while cursor < block_end {
-                    let chunk = self
-                        .reader
-                        .read_at(cursor, block_end)
-                        .map_err(|_| Error::Evidence("CAS archive read failed"))?;
-                    if chunk.is_empty() {
-                        return Err(Error::Evidence("unexpected EOF reading CAS archive"));
+            let block_pos =
+                if let Some(pos) = self.blocks.iter().position(|(idx, _)| *idx == block_idx) {
+                    pos
+                } else {
+                    let block_end = (block_start + ARCHIVE_CACHE_BLOCK_BYTES).min(self.total_size);
+                    let mut buf = Vec::with_capacity((block_end - block_start) as usize);
+                    let mut cursor = block_start;
+                    while cursor < block_end {
+                        let chunk = self
+                            .reader
+                            .read_at(cursor, block_end)
+                            .map_err(|_| Error::Evidence("CAS archive read failed"))?;
+                        if chunk.is_empty() {
+                            return Err(Error::Evidence("unexpected EOF reading CAS archive"));
+                        }
+                        buf.extend_from_slice(&chunk);
+                        cursor += chunk.len() as u64;
                     }
-                    buf.extend_from_slice(&chunk);
-                    cursor += chunk.len() as u64;
-                }
-                if self.blocks.len() >= MAX_CACHED_ARCHIVE_BLOCKS {
-                    self.blocks.remove(0);
-                }
-                self.blocks.push((block_idx, buf));
-                self.blocks.len() - 1
-            };
+                    if self.blocks.len() >= MAX_CACHED_ARCHIVE_BLOCKS {
+                        self.blocks.remove(0);
+                    }
+                    self.blocks.push((block_idx, buf));
+                    self.blocks.len() - 1
+                };
             let block = &self.blocks[block_pos].1;
             let in_block = (offset - block_start) as usize;
             let avail = block.len().saturating_sub(in_block);
@@ -1380,7 +1392,9 @@ fn read_zip_entry(
             FsmResult::Continue((next, outcome)) => {
                 filled += outcome.bytes_written;
                 if filled > expected {
-                    return Err(Error::Evidence("zip entry decompressed beyond declared size"));
+                    return Err(Error::Evidence(
+                        "zip entry decompressed beyond declared size",
+                    ));
                 }
                 if supplied == 0 && outcome.bytes_written == 0 && outcome.bytes_read == 0 {
                     idle_steps += 1;

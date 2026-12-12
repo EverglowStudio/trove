@@ -141,7 +141,11 @@ fn parse_headers_and_sections(
                 }
                 "category" => {
                     if !value.is_empty() {
-                        budget.insert_ext(out, "category".into(), Value::String(value.to_owned()))?;
+                        budget.insert_ext(
+                            out,
+                            "category".into(),
+                            Value::String(value.to_owned()),
+                        )?;
                         budget.push_tag(
                             out,
                             ParsedSidecarTag {
@@ -253,11 +257,7 @@ fn parse_headers_and_sections(
                     }
                 }
                 "favorited" if !value.is_empty() => {
-                    budget.insert_ext(
-                        out,
-                        "favorited".into(),
-                        Value::String(value.to_owned()),
-                    )?;
+                    budget.insert_ext(out, "favorited".into(), Value::String(value.to_owned()))?;
                 }
                 _ => {}
             }

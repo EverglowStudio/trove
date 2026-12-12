@@ -180,8 +180,7 @@ fn nfo_parses_full_metadata_spills_long_plot_and_rejects_xxe_conflicts_and_unsaf
     assert_eq!(parsed.ext["art"]["fanart"], json!(["art/backdrop.jpg"]));
 
     // XXE & Entity-bomb rejections across UTF-8, UTF-16LE/BE, UTF-32LE/BE BOMs.
-    let doctype_xxe =
-        r#"<?xml version="1.0"?><!DOCTYPE movie [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><movie><title>&xxe;</title></movie>"#;
+    let doctype_xxe = r#"<?xml version="1.0"?><!DOCTYPE movie [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><movie><title>&xxe;</title></movie>"#;
     let entity_only = r#"<movie><!ENTITY boom "aaaa"><title>T</title></movie>"#;
     for payload in [
         doctype_xxe.as_bytes().to_vec(),
@@ -305,7 +304,10 @@ fn comic_info_parses_all_eight_roles_validates_bcp47_and_isbn_gtin_and_blocks_dt
         "editor",
         "translator",
     ] {
-        assert!(roles.contains(expected), "missing ComicRack role {expected}");
+        assert!(
+            roles.contains(expected),
+            "missing ComicRack role {expected}"
+        );
     }
     assert_eq!(parsed.ext["language_iso"], "zh-Hant-TW");
     assert_eq!(parsed.ext["gtin"], "9780306406157");
@@ -359,8 +361,18 @@ fn gallery_info_txt_supports_sectioned_and_flat_formats_and_enforces_limits() {
     assert!(parsed.published_ms.is_some());
     assert!(parsed.summary.as_ref().unwrap().len() <= MAX_SUMMARY_BYTES);
     assert_eq!(parsed.body_text.as_deref(), Some(long_comment.trim()));
-    assert!(parsed.authors.iter().any(|a| a.name == "Hana Studio" && a.role == "artist"));
-    assert!(parsed.authors.iter().any(|a| a.name == "Palette Circle" && a.role == "group"));
+    assert!(
+        parsed
+            .authors
+            .iter()
+            .any(|a| a.name == "Hana Studio" && a.role == "artist")
+    );
+    assert!(
+        parsed
+            .authors
+            .iter()
+            .any(|a| a.name == "Palette Circle" && a.role == "group")
+    );
     assert!(parsed.tags.contains(&ParsedSidecarTag {
         name: "watercolor".into(),
         namespace: Some("theme".into()),
@@ -370,8 +382,18 @@ fn gallery_info_txt_supports_sectioned_and_flat_formats_and_enforces_limits() {
     let parsed_flat = parse_gallery_info_txt(flat).unwrap();
     assert_eq!(parsed_flat.title.as_deref(), Some("Flat Gallery"));
     assert_eq!(parsed_flat.aliases, vec!["Flat Alt"]);
-    assert!(parsed_flat.authors.iter().any(|a| a.name == "Studio Nine" && a.role == "creator"));
-    assert!(parsed_flat.authors.iter().any(|a| a.name == "Mika" && a.role == "artist"));
+    assert!(
+        parsed_flat
+            .authors
+            .iter()
+            .any(|a| a.name == "Studio Nine" && a.role == "creator")
+    );
+    assert!(
+        parsed_flat
+            .authors
+            .iter()
+            .any(|a| a.name == "Mika" && a.role == "artist")
+    );
     assert_eq!(parsed_flat.summary.as_deref(), Some("Compact summary"));
     assert!(parsed_flat.body_text.is_none());
 
@@ -416,9 +438,16 @@ fn downloader_info_json_handles_yt_dlp_gallery_dl_object_and_array_tags_and_down
         Some("https://video.example.org/watch?v=vid-9876")
     );
     assert_eq!(p1.evidence.download_client.as_deref(), Some("yt-dlp"));
-    assert_eq!(p1.evidence.origin_host.as_deref(), Some("video.example.org"));
+    assert_eq!(
+        p1.evidence.origin_host.as_deref(),
+        Some("video.example.org")
+    );
     assert_eq!(p1.ext["extractor_key"], "GenericVideoHost");
-    assert!(p1.authors.iter().any(|a| a.name == "Alpine Creator" && a.external_id.as_deref() == Some("creator-42")));
+    assert!(
+        p1.authors
+            .iter()
+            .any(|a| a.name == "Alpine Creator" && a.external_id.as_deref() == Some("creator-42"))
+    );
 
     // 2a. gallery-dl with object tags.
     let gdl_obj = json!({
@@ -440,8 +469,16 @@ fn downloader_info_json_handles_yt_dlp_gallery_dl_object_and_array_tags_and_down
         name: "fern".into(),
         namespace: Some("subject".into()),
     }));
-    assert!(p2.authors.iter().any(|a| a.name == "Clara" && a.role == "artist"));
-    assert!(p2.authors.iter().any(|a| a.name == "Flora Press" && a.role == "group"));
+    assert!(
+        p2.authors
+            .iter()
+            .any(|a| a.name == "Clara" && a.role == "artist")
+    );
+    assert!(
+        p2.authors
+            .iter()
+            .any(|a| a.name == "Flora Press" && a.role == "group")
+    );
 
     // 2b. gallery-dl with array tags.
     let gdl_arr = json!({
@@ -610,7 +647,10 @@ fn macos_xattr_decodes_bplist00_xml_plist_and_quarantine_with_privacy_filtering(
 </plist>"#;
     let wf_xml = parse_where_froms(xml_plist).unwrap();
     assert_eq!(wf_xml.filtered_unsafe_count, 1);
-    assert_eq!(wf_xml.public_urls, vec!["https://gallery.example.org/items/42"]);
+    assert_eq!(
+        wf_xml.public_urls,
+        vec!["https://gallery.example.org/items/42"]
+    );
 
     // XML plist with entity declaration / internal DTD subset MUST fail closed.
     let malicious_plist = br#"<?xml version="1.0"?>
@@ -703,7 +743,13 @@ fn sidecar_tag_namespace_amplification_dos_fails_closed_across_all_parsers() {
     let mut info_tag_map = serde_json::Map::new();
     info_tag_map.insert(
         huge_ns.clone(),
-        serde_json::Value::Array(short_tags.iter().cloned().map(serde_json::Value::String).collect()),
+        serde_json::Value::Array(
+            short_tags
+                .iter()
+                .cloned()
+                .map(serde_json::Value::String)
+                .collect(),
+        ),
     );
     let info_bomb = serde_json::to_vec(&json!({
         "title": "Info Bomb",
@@ -729,9 +775,14 @@ fn sidecar_tag_namespace_amplification_dos_fails_closed_across_all_parsers() {
     );
 
     // 3. `gallery_txt` (`> <huge_ns>: t0, t1, ...`): huge shared namespace × 1500 tags.
-    let txt_bomb = format!("Gallery Title\nTags:\n> {huge_ns}: {}\n", short_tags.join(", "));
+    let txt_bomb = format!(
+        "Gallery Title\nTags:\n> {huge_ns}: {}\n",
+        short_tags.join(", ")
+    );
     assert_eq!(
-        parse_gallery_info_txt(txt_bomb.as_bytes()).unwrap_err().code,
+        parse_gallery_info_txt(txt_bomb.as_bytes())
+            .unwrap_err()
+            .code,
         ErrorCode::InvalidArgument
     );
 
@@ -754,7 +805,9 @@ fn sidecar_tag_namespace_amplification_dos_fails_closed_across_all_parsers() {
     );
     let many_txt = format!("Title\nTags:\n> genre: {}\n", many_tags.join(", "));
     assert_eq!(
-        parse_gallery_info_txt(many_txt.as_bytes()).unwrap_err().code,
+        parse_gallery_info_txt(many_txt.as_bytes())
+            .unwrap_err()
+            .code,
         ErrorCode::InvalidArgument
     );
 }

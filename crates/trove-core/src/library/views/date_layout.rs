@@ -1209,7 +1209,10 @@ mod tests {
             render_date_flat(&facts, std::slice::from_ref(&spec)).unwrap(),
             "al.Clips [26-03-14] 3761.mp4"
         );
-        assert_eq!(facts.presentation.original_name.as_deref(), Some("3761.bin"));
+        assert_eq!(
+            facts.presentation.original_name.as_deref(),
+            Some("3761.bin")
+        );
 
         // Descriptive title with `.bin` original_name resolves to `.mp4`.
         facts.title = "Sample Clip".into();

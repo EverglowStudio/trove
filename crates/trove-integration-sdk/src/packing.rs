@@ -367,8 +367,9 @@ mod tests {
     #[test]
     fn trims_oversized_aliases_at_minimum_budget_without_stalling_continuation() {
         let mut oversized = sample_entry("q0", None);
-        oversized.candidates[0].metadata.aliases =
-            (0..17).map(|i| format!("{i:02}-{}", "a".repeat(1021))).collect();
+        oversized.candidates[0].metadata.aliases = (0..17)
+            .map(|i| format!("{i:02}-{}", "a".repeat(1021)))
+            .collect();
         let entries = vec![oversized, sample_entry("q1", Some("b".repeat(4_000)))];
         let budget = MIN_METADATA_RESPONSE_BYTES; // 16_384 bytes
         let response = pack_lookup_response(entries, budget).unwrap();
@@ -388,10 +389,7 @@ mod tests {
     fn falls_back_to_bounded_unavailable_when_minimal_candidate_shell_still_exceeds_budget() {
         let mut impossible = sample_entry("q0", None);
         impossible.candidates[0].canonical_external_id = "id:".to_owned() + &"k".repeat(20_000);
-        let entries = vec![
-            impossible,
-            sample_entry("q1", Some("b".repeat(16_200))),
-        ];
+        let entries = vec![impossible, sample_entry("q1", Some("b".repeat(16_200)))];
         let budget = MIN_METADATA_RESPONSE_BYTES;
         let response = pack_lookup_response(entries, budget).unwrap();
         assert!(response.truncated);

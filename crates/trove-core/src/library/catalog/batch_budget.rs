@@ -226,8 +226,7 @@ impl ChangeSummaryBudget {
         self.summary.existing_edges_changed |= other.summary.existing_edges_changed;
         self.summary.edge_reparented |= other.summary.edge_reparented;
 
-        self.distinct_ids
-            .extend(other.distinct_ids.iter().cloned());
+        self.distinct_ids.extend(other.distinct_ids.iter().cloned());
         self.summary
             .touched_item_ids
             .extend(other.summary.touched_item_ids.iter().cloned());
@@ -727,7 +726,8 @@ impl<T> ChangeSummaryBatchPacker<T> {
             )));
         }
 
-        if !self.current_units.is_empty() && !self.current_budget.can_fit(&unit_budget, &self.limits)
+        if !self.current_units.is_empty()
+            && !self.current_budget.can_fit(&unit_budget, &self.limits)
         {
             self.flush_current();
         }

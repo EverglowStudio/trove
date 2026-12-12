@@ -297,7 +297,10 @@ async fn placeholder_bin_video_renders_mp4_across_views_without_mutating_origina
 
 async fn placeholder_bin_views_fixture() {
     let temp = tempfile::tempdir().unwrap();
-    let db = format!("sqlite:{}", temp.path().join("placeholder-bin.db").display());
+    let db = format!(
+        "sqlite:{}",
+        temp.path().join("placeholder-bin.db").display()
+    );
     let owner = Owner::open(&db).await.unwrap();
     let library = Library::local(owner.clone(), "placeholder-bin");
     initialize(&library).await;
@@ -513,7 +516,14 @@ async fn placeholder_bin_views_fixture() {
 
     let mut links = Vec::new();
     for (prefix, work_key, art_key, file_key, media, pres) in [
-        ("v", "video-work", "video-art", "video-file", video_media, video_pres),
+        (
+            "v",
+            "video-work",
+            "video-art",
+            "video-file",
+            video_media,
+            video_pres,
+        ),
         ("b", "bin-work", "bin-art", "bin-file", bin_media, bin_pres),
     ] {
         links.push(link(

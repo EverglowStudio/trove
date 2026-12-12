@@ -311,7 +311,8 @@ async fn change_summary_budget_packs_100_work_body_creations_and_250_pure_meta_w
             summary
                 .properties
                 .iter()
-                .all(|prop| !native_fp.properties.contains(prop) && !date_fp.properties.contains(prop)),
+                .all(|prop| !native_fp.properties.contains(prop)
+                    && !date_fp.properties.contains(prop)),
             "pure-meta properties {:?} must not intersect ViewFootprint.properties",
             summary.properties
         );
@@ -326,7 +327,8 @@ async fn locked_fields_patch_work_metadata_live_publication_protection_and_body_
     let (dir, owner, library) = open_fixture("locked-and-cas").await;
     let catalog = library.catalog();
     let manifest = import_bytes(&owner, dir.path(), "clip.mp4", b"locked-field media").await;
-    let (file_id, file) = publish_raw_file(&library, &manifest, "f1", "clip.mp4", "video/mp4").await;
+    let (file_id, file) =
+        publish_raw_file(&library, &manifest, "f1", "clip.mp4", "video/mp4").await;
 
     // 1. Publish initial work via live projection.
     let initial_meta = PublicationMetadata::parse(
@@ -448,11 +450,17 @@ async fn locked_fields_patch_work_metadata_live_publication_protection_and_body_
         .unwrap();
     assert!(res1.changed);
     let body_id = res1.work_body_id.clone().expect("long body created");
-    assert_eq!(read_body_text(&owner, &library, &body_id).await, user_long_body);
+    assert_eq!(
+        read_body_text(&owner, &library, &body_id).await,
+        user_long_body
+    );
 
     let work_after_1 = library.get(work_id.clone()).await.unwrap();
     assert_eq!(work_after_1.summary.title, "Curated User Title");
-    assert_eq!(work_after_1.properties[SUMMARY_PROPERTY], "Curated User Summary");
+    assert_eq!(
+        work_after_1.properties[SUMMARY_PROPERTY],
+        "Curated User Summary"
+    );
     assert_eq!(
         work_after_1.properties[SOURCE_URL],
         "https://curated.example.org/work/100"
@@ -486,7 +494,9 @@ async fn locked_fields_patch_work_metadata_live_publication_protection_and_body_
     assert!(res2.changed);
     for expected_skipped in ["title", "summary", "body", "ext.language"] {
         assert!(
-            res2.skipped_locked_fields.iter().any(|s| s == expected_skipped),
+            res2.skipped_locked_fields
+                .iter()
+                .any(|s| s == expected_skipped),
             "expected {expected_skipped} in skipped_locked_fields: {:?}",
             res2.skipped_locked_fields
         );
@@ -496,7 +506,10 @@ async fn locked_fields_patch_work_metadata_live_publication_protection_and_body_
     assert_eq!(work_after_2.properties[EXT_PROPERTY]["language"], "ja");
     assert_eq!(work_after_2.properties[EXT_PROPERTY]["unlocked_key"], "ok");
     assert_eq!(work_after_2.properties[RATING100], 90);
-    assert_eq!(read_body_text(&owner, &library, &body_id).await, user_long_body);
+    assert_eq!(
+        read_body_text(&owner, &library, &body_id).await,
+        user_long_body
+    );
 
     // 5. Live subscription re-publication MUST respect `trove:locked_fields` on title,
     //    summary, body, source_url, ext.language, authors, and tags while updating unlocked fields!
@@ -551,9 +564,15 @@ async fn locked_fields_patch_work_metadata_live_publication_protection_and_body_
         "https://curated.example.org/work/100"
     );
     assert_eq!(work_after_live.properties[EXT_PROPERTY]["language"], "ja");
-    assert_eq!(work_after_live.properties[EXT_PROPERTY]["live_extra"], "kept");
+    assert_eq!(
+        work_after_live.properties[EXT_PROPERTY]["live_extra"],
+        "kept"
+    );
     assert_eq!(work_after_live.properties[VISIBILITY], "public");
-    assert_eq!(read_body_text(&owner, &library, &body_id).await, user_long_body);
+    assert_eq!(
+        read_body_text(&owner, &library, &body_id).await,
+        user_long_body
+    );
 
     // Locked `authors` and `tags` must not gain new edges from live publication.
     let work_tags = library
@@ -608,7 +627,10 @@ async fn locked_fields_patch_work_metadata_live_publication_protection_and_body_
         .unwrap()
         .expect("long concurrent body keeps trove:work_body");
     assert_eq!(updated_body_id, body_id);
-    assert_eq!(read_body_text(&owner, &library, &body_id).await, concurrent_body);
+    assert_eq!(
+        read_body_text(&owner, &library, &body_id).await,
+        concurrent_body
+    );
 
     // Attempting either `upsert_work_body_checked` OR `patch_work_metadata` with `stale_body_version` MUST abort!
     let state_before_stale = library.state().await.unwrap();
@@ -662,7 +684,10 @@ async fn locked_fields_patch_work_metadata_live_publication_protection_and_body_
     );
     // Zero graph or body mutations occurred when CAS failed!
     assert_eq!(library.state().await.unwrap(), state_before_stale);
-    assert_eq!(read_body_text(&owner, &library, &body_id).await, concurrent_body);
+    assert_eq!(
+        read_body_text(&owner, &library, &body_id).await,
+        concurrent_body
+    );
 
     // P1-8: A short summary-only patch (`WorkBodyPatch::Unchanged`) MUST NEVER retire
     // or touch an existing full `trove:work_body`!
@@ -690,7 +715,10 @@ async fn locked_fields_patch_work_metadata_live_publication_protection_and_body_
         library.get(work_id.clone()).await.unwrap().properties[SUMMARY_PROPERTY],
         "Short refreshed summary"
     );
-    assert_eq!(read_body_text(&owner, &library, &body_id).await, concurrent_body);
+    assert_eq!(
+        read_body_text(&owner, &library, &body_id).await,
+        concurrent_body
+    );
 
     // Passing fresh `WorkBodyVersion` + `force_locked: true` succeeds!
     let fresh_body_version = catalog.work_body_version(&work_id).await.unwrap();
@@ -709,8 +737,14 @@ async fn locked_fields_patch_work_metadata_live_publication_protection_and_body_
         .await
         .unwrap();
     assert!(res3.changed);
-    assert_eq!(library.get(work_id.clone()).await.unwrap().summary.title, "Forced Final Title");
-    assert_eq!(read_body_text(&owner, &library, &body_id).await, forced_body);
+    assert_eq!(
+        library.get(work_id.clone()).await.unwrap().summary.title,
+        "Forced Final Title"
+    );
+    assert_eq!(
+        read_body_text(&owner, &library, &body_id).await,
+        forced_body
+    );
 
     // 7. Existing base v4 workspace without `enrichment_properties` upgrades cleanly on `initialize()`.
     let dir2 = tempdir().unwrap();
@@ -720,7 +754,11 @@ async fn locked_fields_patch_work_metadata_live_publication_protection_and_body_
     let space2 = lib2.space();
     let client2 = Client::direct(owner2.clone());
     client2
-        .item_apply(weft_core::items::schema::SchemaSet::directories().command(space2.clone()).unwrap())
+        .item_apply(
+            weft_core::items::schema::SchemaSet::directories()
+                .command(space2.clone())
+                .unwrap(),
+        )
         .await
         .unwrap();
     client2
@@ -795,7 +833,14 @@ async fn promotion_source_class_allows_local_legacy_shell_generic_web_and_blocks
         .id
         .clone();
     // Policy validation rejects reserved/built-in/empty slugs as legacy import shells.
-    for bad_shell in ["", "local", "trove.local", "browser", "trove.browser", "trove:reserved"] {
+    for bad_shell in [
+        "",
+        "local",
+        "trove.local",
+        "browser",
+        "trove.browser",
+        "trove:reserved",
+    ] {
         assert_eq!(
             PromotionSourcePolicy::standard()
                 .with_legacy_import_shell(bad_shell)
@@ -815,9 +860,8 @@ async fn promotion_source_class_allows_local_legacy_shell_generic_web_and_blocks
         .unwrap()
         .work_id
         .unwrap();
-    let local_work_ext_before = library.get(local_work_id.clone()).await.unwrap().properties
-        [EXTERNAL_ID_PROPERTY]
-        .clone();
+    let local_work_ext_before =
+        library.get(local_work_id.clone()).await.unwrap().properties[EXTERNAL_ID_PROPERTY].clone();
 
     let target_local = make_target_meta("work:from-local", "media:from-local", "local.mp4");
     let v = library.state().await.unwrap().applied_version;
@@ -836,7 +880,10 @@ async fn promotion_source_class_allows_local_legacy_shell_generic_web_and_blocks
         })
         .await
         .unwrap();
-    assert!(matches!(outcome_local, PromotionOutcome::CreatedCanonical { .. }));
+    assert!(matches!(
+        outcome_local,
+        PromotionOutcome::CreatedCanonical { .. }
+    ));
     // P1-2: Old shells keep their original `trove:external_id` and are soft-deleted.
     let local_art_after = library.get(local_art_id.clone()).await.unwrap();
     assert!(!local_art_after.summary.alive);
@@ -1049,7 +1096,10 @@ async fn promotion_source_class_allows_local_legacy_shell_generic_web_and_blocks
         )
         .await
         .unwrap();
-    assert!(matches!(outcome_web, PromotionOutcome::CreatedCanonical { .. }));
+    assert!(matches!(
+        outcome_web,
+        PromotionOutcome::CreatedCanonical { .. }
+    ));
 
     // --- Rejection 1: Canonical provider NOT in host policy MUST be rejected! ---
     let m_canon = import_bytes(&owner, dir.path(), "canon.mp4", b"canon bytes").await;
@@ -1239,7 +1289,10 @@ async fn person_identity_link_unlink_and_atomic_merge() {
                         external_id: None,
                         properties: [
                             (ALIASES_PROPERTY.into(), json!(["Primary Alias"])),
-                            (EXT_PROPERTY.into(), json!({"home": "tokyo", "shared": "target_wins"})),
+                            (
+                                EXT_PROPERTY.into(),
+                                json!({"home": "tokyo", "shared": "target_wins"}),
+                            ),
                         ]
                         .into(),
                     },
@@ -1253,7 +1306,10 @@ async fn person_identity_link_unlink_and_atomic_merge() {
                         external_id: None,
                         properties: [
                             (ALIASES_PROPERTY.into(), json!(["Dup Alias"])),
-                            (EXT_PROPERTY.into(), json!({"bio": "illustrator", "shared": "source_loses"})),
+                            (
+                                EXT_PROPERTY.into(),
+                                json!({"bio": "illustrator", "shared": "source_loses"}),
+                            ),
                         ]
                         .into(),
                     },
@@ -1405,7 +1461,11 @@ async fn person_identity_link_unlink_and_atomic_merge() {
     assert_eq!(merged.migrated_authored_work_ids, vec![work1.clone()]);
     assert!(merged.merged_aliases.contains(&"Primary Alias".to_owned()));
     assert!(merged.merged_aliases.contains(&"Dup Alias".to_owned()));
-    assert!(merged.merged_aliases.contains(&"Person Duplicate".to_owned()));
+    assert!(
+        merged
+            .merged_aliases
+            .contains(&"Person Duplicate".to_owned())
+    );
 
     // Verify source person is soft-deleted and target person has merged ext, aliases, and deduplicated edges.
     assert!(!library.get(p2.clone()).await.unwrap().summary.alive);
@@ -1472,17 +1532,23 @@ async fn person_identity_link_unlink_and_atomic_merge() {
 async fn tag_taxonomy_local_validation_and_two_replica_crdt_concurrent_conflict_convergence() {
     // Open two independent CRDT replicas sharing the same workspace ID.
     let dir_a = tempdir().unwrap();
-    let owner_a = Owner::open(&format!("sqlite:{}", dir_a.path().join("a.sqlite").display()))
-        .await
-        .unwrap();
+    let owner_a = Owner::open(&format!(
+        "sqlite:{}",
+        dir_a.path().join("a.sqlite").display()
+    ))
+    .await
+    .unwrap();
     let lib_a = Library::local(owner_a.clone(), SPACE);
     let cat_a = lib_a.catalog();
     cat_a.initialize().await.unwrap();
 
     let dir_b = tempdir().unwrap();
-    let owner_b = Owner::open(&format!("sqlite:{}", dir_b.path().join("b.sqlite").display()))
-        .await
-        .unwrap();
+    let owner_b = Owner::open(&format!(
+        "sqlite:{}",
+        dir_b.path().join("b.sqlite").display()
+    ))
+    .await
+    .unwrap();
     let lib_b = Library::local(owner_b.clone(), SPACE);
     let cat_b = lib_b.catalog();
 
@@ -1821,31 +1887,43 @@ async fn tag_taxonomy_local_validation_and_two_replica_crdt_concurrent_conflict_
 
     // Dual-alias conflict: confirmed edge (`t_canon1`) wins; runner-up (`t_canon2`) reported!
     assert_eq!(resolved_a.canonical_of(&t_alias), t_canon1);
-    assert!(resolved_a.conflicts.contains(&TaxonomyConflict::MultipleAliasTargets {
-        alias_tag_id: t_alias.clone(),
-        winning_edge_id: e_alias_win.clone(),
-        winning_target_tag_id: t_canon1.clone(),
-        dropped_edge_id: e_alias_lose.clone(),
-        dropped_target_tag_id: t_canon2.clone(),
-    }));
+    assert!(
+        resolved_a
+            .conflicts
+            .contains(&TaxonomyConflict::MultipleAliasTargets {
+                alias_tag_id: t_alias.clone(),
+                winning_edge_id: e_alias_win.clone(),
+                winning_target_tag_id: t_canon1.clone(),
+                dropped_edge_id: e_alias_lose.clone(),
+                dropped_target_tag_id: t_canon2.clone(),
+            })
+    );
 
     // Alias cycle broken by dropping lower-priority unconfirmed edge `t_cyc_b -> t_cyc_a`.
     assert_eq!(resolved_a.canonical_of(&t_cyc_a), t_cyc_b);
     assert_eq!(resolved_a.canonical_of(&t_cyc_b), t_cyc_b);
-    assert!(resolved_a.conflicts.contains(&TaxonomyConflict::CycleBroken {
-        relation: TagTaxonomyRelation::Alias,
-        dropped_edge_id: e_alias_cyc_lose,
-        from_tag_id: t_cyc_b.clone(),
-        to_tag_id: t_cyc_a.clone(),
-    }));
+    assert!(
+        resolved_a
+            .conflicts
+            .contains(&TaxonomyConflict::CycleBroken {
+                relation: TagTaxonomyRelation::Alias,
+                dropped_edge_id: e_alias_cyc_lose,
+                from_tag_id: t_cyc_b.clone(),
+                to_tag_id: t_cyc_a.clone(),
+            })
+    );
 
     // Parent cycle broken by dropping lower-priority unconfirmed edge `t_py -> t_px`.
-    assert!(resolved_a.conflicts.contains(&TaxonomyConflict::CycleBroken {
-        relation: TagTaxonomyRelation::Parent,
-        dropped_edge_id: e_parent_cyc_lose,
-        from_tag_id: t_py.clone(),
-        to_tag_id: t_px.clone(),
-    }));
+    assert!(
+        resolved_a
+            .conflicts
+            .contains(&TaxonomyConflict::CycleBroken {
+                relation: TagTaxonomyRelation::Parent,
+                dropped_edge_id: e_parent_cyc_lose,
+                from_tag_id: t_py.clone(),
+                to_tag_id: t_px.clone(),
+            })
+    );
     assert_eq!(
         resolved_a.ancestors_of(&t_px),
         BTreeSet::from([t_py.clone(), t_root.clone()])
@@ -2102,9 +2180,8 @@ async fn promotion_rejects_ambiguous_source_parents_foreign_file_claim_and_branc
     }
     .key()
     .unwrap();
-    let saved_file_ext = library.get(f1_id.clone()).await.unwrap().properties
-        [EXTERNAL_ID_PROPERTY]
-        .clone();
+    let saved_file_ext =
+        library.get(f1_id.clone()).await.unwrap().properties[EXTERNAL_ID_PROPERTY].clone();
     library
         .apply(
             "forge-foreign-file-claim".into(),
@@ -2279,17 +2356,23 @@ async fn concurrent_two_replica_locked_fields_list_edits_never_resurrect_unlocke
     // Codex P1-10: starting from `["title", "summary"]`, Replica A unlocks `"summary"`
     // while Replica B concurrently locks `"body"` -> merged result MUST be `["title", "body"]`!
     let dir_a = tempdir().unwrap();
-    let owner_a = Owner::open(&format!("sqlite:{}", dir_a.path().join("a.sqlite").display()))
-        .await
-        .unwrap();
+    let owner_a = Owner::open(&format!(
+        "sqlite:{}",
+        dir_a.path().join("a.sqlite").display()
+    ))
+    .await
+    .unwrap();
     let lib_a = Library::local(owner_a.clone(), SPACE);
     let cat_a = lib_a.catalog();
     cat_a.initialize().await.unwrap();
 
     let dir_b = tempdir().unwrap();
-    let owner_b = Owner::open(&format!("sqlite:{}", dir_b.path().join("b.sqlite").display()))
-        .await
-        .unwrap();
+    let owner_b = Owner::open(&format!(
+        "sqlite:{}",
+        dir_b.path().join("b.sqlite").display()
+    ))
+    .await
+    .unwrap();
     let lib_b = Library::local(owner_b.clone(), SPACE);
     let cat_b = lib_b.catalog();
 
@@ -2363,8 +2446,14 @@ async fn concurrent_two_replica_locked_fields_list_edits_never_resurrect_unlocke
     let locked_a = read_locked_fields(&lib_a.get(work_id.clone()).await.unwrap());
     let locked_b = read_locked_fields(&lib_b.get(work_id.clone()).await.unwrap());
     let expected = BTreeSet::from(["body".to_owned(), "title".to_owned()]);
-    assert_eq!(locked_a, expected, "summary MUST NOT resurrect on replica A");
-    assert_eq!(locked_b, expected, "summary MUST NOT resurrect on replica B");
+    assert_eq!(
+        locked_a, expected,
+        "summary MUST NOT resurrect on replica A"
+    );
+    assert_eq!(
+        locked_b, expected,
+        "summary MUST NOT resurrect on replica B"
+    );
 
     // Round 2: Replica A unlocks EVERY remaining field (`title`, `body` -> empty list container),
     // while Replica B concurrently locks `"tags"`; merged result MUST be `["tags"]`!
@@ -2397,8 +2486,14 @@ async fn concurrent_two_replica_locked_fields_list_edits_never_resurrect_unlocke
     support::sync_organization(&client_b, &client_a, &space).await;
 
     let expected_2 = BTreeSet::from(["tags".to_owned()]);
-    assert_eq!(read_locked_fields(&lib_a.get(work_id.clone()).await.unwrap()), expected_2);
-    assert_eq!(read_locked_fields(&lib_b.get(work_id).await.unwrap()), expected_2);
+    assert_eq!(
+        read_locked_fields(&lib_a.get(work_id.clone()).await.unwrap()),
+        expected_2
+    );
+    assert_eq!(
+        read_locked_fields(&lib_b.get(work_id).await.unwrap()),
+        expected_2
+    );
 
     drop(lib_a);
     drop(lib_b);
@@ -2432,8 +2527,7 @@ async fn batch_budget_accounts_for_map_delete_descendants_and_skips_empty_units(
                             type_id: WORK_TYPE.into(),
                             title: format!("Nested Ext Work {w}"),
                             external_id: None,
-                            properties: [(EXT_PROPERTY.into(), json!({ "nested": nested }))]
-                                .into(),
+                            properties: [(EXT_PROPERTY.into(), json!({ "nested": nested }))].into(),
                         },
                     )
                     .unwrap(),
@@ -2741,17 +2835,23 @@ async fn merge_persons_preserves_confirmed_and_max_confidence_across_duplicate_r
     // edges on `source_person` (one unconfirmed/low confidence, one confirmed/high confidence),
     // `merge_persons` MUST aggregate `any(confirmed)` and `max(confidence)` without discarding evidence!
     let dir_a = tempdir().unwrap();
-    let owner_a = Owner::open(&format!("sqlite:{}", dir_a.path().join("a.sqlite").display()))
-        .await
-        .unwrap();
+    let owner_a = Owner::open(&format!(
+        "sqlite:{}",
+        dir_a.path().join("a.sqlite").display()
+    ))
+    .await
+    .unwrap();
     let lib_a = Library::local(owner_a.clone(), SPACE);
     let cat_a = lib_a.catalog();
     cat_a.initialize().await.unwrap();
 
     let dir_b = tempdir().unwrap();
-    let owner_b = Owner::open(&format!("sqlite:{}", dir_b.path().join("b.sqlite").display()))
-        .await
-        .unwrap();
+    let owner_b = Owner::open(&format!(
+        "sqlite:{}",
+        dir_b.path().join("b.sqlite").display()
+    ))
+    .await
+    .unwrap();
     let lib_b = Library::local(owner_b.clone(), SPACE);
     let cat_b = lib_b.catalog();
 

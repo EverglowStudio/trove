@@ -288,10 +288,7 @@ impl ManagementStore {
                 unique_cas.entry(item_file.hash).or_insert(item_file.size);
             }
         }
-        let estimated_bytes = unique_cas
-            .values()
-            .copied()
-            .fold(0u64, u64::saturating_add);
+        let estimated_bytes = unique_cas.values().copied().fold(0u64, u64::saturating_add);
         Ok(CanonicalizedPurgePreview {
             recoverable_count,
             unsettled_count,

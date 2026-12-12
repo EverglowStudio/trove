@@ -1099,7 +1099,10 @@ async fn additive_unrelated_definitions_only(
                 return Ok(false);
             };
             let reg_query = Query::select()
-                .expr_as(Expr::col((Alias::new("n"), Alias::new("name"))), Alias::new("name"))
+                .expr_as(
+                    Expr::col((Alias::new("n"), Alias::new("name"))),
+                    Alias::new("name"),
+                )
                 .expr_as(
                     Expr::col((Alias::new("d"), Alias::new("active"))),
                     Alias::new("active"),
@@ -1129,9 +1132,8 @@ async fn additive_unrelated_definitions_only(
             else {
                 return Ok(false);
             };
-            let registered_name: String = reg_row
-                .try_get("", "name")
-                .map_err(|_| ItemError::Schema)?;
+            let registered_name: String =
+                reg_row.try_get("", "name").map_err(|_| ItemError::Schema)?;
             let active: bool = reg_row
                 .try_get("", "active")
                 .map_err(|_| ItemError::Schema)?;

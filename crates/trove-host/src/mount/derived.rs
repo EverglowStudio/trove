@@ -867,10 +867,8 @@ impl Namespace {
     ) -> CatalogResult<DerivedPage> {
         let _activity = self.begin_derived_activity();
         let _active = self.track_active_generation(binding.generation_id.clone());
-        let result = Box::pin(self.directory_page_inner(
-            binding, directory, after, limit, snapshot,
-        ))
-        .await;
+        let result =
+            Box::pin(self.directory_page_inner(binding, directory, after, limit, snapshot)).await;
         if let Err(error) = &result {
             self.record_failure(
                 "page",
@@ -898,11 +896,11 @@ impl Namespace {
         let plan = decode_plan(&binding.plan)?;
         let key = directory_key(&plan, &binding.plan.root, directory)?;
         let offset = PageCursor::offset(after, binding, &plan, directory)?;
-        let unpinned = snapshot
-            .is_none()
-            .then(|| self.unpinned_cache_for(binding));
+        let unpinned = snapshot.is_none().then(|| self.unpinned_cache_for(binding));
         let compiler = match (snapshot, unpinned.as_deref()) {
-            (Some(reads), _) => ViewCompiler::pinned_for_compilation(reads, binding.input.space.clone()),
+            (Some(reads), _) => {
+                ViewCompiler::pinned_for_compilation(reads, binding.input.space.clone())
+            }
             (None, Some(cache)) => ViewCompiler::with_cache(
                 self.owner.clone(),
                 binding.input.space.clone(),

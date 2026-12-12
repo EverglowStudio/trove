@@ -14,10 +14,10 @@ use crate::library::{
             SIM_ALGO_VERSION, SIM_CLARITY_GRADE, SIM_CLARITY_SCORE, SIM_CLUSTER_KEY,
             SIM_CLUSTER_NUM, SIM_EFFECTIVE_RESOLUTION, SIM_MATCH_NOTE, SIM_MEDIA_KIND,
             SIM_MEMBER_COUNT, SIM_OVERLAP_MS, SIM_RANK, SIM_RECLAIMABLE_BYTES, SIM_SAVINGS_BAND,
-            SIM_SIMILARITY_BPS, SIM_SORT_ORDINAL,
-            SIM_TIER, SOURCE_HOST, SOURCE_KEY, SOURCE_PARENT_DIR, SOURCE_PROVIDER, SOURCE_REL_PATH,
-            SOURCE_ROOT_ID, SOURCE_URL, SUMMARY_PROPERTY, TAG_SCOPE_REF, TimeField,
-            USER_NOTE_PROPERTY, VARIANT_KEY, VISIBILITY, WIDTH,
+            SIM_SIMILARITY_BPS, SIM_SORT_ORDINAL, SIM_TIER, SOURCE_HOST, SOURCE_KEY,
+            SOURCE_PARENT_DIR, SOURCE_PROVIDER, SOURCE_REL_PATH, SOURCE_ROOT_ID, SOURCE_URL,
+            SUMMARY_PROPERTY, TAG_SCOPE_REF, TimeField, USER_NOTE_PROPERTY, VARIANT_KEY,
+            VISIBILITY, WIDTH,
         },
     },
 };
@@ -197,7 +197,10 @@ impl ViewPlan {
             runtime_components.push((id, bytes));
         }
         let renderer_version = renderer_version_tag();
-        for kind in [saved::SavedPresetKind::Native, saved::SavedPresetKind::DateType] {
+        for kind in [
+            saved::SavedPresetKind::Native,
+            saved::SavedPresetKind::DateType,
+        ] {
             let definition_bytes = serde_json::to_vec(&(
                 "preset",
                 kind,
@@ -221,8 +224,7 @@ impl ViewPlan {
             let legacy_plan_hash =
                 compute_derived_plan_digest_raw(PLAN_INTERNAL_FORMAT, PLAN_INTERNAL_ROOT, &inputs)
                     .ok()?;
-            let legacy_digest =
-                compute_derived_plan_digest_raw(format, &root_key, &inputs).ok()?;
+            let legacy_digest = compute_derived_plan_digest_raw(format, &root_key, &inputs).ok()?;
             if self.generation.plan == legacy_plan_hash && expected_digest == legacy_digest {
                 return Some(kind);
             }

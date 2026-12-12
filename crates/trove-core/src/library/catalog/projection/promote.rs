@@ -539,8 +539,10 @@ impl Catalog<'_> {
             &source_location_items,
             policy,
         )?;
-        if identity::providers_equivalent(source_class.canonical_source_provider(), request.provider)
-        {
+        if identity::providers_equivalent(
+            source_class.canonical_source_provider(),
+            request.provider,
+        ) {
             return Err(ConnectError::failed_precondition(
                 "promotion target provider must differ from source provider",
             ));

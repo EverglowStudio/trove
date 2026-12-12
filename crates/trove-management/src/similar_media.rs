@@ -224,10 +224,7 @@ pub fn parse_mounted_basename(name: &str) -> std::result::Result<(String, i64), 
     let rest = name
         .strip_prefix('G')
         .ok_or("filename must start with G<digits> #<rank> [")?;
-    let key_digits_len = rest
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
+    let key_digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
     if key_digits_len < 5 {
         return Err("cluster key must have at least 5 digits (e.g. G00012)");
     }

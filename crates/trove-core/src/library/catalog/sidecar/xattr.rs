@@ -132,14 +132,13 @@ pub fn parse_quarantine(bytes: &[u8]) -> Result<QuarantineClue, ConnectError> {
             "invalid com.apple.quarantine timestamp",
         ));
     }
-    let unix_secs = u64::from_str_radix(ts_hex, 16)
-        .map_err(|_| ConnectError::invalid_argument("invalid com.apple.quarantine hex timestamp"))?;
+    let unix_secs = u64::from_str_radix(ts_hex, 16).map_err(|_| {
+        ConnectError::invalid_argument("invalid com.apple.quarantine hex timestamp")
+    })?;
     let downloaded_ms = i64::try_from(unix_secs)
         .ok()
         .and_then(|s| s.checked_mul(1000))
-        .ok_or_else(|| {
-            ConnectError::invalid_argument("com.apple.quarantine timestamp overflow")
-        })?;
+        .ok_or_else(|| ConnectError::invalid_argument("com.apple.quarantine timestamp overflow"))?;
 
     let decoded_agent = percent_decode_utf8(parts[2].trim())?;
     nonempty(&decoded_agent, 128, "com.apple.quarantine download client")?;
@@ -438,10 +437,9 @@ impl BplistReader<'_> {
         budget: &mut PlistDecodeBudget,
         out: &mut Vec<String>,
     ) -> Result<(), ConnectError> {
-        let off = *self
-            .offsets
-            .get(obj_idx)
-            .ok_or_else(|| ConnectError::invalid_argument("bplist00 object reference out of bounds"))?;
+        let off = *self.offsets.get(obj_idx).ok_or_else(|| {
+            ConnectError::invalid_argument("bplist00 object reference out of bounds")
+        })?;
         let marker = *self
             .bytes
             .get(off)
@@ -496,9 +494,11 @@ impl BplistReader<'_> {
                     .0
                     .iter()
                     .map(|c| u16::from_be_bytes(*c));
-                let s = char::decode_utf16(units).collect::<Result<String, _>>().map_err(|_| {
-                    ConnectError::invalid_argument("bplist00 contains invalid UTF-16")
-                })?;
+                let s = char::decode_utf16(units)
+                    .collect::<Result<String, _>>()
+                    .map_err(|_| {
+                        ConnectError::invalid_argument("bplist00 contains invalid UTF-16")
+                    })?;
                 out.push(s);
             }
             // Array (`0xAn`) or Set (`0xCn`).

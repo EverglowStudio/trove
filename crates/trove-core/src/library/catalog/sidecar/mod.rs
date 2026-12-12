@@ -200,7 +200,13 @@ pub(crate) fn validate_shared_tag_namespace(raw: &str) -> Result<Option<String>,
 fn estimate_json_value_bytes(value: &Value, cap: usize) -> usize {
     match value {
         Value::Null => 4,
-        Value::Bool(b) => if *b { 4 } else { 5 },
+        Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
         Value::Number(n) => n.to_string().len(),
         Value::String(s) => s.len().saturating_add(2),
         Value::Array(items) => {
@@ -688,7 +694,10 @@ pub(crate) fn epoch_number_to_ms(value: &Value) -> Option<i64> {
 }
 
 /// Parse a tag string optionally prefixed with `namespace:name`.
-pub(crate) fn parse_namespaced_tag(raw: &str, default_ns: Option<&str>) -> Option<ParsedSidecarTag> {
+pub(crate) fn parse_namespaced_tag(
+    raw: &str,
+    default_ns: Option<&str>,
+) -> Option<ParsedSidecarTag> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;

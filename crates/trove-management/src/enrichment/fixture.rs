@@ -309,7 +309,11 @@ impl MetadataLookupBackend for FixtureMetadataLookup {
                 workspace_id: invocation.workspace_id,
                 provider_id: invocation.provider_id,
                 auth_scope: invocation.auth_scope,
-                query_ids: invocation.queries.iter().map(|q| q.query_id.clone()).collect(),
+                query_ids: invocation
+                    .queries
+                    .iter()
+                    .map(|q| q.query_id.clone())
+                    .collect(),
                 lookup_keys: recorded_keys,
                 requested_fields: invocation
                     .queries
@@ -320,8 +324,8 @@ impl MetadataLookupBackend for FixtureMetadataLookup {
             });
             drop(state);
 
-            let response =
-                trove_integration_sdk::pack_lookup_response(entries, byte_cap).map_err(Error::from)?;
+            let response = trove_integration_sdk::pack_lookup_response(entries, byte_cap)
+                .map_err(Error::from)?;
             Ok(MetadataLookupResult {
                 response,
                 effective_auth_scope,

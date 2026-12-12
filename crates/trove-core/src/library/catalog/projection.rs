@@ -3,7 +3,9 @@ mod members;
 mod patch;
 mod promote;
 
-pub use super::facts::{LOCKED_FIELDS_PROPERTY, MAX_EXT_BYTES, MAX_SUMMARY_BYTES, SUMMARY_PROPERTY};
+pub use super::facts::{
+    LOCKED_FIELDS_PROPERTY, MAX_EXT_BYTES, MAX_SUMMARY_BYTES, SUMMARY_PROPERTY,
+};
 pub use super::identity::{
     AccountScope, LocalMemberIdentity, LocalPromotionEvidence,
     MEMBER_NAMESPACE as PUBLICATION_MEMBER_NAMESPACE, MemberIdentity, NormalizedSourcePath,
@@ -2518,8 +2520,7 @@ impl Catalog<'_> {
             };
             match existing_body {
                 Some(body) => {
-                    if !body_format_locked
-                        && let Some(format) = public.work.body_format.as_deref()
+                    if !body_format_locked && let Some(format) = public.work.body_format.as_deref()
                     {
                         facts::validate_body_format(format)?;
                         if body
@@ -2953,7 +2954,10 @@ mod tests {
         catalog.initialize().await.unwrap();
 
         let original_body = format!("Locked user body. {}", "Keep this prose. ".repeat(180));
-        let incoming_body = format!("Incoming live overwrite. {}", "Should not persist. ".repeat(180));
+        let incoming_body = format!(
+            "Incoming live overwrite. {}",
+            "Should not persist. ".repeat(180)
+        );
 
         let initial_meta = PublicationMetadata::parse(
             &serde_json::to_vec(&serde_json::json!({
@@ -2970,7 +2974,10 @@ mod tests {
             .work_publication_mutations("trove.alpha", None, None, &initial_meta, None)
             .await
             .unwrap();
-        let applied = library.apply("seed-work-pub".into(), None, muts).await.unwrap();
+        let applied = library
+            .apply("seed-work-pub".into(), None, muts)
+            .await
+            .unwrap();
         let work_id = match work_ref {
             ItemRef::Id(id) => id,
             ItemRef::Temp(temp) => applied.created_items[&temp].clone(),

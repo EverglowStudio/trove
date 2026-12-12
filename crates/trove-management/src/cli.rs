@@ -128,7 +128,9 @@ enum Command {
     AccountInventoryRead(inventory_read::Args),
     #[command(about = "公开人物、站点身份、作品和标签；复用 Library 的平台 Connect")]
     Catalog(catalog::CatalogArgs),
-    #[command(about = "4 阶段可断点续传元信息补全工作流（scan/fetch/preview/resolve/apply/status/cancel）")]
+    #[command(
+        about = "4 阶段可断点续传元信息补全工作流（scan/fetch/preview/resolve/apply/status/cancel）"
+    )]
     Enrich(enrich::EnrichArgs),
     #[command(subcommand, about = "管理库中的最近删除")]
     RecentlyDeleted(recently_deleted::Command),
@@ -2317,214 +2319,191 @@ mod credential_arguments {
         for conn in [local.as_slice(), remote.as_slice()] {
             // promote
             assert!(
-                Cli::try_parse_from(
-                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
-                        "catalog",
-                        "--workspace",
-                        "ws-a",
-                        "promote",
-                        "01900000-0000-7000-8000-000000000001",
-                        "--provider",
-                        "trove.provider-a",
-                        "--external-id",
-                        "work:42",
-                        "--artifact-map",
-                        r#"{"01900000-0000-7000-8000-000000000002":"media:42"}"#,
-                        "--account",
-                        "acct-1",
-                        "--dry-run",
-                    ])
-                )
+                Cli::try_parse_from(["trove"].into_iter().chain(conn.iter().copied()).chain([
+                    "catalog",
+                    "--workspace",
+                    "ws-a",
+                    "promote",
+                    "01900000-0000-7000-8000-000000000001",
+                    "--provider",
+                    "trove.provider-a",
+                    "--external-id",
+                    "work:42",
+                    "--artifact-map",
+                    r#"{"01900000-0000-7000-8000-000000000002":"media:42"}"#,
+                    "--account",
+                    "acct-1",
+                    "--dry-run",
+                ]))
                 .is_ok()
             );
 
             // patch-ext single + batch
             assert!(
-                Cli::try_parse_from(
-                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
-                        "catalog",
-                        "--workspace",
-                        "ws-a",
-                        "patch-ext",
-                        "01900000-0000-7000-8000-000000000001",
-                        "--set",
-                        "k1=v1",
-                        "--set",
-                        "n=42",
-                        "--unset",
-                        "old_key",
-                        "--expected-version",
-                        "{}",
-                        "--lock-fields",
-                        "--dry-run",
-                    ])
-                )
+                Cli::try_parse_from(["trove"].into_iter().chain(conn.iter().copied()).chain([
+                    "catalog",
+                    "--workspace",
+                    "ws-a",
+                    "patch-ext",
+                    "01900000-0000-7000-8000-000000000001",
+                    "--set",
+                    "k1=v1",
+                    "--set",
+                    "n=42",
+                    "--unset",
+                    "old_key",
+                    "--expected-version",
+                    "{}",
+                    "--lock-fields",
+                    "--dry-run",
+                ]))
                 .is_ok()
             );
             assert!(
-                Cli::try_parse_from(
-                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
-                        "catalog",
-                        "--workspace",
-                        "ws-a",
-                        "patch-ext",
-                        "--json",
-                        "-",
-                        "--dry-run",
-                    ])
-                )
+                Cli::try_parse_from(["trove"].into_iter().chain(conn.iter().copied()).chain([
+                    "catalog",
+                    "--workspace",
+                    "ws-a",
+                    "patch-ext",
+                    "--json",
+                    "-",
+                    "--dry-run",
+                ]))
                 .is_ok()
             );
 
             // apply-enrichment single + batch
             assert!(
-                Cli::try_parse_from(
-                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
-                        "catalog",
-                        "--workspace",
-                        "ws-a",
-                        "apply-enrichment",
-                        "01900000-0000-7000-8000-000000000001",
-                        "--from-json",
-                        "/tmp/patch.json",
-                        "--body-file",
-                        "/tmp/body.md",
-                        "--lock-fields",
-                        "--dry-run",
-                    ])
-                )
+                Cli::try_parse_from(["trove"].into_iter().chain(conn.iter().copied()).chain([
+                    "catalog",
+                    "--workspace",
+                    "ws-a",
+                    "apply-enrichment",
+                    "01900000-0000-7000-8000-000000000001",
+                    "--from-json",
+                    "/tmp/patch.json",
+                    "--body-file",
+                    "/tmp/body.md",
+                    "--lock-fields",
+                    "--dry-run",
+                ]))
                 .is_ok()
             );
             assert!(
-                Cli::try_parse_from(
-                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
-                        "catalog",
-                        "--workspace",
-                        "ws-a",
-                        "apply-enrichment",
-                        "--from-json",
-                        "-",
-                    ])
-                )
+                Cli::try_parse_from(["trove"].into_iter().chain(conn.iter().copied()).chain([
+                    "catalog",
+                    "--workspace",
+                    "ws-a",
+                    "apply-enrichment",
+                    "--from-json",
+                    "-",
+                ]))
                 .is_ok()
             );
 
             // person link / unlink / merge
             assert!(
-                Cli::try_parse_from(
-                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
-                        "catalog",
-                        "--workspace",
-                        "ws-a",
-                        "person",
-                        "link",
-                        "01900000-0000-7000-8000-000000000010",
-                        "01900000-0000-7000-8000-000000000011",
-                        "--source",
-                        "operator:audit",
-                        "--confirmed",
-                        "--confidence",
-                        "0.95",
-                    ])
-                )
+                Cli::try_parse_from(["trove"].into_iter().chain(conn.iter().copied()).chain([
+                    "catalog",
+                    "--workspace",
+                    "ws-a",
+                    "person",
+                    "link",
+                    "01900000-0000-7000-8000-000000000010",
+                    "01900000-0000-7000-8000-000000000011",
+                    "--source",
+                    "operator:audit",
+                    "--confirmed",
+                    "--confidence",
+                    "0.95",
+                ]))
                 .is_ok()
             );
             assert!(
-                Cli::try_parse_from(
-                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
-                        "catalog",
-                        "--workspace",
-                        "ws-a",
-                        "person",
-                        "unlink",
-                        "01900000-0000-7000-8000-000000000010",
-                        "01900000-0000-7000-8000-000000000011",
-                    ])
-                )
+                Cli::try_parse_from(["trove"].into_iter().chain(conn.iter().copied()).chain([
+                    "catalog",
+                    "--workspace",
+                    "ws-a",
+                    "person",
+                    "unlink",
+                    "01900000-0000-7000-8000-000000000010",
+                    "01900000-0000-7000-8000-000000000011",
+                ]))
                 .is_ok()
             );
             assert!(
-                Cli::try_parse_from(
-                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
-                        "catalog",
-                        "--workspace",
-                        "ws-a",
-                        "person",
-                        "merge",
-                        "01900000-0000-7000-8000-000000000010",
-                        "01900000-0000-7000-8000-000000000012",
-                    ])
-                )
+                Cli::try_parse_from(["trove"].into_iter().chain(conn.iter().copied()).chain([
+                    "catalog",
+                    "--workspace",
+                    "ws-a",
+                    "person",
+                    "merge",
+                    "01900000-0000-7000-8000-000000000010",
+                    "01900000-0000-7000-8000-000000000012",
+                ]))
                 .is_ok()
             );
 
             // tag alias / unalias / parent / unparent / conflicts
             assert!(
-                Cli::try_parse_from(
-                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
-                        "catalog",
-                        "--workspace",
-                        "ws-a",
-                        "tag",
-                        "alias",
-                        "01900000-0000-7000-8000-000000000020",
-                        "01900000-0000-7000-8000-000000000021",
-                        "--confirmed",
-                    ])
-                )
+                Cli::try_parse_from(["trove"].into_iter().chain(conn.iter().copied()).chain([
+                    "catalog",
+                    "--workspace",
+                    "ws-a",
+                    "tag",
+                    "alias",
+                    "01900000-0000-7000-8000-000000000020",
+                    "01900000-0000-7000-8000-000000000021",
+                    "--confirmed",
+                ]))
                 .is_ok()
             );
             assert!(
-                Cli::try_parse_from(
-                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
-                        "catalog",
-                        "--workspace",
-                        "ws-a",
-                        "tag",
-                        "unalias",
-                        "01900000-0000-7000-8000-000000000020",
-                        "--canonical",
-                        "01900000-0000-7000-8000-000000000021",
-                    ])
-                )
+                Cli::try_parse_from(["trove"].into_iter().chain(conn.iter().copied()).chain([
+                    "catalog",
+                    "--workspace",
+                    "ws-a",
+                    "tag",
+                    "unalias",
+                    "01900000-0000-7000-8000-000000000020",
+                    "--canonical",
+                    "01900000-0000-7000-8000-000000000021",
+                ]))
                 .is_ok()
             );
             assert!(
-                Cli::try_parse_from(
-                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
-                        "catalog",
-                        "--workspace",
-                        "ws-a",
-                        "tag",
-                        "parent",
-                        "01900000-0000-7000-8000-000000000022",
-                        "01900000-0000-7000-8000-000000000023",
-                        "--confirmed",
-                    ])
-                )
+                Cli::try_parse_from(["trove"].into_iter().chain(conn.iter().copied()).chain([
+                    "catalog",
+                    "--workspace",
+                    "ws-a",
+                    "tag",
+                    "parent",
+                    "01900000-0000-7000-8000-000000000022",
+                    "01900000-0000-7000-8000-000000000023",
+                    "--confirmed",
+                ]))
                 .is_ok()
             );
             assert!(
-                Cli::try_parse_from(
-                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
-                        "catalog",
-                        "--workspace",
-                        "ws-a",
-                        "tag",
-                        "unparent",
-                        "01900000-0000-7000-8000-000000000022",
-                        "01900000-0000-7000-8000-000000000023",
-                    ])
-                )
+                Cli::try_parse_from(["trove"].into_iter().chain(conn.iter().copied()).chain([
+                    "catalog",
+                    "--workspace",
+                    "ws-a",
+                    "tag",
+                    "unparent",
+                    "01900000-0000-7000-8000-000000000022",
+                    "01900000-0000-7000-8000-000000000023",
+                ]))
                 .is_ok()
             );
             assert!(
-                Cli::try_parse_from(
-                    ["trove"]
-                        .into_iter()
-                        .chain(conn.iter().copied())
-                        .chain(["catalog", "--workspace", "ws-a", "tag", "conflicts"])
-                )
+                Cli::try_parse_from(["trove"].into_iter().chain(conn.iter().copied()).chain([
+                    "catalog",
+                    "--workspace",
+                    "ws-a",
+                    "tag",
+                    "conflicts"
+                ]))
                 .is_ok()
             );
         }
@@ -2566,84 +2545,74 @@ mod credential_arguments {
 
         for conn in [local.as_slice(), remote.as_slice()] {
             assert!(
-                Cli::try_parse_from(
-                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
-                        "enrich",
-                        "scan",
-                        "--workspace",
-                        "ws-a",
-                        "--provider",
-                        "local",
-                        "--provider",
-                        "trove.provider-a",
-                        "--work-id",
-                        "01900000-0000-7000-8000-000000000001",
-                        "--limit",
-                        "50",
-                        "--from-sidecars",
-                        "--from-archives",
-                    ])
-                )
+                Cli::try_parse_from(["trove"].into_iter().chain(conn.iter().copied()).chain([
+                    "enrich",
+                    "scan",
+                    "--workspace",
+                    "ws-a",
+                    "--provider",
+                    "local",
+                    "--provider",
+                    "trove.provider-a",
+                    "--work-id",
+                    "01900000-0000-7000-8000-000000000001",
+                    "--limit",
+                    "50",
+                    "--from-sidecars",
+                    "--from-archives",
+                ]))
                 .is_ok()
             );
             assert!(
-                Cli::try_parse_from(
-                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
-                        "enrich",
-                        "fetch",
-                        run_id,
-                        "--provider",
-                        "trove.provider-a",
-                        "--account",
-                        "trove.provider-a=01900000-0000-7000-8000-000000000050",
-                        "--max-queries",
-                        "25",
-                        "--direct",
-                    ])
-                )
+                Cli::try_parse_from(["trove"].into_iter().chain(conn.iter().copied()).chain([
+                    "enrich",
+                    "fetch",
+                    run_id,
+                    "--provider",
+                    "trove.provider-a",
+                    "--account",
+                    "trove.provider-a=01900000-0000-7000-8000-000000000050",
+                    "--max-queries",
+                    "25",
+                    "--direct",
+                ]))
                 .is_ok()
             );
             assert!(
-                Cli::try_parse_from(
-                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
-                        "enrich",
-                        "preview",
-                        run_id,
-                        "--accept",
-                        "medium",
-                        "--only-conflicts",
-                        "--resolve",
-                        "01900000-0000-7000-8000-000000000001:title=reject",
-                    ])
-                )
+                Cli::try_parse_from(["trove"].into_iter().chain(conn.iter().copied()).chain([
+                    "enrich",
+                    "preview",
+                    run_id,
+                    "--accept",
+                    "medium",
+                    "--only-conflicts",
+                    "--resolve",
+                    "01900000-0000-7000-8000-000000000001:title=reject",
+                ]))
                 .is_ok()
             );
             assert!(
-                Cli::try_parse_from(
-                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
-                        "enrich",
-                        "resolve",
-                        run_id,
-                        "01900000-0000-7000-8000-000000000001",
-                        "summary",
-                        "apply",
-                    ])
-                )
+                Cli::try_parse_from(["trove"].into_iter().chain(conn.iter().copied()).chain([
+                    "enrich",
+                    "resolve",
+                    run_id,
+                    "01900000-0000-7000-8000-000000000001",
+                    "summary",
+                    "apply",
+                ]))
                 .is_ok()
             );
             assert!(
-                Cli::try_parse_from(
-                    ["trove"].into_iter().chain(conn.iter().copied()).chain([
-                        "enrich",
-                        "apply",
-                        run_id,
-                        "--dry-run",
-                        "--accept",
-                        "strong",
-                        "--pure-meta-only",
-                        "--resume",
-                    ])
-                )
+                Cli::try_parse_from(["trove"].into_iter().chain(conn.iter().copied()).chain([
+                    "enrich",
+                    "apply",
+                    run_id,
+                    "--dry-run",
+                    "--accept",
+                    "strong",
+                    "--pure-meta-only",
+                    "--resume",
+                ]))
                 .is_ok()
             );
             assert!(

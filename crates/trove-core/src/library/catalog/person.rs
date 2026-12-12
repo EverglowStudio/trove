@@ -105,7 +105,10 @@ impl Catalog<'_> {
                 });
             }
             if let Some(conf) = link.confidence {
-                let current_conf = edge.properties.get(CONFIDENCE_PROPERTY).and_then(Value::as_f64);
+                let current_conf = edge
+                    .properties
+                    .get(CONFIDENCE_PROPERTY)
+                    .and_then(Value::as_f64);
                 if current_conf != Some(conf) {
                     prop_muts.push(ItemPropertyMutation::MapSet {
                         path: Vec::new(),
@@ -121,7 +124,10 @@ impl Catalog<'_> {
                 }];
                 let payload = serde_json::to_vec(&(&observed_version, &mutations))
                     .map_err(|_| ConnectError::internal("invalid person link update command"))?;
-                let cmd = format!("trove:catalog:person-link-update:{}", blake3::hash(&payload));
+                let cmd = format!(
+                    "trove:catalog:person-link-update:{}",
+                    blake3::hash(&payload)
+                );
                 self.library
                     .apply(cmd, Some(observed_version), mutations)
                     .await?;

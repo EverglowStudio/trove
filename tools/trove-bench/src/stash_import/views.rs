@@ -153,6 +153,7 @@ fn program(key: &str, snapshot: &str) -> Result<(ViewDefinition, CompiledQuery)>
                         predicate: video_predicate(),
                         date_sources: Vec::new(),
                         independent: false,
+                        omit_if_empty: false,
                         next: files_node("rated:videos", NameToken::OriginalName),
                     },
                     Branch {
@@ -163,6 +164,7 @@ fn program(key: &str, snapshot: &str) -> Result<(ViewDefinition, CompiledQuery)>
                         },
                         date_sources: Vec::new(),
                         independent: false,
+                        omit_if_empty: false,
                         next: Node {
                             id: "rated:galleries".into(),
                             operation: Operation::Members {

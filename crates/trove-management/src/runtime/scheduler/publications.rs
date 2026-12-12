@@ -898,7 +898,9 @@ impl LocalObservation {
 
     pub fn validate(&self) -> Result<()> {
         if self.schema_version != LOCAL_OBSERVATION_SCHEMA_VERSION {
-            return Err(Error::Invalid("unsupported local_observation schema_version"));
+            return Err(Error::Invalid(
+                "unsupported local_observation schema_version",
+            ));
         }
         if !self.has_observations() {
             return Err(Error::Invalid("empty local_observation payload"));
@@ -906,7 +908,9 @@ impl LocalObservation {
         if let Some(format) = self.sidecar_format.as_deref()
             && !ALLOWED_LOCAL_SIDECAR_FORMATS.contains(&format)
         {
-            return Err(Error::Invalid("unsupported local_observation sidecar_format"));
+            return Err(Error::Invalid(
+                "unsupported local_observation sidecar_format",
+            ));
         }
         if let Some(hash) = self.sidecar_blake3.as_deref()
             && (hash.len() != 64
@@ -4604,7 +4608,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_observation_allows_4kib_sanitized_clues_and_rejects_tampered_hash_or_unknown_keys() {
+    async fn local_observation_allows_4kib_sanitized_clues_and_rejects_tampered_hash_or_unknown_keys()
+     {
         let dir = tempfile::tempdir().unwrap();
         let url = format!(
             "sqlite:{}",
@@ -4869,7 +4874,11 @@ mod tests {
             )
             .await
             .unwrap();
-        let media_works = library.catalog().works_for_file(&media_file_id).await.unwrap();
+        let media_works = library
+            .catalog()
+            .works_for_file(&media_file_id)
+            .await
+            .unwrap();
         assert_eq!(media_works.len(), 1);
         let media_obs = &media_works[0].properties[facts::EXT_PROPERTY]["local_observation"];
         assert!(

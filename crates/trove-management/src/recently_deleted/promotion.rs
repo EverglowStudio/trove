@@ -605,18 +605,17 @@ impl ManagementStore {
         .map_err(catalog_error)?;
         let expected_work_key = expected_work_ext.key().map_err(catalog_error)?;
 
-        let canonical_explicit_meta: Option<BTreeMap<String, String>> = match request
-            .artifact_metadata_json
-        {
-            Some(map) => {
-                let mut out = BTreeMap::new();
-                for (art_id, raw) in map {
-                    out.insert(art_id.clone(), canonicalize_metadata_json(raw)?);
+        let canonical_explicit_meta: Option<BTreeMap<String, String>> =
+            match request.artifact_metadata_json {
+                Some(map) => {
+                    let mut out = BTreeMap::new();
+                    for (art_id, raw) in map {
+                        out.insert(art_id.clone(), canonicalize_metadata_json(raw)?);
+                    }
+                    Some(out)
                 }
-                Some(out)
-            }
-            None => None,
-        };
+                None => None,
+            };
         let caller_digest = {
             let payload = serde_json::to_vec(&(
                 "trove:work-promote:v1",
@@ -740,9 +739,11 @@ impl ManagementStore {
                     class.canonical_source_provider(),
                     request.provider,
                 ) {
-                    return Err(catalog_error(connectrpc::ConnectError::failed_precondition(
-                        "promotion target provider must differ from source provider",
-                    )));
+                    return Err(catalog_error(
+                        connectrpc::ConnectError::failed_precondition(
+                            "promotion target provider must differ from source provider",
+                        ),
+                    ));
                 }
                 if let Some(prev) = &resolved_source_class {
                     if prev != &class {
@@ -774,8 +775,7 @@ impl ManagementStore {
             }
 
             // Construct explicit, deterministic `(source_artifact_id -> target_media_external_id)` mapping.
-            let mut planned_members: Vec<(String, String)> =
-                Vec::with_capacity(artifact_ids.len());
+            let mut planned_members: Vec<(String, String)> = Vec::with_capacity(artifact_ids.len());
             if !request.artifact_media_map.is_empty() {
                 for key in request.artifact_media_map.keys() {
                     if !alive_set.contains(key.as_str()) {
@@ -1111,45 +1111,44 @@ impl ManagementStore {
         // Post-promotion metadata landing step covering BOTH Branch 2 (`CreatedCanonical`)
         // AND Branch 3 (`MergedIntoExisting`), strictly respecting CRDT `trove:locked_fields`,
         // and idempotently persisted on `frozen_plan` so retries never drop or duplicate it!
-        let (metadata_applied_fields, metadata_skipped_locked_fields) = if frozen_plan
-            .metadata_landed
-        {
-            (
-                frozen_plan.metadata_applied_fields.clone(),
-                frozen_plan.metadata_skipped_locked_fields.clone(),
-            )
-        } else {
-            let result = if let Some(patch) = request.post_promotion_patch {
-                let target_work = catalog
-                    .get(canonical_work_id.clone())
-                    .await
-                    .map_err(catalog_error)?;
-                if target_work.summary.alive {
-                    let patched = Box::pin(catalog.patch_work_metadata(
-                        &canonical_work_id,
-                        patch,
-                        None,
-                        None,
-                    ))
-                    .await
-                    .map_err(catalog_error)?;
-                    (patched.applied_fields, patched.skipped_locked_fields)
+        let (metadata_applied_fields, metadata_skipped_locked_fields) =
+            if frozen_plan.metadata_landed {
+                (
+                    frozen_plan.metadata_applied_fields.clone(),
+                    frozen_plan.metadata_skipped_locked_fields.clone(),
+                )
+            } else {
+                let result = if let Some(patch) = request.post_promotion_patch {
+                    let target_work = catalog
+                        .get(canonical_work_id.clone())
+                        .await
+                        .map_err(catalog_error)?;
+                    if target_work.summary.alive {
+                        let patched = Box::pin(catalog.patch_work_metadata(
+                            &canonical_work_id,
+                            patch,
+                            None,
+                            None,
+                        ))
+                        .await
+                        .map_err(catalog_error)?;
+                        (patched.applied_fields, patched.skipped_locked_fields)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    }
                 } else {
                     (Vec::new(), Vec::new())
-                }
-            } else {
-                (Vec::new(), Vec::new())
+                };
+                frozen_plan.canonical_work_id = Some(canonical_work_id.clone());
+                frozen_plan.retired_source_work = retired_source_work;
+                frozen_plan.metadata_landed = true;
+                frozen_plan.metadata_applied_fields = result.0.clone();
+                frozen_plan.metadata_skipped_locked_fields = result.1.clone();
+                let tx = self.begin().await?;
+                let upsert_res = upsert_work_promotion_plan_in(&tx, &frozen_plan).await;
+                store::finish(tx, upsert_res).await?;
+                result
             };
-            frozen_plan.canonical_work_id = Some(canonical_work_id.clone());
-            frozen_plan.retired_source_work = retired_source_work;
-            frozen_plan.metadata_landed = true;
-            frozen_plan.metadata_applied_fields = result.0.clone();
-            frozen_plan.metadata_skipped_locked_fields = result.1.clone();
-            let tx = self.begin().await?;
-            let upsert_res = upsert_work_promotion_plan_in(&tx, &frozen_plan).await;
-            store::finish(tx, upsert_res).await?;
-            result
-        };
 
         Ok(WorkPromotionOutcome::Promoted {
             canonical_work_id,
@@ -1736,14 +1735,8 @@ impl ManagementStore {
             .await
             .map_err(catalog_error)?;
         if !live_works.entries.is_empty() {
-            self.abort_prepared_intent(
-                platform,
-                library,
-                prepared_row,
-                intent,
-                expected_version,
-            )
-            .await;
+            self.abort_prepared_intent(platform, library, prepared_row, intent, expected_version)
+                .await;
             return Ok(None);
         }
         let unhide_cmd = format!(
@@ -2610,10 +2603,7 @@ impl ManagementStore {
                     .one(&tx)
                     .await?
                     .is_some_and(|r| {
-                        matches!(
-                            r.status.as_str(),
-                            STATUS_GRAPH_COMMITTED | STATUS_COMPLETED
-                        )
+                        matches!(r.status.as_str(), STATUS_GRAPH_COMMITTED | STATUS_COMPLETED)
                     });
                     if sib_promoted {
                         continue;

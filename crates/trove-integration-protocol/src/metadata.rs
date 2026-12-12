@@ -759,7 +759,9 @@ pub(crate) fn validate_lookup_response(
     encode_bounded(value, input.max_response_bytes as usize)?;
     if value.truncated {
         let Some(next_index) = value.next_query_index else {
-            return Err(Error::Invalid("truncated metadata reply missing next_query_index"));
+            return Err(Error::Invalid(
+                "truncated metadata reply missing next_query_index",
+            ));
         };
         if value.entries.is_empty()
             || next_index as usize != value.entries.len()
