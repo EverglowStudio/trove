@@ -123,6 +123,15 @@ pub enum Action {
         #[serde(default)]
         auto_bind: bool,
     },
+    /// Confirm a previously observed login for inventory only, without renaming
+    /// the local account or the binding used by private credential replication.
+    ConfirmInventoryIdentity {
+        account_id: Uuid,
+        route: RouteChoice,
+        expected_account_revision: u64,
+        expected_credential_revision: u64,
+        expected_remote_id: String,
+    },
     ReserveAutoCancel {
         account_id: Uuid,
         workspace_id: String,

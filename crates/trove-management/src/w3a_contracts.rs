@@ -1340,6 +1340,150 @@ async fn check_offline_url(url: &str) {
     db.close().await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn confirmed_inventory_login_keeps_private_binding_and_checks_revision_and_owner() {
+    let mut host = VirtualHost::open(VirtualClock::new(base_time_ms())).await;
+    let account = host.create_account(PROVIDER, "local-login", "First").await;
+    let other = host.create_account(PROVIDER, "other-login", "Second").await;
+    let cookie = "sid=confirmed";
+    for owner in [account, other] {
+        host.management
+            .store
+            .put_credential(
+                &owner.to_string(),
+                0,
+                serde_json::to_vec(
+                    &json!({"version":1, "credentials":{"kind":"session","cookie":cookie}}),
+                )
+                .unwrap(),
+                &id(),
+            )
+            .await
+            .unwrap();
+    }
+    let state = Arc::new(Mutex::new(MockState::new(PROVIDER, ARTIFACT, true)));
+    {
+        let mut s = state.lock().await;
+        for key in [cookie, "sid=refreshed"] {
+            s.whoami_by_cookie.insert(
+                key.into(),
+                p::AccountIdentity {
+                    remote_account: typed_ref("account", "actual-login"),
+                    display_name: None,
+                    handle: None,
+                },
+            );
+        }
+        s.set_page("actual-login", COLLECTION_MEMBERSHIPS, Vec::new(), true);
+    }
+    host.attach_provider(state.clone(), None).await;
+    host.set_rule(
+        account,
+        COLLECTION_MEMBERSHIPS,
+        0,
+        ReconciliationMode::Conservative,
+        None,
+        None,
+    )
+    .await;
+    let revision = host.get_account(account).await.1;
+    let confirm = |owner, rev, name: &str| Action::ConfirmInventoryIdentity {
+        account_id: owner,
+        route: direct_route(),
+        expected_account_revision: revision,
+        expected_credential_revision: rev,
+        expected_remote_id: name.into(),
+    };
+    for bad in [
+        confirm(account, 9, "actual-login"),
+        confirm(account, 1, "wrong-login"),
+    ] {
+        assert_eq!(
+            host.inventory(bad).await.unwrap_err().cause.code(),
+            connectrpc::ErrorCode::Aborted
+        );
+    }
+    for expected in [true, false] {
+        let Reply::WhoAmI(receipt) = host
+            .inventory(confirm(account, 1, "actual-login"))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(receipt.bound, expected);
+    }
+    let mut duplicate = confirm(other, 1, "actual-login");
+    if let Action::ConfirmInventoryIdentity {
+        expected_account_revision,
+        ..
+    } = &mut duplicate
+    {
+        *expected_account_revision = host.get_account(other).await.1;
+    }
+    assert_eq!(
+        host.inventory(duplicate).await.unwrap_err().cause.code(),
+        connectrpc::ErrorCode::Aborted
+    );
+    assert_eq!(host.get_account(account).await.0.remote_id, "local-login");
+    assert_eq!(host.save_credential(account, 1, "sid=refreshed").await, 2);
+    let batch = host
+        .refresh_and_apply(account, COLLECTION_MEMBERSHIPS)
+        .await;
+    assert!(batch.complete && batch.failure.is_none() && batch.applied_revision.is_some());
+    assert_eq!(host.get_account(account).await.1, revision);
+    let mut duplicate_account = host.get_account(account).await.0;
+    duplicate_account.id = Uuid::now_v7().to_string();
+    duplicate_account.remote_id = "actual-login".into();
+    assert!(matches!(
+        host.management
+            .store
+            .mutate(Mutation {
+                command_id: id(),
+                record: Some(Record {
+                    value: Some(record::Value::Account(duplicate_account.into())),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await,
+        Err(crate::Error::Conflict)
+    ));
+    state.lock().await.whoami_by_cookie.insert(
+        "sid=changed".into(),
+        p::AccountIdentity {
+            remote_account: typed_ref("account", "local-login"),
+            display_name: None,
+            handle: None,
+        },
+    );
+    assert!(matches!(
+        host.try_save_credential(account, 2, "sid=changed").await,
+        Err(crate::Error::Conflict)
+    ));
+    assert!(
+        host.management
+            .store
+            .inventory_account(account)
+            .await
+            .is_err()
+    );
+    assert_eq!(host.save_credential(account, 3, "sid=refreshed").await, 4);
+    assert_eq!(
+        host.management
+            .store
+            .inventory_account(account)
+            .await
+            .unwrap()
+            .0
+            .remote_id,
+        "actual-login"
+    );
+    let (_root, url) = host.close().await;
+    check_offline_url(&url).await;
+}
+
 /// 1. §3.1 Wave 3A: `whoami` auto-bind + credential-refresh inventory wake + legacy compatibility.
 #[tokio::test(start_paused = true)]
 async fn w3a_whoami_auto_bind_and_credential_refresh_wakes_inventory() {

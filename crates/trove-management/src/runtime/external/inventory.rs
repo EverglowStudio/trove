@@ -364,6 +364,39 @@ impl Worker {
             } => Box::pin(self.whoami(account_id, &route, auto_bind))
                 .await
                 .map(R::WhoAmI),
+            Action::ConfirmInventoryIdentity {
+                account_id,
+                route,
+                expected_account_revision,
+                expected_credential_revision,
+                expected_remote_id,
+            } => {
+                let session = self.inventory_session(account_id).await?;
+                let access = &session.access;
+                if access.account.revision != expected_account_revision
+                    || access.credential_revision != expected_credential_revision
+                {
+                    return Err(Error::Conflict);
+                }
+                let verified = Box::pin(self.observe_whoami_identity(&session, &route)).await?;
+                if verified.remote_account.key != expected_remote_id {
+                    return Err(Error::Conflict);
+                }
+                let bound = Box::pin(
+                    self.store
+                        .confirm_inventory_identity(access, &expected_remote_id),
+                )
+                .await?;
+                Ok(R::WhoAmI(inventory::WhoAmIReceipt {
+                    account_id,
+                    account_revision: expected_account_revision,
+                    remote_account: verified.remote_account,
+                    display_name: verified.display_name,
+                    handle: verified.handle,
+                    bound,
+                    previous_remote_id: None,
+                }))
+            }
             Action::ReserveAutoCancel {
                 account_id,
                 workspace_id,

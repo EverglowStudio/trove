@@ -329,7 +329,7 @@ impl ManagementStore {
             let Some(record::Value::Account(account)) = record.value else {
                 return Err(Error::Schema);
             };
-            if !account.enabled || account.remote_id != remote_id {
+            if !account.enabled {
                 return Err(Error::Conflict);
             }
             let view = private_read_in(&tx, &key(&account_id_str)).await?;
@@ -341,6 +341,18 @@ impl ManagementStore {
                 .unwrap_or_else(|| {
                     records::AccountIdentityState::empty(&account_id_str, &account.provider)
                 });
+            if id_state
+                .bound_remote_id
+                .as_deref()
+                .unwrap_or(&account.remote_id)
+                != remote_id
+            {
+                return Err(Error::Conflict);
+            }
+            if id_state.bound_remote_id.is_none() {
+                records::check_login_owner_in(&tx, &account_id_str, &account.provider, remote_id)
+                    .await?;
+            }
             id_state.bound_remote_id = Some(remote_id.to_owned());
             if id_state
                 .mismatched_credential_revision
@@ -429,6 +441,15 @@ impl ManagementStore {
             }
             let existing_identity =
                 records::read_account_identity_state_in(&tx, &account_id_str).await?;
+            // The private registration key may differ from a previously verified
+            // login. Matching that key must never replace the verified owner.
+            if existing_identity
+                .as_ref()
+                .and_then(|state| state.bound_remote_id.as_deref())
+                .is_some_and(|prior| prior != new_remote_id)
+            {
+                return Err(Error::Conflict);
+            }
             if account.remote_id == new_remote_id {
                 let mut id_state = existing_identity.unwrap_or_else(|| {
                     records::AccountIdentityState::empty(&account_id_str, &account.provider)
@@ -447,14 +468,8 @@ impl ManagementStore {
             {
                 return Err(Error::Conflict);
             }
-            if let Some(other) =
-                read_remote(&tx, "account", "", &account.provider, new_remote_id).await?
-                && other.value.as_ref().is_some_and(
-                    |v| matches!(v, record::Value::Account(a) if a.id != account_id_str),
-                )
-            {
-                return Err(Error::Conflict);
-            }
+            records::check_login_owner_in(&tx, &account_id_str, &account.provider, new_remote_id)
+                .await?;
             // Fail closed if account already has ANY inventory, subscription, billing, or peer history.
             if observation::Entity::find()
                 .filter(observation::Column::AccountId.eq(&account_id_str))

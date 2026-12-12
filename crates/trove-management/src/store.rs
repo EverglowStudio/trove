@@ -386,6 +386,12 @@ impl ManagementStore {
         if other.is_some_and(|r| r.id != identity.id) {
             return Err(Error::Conflict);
         }
+        if old.is_none()
+            && let Some(record::Value::Account(account)) = &value.value
+        {
+            records::check_login_owner_in(tx, &account.id, &account.provider, &account.remote_id)
+                .await?;
+        }
         let sequence = state.sequence.checked_add(1).ok_or(Error::Capacity)?;
         value.revision = command.expected_revision + 1;
         let model = rows::ActiveModel {

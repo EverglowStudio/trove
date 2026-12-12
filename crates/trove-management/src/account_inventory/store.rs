@@ -9,7 +9,7 @@ use sea_orm::{
 };
 use std::collections::BTreeMap;
 
-pub(in crate::account_inventory) async fn account(
+pub(super) async fn registered_account(
     tx: &DatabaseTransaction,
     account_id: Uuid,
 ) -> Result<(api::Account, u64)> {
@@ -26,7 +26,123 @@ pub(in crate::account_inventory) async fn account(
     Ok((*value, record.revision))
 }
 
+pub(super) async fn account(
+    tx: &DatabaseTransaction,
+    account_id: Uuid,
+) -> Result<(api::Account, u64)> {
+    let (mut account, revision) = registered_account(tx, account_id).await?;
+    // Paired credentials keep their original binding. Only inventory requests
+    // and receipts refer to the separately confirmed provider login.
+    if let Some(state) =
+        crate::store::records::read_account_identity_state_in(tx, &account.id).await?
+    {
+        if state.provider_id != account.provider || state.account_id != account.id {
+            return Err(Error::Conflict);
+        }
+        if let Some(verified) = state.bound_remote_id {
+            account.remote_id = verified;
+        }
+    }
+    Ok((account, revision))
+}
+
 impl ManagementStore {
+    /// First-use confirmation for an account with a stable local replication key.
+    /// The caller has just verified the login on this exact credential revision.
+    pub(crate) async fn confirm_inventory_identity(
+        &self,
+        access: &p::AccountAccess,
+        login: &str,
+    ) -> Result<bool> {
+        use super::schema::{association, batch, observation, publication};
+        use crate::store::records;
+        use sea_orm::{
+            ConnectionTrait, QuerySelect,
+            sea_query::{Alias, Expr, ExprTrait, Query},
+        };
+        let id = access.account.id.to_string();
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            verify_access(self, &tx, access).await?;
+            let provider = &access.provider.provider_id;
+            let mut state = records::read_account_identity_state_in(&tx, &id)
+                .await?
+                .unwrap_or_else(|| records::AccountIdentityState::empty(&id, provider));
+            if let Some(prior) = state.bound_remote_id.as_deref() {
+                return if prior == login {
+                    Ok(false)
+                } else {
+                    Err(Error::Conflict)
+                };
+            }
+            records::check_login_owner_in(&tx, &id, provider, login).await?;
+            // A failed empty pull provides no identity evidence. A successful
+            // or in-flight pull, shared reader, or billing history does.
+            if observation::Entity::find()
+                .filter(observation::Column::AccountId.eq(&id))
+                .one(&tx)
+                .await?
+                .is_some()
+                || association::Entity::find()
+                    .filter(association::Column::AccountId.eq(&id))
+                    .one(&tx)
+                    .await?
+                    .is_some()
+                || publication::Entity::find()
+                    .filter(publication::Column::AccountId.eq(&id))
+                    .one(&tx)
+                    .await?
+                    .is_some()
+                || records::has_any_auto_cancel_for_account_in(&tx, &id).await?
+                || records::has_any_pending_effect_for_account_in(&tx, &id).await?
+                || tx
+                    .query_one(
+                        Query::select()
+                            .expr(Expr::value(1))
+                            .from(Alias::new("weft_private_scope"))
+                            .and_where(
+                                Expr::col(Alias::new("app_id")).eq(crate::account_private::APP_ID),
+                            )
+                            .and_where(
+                                Expr::col(Alias::new("workspace_id")).eq("inventory-readers"),
+                            )
+                            .and_where(Expr::col(Alias::new("account_id")).eq(id.as_str()))
+                            .limit(1),
+                    )
+                    .await?
+                    .is_some()
+            {
+                return Err(Error::Conflict);
+            }
+            for row in cancellation::Entity::find().all(&tx).await? {
+                if billing_model(&row)?.access.account.id == access.account.id {
+                    return Err(Error::Conflict);
+                }
+            }
+            for bytes in batch::Entity::find()
+                .filter(batch::Column::ProviderId.eq(provider))
+                .select_only()
+                .column(batch::Column::Receipt)
+                .into_tuple::<Vec<u8>>()
+                .all(&tx)
+                .await?
+            {
+                let receipt: BatchReceipt = decode(&bytes)?;
+                if receipt.account_id == access.account.id
+                    && (!receipt.finished || receipt.failure.is_none() || receipt.observed != 0)
+                {
+                    return Err(Error::Conflict);
+                }
+            }
+            state.bound_remote_id = Some(login.to_owned());
+            records::upsert_account_identity_state_in(&tx, &state).await?;
+            Ok(true)
+        }
+        .await;
+        finish(tx, result).await
+    }
+
     pub(crate) async fn inventory_account(
         &self,
         account_id: Uuid,

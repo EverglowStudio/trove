@@ -1645,6 +1645,33 @@ pub(crate) async fn upsert_account_identity_state_in(
     .await
 }
 
+pub(crate) async fn check_login_owner_in(
+    tx: &DatabaseTransaction,
+    id: &str,
+    provider: &str,
+    login: &str,
+) -> Result<()> {
+    if let Some(owner) = read_remote(tx, "account", "", provider, login).await?
+        && !matches!(owner.value, Some(record::Value::Account(a)) if a.id == id)
+    {
+        return Err(Error::Conflict);
+    }
+    for row in rows::Entity::find()
+        .filter(rows::Column::Kind.eq(KIND_ACCOUNT_IDENTITY_STATE))
+        .all(tx)
+        .await?
+    {
+        let state: AccountIdentityState = decode_ext(&row.payload)?;
+        if state.account_id != id
+            && state.provider_id == provider
+            && state.bound_remote_id.as_deref() == Some(login)
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn has_any_subscription_ext_proof_for_account_in(
     db: &impl ConnectionTrait,
     account_id: &str,

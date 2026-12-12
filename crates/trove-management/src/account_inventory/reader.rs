@@ -95,7 +95,7 @@ impl ManagementStore {
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
-            let (account, _) = super::store::account(&tx, account_id).await?;
+            let (account, _) = super::store::registered_account(&tx, account_id).await?;
             private_ensure_scope_in(
                 &tx,
                 &key.scope,
@@ -195,7 +195,7 @@ impl ManagementStore {
             if expected != digest(&self.node_id, account_id, &request.collection, token) {
                 return Err(denied());
             }
-            let (account, _) = match super::store::account(&tx, account_id).await {
+            let (account, _) = match super::store::registered_account(&tx, account_id).await {
                 Ok(account) => account,
                 Err(Error::NotFound | Error::Disabled) => return Err(denied()),
                 Err(error) => return Err(error),
