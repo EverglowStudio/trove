@@ -18,6 +18,7 @@ use weft_route::{AcquireRoute, RoutePermit, RouteSelection};
 #[derive(Clone)]
 enum Reply {
     AccountInventory(Box<std::result::Result<crate::account_inventory::Reply, Failure>>),
+    InventoryPull(Box<Result<crate::account_inventory::Reply>>),
     AccountQuery(Box<crate::query::AccountQueryReceipt>),
     PageMetadata(Box<crate::query::PageMetadataReceipt>),
     Session(Box<crate::session::SessionReceipt>),
@@ -27,6 +28,7 @@ enum Reply {
 
 #[derive(Clone)]
 struct Active {
+    inventory_pull: bool,
     account_query: bool,
     page_metadata_query: bool,
     session: bool,
@@ -56,6 +58,7 @@ struct Worker {
 
 enum Command {
     AccountInventory(Box<crate::account_inventory::Action>),
+    InventoryPull(Box<crate::account_inventory::Action>),
     ResolveAccount(Box<crate::query::ResolveAccount>),
     PageMetadata(Box<crate::query::PageMetadataQuery>),
     Session(Box<crate::session::InspectSession>),
@@ -90,11 +93,13 @@ impl Management {
             return Err(Error::Closed);
         }
         let active = &mut admission.external.active;
+        let inventory_pull = matches!(&command, Command::InventoryPull(_));
         let account_query = matches!(&command, Command::ResolveAccount(_));
         let page_metadata_query = matches!(&command, Command::PageMetadata(_));
         let session = matches!(&command, Command::Session(_));
         if let Some(previous) = active.get(&id) {
             if previous.digest != digest
+                || previous.inventory_pull != inventory_pull
                 || previous.operation != operation
                 || previous.session != session
                 || previous.account_query != account_query
@@ -135,11 +140,14 @@ impl Management {
         let done = match command {
             // Keep the inventory poll frame independent of the external
             // delivery state machine while sharing admission and drainage.
-            Command::AccountInventory(action) => owned(
+            Command::AccountInventory(action) | Command::InventoryPull(action) => owned(
                 async move {
-                    let value = Box::pin(worker.account_inventory(id, digest, *action))
-                        .await
-                        .map_err(|error| Failure::record(error, "account_inventory"));
+                    let value = Box::pin(worker.account_inventory(id, digest, *action)).await;
+                    // The scheduler records the typed cause once with its claim and retry context.
+                    if inventory_pull {
+                        return Ok(Reply::InventoryPull(Box::new(value)));
+                    }
+                    let value = value.map_err(|error| Failure::record(error, "account_inventory"));
                     Ok(Reply::AccountInventory(Box::new(value)))
                 },
                 "external_operation",
@@ -156,6 +164,7 @@ impl Management {
         active.insert(
             id,
             Active {
+                inventory_pull,
                 account_query,
                 page_metadata_query,
                 session,
@@ -394,7 +403,7 @@ fn control_digest(
 impl Worker {
     async fn run(self, command: Command, id: Uuid, input_digest: wire::Digest) -> Result<Reply> {
         let result = match command {
-            Command::AccountInventory(_) => return Err(Error::Schema),
+            Command::AccountInventory(_) | Command::InventoryPull(_) => return Err(Error::Schema),
             Command::ResolveAccount(input) => {
                 return self
                     .resolve_account(*input)

@@ -316,6 +316,7 @@ struct MockState {
     supports_whoami: bool,
     whoami_by_cookie: BTreeMap<String, p::AccountIdentity>,
     whoami_error: Option<(connectrpc::ErrorCode, String)>,
+    page_error: Option<String>,
     pages: BTreeMap<(String, String), (Vec<p::InventoryObservation>, bool)>,
     reviews: BTreeMap<(String, String, String), Option<p::CancellationTerms>>,
     cancel_mode: CancelMode,
@@ -350,6 +351,7 @@ impl MockState {
             supports_whoami,
             whoami_by_cookie: BTreeMap::new(),
             whoami_error: None,
+            page_error: None,
             pages: BTreeMap::new(),
             reviews: BTreeMap::new(),
             cancel_mode: CancelMode::Normal,
@@ -539,6 +541,9 @@ impl Integration for MockProvider {
                     .page_calls
                     .push((remote_key.clone(), collection.clone()));
                 state.page_notify.notify_waiters();
+                if let Some(detail) = &state.page_error {
+                    return Err(ConnectError::invalid_argument(detail.clone()));
+                }
                 let (rows, complete) = state
                     .pages
                     .get(&(remote_key.clone(), collection.clone()))
@@ -1395,6 +1400,73 @@ async fn account_inventory_rpc_logs_only_registered_diagnostics_once() {
         assert_eq!(error.code, connectrpc::ErrorCode::InvalidArgument);
         expected.push((error.message.unwrap(), label));
     }
+    state.lock().await.page_error = Some(WHOAMI_PRIVATE_ERROR.into());
+    let command_id = Uuid::now_v7();
+    let refresh = PrivateAccountInput {
+        private_json: inventory::encode(&Command {
+            command_id,
+            action: Action::Refresh {
+                account_id,
+                collection: COLLECTION_MEMBERSHIPS.into(),
+                page_size: 50,
+                route: direct_route(),
+            },
+        })
+        .unwrap(),
+        ..Default::default()
+    };
+    for request in [refresh.clone(), refresh] {
+        let output = client
+            .account_inventory(request)
+            .await
+            .unwrap()
+            .into_owned();
+        let Reply::Batch(batch) = serde_json::from_slice(&output.private_json).unwrap() else {
+            panic!("manual failure must return a batch");
+        };
+        assert_eq!(batch.batch_id, command_id);
+        assert!(batch.finished && !batch.complete);
+        assert_eq!(batch.failure.as_deref(), Some("invalid_argument"));
+        assert_eq!(
+            batch,
+            host.management
+                .store
+                .inventory_batch(command_id)
+                .await
+                .unwrap()
+        );
+    }
+    host.set_rule(
+        account_id,
+        COLLECTION_MEMBERSHIPS,
+        0,
+        ReconciliationMode::Conservative,
+        None,
+        Some(ScheduledPull {
+            interval_secs: 3600,
+            page_size: 50,
+            route: direct_route(),
+        }),
+    )
+    .await;
+    host.management.start_scheduler(SPACE);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let rule = host
+                .management
+                .store
+                .inventory_rule(account_id, COLLECTION_MEMBERSHIPS)
+                .await
+                .unwrap();
+            if let Some(code) = rule.last_pull {
+                assert_eq!(code, "invalid_argument");
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     drop(client);
     stop.cancel();
     server.await.unwrap().unwrap();
@@ -1415,14 +1487,21 @@ async fn account_inventory_rpc_logs_only_registered_diagnostics_once() {
         .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].take())
         .filter(|fields| fields["error_id"].is_string())
         .collect();
-    assert_eq!(failures.len(), expected.len());
-    for (fields, (message, label)) in failures.iter().zip(expected) {
+    assert_eq!(failures.len(), expected.len() + 2);
+    let (whoami, refresh) = failures.split_at(expected.len());
+    for (fields, (message, label)) in whoami.iter().zip(expected) {
         assert_eq!(fields["operation"], "account_inventory");
         assert_eq!(fields["provider_id"], PROVIDER);
         assert_eq!(fields["error"], label);
         assert_eq!(fields["diagnostic_label"], label);
         let id = fields["error_id"].as_str().unwrap();
         assert_eq!(message, format!("operation failed; error_id={id}"));
+    }
+    for (fields, operation) in refresh.iter().zip(["account_inventory", "inventory_pull"]) {
+        assert_eq!(fields["operation"], operation);
+        assert_eq!(fields["provider_id"], PROVIDER);
+        assert_eq!(fields["error"], WHOAMI_DIAGNOSTIC);
+        assert_eq!(fields["diagnostic_label"], WHOAMI_DIAGNOSTIC);
     }
 }
 

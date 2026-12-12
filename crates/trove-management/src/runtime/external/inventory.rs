@@ -162,9 +162,22 @@ impl Management {
         }
     }
 
+    async fn scheduled_inventory(&self, input: inventory::Command) -> Result<inventory::Reply> {
+        let done = self.external_admit(
+            input.command_id,
+            None,
+            wire::digest(&input)?,
+            Command::InventoryPull(Box::new(input.action)),
+        )?;
+        match done.await.map_err(|failure| failure.cause)? {
+            Reply::InventoryPull(value) => *value,
+            _ => Err(Error::Schema),
+        }
+    }
+
     async fn run_inventory_pull(&self, claim: &inventory::PullClaim) -> Result<()> {
         let reply = self
-            .account_inventory(inventory::Command {
+            .scheduled_inventory(inventory::Command {
                 command_id: claim.command_id,
                 action: Action::Refresh {
                     account_id: claim.account_id,
@@ -173,8 +186,7 @@ impl Management {
                     page_size: claim.pull.page_size,
                 },
             })
-            .await
-            .map_err(|error| error.cause)?;
+            .await?;
         let inventory::Reply::Batch(batch) = reply else {
             return Err(Error::Schema);
         };
@@ -184,15 +196,14 @@ impl Management {
         if batch.failure.is_some() {
             return Err(Error::Conflict);
         }
-        self.account_inventory(inventory::Command {
+        self.scheduled_inventory(inventory::Command {
             command_id: Uuid::now_v7(),
             action: Action::Apply {
                 batch_id: batch.batch_id,
                 base_revision: batch.base_revision,
             },
         })
-        .await
-        .map_err(|error| error.cause)?;
+        .await?;
         Ok(())
     }
 
@@ -814,9 +825,13 @@ impl Worker {
                 {
                     return Err(error);
                 }
-                self.store
+                let receipt = self
+                    .store
                     .seal_inventory(id, false, Some(error.code().as_str()))
-                    .await
+                    .await?;
+                // A manual refresh returns the sealed batch, so its error bypasses the owner.
+                Failure::record(error, "account_inventory");
+                Ok(receipt)
             }
         }
     }
