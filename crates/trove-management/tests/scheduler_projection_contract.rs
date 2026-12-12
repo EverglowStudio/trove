@@ -3,6 +3,8 @@
 mod prefix;
 #[path = "scheduler_projection_contract/retry_queue.rs"]
 mod retry_queue;
+#[path = "scheduler_projection_contract/run_now.rs"]
+mod run_now;
 #[allow(dead_code)]
 mod support;
 

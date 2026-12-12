@@ -374,3 +374,80 @@ impl ManagementStore {
         Ok((targets, next_target_key))
     }
 }
+
+impl ManagementStore {
+    /// Read only the selected live job state. A digest never needs the private
+    /// binding payload, target rows, or a separate transfer query per command.
+    pub(crate) async fn active_jobs(
+        &self,
+        state: &'static str,
+        limit: u32,
+    ) -> Result<(Vec<Job>, bool)> {
+        use sea_orm::sea_query::{JoinType, Order};
+        let query = Query::select()
+            .column(("b", "source_id"))
+            .columns(
+                [
+                    "command_id",
+                    "plugin_id",
+                    "attempt",
+                    "targets",
+                    "published_files",
+                    "published_bytes",
+                    "confirmed_skips",
+                    "bytes_done_total",
+                    "bytes_retried",
+                    "known_bytes",
+                    "files_known",
+                    "files_without_size",
+                    "directories_pending",
+                ]
+                .map(|name| ("j", name)),
+            )
+            .from_as("weft_ingest_job", "j")
+            .join_as(
+                JoinType::InnerJoin,
+                "trove_management_binding",
+                "b",
+                Expr::col(("j", "command_id")).equals(("b", "command_id")),
+            )
+            .and_where(Expr::col(("j", "namespace")).eq("trove"))
+            .and_where(Expr::col(("j", "target_node")).eq(&self.node_id))
+            .and_where(Expr::col(("j", "state")).eq(state))
+            .order_by(("j", "command_id"), Order::Asc)
+            .limit(u64::from(limit) + 1)
+            .to_owned();
+        let rows = self.connection.query_all(&query).await?;
+        let more = rows.len() > limit as usize;
+        let jobs = rows
+            .into_iter()
+            .take(limit as usize)
+            .map(|row| {
+                let count = |name: &str| -> Result<u64> {
+                    row.try_get::<i64>("", name)?
+                        .try_into()
+                        .map_err(|_| Error::Schema)
+                };
+                Ok(Job {
+                    command_id: row.try_get("", "command_id")?,
+                    provider_id: row.try_get("", "plugin_id")?,
+                    source_id: row.try_get("", "source_id")?,
+                    state: state.to_owned(),
+                    attempt: Some(count("attempt")?),
+                    targets: count("targets")?,
+                    published_files: count("published_files")?,
+                    published_bytes: count("published_bytes")?,
+                    confirmed_skips: count("confirmed_skips")?,
+                    bytes_done_total: count("bytes_done_total")?,
+                    bytes_retried: count("bytes_retried")?,
+                    known_bytes: count("known_bytes")?,
+                    files_known: count("files_known")?,
+                    files_without_size: count("files_without_size")?,
+                    directories_pending: count("directories_pending")?,
+                    ..Default::default()
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((jobs, more))
+    }
+}

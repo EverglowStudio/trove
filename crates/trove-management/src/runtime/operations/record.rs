@@ -101,6 +101,30 @@ pub(super) fn project(
         entry.job_id = uuid("job_id");
         entry.subscription_id = uuid("subscription_id");
         entry.error_id = uuid("error_id");
+        if entry.job_id.is_some() {
+            match fields.get("event").and_then(Value::as_str) {
+                Some("schedule.retry") => {
+                    entry.retry_decision = fields
+                        .get("retry_decision")
+                        .and_then(Value::as_str)
+                        .filter(|v| {
+                            matches!(
+                                *v,
+                                "network" | "exhausted" | "rate_limited" | "capacity" | "interval"
+                            )
+                        })
+                        .map(str::to_owned);
+                    entry.retry_wait_ms = fields.get("retry_wait_ms").and_then(Value::as_u64);
+                    entry.retry_attempt = number("retry_attempt").and_then(|n| n.try_into().ok());
+                }
+                Some("subscription.admit") if entry.subscription_id.is_some() => {
+                    entry.manual_command_id = uuid("command_id");
+                    entry.verified_siblings =
+                        number("verified_siblings").and_then(|n| n.try_into().ok());
+                }
+                _ => {}
+            }
+        }
         if entry.job_id.is_some()
             || entry.subscription_id.is_some()
             || entry.diagnostic_label.is_some()
@@ -133,6 +157,9 @@ pub(super) fn project(
                         | "cancelled"
                         | "paused"
                         | "queued"
+                        | "superseded"
+                        | "interrupted"
+                        | "unobserved"
                 )
             })
             .map(str::to_owned);
@@ -142,6 +169,25 @@ pub(super) fn project(
         entry.phase = number("phase")
             .and_then(TaskPhase::from_i32)
             .map(Into::into);
+        if entry.job_id.is_some()
+            && fields.get("event").and_then(Value::as_str) == Some("job.stage")
+        {
+            entry.stage_id = uuid("stage_id");
+            entry.attempt = fields.get("attempt").and_then(Value::as_u64);
+            if entry.phase == Some(TaskPhase::SourceDownload.into())
+                && entry.stage_id.is_some()
+                && matches!(
+                    entry.stage_state.as_deref(),
+                    Some("completed" | "superseded" | "interrupted" | "unobserved")
+                )
+            {
+                entry.source_download_bytes =
+                    fields.get("source_download_bytes").and_then(Value::as_u64);
+            }
+        }
+        if entry.phase == Some(TaskPhase::Failed.into()) && entry.error_id.is_some() {
+            entry.stage_state = Some("failed".into());
+        }
     } else if component == "ingest"
         && fields.get("event").and_then(Value::as_str) == Some("ingest.stage")
     {
@@ -179,6 +225,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retry_decisions_are_typed_and_bounded() {
+        let event = |component: &str, reason: &str| {
+            project(
+                &serde_json::to_vec(&serde_json::json!({
+                    "timestamp_ms": 43, "level": "WARN", "target":component, "fields":{
+                        "job_id": uuid::Uuid::now_v7().to_string(), "event":"schedule.retry",
+                        "retry_decision": reason, "retry_attempt": 3, "retry_wait_ms": 11200
+                    }
+                }))
+                .unwrap(),
+                None,
+            )
+            .unwrap()
+        };
+        let projected = event("trove::management", "network");
+        assert_eq!(projected.retry_decision.as_deref(), Some("network"));
+        assert_eq!(projected.retry_attempt, Some(3));
+        assert_eq!(projected.retry_wait_ms, Some(11200));
+        assert!(
+            event("trove::management", "private")
+                .retry_decision
+                .is_none()
+        );
+        assert!(event("other", "network").retry_wait_ms.is_none());
+    }
+
+    #[test]
     fn diagnostic_labels_require_a_management_event_and_a_known_static_value() {
         let project_label = |target: &str, label: &str| {
             project(
@@ -207,6 +280,35 @@ mod tests {
             project_label("trove::management", "plugin.rpc/unavailable").as_deref(),
             Some("plugin.rpc/unavailable")
         );
+    }
+
+    #[test]
+    fn stage_ids_and_source_counters_require_typed_closing_events() {
+        let project_stage = |target: &str, key: &str, state: &str| {
+            project(
+                &serde_json::to_vec(&serde_json::json!({
+                    "timestamp_ms": 1, "level": "INFO", "target": target,
+                    "fields": {
+                        "event": "job.stage", "job_id": uuid::Uuid::now_v7().to_string(),
+                        "stage_id": key, "stage_state": state, "phase": TaskPhase::SourceDownload as i32,
+                        "attempt": 2, "source_download_bytes": 103
+                    }
+                })).unwrap(),
+                None,
+            ).unwrap()
+        };
+        let id = uuid::Uuid::now_v7().to_string();
+        for entry in [
+            project_stage("other", &id, "completed"),
+            project_stage("trove::management", "https://private.invalid/", "completed"),
+        ] {
+            assert_eq!(entry.stage_id, None);
+            assert_eq!(entry.source_download_bytes, None);
+        }
+        for state in ["active", "reused", "private"] {
+            let entry = project_stage("trove::management", &id, state);
+            assert_eq!(entry.source_download_bytes, None);
+        }
     }
 
     #[test]

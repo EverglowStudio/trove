@@ -853,7 +853,34 @@ async fn subscription_completed_target_in_transaction(
         .quarantined_targets
         .get(&target.source.id)
         .is_some_and(|recorded| recorded.version == target.source.version);
-    Ok(completed || quarantined)
+    if quarantined || !completed {
+        return Ok(quarantined);
+    }
+    // The completion map is bounded and can outlive local file availability.
+    // Recheck the exact ledger version under the same publication transaction.
+    use sea_orm::sea_query::{Alias, ExprTrait, Query};
+    let mut q = Query::select();
+    q.columns(["file", "file_hash"].map(Alias::new))
+        .from(Alias::new("weft_publication_object"))
+        .and_where(Expr::col(Alias::new("namespace")).eq(request.key.namespace.as_str()))
+        .and_where(
+            Expr::col(Alias::new("publication_scope")).eq(request.publication_scope.as_str()),
+        )
+        .and_where(Expr::col(Alias::new("target_key")).eq(target_key))
+        .and_where(Expr::col(Alias::new("source_version")).eq(target.source.version.as_str()))
+        .and_where(Expr::col(Alias::new("kind")).eq("file"));
+    let Some(row) = tx.query_one(&q).await? else {
+        return Ok(false);
+    };
+    let bytes: Vec<u8> = row.try_get("", "file")?;
+    let file: ItemFile =
+        serde_json::from_slice(&bytes).map_err(|_| weft_ingest::jobs::JobError::Schema)?;
+    if row.try_get::<String>("", "file_hash")? != file.hash
+        || target.source.size.is_some_and(|size| size != file.size)
+    {
+        return Ok(false);
+    }
+    Ok(weft_storage::file_lifecycle::has_ready_file_in(tx, &file.hash, file.size).await?)
 }
 
 impl ManagementStore {

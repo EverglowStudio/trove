@@ -1,5 +1,6 @@
 //! The publishing node owns each occurrence through projection, history and compaction.
 pub(crate) mod publications;
+mod retry_scan;
 use super::*;
 use crate::store::{
     entities::{subscription_run as runs, subscription_runtime as states},
@@ -32,7 +33,7 @@ enum Activity {
 
 /// Tracks the single active local subscription run occupying an account slot.
 pub(crate) struct SubscriptionAccountSlot {
-    subscription_item_id: String,
+    pub(super) subscription_item_id: String,
     waiters: bool,
 }
 
@@ -537,7 +538,8 @@ impl Management {
             return Ok((false, None, None));
         }
         let failed_revision = state.paused_credential_revision.ok_or(Error::Schema)?;
-        let same_binding = storage::selectors(&run)?.account_id == config.account_ref
+        let selectors = storage::selectors(&run)?;
+        let same_binding = selectors.account_id == config.account_ref
             && run.execution_node_id == config.execution_node_id;
         if config.execution_node_id == self.store.node_id {
             if let Some(account) = &config.account_ref {
@@ -553,7 +555,11 @@ impl Management {
             // The assignee compares its own private revision during Pull claim.
             return Ok((false, None, None));
         }
-        if same_binding && run.dry_request.is_none() {
+        // A repair cursor was produced under the old credential. A new discovery
+        // must not resume a partially enumerated page or reuse that boundary.
+        let repair = !selectors.context_json.is_empty()
+            && store::json_context(&selectors.context_json)?.contains_key("retry_scan");
+        if same_binding && run.dry_request.is_none() && !repair {
             let guard = if config.execution_node_id == self.store.node_id {
                 if let Some(account_id) = config.account_ref.as_deref() {
                     let Some(mut guard) = self.try_acquire_account_slot(account_id, &item.item_id)
@@ -772,15 +778,22 @@ impl Management {
                     item.subscription.kind,
                     &item.subscription.external_id.value,
                 );
+                let scan = if target_caps.is_some_and(|c| c.retry_scan) {
+                    self.verified_retry_scan(&item, &state).await?
+                } else {
+                    None
+                };
                 let run = self
                     .store
-                    .admit_subscription(
+                    .admit_with_scan(
                         workspace,
                         &item,
                         &plugin.handle.manifest().artifact,
                         plugin.metadata.view.as_ref(),
                         target_caps,
                         now,
+                        false,
+                        scan.as_ref(),
                     )
                     .await?;
                 if let Some(run) = run {
@@ -836,6 +849,7 @@ impl Management {
                     files: Default::default(),
                     diagnostic_label: None,
                     error: None,
+                    retry_after_ms: 0,
                     paused_credential_revision: None,
                 },
                 Err(e) if self.stop.is_cancelled() => {
@@ -852,8 +866,12 @@ impl Management {
                         provider_id: provider_id.clone(),
                         diagnostics: Some(self.diagnostics.clone()),
                     };
+                    let retry_after_ms = store::retry::server_wait_ms(&e, self.store.now_ms());
                     let (_, label) = Failure::record_for(e, "subscription_preview", Some(&job));
-                    failure_outcome(code, label)
+                    RunOutcome {
+                        retry_after_ms,
+                        ..failure_outcome(code, label)
+                    }
                 }
             }
         } else {
@@ -862,6 +880,7 @@ impl Management {
                 record = self.ingest.cancel_and_wait(&key).await?;
             }
             let mut failure = None;
+            let mut retry_after_ms = 0;
             let binding = self.store.binding(&run.command_id).await?;
             let mut publications =
                 Publications::new(&self.store, &self.platform, binding.view.clone());
@@ -926,6 +945,7 @@ impl Management {
                 if let Err(e) = result {
                     tracing::warn!(target:"trove::management",subscription_id=%id,provider_id=%provider_id,job_id=%run.command_id,error_id=%e.id,error_code=e.cause.code().grpc_code(),phase=TaskPhase::Failed as i32,"subscription execution failed");
                     failure = Some(subscription_error_code(&e.cause));
+                    retry_after_ms = store::retry::server_wait_ms(&e.cause, self.store.now_ms());
                 }
                 if self.stop.is_cancelled() {
                     if let Some(guard) = account_guard.as_mut() {
@@ -1042,6 +1062,7 @@ impl Management {
                     .as_ref()
                     .map(|f| crate::error::publication_label(&f.kind).to_owned()),
                 error: if state == "paused" { None } else { failure },
+                retry_after_ms,
                 paused_credential_revision: job
                     .failure
                     .as_ref()
@@ -1121,7 +1142,11 @@ fn failed_run_code(
                 .as_ref()
                 .and_then(super::subscription_pull::target_failure_code)
         })
-        .unwrap_or(ErrorCode::Unknown)
+        .unwrap_or_else(|| match job.failure.as_ref().map(|failure| &failure.kind) {
+            Some(FailureKind::Route) => ErrorCode::Unavailable,
+            Some(FailureKind::Capacity) => ErrorCode::ResourceExhausted,
+            _ => ErrorCode::Unknown,
+        })
 }
 
 pub(super) fn subscription_error_code(error: &Error) -> connectrpc::ErrorCode {
@@ -1145,6 +1170,7 @@ fn failure_outcome(code: connectrpc::ErrorCode, label: String) -> RunOutcome {
         files: Default::default(),
         error: Some(code),
         diagnostic_label: Some(label),
+        retry_after_ms: 0,
         paused_credential_revision: None,
     }
 }

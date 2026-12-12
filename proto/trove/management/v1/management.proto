@@ -26,6 +26,13 @@ message SubscriptionKey { string workspace_id = 1; string item_id = 2; }
 message EnsureSubscriptionRequest { string command_id = 1; string workspace_id = 2; bytes draft_json = 3; }
 message UpdateSubscriptionRequest { string command_id = 1; SubscriptionKey key = 2; bytes config_json = 3; uint64 expected_revision = 4; }
 message SetSubscriptionEnabledRequest { string command_id = 1; SubscriptionKey key = 2; bool enabled = 3; bool clear_credential_pause = 4; }
+// Admit exactly one ordinary check on the workspace scheduler. Repeat the same
+// command and revision to recover the original admission, including after settlement.
+message RunSubscriptionNowRequest { string command_id = 1; SubscriptionKey key = 2; uint64 expected_revision = 3; }
+message RunSubscriptionNowReceipt {
+  string command_id = 1; SubscriptionKey key = 2; uint64 revision = 3;
+  string run_command_id = 4; bool duplicate = 5;
+}
 // ItemService scopes edge reads by relation. Discover live outgoing names for a bounded page of sources.
 message CatalogRelationsRequest { string workspace = 1; string after = 2; repeated string source_item_ids = 3; }
 message CatalogRelations { repeated string names = 1; string next = 2; }
@@ -532,6 +539,9 @@ message TaskStage {
   TaskStageState stage_state = 6;
   // Provider: scoped to Invocation; weft-ingest: scoped to this admitted run.
   uint64 stage_instance = 7;
+  // Denominator must be known, nonzero and in this stage's own unit.
+  optional double percent = 8;
+  optional double source_bytes_per_second = 9;
 }
 message ProgressInvocation {
   string request_id = 1;
@@ -574,6 +584,17 @@ message ActiveTargetProgress {
   optional uint64 received_total = 5;
   uint64 duration_ms = 6;
 }
+// Snapshot of observed source byte stages only. The set changes as slots
+// enter/leave download. Never add writer receipts or count reused targets.
+message SourceDownloadProgress {
+  uint32 targets = 1;
+  uint64 completed_bytes = 2;
+  optional uint64 total_bytes = 3;
+  TaskTotalKind total_kind = 4;
+  optional double percent = 5;
+  // Sum of per-slot stage means, independent of the current display target.
+  optional double bytes_per_second = 6;
+}
 message JobProgress {
   string namespace = 1;
   string command_id = 2;
@@ -600,6 +621,7 @@ message JobProgress {
   optional uint32 percent = 25;
   bool restored = 26;
   repeated ActiveTargetProgress active_targets = 27;
+  SourceDownloadProgress source_download = 28;
   // Set only from this stream's original owned completion. Absent while running
   // or Unobserved; a terminal failure always carries the original error_id.
   oneof result {
@@ -766,6 +788,18 @@ message HostLogEntry {
   optional string target_key = 13;
   optional string stage_state = 14;
   optional uint64 duration_ms = 15;
+  // A Management observation ID pairs active with its one closing record.
+  // Only completed/reused attest stage completion. A missing end is unknown.
+  optional string stage_id = 16;
+  optional uint64 attempt = 17;
+  // Last observed provider byte counter at stage close, separate from writer receipts.
+  optional uint64 source_download_bytes = 18;
+  // Bounded server decisions, independent of transfer or stage durations.
+  optional string retry_decision = 19;
+  optional uint64 retry_wait_ms = 20;
+  optional uint32 retry_attempt = 21;
+  optional string manual_command_id = 22;
+  optional uint32 verified_siblings = 23;
 }
 message LogPage { repeated HostLogEntry entries = 1; string next = 2; }
 
@@ -775,6 +809,16 @@ message StatusDigestRequest {
   string after_subscription = 1;
   string after_account = 2;
   uint32 limit = 3;
+  // One bounded live page, omitting credential projections and full store sizes.
+  bool active = 4;
+  optional string workspace_id = 5; // Subscription scope for active mode.
+}
+enum SubscriptionBlockReason {
+  SUBSCRIPTION_BLOCK_REASON_UNSPECIFIED = 0;
+  SUBSCRIPTION_BLOCK_REASON_ACCOUNT_BUSY = 1;
+  SUBSCRIPTION_BLOCK_REASON_CREDENTIALS = 2;
+  SUBSCRIPTION_BLOCK_REASON_PROVIDER_UNREGISTERED = 3;
+  SUBSCRIPTION_BLOCK_REASON_CONFIGURATION_UNAVAILABLE = 4;
 }
 message SubscriptionRunDigest {
   string subscription_id = 1;
@@ -786,6 +830,13 @@ message SubscriptionRunDigest {
   uint64 backfill_pending = 7;
   uint64 backfill_completed = 8;
   optional string last_diagnostic_label = 9;
+  optional string active_command_id = 10;
+  optional string account_id = 11;
+  optional string execution_node_id = 12;
+  bool due = 13;
+  optional SubscriptionBlockReason blocked_reason = 14;
+  optional string blocked_by_subscription_id = 15;
+  optional string run_state = 16;
 }
 message CredentialDigest {
   string account_id = 1;
@@ -797,6 +848,7 @@ message WorkloadDigest {
   uint64 registered_providers = 3;
   // Sum of the mean writer-received bytes/second of active ingest attempts.
   double received_bytes_per_second = 4;
+  SourceDownloadProgress source_download = 5;
 }
 message RouteDigest {
   uint64 generation = 1;
@@ -820,6 +872,13 @@ message HostStorageDigest {
   optional uint64 scratch_volume_used_bytes = 8;
   optional uint64 database_volume_available_bytes = 9;
   optional uint64 database_volume_total_bytes = 10;
+  optional uint64 scratch_named_bytes = 11;
+  optional uint64 scratch_anonymous_bytes = 12;
+  bool store_sizes_omitted = 13;
+}
+message ActiveJobDigest {
+  Job job = 1;
+  JobProgress progress = 2;
 }
 message StatusDigest {
   WorkloadDigest workload = 1;
@@ -830,6 +889,11 @@ message StatusDigest {
   repeated SubscriptionRunDigest subscriptions = 6;
   string next_subscription = 7;
   bool subscription_runtime_available = 8;
+  repeated ActiveJobDigest running_jobs = 9;
+  repeated ActiveJobDigest queued_jobs = 10;
+  bool running_jobs_truncated = 11;
+  bool queued_jobs_truncated = 12;
+  bool subscriptions_truncated = 13;
 }
 
 // Typed Integration messages shared by configured sessions and external operations.
@@ -903,6 +967,7 @@ service ManagementService {
 
   rpc EnsureSubscription(EnsureSubscriptionRequest) returns (SubscriptionEntry);
   rpc SetSubscriptionEnabled(SetSubscriptionEnabledRequest) returns (SubscriptionEntry);
+  rpc RunSubscriptionNow(RunSubscriptionNowRequest) returns (RunSubscriptionNowReceipt);
   rpc UpdateSubscription(UpdateSubscriptionRequest) returns (SubscriptionEntry);
   rpc GetSubscription(SubscriptionKey) returns (SubscriptionEntry);
   rpc ListCatalogRelations(CatalogRelationsRequest) returns (CatalogRelations);

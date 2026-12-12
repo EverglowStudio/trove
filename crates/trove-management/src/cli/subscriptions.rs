@@ -75,6 +75,15 @@ pub(super) enum SubscriptionCommand {
     },
     Pause(ToggleArgs),
     Resume(ResumeArgs),
+    #[command(about = "立即调度已启用订阅的单次常规检查，重试时复用同一命令 ID")]
+    RunNow {
+        #[command(flatten)]
+        item: ItemArgs,
+        #[arg(long)]
+        command_id: uuid::Uuid,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        expected_revision: u64,
+    },
     Summary {
         #[arg(long)]
         workspace: Option<String>,
@@ -187,6 +196,21 @@ where
                     command_id,
                     key: Some(item.key(default_workspace)?).into(),
                     config_json: stdin_bytes(MAX_ITEM_PROPERTIES_BYTES)?,
+                    expected_revision,
+                    ..Default::default()
+                })
+                .await?
+                .into_owned(),
+        ),
+        SubscriptionCommand::RunNow {
+            item,
+            command_id,
+            expected_revision,
+        } => output(
+            &client
+                .run_subscription_now(RunSubscriptionNowRequest {
+                    command_id: command_id.to_string(),
+                    key: Some(item.key(default_workspace)?).into(),
                     expected_revision,
                     ..Default::default()
                 })
@@ -490,6 +514,35 @@ mod tests {
     struct TestCli {
         #[command(subcommand)]
         command: SubscriptionCommand,
+    }
+
+    #[test]
+    fn run_now_requires_exact_revision_and_command() {
+        let id = uuid::Uuid::now_v7().to_string();
+        let args = [
+            "test",
+            "run-now",
+            "item",
+            "--workspace",
+            "workspace",
+            "--command-id",
+            &id,
+            "--expected-revision",
+            "42",
+        ];
+        let parsed = TestCli::try_parse_from(args).unwrap();
+        assert!(
+            matches!(parsed.command, SubscriptionCommand::RunNow { item, command_id, expected_revision: 42 }
+            if item.item == "item" && item.workspace.as_deref() == Some("workspace") && command_id.to_string() == id)
+        );
+        assert!(TestCli::try_parse_from(&args[..7]).is_err());
+        assert!(
+            TestCli::try_parse_from(["test", "run-now", "item", "--expected-revision", "42"])
+                .is_err()
+        );
+        let mut invalid = args;
+        invalid[8] = "0";
+        assert!(TestCli::try_parse_from(invalid).is_err());
     }
 
     #[test]

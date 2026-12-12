@@ -206,3 +206,110 @@ fn provider_lease_and_reuse_are_distinct_from_writer_receipts() {
     assert_eq!(value.state, TaskState::Running);
     assert_eq!(value.received_bytes, 2);
 }
+
+#[test]
+fn percentages_require_a_known_nonzero_stage_denominator() {
+    let mut stage = TaskStage {
+        phase: TaskPhase::SourceDownload.into(),
+        unit: TaskUnit::Bytes.into(),
+        total_kind: TaskTotalKind::Exact.into(),
+        stage_state: TaskStageState::Running.into(),
+        completed: 5,
+        total: Some(10),
+        stage_instance: 1,
+        ..Default::default()
+    };
+    assert_eq!(stage.clone().project_percent().percent, Some(50.0));
+    stage.total_kind = TaskTotalKind::Estimated.into();
+    assert_eq!(stage.clone().project_percent().percent, Some(50.0));
+    stage.total_kind = TaskTotalKind::Unknown.into();
+    assert_eq!(stage.clone().project_percent().percent, None);
+    stage.total_kind = TaskTotalKind::Exact.into();
+    for total in [None, Some(0), Some(4)] {
+        stage.total = total;
+        assert_eq!(stage.clone().project_percent().percent, None);
+    }
+    stage.total = Some(10);
+    stage.stage_state = TaskStageState::Reused.into();
+    assert_eq!(stage.clone().project_percent().percent, None);
+    stage.stage_state = TaskStageState::Running.into();
+    stage.unit = TaskUnit::None.into();
+    assert_eq!(stage.clone().project_percent().percent, None);
+}
+
+#[test]
+fn source_download_combines_only_live_byte_slots_and_resets_each_slot_rate() {
+    let slot = |key: &str, completed, total, duration_ms| weft_ingest::ActiveTargetProgress {
+        target_key: key.to_owned(),
+        phase: ProgressPhase::SourceDownload,
+        stage_state: ProgressStageState::Running,
+        unit: ProgressUnit::Bytes,
+        total_kind: ProgressTotalKind::Exact,
+        completed,
+        total: Some(total),
+        received_bytes: 5000,
+        received_total: Some(10000),
+        duration_ms,
+    };
+    let mut frame = input(1, 1, "first");
+    let state = ProgressState::new(&frame.job, "node");
+    let mut reused = slot("reused", 1000, 1000, 10);
+    reused.stage_state = ProgressStageState::Reused;
+    let mut media = slot("media", 100, 200, 10);
+    media.unit = ProgressUnit::MediaMicroseconds;
+    let mut writer = slot("writer", 3000, 4000, 10);
+    writer.phase = ProgressPhase::Transfer;
+    frame.active_targets = vec![
+        slot("first", 100, 400, 1000),
+        slot("second", 200, 800, 4000),
+        reused,
+        media,
+        writer,
+    ];
+    let snapshot = || {
+        let p = state.0.borrow();
+        p.snapshot(p.observed_at)
+    };
+    state.ingest(frame.clone());
+    let first = snapshot();
+    assert_eq!(first.source_download.targets, 2);
+    assert_eq!(first.source_download.completed_bytes, 300);
+    assert_eq!(first.source_download.total_bytes, Some(1200));
+    assert_eq!(first.source_download.percent, Some(25.0));
+    assert_eq!(first.source_download.bytes_per_second, Some(150.0));
+    assert_eq!(first.active_targets[0].stage.percent, Some(25.0));
+    assert_eq!(first.active_targets[2].stage.percent, None);
+    assert_eq!(first.received_bytes, 2);
+    assert_eq!(first.percent, None);
+    frame.sequence += 1;
+    frame.target_key = Some("second".into());
+    frame.active_targets[0] = slot("first", 2, 400, 100);
+    frame.active_targets[1].total = None;
+    frame.active_targets[1].total_kind = ProgressTotalKind::Unknown;
+    state.ingest(frame.clone());
+    let retry = snapshot();
+    assert_eq!(retry.source_download.completed_bytes, 202);
+    assert_eq!(retry.source_download.total_bytes, None);
+    assert_eq!(retry.source_download.percent, None);
+    assert_eq!(retry.source_download.bytes_per_second, Some(70.0));
+    assert_eq!(retry.stage.source_bytes_per_second, Some(50.0));
+    frame.sequence += 1;
+    frame.active_targets.drain(0..2);
+    state.ingest(frame);
+    assert!(snapshot().source_download.is_unset());
+}
+
+#[test]
+fn resolve_before_a_slot_uses_its_own_elapsed_time_and_clears_on_requeue() {
+    let mut frame = input(1, 1, "target");
+    frame.target_key = None;
+    let state = ProgressState::new(&frame.job, "node");
+    state.ingest(frame);
+    let observed = state.0.borrow().observed_at;
+    let value = state.0.borrow().snapshot(observed + Duration::from_secs(2));
+    assert_eq!(value.source_download.completed_bytes, 11);
+    assert_eq!(value.source_download.bytes_per_second, Some(5.5));
+    assert_eq!(value.source_download.total_bytes, None);
+    state.requeue_before_claim();
+    assert!(state.consumer().latest().source_download.is_unset());
+}

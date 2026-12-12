@@ -1,5 +1,9 @@
+mod active;
 mod logs;
+pub(super) use logs::LogIndex;
 mod record;
+mod stages;
+pub(super) use stages::StageLog;
 #[cfg(test)]
 mod tail_tests;
 
@@ -115,6 +119,7 @@ impl Management {
         record::validate(&filter)?;
         let dir = self.log_directory()?;
         let filter_provider = filter.provider_id.is_some();
+        let index = self.log_index.clone();
         if request.tail {
             if let Some(provider_id) = filter.provider_id.as_deref()
                 && !provider_is_known(&self.store, &self.plugins, provider_id).await?
@@ -125,7 +130,7 @@ impl Management {
             let _request = stop.clone().drop_guard();
             let diagnostics = self.diagnostics.clone();
             let mut entries = tokio::task::spawn_blocking(move || {
-                logs::read_tail(&dir, &filter, limit, &stop, &diagnostics)
+                index.read_tail(&dir, &filter, limit, &stop, &diagnostics)
             })
             .await??;
             verify_providers(&self.store, &self.plugins, &mut entries, filter_provider).await?;
@@ -139,7 +144,7 @@ impl Management {
         let _request = stop.clone().drop_guard();
         let diagnostics = self.diagnostics.clone();
         let mut batch = tokio::task::spawn_blocking(move || {
-            logs::read(
+            index.read(
                 &dir,
                 &filter,
                 after.as_ref(),
@@ -188,6 +193,7 @@ impl Management {
         .await??;
         let stop = self.stop.child_token();
         let tail = Tail {
+            index: self.log_index.clone(),
             dir,
             filter,
             position,
@@ -211,10 +217,15 @@ impl Management {
                 store::uuid(after)?;
             }
         }
-        let (credentials, next_account) = self
-            .store
-            .credential_digests(&request.after_account, limit)
-            .await?;
+        if request.active
+            && (!request.after_subscription.is_empty() || !request.after_account.is_empty())
+            || !request.active && request.workspace_id.is_some()
+        {
+            return Err(Error::Invalid("invalid status scope"));
+        }
+        if let Some(workspace) = request.workspace_id.as_deref() {
+            store::text(workspace, 256)?;
+        }
         let catalog = self
             .platform
             .route_catalog()
@@ -237,18 +248,29 @@ impl Management {
         };
         let paths = self.store.operations.clone();
         let mut storage = tokio::task::spawn_blocking(move || host_storage(paths)).await??;
-        storage.database_bytes = self.store.database_bytes().await?;
-        storage.cas_ready_bytes = self.store.cas_ready_bytes().await?;
-        let active_jobs = self
+        let executions: Vec<_> = self
             .admission
             .lock()
             .expect("management admission")
             .executions
             .values()
             .filter(|run| run.done.completed().is_none())
-            .count() as u64;
+            .cloned()
+            .collect();
+        let live: BTreeMap<_, _> = executions
+            .into_iter()
+            .map(|run| {
+                let snapshot = run.progress().latest();
+                (snapshot.command_id.clone(), snapshot)
+            })
+            .collect();
         let workload = WorkloadDigest {
-            active_jobs,
+            active_jobs: live.len() as u64,
+            source_download: SourceDownloadProgress::aggregate(
+                live.values()
+                    .filter_map(|p| p.source_download.as_option().cloned()),
+            )
+            .into(),
             queued_jobs: self.store.queued_jobs().await?,
             registered_providers: self.plugins.lock().await.len() as u64,
             received_bytes_per_second: file_io::snapshot()
@@ -259,6 +281,24 @@ impl Management {
                 .sum(),
             ..Default::default()
         };
+        if request.active {
+            storage.store_sizes_omitted = true;
+            return Ok(StatusDigest {
+                workload: Some(workload).into(),
+                routes: Some(routes).into(),
+                storage: Some(storage).into(),
+                subscription_runtime_available: true,
+                ..self
+                    .active_digest(request.workspace_id.as_deref(), limit, live)
+                    .await?
+            });
+        }
+        storage.database_bytes = self.store.database_bytes().await?;
+        storage.cas_ready_bytes = self.store.cas_ready_bytes().await?;
+        let (credentials, next_account) = self
+            .store
+            .credential_digests(&request.after_account, limit)
+            .await?;
         let (subscriptions, next_subscription) = self
             .store
             .subscription_digests(&request.after_subscription, limit)
@@ -356,6 +396,7 @@ async fn verify_providers(
 // Stream ownership is the request's. Dropping it releases the cursor and stops
 // polling. Each blocking read owns only its bounded retained-file snapshot.
 struct Tail {
+    index: LogIndex,
     dir: PathBuf,
     filter: HostLogFilter,
     position: logs::Cursor,
@@ -396,12 +437,13 @@ impl Tail {
             let dir = self.dir.clone();
             let filter = self.filter.clone();
             let cursor = self.position.clone();
+            let index = self.index.clone();
             let stop = self.stop.clone();
             let diagnostics = self.diagnostics.clone();
             // Only an EOF from a snapshot begun after the inclusive cutoff is final.
             let past_cutoff = filter.until_ms.is_some_and(|end| now_ms() > end);
             let mut batch = tokio::task::spawn_blocking(move || {
-                logs::read(&dir, &filter, Some(&cursor), 32, &stop, &diagnostics)
+                index.read(&dir, &filter, Some(&cursor), 32, &stop, &diagnostics)
             })
             .await??;
             verify_providers(
@@ -435,12 +477,13 @@ fn host_storage(paths: Option<HostPaths>) -> Result<HostStorageDigest> {
         storage.cas_volume_total_bytes = Some(bytes(fs.blocks().into())?);
 
         if let Some(scratch) = &paths.scratch
-            && let Ok(space) = scratch.probe_space()
+            && let Ok(usage) = scratch.usage()
         {
-            storage.scratch_volume_available_bytes = Some(space.available_bytes);
-            storage.scratch_volume_total_bytes = Some(space.total_bytes);
-            // None when the bounded directory walk was truncated (unobserved).
-            storage.scratch_volume_used_bytes = space.used_bytes;
+            storage.scratch_volume_available_bytes = Some(usage.space.available_bytes);
+            storage.scratch_volume_total_bytes = Some(usage.space.total_bytes);
+            storage.scratch_named_bytes = usage.space.used_bytes;
+            storage.scratch_anonymous_bytes = usage.anonymous;
+            storage.scratch_volume_used_bytes = usage.total();
         }
 
         // Only report database volume headroom when deployment explicitly proves
@@ -523,7 +566,9 @@ mod target_phase_tests {
             ..Default::default()
         };
         let stop = CancellationToken::new();
-        let entries = logs::read_tail(dir.path(), &filter, 16, &stop, &Default::default()).unwrap();
+        let entries = LogIndex::default()
+            .read_tail(dir.path(), &filter, 16, &stop, &Default::default())
+            .unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].job_id.as_deref(), Some(job_id.as_str()));
         assert_eq!(

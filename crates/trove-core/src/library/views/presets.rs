@@ -220,6 +220,9 @@ pub struct SubscriptionTargetCapabilities {
     pub filter_rebind: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub author_username: bool,
+    /// Can replay all explicit holes against a fully enumerated, uncommitted scan.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry_scan: bool,
 }
 
 impl SubscriptionTargetCapabilities {

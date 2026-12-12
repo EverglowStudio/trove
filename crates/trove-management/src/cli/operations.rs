@@ -1,11 +1,4 @@
 use super::*;
-use std::collections::BTreeMap;
-
-/// Generous upper bound for cursor pagination (256 * 128 = 32,768 entries);
-/// any further pages are surfaced explicitly via `truncated` flags.
-const MAX_PAGINATION_PAGES: usize = 256;
-const MAX_ACTIVE_JOBS_INSPECTED: usize = 32;
-
 #[derive(Args)]
 pub(super) struct DigestArgs {
     #[arg(long, default_value = "", conflicts_with = "active")]
@@ -16,11 +9,7 @@ pub(super) struct DigestArgs {
     limit: u32,
     #[arg(long, help = "聚合在跑/排队作业、活跃目标、插件健康与三卷水位紧凑总览")]
     pub(super) active: bool,
-    #[arg(
-        long,
-        requires = "active",
-        help = "可选工作区 ID，用于补充订阅活跃命令状态"
-    )]
+    #[arg(long, requires = "active", help = "限定活跃和到期订阅的工作区")]
     workspace: Option<String>,
 }
 
@@ -121,41 +110,6 @@ where
     }
 }
 
-async fn collect_jobs_by_state<T>(
-    client: &ManagementServiceClient<T>,
-    state: &str,
-) -> Result<(Vec<Job>, bool), Failure>
-where
-    T: ClientTransport<ResponseBody: Body<Error: std::fmt::Display> + Unpin>,
-{
-    let mut jobs = Vec::new();
-    let mut after = String::new();
-    let mut truncated = false;
-    for _ in 0..MAX_PAGINATION_PAGES {
-        let page = client
-            .list_jobs(JobPage {
-                after: after.clone(),
-                limit: 128,
-                state: Some(state.to_owned()),
-                ..Default::default()
-            })
-            .await?
-            .into_owned();
-        jobs.extend(page.jobs);
-        if page.next.is_empty() {
-            truncated = false;
-            break;
-        }
-        if page.next == after {
-            truncated = true;
-            break;
-        }
-        after = page.next;
-        truncated = true;
-    }
-    Ok((jobs, truncated))
-}
-
 fn phase_label(phase: buffa::EnumValue<TaskPhase>) -> &'static str {
     match phase.as_known() {
         Some(TaskPhase::Queued) => "queued",
@@ -223,21 +177,31 @@ fn format_plugin(plugin: &Plugin) -> serde_json::Value {
 
 fn format_storage(storage: &HostStorageDigest) -> serde_json::Value {
     let mut cas_extra = serde_json::Map::new();
-    cas_extra.insert(
-        "ready_bytes".into(),
-        serde_json::json!(storage.cas_ready_bytes),
-    );
+    if !storage.store_sizes_omitted {
+        cas_extra.insert(
+            "ready_bytes".into(),
+            serde_json::json!(storage.cas_ready_bytes),
+        );
+    }
 
     let mut scratch_extra = serde_json::Map::new();
-    if let Some(used_bytes) = storage.scratch_volume_used_bytes {
-        scratch_extra.insert("used_bytes".into(), serde_json::json!(used_bytes));
+    for (name, value) in [
+        ("used_bytes", storage.scratch_volume_used_bytes),
+        ("named_bytes", storage.scratch_named_bytes),
+        ("anonymous_bytes", storage.scratch_anonymous_bytes),
+    ] {
+        if let Some(bytes) = value {
+            scratch_extra.insert(name.into(), serde_json::json!(bytes));
+        }
     }
 
     let mut db_extra = serde_json::Map::new();
-    db_extra.insert(
-        "database_bytes".into(),
-        serde_json::json!(storage.database_bytes),
-    );
+    if !storage.store_sizes_omitted {
+        db_extra.insert(
+            "database_bytes".into(),
+            serde_json::json!(storage.database_bytes),
+        );
+    }
 
     serde_json::json!({
         "cas": volume_json(
@@ -268,6 +232,19 @@ fn stage_state_label(state: buffa::EnumValue<TaskStageState>) -> Option<&'static
     }
 }
 
+fn source_json(source: Option<&SourceDownloadProgress>) -> Option<serde_json::Value> {
+    source.map(|s| {
+        serde_json::json!({
+            "targets": s.targets,
+            "completed_bytes": s.completed_bytes,
+            "total_bytes": s.total_bytes,
+            "total_kind": s.total_kind,
+            "bytes_per_second": s.bytes_per_second,
+            "percent": s.percent,
+        })
+    })
+}
+
 /// Format one running/queued job for `trove status-digest --active`.
 /// Live download slots come strictly from `JobProgress.active_targets` (keyed by
 /// `target_key`, never filenames); unfinished DB target rows stay distinct and
@@ -284,7 +261,11 @@ fn format_active_job(job: &Job, progress: Option<&JobProgress>) -> serde_json::V
                         "target_key": active.target_key,
                         "phase": stage.map(|s| phase_label(s.phase)).unwrap_or("active"),
                         "stage_state": stage.and_then(|s| stage_state_label(s.stage_state)),
-                        "completed": stage.map(|s| s.completed).unwrap_or(0),
+                        "completed": stage.map(|s| s.completed),
+                        "unit": stage.map(|s| s.unit),
+                        "total_kind": stage.map(|s| s.total_kind),
+                        "stage_percent": stage.and_then(|s| s.percent),
+                        "source_bytes_per_second": stage.and_then(|s| s.source_bytes_per_second),
                         "total": stage.and_then(|s| s.total),
                         "received_bytes": active.received_bytes,
                         "received_total": active.received_total,
@@ -322,6 +303,8 @@ fn format_active_job(job: &Job, progress: Option<&JobProgress>) -> serde_json::V
         "known_bytes": job.known_bytes,
         "lifetime_publish_ratio": lifetime_publish_ratio,
         "percent": progress.and_then(|p| p.percent),
+        "stage_percent": progress.and_then(|p| p.stage.percent),
+        "source_download": source_json(progress.and_then(|p| p.source_download.as_option())),
         "active_targets": active_targets,
     })
 }
@@ -331,8 +314,9 @@ fn format_workload(
     active_published_bytes: u64,
     active_bytes_done_total: u64,
     active_bytes_retried: u64,
+    truncated: bool,
 ) -> serde_json::Value {
-    let lifetime_publish_ratio = (active_bytes_done_total > 0)
+    let lifetime_publish_ratio = (!truncated && active_bytes_done_total > 0)
         .then(|| active_published_bytes as f64 / active_bytes_done_total as f64);
     // Single-snapshot digest has no matched delta interval for publication rate;
     // never fabricate a rate by multiplying current transfer rate by lifetime ratio.
@@ -341,11 +325,12 @@ fn format_workload(
         "queued_jobs": workload.queued_jobs,
         "registered_providers": workload.registered_providers,
         "transfer_bytes_per_second": workload.received_bytes_per_second,
+        "source_download": source_json(workload.source_download.as_option()),
         "effective_publish_bytes_per_second": "unobserved",
         "lifetime_publish_ratio": lifetime_publish_ratio,
-        "active_published_bytes": active_published_bytes,
-        "active_bytes_done_total": active_bytes_done_total,
-        "active_bytes_retried": active_bytes_retried,
+        "active_published_bytes": (!truncated).then_some(active_published_bytes),
+        "active_bytes_done_total": (!truncated).then_some(active_bytes_done_total),
+        "active_bytes_retried": (!truncated).then_some(active_bytes_retried),
     })
 }
 
@@ -357,142 +342,57 @@ pub(super) async fn active_digest<T>(
 where
     T: ClientTransport<ResponseBody: Body<Error: std::fmt::Display> + Unpin>,
 {
-    let first_digest = client
+    let digest = client
         .get_status_digest(StatusDigestRequest {
-            limit: 128,
+            active: true,
+            workspace_id: args
+                .workspace
+                .or(default_workspace)
+                .filter(|value| !value.is_empty()),
+            limit: args.limit,
             ..Default::default()
         })
         .await?
         .into_owned();
-    let mut subscriptions = first_digest.subscriptions;
-    let mut after_subscription = first_digest.next_subscription;
-    let mut subscriptions_truncated = !after_subscription.is_empty();
-    for _ in 1..MAX_PAGINATION_PAGES {
-        if after_subscription.is_empty() {
-            subscriptions_truncated = false;
-            break;
-        }
-        let prev = after_subscription.clone();
-        let page = client
-            .get_status_digest(StatusDigestRequest {
-                after_subscription,
-                limit: 128,
-                ..Default::default()
-            })
-            .await?
-            .into_owned();
-        subscriptions.extend(page.subscriptions);
-        if page.next_subscription.is_empty() {
-            subscriptions_truncated = false;
-            break;
-        }
-        if page.next_subscription == prev {
-            subscriptions_truncated = true;
-            break;
-        }
-        after_subscription = page.next_subscription;
-        subscriptions_truncated = true;
-    }
-
-    let (running_jobs, running_truncated) = collect_jobs_by_state(client, "running").await?;
-    let (queued_jobs, queued_truncated) = collect_jobs_by_state(client, "pending").await?;
     let plugins = client.list_plugins(Empty::default()).await?.into_owned();
-
-    // Optional workspace enrichment correlates subscriptions with active_command_id
-    // across all pages rather than silently stopping after page 4.
-    let mut active_sub_commands = BTreeMap::<String, Option<String>>::new();
-    let mut workspace_subscriptions_truncated = false;
-    let selected_workspace = args
-        .workspace
-        .or(default_workspace)
-        .filter(|value| !value.is_empty());
-    if let Some(workspace_id) = selected_workspace {
-        let mut after = String::new();
-        for _ in 0..MAX_PAGINATION_PAGES {
-            let Ok(page) = client
-                .list_subscriptions(ListSubscriptionsRequest {
-                    workspace_id: workspace_id.clone(),
-                    after: after.clone(),
-                    limit: 128,
-                    ..Default::default()
-                })
-                .await
-            else {
-                workspace_subscriptions_truncated = true;
-                break;
-            };
-            let page = page.into_owned();
-            for entry in page.entries {
-                if let Some(key) = entry.key.as_option() {
-                    let active_cmd = entry
-                        .runtime
-                        .as_option()
-                        .and_then(|runtime| runtime.active_command_id.clone());
-                    active_sub_commands.insert(key.item_id.clone(), active_cmd);
-                }
-            }
-            if page.next.is_empty() {
-                workspace_subscriptions_truncated = false;
-                break;
-            }
-            if page.next == after {
-                workspace_subscriptions_truncated = true;
-                break;
-            }
-            after = page.next;
-            workspace_subscriptions_truncated = true;
-        }
-    }
-
-    let mut running_rows = Vec::with_capacity(running_jobs.len());
     let mut active_published_bytes = 0u64;
     let mut active_bytes_done_total = 0u64;
     let mut active_bytes_retried = 0u64;
-    for (index, job) in running_jobs.iter().enumerate() {
-        active_published_bytes = active_published_bytes.saturating_add(job.published_bytes);
-        active_bytes_done_total = active_bytes_done_total.saturating_add(job.bytes_done_total);
-        active_bytes_retried = active_bytes_retried.saturating_add(job.bytes_retried);
-        let progress = if index < MAX_ACTIVE_JOBS_INSPECTED {
-            client
-                .get_job_progress(JobKey {
-                    command_id: job.command_id.clone(),
-                    ..Default::default()
-                })
-                .await
-                .ok()
-                .map(|response| response.into_owned())
-        } else {
-            None
-        };
-        running_rows.push(format_active_job(job, progress.as_ref()));
+    for row in &digest.running_jobs {
+        active_published_bytes = active_published_bytes.saturating_add(row.job.published_bytes);
+        active_bytes_done_total = active_bytes_done_total.saturating_add(row.job.bytes_done_total);
+        active_bytes_retried = active_bytes_retried.saturating_add(row.job.bytes_retried);
     }
-
-    let queued_rows: Vec<_> = queued_jobs
+    let format_jobs = |jobs: &[ActiveJobDigest]| {
+        jobs.iter()
+            .map(|row| format_active_job(&row.job, row.progress.as_option()))
+            .collect::<Vec<_>>()
+    };
+    let subscription_rows: Vec<_> = digest
+        .subscriptions
         .iter()
-        .map(|job| format_active_job(job, None))
-        .collect();
-
-    let active_source_ids: std::collections::BTreeSet<&str> = running_jobs
-        .iter()
-        .chain(queued_jobs.iter())
-        .map(|job| job.source_id.as_str())
-        .collect();
-    let subscription_rows: Vec<_> = subscriptions
-        .iter()
-        .filter(|sub| {
-            active_source_ids.contains(sub.subscription_id.as_str())
-                || active_sub_commands
-                    .get(&sub.subscription_id)
-                    .is_some_and(Option::is_some)
-                || sub.backfill_pending > 0
-                || sub.paused_for_credentials
-                || sub.last_error.is_some()
-        })
         .map(|sub| {
+            let blocked_reason = match sub.blocked_reason.and_then(|r| r.as_known()) {
+                Some(SubscriptionBlockReason::AccountBusy) => Some("account_busy"),
+                Some(SubscriptionBlockReason::Credentials) => Some("credentials"),
+                Some(SubscriptionBlockReason::ProviderUnregistered) => {
+                    Some("provider_unregistered")
+                }
+                Some(SubscriptionBlockReason::ConfigurationUnavailable) => {
+                    Some("configuration_unavailable")
+                }
+                _ => None,
+            };
             serde_json::json!({
                 "subscription_id": sub.subscription_id,
                 "provider_id": sub.provider_id,
-                "active_command_id": active_sub_commands.get(&sub.subscription_id).cloned().flatten(),
+                "active_command_id": sub.active_command_id,
+                "run_state": sub.run_state,
+                "account_id": sub.account_id,
+                "execution_node_id": sub.execution_node_id,
+                "due": sub.due,
+                "blocked_reason": blocked_reason,
+                "blocked_by_subscription_id": sub.blocked_by_subscription_id,
                 "last_run_at_ms": sub.last_run_at_ms,
                 "next_run_at_ms": sub.next_run_at_ms,
                 "paused_for_credentials": sub.paused_for_credentials,
@@ -506,31 +406,32 @@ where
 
     let summary = serde_json::json!({
         "workload": format_workload(
-            &first_digest.workload,
+            &digest.workload,
             active_published_bytes,
             active_bytes_done_total,
             active_bytes_retried,
+            digest.running_jobs_truncated,
         ),
         "routes": {
-            "generation": first_digest.routes.generation,
-            "direct_enabled": first_digest.routes.direct_enabled,
-            "enabled_nodes": first_digest.routes.enabled_nodes,
-            "total_nodes": first_digest.routes.total_nodes,
-            "active_leases": first_digest.routes.active_leases,
-            "queued_leases": first_digest.routes.queued_leases,
-            "closed": first_digest.routes.closed,
-            "failed": first_digest.routes.failed,
+            "generation": digest.routes.generation,
+            "direct_enabled": digest.routes.direct_enabled,
+            "enabled_nodes": digest.routes.enabled_nodes,
+            "total_nodes": digest.routes.total_nodes,
+            "active_leases": digest.routes.active_leases,
+            "queued_leases": digest.routes.queued_leases,
+            "closed": digest.routes.closed,
+            "failed": digest.routes.failed,
         },
-        "volumes": format_storage(&first_digest.storage),
+        "volumes": format_storage(&digest.storage),
         "plugins": plugins.plugins.iter().map(format_plugin).collect::<Vec<_>>(),
         "subscriptions": subscription_rows,
-        "running_jobs": running_rows,
-        "queued_jobs": queued_rows,
+        "running_jobs": format_jobs(&digest.running_jobs),
+        "queued_jobs": format_jobs(&digest.queued_jobs),
         "truncated": {
-            "subscriptions": subscriptions_truncated || workspace_subscriptions_truncated,
-            "running_jobs": running_truncated,
-            "queued_jobs": queued_truncated,
-            "active_job_progress": running_jobs.len() > MAX_ACTIVE_JOBS_INSPECTED,
+            "subscriptions": digest.subscriptions_truncated,
+            "running_jobs": digest.running_jobs_truncated,
+            "queued_jobs": digest.queued_jobs_truncated,
+            "active_job_progress": digest.running_jobs_truncated,
         },
     });
     output(&summary)
@@ -760,6 +661,7 @@ mod tests {
             5_000,
             10_000,
             0,
+            false,
         );
         assert_eq!(
             workload["effective_publish_bytes_per_second"],
@@ -770,5 +672,8 @@ mod tests {
             serde_json::json!(1_000_000.0)
         );
         assert_eq!(workload["lifetime_publish_ratio"], serde_json::json!(0.5));
+        let partial = format_workload(&WorkloadDigest::default(), 5000, 10000, 0, true);
+        assert!(partial["active_published_bytes"].is_null());
+        assert!(partial["lifetime_publish_ratio"].is_null());
     }
 }

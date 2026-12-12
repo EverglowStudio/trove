@@ -304,6 +304,19 @@ impl ManagementService for Rpc {
         SubscriptionEntry,
         |m: Arc<Management>, r| async move { m.set_subscription_enabled(r).await }
     );
+    async fn run_subscription_now<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, RunSubscriptionNowRequest>,
+    ) -> ServiceResult<impl Encodable<RunSubscriptionNowReceipt> + Send + use<'a>> {
+        let request = request.to_owned_message();
+        self.trash_scope(&context, &request.key.workspace_id)?;
+        self.finish(
+            "run_subscription_now",
+            self.management.run_subscription_now(request),
+        )
+        .await
+    }
     unary!(
         update_subscription,
         UpdateSubscriptionRequest,

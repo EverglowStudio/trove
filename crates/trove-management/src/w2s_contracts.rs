@@ -321,6 +321,7 @@ fn capable_metadata() -> ProviderManifestMetadata {
                 ],
                 filter_rebind: true,
                 author_username: true,
+                retry_scan: false,
             }],
         }),
     }
@@ -427,12 +428,420 @@ fn empty_outcome(
         published: 0,
         error,
         diagnostic_label: None,
+        retry_after_ms: 0,
         paused_credential_revision: None,
         files: FileSettlement {
             checkpoint,
             ..Default::default()
         },
     }
+}
+
+#[tokio::test]
+async fn schedule_retry_inventory_keeps_failed_pages_out_of_the_committed_snapshot() {
+    use crate::{
+        account_inventory::PullFailures,
+        store::{records, retry::Fault},
+    };
+    let fixture = TestStore::open().await;
+    let store = &fixture.store;
+    let access = create_account(store, CAPABLE_PROVIDER, "retry-account").await;
+    let account = access.account.id;
+    let collection = "memberships";
+    let config = base_draft(&store.node_id, CAPABLE_PROVIDER, "creator/one", None).config;
+    let rule = PublicationRule {
+        workspace_id: SPACE.into(),
+        identity_namespace: format!("{CAPABLE_PROVIDER}:creator"),
+        kind: SubscriptionKind::PublicIdentity,
+        mode: ReconciliationMode::Conservative,
+        enabled: true,
+        paid_only: false,
+        include_targets: BTreeSet::new(),
+        exclude_targets: BTreeSet::new(),
+        subscription: config,
+        pull: Some(ScheduledPull {
+            interval_secs: 3600,
+            page_size: 8,
+            route: RouteChoice {
+                selection: Some(route_choice::Selection::Direct(true)),
+                ..Default::default()
+            },
+        }),
+        auto_cancel: None,
+    };
+    let mut due = store
+        .set_inventory_rule(&access, collection, 0, rule)
+        .await
+        .unwrap()
+        .next_pull_at_ms
+        .unwrap();
+    let mut streak = PullFailures::default();
+    for prior in 0..3 {
+        let claim = store.claim_inventory_pull(due).await.unwrap().unwrap();
+        let id = claim.command_id;
+        assert!(
+            store
+                .is_scheduled_inventory_pull(id, account, collection)
+                .await
+                .unwrap()
+        );
+        store
+            .begin_inventory(id, p::digest(&id).unwrap(), &access, collection)
+            .await
+            .unwrap();
+        store
+            .stage_inventory_page(id, &access, vec![])
+            .await
+            .unwrap();
+        let after = if prior == 1 { 5_000 } else { 0 };
+        let decision = streak.record(&claim, Some(Fault::Network), after).unwrap();
+        assert!(decision.wait_ms >= after);
+        assert!(((2000 << prior)..=(3000 << prior)).contains(&decision.wait_ms));
+        store
+            .complete_inventory_pull(
+                claim,
+                due,
+                Some((connectrpc::ErrorCode::Unavailable, decision)),
+            )
+            .await
+            .unwrap();
+        due += decision.wait_ms;
+        assert!(store.claim_inventory_pull(due - 1).await.unwrap().is_none());
+        let receipt = store.inventory_rule(account, collection).await.unwrap();
+        assert_eq!(receipt.next_pull_at_ms, Some(due));
+        let expected = if after > 0 {
+            "rate_limited"
+        } else {
+            "unavailable"
+        };
+        assert_eq!(receipt.last_pull.as_deref(), Some(expected));
+        assert!(matches!(
+            store.inventory_batch(id).await,
+            Err(Error::NotFound)
+        ));
+        assert_eq!(
+            store
+                .list_inventory(account, collection, None, 8)
+                .await
+                .unwrap()
+                .revision,
+            0
+        );
+    }
+    // A wake received during a throttled request cannot shorten Retry-After.
+    // The next claim must consume that wake exactly once.
+    let claim = store.claim_inventory_pull(due).await.unwrap().unwrap();
+    let tx = store.begin().await.unwrap();
+    let mut wake = records::AccountIdentityState::empty(&account.to_string(), CAPABLE_PROVIDER);
+    wake.wake_credential_revision = 9;
+    records::upsert_account_identity_state_in(&tx, &wake)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let limited = streak
+        .record(&claim, Some(Fault::Limited(900_000)), 0)
+        .unwrap();
+    store
+        .complete_inventory_pull(
+            claim,
+            due,
+            Some((connectrpc::ErrorCode::ResourceExhausted, limited)),
+        )
+        .await
+        .unwrap();
+    due += 900_000;
+    // A credential notification after settlement must also respect the hold,
+    // including when no in-memory retry state survived a restart.
+    let fixture = TestStore::open_in(fixture.close().await).await;
+    let store = &fixture.store;
+    let before = store.clone().with_clock(Arc::new(move || due - 1));
+    assert!(
+        !before
+            .wake_account_inventory(&account.to_string())
+            .await
+            .unwrap()
+    );
+    drop(before);
+    let receipt = store.inventory_rule(account, collection).await.unwrap();
+    assert_eq!(receipt.last_pull.as_deref(), Some("rate_limited"));
+    assert_eq!(receipt.next_pull_at_ms, Some(due));
+    assert!(store.claim_inventory_pull(due - 1).await.unwrap().is_none());
+    let claim = store.claim_inventory_pull(due).await.unwrap().unwrap();
+    streak.record(&claim, None, 0);
+    store
+        .complete_inventory_pull(claim, due, None)
+        .await
+        .unwrap();
+    let receipt = store.inventory_rule(account, collection).await.unwrap();
+    assert_eq!(receipt.next_pull_at_ms, Some(due + 3_600_000));
+    assert_eq!(receipt.last_pull.as_deref(), Some("ok"));
+    let after = store.clone().with_clock(Arc::new(move || due + 1));
+    assert!(
+        after
+            .wake_account_inventory(&account.to_string())
+            .await
+            .unwrap()
+    );
+    drop(after);
+    assert_eq!(
+        store
+            .inventory_rule(account, collection)
+            .await
+            .unwrap()
+            .next_pull_at_ms,
+        Some(due + 1)
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn schedule_retry_provider_hold_survives_backfill_resume_and_early_admission() {
+    use crate::store::entities::subscription_runtime as states;
+    use sea_orm::{ActiveModelTrait, IntoActiveModel};
+    let host = TestHost::open().await;
+    let draft = base_draft("fixture-peer", CAPABLE_PROVIDER, "creator/limited", None);
+    let entry = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            command_id: id(),
+            workspace_id: SPACE.into(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let key = entry.key.into_option().unwrap();
+    let store = &host.management.store;
+    let item = store
+        .library(SPACE)
+        .unwrap()
+        .catalog()
+        .subscription(key.item_id.clone())
+        .await
+        .unwrap();
+    let now = entry.runtime.next_check_at_ms.unwrap();
+    let run = store
+        .admit_subscription(SPACE, &item, "v1", None, None, now)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut outcome = empty_outcome("failed", Some(connectrpc::ErrorCode::Unavailable), None);
+    outcome.diagnostic_label = Some("fixture.http_429/retry_after_900".into());
+    store
+        .finish_subscription(Some(&item), &run, outcome, now)
+        .await
+        .unwrap();
+    let deadline = now + 900_000;
+    let backfill = id();
+    let queued = host
+        .management
+        .put_subscription_backfill(PutSubscriptionBackfillRequest {
+            key: Some(key.clone()).into(),
+            window_id: backfill.clone(),
+            after: b"lo".to_vec(),
+            through: b"hi".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(queued.runtime.next_check_at_ms, Some(deadline));
+    let toggle = |enabled| SetSubscriptionEnabledRequest {
+        command_id: id(),
+        key: Some(key.clone()).into(),
+        enabled,
+        ..Default::default()
+    };
+    let paused = host
+        .management
+        .set_subscription_enabled(toggle(false))
+        .await
+        .unwrap();
+    assert_eq!(paused.runtime.next_check_at_ms, None);
+    let host = TestHost::open_in(host.close().await).await;
+    let resumed = host
+        .management
+        .set_subscription_enabled(toggle(true))
+        .await
+        .unwrap();
+    assert_eq!(resumed.runtime.next_check_at_ms, Some(deadline));
+    let store = &host.management.store;
+    let item = store
+        .library(SPACE)
+        .unwrap()
+        .catalog()
+        .subscription(key.item_id.clone())
+        .await
+        .unwrap();
+    // Simulate a scheduler wake writing an early due time. Neither admission
+    // path may trust the mutable timestamp alone.
+    let mut runtime = states::Entity::find_by_id(&key.item_id)
+        .one(&store.connection)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_active_model();
+    runtime.next_check_at_ms = Set(Some(now));
+    runtime.update(&store.connection).await.unwrap();
+    let manual = RunSubscriptionNowRequest {
+        command_id: id(),
+        key: Some(key.clone()).into(),
+        expected_revision: resumed.revision,
+        ..Default::default()
+    };
+    let before = store.clone().with_clock(Arc::new(move || deadline - 1));
+    assert!(matches!(
+        before
+            .admit_manual_run(&manual, &item, "v1", None, None, None)
+            .await,
+        Err(Error::Conflict)
+    ));
+    assert!(store.manual_run_receipt(&manual).await.unwrap().is_none());
+    drop(before);
+    assert!(
+        store
+            .admit_subscription(SPACE, &item, "v1", None, None, deadline - 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let restored = host.management.get_subscription(key.clone()).await.unwrap();
+    assert_eq!(restored.runtime.next_check_at_ms, Some(deadline));
+    assert!(restored.runtime.active_command_id.is_none());
+    let admitted = store
+        .admit_subscription(SPACE, &item, "v1", None, None, deadline)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(admitted.window_id, Some(backfill));
+    host.close().await;
+}
+
+#[tokio::test]
+async fn schedule_retry_subscription_uses_history_and_the_persisted_diagnostic() {
+    use connectrpc::ErrorCode;
+    let mut host = TestHost::open().await;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", None).await;
+    let store = &host.management.store;
+    let mut draft = base_draft("fixture-peer", CAPABLE_PROVIDER, "creator/retry", None);
+    draft.config.interval_secs = 14_400;
+    let entry = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            command_id: id(),
+            workspace_id: SPACE.into(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let key = entry.key.into_option().unwrap();
+    let item = store
+        .library(SPACE)
+        .unwrap()
+        .catalog()
+        .subscription(key.item_id.clone())
+        .await
+        .unwrap();
+    let mut due = entry.runtime.next_check_at_ms.unwrap();
+    let manual = RunSubscriptionNowRequest {
+        command_id: id(),
+        key: Some(key.clone()).into(),
+        expected_revision: item.revision,
+        ..Default::default()
+    };
+    for (label, min, max) in [
+        (None, 2000, 3000),
+        (None, 4000, 6000),
+        (Some("fixture.http_429/retry_after_900"), 900_000, 900_000),
+        (None, 2000, 3000),
+        (
+            Some("fixture.budget/used_99/limit_10"),
+            14_400_000,
+            14_400_000,
+        ),
+    ] {
+        assert!(
+            store
+                .admit_subscription(SPACE, &item, "v1", None, None, due - 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let run = store
+            .admit_subscription(SPACE, &item, "v1", None, None, due)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .set_job_diagnostic(&run.command_id, label)
+            .await
+            .unwrap();
+        store
+            .finish_subscription(
+                Some(&item),
+                &run,
+                empty_outcome("failed", Some(ErrorCode::Unavailable), None),
+                due,
+            )
+            .await
+            .unwrap();
+        let runtime = host
+            .management
+            .get_subscription(key.clone())
+            .await
+            .unwrap()
+            .runtime;
+        let next = runtime.next_check_at_ms.unwrap();
+        assert!((min..=max).contains(&(next - due)));
+        assert!(runtime.checkpoint.is_empty() && runtime.active_command_id.is_none());
+        if min < 14_400_000 {
+            assert!(matches!(
+                store
+                    .admit_manual_run(&manual, &item, "v1", None, None, None)
+                    .await,
+                Err(Error::Conflict)
+            ));
+            assert!(store.manual_run_receipt(&manual).await.unwrap().is_none());
+        }
+        due = next;
+    }
+    // A fresh command can verify each stable failure before its four-hour
+    // interval elapses. The explicit Retry-After on the last one still wins.
+    host.management.start_scheduler(SPACE);
+    for (code, label, after) in [
+        (ErrorCode::ResourceExhausted, "publication/capacity", 0),
+        (ErrorCode::DataLoss, "connect/data_loss", 0),
+        (
+            ErrorCode::ResourceExhausted,
+            "connect/resource_exhausted",
+            900_000,
+        ),
+    ] {
+        let request = RunSubscriptionNowRequest {
+            command_id: id(),
+            ..manual.clone()
+        };
+        let receipt = host.management.run_subscription_now(request).await.unwrap();
+        assert!(!receipt.duplicate);
+        let run =
+            crate::store::entities::subscription_run::Entity::find_by_id(receipt.run_command_id)
+                .one(&store.connection)
+                .await
+                .unwrap()
+                .unwrap();
+        let mut outcome = empty_outcome("failed", Some(code), None);
+        outcome.diagnostic_label = Some(label.to_owned());
+        outcome.retry_after_ms = after;
+        store
+            .finish_subscription(Some(&item), &run, outcome, store.now_ms())
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        host.management.run_subscription_now(manual).await,
+        Err(Error::Conflict)
+    ));
+    host.close().await;
 }
 
 async fn sqlite_tables_and_columns(
@@ -837,6 +1246,15 @@ async fn subscription_run_namespace_isolation_and_credential_keys_have_zero_coll
         host.management
             .store
             .put_credential(&acct_id, 0, bad_cred, &id())
+            .await,
+        Err(Error::Invalid(_))
+    ));
+
+    let injected = br#"{"cookie":"a=1","retry_scan":"YWJj"}"#.to_vec();
+    assert!(matches!(
+        host.management
+            .store
+            .put_credential(&acct_id, 0, injected, &id())
             .await,
         Err(Error::Invalid(_))
     ));
@@ -3053,6 +3471,16 @@ async fn checkpoint_filter_rebind_rejects_account_node_parent_and_non_tag_edits(
     let mut host = TestHost::open().await;
     let meta = capable_metadata();
     host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    // Install the empty fixture's schema before the scheduler and the first
+    // catalog command race to initialize the same multi-command declaration.
+    host.management
+        .store
+        .library(SPACE)
+        .unwrap()
+        .catalog()
+        .initialize()
+        .await
+        .unwrap();
     host.management.start_scheduler(SPACE);
     let node = host.management.store.node_id.clone();
 
@@ -3411,6 +3839,7 @@ async fn inventory_options_and_defaults_resolve_per_concrete_target_prefix() {
                     video_qualities: vec![SubscriptionVideoQuality::Best],
                     filter_rebind: false,
                     author_username: true,
+                    retry_scan: false,
                 },
                 SubscriptionTargetCapabilities {
                     kind: SubscriptionKind::PublicIdentity,
@@ -3420,6 +3849,7 @@ async fn inventory_options_and_defaults_resolve_per_concrete_target_prefix() {
                     video_qualities: Vec::new(),
                     filter_rebind: false,
                     author_username: false,
+                    retry_scan: false,
                 },
             ],
         }),

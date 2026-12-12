@@ -55,23 +55,6 @@ fn observed_result(snapshot: JobProgress) -> Result<Job, Failure> {
     }
 }
 
-fn percentage(stage: &TaskStage) -> Option<f64> {
-    if !matches!(
-        stage.total_kind.as_known(),
-        Some(TaskTotalKind::Exact | TaskTotalKind::Estimated)
-    ) || !matches!(
-        stage.unit.as_known(),
-        Some(TaskUnit::Bytes | TaskUnit::Items | TaskUnit::MediaMicroseconds)
-    ) || stage.stage_state == TaskStageState::Reused
-    {
-        return None;
-    }
-    let total = stage
-        .total
-        .filter(|total| *total != 0 && stage.completed <= *total)?;
-    Some(stage.completed as f64 / total as f64 * 100.0)
-}
-
 fn write_stage(out: &mut impl Write, stage: &TaskStage) -> io::Result<()> {
     write!(
         out,
@@ -87,7 +70,7 @@ fn write_stage(out: &mut impl Write, stage: &TaskStage) -> io::Result<()> {
         " {:?} stage={}",
         stage.total_kind, stage.stage_instance
     )?;
-    if let Some(percent) = percentage(stage) {
+    if let Some(percent) = stage.percent {
         write!(out, " {percent:.1}%")?;
     }
     Ok(())
@@ -115,6 +98,13 @@ fn write_progress(out: &mut impl Write, snapshot: &JobProgress) -> Result<(), Fa
         }
         if let Some(provider) = snapshot.provider.as_option() {
             write!(out, " provider={:?}", provider.availability)?;
+        }
+        if let Some(source) = snapshot.source_download.as_option() {
+            write!(
+                out,
+                " source_completed_bytes={} source_total_bytes={:?} source_bytes_per_second={:?} source_percent={:?}",
+                source.completed_bytes, source.total_bytes, source.bytes_per_second, source.percent
+            )?;
         }
         if !snapshot.active_targets.is_empty() {
             write!(out, " active_targets={}", snapshot.active_targets.len())?;
@@ -208,36 +198,6 @@ mod tests {
                 Err(Failure::Local(_))
             ));
         }
-    }
-
-    #[test]
-    fn percentages_require_a_known_nonzero_stage_denominator() {
-        let mut stage = TaskStage {
-            phase: TaskPhase::SourceDownload.into(),
-            unit: TaskUnit::Bytes.into(),
-            total_kind: TaskTotalKind::Exact.into(),
-            stage_state: TaskStageState::Running.into(),
-            completed: 5,
-            total: Some(10),
-            stage_instance: 1,
-            ..Default::default()
-        };
-        assert_eq!(percentage(&stage), Some(50.0));
-        stage.total_kind = TaskTotalKind::Estimated.into();
-        assert_eq!(percentage(&stage), Some(50.0));
-        stage.total_kind = TaskTotalKind::Unknown.into();
-        assert_eq!(percentage(&stage), None);
-        stage.total_kind = TaskTotalKind::Exact.into();
-        for total in [None, Some(0), Some(4)] {
-            stage.total = total;
-            assert_eq!(percentage(&stage), None);
-        }
-        stage.total = Some(10);
-        stage.stage_state = TaskStageState::Reused.into();
-        assert_eq!(percentage(&stage), None);
-        stage.stage_state = TaskStageState::Running.into();
-        stage.unit = TaskUnit::None.into();
-        assert_eq!(percentage(&stage), None);
     }
 
     #[test]

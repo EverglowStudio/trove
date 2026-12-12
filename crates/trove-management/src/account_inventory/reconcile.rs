@@ -29,7 +29,7 @@ pub(super) async fn list_inventory_in(
     limit: u32,
 ) -> Result<Observations> {
     collection_id(collection)?;
-    if !(1..=64).contains(&limit) {
+    if !(1..=super::MAX_RESULT_ROWS).contains(&limit) {
         return Err(Error::Invalid("inventory list page limit"));
     }
     let owner = account_id.to_string();
@@ -451,7 +451,7 @@ impl ManagementStore {
         after: Option<String>,
         limit: u32,
     ) -> Result<InventoryPreview> {
-        if !(1..=64).contains(&limit)
+        if !(1..=super::MAX_RESULT_ROWS).contains(&limit)
             || after
                 .as_ref()
                 .is_some_and(|key| p::Digest::from_hex(key).is_err())
@@ -583,6 +583,31 @@ async fn bump(tx: &DatabaseTransaction, owner: &str, collection: &str, base: u64
     .exec_without_returning(tx)
     .await?;
     Ok(next)
+}
+
+/// Only an unsealed, scheduler-owned attempt may be discarded. Explicit
+/// refreshes keep their partial batch for a caller-controlled Apply.
+pub(super) async fn discard_unfinished_pull(
+    tx: &DatabaseTransaction,
+    claim: &PullClaim,
+) -> Result<()> {
+    let id = claim.command_id.to_string();
+    let Some(row) = batch::Entity::find_by_id(&id).one(tx).await? else {
+        return Ok(());
+    };
+    let receipt = batch_receipt(&row)?;
+    if receipt.finished
+        || receipt.account_id != claim.account_id
+        || receipt.collection != claim.collection
+    {
+        return Ok(());
+    }
+    staged::Entity::delete_many()
+        .filter(staged::Column::BatchId.eq(&id))
+        .exec(tx)
+        .await?;
+    batch::Entity::delete_by_id(id).exec(tx).await?;
+    Ok(())
 }
 
 fn batch_receipt(row: &batch::Model) -> Result<BatchReceipt> {

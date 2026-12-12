@@ -422,6 +422,7 @@ fn mock_target_caps() -> SubscriptionTargetCapabilities {
         video_qualities: Vec::new(),
         filter_rebind: true,
         author_username: true,
+        retry_scan: false,
     }
 }
 

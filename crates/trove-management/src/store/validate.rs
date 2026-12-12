@@ -174,9 +174,11 @@ pub(crate) fn credential_context(
     bytes: &[u8],
 ) -> Result<serde_json::Map<String, serde_json::Value>> {
     let value = json_context(bytes)?;
-    if value.contains_key(trove_core::library::catalog::SUBSCRIPTION_RUN_CONTEXT_KEY) {
+    if value.contains_key(trove_core::library::catalog::SUBSCRIPTION_RUN_CONTEXT_KEY)
+        || value.contains_key("retry_scan")
+    {
         return Err(Error::Invalid(
-            "account context must omit reserved subscription_run",
+            "account context must omit reserved subscription selectors",
         ));
     }
     Ok(value)

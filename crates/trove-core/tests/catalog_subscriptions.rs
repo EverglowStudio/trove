@@ -1277,6 +1277,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                     ],
                     filter_rebind: true,
                     author_username: true,
+                    retry_scan: false,
                 },
                 SubscriptionTargetCapabilities {
                     kind: SubscriptionKind::PublicIdentity,
@@ -1286,6 +1287,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                     video_qualities: Vec::new(),
                     filter_rebind: false,
                     author_username: false,
+                    retry_scan: false,
                 },
             ],
         }),
@@ -1347,6 +1349,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                 video_qualities: Vec::new(),
                 filter_rebind: false,
                 author_username: false,
+                retry_scan: false,
             }],
         }),
     };
@@ -1365,6 +1368,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                     video_qualities: Vec::new(),
                     filter_rebind: false,
                     author_username: false,
+                    retry_scan: false,
                 },
                 SubscriptionTargetCapabilities {
                     kind: SubscriptionKind::Collection,
@@ -1374,6 +1378,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                     video_qualities: Vec::new(),
                     filter_rebind: false,
                     author_username: false,
+                    retry_scan: false,
                 },
             ],
         }),

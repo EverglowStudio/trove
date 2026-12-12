@@ -11,6 +11,7 @@ impl Management {
         let task = owned(
             async move {
                 let mut timer = tokio::time::interval(Duration::from_secs(2));
+                let mut failures = inventory::PullFailures::default();
                 timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tokio::select! {
@@ -22,7 +23,8 @@ impl Management {
                     let Some(manager) = manager.upgrade() else {
                         break;
                     };
-                    if let Err(error) = Box::pin(manager.run_due_inventory_pull()).await
+                    if let Err(error) =
+                        Box::pin(manager.run_due_inventory_pull(&mut failures)).await
                         && !stop.is_cancelled()
                     {
                         Failure::record(error, "account_inventory_schedule");
@@ -56,7 +58,7 @@ impl Management {
         let _ = self.account_inventory_task.set(task);
     }
 
-    async fn run_due_inventory_pull(&self) -> Result<()> {
+    async fn run_due_inventory_pull(&self, failures: &mut inventory::PullFailures) -> Result<()> {
         let now = self.store.now_ms();
         let Some(claim) = self.store.claim_inventory_pull(now).await? else {
             return Ok(());
@@ -65,12 +67,30 @@ impl Management {
         if self.stop.is_cancelled() {
             return Ok(());
         }
-        let code = match result {
-            Ok(code) => code,
-            Err(error) => error.code().as_str().to_owned(),
+        let now = self.store.now_ms();
+        let failure = match result {
+            Ok(()) => {
+                failures.record(&claim, None, 0);
+                None
+            }
+            Err(error) => {
+                let code = error.code();
+                let after = store::retry::server_wait_ms(&error, now);
+                let log = operations::JobLog {
+                    job_id: claim.command_id.to_string(),
+                    subscription_id: None,
+                    provider_id: claim.provider_id.clone().unwrap_or_default(),
+                    diagnostics: Some(self.diagnostics.clone()),
+                };
+                let (_, label) = Failure::record_for(error, "inventory_pull", Some(&log));
+                let fault = store::retry::Fault::classify(code, Some(&label));
+                failures
+                    .record(&claim, Some(fault), after)
+                    .map(|decision| (code, decision))
+            }
         };
         self.store
-            .complete_inventory_pull(claim, self.store.now_ms(), code)
+            .complete_inventory_pull(claim, now, failure)
             .await
     }
 
@@ -142,7 +162,7 @@ impl Management {
         }
     }
 
-    async fn run_inventory_pull(&self, claim: &inventory::PullClaim) -> Result<String> {
+    async fn run_inventory_pull(&self, claim: &inventory::PullClaim) -> Result<()> {
         let reply = self
             .account_inventory(inventory::Command {
                 command_id: claim.command_id,
@@ -161,6 +181,9 @@ impl Management {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
+        if batch.failure.is_some() {
+            return Err(Error::Conflict);
+        }
         self.account_inventory(inventory::Command {
             command_id: Uuid::now_v7(),
             action: Action::Apply {
@@ -170,7 +193,7 @@ impl Management {
         })
         .await
         .map_err(|error| error.cause)?;
-        Ok(batch.failure.unwrap_or_else(|| "ok".to_owned()))
+        Ok(())
     }
 
     pub async fn account_inventory(
@@ -749,6 +772,15 @@ impl Worker {
         match result {
             Ok(complete) => self.store.seal_inventory(id, complete, None).await,
             Err(error) => {
+                // Preserve the typed failure and never apply a failed scheduled
+                // snapshot. Its staged pages are released with the claim.
+                if self
+                    .store
+                    .is_scheduled_inventory_pull(id, account_id, collection)
+                    .await?
+                {
+                    return Err(error);
+                }
                 self.store
                     .seal_inventory(id, false, Some(error.code().as_str()))
                     .await

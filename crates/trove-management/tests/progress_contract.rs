@@ -283,6 +283,30 @@ async fn real_provider_resolve_stages_writer_receipts_connect_and_observer_drop(
                 b'd' => {
                     assert_eq!(value.stage.total, Some(22));
                     assert_eq!(value.stage.completed, 11);
+                    assert_eq!(value.stage.percent, Some(50.0));
+                    assert_eq!(value.source_download.completed_bytes, 11);
+                    assert_eq!(value.source_download.total_bytes, Some(22));
+                    let output = h.cli(&["status-digest", "--active"], &[]).await;
+                    assert!(output.status.success(), "{:?}", output.stderr);
+                    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                    let source = &json["running_jobs"][0]["source_download"];
+                    assert_eq!(source["percent"], 50.0);
+                    assert_eq!(source["completed_bytes"], 11);
+                    assert_eq!(source["total_bytes"], 22);
+                    assert!(source["bytes_per_second"].as_f64().is_some_and(|v| v > 0.0));
+                    assert_eq!(source, &json["workload"]["source_download"]);
+                    let one = h.cli(&["job", "progress", &command], &[]).await;
+                    assert!(one.status.success(), "{:?}", one.stderr);
+                    let snapshot: JobProgress = serde_json::from_slice(&one.stdout).unwrap();
+                    assert_eq!(snapshot.stage.percent, Some(50.0));
+                    assert_eq!(snapshot.source_download.completed_bytes, 11);
+                    assert!(
+                        snapshot
+                            .source_download
+                            .bytes_per_second
+                            .is_some_and(|v| v > 0.0)
+                    );
+                    assert_eq!(json["running_jobs"][0]["published_bytes"], 0);
                 }
                 b'm' => {
                     assert_eq!(value.stage.phase, TaskPhase::Remux);

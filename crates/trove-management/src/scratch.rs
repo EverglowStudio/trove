@@ -5,7 +5,9 @@
 //! and cleanup paths unblocked.
 
 use std::{
+    collections::HashSet,
     fs, io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -30,6 +32,11 @@ pub const DEFAULT_SAFETY_MARGIN_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_RESERVATION_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Periodic recheck interval while waiting for external disk cleanup.
 pub const DEFAULT_RECHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+#[cfg(any(target_os = "linux", test))]
+mod anonymous;
+
+type Inodes = HashSet<(u64, u64)>;
 
 const MAX_WALK_DEPTH: usize = 8;
 const MAX_WALK_ENTRIES: usize = 65_536;
@@ -65,7 +72,33 @@ impl ScratchLocation {
     }
 
     pub fn probe_space(&self) -> io::Result<VolumeSpace> {
-        probe_scratch_dir(&self.path, self.allow_parent_fallback)
+        probe_scratch_dir(&self.path, self.allow_parent_fallback, &mut Inodes::new())
+    }
+
+    /// Only a host digest walks process descriptors. Admission already accounts
+    /// for in-flight work via reservations and must not rescan procfs on every wait.
+    pub(crate) fn usage(&self) -> io::Result<ScratchUsage> {
+        let mut seen = Inodes::new();
+        let space = probe_scratch_dir(&self.path, self.allow_parent_fallback, &mut seen)?;
+        #[cfg(target_os = "linux")]
+        let anonymous = anonymous::used_bytes(&self.path, &mut seen).ok();
+        #[cfg(not(target_os = "linux"))]
+        let anonymous = None;
+        Ok(ScratchUsage { space, anonymous })
+    }
+}
+
+pub(crate) struct ScratchUsage {
+    pub space: VolumeSpace,
+    pub anonymous: Option<u64>,
+}
+
+impl ScratchUsage {
+    pub(crate) fn total(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        return self.space.used_bytes?.checked_add(self.anonymous?);
+        #[cfg(not(target_os = "linux"))]
+        self.space.used_bytes
     }
 }
 
@@ -514,7 +547,11 @@ fn statvfs_bytes(path: &Path) -> io::Result<(u64, u64)> {
     Ok((available, total))
 }
 
-fn probe_scratch_dir(path: &Path, allow_parent_fallback: bool) -> io::Result<VolumeSpace> {
+fn probe_scratch_dir(
+    path: &Path,
+    allow_parent_fallback: bool,
+    seen: &mut Inodes,
+) -> io::Result<VolumeSpace> {
     if !path.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -530,7 +567,8 @@ fn probe_scratch_dir(path: &Path, allow_parent_fallback: bool) -> io::Result<Vol
                 ));
             }
             let (available_bytes, total_bytes) = statvfs_bytes(path)?;
-            let used_bytes = directory_used_bytes_bounded(path, MAX_WALK_DEPTH, MAX_WALK_ENTRIES)?;
+            let used_bytes =
+                directory_used_bytes_bounded(path, MAX_WALK_DEPTH, MAX_WALK_ENTRIES, seen)?;
             Ok(VolumeSpace {
                 available_bytes,
                 total_bytes,
@@ -565,7 +603,9 @@ fn directory_used_bytes_bounded(
     root: &Path,
     max_depth: usize,
     max_entries: usize,
+    seen: &mut Inodes,
 ) -> io::Result<Option<u64>> {
+    let device = fs::symlink_metadata(root)?.dev();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     let mut total: u64 = 0;
     let mut visited: usize = 0;
@@ -592,11 +632,13 @@ fn directory_used_bytes_bounded(
                 Err(error) => return Err(error),
             };
             let file_type = meta.file_type();
-            if file_type.is_symlink() {
+            if file_type.is_symlink() || meta.dev() != device {
                 continue;
             }
-            if file_type.is_file() {
-                total = total.saturating_add(meta.len());
+            if file_type.is_file() && seen.insert((meta.dev(), meta.ino())) {
+                total = total
+                    .checked_add(meta.len())
+                    .ok_or_else(|| io::Error::other("scratch byte overflow"))?;
             } else if file_type.is_dir() {
                 if depth >= max_depth {
                     return Ok(None);
@@ -1040,6 +1082,20 @@ mod tests {
     }
 
     #[test]
+    fn named_scratch_counts_hard_links_once_and_never_follows_external_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("scratch");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a"), [1; 18]).unwrap();
+        fs::hard_link(root.join("a"), root.join("b")).unwrap();
+        fs::write(tmp.path().join("outside"), [0; 100]).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), root.join("other")).unwrap();
+        let usage = ScratchLocation::explicit(root).usage().unwrap();
+        assert_eq!(usage.space.used_bytes, Some(18));
+        assert_eq!(usage.total(), Some(18));
+    }
+
+    #[test]
     fn incomplete_scratch_walk_reports_none_and_refuses_admission() {
         let root = tempfile::tempdir().unwrap();
         for i in 0..5 {
@@ -1047,12 +1103,12 @@ mod tests {
         }
         // Complete walk sees all 5 KiB.
         assert_eq!(
-            directory_used_bytes_bounded(root.path(), 4, 10).unwrap(),
+            directory_used_bytes_bounded(root.path(), 4, 10, &mut Inodes::new()).unwrap(),
             Some(5 * 1024)
         );
         // Entry-capped walk returns None (incomplete), NEVER a partial byte sum.
         assert_eq!(
-            directory_used_bytes_bounded(root.path(), 4, 3).unwrap(),
+            directory_used_bytes_bounded(root.path(), 4, 3, &mut Inodes::new()).unwrap(),
             None
         );
         // Depth-capped walk returns None when a nested subdirectory exceeds max_depth.
@@ -1060,11 +1116,11 @@ mod tests {
         fs::create_dir_all(&deep).unwrap();
         fs::write(deep.join("leaf.bin"), vec![0u8; 512]).unwrap();
         assert_eq!(
-            directory_used_bytes_bounded(root.path(), 1, 100).unwrap(),
+            directory_used_bytes_bounded(root.path(), 1, 100, &mut Inodes::new()).unwrap(),
             None
         );
         assert_eq!(
-            directory_used_bytes_bounded(root.path(), 2, 100).unwrap(),
+            directory_used_bytes_bounded(root.path(), 2, 100, &mut Inodes::new()).unwrap(),
             Some(5 * 1024 + 512)
         );
 

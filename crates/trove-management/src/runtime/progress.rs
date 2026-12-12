@@ -1,18 +1,131 @@
 //! Latest-value projection attached to the original Management execution.
 use super::*;
 use buffa::Enumeration;
-use std::collections::BTreeMap;
+use std::time::Instant;
 use tokio::sync::watch;
 use weft_ingest::jobs::JobTransfer;
 use weft_ingest::{ProgressOutcome, ProgressSnapshot};
 
-#[derive(Clone)]
 struct Projection {
     value: JobProgress,
     ingest_sequence: Option<u64>,
-    stage_started_at: Option<std::time::Instant>,
-    seen_active_stages: BTreeMap<String, (Option<TaskPhase>, Option<TaskStageState>)>,
-    seen_summary_stages: BTreeMap<i32, (Option<String>, Option<TaskStageState>)>,
+    observed_at: Instant,
+    focused_since: Instant,
+    stages: super::operations::StageLog,
+}
+
+fn percent(completed: u64, total: Option<u64>) -> Option<f64> {
+    total
+        .filter(|&n| n > 0 && completed <= n)
+        .map(|n| completed as f64 / n as f64 * 100.0)
+}
+
+impl TaskStage {
+    fn project_percent(mut self) -> Self {
+        if matches!(
+            self.total_kind.as_known(),
+            Some(TaskTotalKind::Exact | TaskTotalKind::Estimated)
+        ) && matches!(
+            self.unit.as_known(),
+            Some(TaskUnit::Bytes | TaskUnit::Items | TaskUnit::MediaMicroseconds)
+        ) && self.stage_state != TaskStageState::Reused
+        {
+            self.percent = percent(self.completed, self.total);
+        }
+        self
+    }
+
+    fn source(&mut self, elapsed: Duration) -> Option<SourceDownloadProgress> {
+        if self.phase != TaskPhase::SourceDownload
+            || self.unit != TaskUnit::Bytes
+            || self.stage_state != TaskStageState::Running
+        {
+            return None;
+        }
+        self.source_bytes_per_second =
+            (elapsed.as_millis() > 0).then(|| self.completed as f64 / elapsed.as_secs_f64());
+        Some(SourceDownloadProgress {
+            targets: 1,
+            completed_bytes: self.completed,
+            total_bytes: self.total.filter(|&n| {
+                n >= self.completed
+                    && matches!(
+                        self.total_kind.as_known(),
+                        Some(TaskTotalKind::Exact | TaskTotalKind::Estimated)
+                    )
+            }),
+            total_kind: self.total_kind,
+            percent: self.percent,
+            bytes_per_second: self.source_bytes_per_second,
+            ..Default::default()
+        })
+    }
+}
+
+impl SourceDownloadProgress {
+    pub(super) fn aggregate(sources: impl Iterator<Item = Self>) -> Option<Self> {
+        sources.reduce(|mut sum, next| {
+            sum.targets += next.targets;
+            sum.completed_bytes = sum.completed_bytes.saturating_add(next.completed_bytes);
+            sum.total_bytes = sum
+                .total_bytes
+                .zip(next.total_bytes)
+                .and_then(|(a, b)| a.checked_add(b));
+            sum.total_kind = if sum.total_bytes.is_none() {
+                TaskTotalKind::Unknown
+            } else if sum.total_kind == TaskTotalKind::Estimated
+                || next.total_kind == TaskTotalKind::Estimated
+            {
+                TaskTotalKind::Estimated
+            } else {
+                TaskTotalKind::Exact
+            }
+            .into();
+            sum.percent = percent(sum.completed_bytes, sum.total_bytes);
+            sum.bytes_per_second = match (sum.bytes_per_second, next.bytes_per_second) {
+                (Some(a), Some(b)) => Some(a + b),
+                (a, b) => a.or(b),
+            };
+            sum
+        })
+    }
+}
+
+impl Projection {
+    fn snapshot(&self, now: Instant) -> JobProgress {
+        let mut value = self.value.clone();
+        if value.state != TaskState::Running {
+            return value;
+        }
+        // Resolve can download before a file slot exists. Once there are slots,
+        // the focused stage is only a view onto one of them, never another input.
+        let source = if value.active_targets.is_empty() {
+            if value.provider.finished
+                || value.provider.availability == ProviderObservationState::Unavailable
+            {
+                return value;
+            }
+            value
+                .stage
+                .as_option_mut()
+                .and_then(|s| s.source(now.saturating_duration_since(self.focused_since)))
+        } else {
+            let since_update = now.saturating_duration_since(self.observed_at);
+            SourceDownloadProgress::aggregate(value.active_targets.iter_mut().filter_map(|slot| {
+                let elapsed = Duration::from_millis(slot.duration_ms).saturating_add(since_update);
+                let source = slot.stage.as_option_mut()?.source(elapsed)?;
+                if value.target_key.as_deref() == Some(&slot.target_key)
+                    && let Some(stage) = value.stage.as_option_mut()
+                    && stage.phase == TaskPhase::SourceDownload
+                {
+                    stage.source_bytes_per_second = source.bytes_per_second;
+                }
+                Some(source)
+            }))
+        };
+        value.source_download = source.into();
+        value
+    }
 }
 
 pub(crate) fn extract_active_targets(input: &ProgressSnapshot) -> Vec<ActiveTargetProgress> {
@@ -35,7 +148,8 @@ pub(crate) fn active_target_wire(
         stage_state: value.stage_state.to_i32().into(),
         stage_instance: 0,
         ..Default::default()
-    };
+    }
+    .project_percent();
     ActiveTargetProgress {
         target_key: value.target_key.clone(),
         stage: Some(stage).into(),
@@ -88,9 +202,11 @@ impl ProgressState {
                     ..Default::default()
                 },
                 ingest_sequence: None,
-                stage_started_at: None,
-                seen_active_stages: BTreeMap::new(),
-                seen_summary_stages: BTreeMap::new(),
+
+                observed_at: Instant::now(),
+                focused_since: Instant::now(),
+
+                stages: Default::default(),
             })
             .0,
         )
@@ -108,9 +224,7 @@ impl ProgressState {
             // The next RunHandle owns a fresh sequence. The underlying job still
             // has its previous durable state, attempt and transfer counters.
             projection.ingest_sequence = None;
-            projection.stage_started_at = None;
-            projection.seen_active_stages.clear();
-            projection.seen_summary_stages.clear();
+            projection.stages.interrupt();
             projection.value.state = TaskState::Running.into();
             projection.value.p12_state = IngestState::Unobserved.into();
             projection.value.stage = Default::default();
@@ -145,91 +259,40 @@ impl ProgressState {
             {
                 return false;
             }
+            projection.observed_at = Instant::now();
+            if current.attempt != input.attempt
+                || current.target_key != input.target_key
+                || current
+                    .stage
+                    .as_option()
+                    .map(|s| (s.phase.to_i32(), s.stage_instance))
+                    != input
+                        .stage
+                        .as_ref()
+                        .map(|s| (s.phase.to_i32(), s.stage_instance))
+                || current
+                    .provider
+                    .invocation
+                    .as_option()
+                    .map(|i| (&i.instance_id, i.lease_id))
+                    != input
+                        .provider
+                        .as_ref()
+                        .and_then(|p| p.invocation.as_ref())
+                        .map(|i| (&i.instance_id, i.lease_id))
+                || input
+                    .stage
+                    .as_ref()
+                    .is_some_and(|s| s.completed < current.stage.completed)
+            {
+                projection.focused_since = projection.observed_at;
+            }
             current.attempt = input.attempt;
-            let previous_target = current.target_key.clone();
-            let previous_phase = current.stage.as_option().and_then(|s| s.phase.as_known());
-            let previous_stage_state = current
-                .stage
-                .as_option()
-                .and_then(|s| s.stage_state.as_known());
+            projection.stages.observe(&input);
             current.target_key.clone_from(&input.target_key);
             current.stage = input.stage.as_ref().map(stage).into();
             current.active_targets = extract_active_targets(&input);
 
-            // Emit correlated Management stage logs for per-target active slots and
-            // summary stages (Discover/Publish/Cleanup) using weft-ingest's duration_ms.
-            let mut logged_transition = false;
-            let mut next_active = BTreeMap::new();
-            for active in &input.active_targets {
-                let phase = TaskPhase::from_i32(active.phase.to_i32());
-                let stage_state = TaskStageState::from_i32(active.stage_state.to_i32());
-                let key = (phase, stage_state);
-                if projection.seen_active_stages.get(&active.target_key) != Some(&key)
-                    && let Some(known_phase) = phase
-                {
-                    super::operations::JobLog::target_phase(
-                        known_phase,
-                        Some(active.target_key.as_str()),
-                        stage_state.and_then(stage_state_name),
-                        Some(active.received_bytes),
-                        Some(active.duration_ms),
-                    );
-                    logged_transition = true;
-                }
-                next_active.insert(active.target_key.clone(), key);
-            }
-            projection.seen_active_stages = next_active;
-
-            for summary in [
-                input.discover_stage.as_ref(),
-                input.publish_stage.as_ref(),
-                input.cleanup_stage.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let phase_i32 = summary.phase.to_i32();
-                let stage_state = TaskStageState::from_i32(summary.stage_state.to_i32());
-                let key = (summary.target_key.clone(), stage_state);
-                if projection.seen_summary_stages.get(&phase_i32) != Some(&key) {
-                    if let Some(known_phase) = TaskPhase::from_i32(phase_i32) {
-                        super::operations::JobLog::target_phase(
-                            known_phase,
-                            summary.target_key.as_deref(),
-                            stage_state.and_then(stage_state_name),
-                            None,
-                            Some(summary.duration_ms),
-                        );
-                        logged_transition = true;
-                    }
-                    projection.seen_summary_stages.insert(phase_i32, key);
-                }
-            }
-
-            if !logged_transition
-                && let Some(current_stage) = current.stage.as_option()
-                && let Some(phase) = current_stage.phase.as_known()
-            {
-                let current_stage_state = current_stage.stage_state.as_known();
-                if previous_phase != Some(phase)
-                    || previous_target != current.target_key
-                    || previous_stage_state != current_stage_state
-                {
-                    let now = std::time::Instant::now();
-                    let duration_ms = projection
-                        .stage_started_at
-                        .map(|started| now.saturating_duration_since(started).as_millis() as u64);
-                    projection.stage_started_at = Some(now);
-                    let stage_state_label = current_stage_state.and_then(stage_state_name);
-                    super::operations::JobLog::target_phase(
-                        phase,
-                        current.target_key.as_deref(),
-                        stage_state_label,
-                        Some(input.received_bytes),
-                        duration_ms,
-                    );
-                }
-            }
             current.provider = input.provider.as_ref().map(provider).into();
             current.received_bytes = input.received_bytes;
             current.received_total = input.received_total;
@@ -294,7 +357,7 @@ pub struct JobProgressStream {
 
 impl JobProgressStream {
     pub fn latest(&self) -> JobProgress {
-        self.with_completion(self.latest.borrow().value.clone())
+        self.with_completion(self.latest.borrow().snapshot(Instant::now()))
     }
 
     fn with_completion(&self, mut value: JobProgress) -> JobProgress {
@@ -342,8 +405,8 @@ impl JobProgressStream {
             }
         }
         self.initial = false;
-        let projection = self.latest.borrow_and_update().clone();
-        let value = self.with_completion(projection.value);
+        let snapshot = self.latest.borrow_and_update().snapshot(Instant::now());
+        let value = self.with_completion(snapshot);
         self.terminal = terminal(&value);
         Some(value)
     }
@@ -501,15 +564,6 @@ fn durable(value: JobState) -> DurableJobState {
     }
 }
 
-fn stage_state_name(state: TaskStageState) -> Option<&'static str> {
-    match state {
-        TaskStageState::Running => Some("active"),
-        TaskStageState::Finished => Some("completed"),
-        TaskStageState::Reused => Some("reused"),
-        TaskStageState::Unspecified => None,
-    }
-}
-
 fn stage(value: &weft_plugin_sdk::Progress) -> TaskStage {
     // These enums deliberately mirror the frozen protocol. Copy enum numbers
     // without inventing interpretations for unknown future values.
@@ -523,6 +577,7 @@ fn stage(value: &weft_plugin_sdk::Progress) -> TaskStage {
         total: value.total,
         ..Default::default()
     }
+    .project_percent()
 }
 
 fn provider(value: &weft_plugin_host::ProgressUpdate) -> ProviderProgress {

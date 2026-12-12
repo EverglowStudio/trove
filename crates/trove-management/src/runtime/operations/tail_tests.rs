@@ -16,6 +16,7 @@ async fn bounded_tail_drains_the_deadline_append_and_finishes_despite_new_noise(
     let log = File::create(&active).unwrap();
     let stop = CancellationToken::new();
     let tail = Tail {
+        index: Default::default(),
         dir: dir.into(),
         filter: HostLogFilter {
             level: Some(LogLevel::Warn.into()),

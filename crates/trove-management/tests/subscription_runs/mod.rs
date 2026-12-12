@@ -1603,3 +1603,58 @@ async fn scheduler_serializes_remote_pull_admissions_per_account_on_same_node() 
     drop(client);
     assert!(h.finish().await.is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn active_digest_shows_due_peer_and_the_account_holding_its_slot() {
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let (account, _) = fixture_account_named(&h, "digest-queue", "ready").await;
+    let _disabled = gated_subscription(&h, &client, "disabled", Some(&account), false).await;
+    let a = gated_subscription(&h, &client, "first", Some(&account), true).await;
+    let b = gated_subscription(&h, &client, "second", Some(&account), true).await;
+    h.management.start_scheduler(SPACE);
+    let (tag, mut gate) = accept_tagged_gate(&h).await;
+    let (running, waiting) = if tag == "first" { (&a, &b) } else { (&b, &a) };
+    let digest = client
+        .get_status_digest(StatusDigestRequest {
+            active: true,
+            workspace_id: Some(SPACE.into()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(digest.credentials.is_empty());
+    assert!(digest.storage.store_sizes_omitted);
+    assert!(digest.subscriptions_truncated);
+    assert_eq!(digest.subscriptions[0].subscription_id, running.item_id);
+    let output = h
+        .cli(&["status-digest", "--active", "--workspace", SPACE], &[])
+        .await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let subs = json["subscriptions"].as_array().unwrap();
+    assert_eq!(subs.len(), 2);
+    assert!(subs[0]["active_command_id"].is_string());
+    assert_eq!(subs[1]["subscription_id"], waiting.item_id);
+    assert_eq!(subs[1]["account_id"], account);
+    assert_eq!(subs[1]["due"], true);
+    assert_eq!(subs[1]["blocked_reason"], "account_busy");
+    assert_eq!(subs[1]["blocked_by_subscription_id"], running.item_id);
+    assert!(subs[1]["active_command_id"].is_null());
+    gate.write_u8(b'r').await.unwrap();
+    let (_, mut second) = accept_tagged_gate(&h).await;
+    second.write_u8(b'r').await.unwrap();
+    until(async || {
+        let entry = client
+            .get_subscription(waiting.clone())
+            .await
+            .unwrap()
+            .into_owned();
+        (entry.runtime.checkpoint == b"gated-head").then_some(())
+    })
+    .await;
+    drop(client);
+    assert!(h.finish().await.is_none());
+}

@@ -511,3 +511,99 @@ async fn subscription_digest_pages_durable_backfill_state_without_private_materi
     }
     assert_eq!(h.finish().await, failure_id);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn log_query_retains_distinct_source_stages_after_job_cancellation() {
+    let h = Harness::open().await;
+    let command = submit(&h, "progress-gated").await;
+    let execution = h.management.start(start(&command)).await.unwrap();
+    let mut stream = execution.progress();
+    for (i, marker) in (*b"uzdmr").into_iter().enumerate() {
+        let mut event = gate(&h, marker).await;
+        until(&mut stream, |s| {
+            s.provider.stage.stage_instance == i as u64 + 1 && s.target_key.is_none()
+        })
+        .await;
+        event.write_all(&[1]).await.unwrap();
+    }
+    let event = gate(&h, b'u').await;
+    let value = until(&mut stream, |s| {
+        s.target_key.is_some() && s.provider.stage.completed == 11
+    })
+    .await;
+    assert_eq!(
+        h.management.cancel(&command).await.unwrap().state,
+        "cancelled"
+    );
+    drop(event);
+    h.logging.close().await.unwrap();
+
+    let output = h
+        .cli(
+            &[
+                "logs",
+                "query",
+                "--job-id",
+                &command,
+                "--since-ms",
+                "0",
+                "--limit",
+                "128",
+            ],
+            &[],
+        )
+        .await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let logs: LogPage = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(logs.next.is_empty());
+    let source: Vec<_> = logs
+        .entries
+        .iter()
+        .filter(|e| e.phase == Some(TaskPhase::SourceDownload.into()) && e.stage_id.is_some())
+        .collect();
+    let root: Vec<_> = source
+        .iter()
+        .filter(|e| e.target_key.is_none() && e.source_download_bytes.is_some())
+        .collect();
+    assert_eq!(
+        root.iter()
+            .map(|r| r.source_download_bytes.unwrap())
+            .collect::<Vec<_>>(),
+        [11, 0, 11]
+    );
+    assert!(
+        root.iter()
+            .all(|r| r.stage_state.as_deref() == Some("superseded"))
+    );
+    assert_eq!(
+        root.iter()
+            .map(|r| &r.stage_id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3
+    );
+    let target: Vec<_> = source
+        .iter()
+        .filter(|e| e.target_key == value.target_key)
+        .collect();
+    assert_eq!(target.len(), 2);
+    assert_eq!(target[0].stage_id, target[1].stage_id);
+    assert_eq!(target[0].stage_state.as_deref(), Some("active"));
+    assert_eq!(target[0].duration_ms, None);
+    assert_eq!(target[0].source_download_bytes, None);
+    assert_eq!(target[1].attempt, Some(1));
+    assert_eq!(target[1].received_bytes, Some(0));
+    assert_eq!(target[1].source_download_bytes, Some(11));
+    assert!(target[1].duration_ms.is_some());
+    assert!(matches!(
+        target[1].stage_state.as_deref(),
+        Some("interrupted" | "unobserved")
+    ));
+    assert!(
+        logs.entries
+            .iter()
+            .any(|e| e.phase == Some(TaskPhase::Cancelled.into())
+                && e.stage_state.as_deref() == Some("cancelled"))
+    );
+    assert_eq!(h.finish().await, None);
+}

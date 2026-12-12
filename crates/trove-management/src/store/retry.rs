@@ -1,0 +1,281 @@
+//! Scheduling policy only. No provider message, body or selector is inspected or logged here.
+use crate::{Error, api::TaskPhase};
+use connectrpc::{ConnectError, ErrorCode};
+
+pub(crate) const QUICK_RETRIES: u32 = 5;
+pub(crate) const RATE_LIMITED: &str = "rate_limited";
+const COOLDOWN_MS: i64 = 300_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fault {
+    Network,
+    Limited(i64),
+    Capacity,
+    Other,
+}
+
+fn number(value: &str) -> Option<u64> {
+    value
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| value.parse().ok())
+        .flatten()
+}
+
+fn split_after(label: &str) -> (&str, Option<i64>) {
+    if let Some((base, seconds)) = label.rsplit_once("/retry_after_")
+        && let Some(seconds) = number(seconds)
+    {
+        return (base, Some(seconds.min(86_400) as i64 * 1000));
+    }
+    (label, None)
+}
+
+/// Reconstruct a provider floor independently of the mutable next-check time.
+pub(crate) fn provider_wait_ms(label: &str) -> Option<i64> {
+    let (base, after) = split_after(label);
+    if base.ends_with(".http_429") {
+        Some(COOLDOWN_MS.max(after.unwrap_or(0)))
+    } else {
+        after
+    }
+}
+
+/// Keep a typed Retry-After on any failure across restarts. Use only
+/// the stored diagnostic and bounded seconds, never the header value itself.
+pub(crate) fn history_label(
+    code: ErrorCode,
+    label: String,
+    after_ms: i64,
+) -> crate::Result<String> {
+    if after_ms <= provider_wait_ms(&label).unwrap_or(0) {
+        return Ok(label);
+    }
+    let (base, floor) = split_after(&label);
+    let seconds = (after_ms.max(floor.unwrap_or(0)).min(86_400_000) + 999) / 1000;
+    let suffix = format!("/retry_after_{seconds}");
+    let label = if base.len() + suffix.len() <= 128 {
+        format!("{base}{suffix}")
+    } else if base.ends_with(".http_429") {
+        format!("connect.http_429{suffix}")
+    } else {
+        format!("connect/{}{suffix}", code.as_str())
+    };
+    crate::error::remember_stored_label(label.clone())?;
+    Ok(label)
+}
+
+pub(crate) fn allows_manual(
+    code: ErrorCode,
+    label: Option<&str>,
+    finished_at_ms: i64,
+    now: i64,
+) -> bool {
+    Fault::classify(code, label).can_verify(code)
+        && split_after(label.unwrap_or_default())
+            .1
+            .is_none_or(|delay| finished_at_ms.saturating_add(delay) <= now)
+}
+
+impl Fault {
+    fn can_verify(self, code: ErrorCode) -> bool {
+        self == Self::Capacity || (self == Self::Other && code == ErrorCode::DataLoss)
+    }
+
+    pub(crate) fn classify(code: ErrorCode, label: Option<&str>) -> Self {
+        let (label, after) = split_after(label.unwrap_or_default());
+        if label.ends_with(".http_429") {
+            return Self::Limited(after.unwrap_or(0));
+        }
+        if label == "publication/capacity" {
+            return Self::Capacity;
+        }
+        if let Some((_, amounts)) = label.rsplit_once(".budget/used_")
+            && let Some((used, limit)) = amounts.split_once("/limit_")
+            && number(used).is_some()
+            && number(limit).is_some()
+        {
+            return Self::Capacity;
+        }
+        match code {
+            ErrorCode::Unavailable | ErrorCode::DeadlineExceeded => Self::Network,
+            ErrorCode::ResourceExhausted | ErrorCode::OutOfRange => Self::Capacity,
+            _ => Self::Other,
+        }
+    }
+
+    pub(crate) fn plan(self, interval_secs: u32, previous: u32, retry_after_ms: i64) -> Decision {
+        let interval_ms = i64::from(interval_secs) * 1000;
+        let (reason, delay) = match self {
+            // UUIDv7's low bits are random. Add up to 50% jitter, keeping a
+            // minimum delay even for rules configured with a one-second period.
+            Self::Network if previous < QUICK_RETRIES => {
+                let base = 2_000i64 << previous;
+                let random = uuid::Uuid::now_v7().as_u128() as u32;
+                ("network", base + i64::from(random) % (base / 2 + 1))
+            }
+            Self::Network => ("exhausted", interval_ms.max(COOLDOWN_MS)),
+            Self::Limited(floor) => (RATE_LIMITED, COOLDOWN_MS.max(floor)),
+            Self::Capacity => ("capacity", interval_ms.max(COOLDOWN_MS)),
+            Self::Other => ("interval", interval_ms.max(COOLDOWN_MS)),
+        };
+        Decision {
+            reason,
+            wait_ms: delay.max(retry_after_ms),
+            attempt: previous.saturating_add(1),
+            provider_delay: matches!(self, Self::Limited(_)) || retry_after_ms > 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Decision {
+    pub(crate) wait_ms: i64,
+    pub(crate) reason: &'static str,
+    pub(crate) attempt: u32,
+    pub(crate) provider_delay: bool,
+}
+
+impl Decision {
+    pub(crate) fn log(
+        self,
+        command: &str,
+        subscription: Option<&str>,
+        provider: Option<&str>,
+        code: ErrorCode,
+    ) {
+        tracing::warn!(target: "trove::management", event="schedule.retry",
+            job_id=command, subscription_id=subscription, provider_id=provider,
+            error_code=code.grpc_code(), phase=TaskPhase::Queued as i32,
+            retry_decision=self.reason, retry_wait_ms=self.wait_ms, retry_attempt=self.attempt,
+            duration_ms=self.wait_ms, "scheduled retry");
+    }
+}
+
+/// Follow the primary typed error only. Both HTTP dates and delta-seconds
+/// can arrive in Connect response metadata, including on a streaming error.
+pub(crate) fn server_wait_ms(error: &Error, now: i64) -> i64 {
+    let mut source: &(dyn std::error::Error + 'static) = error;
+    for _ in 0..weft_host_logging::MAX_ERROR_DEPTH {
+        if let Some(rpc) = source.downcast_ref::<ConnectError>().or_else(|| {
+            source
+                .downcast_ref::<std::sync::Arc<ConnectError>>()
+                .map(AsRef::as_ref)
+        }) {
+            return [rpc.response_headers(), rpc.trailers()]
+                .into_iter()
+                .filter_map(|headers| headers.get("retry-after")?.to_str().ok())
+                .filter_map(|value| {
+                    if let Some(seconds) = number(value) {
+                        return Some(seconds.min(86_400) as i64 * 1000);
+                    }
+                    let date = rc_zip::chrono::DateTime::parse_from_rfc2822(value).ok()?;
+                    Some(
+                        date.timestamp_millis()
+                            .saturating_sub(now)
+                            .clamp(0, 86_400_000),
+                    )
+                })
+                .max()
+                .unwrap_or(0);
+        }
+        let Some(next) = source.source() else { break };
+        source = next;
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn schedule_retry_network_is_jittered_bounded_and_respects_provider_limits() {
+        for prior in 0..QUICK_RETRIES {
+            let wait = Fault::Network.plan(3600, prior, 0).wait_ms;
+            assert!(((2000 << prior)..=(3000 << prior)).contains(&wait));
+        }
+        assert_eq!(
+            Fault::Network.plan(3600, QUICK_RETRIES, 0).wait_ms,
+            3_600_000
+        );
+        assert_eq!(Fault::Network.plan(1, u32::MAX, 0).wait_ms, COOLDOWN_MS);
+        assert_eq!(Fault::Network.plan(3600, 0, 90_000).wait_ms, 90_000);
+        let fault = |label| Fault::classify(ErrorCode::Unavailable, Some(label));
+        assert_eq!(fault("provider.http_429"), Fault::Limited(0));
+        assert_eq!(
+            fault("provider.http_429/retry_after_3600")
+                .plan(1, 0, 0)
+                .wait_ms,
+            3_600_000
+        );
+        assert_eq!(
+            fault("provider.http_429/retry_after_18446744073709551615"),
+            Fault::Limited(86_400_000)
+        );
+        assert_eq!(
+            fault("provider.budget/used_18446744073709551615/limit_1"),
+            Fault::Capacity
+        );
+        for code in [
+            ErrorCode::InvalidArgument,
+            ErrorCode::ResourceExhausted,
+            ErrorCode::DataLoss,
+        ] {
+            assert!(Fault::classify(code, None).plan(1, 0, 0).wait_ms >= COOLDOWN_MS);
+        }
+    }
+
+    #[test]
+    fn schedule_retry_provider_floor_keeps_the_larger_header_or_429_delay() {
+        let code = ErrorCode::Unavailable;
+        for (label, header, expected) in [
+            ("fixture.http_429", 0, COOLDOWN_MS),
+            ("fixture.http_429/retry_after_900", 60_000, 900_000),
+            ("fixture.http_429/retry_after_60", 900_000, 900_000),
+            ("connect/unavailable", 61_100, 62_000),
+        ] {
+            let saved = history_label(code, label.into(), header).unwrap();
+            assert_eq!(provider_wait_ms(&saved), Some(expected));
+        }
+        assert_eq!(provider_wait_ms("connect/unavailable"), None);
+        assert_eq!(provider_wait_ms("fixture.budget/used_2/limit_1"), None);
+    }
+
+    #[test]
+    fn schedule_retry_manual_verification_preserves_throttling() {
+        let capacity = ErrorCode::ResourceExhausted;
+        let data_loss = ErrorCode::DataLoss;
+        for code in [capacity, data_loss] {
+            assert!(allows_manual(code, None, 100, 101));
+            assert!(!allows_manual(code, Some("provider.http_429"), 100, 101));
+            assert!(!allows_manual(
+                code,
+                Some("provider.http_429/retry_after_0"),
+                100,
+                101
+            ));
+            let label = history_label(code, "publication/capacity".into(), 60_000).unwrap();
+            assert!(!allows_manual(code, Some(&label), 100, 60_099));
+            assert!(allows_manual(code, Some(&label), 100, 60_100));
+        }
+        assert!(!allows_manual(ErrorCode::Unavailable, None, 100, 101));
+    }
+
+    #[test]
+    fn schedule_retry_reads_only_typed_retry_after() {
+        let mut rpc = ConnectError::unavailable("retry-after: 9999");
+        rpc.response_headers_mut()
+            .insert("retry-after", "60".parse().unwrap());
+        rpc.trailers_mut().insert(
+            "retry-after",
+            "Thu, 01 Jan 1970 00:02:00 GMT".parse().unwrap(),
+        );
+        let cause = Error::Ingest(weft_ingest::Error::Provider(weft_plugin_host::Error::Rpc(
+            Arc::new(rpc),
+        )));
+        assert_eq!(server_wait_ms(&cause, 500), 119_500);
+        assert_eq!(server_wait_ms(&cause, 100_000), 60_000);
+    }
+}

@@ -1732,6 +1732,15 @@ async fn list_jobs_filters_transfer_wire_storage_digest_logs_tail_and_active_cli
     assert_eq!(active_json["volumes"]["cas"]["state"], "observed");
     assert_eq!(active_json["volumes"]["scratch"]["state"], "observed");
     assert_eq!(active_json["volumes"]["scratch"]["used_bytes"], 8192);
+    assert_eq!(active_json["volumes"]["scratch"]["named_bytes"], 8192);
+    #[cfg(target_os = "linux")]
+    assert_eq!(active_json["volumes"]["scratch"]["anonymous_bytes"], 0);
+    assert!(active_json["volumes"]["cas"].get("ready_bytes").is_none());
+    assert!(
+        active_json["volumes"]["database"]
+            .get("database_bytes")
+            .is_none()
+    );
     assert_eq!(active_json["volumes"]["database"]["state"], "unobserved");
     assert!(
         active_json["volumes"]["database"]

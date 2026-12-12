@@ -221,6 +221,13 @@ impl ManagementStore {
             if !parsed.enabled || parsed.pull.is_none() {
                 continue;
             }
+            // Refreshing credentials cannot release a provider-imposed hold.
+            // The wake revision remains visible to the next due claim.
+            if row.last_pull.as_deref() == Some(retry::RATE_LIMITED)
+                && row.next_pull_at_ms.is_some_and(|due| due > now)
+            {
+                continue;
+            }
             if records::has_association_conflict_for_rule_in(tx, account_id, &row.collection)
                 .await?
             {

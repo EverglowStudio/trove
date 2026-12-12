@@ -321,7 +321,7 @@ impl Management {
                         let (phase, stage_state) = match job.state.as_str() {
                             "completed" => (TaskPhase::Done, "completed"),
                             "cancelled" => (TaskPhase::Cancelled, "cancelled"),
-                            "paused" => (TaskPhase::Paused, "paused"),
+                            "paused" | "pending" => (TaskPhase::Paused, "paused"),
                             "failed" => (TaskPhase::Failed, "failed"),
                             _ => (TaskPhase::Queued, "queued"),
                         };

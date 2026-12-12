@@ -504,6 +504,94 @@ impl Management {
         Ok(entry)
     }
 
+    pub async fn run_subscription_now(
+        &self,
+        request: RunSubscriptionNowRequest,
+    ) -> Result<RunSubscriptionNowReceipt> {
+        store::known_fields(&request)?;
+        store::uuid(&request.command_id)?;
+        let key = request
+            .key
+            .as_option()
+            .ok_or(Error::Invalid("subscription key required"))?;
+        store::known_fields(key)?;
+        validate_key(key)?;
+        if request.expected_revision == 0 {
+            return Err(Error::Invalid("subscription revision required"));
+        }
+        let _gate = self.store.subscription_gate.lock().await;
+        if self.scheduled_workspace().as_deref() != Some(&key.workspace_id) {
+            return Err(Error::Conflict);
+        }
+        let receipt = |run_command_id, duplicate| RunSubscriptionNowReceipt {
+            command_id: request.command_id.clone(),
+            key: request.key.clone(),
+            revision: request.expected_revision,
+            run_command_id,
+            duplicate,
+            ..Default::default()
+        };
+        if let Some(id) = self.store.manual_run_receipt(&request).await? {
+            return Ok(receipt(id, true));
+        }
+        let item = self
+            .store
+            .library(&key.workspace_id)?
+            .catalog()
+            .subscription(key.item_id.clone())
+            .await
+            .map_err(catalog_error)?;
+        let config = &item.subscription.config;
+        if item.revision != request.expected_revision {
+            return Err(Error::Conflict);
+        }
+        if !config.enabled {
+            return Err(Error::Disabled);
+        }
+        if let Some(account) = &config.account_ref
+            && self
+                .store
+                .has_active_account_run(&config.execution_node_id, account, &key.item_id)
+                .await?
+        {
+            return Err(Error::Conflict);
+        }
+        let provider = &item.subscription.source_provider;
+        let plugin = self
+            .plugins
+            .lock()
+            .await
+            .get(provider)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        let caps = plugin.metadata.subscription_capabilities(
+            item.subscription.kind,
+            &item.subscription.external_id.value,
+        );
+        let scan = if caps.is_some_and(|c| c.retry_scan) {
+            let state = state_in(&self.store.connection, key).await?;
+            self.verified_retry_scan(&item, &state).await?
+        } else {
+            None
+        };
+        let id = self
+            .store
+            .admit_manual_run(
+                &request,
+                &item,
+                &plugin.handle.manifest().artifact,
+                plugin.metadata.view.as_ref(),
+                caps,
+                scan.as_ref(),
+            )
+            .await?;
+        tracing::info!(target: "trove::management", event="subscription.admit", subscription_id=%key.item_id,
+            provider_id=%provider, job_id=%id, command_id=%request.command_id,
+            phase=TaskPhase::Queued as i32, "manual subscription check admitted");
+        self.wake_subscription_scheduler();
+        Ok(receipt(id, false))
+    }
+
     pub async fn get_subscription(&self, key: SubscriptionKey) -> Result<SubscriptionEntry> {
         validate_key(&key)?;
         let library = self.store.library(&key.workspace_id)?;

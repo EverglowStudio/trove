@@ -167,145 +167,130 @@ pub(super) struct Batch {
     pub(super) at_end: bool,
 }
 
-pub(super) fn read(
-    dir: &Path,
-    filter: &HostLogFilter,
-    after: Option<&Cursor>,
-    limit: usize,
-    stop: &tokio_util::sync::CancellationToken,
-    diagnostics: &crate::error::ProviderDiagnostics,
-) -> Result<Batch> {
-    let mut segments = retained(dir)?;
-    let start = match after {
-        None => 0,
-        Some(cursor) => segments
-            .iter()
-            .position(|s| s.id == cursor.file)
-            .ok_or(Error::LogCursorExpired)?,
-    };
-    let mut position = Cursor {
-        file: segments[start].id.clone(),
-        offset: 0,
-    };
-    let mut entries = Vec::with_capacity(limit);
-    let last = segments.len() - 1;
-    for (index, segment) in segments.iter_mut().enumerate().skip(start) {
-        position.file.clone_from(&segment.id);
-        position.offset = after
-            .filter(|c| c.file == segment.id)
-            .map_or(0, |c| c.offset);
-        seek_cursor(segment, position.offset)?;
-        let mut reader = BufReader::new((&mut segment.file).take(segment.size - position.offset));
-        let mut line = Vec::new();
-        loop {
-            if stop.is_cancelled() {
-                return Err(Error::Closed);
-            }
-            line.clear();
-            let bytes = Read::by_ref(&mut reader)
-                .take(MAX_RECORD_BYTES as u64 + 1)
-                .read_until(b'\n', &mut line)?;
-            if bytes == 0 {
-                break;
-            }
-            if bytes > MAX_RECORD_BYTES {
-                return Err(Error::LogCorrupt);
-            }
-            if !line.ends_with(b"\n") {
-                if index != last {
-                    return Err(Error::LogCorrupt);
-                }
-                break; // A concurrent writer has not completed its append.
-            }
-            position.offset += bytes as u64;
-            let mut entry = record::project(&line, Some(diagnostics))?;
-            if record::matches(filter, &entry) {
-                entry.cursor = position.encode();
-                entries.push(entry);
-                if entries.len() == limit {
-                    return Ok(Batch {
-                        entries,
-                        position,
-                        at_end: false,
-                    });
-                }
-            }
-        }
-    }
-    Ok(Batch {
-        entries,
-        position,
-        at_end: true,
-    })
+mod index;
+pub(crate) use index::LogIndex;
+
+struct Query<'a> {
+    job: Option<uuid::Uuid>,
+    filter: &'a HostLogFilter,
+    stop: &'a tokio_util::sync::CancellationToken,
+    diagnostics: &'a crate::error::ProviderDiagnostics,
 }
 
-/// Read the most recent `limit` matching entries across retained log segments,
-/// scanning newest segments first with O(limit) memory and returning results in
-/// chronological order (oldest-to-newest within the tail window).
-pub(super) fn read_tail(
-    dir: &Path,
-    filter: &HostLogFilter,
-    limit: usize,
-    stop: &tokio_util::sync::CancellationToken,
-    diagnostics: &crate::error::ProviderDiagnostics,
-) -> Result<Vec<HostLogEntry>> {
-    let mut segments = retained(dir)?;
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let last = segments.len() - 1;
-    let mut remaining = limit;
-    let mut chunks: Vec<std::collections::VecDeque<HostLogEntry>> = Vec::new();
-    for (index, segment) in segments.iter_mut().enumerate().rev() {
-        if remaining == 0 {
-            break;
-        }
-        let mut offset = 0u64;
-        let mut reader = BufReader::new((&mut segment.file).take(segment.size));
-        let mut line = Vec::new();
-        let mut seg_tail = std::collections::VecDeque::with_capacity(remaining.min(128));
-        loop {
-            if stop.is_cancelled() {
-                return Err(Error::Closed);
-            }
-            line.clear();
-            let bytes = Read::by_ref(&mut reader)
-                .take(MAX_RECORD_BYTES as u64 + 1)
-                .read_until(b'\n', &mut line)?;
-            if bytes == 0 {
-                break;
-            }
-            if bytes > MAX_RECORD_BYTES {
-                return Err(Error::LogCorrupt);
-            }
-            if !line.ends_with(b"\n") {
-                if index != last {
-                    return Err(Error::LogCorrupt);
-                }
-                break;
-            }
-            offset += bytes as u64;
-            let mut entry = record::project(&line, Some(diagnostics))?;
-            if record::matches(filter, &entry) {
-                entry.cursor = Cursor {
-                    file: segment.id.clone(),
-                    offset,
-                }
-                .encode();
-                if seg_tail.len() == remaining {
-                    seg_tail.pop_front();
-                }
-                seg_tail.push_back(entry);
-            }
-        }
-        remaining = remaining.saturating_sub(seg_tail.len());
-        if !seg_tail.is_empty() {
-            chunks.push(seg_tail);
+impl<'a> Query<'a> {
+    fn new(
+        filter: &'a HostLogFilter,
+        stop: &'a tokio_util::sync::CancellationToken,
+        diagnostics: &'a crate::error::ProviderDiagnostics,
+    ) -> Self {
+        Self {
+            job: filter
+                .job_id
+                .as_deref()
+                .and_then(|id| uuid::Uuid::parse_str(id).ok()),
+            filter,
+            stop,
+            diagnostics,
         }
     }
-    let mut entries = Vec::with_capacity(limit - remaining);
-    for chunk in chunks.into_iter().rev() {
-        entries.extend(chunk);
+
+    fn in_range(&self, ms: i64) -> bool {
+        self.filter.since_ms.is_none_or(|since| ms >= since)
+            && self.filter.until_ms.is_none_or(|until| ms <= until)
     }
-    Ok(entries)
+
+    fn check_cancelled(&self) -> Result<()> {
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        Ok(())
+    }
 }
+
+impl LogIndex {
+    pub(super) fn read(
+        &self,
+        dir: &Path,
+        filter: &HostLogFilter,
+        after: Option<&Cursor>,
+        limit: usize,
+        stop: &tokio_util::sync::CancellationToken,
+        diagnostics: &crate::error::ProviderDiagnostics,
+    ) -> Result<Batch> {
+        let mut segments = self.retained(dir)?;
+        let start = match after {
+            None => 0,
+            Some(cursor) => segments
+                .iter()
+                .position(|s| s.id == cursor.file)
+                .ok_or(Error::LogCursorExpired)?,
+        };
+        let query = Query::new(filter, stop, diagnostics);
+        let mut position = Cursor {
+            file: segments[start].id.clone(),
+            offset: 0,
+        };
+        let mut entries = Vec::with_capacity(limit);
+        let last = segments.len() - 1;
+        for (index, segment) in segments.iter_mut().enumerate().skip(start) {
+            position.file.clone_from(&segment.id);
+            position.offset = after
+                .filter(|c| c.file == segment.id)
+                .map_or(0, |c| c.offset);
+            if self.scan(segment, index == last, &mut position, &query, |entry| {
+                entries.push(entry);
+                entries.len() == limit
+            })? {
+                return Ok(Batch {
+                    entries,
+                    position,
+                    at_end: false,
+                });
+            }
+        }
+        Ok(Batch {
+            entries,
+            position,
+            at_end: true,
+        })
+    }
+
+    /// Visit the newest segments first, then return the matching tail in append order.
+    pub(super) fn read_tail(
+        &self,
+        dir: &Path,
+        filter: &HostLogFilter,
+        limit: usize,
+        stop: &tokio_util::sync::CancellationToken,
+        diagnostics: &crate::error::ProviderDiagnostics,
+    ) -> Result<Vec<HostLogEntry>> {
+        let mut segments = self.retained(dir)?;
+        let query = Query::new(filter, stop, diagnostics);
+        let last = segments.len() - 1;
+        let mut remaining = limit;
+        let mut chunks = Vec::new();
+        for (index, segment) in segments.iter_mut().enumerate().rev() {
+            if remaining == 0 {
+                break;
+            }
+            let mut position = Cursor {
+                file: segment.id.clone(),
+                offset: 0,
+            };
+            let mut tail = std::collections::VecDeque::with_capacity(remaining);
+            self.scan(segment, index == last, &mut position, &query, |entry| {
+                if tail.len() == remaining {
+                    tail.pop_front();
+                }
+                tail.push_back(entry);
+                false
+            })?;
+            remaining -= tail.len();
+            chunks.push(tail);
+        }
+        Ok(chunks.into_iter().rev().flatten().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests;

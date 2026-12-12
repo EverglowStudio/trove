@@ -10,7 +10,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 pub(crate) use reconcile::collection_id;
-pub(crate) use schedule::PullClaim;
+pub(crate) use schedule::{PullClaim, PullFailures};
 pub(crate) use store::BillingUpdate;
 
 use crate::{Error, Result, api::RouteChoice};
@@ -19,6 +19,26 @@ use trove_integration_protocol as p;
 use uuid::Uuid;
 
 const MAX_INVENTORY_ROWS: usize = 4096;
+pub const MAX_RESULT_ROWS: u32 = 64;
+
+impl Action {
+    /// Expose a fixed diagnostic without reflecting private identifiers or input.
+    pub fn validate_page_size(&self) -> std::result::Result<(), &'static str> {
+        match self {
+            Self::List { limit, .. } | Self::Preview { limit, .. }
+                if !(1..=MAX_RESULT_ROWS).contains(limit) =>
+            {
+                Err("inventory list/preview limit must be between 1 and 64")
+            }
+            Self::Refresh { page_size, .. }
+                if !(1..=p::MAX_PAGE_ROWS as u32).contains(page_size) =>
+            {
+                Err("inventory refresh page_size must be between 1 and 128")
+            }
+            _ => Ok(()),
+        }
+    }
+}
 const MAX_BATCHES: u64 = 4096;
 pub(crate) const MAX_COMMAND_BYTES: usize = 512 * 1024;
 

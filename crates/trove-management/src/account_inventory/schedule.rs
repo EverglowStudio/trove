@@ -1,5 +1,11 @@
 use super::{schema::rule, *};
-use crate::{ManagementStore, store::finish};
+use crate::{
+    ManagementStore,
+    store::{
+        finish,
+        retry::{Decision, Fault, QUICK_RETRIES, RATE_LIMITED},
+    },
+};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Set,
 };
@@ -9,7 +15,51 @@ pub(crate) struct PullClaim {
     pub collection: String,
     pub command_id: Uuid,
     pub pull: ScheduledPull,
-    pub credential_revision: u64,
+    credential_revision: u64,
+    pub provider_id: Option<String>,
+    rule_revision: i64,
+    previous_failure: bool,
+}
+
+/// The rule stores its next due time durably. Only the short retry streak
+/// belongs to the scheduler, scoped to the exact rule and credential revision.
+#[derive(Default)]
+pub(crate) struct PullFailures(std::collections::BTreeMap<(Uuid, String), (i64, u64, u32)>);
+
+impl PullFailures {
+    pub(crate) fn record(
+        &mut self,
+        claim: &PullClaim,
+        fault: Option<Fault>,
+        after_ms: i64,
+    ) -> Option<Decision> {
+        let key = (claim.account_id, claim.collection.clone());
+        let prior = self.0.remove(&key);
+        let fault = fault?;
+        let mut count = 0;
+        if fault == Fault::Network {
+            // A Retry-After can accompany a network error. Its durable status
+            // then describes the hold, while the live streak remains intact.
+            count = match prior {
+                Some((rule, cred, count))
+                    if rule == claim.rule_revision && cred == claim.credential_revision =>
+                {
+                    count
+                }
+                None if claim.previous_failure => 1,
+                _ => 0,
+            };
+            self.0.insert(
+                key,
+                (
+                    claim.rule_revision,
+                    claim.credential_revision,
+                    (count + 1).min(QUICK_RETRIES),
+                ),
+            );
+        }
+        Some(fault.plan(claim.pull.interval_secs, count, after_ms))
+    }
 }
 
 pub(super) fn validate(rule: &PublicationRule) -> Result<()> {
@@ -22,6 +72,21 @@ pub(super) fn validate(rule: &PublicationRule) -> Result<()> {
 }
 
 impl ManagementStore {
+    pub(crate) async fn is_scheduled_inventory_pull(
+        &self,
+        id: Uuid,
+        account: Uuid,
+        collection: &str,
+    ) -> Result<bool> {
+        Ok(
+            rule::Entity::find_by_id((account.to_string(), collection.to_owned()))
+                .filter(rule::Column::PullCommand.eq(id.to_string()))
+                .one(&self.connection)
+                .await?
+                .is_some(),
+        )
+    }
+
     pub(crate) async fn claim_inventory_pull(&self, now: i64) -> Result<Option<PullClaim>> {
         let candidate = rule::Entity::find()
             .filter(rule::Column::NextPullAtMs.lte(now))
@@ -61,14 +126,22 @@ impl ManagementStore {
                 update.update(&tx).await?;
                 return Ok(None);
             }
-            let credential_revision = match super::store::account(&tx, account_id).await {
-                Ok((account, _)) => self
-                    .credential_snapshot_in(&tx, &account.id, &account.provider)
-                    .await
-                    .map(|snap| snap.credential_revision)
-                    .unwrap_or(0),
-                Err(_) => 0,
-            };
+            let rule_revision = row.revision;
+            let previous_failure = row
+                .last_pull
+                .as_deref()
+                .and_then(|code| code.parse().ok())
+                .is_some_and(|code| Fault::classify(code, None) == Fault::Network);
+            // Compare wake revisions at claim and completion. A previously
+            // queued wake must not loop if credentials are no longer available.
+            let credential_revision =
+                crate::store::records::read_account_identity_state_in(&tx, &row.account_id)
+                    .await?
+                    .map_or(0, |s| s.wake_credential_revision);
+            let provider_id = super::store::account(&tx, account_id)
+                .await
+                .ok()
+                .map(|(account, _)| account.provider);
             let command_id = if let Some(id) = &row.pull_command {
                 Uuid::parse_str(id).map_err(|_| Error::Schema)?
             } else {
@@ -84,6 +157,9 @@ impl ManagementStore {
                 command_id,
                 pull,
                 credential_revision,
+                provider_id,
+                rule_revision,
+                previous_failure,
             }))
         }
         .await;
@@ -94,49 +170,67 @@ impl ManagementStore {
         &self,
         claim: PullClaim,
         now: i64,
-        code: String,
+        failure: Option<(connectrpc::ErrorCode, Decision)>,
     ) -> Result<()> {
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
             let id = claim.command_id.to_string();
             let account_str = claim.account_id.to_string();
-            let Some(row) = rule::Entity::find_by_id((account_str.clone(), claim.collection))
-                .one(&tx)
-                .await?
-                .filter(|row| row.pull_command.as_deref() == Some(&id))
+            let Some(row) =
+                rule::Entity::find_by_id((account_str.clone(), claim.collection.clone()))
+                    .one(&tx)
+                    .await?
+                    .filter(|row| row.pull_command.as_deref() == Some(&id))
             else {
-                return Ok(false);
+                return Ok(None);
             };
+            if failure.is_some() {
+                super::reconcile::discard_unfinished_pull(&tx, &claim).await?;
+            }
             // If a newer credential revision arrived while this pull was in flight, keep the
             // rule immediately due so the new credential revision gets its own fresh pull.
             let pending_wake_rev =
                 crate::store::records::read_account_identity_state_in(&tx, &account_str)
                     .await?
                     .map_or(0, |s| s.wake_credential_revision);
-            let needs_immediate_repull = pending_wake_rev > claim.credential_revision;
+            let needs_immediate_repull = pending_wake_rev > claim.credential_revision
+                && failure.is_none_or(|(_, decision)| !decision.provider_delay);
             let due = if needs_immediate_repull {
                 now
             } else {
-                let interval = if code == "ok" {
-                    claim.pull.interval_secs
-                } else {
-                    claim.pull.interval_secs.min(60)
-                };
-                now.checked_add(i64::from(interval) * 1000)
-                    .ok_or(Error::Capacity)?
+                now.saturating_add(failure.map_or(
+                    i64::from(claim.pull.interval_secs) * 1000,
+                    |(_, decision)| decision.wait_ms,
+                ))
             };
             let mut update = row.into_active_model();
             update.next_pull_at_ms = Set(Some(due));
             update.pull_command = Set(None);
-            update.last_pull = Set(Some(code));
+            // Keep the provider hold distinguishable from an ordinary interval
+            // when a later credential update wakes this rule, even after restart.
+            let status = match failure {
+                Some((_, decision)) if decision.provider_delay => RATE_LIMITED,
+                Some((code, _)) => code.as_str(),
+                None => "ok",
+            };
+            update.last_pull = Set(Some(status.into()));
             update.update(&tx).await?;
-            Ok(needs_immediate_repull)
+            Ok(Some(needs_immediate_repull))
         }
         .await;
         let repull = finish(tx, result).await?;
-        if repull {
+        if repull == Some(true) {
             self.inventory_wake.notify_one();
+        } else if repull == Some(false)
+            && let Some((code, decision)) = failure
+        {
+            decision.log(
+                &claim.command_id.to_string(),
+                None,
+                claim.provider_id.as_deref(),
+                code,
+            );
         }
         Ok(())
     }

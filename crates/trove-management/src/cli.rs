@@ -808,6 +808,13 @@ where
         }
         Command::AccountInventory { stdin: _ } => {
             let private_json = stdin_bytes(512 * 1024)?;
+            let command: trove_management::account_inventory::Command =
+                serde_json::from_slice(&private_json)
+                    .map_err(|_| Failure::Local("账号清单请求格式无效"))?;
+            command
+                .action
+                .validate_page_size()
+                .map_err(Failure::Local)?;
             let reply = client
                 .account_inventory(PrivateAccountInput {
                     private_json,

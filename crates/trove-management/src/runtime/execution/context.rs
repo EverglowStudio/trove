@@ -259,14 +259,16 @@ pub(super) async fn account_context(
     };
     let mut has_retry_selector = false;
     if !request.context_json.is_empty() {
-        let selectors = store::json_context(&request.context_json)?;
+        let mut selectors = store::json_context(&request.context_json)?;
         if subscription.is_none()
-            && selectors.contains_key(trove_core::library::catalog::SUBSCRIPTION_RUN_CONTEXT_KEY)
+            && (selectors.contains_key(trove_core::library::catalog::SUBSCRIPTION_RUN_CONTEXT_KEY)
+                || selectors.contains_key("retry_scan"))
         {
             return Err(Error::Invalid(
                 "subscription_run is reserved for scheduled subscriptions",
             ));
         }
+        bind_retry_scan(&mut selectors, local_subscription, revision.get().copied());
         has_retry_selector =
             selectors.contains_key("retry_keys") || selectors.contains_key("completed_target_keys");
         for (key, value) in selectors {
@@ -279,6 +281,45 @@ pub(super) async fn account_context(
         return Err(Error::Invalid("anonymous context must omit credentials"));
     }
     Ok((context, has_retry_selector))
+}
+
+// Admission freezes the credential revision with the candidate. Only send the
+// provider the checkpoint, and only for the matching private view actually used.
+fn bind_retry_scan(
+    selectors: &mut serde_json::Map<String, serde_json::Value>,
+    local: bool,
+    actual: Option<u64>,
+) {
+    let Some(scan) = selectors.remove("retry_scan") else {
+        return;
+    };
+    if local
+        && scan.get("credential_revision") == Some(&serde_json::json!(actual))
+        && let Some(checkpoint) = scan.get("checkpoint").and_then(|v| v.as_str())
+        && !checkpoint.is_empty()
+    {
+        selectors.insert("retry_scan".into(), checkpoint.into());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn retry_scan_requires_the_exact_local_credential_at_execution() {
+    let frozen = serde_json::json!({"retry_keys":["hole"],"retry_scan":{"credential_revision":7,"checkpoint":"YWJj"}});
+    for (local, revision, valid) in [
+        (true, Some(7), true),
+        (true, Some(8), false),
+        (true, None, false),
+        (false, Some(7), false),
+    ] {
+        let mut map = frozen.as_object().unwrap().clone();
+        bind_retry_scan(&mut map, local, revision);
+        assert_eq!(
+            map.get("retry_scan").and_then(|v| v.as_str()),
+            valid.then_some("YWJj")
+        );
+        assert_eq!(map["retry_keys"], frozen["retry_keys"]);
+    }
 }
 
 fn current(attempt: &Attempt, stopped: &CancellationToken) -> Result<()> {

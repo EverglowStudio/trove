@@ -75,7 +75,9 @@ impl ProviderDiagnostics {
                         }
                     }
                     None => {
-                        return Some(Cause::owned(rule.label.clone()));
+                        let label =
+                            numeric_detail(rule, rest).unwrap_or_else(|| rule.label.clone());
+                        return Some(Cause::owned(label));
                     }
                     Some(_) => {}
                 }
@@ -88,10 +90,55 @@ impl ProviderDiagnostics {
         let registry = self.0.read().unwrap_or_else(|e| e.into_inner());
         registry.values().flatten().any(|rule| {
             rule.label == label
+                || matches_numeric_detail(rule, label)
                 || rule.http_status.as_deref() == Some("5xx")
                     && known_http_label(label, &rule.label)
         })
     }
+}
+
+// Only the two fixed numeric grammars below may cross the private error boundary.
+// Never include the raw suffix, resource URI or an arbitrary provider message.
+fn counter(input: &str) -> Option<u64> {
+    if input.len() > 20 || !input.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n = input.parse::<u64>().ok()?;
+    (n.to_string() == input).then_some(n)
+}
+
+fn numeric_detail(rule: &ProviderDiagnosticRule, suffix: &str) -> Option<String> {
+    let name = &rule.label;
+    if rule.code != "resource_exhausted" || rule.message_prefix.is_none() {
+        return None;
+    }
+    let label = if name.ends_with(".budget") {
+        let (used, limit) = suffix.strip_prefix("used=")?.split_once(" limit=")?;
+        format!("{name}/used_{}/limit_{}", counter(used)?, counter(limit)?)
+    } else if name.ends_with(".http_429") {
+        let delay = counter(suffix.strip_prefix("retry_after=")?)?.min(86400);
+        format!("{name}/retry_after_{delay}")
+    } else {
+        return None;
+    };
+    label_syntax(&label).then_some(label)
+}
+
+fn matches_numeric_detail(rule: &ProviderDiagnosticRule, label: &str) -> bool {
+    let Some(rest) = label.strip_prefix(&rule.label) else {
+        return false;
+    };
+    let input = if let Some(pair) = rest.strip_prefix("/used_") {
+        let Some((used, limit)) = pair.split_once("/limit_") else {
+            return false;
+        };
+        format!("used={used} limit={limit}")
+    } else if let Some(delay) = rest.strip_prefix("/retry_after_") {
+        format!("retry_after={delay}")
+    } else {
+        return false;
+    };
+    numeric_detail(rule, &input).as_deref() == Some(label)
 }
 
 fn label_syntax(label: &str) -> bool {
@@ -1563,6 +1610,52 @@ mod tests {
         }
         diagnostics.unregister(a);
         diagnostics.unregister(b);
+    }
+
+    #[test]
+    fn only_registered_canonical_limit_details_leave_the_provider_boundary() {
+        let registry = ProviderDiagnostics::default();
+        let rules =
+            [("Budget ", "input.budget"), ("Rate ", "remote.http_429")].map(|(prefix, kind)| {
+                ProviderDiagnosticRule {
+                    code: "resource_exhausted".into(),
+                    message_exact: None,
+                    message_prefix: Some(prefix.into()),
+                    label: format!("plugin.rpc/resource_exhausted/{kind}"),
+                    http_status: None,
+                }
+            });
+        registry.register("test", rules.into());
+        for (message, expected) in [
+            (
+                "Budget used=3000000000 limit=2147483648",
+                "input.budget/used_3000000000/limit_2147483648",
+            ),
+            ("Rate retry_after=75", "remote.http_429/retry_after_75"),
+            (
+                "Rate retry_after=86401",
+                "remote.http_429/retry_after_86400",
+            ),
+            ("Budget used=5 limit=10?secret", "input.budget"),
+            ("Budget used=010 limit=10", "input.budget"),
+            ("Budget used=18446744073709551616 limit=0", "input.budget"),
+            ("Rate retry_after=-1", "remote.http_429"),
+        ] {
+            let cause = registry
+                .match_rule("test", connectrpc::ErrorCode::ResourceExhausted, message)
+                .unwrap()
+                .to_string();
+            assert_eq!(cause, format!("plugin.rpc/resource_exhausted/{expected}"));
+            assert_eq!(
+                validate_diagnostic_label(&cause, Some(&registry)),
+                Some(cause.as_str())
+            );
+        }
+        assert!(
+            !registry.validates_label(
+                "plugin.rpc/resource_exhausted/input.budget/used_2/limit_3/anything"
+            )
+        );
     }
 
     #[tokio::test]

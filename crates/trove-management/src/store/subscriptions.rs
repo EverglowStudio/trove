@@ -1,6 +1,6 @@
 //! Node-local progress and immutable command assignments. Catalog owns configuration.
 use super::{
-    entities::{binding, subscription_run as runs, subscription_runtime as states},
+    entities::{binding, named_uuid, subscription_run as runs, subscription_runtime as states},
     records::{self, PendingFilterRebind, SubscriptionRuntimeExt},
     *,
 };
@@ -67,6 +67,51 @@ pub(crate) fn has_pending_preview(row: &states::Model) -> Result<bool> {
 fn scheduled(row: &states::Model, enabled: bool) -> Result<bool> {
     Ok(row.paused_reason.is_none() && (enabled || has_pending_preview(row)?))
 }
+
+/// Disabling a subscription clears its next check, and backfills can move it
+/// forward. Only a settled run proves when the provider will allow another call.
+/// A manual admission must also respect the current network retry schedule.
+async fn earliest_check(
+    tx: &DatabaseTransaction,
+    id: &str,
+    now: i64,
+    manual_due: Option<i64>,
+) -> Result<i64> {
+    let Some((Some(error), label, Some(finished))) = runs::Entity::find()
+        .select_only()
+        .columns([
+            runs::Column::Error,
+            runs::Column::DiagnosticLabel,
+            runs::Column::FinishedAtMs,
+        ])
+        .filter(runs::Column::SubscriptionItemId.eq(id))
+        .filter(runs::Column::FinishedAtMs.is_not_null())
+        .order_by_desc(runs::Column::CommandId)
+        .limit(1)
+        .into_tuple::<(Option<i32>, Option<String>, Option<i64>)>()
+        .one(tx)
+        .await?
+    else {
+        return Ok(now);
+    };
+    let mut earliest = now;
+    if let Some(wait) = label.as_deref().and_then(retry::provider_wait_ms) {
+        earliest = std::cmp::max(earliest, finished.saturating_add(wait));
+    }
+    if let Some(due) = manual_due
+        && due > earliest
+        && !retry::allows_manual(
+            connectrpc::ErrorCode::from_grpc_code(error as u32).ok_or(Error::Schema)?,
+            label.as_deref(),
+            finished,
+            now,
+        )
+    {
+        earliest = due;
+    }
+    Ok(earliest)
+}
+
 pub(crate) fn runtime_wire(state: &states::Model) -> Result<SubscriptionRuntimeState> {
     let mut retry_keys = retry_queue(state)?;
     retry_keys.sort_unstable();
@@ -205,7 +250,11 @@ impl ManagementStore {
                     return Ok(row);
                 }
                 let mut model = row.into_active_model();
-                model.next_check_at_ms = Set(scheduled.then_some(now));
+                model.next_check_at_ms = Set(if scheduled {
+                    Some(earliest_check(&tx, &item.item_id, now, None).await?)
+                } else {
+                    None
+                });
                 return Ok(model.update(&tx).await?);
             }
             Ok(states::ActiveModel {
@@ -617,13 +666,192 @@ impl ManagementStore {
                 && !credential_paused
                 && (is_preview || model.next_check_at_ms.as_ref().is_some())
             {
-                model.next_check_at_ms = Set(Some(now));
+                model.next_check_at_ms =
+                    Set(Some(earliest_check(&tx, &key.item_id, now, None).await?));
             }
             model.update(&tx).await?;
             Ok(())
         }
         .await;
         finish(tx, result).await
+    }
+
+    /// Read only current public configuration for due subscriptions, in one
+    /// selected-property batch per workspace. Admitted runs use frozen selectors.
+    async fn load_due_configs(
+        &self,
+        workspace: &str,
+        indices: &[usize],
+        rows: &mut [SubscriptionRunDigest],
+    ) -> Result<()> {
+        use trove_core::library::{
+            ItemPredicate, ItemQuery, ItemQueryPageRequest, ItemQueryScope,
+            catalog::{SUBSCRIPTION_CONFIG_PROPERTY, SubscriptionConfig},
+        };
+
+        let library = self.library(workspace)?;
+        let ids: Vec<_> = indices
+            .iter()
+            .map(|&i| rows[i].subscription_id.clone())
+            .collect();
+        let page = library
+            .query_page(ItemQueryPageRequest {
+                query: ItemQuery {
+                    scope: ItemQueryScope::All,
+                    predicate: ItemPredicate::Ids { ids },
+                    order: Vec::new(),
+                },
+                paths: vec![vec![SUBSCRIPTION_CONFIG_PROPERTY.into()]],
+                after: String::new(),
+                limit: indices.len() as u32,
+            })
+            .await
+            .map_err(|e| Error::Catalog(std::sync::Arc::new(e)))?;
+        let configs: BTreeMap<_, _> = page
+            .page
+            .entries
+            .into_iter()
+            .zip(page.properties)
+            .filter_map(|(entry, props)| {
+                let config: SubscriptionConfig =
+                    serde_json::from_value(props.values.into_iter().next()?.value?).ok()?;
+                config.validate().ok()?;
+                Some((entry.item.id, config))
+            })
+            .collect();
+        for &idx in indices {
+            let sub = &mut rows[idx];
+            if let Some(config) = configs.get(&sub.subscription_id) {
+                sub.account_id.clone_from(&config.account_ref);
+                sub.execution_node_id = Some(config.execution_node_id.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Bound the scheduler candidates before consulting the indexed latest history
+    /// row. Avoid loading retry queues, checkpoints, or unrelated catalog items.
+    pub(crate) async fn active_subscriptions(
+        &self,
+        workspace: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<SubscriptionRunDigest>, bool)> {
+        use sea_orm::sea_query::{Cond, Func, JoinType, Order, Query};
+        let mut candidates = Query::select();
+        candidates
+            .columns([
+                "subscription_item_id",
+                "workspace_id",
+                "provider_id",
+                "next_check_at_ms",
+                "paused_reason",
+                "active_command_id",
+                "backfill_windows",
+            ])
+            .from(states::Entity)
+            .cond_where(
+                Cond::any()
+                    .add(states::Column::ActiveCommandId.is_not_null())
+                    .add(states::Column::NextCheckAtMs.lte(self.now_ms()))
+                    .add(states::Column::PausedReason.is_not_null()),
+            )
+            .order_by_expr(states::Column::PausedReason.is_not_null(), Order::Asc)
+            .order_by_expr(states::Column::ActiveCommandId.is_not_null(), Order::Desc)
+            .order_by(states::Column::ActiveCommandId, Order::Asc)
+            .order_by(states::Column::NextCheckAtMs, Order::Asc)
+            .order_by(states::Column::SubscriptionItemId, Order::Asc)
+            .limit(u64::from(limit) + 1);
+        if let Some(workspace) = workspace {
+            candidates.and_where(states::Column::WorkspaceId.eq(workspace));
+        }
+        let last = Query::select()
+            .column(("h", "command_id"))
+            .from_as(runs::Entity, "h")
+            .and_where(
+                Expr::col(("h", "subscription_item_id")).equals(("s", "subscription_item_id")),
+            )
+            .order_by(("h", "command_id"), Order::Desc)
+            .limit(1)
+            .to_owned();
+        let query = Query::select()
+            .column(("s", sea_orm::sea_query::Asterisk))
+            .columns(
+                [
+                    "execution_node_id",
+                    "started_at_ms",
+                    "error",
+                    "diagnostic_label",
+                    "state",
+                    "start_selectors",
+                ]
+                .map(|name| ("r", name)),
+            )
+            .from_subquery(candidates, "s")
+            .join_as(
+                JoinType::LeftJoin,
+                runs::Entity,
+                "r",
+                Expr::col(("r", "command_id")).eq(Func::coalesce([
+                    Expr::col(("s", "active_command_id")),
+                    Expr::SubQuery(None, Box::new(last.into())),
+                ])),
+            )
+            .order_by_expr(Expr::col(("s", "paused_reason")).is_not_null(), Order::Asc)
+            .order_by_expr(
+                Expr::col(("s", "active_command_id")).is_not_null(),
+                Order::Desc,
+            )
+            .order_by(("s", "active_command_id"), Order::Asc)
+            .order_by(("s", "next_check_at_ms"), Order::Asc)
+            .order_by(("s", "subscription_item_id"), Order::Asc)
+            .to_owned();
+        let rows = self.connection.query_all(&query).await?;
+        let more = rows.len() > limit as usize;
+        let mut output = Vec::new();
+        let mut due_by_workspace = BTreeMap::<String, Vec<usize>>::new();
+        for row in rows.into_iter().take(limit as usize) {
+            let windows: Vec<SubscriptionBackfillWindow> =
+                unpack(&row.try_get::<Vec<u8>>("", "backfill_windows")?)?;
+            let paused: Option<String> = row.try_get("", "paused_reason")?;
+            let command: Option<String> = row.try_get("", "active_command_id")?;
+            let mut digest = SubscriptionRunDigest {
+                subscription_id: row.try_get("", "subscription_item_id")?,
+                provider_id: row.try_get("", "provider_id")?,
+                last_run_at_ms: row.try_get("", "started_at_ms")?,
+                next_run_at_ms: row.try_get("", "next_check_at_ms")?,
+                last_error: row
+                    .try_get::<Option<i32>>("", "error")?
+                    .map(task_code)
+                    .transpose()?
+                    .map(Into::into),
+                last_diagnostic_label: row.try_get("", "diagnostic_label")?,
+                paused_for_credentials: paused.as_deref() == Some("credentials"),
+                backfill_pending: windows
+                    .iter()
+                    .filter(|w| !w.completed && !w.archived)
+                    .count() as u64,
+                backfill_completed: windows.iter().filter(|w| w.completed).count() as u64,
+                due: command.is_none() && paused.is_none(),
+                active_command_id: command,
+                ..Default::default()
+            };
+            if digest.due {
+                due_by_workspace
+                    .entry(row.try_get("", "workspace_id")?)
+                    .or_default()
+                    .push(output.len());
+            } else if let Some(bytes) = row.try_get::<Option<Vec<u8>>>("", "start_selectors")? {
+                digest.account_id = unpack::<Start>(&bytes)?.account_id;
+                digest.execution_node_id = row.try_get("", "execution_node_id")?;
+                digest.run_state = row.try_get("", "state")?;
+            }
+            output.push(digest);
+        }
+        for (workspace, indices) in due_by_workspace {
+            self.load_due_configs(&workspace, &indices, &mut output)
+                .await?;
+        }
+        Ok((output, more))
     }
 
     pub async fn subscription_digests(
@@ -807,6 +1035,15 @@ pub(crate) fn encode_retry_context(
     mut context: serde_json::Map<String, serde_json::Value>,
     limit: usize,
 ) -> Result<Vec<u8>> {
+    // A lease and credential material are added after admission. If they crowd
+    // out the scan proof, rediscover the original window with normal selectors.
+    if context.contains_key("retry_scan") {
+        let encoded = serde_json::to_vec(&context).map_err(|_| Error::Schema)?;
+        if encoded.len() <= limit {
+            return Ok(encoded);
+        }
+        context.remove("retry_scan");
+    }
     let keys = take_string_list(&mut context, "retry_keys")?;
     let completed = take_string_list(&mut context, "completed_target_keys")?;
     context_with_optional_lists(context, &keys, &completed, limit)
@@ -853,7 +1090,7 @@ fn offered_head_only(run: &runs::Model) -> Result<bool> {
         .unwrap_or(false))
 }
 
-fn offered_filters(run: &runs::Model) -> Result<SubscriptionFilters> {
+pub(crate) fn offered_filters(run: &runs::Model) -> Result<SubscriptionFilters> {
     let bytes = selectors(run)?.context_json;
     if bytes.is_empty() {
         return Ok(SubscriptionFilters::default());
@@ -977,8 +1214,105 @@ async fn settle_run_details(tx: &DatabaseTransaction, command: &str) -> Result<(
     Ok(())
 }
 
+pub(crate) struct RetryScan {
+    pub credential_revision: Option<u64>,
+    pub command: String,
+    pub checkpoint: Vec<u8>,
+    pub retry: Vec<String>,
+    pub completed: BTreeMap<String, String>,
+    pub skip: Vec<u8>,
+}
+
+pub(crate) enum Admission {
+    Scheduled,
+    Ordinary,
+    Manual,
+}
+
+// A command identifies the server-issued, time-ordered run UUID. Its immutable
+// request also has a reservation so a different revision cannot replay that command.
+fn manual_keys(request: &RunSubscriptionNowRequest) -> Result<[[u8; 32]; 2]> {
+    Ok([
+        *blake3::hash(&encode(&("trove.run-now", &request.command_id))?).as_bytes(),
+        *blake3::hash(&encode(&("trove.run-now.intent", request))?).as_bytes(),
+    ])
+}
+
 /// Freeze an occurrence, its source of authority, selectors and platform quota together.
 impl ManagementStore {
+    pub(crate) async fn manual_run_receipt(
+        &self,
+        request: &RunSubscriptionNowRequest,
+    ) -> Result<Option<String>> {
+        let [command, intent] = manual_keys(request)?;
+        match self.lookup_named_uuid(command).await {
+            Err(Error::NotFound) => Ok(None),
+            Err(error) => Err(error),
+            Ok(id) => match self.lookup_named_uuid(intent).await {
+                Ok(_) => Ok(Some(id)),
+                Err(Error::NotFound) => Err(Error::Conflict),
+                Err(error) => Err(error),
+            },
+        }
+    }
+
+    pub(crate) async fn admit_manual_run(
+        &self,
+        request: &RunSubscriptionNowRequest,
+        item: &SubscriptionItem,
+        artifact: &str,
+        view: Option<&trove_core::library::views::ProviderViewSpec>,
+        target_caps: Option<&SubscriptionTargetCapabilities>,
+        scan: Option<&RetryScan>,
+    ) -> Result<String> {
+        let key = &*request.key;
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let now = self.now_ms();
+            let state = state_in(&tx, key).await?;
+            if item.revision != request.expected_revision
+                || state.provider_id != item.subscription.source_provider
+                || state.active_command_id.is_some()
+                || state.paused_reason.is_some()
+            {
+                return Err(Error::Conflict);
+            }
+            if !item.subscription.config.enabled {
+                return Err(Error::Disabled);
+            }
+            let run = self
+                .admit_subscription_in(
+                    &tx,
+                    key,
+                    &key.workspace_id,
+                    item,
+                    artifact,
+                    view,
+                    target_caps,
+                    now,
+                    Admission::Manual,
+                    scan,
+                )
+                .await?
+                .ok_or(Error::Conflict)?;
+            let [command, intent] = manual_keys(request)?;
+            let id = ::uuid::Uuid::parse_str(&run.command_id).map_err(|_| Error::Schema)?;
+            named_uuid::Entity::insert_many([(command, id), (intent, ::uuid::Uuid::now_v7())].map(
+                |(key, id)| named_uuid::ActiveModel {
+                    key: Set(key.to_vec()),
+                    id: Set(id.as_bytes().to_vec()),
+                },
+            ))
+            .exec_without_returning(&tx)
+            .await?;
+            Ok(run.command_id)
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn admit_subscription(
         &self,
         workspace: &str,
@@ -1000,6 +1334,7 @@ impl ManagementStore {
         .await
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn admit_subscription_with_options(
         &self,
@@ -1010,6 +1345,31 @@ impl ManagementStore {
         target_caps: Option<&SubscriptionTargetCapabilities>,
         now: i64,
         ordinary_only: bool,
+    ) -> Result<Option<runs::Model>> {
+        self.admit_with_scan(
+            workspace,
+            item,
+            artifact,
+            view,
+            target_caps,
+            now,
+            ordinary_only,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn admit_with_scan(
+        &self,
+        workspace: &str,
+        item: &SubscriptionItem,
+        artifact: &str,
+        view: Option<&trove_core::library::views::ProviderViewSpec>,
+        target_caps: Option<&SubscriptionTargetCapabilities>,
+        now: i64,
+        ordinary_only: bool,
+        scan: Option<&RetryScan>,
     ) -> Result<Option<runs::Model>> {
         let key = SubscriptionKey {
             workspace_id: workspace.into(),
@@ -1028,7 +1388,12 @@ impl ManagementStore {
                 view,
                 target_caps,
                 now,
-                ordinary_only,
+                if ordinary_only {
+                    Admission::Ordinary
+                } else {
+                    Admission::Scheduled
+                },
+                scan,
             )
             .await
         }
@@ -1047,8 +1412,10 @@ impl ManagementStore {
         view: Option<&trove_core::library::views::ProviderViewSpec>,
         target_caps: Option<&SubscriptionTargetCapabilities>,
         now: i64,
-        ordinary_only: bool,
+        admission: Admission,
+        scan: Option<&RetryScan>,
     ) -> Result<Option<runs::Model>> {
+        let ordinary_only = !matches!(admission, Admission::Scheduled);
         let state = state_in(tx, key).await?;
         if let Some(command) = &state.active_command_id {
             if ordinary_only {
@@ -1070,6 +1437,21 @@ impl ManagementStore {
         } else if !scheduled(&state, config.enabled)?
             || state.next_check_at_ms.is_none_or(|due| due > now)
         {
+            return Ok(None);
+        }
+        let manual_due = if matches!(admission, Admission::Manual) {
+            state.next_check_at_ms
+        } else {
+            None
+        };
+        let earliest = earliest_check(tx, &key.item_id, now, manual_due).await?;
+        if earliest > now {
+            // Avoid rechecking a prematurely woken schedule on every tick.
+            if matches!(admission, Admission::Scheduled) {
+                let mut update = state.into_active_model();
+                update.next_check_at_ms = Set(Some(earliest));
+                update.update(tx).await?;
+            }
             return Ok(None);
         }
         // Resolve network routes at admission on the node owning the route
@@ -1218,7 +1600,7 @@ impl ManagementStore {
                         }
                     }
                     if ext_ref.head_only {
-                        if ordinary_only {
+                        if matches!(admission, Admission::Ordinary) {
                             return Err(Error::Invalid(
                                 "head_only initial window cannot prove auto-cancel completion",
                             ));
@@ -1290,13 +1672,58 @@ impl ManagementStore {
         } else {
             Vec::new()
         };
-        let context = run_context(
+        let mut context = run_context(
             &effective_filters,
             &state,
             &retry,
             &completed_targets,
             (!run_ctx.is_empty()).then_some(&run_ctx),
         )?;
+        let mut verified_siblings = 0u32;
+        if let (Some(scan), Some(ext)) = (scan, &ext)
+            && !matches!(admission, Admission::Ordinary)
+            && !ext_dirty
+            && !run_ctx.head_only
+            && window.is_none()
+            && state.checkpoint_bytes.is_empty()
+            && ext
+                .last_run_proof
+                .as_ref()
+                .is_some_and(|p| p.command_id == scan.command)
+            && scan.skip == state.skip_keys
+            && scan.retry == retry
+            && scan.completed == ext.completed_targets
+            && target_caps.is_some_and(|caps| caps.retry_scan)
+        {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let mut params: serde_json::Map<_, _> =
+                serde_json::from_slice(&context).map_err(|_| Error::Schema)?;
+            // Never authorize a repair with a truncated set of holes or completion proofs.
+            if params
+                .get("retry_keys")
+                .and_then(|v| v.as_array())
+                .map(Vec::len)
+                == Some(retry.len())
+                && params
+                    .get("completed_target_keys")
+                    .and_then(|v| v.as_array())
+                    .map(Vec::len)
+                    == Some(completed_targets.len())
+            {
+                params.insert(
+                    "retry_scan".into(),
+                    serde_json::json!({
+                        "checkpoint": STANDARD.encode(&scan.checkpoint),
+                        "credential_revision": scan.credential_revision,
+                    }),
+                );
+                let bytes = serde_json::to_vec(&params).map_err(|_| Error::Schema)?;
+                if bytes.len() <= MAX_CONTEXT_BYTES {
+                    context = bytes;
+                    verified_siblings = completed_targets.len() as u32;
+                }
+            }
+        }
         let start = Start {
             command_id: command.clone(),
             account_id: config.account_ref.clone(),
@@ -1358,13 +1785,18 @@ impl ManagementStore {
         .insert(tx)
         .await?;
         let mut runtime = state.into_active_model();
-        if !dry && retry.len() > 1 {
+        if !dry && !matches!(admission, Admission::Manual) && retry.len() > 1 {
             // An executor's account and route may leave none of the offered retries visible.
             retry.rotate_left(1);
             runtime.retry_keys = Set(pack_queue(&retry)?);
         }
         runtime.active_command_id = Set(Some(command));
         runtime.update(tx).await?;
+        if verified_siblings > 0 {
+            tracing::info!(target: "trove::management", event="subscription.admit", job_id=%row.command_id,
+                subscription_id=%item.item_id, provider_id=%draft.source_provider, verified_siblings,
+                "verified retry discovery boundary selected");
+        }
         Ok(Some(row))
     }
 
@@ -1679,7 +2111,7 @@ impl ManagementStore {
                 .await?
                 .ok_or(Error::NotFound)?;
             if current.finished_at_ms.is_some() {
-                return Ok(());
+                return Ok(None);
             }
             if state.active_command_id.as_deref() != Some(&run.command_id)
                 || state.checkpoint_bytes != current.committed_checkpoint
@@ -1711,11 +2143,58 @@ impl ManagementStore {
             let pause =
                 item.is_some() && outcome.error == Some(connectrpc::ErrorCode::Unauthenticated);
             let retry_job = pause && run.dry_request.is_none();
+            let decision = if let (Some(item), Some(code), "failed") =
+                (item, outcome.error, outcome.state)
+                && !pause
+                && (item.subscription.config.enabled || next_window(&queue, false).is_some())
+            {
+                let label = current
+                    .diagnostic_label
+                    .as_deref()
+                    .or(outcome.diagnostic_label.as_deref());
+                let fault = retry::Fault::classify(code, label);
+                let previous = if fault == retry::Fault::Network {
+                    // Only consecutive failures count. The current row is still open.
+                    runs::Entity::find()
+                        .select_only()
+                        .columns([runs::Column::Error, runs::Column::DiagnosticLabel])
+                        .filter(runs::Column::SubscriptionItemId.eq(&run.subscription_item_id))
+                        .filter(runs::Column::FinishedAtMs.is_not_null())
+                        .order_by_desc(runs::Column::CommandId)
+                        .limit(u64::from(retry::QUICK_RETRIES))
+                        .into_tuple::<(Option<i32>, Option<String>)>()
+                        .all(&tx)
+                        .await?
+                        .into_iter()
+                        .take_while(|(code, label)| {
+                            code.and_then(|c| connectrpc::ErrorCode::from_grpc_code(c as u32))
+                                .is_some_and(|c| {
+                                    retry::Fault::classify(c, label.as_deref())
+                                        == retry::Fault::Network
+                                })
+                        })
+                        .count() as u32
+                } else {
+                    0
+                };
+                Some((
+                    fault.plan(
+                        item.subscription.config.interval_secs,
+                        previous,
+                        outcome.retry_after_ms,
+                    ),
+                    code,
+                ))
+            } else {
+                None
+            };
             let next = item.and_then(|item| {
                 let config = &item.subscription.config;
                 let pending = next_window(&queue, config.enabled).is_some();
                 if pause || (!config.enabled && !pending) {
                     None
+                } else if let Some((decision, _)) = decision {
+                    Some(now.saturating_add(decision.wait_ms))
                 } else if (completed || outcome.state == "previewed") && pending {
                     Some(now)
                 } else {
@@ -1884,26 +2363,35 @@ impl ManagementStore {
             history.skipped = Set(i64::try_from(outcome.skipped).map_err(|_| Error::Capacity)?);
             history.published = Set(i64::try_from(outcome.published).map_err(|_| Error::Capacity)?);
             history.failed = Set(i64::try_from(failed).map_err(|_| Error::Capacity)?);
-            history.diagnostic_label = Set(outcome.error.map(|code| {
-                previous_label
-                    .or(outcome.diagnostic_label)
-                    .unwrap_or_else(|| format!("connect/{}", code.as_str()))
-            }));
+            history.diagnostic_label = Set(outcome
+                .error
+                .map(|code| {
+                    let label = previous_label
+                        .or(outcome.diagnostic_label)
+                        .unwrap_or_else(|| format!("connect/{}", code.as_str()));
+                    retry::history_label(code, label, outcome.retry_after_ms)
+                })
+                .transpose()?);
             history.error = Set(outcome.error.map(|e| e.grpc_code() as i32));
             history.committed_checkpoint = Set(checkpoint);
             history.update(&tx).await?;
             if run.dry_request.is_none() && !retry_job {
                 settle_run_details(&tx, &run.command_id).await?;
             }
-            Ok(())
+            Ok(decision)
         }
         .await;
-        let finished = finish(tx, result).await;
-        if finished.is_ok() {
-            self.inventory_wake.notify_waiters();
-            self.inventory_wake.notify_one();
+        if let Some((decision, code)) = finish(tx, result).await? {
+            decision.log(
+                &run.command_id,
+                Some(&run.subscription_item_id),
+                item.map(|i| i.subscription.source_provider.as_str()),
+                code,
+            );
         }
-        finished
+        self.inventory_wake.notify_waiters();
+        self.inventory_wake.notify_one();
+        Ok(())
     }
 }
 
@@ -1914,6 +2402,7 @@ pub(crate) struct RunOutcome {
     pub published: u64,
     pub files: FileSettlement,
     pub error: Option<connectrpc::ErrorCode>,
+    pub retry_after_ms: i64,
     pub diagnostic_label: Option<String>,
     pub paused_credential_revision: Option<i64>,
 }
@@ -1939,6 +2428,26 @@ pub(crate) fn preview_request(run: &runs::Model) -> Result<Option<SubmitJob>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn retry_scan_requires_the_complete_context_after_account_and_route_binding() {
+        let mut plan = json!({"retry_keys":["hole"],"completed_target_keys":["done"],"route":{},"credentials":{}});
+        let without = serde_json::to_vec(&plan).unwrap();
+        plan["retry_scan"] = json!("cmVwYWly");
+        let ctx = plan.as_object().unwrap().clone();
+        let encoded = encode_retry_context(ctx.clone(), without.len()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&encoded).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&without).unwrap()
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &encode_retry_context(ctx, MAX_CONTEXT_BYTES).unwrap()
+            )
+            .unwrap(),
+            plan
+        );
+    }
 
     #[test]
     fn retry_selectors_fit_the_exact_merged_context() {
