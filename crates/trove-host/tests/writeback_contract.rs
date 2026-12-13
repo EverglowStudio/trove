@@ -201,8 +201,14 @@ async fn exact_offline_versions_cross_real_pair_tls_cas_before_each_ack_and_surv
     wrong.source_epoch = id();
     assert!(fixture::ready(&rpc, &wrong).await.is_err());
     let mut wrong = request.clone();
-    wrong.required_applied[0].counter += 1;
-    assert!(fixture::ready(&rpc, &wrong).await.is_err());
+    // Metadata sync can already cover the next counter after the page was
+    // sampled. Use a valid frontier beyond every edit in this fixture.
+    wrong.required_applied[0].counter = i32::MAX as u32;
+    wrong.validate().unwrap();
+    assert!(matches!(
+        fixture::ready(&rpc, &wrong).await,
+        Err(host_support::Error::Connect(e)) if e.code == ErrorCode::FailedPrecondition
+    ));
     fixture.pending(&mac, 0).await;
 
     // A real missing historical source object yields no evidence. This is an
