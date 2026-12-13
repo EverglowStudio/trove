@@ -420,6 +420,79 @@ async fn concurrent_ensure_creates_one_item_and_pages_include_only_subscriptions
 }
 
 #[tokio::test]
+async fn subscription_page_matches_summary_cursors_and_current_subscription_details() {
+    let (_dir, _url, owner, library) = database().await;
+    let catalog = library.catalog();
+    let author = catalog
+        .ensure_subscription(
+            "author".into(),
+            draft(SubscriptionKind::PublicIdentity, "creator/42"),
+        )
+        .await
+        .unwrap();
+    record(
+        &library,
+        PUBLIC_IDENTITY_TYPE,
+        draft(SubscriptionKind::PublicIdentity, "unsubscribed").external_id,
+    )
+    .await;
+    let mut collection = draft(SubscriptionKind::Collection, "by-tag");
+    collection.title = "Tag collection".into();
+    collection.source_provider = "fixture-list".into();
+    let collection = catalog
+        .ensure_subscription("collection".into(), collection)
+        .await
+        .unwrap();
+    let other = catalog
+        .ensure_subscription(
+            "other".into(),
+            draft(SubscriptionKind::Collection, "recent"),
+        )
+        .await
+        .unwrap();
+
+    let mut config = author.subscription.config.clone();
+    config.enabled = true;
+    config.interval_secs = 420;
+    config.filters.media_kinds = vec![MediaKind::Video];
+    config.route_policy = SubscriptionRoute::Pool("public:pool".into());
+    let updated = catalog
+        .update_subscription(
+            "enable".into(),
+            author.item_id,
+            author.revision,
+            config,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_ne!(updated.revision, author.revision);
+
+    let mut after = String::new();
+    let mut seen = BTreeSet::new();
+    for (count, has_more) in [(2, true), (1, false)] {
+        let summaries = catalog.subscriptions(after.clone(), 2).await.unwrap();
+        let page = catalog.subscription_page(after, 2).await.unwrap();
+        assert_eq!(page.through, summaries.through);
+        assert_eq!(page.has_more, summaries.has_more);
+        assert_eq!(page.has_more, has_more);
+        assert_eq!(page.entries.len(), count);
+        assert_eq!(page.entries.len(), summaries.entries.len());
+        for (detail, summary) in page.entries.into_iter().zip(summaries.entries) {
+            assert_eq!(detail, catalog.subscription(summary.item.id).await.unwrap());
+            assert!(seen.insert(detail.item_id));
+        }
+        after = page.through;
+    }
+    assert_eq!(
+        seen,
+        [updated.item_id, collection.item_id, other.item_id].into()
+    );
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn public_configuration_rejects_unknown_fields_and_invalid_values_before_writing() {
     let (_dir, _url, owner, library) = database().await;
     let catalog = library.catalog();
@@ -576,6 +649,10 @@ async fn public_configuration_rejects_unknown_fields_and_invalid_values_before_w
             .code,
         ErrorCode::FailedPrecondition
     );
+    assert!(matches!(
+        catalog.subscription_page(String::new(), 1).await,
+        Err(error) if error.code == ErrorCode::FailedPrecondition
+    ));
     library
         .apply(
             "delete".into(),

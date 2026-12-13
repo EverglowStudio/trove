@@ -665,6 +665,11 @@ runs, so a matching version can be skipped while a new version can proceed.
 Backfills settle their own windows. Previews preserve the head and file store.
 After settlement, compaction retains the receipt and releases a quota slot.
 
+Subscription listings load each catalog page with at most 16 detail reads
+in flight. They validate the entire stored property map in cursor order
+before observing runtime state. A page remains a live read and the storage
+actor still serializes its work. A background scan can delay a read window.
+
 `subscription summary` reports the active command when present, otherwise
 the newest command. Before the first run all three command counts are `null`.
 

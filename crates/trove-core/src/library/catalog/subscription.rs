@@ -11,6 +11,7 @@ pub use config::{
 use super::{facts::SOURCE_PROVIDER, projection::PUBLICATION_PROVIDER, *};
 use commands::SubscriptionWrite;
 use config::{check_size, component, identifier, new_title};
+use futures::{StreamExt, TryStreamExt, stream};
 use serde_json::{Map, Value};
 use weft_core::items::{ItemPropertyMutation, ItemPropertyPathSegment, ItemPropertyValue};
 
@@ -110,6 +111,14 @@ pub struct SubscriptionItem {
     #[serde(default)]
     pub revision: u64,
     pub subscription: SubscriptionDraft,
+}
+
+/// A bounded list of validated subscriptions in catalog cursor order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubscriptionPage {
+    pub entries: Vec<SubscriptionItem>,
+    pub through: String,
+    pub has_more: bool,
 }
 
 fn has_type(item: &Item, name: &str) -> bool {
@@ -601,6 +610,27 @@ impl Catalog<'_> {
         current.revision = next_revision;
         current.subscription.config = config.clone();
         Ok(SubscriptionWrite::existing(current, false, changes))
+    }
+
+    /// Read full items in a bounded window. A serial loop can wait behind a
+    /// long graph scan once per item. Selected properties alone would lose
+    /// the size check on the whole map after a concurrent metadata merge.
+    pub async fn subscription_page(
+        &self,
+        after: String,
+        limit: u32,
+    ) -> Result<SubscriptionPage, ConnectError> {
+        let page = self.subscriptions(after, limit).await?;
+        let entries = stream::iter(page.entries)
+            .map(|entry| self.subscription(entry.item.id))
+            .buffered(16)
+            .try_collect()
+            .await?;
+        Ok(SubscriptionPage {
+            entries,
+            through: page.through,
+            has_more: page.has_more,
+        })
     }
 
     pub async fn subscriptions(&self, after: String, limit: u32) -> Result<ItemList, ConnectError> {

@@ -623,16 +623,11 @@ impl Management {
         let _gate = self.store.subscription_gate.lock().await;
         let page = library
             .catalog()
-            .subscriptions(r.after, limit)
+            .subscription_page(r.after, limit)
             .await
             .map_err(catalog_error)?;
         let mut entries = Vec::with_capacity(page.entries.len());
-        for summary in page.entries {
-            let item = library
-                .catalog()
-                .subscription(summary.item.id)
-                .await
-                .map_err(catalog_error)?;
+        for item in page.entries {
             entries.push(self.subscription_entry(&r.workspace_id, item).await?);
         }
         if r.include_summary && !entries.is_empty() {
