@@ -46,7 +46,7 @@ struct Entry {
 struct Index {
     entries: Vec<Entry>,
     // Never allow a new executable to impersonate an earlier durable binding.
-    retired: BTreeSet<Key>,
+    retired: Vec<Entry>,
 }
 
 pub(super) struct Catalog {
@@ -81,7 +81,9 @@ impl Index {
         if defaults.len() > 64
             || self.entries.iter().any(|e| {
                 !seen.insert(&e.key)
-                    || self.retired.contains(&e.key)
+                    || self.retired.iter().any(|old| {
+                        old.key == e.key || !old.release.is_empty() && old.release == e.release
+                    })
                     || !e.release.is_empty() && !releases.insert(&e.release)
                     || defaults
                         .get(&e.key.0)
@@ -222,7 +224,12 @@ impl Management {
                 }
                 inputs.push((entry.clone(), input));
             }
-            if initial.keys().any(|key| !index.retired.contains(key)) {
+            if initial.keys().any(|key| {
+                !index
+                    .retired
+                    .iter()
+                    .any(|entry| &entry.key == key && entry.release.is_empty())
+            }) {
                 return Err(invalid());
             }
             Ok((Catalog { path, index }, inputs))
@@ -308,10 +315,22 @@ impl Management {
             let mut next = catalog.index.clone();
             let mut candidate = None;
             let retire = matches!(change, Change::Retire);
+            // A caller may lose the response after the atomic commit but before
+            // deleting the sealed directory. Only return its exact original release.
+            if retire && let Some(old) = next.retired.iter().find(|old| old.key == k) {
+                let usage = owner.plugin_usage().await?;
+                let table = owner.plugins.lock().await;
+                let mut status = report(&catalog.index, &table, &usage)?;
+                status.retired = old.release.clone();
+                return Ok(status);
+            }
             let entry = match change {
                 Change::Activate(release, input) => {
                     if release.is_empty()
-                        || next.retired.contains(&k)
+                        || next
+                            .retired
+                            .iter()
+                            .any(|old| old.key == k || old.release == release)
                         || next
                             .entries
                             .iter()
@@ -343,7 +362,7 @@ impl Management {
                 }
             };
             if retire {
-                next.retired.insert(k.clone());
+                next.retired.push(entry.clone());
             } else {
                 for item in &mut next.entries {
                     if item.key.0 == k.0 {
@@ -412,12 +431,14 @@ impl Management {
             validate_view(&table, selected)?;
             if let Some(old) = table.current.get(&k.0)
                 && candidate.is_some()
-                && !old
-                    .handle
-                    .manifest()
-                    .capabilities
-                    .iter()
-                    .all(|cap| selected.handle.manifest().capabilities.contains(cap))
+                && ((old.handle.manifest().incremental_discovery
+                    && !selected.handle.manifest().incremental_discovery)
+                    || !old
+                        .handle
+                        .manifest()
+                        .capabilities
+                        .iter()
+                        .all(|cap| selected.handle.manifest().capabilities.contains(cap)))
             {
                 return Err(Error::Invalid(
                     "candidate lacks an active plugin capability",
