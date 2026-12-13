@@ -369,7 +369,8 @@ async fn provider_crash_ends_the_gateway_without_replaying_the_read() {
         let plugin = owner.register(rig.executor()).await.unwrap();
         let mut lifetime = rig.event(b'P').await;
         let mut file = plugin.read(&attempt(), read("crash"), WAIT).unwrap();
-        assert!(file.message().await.is_err());
+        let lost = file.message().await.unwrap_err();
+        assert!(lost.is_disconnected(), "{lost:?}");
         let _ = file.cancel_and_wait().await;
         // The resumable ingest owner confirms a process exit within this window.
         assert!(matches!(

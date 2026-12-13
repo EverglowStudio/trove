@@ -137,12 +137,13 @@ async fn session(
         result = host.register(registration) =>
             result.map_err(|_| io::Error::other("executor provider handshake failed"))?,
     };
+    let stop = CancellationToken::new();
     let gateway = Gateway {
+        disconnected: stop.clone(),
         provider: provider.clone(),
         calls: Mutex::default(),
     };
     let server = Server::new(gateway).map_err(io::Error::other)?;
-    let stop = CancellationToken::new();
     let service = server.serve(listener, stop.clone());
     tokio::pin!(service);
     let result = tokio::select! {
@@ -155,10 +156,10 @@ async fn session(
         _ = signals.wait() => Ok(()),
         result = &mut transport => result,
     };
-    stop.cancel();
     // On provider exit there is no peer left to drain. Close both halves
     // immediately so neither SDK grace nor a stalled reader delays reaping.
     drop(transport);
+    stop.cancel();
     service.await?;
     result
 }
@@ -177,6 +178,7 @@ async fn relay_connection(mut owner: UnixStream, mut local: UnixStream) -> io::R
 type Drain = BoxFuture<'static, Result<(), ConnectError>>;
 
 struct Gateway {
+    disconnected: CancellationToken,
     provider: PluginHandle,
     // Exactly one SDK Server owns this map. Its lease IDs are unique across
     // all requests, attempts and both admission lanes for its entire lifetime.
@@ -221,9 +223,10 @@ impl Gateway {
                 }
             }),
         );
+        let disconnected = self.disconnected.clone();
         Ok(Box::pin(async_stream::try_stream! {
             let mut stream = stream.lock().await;
-            while let Some(mut frame) = next(&mut stream, &mut progress, &call).await? {
+            while let Some(mut frame) = next(&mut stream, &mut progress, &call, &disconnected).await? {
                 if rebind(&mut frame, &call.invocation) {
                     yield frame;
                 }
@@ -236,6 +239,7 @@ async fn next<F>(
     stream: &mut FrameStream<F>,
     progress: &mut ProgressReceiver,
     call: &Call,
+    disconnected: &CancellationToken,
 ) -> Result<Option<F>, ConnectError> {
     // Keep the same receive/ACK and deadline across coalesced observations.
     let message = stream.message();
@@ -249,7 +253,18 @@ async fn next<F>(
                     call.progress.report(value)?;
                 }
             }
-            result = &mut message => return result.map_err(call_error),
+            result = &mut message => {
+                if result.as_ref().is_err_and(Error::is_disconnected) {
+                    // Let the supervisor close the outer connection on confirmed
+                    // exit. An ordinary RPC reply here would erase local evidence
+                    // of transport loss and make the owner's checkpoint terminal.
+                    tokio::select! {
+                        _ = call.cancelled.cancelled() => (),
+                        _ = timeout(Duration::from_millis(500), disconnected.cancelled()) => (),
+                    }
+                }
+                return result.map_err(call_error);
+            },
         }
     }
 }
