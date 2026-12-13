@@ -3,13 +3,19 @@ use super::{
     schema::{batch, observation, rule, scope},
     *,
 };
-use crate::ManagementStore;
+use crate::{
+    ManagementStore,
+    api::Start,
+    store::{Binding, entities::record, finish, records},
+};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, QueryFilter,
     QueryOrder, QuerySelect,
+    sea_query::{Alias, Expr, ExprTrait, Func},
 };
 use std::{collections::BTreeMap, sync::Mutex};
-use trove_core::library::catalog::SubscriptionDraft;
+use trove_core::library::catalog::{SubscriptionDraft, SubscriptionItem};
+use weft_ingest::jobs::SubmitJob;
 
 impl PublicationRule {
     pub(super) fn selects(&self, target: &str) -> bool {
@@ -78,10 +84,29 @@ impl Snapshot {
                     .until
                     .entry(row.value.target().key.clone())
                     .or_insert(expiry);
-                *end = (*end).max(expiry);
+                *end = std::cmp::max(*end, expiry);
             }
         }
         Ok(snapshot)
+    }
+}
+
+fn json_field(db: &impl ConnectionTrait, bytes: Expr, name: &'static str) -> Expr {
+    if db.get_database_backend() == DbBackend::Sqlite {
+        Expr::from(
+            Func::cust(Alias::new("json_extract"))
+                .arg(bytes.cast_as(Alias::new("text")))
+                .arg(Expr::val(format!("$.{name}"))),
+        )
+    } else {
+        let text = Func::cust(Alias::new("convert_from"))
+            .arg(bytes)
+            .arg(Expr::val("UTF8"));
+        Expr::from(
+            Func::cust(Alias::new("json_extract_path_text"))
+                .arg(Expr::from(text).cast_as(Alias::new("json")))
+                .arg(Expr::val(name)),
+        )
     }
 }
 
@@ -94,26 +119,7 @@ pub(super) async fn complete_inventory(
     collection: &str,
     provider: &str,
 ) -> Result<bool> {
-    use sea_orm::sea_query::{Alias, Expr, ExprTrait, Func};
-    let field = |name: &'static str| {
-        let receipt = Expr::col(batch::Column::Receipt);
-        if tx.get_database_backend() == DbBackend::Sqlite {
-            Expr::from(
-                Func::cust(Alias::new("json_extract"))
-                    .arg(receipt.cast_as(Alias::new("text")))
-                    .arg(Expr::val(format!("$.{name}"))),
-            )
-        } else {
-            let text = Func::cust(Alias::new("convert_from"))
-                .arg(receipt)
-                .arg(Expr::val("UTF8"));
-            Expr::from(
-                Func::cust(Alias::new("json_extract_path_text"))
-                    .arg(Expr::from(text).cast_as(Alias::new("json")))
-                    .arg(Expr::val(name)),
-            )
-        }
-    };
+    let field = |name| json_field(tx, Expr::col(batch::Column::Receipt), name);
     let latest = batch::Entity::find()
         .filter(batch::Column::ProviderId.eq(provider))
         .filter(batch::Column::Applied.eq(true))
@@ -129,6 +135,92 @@ pub(super) async fn complete_inventory(
 }
 
 impl ManagementStore {
+    /// The provider and target are frozen with the ingest request. Only the
+    /// immutable identity namespace and kind come from the Catalog item.
+    pub(crate) async fn inventory_allows_local_command_in(
+        &self,
+        tx: &DatabaseTransaction,
+        item: &SubscriptionItem,
+        request: &SubmitJob,
+        start: &Start,
+    ) -> Result<bool> {
+        if request.source != item.subscription.external_id.value
+            || request.plugin_id != item.subscription.source_provider
+            || request.key.command_id != start.command_id
+            || request.target_node != self.node_id
+        {
+            return Ok(false);
+        }
+        let Some(owner) = start.account_id.as_deref() else {
+            return Ok(true);
+        };
+        let mut frozen = item.subscription.clone();
+        frozen.config.account_ref.clone_from(&start.account_id);
+        frozen.config.execution_node_id.clone_from(&self.node_id);
+        let workspace = &request.space.workspace_id;
+        if self
+            .inventory_allows_subscription_in(tx, workspace, &frozen, self.now_ms())
+            .await?
+        {
+            return Ok(true);
+        }
+
+        // Independent settlement pulls record the exact command atomically at
+        // admission. A reservation for the same author cannot authorize a manual
+        // or periodic occurrence. Narrow the lookup before decoding its proof.
+        let field = |name| json_field(tx, Expr::col(record::Column::Payload), name);
+        let Some(row) = record::Entity::find()
+            .filter(record::Column::Kind.eq(records::KIND_INVENTORY_AUTO_CANCEL))
+            .filter(record::Column::Workspace.eq(""))
+            .filter(record::Column::Provider.eq(&request.plugin_id))
+            .filter(field("subscription_item_id").eq(&item.item_id))
+            .filter(field("pull_command_ids").like(format!("%\"{}\"%", start.command_id)))
+            .one(tx)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let reservation: records::InventoryAutoCancelReservation = decode(&row.payload)?;
+        reservation.validate()?;
+        Ok(reservation.state == records::AutoCancelState::Pulling
+            && reservation.workspace_id == *workspace
+            && reservation.provider_id == request.plugin_id
+            && reservation.account_id == owner
+            && reservation.target_key == request.source
+            && reservation.subscription_item_id.as_ref() == Some(&item.item_id)
+            && reservation.expected_config_revision == Some(item.revision)
+            && reservation.frozen_execution_node_id.as_ref() == Some(&self.node_id)
+            && reservation.pull_command_ids.contains(&start.command_id))
+    }
+
+    pub(crate) async fn inventory_allows_local_claim(
+        &self,
+        binding: &Binding,
+        start: &Start,
+    ) -> Result<bool> {
+        if start.account_id.is_none() {
+            return Ok(true);
+        }
+        let library = self.library(&binding.request.space.workspace_id)?;
+        let item = match library
+            .catalog()
+            .subscription(binding.source_id.clone())
+            .await
+        {
+            Ok(item) => item,
+            Err(error) if error.code == connectrpc::ErrorCode::NotFound => return Ok(false),
+            Err(error) => return Err(Error::Catalog(std::sync::Arc::new(error))),
+        };
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            self.inventory_allows_local_command_in(&tx, &item, &binding.request, start)
+                .await
+        }
+        .await;
+        finish(tx, result).await
+    }
+
     pub(crate) async fn inventory_allows_subscription_in(
         &self,
         tx: &DatabaseTransaction,

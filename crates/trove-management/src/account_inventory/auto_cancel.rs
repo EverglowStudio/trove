@@ -1225,7 +1225,7 @@ impl ManagementStore {
                     view,
                     target_caps,
                     now_ms,
-                    crate::store::subscriptions::Admission::Ordinary,
+                    crate::store::subscriptions::Admission::AutoCancelPull,
                     None,
                 )
                 .await

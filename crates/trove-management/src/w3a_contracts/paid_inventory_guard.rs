@@ -252,3 +252,358 @@ async fn credential_resume_keeps_the_same_paused_command_until_paid() {
     );
     host.close().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_retry_checks_the_frozen_account_after_rebinding() {
+    use crate::store::entities::subscription_run;
+    use sea_orm::EntityTrait;
+
+    let clock = VirtualClock::new(base_time_ms());
+    let mut host = VirtualHost::open(clock.clone()).await;
+    let (account, key, state) =
+        pause_after_credential_retry(&mut host, connectrpc::ErrorCode::Unauthenticated).await;
+    let mut rule = host.build_rule(account, ReconciliationMode::Conservative, None, None);
+    rule.paid_only = true;
+    set_paid_rule(&host, account, 0, rule).await;
+    host.save_credential(account, 2, "sid=three").await;
+    state.lock().await.set_page(
+        "subscriber",
+        COLLECTION_MEMBERSHIPS,
+        vec![plan(
+            "creator/denied",
+            "paid",
+            Some(true),
+            Some(clock.now_ms() + 1000),
+        )],
+        true,
+    );
+    host.refresh_and_apply(account, COLLECTION_MEMBERSHIPS)
+        .await;
+    let management = &host.management;
+    let store = &management.store;
+    let library = host.library();
+    let catalog = library.catalog();
+    let item = catalog.subscription(key.item_id.clone()).await.unwrap();
+    let paused = management
+        .get_subscription(key.clone())
+        .await
+        .unwrap()
+        .runtime;
+    let cmd = paused.active_command_id.as_ref().unwrap();
+    let revision = store
+        .observe_subscription(SPACE, &item, clock.now_ms())
+        .await
+        .unwrap()
+        .paused_credential_revision
+        .unwrap();
+    let run = subscription_run::Entity::find_by_id(cmd)
+        .one(&store.connection)
+        .await
+        .unwrap()
+        .unwrap();
+    // Simulate a restart after the retry was reserved but before claim.
+    assert!(
+        store
+            .resume_credential_run(&item, &run, revision, clock.now_ms())
+            .await
+            .unwrap()
+    );
+    let other = host.create_account(PROVIDER, "other", "Other").await;
+    host.save_credential(other, 0, "sid=other").await;
+    let mut config = item.subscription.config;
+    config.account_ref = Some(other.to_string());
+    catalog
+        .update_subscription(id(), key.item_id.clone(), item.revision, config, false)
+        .await
+        .unwrap();
+    clock.advance_ms(1000).await;
+    management
+        .check_subscription_for_test(SPACE, &key.item_id)
+        .await
+        .unwrap();
+    assert_eq!(management.job(cmd).await.unwrap().attempt, Some(2));
+    assert_eq!(
+        management
+            .get_subscription(key.clone())
+            .await
+            .unwrap()
+            .runtime,
+        paused
+    );
+    management
+        .check_subscription_for_test(SPACE, &key.item_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lock().await.discover_calls.last().unwrap().cookie,
+        "sid=other"
+    );
+    assert_eq!(
+        management
+            .get_subscription(key)
+            .await
+            .unwrap()
+            .runtime
+            .checkpoint,
+        b"cp-default"
+    );
+    host.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unclaimed_manual_run_is_settled_when_paid_access_lapses() {
+    let clock = VirtualClock::new(base_time_ms());
+    let mut host = VirtualHost::open(clock.clone()).await;
+    let state = Arc::new(Mutex::new(MockState::new(PROVIDER, ARTIFACT, false)));
+    host.attach_provider(state.clone(), None).await;
+    let account = host
+        .create_account(PROVIDER, "subscriber", "Subscriber")
+        .await;
+    host.save_credential(account, 0, "sid=one").await;
+    let mut rule = host.build_rule(account, ReconciliationMode::Conservative, None, None);
+    rule.paid_only = true;
+    set_paid_rule(&host, account, 0, rule).await;
+    let target = "creator/queued";
+    let apply = async |paid| {
+        state.lock().await.set_page(
+            "subscriber",
+            COLLECTION_MEMBERSHIPS,
+            vec![plan(target, "monthly", Some(paid), None)],
+            true,
+        );
+        host.refresh_and_apply(account, COLLECTION_MEMBERSHIPS)
+            .await;
+    };
+    apply(true).await;
+    let Reply::Associations(rows) = host
+        .inventory(Action::ListAssociations {
+            account_id: account,
+            collection: COLLECTION_MEMBERSHIPS.into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let item = host
+        .library()
+        .catalog()
+        .subscription(rows[0].item_id.clone())
+        .await
+        .unwrap();
+    let key = SubscriptionKey {
+        workspace_id: SPACE.into(),
+        item_id: item.item_id.clone(),
+        ..Default::default()
+    };
+    let management = &host.management;
+    let store = &management.store;
+    store
+        .observe_subscription(SPACE, &item, clock.now_ms())
+        .await
+        .unwrap();
+    store
+        .seed_subscription(
+            &key,
+            &item.subscription.config.filters,
+            SeedSubscriptionRuntimeRequest {
+                key: Some(key.clone()).into(),
+                checkpoint: b"head".to_vec(),
+                retry_keys: vec!["hole".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let request = RunSubscriptionNowRequest {
+        command_id: id(),
+        key: Some(key.clone()).into(),
+        expected_revision: item.revision,
+        ..Default::default()
+    };
+    let command = store
+        .admit_manual_run(&request, &item, ARTIFACT, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(management.job(&command).await.unwrap().state, "pending");
+    apply(false).await;
+    management
+        .check_subscription_for_test(SPACE, &item.item_id)
+        .await
+        .unwrap();
+    let job = management.job(&command).await.unwrap();
+    assert_eq!(job.state, "cancelled");
+    assert!(job.attempt.is_none_or(|attempt| attempt == 0));
+    let after = management
+        .get_subscription(key.clone())
+        .await
+        .unwrap()
+        .runtime;
+    assert_eq!(after.checkpoint, b"head");
+    assert_eq!(after.retry_keys, ["hole"]);
+    assert!(after.active_command_id.is_none() && after.paused_reason.is_none());
+    assert_eq!(after.next_check_at_ms, Some(clock.now_ms() + 86_400_000));
+    assert_eq!(
+        store.manual_run_receipt(&request).await.unwrap(),
+        Some(command)
+    );
+    assert!(
+        store
+            .active_subscriptions(Some(SPACE), 64)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert!(state.lock().await.discover_calls.is_empty());
+    apply(true).await;
+    clock.advance_to(after.next_check_at_ms.unwrap()).await;
+    management
+        .check_subscription_for_test(SPACE, &item.item_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        management
+            .get_subscription(key)
+            .await
+            .unwrap()
+            .runtime
+            .checkpoint,
+        b"cp-default"
+    );
+    host.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn partial_inventory_keeps_the_separately_authorized_settlement_pull() {
+    let clock = VirtualClock::new(base_time_ms());
+    let mut host = VirtualHost::open(clock.clone()).await;
+    let state = Arc::new(Mutex::new(MockState::new(PROVIDER, ARTIFACT, false)));
+    host.attach_provider(state.clone(), None).await;
+    let account = host
+        .create_account(PROVIDER, "subscriber", "Subscriber")
+        .await;
+    host.save_credential(account, 0, "sid=one").await;
+    let mut rule = host.build_rule(
+        account,
+        ReconciliationMode::Conservative,
+        Some(AutoCancelPolicy {
+            enabled: true,
+            target_overrides: BTreeMap::new(),
+            route: direct_route(),
+            reason_id: None,
+            anti_renewal_priority: false,
+        }),
+        None,
+    );
+    rule.paid_only = true;
+    set_paid_rule(&host, account, 0, rule).await;
+    let cycle = clock.now_ms() + 4 * 60 * 60 * 1000;
+    let target = "creator/reserved";
+    let membership = active_membership(target, "monthly", "Monthly", Some(cycle), None, false);
+    {
+        let mut s = state.lock().await;
+        s.set_review(
+            "subscriber",
+            target,
+            "monthly",
+            Some(make_terms(
+                membership.clone(),
+                p::CancellationEffect::KeepAccessUntilExpiry,
+                vec![],
+                "fixture",
+            )),
+        );
+        s.set_page(
+            "subscriber",
+            COLLECTION_MEMBERSHIPS,
+            vec![p::InventoryObservation::Membership { membership }],
+            true,
+        );
+    }
+    host.refresh_and_apply(account, COLLECTION_MEMBERSHIPS)
+        .await;
+    assert_eq!(
+        host.list_auto_cancels(account).await[0].state,
+        AutoCancelState::Scheduled
+    );
+    state
+        .lock()
+        .await
+        .set_page("subscriber", COLLECTION_MEMBERSHIPS, vec![], false);
+    assert!(
+        !host
+            .refresh_and_apply(account, COLLECTION_MEMBERSHIPS)
+            .await
+            .complete
+    );
+    clock.advance_to(cycle - AUTO_CANCEL_LEAD_MS).await;
+    let management = &host.management;
+    let report = management
+        .run_auto_cancel_tick(Some(account))
+        .await
+        .unwrap();
+    assert_eq!(report.pulls_triggered, 1);
+    let reservation = &host.list_auto_cancels(account).await[0];
+    let item_id = reservation.subscription_item_id.as_ref().unwrap();
+    let command = reservation.pull_command_ids.last().unwrap();
+    management
+        .check_subscription_for_test(SPACE, item_id)
+        .await
+        .unwrap();
+    assert_eq!(management.job(command).await.unwrap().state, "completed");
+    assert_eq!(
+        host.wait_for_run_finished(item_id, command).await.state,
+        "completed"
+    );
+    let item = host
+        .library()
+        .catalog()
+        .subscription(item_id.clone())
+        .await
+        .unwrap();
+    assert!(
+        management
+            .store
+            .admit_subscription_with_options(
+                SPACE,
+                &item,
+                ARTIFACT,
+                None,
+                None,
+                clock.now_ms(),
+                true,
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let manual = RunSubscriptionNowRequest {
+        command_id: id(),
+        expected_revision: item.revision,
+        key: Some(SubscriptionKey {
+            workspace_id: SPACE.into(),
+            item_id: item_id.clone(),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        management
+            .store
+            .admit_manual_run(&manual, &item, ARTIFACT, None, None, None)
+            .await,
+        Err(crate::Error::Conflict)
+    ));
+    let report = management
+        .run_auto_cancel_tick(Some(account))
+        .await
+        .unwrap();
+    assert_eq!(report.cancels_sent, 1);
+    assert_eq!(
+        host.list_auto_cancels(account).await[0].state,
+        AutoCancelState::Completed
+    );
+    host.close().await;
+}

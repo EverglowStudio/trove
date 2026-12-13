@@ -48,6 +48,12 @@ impl Preparation {
         }
     }
 
+    pub(super) async fn subscription_claim_allowed(&self, binding: &Binding) -> Result<bool> {
+        self.store
+            .inventory_allows_local_claim(binding, &self.request)
+            .await
+    }
+
     pub(super) fn callback(self: &Arc<Self>) -> weft_ingest::ContextPreparation {
         let retained = self.clone();
         Arc::new(move |attempt, stopped| {

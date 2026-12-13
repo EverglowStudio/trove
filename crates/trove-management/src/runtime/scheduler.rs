@@ -786,7 +786,7 @@ impl Management {
                         {
                             let revision = state.paused_credential_revision.ok_or(Error::Schema)?;
                             let changed = self.retry_artifact_changed(job).await;
-                            if !self.store.recheck_credential_retry(&item, &run, revision, changed).await? {
+                            if !self.store.recheck_credential_retry(&item, &run, revision, changed, &job.request).await? {
                                 if changed {
                                     self.wake_subscription_scheduler();
                                 }
@@ -977,6 +977,17 @@ impl Management {
             let mut failure = None;
             let mut retry_after_ms = 0;
             let binding = self.store.binding(&run.command_id).await?;
+            // Admission may predate today's inventory. A never-claimed local
+            // occurrence can be withdrawn and settled through the normal path
+            // even if the plugin is unavailable. Running work keeps its lease.
+            if !deleted
+                && run.execution_node_id == self.store.node_id
+                && matches!(&record, JobRecord::Full(job)
+                    if job.state == JobState::Pending && job.attempt == 0)
+                && !Box::pin(self.store.inventory_allows_local_claim(&binding, &start)).await?
+            {
+                record = self.ingest.cancel_and_wait(&key).await?;
+            }
             let mut publications =
                 Publications::new(&self.store, &self.platform, binding.view.clone());
             if let JobRecord::Full(job) = &record

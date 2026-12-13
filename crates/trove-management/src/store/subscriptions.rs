@@ -1273,6 +1273,7 @@ pub(crate) enum Admission {
     Scheduled,
     Ordinary,
     Manual,
+    AutoCancelPull,
 }
 
 // A command identifies the server-issued, time-ordered run UUID. Its immutable
@@ -1485,7 +1486,11 @@ impl ManagementStore {
         {
             return Ok(None);
         }
-        if !Box::pin(self.inventory_allows_subscription_in(tx, workspace, draft, now)).await? {
+        // The independent settlement path validates its reservation and live
+        // provider terms before it admits the specifically authorized pull.
+        if !matches!(admission, Admission::AutoCancelPull)
+            && !Box::pin(self.inventory_allows_subscription_in(tx, workspace, draft, now)).await?
+        {
             // Keep excluded subscriptions out of the due queue without pausing
             // them. Recheck even if the next inventory only reuses old links.
             if matches!(admission, Admission::Scheduled) {
@@ -1662,7 +1667,7 @@ impl ManagementStore {
                         }
                     }
                     if ext_ref.head_only {
-                        if matches!(admission, Admission::Ordinary) {
+                        if matches!(admission, Admission::Ordinary | Admission::AutoCancelPull) {
                             return Err(Error::Invalid(
                                 "head_only initial window cannot prove auto-cancel completion",
                             ));
@@ -1743,7 +1748,7 @@ impl ManagementStore {
         )?;
         let mut verified_siblings = 0u32;
         if let (Some(scan), Some(ext)) = (scan, &ext)
-            && !matches!(admission, Admission::Ordinary)
+            && !matches!(admission, Admission::Ordinary | Admission::AutoCancelPull)
             && !ext_dirty
             && !run_ctx.head_only
             && window.is_none()
@@ -1922,6 +1927,7 @@ impl ManagementStore {
         run: &runs::Model,
         failed_revision: i64,
         artifact_changed: bool,
+        request: &SubmitJob,
     ) -> Result<bool> {
         let tx = self.begin().await?;
         let result = async {
@@ -1936,11 +1942,11 @@ impl ManagementStore {
                 return Ok(false);
             };
             if !artifact_changed
-                && Box::pin(self.inventory_allows_subscription_in(
+                && Box::pin(self.inventory_allows_local_command_in(
                     &tx,
-                    &row.workspace_id,
-                    &item.subscription,
-                    self.now_ms(),
+                    item,
+                    request,
+                    &selectors(run)?,
                 ))
                 .await?
             {

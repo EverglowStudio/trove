@@ -622,6 +622,20 @@ async fn execute(
             )
             .await;
         }
+        // Scratch and capacity waits can outlive an entitlement. This worker
+        // owns the local pre-claim attempt and has not started a provider yet.
+        if binding.request.incremental.is_some()
+            && matches!(snapshot, JobRecord::Full(job)
+                if (job.state == JobState::Pending && job.attempt == 0) || job.state == JobState::Failed)
+            && !Box::pin(prepared.subscription_claim_allowed(binding)).await?
+        {
+            drop(scratch_guard);
+            if snapshot.state() == JobState::Failed {
+                // Leave the credential failure available for normal settlement.
+                return Ok(snapshot.clone());
+            }
+            return withdraw(ingest, binding).await;
+        }
         // Resolve the live plugin AFTER scratch admission completes so waiting jobs
         // pick up any plugin respawn that occurred while blocked on headroom.
         let plugin = match registry
