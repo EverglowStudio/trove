@@ -114,7 +114,7 @@ class PluginStaging(unittest.TestCase):
         self.ns.update(registry=self.root, read_mounts=lambda: [], compose=compose, facts={},
                        running_plugin_host=lambda host, values: None)
         with patch.object(subprocess, "check_output", findmnt):
-            self.ns["plugin_action"](command, args)
+            self.ns["rollout_action"](command, args)
         return self.ns["facts"]
 
     @staticmethod
