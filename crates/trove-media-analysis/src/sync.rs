@@ -875,7 +875,11 @@ pub async fn run_analysis_cycle(
     }
 
     // === Phase 0: Discover files & reconcile/dissolve existing or already-analyzed clusters ===
-    let discovered = discover_files(library, config.media_kind_filter).await?;
+    let discovered = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(shutdown) => return Err(SyncError::Cancelled),
+        result = discover_files(library, config.media_kind_filter) => result?,
+    };
     report.discovered_files =
         state.upsert_discovered_files(&discovered, config.media_kind_filter.kinds())?;
     tracing::info!(

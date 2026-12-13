@@ -2093,6 +2093,78 @@ fn p1_03_state_db_exclusive_lock_rejects_second_opener_until_dropped() {
     assert!(!reopened.has_any_clusters().unwrap());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_during_discovery_preserves_live_files_and_clusters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("test.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let client = weft_core::client::Client::unix(socket.to_str().unwrap()).unwrap();
+    let library = Library::new(client, "discovery-cancel".to_owned());
+    let config = AnalyzerConfig {
+        cas_root: tmp.path().to_owned(),
+        media_kind_filter: MediaKindFilter::Video,
+        workers: 1,
+        batch_interval_ms: 0,
+        cluster_every: 1,
+        extract: ExtractConfig::default(),
+        dry_run: true,
+    };
+    let mut state = StateDb::open_in_memory().unwrap();
+    let files = ["a", "b"].map(|id| DiscoveredFile {
+        file_item_id: id.into(),
+        cas_hash: id.repeat(64),
+        file_size: 1024,
+        media_kind: MediaKind::Video,
+        title: id.into(),
+        observed_synced_version: 0,
+    });
+    state
+        .upsert_discovered_files(&files, config.media_kind_filter.kinds())
+        .unwrap();
+    state
+        .hydrate_crdt_clusters(&[HydratedCrdtCluster {
+            cluster_num: 1,
+            cluster_key: "G00001".into(),
+            crdt_item_id: "cluster".into(),
+            tier: SimilarityTier::Exact,
+            media_kind: MediaKind::Video,
+            reclaimable_bytes: 1024,
+            savings_band: SIM_SAVINGS_UNDER_50MB.into(),
+            members: [(1, "a"), (2, "b")]
+                .map(|(rank, id)| StoredClusterMember {
+                    file_item_id: id.into(),
+                    rank,
+                    sort_ordinal: sort_ordinal(1, rank),
+                    clarity_score: 8000,
+                    clarity_grade: "A".into(),
+                    effective_resolution: 1080,
+                    similarity_bps: 10_000,
+                    overlap_ms: None,
+                    match_note: None,
+                })
+                .into(),
+        }])
+        .unwrap();
+    let clusters = state.active_cluster_map().unwrap();
+    assert_eq!(clusters.len(), 1);
+
+    // Dry run skips schema installation and the existing cluster skips hydration.
+    // Discovery is the first await, and the socket never supplies a page.
+    let (tx, mut rx) = watch::channel(false);
+    {
+        let mut cycle = std::pin::pin!(run_analysis_cycle(&library, &mut state, &config, &mut rx));
+        assert!(futures::poll!(cycle.as_mut()).is_pending());
+        tx.send(true).unwrap();
+        assert!(matches!(
+            futures::poll!(cycle.as_mut()),
+            std::task::Poll::Ready(Err(SyncError::Cancelled))
+        ));
+    }
+    assert_eq!(state.summary_counts().unwrap().0, 2);
+    assert_eq!(state.active_cluster_map().unwrap(), clusters);
+}
+
 /// P1 #4: Cancellation with a full bounded worker channel terminates promptly with zero deadlock.
 #[tokio::test]
 async fn p1_04_worker_pool_cancellation_with_full_channel_never_deadlocks() {
