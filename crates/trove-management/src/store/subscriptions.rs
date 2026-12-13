@@ -1786,7 +1786,7 @@ impl ManagementStore {
         let dry_request = if dry { Some(pack(&request)?) } else { None };
         if !dry {
             let binding = Binding {
-                executor: super::executor(self.plugin_defaults.read().await.as_ref()),
+                executor: super::executor(self.plugin_defaults.read().await.as_ref())?,
                 start_on_submit: true,
                 recovery_start: None,
                 source_id: item.item_id.clone(),

@@ -58,11 +58,16 @@ pub(crate) const BUILTIN: &str = "builtin";
 
 pub(crate) struct ExecutionDefaults {
     pub plugins: std::collections::BTreeMap<String, String>,
-    pub executor: String,
+    // A missing selected executor keeps management available for repair. Reject
+    // new bindings until an operator explicitly selects a healthy generation.
+    pub executor: Option<String>,
 }
 
-pub(crate) fn executor(defaults: Option<&ExecutionDefaults>) -> String {
-    defaults.map_or_else(|| BUILTIN.to_owned(), |d| d.executor.clone())
+pub(crate) fn executor(defaults: Option<&ExecutionDefaults>) -> Result<String> {
+    match defaults {
+        None => Ok(BUILTIN.to_owned()),
+        Some(selection) => selection.executor.clone().ok_or(Error::Conflict),
+    }
 }
 
 /// Borrows the platform pool. It does not close the database or start workers.

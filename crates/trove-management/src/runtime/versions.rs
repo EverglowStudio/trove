@@ -80,23 +80,22 @@ impl Index {
             .collect()
     }
 
-    fn selection(&self) -> store::ExecutionDefaults {
+    fn selection(&self, table: &plugins::PluginTable) -> store::ExecutionDefaults {
         store::ExecutionDefaults {
             plugins: self.defaults(),
-            executor: self.executor.clone(),
+            executor: (self.executor == store::BUILTIN
+                || table.executors.contains_key(&self.executor))
+            .then(|| self.executor.clone()),
         }
     }
 
     fn validate(&self) -> Result<()> {
         if !self.executors.contains(store::BUILTIN)
             || !self.executors.contains(&self.executor)
-            || self.executors.iter().any(|v| {
-                v != store::BUILTIN
-                    && (v.len() != 64
-                        || !v
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-            })
+            || self
+                .executors
+                .iter()
+                .any(|v| v != store::BUILTIN && !executors::valid_digest(v))
         {
             return Err(invalid());
         }
@@ -302,7 +301,7 @@ impl Management {
                 .register(id, plugin.metadata.diagnostics.clone());
         }
         self.restore_executors(&catalog, &mut table).await?;
-        let defaults = catalog.index.selection();
+        let defaults = catalog.index.selection(&table);
         let ids = defaults.plugins.keys().cloned().collect::<Vec<_>>();
         *self.store.plugin_defaults.write().await = Some(defaults);
         *self.plugins.lock().await = table;
@@ -441,15 +440,22 @@ impl Management {
                 let _ = owner.host.remove_version(&k.0, &k.1).await;
             }
             let (mut report, attached) = result?;
+            let path = catalog.path.clone();
+            let synced = tokio::task::spawn_blocking(move || {
+                File::open(path.parent().expect("index directory"))?.sync_all()
+            })
+            .await;
             if retire {
-                executors::release_plugin(&owner.plugins, &k).await?;
+                let released = executors::release_plugin(&owner.plugins, &k).await;
                 if attached {
                     owner.host.remove_version(&k.0, &k.1).await?;
                 }
+                released?;
                 report.retired = entry.release;
             } else {
                 owner.wake_subscription_scheduler();
             }
+            synced??;
             Ok(report)
         })
         .await?
@@ -491,6 +497,12 @@ impl Management {
         }
         if !retire {
             let selected = selected.ok_or(Error::NotFound)?;
+            if !healthy(selected) {
+                return Err(Error::Conflict);
+            }
+            if let Some(staged) = staged.as_ref() {
+                staged.check().await?;
+            }
             validate_view(&table, selected)?;
             if let Some(old) = table.current.get(&k.0)
                 && candidate.is_some()
@@ -529,15 +541,9 @@ impl Management {
         if let Some(staged) = staged.take() {
             staged.install(&mut table).await;
         }
-        *defaults = Some(next.selection());
+        *defaults = Some(next.selection(&table));
         catalog.index = next;
         let status = report(&catalog.index, &table, &usage.plugins)?;
-        drop(table);
-        let path = catalog.path.clone();
-        tokio::task::spawn_blocking(move || {
-            File::open(path.parent().expect("index directory"))?.sync_all()
-        })
-        .await??;
         Ok((status, attached))
     }
 }
@@ -546,6 +552,10 @@ enum Change {
     Activate(String, Box<PluginInput>),
     Select,
     Retire,
+}
+
+fn healthy(plugin: &RegisteredPlugin) -> bool {
+    !plugin.handle.is_stopped() && !plugin.detached_from_host && plugin.quarantine_failure.is_none()
 }
 
 fn in_use(plugin: &RegisteredPlugin) -> bool {

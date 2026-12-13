@@ -22,6 +22,13 @@ pub struct ExecutorVersion {
     pub blockers: Vec<String>,
 }
 
+pub(super) fn valid_digest(version: &str) -> bool {
+    version.len() == 64
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 enum Edit {
     Activate,
     Select,
@@ -32,6 +39,7 @@ pub(super) struct Staged {
     version: String,
     group: PluginRegistry,
     additions: BTreeMap<Key, RegisteredPlugin>,
+    required: Vec<Key>,
 }
 
 impl Staged {
@@ -66,6 +74,22 @@ impl Staged {
                 return Err(invalid());
             }
             self.additions.insert(key, registered);
+        }
+        Ok(())
+    }
+
+    // Recheck previously running processes as well as fresh handshakes.
+    pub(super) async fn check(&self) -> Result<()> {
+        let group = self.group.plugins.lock().await;
+        for key in &self.required {
+            if !self
+                .additions
+                .get(key)
+                .or_else(|| group.retained.get(key))
+                .is_some_and(healthy)
+            {
+                return Err(Error::Conflict);
+            }
         }
         Ok(())
     }
@@ -105,8 +129,10 @@ impl Management {
     ) -> Result<Staged> {
         let mut staged = Staged {
             version: version.into(),
-            group: group.unwrap_or_else(|| self.registry.group(version)),
+            group: group
+                .unwrap_or_else(|| self.registry.group(version, catalog.load_executor.clone())),
             additions: Default::default(),
+            required: requested.iter().map(|(key, _, _)| key.clone()).collect(),
         };
         if let Err(error) = staged.prepare(self, catalog, requested).await {
             staged.discard().await;
@@ -178,8 +204,9 @@ impl Management {
                 .collect::<Result<Vec<_>>>()?;
             match self.stage_group(catalog, version, None, requested).await {
                 Ok(staged) => staged.install(table).await,
-                Err(_) if version != &index.executor => continue,
-                Err(error) => return Err(error),
+                // Keep the index and all pins, even when the selected executable
+                // is missing. Management must be able to select a healthy build.
+                Err(_) => continue,
             }
         }
         Ok(())
@@ -227,14 +254,14 @@ impl Management {
             let mut next = catalog.index.clone();
             let retire = matches!(edit, Edit::Retire);
             match edit {
-                Edit::Activate if next.executors.insert(version.clone()) => (),
+                Edit::Activate if valid_digest(&version) => {
+                    next.executors.insert(version.clone());
+                }
                 Edit::Select if next.executors.contains(&version) => (),
-                Edit::Retire
-                    if version != store::BUILTIN
-                        && next.executor != version
-                        && next.executors.remove(&version) =>
-                {
-                    ()
+                Edit::Retire if valid_digest(&version) && next.executor != version => {
+                    // A content address may be a rejected candidate or a retry
+                    // after loss of the retirement reply. Always recheck its pins.
+                    next.executors.remove(&version);
                 }
                 _ => return Err(Error::Conflict),
             }
@@ -242,6 +269,11 @@ impl Management {
                 next.executor.clone_from(&version);
             }
             next.validate()?;
+            if !retire && version == store::BUILTIN {
+                for (id, artifact) in next.defaults() {
+                    owner.registry.pinned(&id, &artifact).await?;
+                }
+            }
             let mut staged = if !retire && version != store::BUILTIN {
                 let table = owner.plugins.lock().await;
                 if table.current.is_empty() {
@@ -280,10 +312,9 @@ impl Management {
                 if retire && usage.executors.keys().any(|key| key.0 == version) {
                     return Err(Error::Conflict);
                 }
-                if staged
-                    .as_ref()
-                    .is_some_and(|s| s.additions.values().any(|p| p.handle.is_stopped()))
-                {
+                if let Some(staged) = &staged {
+                    staged.check().await?;
+                } else if !retire && !table.current.values().all(healthy) {
                     return Err(Error::Conflict);
                 }
                 let path = catalog.path.clone();
@@ -300,7 +331,7 @@ impl Management {
                 } else {
                     None
                 };
-                *defaults = Some(next.selection());
+                *defaults = Some(next.selection(&table));
                 catalog.index = next;
                 let report = status(&catalog.index, &table, &usage).await;
                 Ok((report, old))
@@ -311,17 +342,26 @@ impl Management {
             }
             let (mut report, old) = committed?;
             let path = catalog.path.clone();
-            tokio::task::spawn_blocking(move || {
+            let synced = tokio::task::spawn_blocking(move || {
                 File::open(path.parent().expect("registry directory"))?.sync_all()
             })
-            .await??;
+            .await;
+            // A failed exit report still means Weft joined and forgot that
+            // process. Reap every sibling before reporting the first error.
+            let mut failure = None;
             if let Some(group) = old {
                 let removed = std::mem::take(&mut group.plugins.lock().await.retained);
                 for ((id, artifact), plugin) in removed {
-                    if !plugin.detached_from_host {
-                        group.unload(&id, &artifact).await?;
+                    if !plugin.detached_from_host
+                        && let Err(error) = group.unload(&id, &artifact).await
+                    {
+                        failure.get_or_insert(error);
                     }
                 }
+            }
+            synced??;
+            if let Some(error) = failure {
+                return Err(error.into());
             }
             if retire {
                 report.retired = version;
@@ -350,11 +390,17 @@ pub(super) async fn in_use_for(table: &plugins::PluginTable, key: &Key) -> bool 
 
 pub(super) async fn release_plugin(table: &RegisteredPlugins, key: &Key) -> Result<()> {
     let groups: Vec<_> = table.lock().await.executors.values().cloned().collect();
+    let mut failure = None;
     for group in groups {
         let removed = group.plugins.lock().await.retained.remove(key);
-        if removed.is_some_and(|p| !p.detached_from_host) {
-            group.unload(&key.0, &key.1).await?;
+        if removed.is_some_and(|p| !p.detached_from_host)
+            && let Err(error) = group.unload(&key.0, &key.1).await
+        {
+            failure.get_or_insert(error);
         }
+    }
+    if let Some(error) = failure {
+        return Err(error.into());
     }
     Ok(())
 }
@@ -388,12 +434,10 @@ async fn status(index: &Index, table: &plugins::PluginTable, usage: &Counts) -> 
             if map.retained.values().any(in_use) {
                 blockers.push("in_use".into());
             }
-            map.retained
-                .values()
-                .all(|p| !p.handle.is_stopped() && p.quarantine_failure.is_none())
+            map.retained.values().all(healthy)
         } else if version == store::BUILTIN {
             blockers.push("builtin".into());
-            table.current.values().all(|p| !p.handle.is_stopped())
+            table.current.values().all(healthy)
         } else {
             blockers.push("unavailable".into());
             false

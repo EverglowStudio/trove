@@ -186,7 +186,7 @@ impl ManagementStore {
                 &self.node_id,
             )?;
             let mut binding = Binding {
-                executor: executor(defaults.as_ref()),
+                executor: executor(defaults.as_ref())?,
                 start_on_submit,
                 recovery_start: start_on_submit
                     .then(|| anonymous_start(&submit.command_id, &source.provider)),

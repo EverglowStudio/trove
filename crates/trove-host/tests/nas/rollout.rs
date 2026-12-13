@@ -333,7 +333,7 @@ fn version<'a>(report: &'a Value, id: &str, artifact: &str) -> &'a Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "run only with tools/nas/rollout_check.py --ephemeral"]
 async fn continuous_deployment() {
-    tokio::time::timeout(Duration::from_secs(115), exercise())
+    tokio::time::timeout(Duration::from_secs(190), exercise())
         .await
         .expect("NAS rollout timed out");
 }
@@ -415,6 +415,9 @@ async fn exercise() {
     client.submit_job(pending.clone()).await.unwrap();
     let invalid = stage_executor(&dir, false);
     cli(&input.path, &["executor-activate", &invalid], false).await;
+    // Failed candidates are collectible even if activation never wrote the index.
+    let receipt = cli(&input.path, &["executor-retire", &invalid], true).await;
+    assert_eq!(receipt["retired"], invalid);
     let valid = stage_executor(&dir, true);
     let report = cli(&input.path, &["executor-activate", &valid], true).await;
     assert_eq!(worker(&report, &valid)["current"], true);
@@ -462,8 +465,12 @@ async fn exercise() {
     for file in ["-first-a.read", "-first-b.read"] {
         assert_eq!(fs::read(root.join(file)).unwrap(), b"a1");
     }
+    // Repeating an upload after a lost reply may reselect the identical digest.
+    cli(&input.path, &["executor-activate", &valid], true).await;
     let fault = submit(&client, &node, "alpha", "long-fault", true).await;
     let mut crashing = gate(&events, "a2").await;
+    let report = cli(&input.path, &["executor-status"], true).await;
+    assert_eq!(worker(&report, &valid)["active"], 1);
     cli(&input.path, &["plugin-select", "alpha", "a1"], true).await;
     loop {
         let current = client.get_job(key(&fault)).await.unwrap().into_owned();
@@ -492,6 +499,37 @@ async fn exercise() {
     drop(client);
     nas.close().await.unwrap();
     drop(nas);
+    // Quarantine a missing current executable without losing the pinned job
+    // or the management endpoint needed to select the healthy built-in path.
+    let file = dir.join("executors").join(&valid).join("trove-nas");
+    let offline = file.with_file_name("offline");
+    seal(file.parent().unwrap(), 0o700);
+    fs::rename(&file, &offline).unwrap();
+    seal(file.parent().unwrap(), 0o500);
+    let nas = NasHost::open(input.config.clone()).await.unwrap();
+    let client = rpc::connect(&socket).await.unwrap();
+    let report = cli(&input.path, &["executor-status"], true).await;
+    assert_eq!(worker(&report, &valid)["current"], true);
+    assert_eq!(worker(&report, &valid)["healthy"], false);
+    assert_eq!(worker(&report, &valid)["pending"], 1);
+    let mut blocked = waiting.clone();
+    blocked.command_id = support::id();
+    assert!(client.submit_job(blocked).await.is_err());
+    client.submit_job(waiting.clone()).await.unwrap();
+    cli(&input.path, &["executor-select", "builtin"], true).await;
+    cli(&input.path, &["executor-retire", &valid], false).await;
+    let repaired = submit(&client, &node, "beta", "repaired", true).await;
+    completed(&client, &repaired, 1, 1).await;
+    drop(client);
+    nas.close().await.unwrap();
+    drop(nas);
+    seal(file.parent().unwrap(), 0o700);
+    fs::rename(&offline, &file).unwrap();
+    seal(file.parent().unwrap(), 0o500);
+    println!(
+        "degraded_rollback_ms={} pending_preserved=1",
+        start.elapsed().as_millis()
+    );
     let nas = NasHost::open(input.config.clone()).await.unwrap();
     let client = rpc::connect(&socket).await.unwrap();
     let report = cli(&input.path, &["plugin-status"], true).await;
@@ -570,6 +608,9 @@ async fn exercise() {
         let report = cli(&input.path, &["plugin-retire", "alpha", "a3"], true).await;
         assert_eq!(report["retired"], "third");
     }
+    // Replaying retirement after a restart returns the same content address.
+    let receipt = cli(&input.path, &["executor-retire", &valid], true).await;
+    assert_eq!(receipt["retired"], valid);
     let drain = cli(&input.path, &["drain-begin", "10000"], true).await;
     assert_eq!(drain["ready"], true, "{drain}");
     cli(

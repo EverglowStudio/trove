@@ -1941,7 +1941,7 @@ async fn real_weft_plugin_handle_auto_respawn_and_unmarked_protocol_quarantine()
     let h = TestHost::open(None, None, None, None).await;
     let client = rpc::connect(&h.socket).await.unwrap();
 
-    // 1. Real child crash -> quarantined via handle.is_stopped()/failure() -> auto-respawn restores service.
+    // A confirmed read-only process exit resumes the same job on a new lease.
     let crash_marker = h.root.path().join("crash-once.marker");
     let mut crash_reg = fixture_registration("obs-crash");
     if let Endpoint::Executable(exe) = &mut crash_reg.endpoint {
@@ -1958,13 +1958,17 @@ async fn real_weft_plugin_handle_auto_respawn_and_unmarked_protocol_quarantine()
 
     let crash_src = h.create_source("obs-crash", "crash-once").await;
     let cmd_crash = h.submit_job(&crash_src, false).await;
-    let _ = h
+    let resumed = h
         .management
         .start(TestHost::direct_start(&cmd_crash))
         .await
         .unwrap()
         .wait()
-        .await;
+        .await
+        .unwrap();
+    assert_eq!(resumed.state, "completed");
+    assert_eq!(resumed.attempt, Some(2));
+    assert_eq!(resumed.published_files, 1);
     assert!(
         crash_marker.exists(),
         "fixture child must have crashed once"
@@ -1980,13 +1984,12 @@ async fn real_weft_plugin_handle_auto_respawn_and_unmarked_protocol_quarantine()
         .iter()
         .find(|p| p.plugin_id == "obs-crash")
         .unwrap();
-    assert!(!crashed_plugin.healthy);
-    assert!(crashed_plugin.quarantined);
-    assert_eq!(crashed_plugin.restart_count, 0);
-    assert_eq!(crashed_plugin.instance_id, crash_inst1);
-    assert!(crashed_plugin.last_failure_label.is_some());
+    assert!(crashed_plugin.healthy);
+    assert!(!crashed_plugin.quarantined);
+    assert_eq!(crashed_plugin.restart_count, 1);
+    assert_ne!(crashed_plugin.instance_id, crash_inst1);
 
-    // Next job triggers automatic bounded respawn through DefaultPluginObserver -> new instance succeeds!
+    // Later work reuses the verified replacement without another respawn.
     let cmd_recover = h.submit_job(&crash_src, false).await;
     let recovered = tokio::time::timeout(
         Duration::from_secs(15),
@@ -2015,7 +2018,7 @@ async fn real_weft_plugin_handle_auto_respawn_and_unmarked_protocol_quarantine()
     assert!(respawned_plugin.healthy);
     assert!(!respawned_plugin.quarantined);
     assert_eq!(respawned_plugin.restart_count, 1);
-    assert_ne!(respawned_plugin.instance_id, crash_inst1);
+    assert_eq!(respawned_plugin.instance_id, crashed_plugin.instance_id);
 
     // 2. Real unmarked wire DataLoss protocol violation -> handle.failure().is_protocol() == true -> NEVER auto-respawns.
     let proto_registered = h
