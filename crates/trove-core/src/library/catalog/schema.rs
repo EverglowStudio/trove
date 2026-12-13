@@ -38,73 +38,81 @@ const RETIRED_CATALOG_RELATIONS: &[&str] = &[WORK_FILE_RELATION, "trove:related_
 type Definitions = BTreeMap<(String, String), Vec<(String, serde_json::Value)>>;
 
 async fn definitions(library: &Library) -> Result<Definitions, ConnectError> {
-    let kinds = [TYPE_SCHEMA_TYPE, RELATION_SCHEMA_TYPE, PROPERTY_SCHEMA_TYPE];
-    let mut definitions = Definitions::new();
-    let mut after = String::new();
-    loop {
-        let page = library
-            .query_page(ItemQueryPageRequest {
-                query: ItemQuery {
-                    scope: ItemQueryScope::All,
-                    predicate: ItemPredicate::Or {
-                        predicates: kinds
-                            .into_iter()
-                            .map(|kind| {
-                                ItemFilter {
-                                    types: vec![kind.into()],
-                                    properties: Vec::new(),
-                                }
-                                .into()
-                            })
-                            .collect(),
-                    },
-                    order: Vec::new(),
-                },
-                paths: vec![vec![SCHEMA_DEFINITION_PROPERTY.into()]],
-                after: after.clone(),
-                limit: 128,
-            })
-            .await?;
-        for (entry, properties) in page.page.entries.into_iter().zip(page.properties) {
-            let Some(kind) = entry
-                .item
-                .types
-                .into_iter()
-                .find(|ty| kinds.contains(&ty.as_str()))
-            else {
-                return Err(ConnectError::internal("missing schema definition kind"));
-            };
-            let Some(mut value) = properties.values.into_iter().next().and_then(|v| v.value) else {
-                return Err(ConnectError::failed_precondition(
-                    "missing schema definition",
-                ));
-            };
-            let name = value
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| ConnectError::failed_precondition("unnamed schema definition"))?
-                .to_owned();
-            // The presentation index is installed by a separate durable command.
-            if kind == PROPERTY_SCHEMA_TYPE
-                && name == PRESENTATION_FACTS
-                && value["value_index"] == true
-            {
-                value["value_index"] = false.into();
-            }
-            definitions
-                .entry((kind, name))
-                .or_default()
-                .push((entry.item.id, value));
+    // A page is a snapshot. Restart once if a write split the declaration set.
+    for _ in 0..2 {
+        if let Some(definitions) = read_definitions(library).await? {
+            return Ok(definitions);
         }
-        if !page.page.has_more {
-            break;
-        }
-        if page.page.through.is_empty() || page.page.through == after {
-            return Err(ConnectError::internal("schema pagination did not advance"));
-        }
-        after = page.page.through;
     }
-    Ok(definitions)
+    Err(ConnectError::aborted(
+        "catalog changed while reading schema definitions",
+    ))
+}
+
+async fn read_definitions(library: &Library) -> Result<Option<Definitions>, ConnectError> {
+    let mut definitions = Definitions::new();
+    let mut version = None;
+    // Schema kinds are mutually exclusive. Each lookup can use the type index.
+    for kind in [TYPE_SCHEMA_TYPE, RELATION_SCHEMA_TYPE, PROPERTY_SCHEMA_TYPE] {
+        let mut after = String::new();
+        loop {
+            let page = library
+                .query_page(ItemQueryPageRequest {
+                    query: ItemQuery {
+                        scope: ItemQueryScope::All,
+                        predicate: ItemFilter {
+                            types: vec![kind.into()],
+                            properties: Vec::new(),
+                        }
+                        .into(),
+                        order: Vec::new(),
+                    },
+                    paths: vec![vec![SCHEMA_DEFINITION_PROPERTY.into()]],
+                    after: after.clone(),
+                    limit: 128,
+                })
+                .await?;
+            if version.as_ref().is_some_and(|v| v != &page.version) {
+                return Ok(None);
+            }
+            version = Some(page.version);
+            for (entry, properties) in page.page.entries.into_iter().zip(page.properties) {
+                if !entry.item.types.iter().any(|ty| ty == kind) {
+                    return Err(ConnectError::internal("missing schema definition kind"));
+                }
+                let Some(mut value) = properties.values.into_iter().next().and_then(|v| v.value)
+                else {
+                    return Err(ConnectError::failed_precondition(
+                        "missing schema definition",
+                    ));
+                };
+                let name = value
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| ConnectError::failed_precondition("unnamed schema definition"))?
+                    .to_owned();
+                // The presentation index is installed by a separate durable command.
+                if kind == PROPERTY_SCHEMA_TYPE
+                    && name == PRESENTATION_FACTS
+                    && value["value_index"] == true
+                {
+                    value["value_index"] = false.into();
+                }
+                definitions
+                    .entry((kind.to_owned(), name))
+                    .or_default()
+                    .push((entry.item.id, value));
+            }
+            if !page.page.has_more {
+                break;
+            }
+            if page.page.through.is_empty() || page.page.through == after {
+                return Err(ConnectError::internal("schema pagination did not advance"));
+            }
+            after = page.page.through;
+        }
+    }
+    Ok(Some(definitions))
 }
 
 /// Each durable command creates all its declarations together. Keep their
@@ -618,4 +626,47 @@ pub fn schema() -> SchemaSet {
         set.property(name, value_type, ItemSchemaCardinality::One, false);
     }
     set
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn declaration_scan_keeps_each_kind_and_every_property_page() {
+    use weft_core::service::Owner;
+
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let library = Library::local(owner.clone(), "definition-pages");
+    assert!(definitions(&library).await.unwrap().is_empty());
+    let mut set = SchemaSet::new("schema:fixture");
+    set.item_type("fixture:item").relation(
+        "fixture:link",
+        &["fixture:item"],
+        &["fixture:item"],
+        ItemSchemaCardinality::Many,
+    );
+    for n in 0..129 {
+        set.property(
+            &format!("fixture:value-{n}"),
+            ItemSchemaValueType::String,
+            ItemSchemaCardinality::One,
+            false,
+        );
+    }
+    let applied = library
+        .apply("schema:fixture".into(), None, set.mutations().unwrap())
+        .await
+        .unwrap();
+    let current = definitions(&library).await.unwrap();
+    assert_eq!(current.len(), 131);
+    let installed =
+        installed_items(&current, set.mutations().unwrap(), "unexpected schema").unwrap();
+    assert_eq!(installed, applied.created_items);
+    let mut duplicate = current;
+    let existing = duplicate
+        .get_mut(&(PROPERTY_SCHEMA_TYPE.into(), "fixture:value-128".into()))
+        .unwrap();
+    existing.push(existing[0].clone());
+    let err = installed_items(&duplicate, set.mutations().unwrap(), "duplicate").unwrap_err();
+    assert_eq!(err.code, weft_core::ErrorCode::FailedPrecondition);
+    drop(library);
+    owner.close().await.unwrap();
 }
