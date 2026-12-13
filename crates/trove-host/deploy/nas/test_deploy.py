@@ -247,6 +247,111 @@ class PluginStaging(unittest.TestCase):
             self.action("plugin-select", before, after)
 
 
+class ExecutorStaging(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.plugins = Path(tmp.name).resolve() / "plugins"
+        self.plugins.mkdir(mode=0o700)
+        manifest = self.plugins / "plugins.json"
+        manifest.write_text('{"plugins":[]}')
+        manifest.chmod(0o400)
+        self.ns = deploy_namespace()
+        self.ns["root"] = self.plugins.parent
+        self.refused = self.ns["Refused"]
+        self.payload = b"synthetic executor"
+        self.digest = hashlib.sha256(self.payload).hexdigest()
+        self.executors = self.plugins / "executors"
+        self.version = self.executors / self.digest
+        self.binary = self.version / "trove-nas"
+
+    def stage(self, data=None, digest=None):
+        self.ns["SOURCE"] = io.BytesIO(self.payload if data is None else data)
+        self.ns["stage_executor"](self.plugins, self.digest if digest is None else digest)
+
+    def verify(self):
+        return self.ns["verify_plugins_tree"](self.plugins, "")
+
+    def test_retries_preserve_immutable_executable_and_reject_corruption(self):
+        for digest in ("../escape", "builtin", "", self.digest.upper(), self.digest[:-1], self.digest + "0"):
+            with self.subTest(digest=digest), self.assertRaisesRegex(self.refused, "invalid_executor_digest"):
+                self.stage(digest=digest)
+        for data in (b"", b"truncated"):
+            with self.assertRaises(self.refused):
+                self.stage(data)
+        self.assertEqual(os.listdir(self.executors), [])
+        self.stage()
+        original = self.binary.stat()
+        self.stage()
+        self.assertTrue(os.path.samestat(original, self.binary.stat()))
+        self.assertEqual(self.binary.read_bytes(), self.payload)
+        self.assertEqual(self.verify(), ([], {}))
+        for path, mode in ((self.executors, 0o700), (self.version, 0o500), (self.binary, 0o500)):
+            self.assertEqual(path.lstat().st_mode & 0o7777, mode)
+            self.assertEqual(path.lstat().st_uid, self.plugins.stat().st_uid)
+            path.chmod(mode | 0o020)
+            with self.assertRaises(self.refused):
+                self.verify()
+            path.chmod(mode)
+        self.binary.chmod(0o700)
+        self.binary.write_bytes(b"mutated")
+        self.binary.chmod(0o500)
+        with self.assertRaisesRegex(self.refused, "executor_sha256_mismatch"):
+            self.stage()
+        self.assertEqual(self.binary.read_bytes(), b"mutated")
+
+    def test_refuse_links_foreign_owners_and_unexpected_entries(self):
+        self.stage()
+        for path in (self.executors, self.version, self.binary):
+            real_lstat = Path.lstat
+
+            def foreign(node):
+                info = real_lstat(node)
+                return os.stat_result((*info[:4], info.st_uid + 1, *info[5:])) if node == path else info
+
+            with patch.object(Path, "lstat", foreign), self.assertRaises(self.refused):
+                self.verify()
+            if path == self.binary:
+                self.version.chmod(0o700)
+            other = path.parent / "other"
+            path.rename(other)
+            path.symlink_to(other)
+            if path == self.binary:
+                self.version.chmod(0o500)
+            with self.assertRaises(self.refused):
+                self.stage()
+            self.assertTrue(path.is_symlink())
+            if path == self.binary:
+                self.version.chmod(0o700)
+            path.unlink()
+            other.rename(path)
+        extra = self.version / "extra"
+        extra.touch()
+        self.version.chmod(0o500)
+        with self.assertRaisesRegex(self.refused, "invalid_executor_tree"):
+            self.verify()
+        self.version.chmod(0o700)
+        extra.unlink()
+        self.version.chmod(0o500)
+        os.link(self.binary, self.plugins.parent / "hardlink")
+        with self.assertRaisesRegex(self.refused, "invalid_plugin_asset"):
+            self.verify()
+
+    def test_executor_status_requires_unique_versions_and_typed_lease_facts(self):
+        builtin = dict(version="builtin", current=False, healthy=True, active=1, pending=2,
+                       oldest_ms=0, blockers=["active"])
+        current = dict(builtin, version=self.digest, current=True, active=0, pending=0, oldest_ms=None, blockers=[])
+        response = self.ns["executor_response"]
+        valid = dict(versions=[builtin, current], retired="")
+        self.assertEqual(response(valid, "executor-status"), valid)
+        for change in (dict(current=False), dict(version="builtin"), dict(version="../a"), dict(healthy=0),
+                       dict(active=True), dict(pending=-1), dict(oldest_ms="1"), dict(blockers=[1])):
+            with self.subTest(change=change), self.assertRaises(self.refused):
+                response(dict(versions=[builtin, dict(current, **change)], retired=""), "executor-status")
+        with self.assertRaises(self.refused):
+            response(dict(valid, retired="builtin"), "executor-retire")
+
+
 class Ownership(unittest.TestCase):
     def setUp(self):
         self.ns = deploy_namespace()

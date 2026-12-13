@@ -1001,6 +1001,45 @@ def verify_plugin_file(path, mode):
         check(os.access(path, os.X_OK), "plugin_not_executable")
 
 
+def executor_digest(value):
+    check(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value), "invalid_executor_digest")
+    return value
+
+
+def executor_root(plugins, create=False):
+    directory = plugins / "executors"
+    owner = plugins.lstat()
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        if not create:
+            return None
+        mkdir_private(directory)
+        if owner.st_uid != os.geteuid():
+            os.chown(directory, owner.st_uid, owner.st_gid, follow_symlinks=False)
+        with history_dir(plugins) as fd:
+            os.fsync(fd)
+        info = directory.lstat()
+    check(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700
+          and info.st_uid == owner.st_uid and directory.resolve() == directory, "invalid_executor_tree")
+    return directory
+
+
+def verify_executor(directory, digest):
+    target = directory / executor_digest(digest)
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        raise Refused("invalid_executor_tree") from None
+    check(stat.S_ISDIR(info.st_mode) and target.resolve() == target
+          and stat.S_IMODE(info.st_mode) == 0o500 and info.st_uid == directory.lstat().st_uid
+          and os.listdir(target) == ["trove-nas"], "invalid_executor_tree")
+    binary = target / "trove-nas"
+    verify_plugin_file(binary, 0o500)
+    check(sha256_file(binary) == digest, "executor_sha256_mismatch")
+    return target
+
+
 def verify_plugins_tree(plugin_root, release=None, *, target=None):
     manifest_path = plugin_root / "plugins.json"
     managed = release is not None
@@ -1070,6 +1109,9 @@ def verify_plugins_tree(plugin_root, release=None, *, target=None):
         check(artifacts.get(target[0]) == target[1], "plugin_manifest_changed")
     if release:
         check(set(os.listdir(plugin_root)) == files, "unexpected_plugin_assets")
+    elif managed and (executors := executor_root(plugin_root)):
+        for digest in os.listdir(executors):
+            verify_executor(executors, digest)
     return data["plugins"], companions_map
 
 
@@ -1802,14 +1844,73 @@ def stage_plugin(release, bundle, owner):
     facts.update(release=release, manifest_sha256=checksum, companions=companions)
 
 
+def stage_executor(plugins, digest):
+    # The upload is a single byte stream. No caller-supplied path enters the tree.
+    executor_digest(digest)
+    owner = plugins.lstat()
+    executors = executor_root(plugins, create=True)
+    # Rename within one parent so the sealed directory never needs write access.
+    with tempfile.TemporaryDirectory(dir=executors, prefix=".upload-") as tmp:
+        candidate = Path(tmp)
+        binary = candidate / "trove-nas"
+        with binary.open("xb") as out:
+            shutil.copyfileobj(SOURCE, out)
+            out.flush()
+            check(out.tell() > 0, "empty_executor")
+            if owner.st_uid != os.geteuid():
+                os.fchown(out.fileno(), owner.st_uid, owner.st_gid)
+            os.fchmod(out.fileno(), 0o500)
+            os.fsync(out.fileno())
+        check(sha256_file(binary) == digest, "executor_sha256_mismatch")
+        target = executors / digest
+        if not target.is_symlink() and not target.exists():
+            with history_dir(candidate) as fd:
+                if owner.st_uid != os.geteuid():
+                    os.fchown(fd, owner.st_uid, owner.st_gid)
+                os.fchmod(fd, 0o500)
+                os.fsync(fd)
+            os.rename(candidate, target)
+            with history_dir(executors) as fd:
+                os.fsync(fd)
+        # A retry must never replace an installed executable or trust its name.
+        verify_executor(executors, digest)
+
+
+def executor_response(result, command):
+    error = "invalid_executor_rollout_response"
+    check(isinstance(result, dict) and isinstance(result.get("versions"), list)
+          and isinstance(result.get("retired"), str), error)
+    if result["retired"]:
+        check(command == "executor-retire", error)
+        executor_digest(result["retired"])
+    seen = set()
+    for row in result["versions"]:
+        check(isinstance(row, dict) and set(row) == {
+            "version", "current", "healthy", "active", "pending", "oldest_ms", "blockers"
+        }, error)
+        version = row["version"]
+        if version != "builtin":
+            executor_digest(version)
+        oldest = row["oldest_ms"]
+        check(version not in seen and type(row["current"]) is bool and type(row["healthy"]) is bool
+              and all(type(row[key]) is int and 0 <= row[key] < 2**64 for key in ("active", "pending"))
+              and (oldest is None or type(oldest) is int and -2**63 <= oldest < 2**63)
+              and isinstance(row["blockers"], list) and all(isinstance(b, str) for b in row["blockers"]), error)
+        seen.add(version)
+    check("builtin" in seen and sum(row["current"] for row in result["versions"]) == 1, error)
+    return dict(versions=result["versions"], retired=result["retired"])
+
+
 def rollout(host, command, *args):
     try:
         raw = compose(host, "exec", "-T", "nas", "trove-nas", "--config", "/config/nas.json",
                       "rollout", command, *args)
     except subprocess.CalledProcessError:
-        raise Refused("plugin_rollout_unavailable" if command == "plugin-status" else
+        raise Refused(command.split("-")[0] + "_rollout_unavailable" if command.endswith("-status") else
                       command.replace("-", "_") + "_failed") from None
     result = json.loads(raw)
+    if command.startswith("executor-"):
+        return executor_response(result, command)
     error = "invalid_plugin_rollout_response"
     check(isinstance(result, dict) and isinstance(result.get("versions"), list)
           and isinstance(result.get("retired"), str), error)
@@ -1848,20 +1949,82 @@ def running_plugin_host(host, values):
           and binds[0]["Source"] == str(plugins) and binds[0].get("RW") is False, "unsafe_plugin_mount")
 
 
-def verify_retiring_release(directory, key):
+def retirement_identity(directory):
     _, binds = release_refs(set((root / "releases").glob("*.env")))
     mounts = read_mounts()
     check(not any(paths_overlap(directory, other, mounts) for other in binds), "external_release_bind")
-    identity = object_identity(directory)
+    return object_identity(directory)
+
+
+def verify_retiring_release(directory, key):
+    identity = retirement_identity(directory)
     verify_plugins_tree(directory, directory.name, target=key)
     return identity
 
 
-def plugin_action(action, args):
+def remove_executor(executors, version, identity):
+    target = verify_executor(executors, version)
+    guard_tree(target)
+    check(object_identity(target) == identity, "directory_identity_mismatch")
+    with history_dir(executors) as parent, history_dir(version, parent) as fd:
+        check(os.fstat(fd).st_ino == identity[1], "directory_identity_mismatch")
+        # Grant write access for unlink only after confirmed retirement.
+        os.fchmod(fd, 0o700)
+        try:
+            os.unlink("trove-nas", dir_fd=fd)
+            os.rmdir(version, dir_fd=parent)
+        except OSError:
+            os.fchmod(fd, 0o500)
+            raise
+        os.fsync(parent)
+
+
+def executor_action(host, action, version):
+    plugins = root / "plugins"
+    executors = executor_root(plugins)
+    if action == "executor-status":
+        check(version is None, "invalid_executor_digest")
+    elif action != "executor-select" or version != "builtin":
+        executor_digest(version)
+    before = rollout(host, "executor-status")
+    if action == "executor-status":
+        facts.update(before)
+        return
+    facts.update(version=version)
+    if action == "executor-update":
+        stage_executor(plugins, version)
+        action = "executor-activate"
+    else:
+        check(any(v["version"] == version for v in before["versions"]), "unknown_executor_version")
+        if version != "builtin":
+            check(executors, "invalid_executor_tree")
+            directory = verify_executor(executors, version)
+            if action == "executor-retire":
+                identity = retirement_identity(directory)
+    started = time.monotonic()
+    try:
+        result = rollout(host, action, version)
+    except Refused:
+        facts["versions_before"] = before["versions"]
+        raise
+    facts.update(result, handshake_elapsed_s=round(time.monotonic() - started, 3))
+    target = next((v for v in result["versions"] if v["version"] == version), None)
+    if action == "executor-retire":
+        check(target is None, "executor_retirement_blocked")
+        check(result["retired"] == version, "executor_retirement_unconfirmed")
+        remove_executor(executors, version, identity)
+        facts["removed_version"] = version
+    else:
+        check(target and target["current"] and target["healthy"], "executor_activation_unconfirmed")
+
+
+def rollout_action(action, args):
     host = pointer("current")
     check(host and host == args.host_release, "current_release_changed")
     values = read_env(env_path(host))
     running_plugin_host(host, values)
+    if action.startswith("executor-"):
+        return executor_action(host, action, args.release)
     before = rollout(host, "plugin-status")
     if action == "plugin-status":
         facts.update(before)
@@ -2113,7 +2276,7 @@ def locked(action, args):
             check("scratch_root" not in reg and "scratch_identity" not in reg, "wrong_project_root")
         if reg.get("pending_layout_upgrade") and action != "upgrade-layout":
             raise Refused("layout_upgrade_incomplete")
-        plugins_only = action.startswith("plugin-") or (action == "state" and args.plugins_only)
+        plugins_only = action.startswith(("plugin-", "executor-")) or (action == "state" and args.plugins_only)
         assert_ownership(*resources(), plugins_only=plugins_only)
         is_read_only = plugins_only or action in ("state", "upgrade-layout") or (
             action in ("prune", "install-deploy", "history-input") and not args.apply)
@@ -2176,10 +2339,10 @@ def locked(action, args):
     elif action == "stage":
         with read_bundle(root) as bundle:
             stage(release, bundle)
-    elif action.startswith("plugin-"):
+    elif action.startswith(("plugin-", "executor-")):
         check(SCRIPT == root / "deploy" and sha256_file(SCRIPT) == reg["deploy_sha256"],
               "wrong_installed_deploy")
-        plugin_action(action, args)
+        rollout_action(action, args)
     elif action == "profile-material":
         check((session["ephemeral"] or args.allow_formal_profile) and release == pointer("current"),
               "ephemeral_profile_required")
@@ -2223,6 +2386,7 @@ def main():
     parser.add_argument("action", choices=["bootstrap", "state", "stage", "import-image", "init", "deploy",
                                            "rollback", "stop", "prune", "ephemeral-down", "abort", "profile-material",
                                            "plugin-stage", "plugin-activate", "plugin-status", "plugin-select", "plugin-retire",
+                                           "executor-update", "executor-status", "executor-select", "executor-retire",
                                            "history-input", "install-deploy", "upgrade-layout"])
     parser.add_argument("release", nargs="?")
     parser.add_argument("--host-release")
