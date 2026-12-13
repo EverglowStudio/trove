@@ -456,6 +456,7 @@ impl Management {
         scope: Option<&TrashScope>,
         request: PromoteLocalMemberRequest,
     ) -> Result<PromoteLocalMemberResponse> {
+        let _work = self.admit_work()?;
         store::known_fields(&request)?;
         store::text(&request.workspace_id, 256)?;
         require_scope(scope, &request.workspace_id)?;
@@ -493,6 +494,7 @@ impl Management {
         scope: Option<&TrashScope>,
         request: PromoteWorkRequest,
     ) -> Result<PromoteWorkResponse> {
+        let _work = self.admit_work()?;
         store::known_fields(&request)?;
         store::text(&request.workspace_id, 256)?;
         require_scope(scope, &request.workspace_id)?;
@@ -996,6 +998,7 @@ impl Management {
         scope: Option<&TrashScope>,
         request: EnrichScanRequest,
     ) -> Result<EnrichScanResponse> {
+        let _work = self.admit_work()?;
         store::known_fields(&request)?;
         store::text(&request.workspace_id, 256)?;
         require_scope(scope, &request.workspace_id)?;
@@ -1090,6 +1093,7 @@ impl Management {
         scope: Option<&TrashScope>,
         request: EnrichFetchRequest,
     ) -> Result<EnrichFetchResponse> {
+        let _work = self.admit_work()?;
         store::known_fields(&request)?;
         store::uuid(&request.run_id)?;
         if request.providers.len() > MAX_FETCH_PROVIDERS {
@@ -1176,6 +1180,7 @@ impl Management {
         scope: Option<&TrashScope>,
         request: EnrichPreviewRequest,
     ) -> Result<EnrichPreviewResponse> {
+        let _work = self.admit_work()?;
         store::known_fields(&request)?;
         store::uuid(&request.run_id)?;
         let accept_threshold = parse_accept_threshold(request.accept_threshold)?;
@@ -1223,6 +1228,7 @@ impl Management {
         scope: Option<&TrashScope>,
         request: EnrichResolveDecisionRequest,
     ) -> Result<EnrichResolveDecisionResponse> {
+        let _work = self.admit_work()?;
         store::known_fields(&request)?;
         store::uuid(&request.run_id)?;
         store::uuid(&request.work_item_id)?;
@@ -1276,6 +1282,7 @@ impl Management {
         scope: Option<&TrashScope>,
         request: EnrichApplyRequest,
     ) -> Result<EnrichApplyResponse> {
+        let _work = self.admit_work()?;
         store::known_fields(&request)?;
         store::uuid(&request.run_id)?;
         let explicit_threshold = parse_optional_accept_threshold(request.accept_threshold)?;

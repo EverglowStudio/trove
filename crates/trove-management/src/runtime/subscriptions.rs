@@ -161,6 +161,7 @@ impl Management {
         &self,
         r: EnsureSubscriptionRequest,
     ) -> Result<SubscriptionEntry> {
+        let _work = self.admit_work()?;
         store::uuid(&r.command_id)?;
         let requested: SubscriptionDraft = payload(&r.draft_json)?;
         requested.validate().map_err(catalog_error)?;
@@ -224,6 +225,7 @@ impl Management {
         &self,
         r: UpdateSubscriptionRequest,
     ) -> Result<SubscriptionEntry> {
+        let _work = self.admit_work()?;
         store::uuid(&r.command_id)?;
         let key = r
             .key
@@ -458,6 +460,11 @@ impl Management {
         &self,
         r: SetSubscriptionEnabledRequest,
     ) -> Result<SubscriptionEntry> {
+        let _work = if r.enabled {
+            self.admit_work()?
+        } else {
+            self.continue_work()?
+        };
         let key = r
             .key
             .into_option()
@@ -509,6 +516,7 @@ impl Management {
         &self,
         request: RunSubscriptionNowRequest,
     ) -> Result<RunSubscriptionNowReceipt> {
+        let _work = self.admit_work()?;
         store::known_fields(&request)?;
         store::uuid(&request.command_id)?;
         let key = request
@@ -779,6 +787,7 @@ impl Management {
         &self,
         r: PutSubscriptionBackfillRequest,
     ) -> Result<SubscriptionEntry> {
+        let _work = self.admit_work()?;
         let key = r
             .key
             .as_option()
@@ -820,6 +829,7 @@ impl Management {
         &self,
         r: SeedSubscriptionRuntimeRequest,
     ) -> Result<SubscriptionEntry> {
+        let _work = self.admit_work()?;
         let key = r
             .key
             .as_option()

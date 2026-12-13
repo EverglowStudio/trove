@@ -1,0 +1,247 @@
+//! Real SQLite, route actor and Management dispatcher, without a provider process.
+use super::*;
+use crate::external::{CancelOperation, DispatchOperation};
+use uuid::Uuid;
+use weft_route::{AcquireRoute, RouteSelection};
+
+async fn ready(manager: &Management, token: &str) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let status = manager.drain_status(token.into()).await.unwrap();
+            if status.ready {
+                assert_eq!((status.active, status.queued, status.routes), (0, 0, 0));
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn deadline_reopens_admission_and_fences_stale_operators() {
+    let f = Fixture::local().await;
+    let m = &f.manager;
+    let source = f.source("file-0").await;
+    for invalid in [0, 900_001, u64::MAX] {
+        assert!(matches!(
+            m.begin_drain(invalid).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    // The first poll fences new work synchronously. Cancelling this observer
+    // before the initial database snapshot returns must release the fence.
+    let db = m.store.begin().await.unwrap();
+    let mut abandoned = Box::pin(m.begin_drain(900_000));
+    assert!(futures::poll!(abandoned.as_mut()).is_pending());
+    assert!(matches!(m.admit_work(), Err(Error::Conflict)));
+    drop(abandoned);
+    db.commit().await.unwrap();
+
+    let first = m.begin_drain(900_000).await.unwrap();
+    assert!((1..=900_000).contains(&first.remaining_ms));
+    assert!(matches!(m.begin_drain(1).await, Err(Error::Conflict)));
+    assert!(m.resume_drain(id()).await.is_err());
+    assert!(m.seal_drain(id()).await.is_err());
+    assert!(matches!(
+        m.submit(submit(&source, false)).await,
+        Err(Error::Conflict)
+    ));
+
+    // The token is valid when seal starts, but its deadline passes while the
+    // sole SQLite writer connection is still checked out.
+    let db = m.store.begin().await.unwrap();
+    let mut seal = Box::pin(m.seal_drain(first.token.clone()));
+    assert!(futures::poll!(seal.as_mut()).is_pending());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(900_000)).await;
+    assert!(seal.await.is_err());
+    assert!(m.drain_status(first.token.clone()).await.is_err());
+    assert!(m.seal_drain(first.token.clone()).await.is_err());
+    tokio::time::resume();
+    db.commit().await.unwrap();
+    let job = m.submit(submit(&source, false)).await.unwrap();
+    let next = m.begin_drain(30_000).await.unwrap();
+    assert_ne!(first.token, next.token);
+    assert!(m.resume_drain(first.token).await.is_err());
+    assert!(matches!(
+        m.submit(submit(&source, false)).await,
+        Err(Error::Conflict)
+    ));
+    let resumed = m.resume_drain(next.token.clone()).await.unwrap();
+    assert!(!resumed.ready);
+    assert_eq!(resumed.remaining_ms, 0);
+    assert!(m.drain_status(next.token).await.is_err());
+    assert_eq!(m.cancel(&job.command_id).await.unwrap().state, "cancelled");
+
+    let last = m.begin_drain(30_000).await.unwrap();
+    let db = m.store.begin().await.unwrap();
+    let mut resume = Box::pin(m.resume_drain(last.token.clone()));
+    assert!(futures::poll!(resume.as_mut()).is_pending());
+    drop(resume);
+    assert!(m.admit_work().is_ok());
+    assert!(m.seal_drain(last.token).await.is_err());
+    db.commit().await.unwrap();
+    f.close().await;
+}
+
+#[tokio::test]
+async fn detached_submit_fences_seal_through_binding_queue_and_cancel() {
+    let f = Fixture::local().await;
+    let m = &f.manager;
+    let source = f.source("file-1").await;
+    let input = submit(&source, false);
+    let command = input.command_id.clone();
+    // Hold the selector read before the binding transaction. The dispatcher
+    // owns the intent but neither a durable row nor an execution exists yet.
+    let gate = m.store.plugin_defaults.write().await;
+    let mut observer = Box::pin(m.submit(input));
+    assert!(futures::poll!(observer.as_mut()).is_pending());
+    drop(observer);
+
+    let status = m.begin_drain(30_000).await.unwrap();
+    assert!(!status.ready && status.active > 0);
+    assert_eq!(status.queued, 0);
+    assert!(m.seal_drain(status.token.clone()).await.is_err());
+    drop(gate);
+    tokio::time::timeout(WAIT, async {
+        while m.drain_status(status.token.clone()).await.unwrap().queued != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(m.job(&command).await.unwrap().state, "pending");
+    assert!(matches!(
+        m.start(direct(&command)).await,
+        Err(Error::Conflict)
+    ));
+    assert!(m.seal_drain(status.token.clone()).await.is_err());
+    assert_eq!(m.cancel(&command).await.unwrap().state, "cancelled");
+    ready(m, &status.token).await;
+
+    // A cancellation/cleanup racing the status report must still block seal.
+    let tail = m.continue_work().unwrap();
+    assert!(m.seal_drain(status.token.clone()).await.is_err());
+    drop(tail);
+    let sealed = m.seal_drain(status.token.clone()).await.unwrap();
+    assert!(sealed.ready);
+    assert!(!m.stop.is_cancelled());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    assert!(m.resume_drain(status.token).await.is_err());
+    assert!(matches!(
+        m.submit(submit(&source, false)).await,
+        Err(Error::Closed)
+    ));
+    assert!(matches!(m.begin_drain(30_000).await, Err(Error::Closed)));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn running_lease_and_route_block_seal_while_heartbeat_and_cleanup_continue() {
+    let f = Fixture::local().await;
+    let m = &f.manager;
+    let source = f.source("file-2").await;
+    let job = m.submit(submit(&source, false)).await.unwrap();
+    let key = store::job_key(&job.command_id).unwrap();
+    let claim = m
+        .ingest
+        .jobs()
+        .claim(&key, &m.store.node_id, "worker", 30_000)
+        .await
+        .unwrap();
+    let route = m
+        .routes
+        .as_ref()
+        .unwrap()
+        .acquire(
+            AcquireRoute {
+                plugin_id: "fixture".into(),
+                request_id: id(),
+                attempt: 1,
+                selection: RouteSelection::Direct,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let status = m.begin_drain(30_000).await.unwrap();
+    assert!(status.active > 0 && !status.ready);
+    assert_eq!((status.queued, status.routes), (0, 1));
+    assert!(matches!(
+        m.claim_subscription_pull("worker", "test", "", None).await,
+        Err(Error::Conflict)
+    ));
+    m.heartbeat_subscription_pull(&claim.lease_proof())
+        .await
+        .unwrap();
+    assert!(m.seal_drain(status.token.clone()).await.is_err());
+    m.ingest.jobs().pause(&claim).await.unwrap();
+    assert!(m.seal_drain(status.token.clone()).await.is_err());
+    route.release().await.unwrap();
+    ready(m, &status.token).await;
+    let (resume, seal) = tokio::join!(
+        m.resume_drain(status.token.clone()),
+        m.seal_drain(status.token.clone()),
+    );
+    assert_ne!(resume.is_ok(), seal.is_ok());
+    assert_eq!(m.admit_work().is_ok(), resume.is_ok());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn new_billing_and_previews_are_fenced_but_read_and_withdrawal_remain_live() {
+    let f = Fixture::local().await;
+    let m = &f.manager;
+    let operation_id = crate::external::tests::selected(&m.store)
+        .await
+        .operation
+        .id;
+    let status = m.begin_drain(30_000).await.unwrap();
+    let before = m.get_operation(operation_id).await.unwrap();
+    let error = m
+        .dispatch_operation(DispatchOperation {
+            command_id: Uuid::now_v7(),
+            operation_id,
+            expected_revision: 1,
+            confirmation_id: Uuid::now_v7(),
+            route: RouteChoice::default(),
+            context: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(error.cause, Error::Conflict));
+    assert_eq!(m.get_operation(operation_id).await.unwrap(), before);
+    assert!(matches!(
+        m.run_subscription_now(Default::default()).await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        m.put_subscription_backfill(PutSubscriptionBackfillRequest {
+            dry_run: true,
+            ..Default::default()
+        })
+        .await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        m.rpc_enrich_preview(None, Default::default()).await,
+        Err(Error::Conflict)
+    ));
+    let cancelled = m
+        .cancel_operation(CancelOperation {
+            command_id: Uuid::now_v7(),
+            operation_id,
+            expected_revision: 1,
+        })
+        .await
+        .unwrap();
+    assert!(cancelled.cancel_requested && cancelled.locally_drained);
+    ready(m, &status.token).await;
+    m.seal_drain(status.token).await.unwrap();
+    f.close().await;
+}

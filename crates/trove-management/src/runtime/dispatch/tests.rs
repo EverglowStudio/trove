@@ -4,6 +4,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
 use weft_plugin_host::{Endpoint, Executable};
 
+mod drain;
+
 const WAIT: Duration = Duration::from_secs(15);
 
 fn id() -> String {
@@ -19,7 +21,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn open(gate: Option<&Path>) -> Self {
+    async fn local() -> Self {
         let root = tempfile::Builder::new()
             .prefix("dispatch-")
             .tempdir_in("/tmp")
@@ -67,6 +69,17 @@ impl Fixture {
             })
             .await
             .unwrap();
+        Self {
+            root,
+            manager,
+            owner,
+            files,
+            host,
+        }
+    }
+
+    async fn open(gate: Option<&Path>) -> Self {
+        let fixture = Self::local().await;
         let mut exe = Executable::new(std::env::var_os("WEFT_PROTOCOL_FIXTURE_BIN").unwrap());
         exe.env
             .insert("WEFT_FIXTURE_FILE_BYTES".into(), "1024".into());
@@ -76,7 +89,8 @@ impl Fixture {
                 gate.as_os_str().to_owned(),
             );
         }
-        manager
+        fixture
+            .manager
             .register(
                 Registration {
                     plugin_id: "fixture".into(),
@@ -89,13 +103,7 @@ impl Fixture {
             )
             .await
             .unwrap();
-        Self {
-            root,
-            manager,
-            owner,
-            files,
-            host,
-        }
+        fixture
     }
 
     async fn mutate(&self, value: record::Value) {

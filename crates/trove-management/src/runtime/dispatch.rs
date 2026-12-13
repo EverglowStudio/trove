@@ -2,15 +2,18 @@
 use super::scheduler::ProjectionFailure;
 use super::*;
 use std::{
-    collections::BTreeSet,
     ops::Bound::{Excluded, Unbounded},
     sync::Weak,
 };
 use tokio::sync::{mpsc, oneshot};
 
 pub(super) enum Command {
-    Submit(Submit, oneshot::Sender<Result<Job>>),
-    Recover(Option<String>, oneshot::Sender<Result<()>>),
+    Submit(Submit, oneshot::Sender<Result<Job>>, TaskTrackerToken),
+    Recover(
+        Option<String>,
+        oneshot::Sender<Result<()>>,
+        TaskTrackerToken,
+    ),
 }
 
 pub(super) async fn run(
@@ -18,7 +21,7 @@ pub(super) async fn run(
     stop: CancellationToken,
     mut commands: mpsc::Receiver<Command>,
 ) -> Result<()> {
-    let mut pending = BTreeSet::<String>::new();
+    let mut pending = BTreeMap::<String, TaskTrackerToken>::new();
     let mut cursor = String::new();
     let mut retry = tokio::time::interval(Duration::from_secs(1));
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -34,12 +37,12 @@ pub(super) async fn run(
                 let batch = if low { 1 } else { 8 };
                 for _ in 0..pending.len().min(batch) {
                     let id = pending.range::<String, _>((Excluded(&cursor), Unbounded)).next()
-                        .or_else(|| pending.first()).expect("nonempty retry batch").clone();
+                        .or_else(|| pending.first_key_value()).expect("nonempty retry batch").0.clone();
                     if matches!(manager.admission.lock().expect("management admission").execution_capacity(&id), Err(Error::Capacity)) {
                         break;
                     }
                     cursor.clone_from(&id);
-                    pending.remove(&id);
+                    let _work = pending.remove(&id);
                     let attempt = async {
                         let binding = manager.store.binding(&id).await?;
                         dispatch(&manager, &binding, None, &mut pending).await
@@ -52,7 +55,7 @@ pub(super) async fn run(
             command = commands.recv() => {
                 let (Some(command), Some(manager)) = (command, manager.upgrade()) else { return Ok(()) };
                 match command {
-                    Command::Submit(input, reply) => {
+                    Command::Submit(input, reply, _work) => {
                         let result = async {
                             let (binding, record) = manager.store.bind_job(input).await?;
                             if binding.start_on_submit {
@@ -70,7 +73,7 @@ pub(super) async fn run(
                         .await;
                         let _ = reply.send(result);
                     }
-                    Command::Recover(plugin, reply) => {
+                    Command::Recover(plugin, reply, _work) => {
                         let result = recover(&manager, plugin.as_deref(), &mut pending).await;
                         let _ = reply.send(result);
                     }
@@ -83,7 +86,7 @@ pub(super) async fn run(
 async fn recover(
     manager: &Management,
     plugin: Option<&str>,
-    pending: &mut BTreeSet<String>,
+    pending: &mut BTreeMap<String, TaskTrackerToken>,
 ) -> Result<()> {
     let mut after = String::new();
     loop {
@@ -114,7 +117,7 @@ async fn dispatch(
     manager: &Management,
     binding: &Binding,
     submitted: Option<&JobRecord>,
-    pending: &mut BTreeSet<String>,
+    pending: &mut BTreeMap<String, TaskTrackerToken>,
 ) -> Result<()> {
     if binding.request.incremental.is_some() {
         return Ok(());
@@ -219,7 +222,9 @@ async fn dispatch(
     {
         Ok(_) => Ok(()),
         Err(e) if matches!(e, Error::Capacity) || storage_exhausted(&e) => {
-            pending.insert(id.to_owned());
+            // Capacity retries can belong to a paused attempt or a processing
+            // tail with no pending SQL row. Retain ownership between turns.
+            pending.insert(id.to_owned(), manager.continue_work()?);
             Ok(())
         }
         Err(Error::Conflict)

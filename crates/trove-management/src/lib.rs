@@ -82,8 +82,8 @@ pub use runtime::subscription_pull;
 pub use runtime::versions::{PluginInput, PluginVersion, PluginVersions};
 #[cfg(unix)]
 pub use runtime::{
-    CaptureWritebackPage, Execution, JobProgressStream, Management, PluginCacheSnapshot,
-    PluginHealth, PluginObserver, provider_views_from_plugins,
+    CaptureWritebackPage, DrainStatus, Execution, JobProgressStream, Management,
+    PluginCacheSnapshot, PluginHealth, PluginObserver, provider_views_from_plugins,
 };
 #[cfg(unix)]
 pub use store::ManagementStore;

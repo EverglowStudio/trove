@@ -11,6 +11,7 @@ impl Management {
         key: &PlacementKey,
         work: (Arc<dyn ReleaseWorker>, FileUse),
     ) -> Result<Execution> {
+        let _work = self.admit_work()?;
         let placement = self.store.placement(key).await?;
         if placement.artifact().is_none() {
             return Err(Error::Conflict);

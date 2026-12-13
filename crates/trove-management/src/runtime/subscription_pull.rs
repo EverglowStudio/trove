@@ -113,6 +113,7 @@ impl Management {
         after_waiting_command: &str,
         ready: Option<&CredentialReady>,
     ) -> Result<PullClaim<(String, Start, JobClaim)>> {
+        let _work = self.admit_work()?;
         if !after_waiting_command.is_empty() {
             store::uuid(after_waiting_command)?;
         }
@@ -372,6 +373,7 @@ impl Management {
     }
 
     pub async fn heartbeat_subscription_pull(&self, proof: &JobLeaseProof) -> Result<()> {
+        let _work = self.continue_work()?;
         let jobs = self.ingest.jobs();
         let claim = jobs.bind_lease(proof).await?;
         jobs.heartbeat(&claim, LEASE_MS).await?;
@@ -379,6 +381,7 @@ impl Management {
     }
 
     pub async fn next_subscription_pull_work(&self, proof: &JobLeaseProof) -> Result<PullWork> {
+        let _work = self.continue_work()?;
         let jobs = self.ingest.jobs();
         let claim = jobs
             .bind_lease(proof)
@@ -416,6 +419,7 @@ impl Management {
         proof: &JobLeaseProof,
         update: PullUpdate,
     ) -> Result<bool> {
+        let _work = self.continue_work()?;
         let jobs: &JobStore = self.ingest.jobs();
         let claim = jobs
             .bind_lease(proof)
@@ -510,6 +514,7 @@ impl Management {
         file: &FileDelivery,
         file_use: &weft_core::files::FileUse,
     ) -> Result<PullAdmission> {
+        let _work = self.continue_work()?;
         let jobs = self.ingest.jobs();
         let mut lost = false;
         loop {
@@ -628,6 +633,7 @@ impl Management {
         delivery: &FileDelivery,
         _use: &weft_core::files::FileUse,
     ) -> Result<Option<PublicationReceipt>> {
+        let _work = self.continue_work()?;
         let receipt = jobs::deliver_with_exclusion(
             &self.platform,
             proof,
@@ -640,6 +646,7 @@ impl Management {
     }
 
     pub async fn complete_subscription_pull(&self, proof: &JobLeaseProof) -> Result<()> {
+        let _work = self.continue_work()?;
         let jobs = self.ingest.jobs();
         let claim = jobs
             .bind_lease(proof)

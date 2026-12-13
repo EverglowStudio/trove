@@ -120,6 +120,7 @@ impl Management {
         }
         // Reuse the original execution capacity. Completed observers are evicted
         // here; durable history belongs solely to the retention row.
+        admission.require_open()?;
         admission
             .retentions
             .runs

@@ -5,6 +5,8 @@ mod subscriptions;
 pub use capture::CaptureWritebackPage;
 mod controls;
 mod dispatch;
+mod drain;
+pub use drain::DrainStatus;
 pub(crate) mod enrichment;
 pub(crate) mod execution;
 mod external;
@@ -33,6 +35,7 @@ use std::{
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 use trove_browser_contract::rules::{Declaration, ValidatedDeclaration};
 use trove_core::library::views::{ProviderManifestMetadata, ProviderViewSpec};
 use weft_core::task::Owned;
@@ -58,6 +61,8 @@ impl Execution {
 }
 pub(crate) struct Admission {
     pub(crate) closed: bool,
+    drain: Option<drain::Lease>,
+    work: TaskTracker,
     pub(crate) retentions: crate::placement::retention::admission::RetentionAdmission,
     external: external::ExternalAdmission,
     executions: BTreeMap<String, Execution>,
@@ -391,6 +396,8 @@ impl Management {
             diagnostics,
             admission: Mutex::new(Admission {
                 closed: false,
+                drain: None,
+                work: TaskTracker::new(),
                 retentions: Default::default(),
                 external: Default::default(),
                 executions: BTreeMap::new(),
@@ -431,6 +438,7 @@ impl Management {
         registration: Registration,
         declaration: Option<Declaration>,
     ) -> Result<Plugin> {
+        let _work = self.admit_work()?;
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
@@ -492,7 +500,7 @@ impl Management {
         drop(plugins);
         drop(_reg_guard);
         if let Err(error) = self.activate_plugin(&plugin_id).await {
-            return Error::combine(Err(error), self.remove_plugin(&plugin_id).await);
+            return Error::combine(Err(error), self.remove_registered_plugin(&plugin_id).await);
         }
         Ok(result)
     }
@@ -511,6 +519,7 @@ impl Management {
         if items.is_empty() {
             return Ok(Vec::new());
         }
+        let work = self.admit_work()?;
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
@@ -541,7 +550,9 @@ impl Management {
         let registry = self.registry.clone();
         let diagnostics = self.diagnostics.clone();
 
+        let commit = work.clone();
         let owned_commit = tokio::spawn(async move {
+            let _work = commit;
             let _reg_guard = registration_lock.lock_owned().await;
             if _reg_guard.is_some() {
                 return Err(Error::Conflict);
@@ -726,7 +737,7 @@ impl Management {
             if let Err(error) = self.dispatch_recovery(Some(plugin_id.clone())).await {
                 let mut err = Err(error);
                 for id in &committed_ids {
-                    err = Error::combine(err, self.remove_plugin(id).await);
+                    err = Error::combine(err, self.remove_registered_plugin(id).await);
                 }
                 return err;
             }
@@ -735,7 +746,7 @@ impl Management {
         if let Err(error) = self.store.notify_storage_changed().await {
             let mut err = Err(error);
             for id in &committed_ids {
-                err = Error::combine(err, self.remove_plugin(id).await);
+                err = Error::combine(err, self.remove_registered_plugin(id).await);
             }
             return err;
         }
@@ -747,6 +758,7 @@ impl Management {
         plugin: PluginHandle,
         declaration: Option<Declaration>,
     ) -> Result<()> {
+        let _work = self.admit_work()?;
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
@@ -815,6 +827,10 @@ impl Management {
         self.store.notify_storage_changed().await
     }
     pub async fn remove_plugin(&self, id: &str) -> Result<()> {
+        let _work = self.admit_work()?;
+        self.remove_registered_plugin(id).await
+    }
+    async fn remove_registered_plugin(&self, id: &str) -> Result<()> {
         let guard = self.registration_lock.lock().await;
         if guard.is_some() {
             return Err(Error::Conflict);
@@ -854,24 +870,27 @@ impl Management {
         self.registry.ensure_healthy_plugin(id).await
     }
     pub async fn submit(&self, input: Submit) -> Result<Job> {
+        let work = self.admit_work()?;
         let (reply, response) = tokio::sync::oneshot::channel();
         self.dispatcher
-            .send(dispatch::Command::Submit(input, reply))
+            .send(dispatch::Command::Submit(input, reply, work))
             .await
             .map_err(|_| Error::Closed)?;
         response.await.map_err(|_| Error::Closed)?
     }
 
     pub(crate) async fn dispatch_recovery(&self, plugin: Option<String>) -> Result<()> {
+        let work = self.continue_work()?;
         let (reply, response) = tokio::sync::oneshot::channel();
         self.dispatcher
-            .send(dispatch::Command::Recover(plugin, reply))
+            .send(dispatch::Command::Recover(plugin, reply, work))
             .await
             .map_err(|_| Error::Closed)?;
         response.await.map_err(|_| Error::Closed)?
     }
 
     pub async fn pause(&self, id: &str) -> Result<Job> {
+        let _work = self.continue_work()?;
         let binding = self.store.binding(id).await?;
         let _ = self.ingest.pause_by_user(&binding.request.key).await?;
         // Wake any active execution still waiting on scratch admission or pre-claim
@@ -1086,6 +1105,7 @@ impl Management {
         })
     }
     pub async fn resolve_local_source(&self, request: ResolveLocal) -> Result<Receipt> {
+        let _work = self.admit_work()?;
         store::uuid(&request.command_id)?;
         store::uuid(&request.source_id)?;
         let root = std::path::Path::new(&request.root);

@@ -6,6 +6,7 @@ use weft_ingest::jobs::{JobRecord, JobState, JobStore};
 
 impl Management {
     pub async fn set_placement_recovery(&self, processor: PlacementRecovery) -> Result<()> {
+        let _work = self.admit_work()?;
         *self.placement_recovery.lock().expect("placement recovery") = Some(processor);
         self.dispatch_recovery(None).await
     }
@@ -22,6 +23,7 @@ impl Management {
     }
     /// Freeze the binding, placement and idempotent ingest submission in one transaction.
     pub async fn submit_placement(&self, intent: PlacementIntent) -> Result<PlacementSnapshot> {
+        let _work = self.admit_work()?;
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
@@ -40,6 +42,7 @@ impl Management {
         start: crate::api::Start,
         processor: (Arc<dyn PlacementProcessor>, weft_core::files::FileUse),
     ) -> Result<crate::Execution> {
+        let _work = self.admit_work()?;
         let binding = self.store.placement_binding(key).await?;
         if binding.request.key.command_id != start.command_id {
             return Err(Error::Conflict);

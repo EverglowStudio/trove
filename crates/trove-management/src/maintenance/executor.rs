@@ -64,6 +64,11 @@ impl Management {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
+        let _work = match &command {
+            Command::PutPlan { .. } | Command::Trigger { .. } => Some(self.admit_work()?),
+            Command::Cancel { .. } => Some(self.continue_work()?),
+            _ => None,
+        };
         let now_ms = now()?;
         match command {
             Command::PutPlan {
@@ -172,7 +177,9 @@ impl Management {
     }
 
     async fn maintenance_tick(&self, stop: &HostStop) -> Result<()> {
-        self.store.admit_due_maintenance(now()?).await?;
+        if let Ok(_work) = self.admit_work() {
+            self.store.admit_due_maintenance(now()?).await?;
+        }
         let mut after = String::new();
         loop {
             let candidates = self.store.maintenance_candidates(&after).await?;
@@ -190,6 +197,7 @@ impl Management {
     }
 
     async fn maintenance_one(&self, run: ActiveRun, stop: &HostStop) -> Result<bool> {
+        let _work = self.continue_work()?;
         let mut next = run.progress.clone();
         let now_ms = now()?;
         let _turn = self.begin_maintenance_turn(next.id)?;

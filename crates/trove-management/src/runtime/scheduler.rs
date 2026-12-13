@@ -157,6 +157,7 @@ impl QueueEvent {
 }
 
 struct PreparedCheck {
+    work: TaskTrackerToken,
     provider_id: String,
     deleted: bool,
     run: runs::Model,
@@ -720,6 +721,7 @@ impl Management {
                     return Ok(None);
                 };
                 return Ok(Some(PreparedCheck {
+                    work: self.continue_work()?,
                     provider_id,
                     deleted: true,
                     run,
@@ -731,6 +733,16 @@ impl Management {
                 .store
                 .observe_subscription(workspace, &item, now)
                 .await?;
+            // Only a frozen occurrence may cross the drain fence. Recheck
+            // under the subscription gate, never from the stale due scan.
+            let work = if state.active_command_id.is_some() && state.paused_reason.is_none() {
+                self.continue_work()?
+            } else {
+                let Ok(work) = self.admit_work() else {
+                    return Ok(None);
+                };
+                work
+            };
             let mut reclaim_abandoned = None;
             let mut left_pause = false;
             let mut account_guard: Option<AccountRunGuard> = None;
@@ -803,6 +815,7 @@ impl Management {
                         guard.suppress_wake();
                     }
                     return Ok(Some(PreparedCheck {
+                        work,
                         provider_id: item.subscription.source_provider,
                         deleted: false,
                         run,
@@ -875,6 +888,7 @@ impl Management {
                 if let Some(run) = run {
                     tracing::info!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,phase=TaskPhase::Queued as i32,"subscription admitted");
                     Ok(Some(PreparedCheck {
+                        work,
                         provider_id: item.subscription.source_provider,
                         deleted: false,
                         run,
@@ -902,6 +916,7 @@ impl Management {
         prepared: PreparedCheck,
     ) -> Result<Option<BlockedCommand>> {
         let PreparedCheck {
+            work: _work,
             provider_id,
             deleted,
             run,

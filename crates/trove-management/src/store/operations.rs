@@ -228,6 +228,63 @@ impl ManagementStore {
         .await
     }
 
+    /// One snapshot covers remote leases, previews without an ingest row, and
+    /// subscription settlement after the original ingest job became terminal.
+    pub(crate) async fn drain_counts(&self) -> Result<(u64, u64)> {
+        use sea_orm::sea_query::{Cond, JoinType, UnionType};
+        let count = || Func::count(Expr::col(Asterisk));
+        let outstanding = |table: &'static str| {
+            Cond::all()
+                .add(Expr::col((table, "target_node")).eq(&self.node_id))
+                .add(Expr::col((table, "state")).is_in(["pending", "running"]))
+        };
+        let mut query = Query::select();
+        query
+            .column(("j", "state"))
+            .expr(count())
+            .from_as("weft_ingest_job", "j")
+            .cond_where(outstanding("j"))
+            .group_by_col(("j", "state"))
+            .union(
+                UnionType::All,
+                Query::select()
+                    .expr(Expr::val("subscription"))
+                    .expr(count())
+                    .from_as(entities::subscription_runtime::Entity, "s")
+                    .join_as(
+                        JoinType::LeftJoin,
+                        "weft_ingest_job",
+                        "j",
+                        outstanding("j")
+                            .add(Expr::col(("j", "namespace")).eq("trove"))
+                            .add(Expr::col(("s", "active_command_id")).equals(("j", "command_id"))),
+                    )
+                    .and_where(Expr::col(("s", "active_command_id")).is_not_null())
+                    .and_where(Expr::col(("s", "paused_reason")).is_null())
+                    .and_where(Expr::col(("j", "command_id")).is_null())
+                    .to_owned(),
+            )
+            .union(
+                UnionType::All,
+                Query::select()
+                    .expr(Expr::val("maintenance"))
+                    .expr(count())
+                    .from(crate::maintenance::schema::TABLES[1])
+                    .and_where(Expr::col("terminal").eq(false))
+                    .to_owned(),
+            );
+        let (mut active, mut queued) = (0, 0);
+        for row in self.connection.query_all(&query).await? {
+            let n = u64::try_from(row.try_get_by_index::<i64>(1)?).map_err(|_| Error::Schema)?;
+            match row.try_get_by_index::<String>(0)?.as_str() {
+                "pending" => queued = n,
+                "running" | "subscription" | "maintenance" => active += n,
+                _ => return Err(Error::Schema),
+            }
+        }
+        Ok((active, queued))
+    }
+
     pub(crate) async fn database_bytes(&self) -> Result<u64> {
         let mut query = Query::select();
         match self.connection.get_database_backend() {

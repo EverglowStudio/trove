@@ -43,6 +43,15 @@ pub(super) struct ExternalAdmission {
     active: BTreeMap<Uuid, Active>,
 }
 
+impl ExternalAdmission {
+    pub(super) fn running(&self) -> usize {
+        self.active
+            .values()
+            .filter(|value| value.done.completed().is_none())
+            .count()
+    }
+}
+
 #[derive(Clone)]
 struct Worker {
     platform: Arc<Store>,
@@ -73,6 +82,28 @@ enum Command {
     List(OperationPage),
 }
 
+impl Command {
+    fn allowed_during_drain(&self) -> bool {
+        use crate::account_inventory::Action;
+        match self {
+            // Only the scheduler can construct InventoryPull. Its original
+            // admission spans the claim, refresh, apply and settlement.
+            Self::InventoryPull(_) | Self::Cancel(..) | Self::Get(_) | Self::List(_) => true,
+            Self::AccountInventory(action) => matches!(
+                action.as_ref(),
+                Action::GetBatch { .. }
+                    | Action::GetRule { .. }
+                    | Action::ListAssociations { .. }
+                    | Action::List { .. }
+                    | Action::GetCancellation { .. }
+                    | Action::ListAutoCancels { .. }
+                    | Action::RevokeAutoCancel { .. }
+            ),
+            _ => false,
+        }
+    }
+}
+
 fn call_error(error: CallError) -> Error {
     Error::IntegrationCall(Arc::new(error))
 }
@@ -92,12 +123,11 @@ impl Management {
         if admission.closed {
             return Err(Error::Closed);
         }
-        let active = &mut admission.external.active;
         let inventory_pull = matches!(&command, Command::InventoryPull(_));
         let account_query = matches!(&command, Command::ResolveAccount(_));
         let page_metadata_query = matches!(&command, Command::PageMetadata(_));
         let session = matches!(&command, Command::Session(_));
-        if let Some(previous) = active.get(&id) {
+        if let Some(previous) = admission.external.active.get(&id) {
             if previous.digest != digest
                 || previous.inventory_pull != inventory_pull
                 || previous.operation != operation
@@ -113,6 +143,10 @@ impl Management {
             // Explicit Publish may resume the same original weft-ingest command after
             // an interrupted local attempt. Paid Dispatch never uses this path.
         }
+        if !command.allowed_during_drain() {
+            admission.require_open()?;
+        }
+        let active = &mut admission.external.active;
         active.retain(|_, value| value.done.completed().is_none());
         if active.len() >= 128 {
             return Err(Error::Capacity);

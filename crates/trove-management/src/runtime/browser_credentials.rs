@@ -76,6 +76,7 @@ impl Management {
         &self,
         request: RefreshBrowserCredentialRequest,
     ) -> Result<CredentialStatus> {
+        let _work = self.admit_work()?;
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
@@ -116,6 +117,7 @@ impl Management {
         bytes: Vec<u8>,
         command_id: &str,
     ) -> Result<CredentialStatus> {
+        let _work = self.admit_work()?;
         let status = self
             .store
             .put_credential_without_inventory_wake(account_id, expected_revision, bytes, command_id)
@@ -133,6 +135,7 @@ impl Management {
         bytes: Vec<u8>,
         command_id: &str,
     ) -> Result<CredentialStatus> {
+        let _work = self.admit_work()?;
         let status = self
             .store
             .resolve_credential_without_inventory_wake(
@@ -155,6 +158,7 @@ impl Management {
         bytes: Vec<u8>,
         command_id: &str,
     ) -> Result<CredentialStatus> {
+        let _work = self.admit_work()?;
         let status = self
             .store
             .restore_credential_without_inventory_wake(

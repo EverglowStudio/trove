@@ -38,6 +38,7 @@ impl Management {
     /// Admission owns the complete future, including route acquisition/release.
     /// Credentials are read afresh inside each explicitly requested attempt.
     pub async fn start(&self, request: Start) -> Result<Execution> {
+        let _work = self.admit_work()?;
         self.start_file(request, None, None, None).await
     }
 
