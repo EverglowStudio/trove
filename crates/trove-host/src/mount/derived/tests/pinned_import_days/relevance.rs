@@ -30,6 +30,7 @@ struct DateFixture {
     library: Library,
     space: ItemSpaceKey,
     subscription: String,
+    tag: String,
     old_file: String,
     directory: tempfile::TempDir,
 }
@@ -75,7 +76,7 @@ impl DateFixture {
             .await
             .unwrap()
             .item_id;
-        library
+        let tag = library
             .catalog()
             .create(
                 id(),
@@ -90,7 +91,9 @@ impl DateFixture {
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+            .created_items["record"]
+            .clone();
         let old_file = publish(
             &library,
             &owner,
@@ -143,12 +146,20 @@ impl DateFixture {
             library,
             space,
             subscription,
+            tag,
             old_file,
             directory,
         }
     }
 
     async fn publish_file(&self, name: &str, instant: i64) -> String {
+        let (item_id, file) = self.stage_file(name, instant).await;
+        self.project_file(name, instant, &item_id, &file, None)
+            .await;
+        item_id
+    }
+
+    async fn stage_file(&self, name: &str, instant: i64) -> (String, ItemFile) {
         let input = self.directory.path().join("publication");
         std::fs::write(&input, name.as_bytes()).unwrap();
         let owner = self.host.files().owner();
@@ -156,7 +167,12 @@ impl DateFixture {
         let file = ItemFile {
             hash: manifest.hash,
             size: manifest.size,
-            media_type: "video/mp4".into(),
+            media_type: if name.ends_with(".jpg") {
+                "image/jpeg"
+            } else {
+                "video/mp4"
+            }
+            .into(),
         };
         let item_id = self
             .library
@@ -196,10 +212,22 @@ impl DateFixture {
             .unwrap()
             .created_items["body"]
             .clone();
+        (item_id, file)
+    }
+
+    async fn project_file(
+        &self,
+        name: &str,
+        instant: i64,
+        item_id: &str,
+        file: &ItemFile,
+        view: Option<&ProviderViewSpec>,
+    ) {
+        // Keep the same flat video path when a view supplies a default creator role.
         let metadata = serde_json::json!({
-            "author": { "external_id": { "namespace": PROVIDER, "value": format!("author-{name}") } },
+            "author": { "external_id": { "namespace": PROVIDER, "value": format!("author-{name}") }, "role": "author" },
             "work": { "external_id": { "namespace": PROVIDER, "value": format!("work-{name}") }, "title": name },
-            "media": { "external_id": { "namespace": PROVIDER, "value": format!("media-{name}") }, "name": name, "kind": "video" },
+            "media": { "external_id": { "namespace": PROVIDER, "value": format!("media-{name}") }, "name": name, "kind": if file.media_type == "image/jpeg" { "image" } else { "video" } },
             "tags": [TAG],
         });
         let public = PublicationMetadata::parse(&serde_json::to_vec(&metadata).unwrap()).unwrap();
@@ -208,16 +236,16 @@ impl DateFixture {
             .project_metadata(
                 PROVIDER,
                 PublishedFile {
-                    item_id: &item_id,
-                    file: Some(&file),
+                    item_id,
+                    file: Some(file),
                     first_published_at_ms: Some(instant),
+                    view,
                     ..Default::default()
                 },
                 &public,
             )
             .await
             .unwrap();
-        item_id
     }
 
     async fn edit_subscription(&self, enabled: bool) {
@@ -327,7 +355,6 @@ async fn publication_then_subscription_edit() {
         .await
         .unwrap();
     let published = fixture.publish_file("new.mp4", JULY_02).await;
-    let partial = &[(2, "video")];
     {
         let snapshot = fixture.pin().await;
         let refresh = snapshot
@@ -343,13 +370,28 @@ async fn publication_then_subscription_edit() {
     fixture.edit_subscription(true).await;
     let snapshot = fixture.pin().await;
     assert_publication_and_config_batches(&fixture, &previous.input, &snapshot, published).await;
-    let refresh = partial_plan(&snapshot, &previous, partial, true).await;
+    assert_new_file_refresh(&fixture, &previous, &snapshot, &control, "video", "new.mp4").await;
+    drop(snapshot);
+    fixture.close().await;
+}
+
+async fn assert_new_file_refresh(
+    fixture: &DateFixture,
+    previous: &DerivedBinding,
+    snapshot: &DerivedSnapshot<'_>,
+    control: &Entry,
+    group: &str,
+    name: &str,
+) {
+    let catalog = &fixture.catalog;
+    let mount = &fixture.config.mount_id;
+    let refresh = partial_plan(snapshot, previous, &[(2, group)], true).await;
     let (_, result) = complete(
         catalog,
         mount,
         &fixture.request,
-        &snapshot,
-        &previous,
+        snapshot,
+        previous,
         &refresh,
     )
     .await;
@@ -360,12 +402,166 @@ async fn publication_then_subscription_edit() {
     assert_eq!(unchanged.native_incarnation, control.native_incarnation);
     let changed = all_files(catalog, mount, next.occurrence_id).await;
     assert_eq!(changed.len(), 2);
-    assert!(changed.contains_key("2026-07-02/video/fixture. new.mp4"));
-    let (_, full) = complete_full(catalog, mount, &fixture.request, &snapshot).await;
+    assert!(changed.contains_key(&format!("2026-07-02/{group}/fixture. {name}")));
+    let (_, full) = complete_full(catalog, mount, &fixture.request, snapshot).await;
     let rebuilt = generation::install_generation(catalog, full.unwrap(), Some(next.stamp())).await;
     assert_eq!(
         all_files(catalog, mount, rebuilt.occurrence_id).await,
         changed
+    );
+}
+
+async fn publish_reusing_tag(
+    fixture: &mut DateFixture,
+    also_author: bool,
+) -> (DerivedBinding, Entry) {
+    use trove_core::library::catalog::{
+        AUTHOR_TYPE, CATALOG_TYPE, projection::PUBLICATION_PROVIDER,
+    };
+
+    // Start with a tag that predates provider attribution. Registering a view
+    // makes the projection write both provider properties in the claim batch.
+    let tag = ItemRef::Id(fixture.tag.clone());
+    let mut setup = vec![ItemMutation::SetProperty {
+        item: tag.clone(),
+        key: SOURCE_PROVIDER.into(),
+        value: None,
+    }];
+    if also_author {
+        setup.push(ItemMutation::AddType {
+            item: tag,
+            type_id: AUTHOR_TYPE.into(),
+        });
+    }
+    fixture.library.apply(id(), None, setup).await.unwrap();
+    let (file_id, file) = fixture.stage_file("new.jpg", JULY_02).await;
+
+    // Pin the untyped File in the previous generation so the refresh sees
+    // exactly the single catalog batch, including the pre-existing tag.
+    let catalog = &fixture.catalog;
+    let mount = &fixture.config.mount_id;
+    fixture.root = {
+        let snapshot = fixture.pin().await;
+        let (_, full) = complete_full(catalog, mount, &fixture.request, &snapshot).await;
+        generation::install_generation(catalog, full.unwrap(), Some(fixture.root.stamp())).await
+    };
+    let previous = current(catalog, mount).await;
+    let control = lookup_path(catalog, mount, &fixture.root, CONTROL)
+        .await
+        .unwrap();
+    let before = fixture.library.get(fixture.tag.clone()).await.unwrap();
+    assert!(before.summary.alive);
+    assert_eq!(before.summary.kind, ItemContentKind::Metadata);
+    let mut types = BTreeSet::from([CATALOG_TYPE, TAG_TYPE]);
+    if also_author {
+        types.insert(AUTHOR_TYPE);
+    }
+    assert_eq!(
+        before
+            .summary
+            .types
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        types
+    );
+    let mut expected = before.properties;
+    for key in [SOURCE_PROVIDER, PUBLICATION_PROVIDER] {
+        assert!(expected.insert(key.into(), PROVIDER.into()).is_none());
+    }
+    let (definition, _) = daily_definition();
+    fixture
+        .project_file(
+            "new.jpg",
+            JULY_02,
+            &file_id,
+            &file,
+            Some(&definition.providers[0]),
+        )
+        .await;
+    let updated = fixture.library.get(fixture.tag.clone()).await.unwrap();
+    assert_eq!(updated.properties, expected);
+    assert_tag_claim_batch(fixture, &previous.input, file_id).await;
+    (previous, control)
+}
+
+async fn assert_tag_claim_batch(
+    fixture: &DateFixture,
+    previous: &DerivedInputVersion,
+    file_id: String,
+) {
+    use trove_core::library::catalog::WORK_TAG_RELATION;
+    use weft_storage::items::ItemChangeDelta;
+    let space = fixture.space.clone();
+    let from = previous.version.clone();
+    let to = fixture.pin().await.input.version.clone();
+    assert_eq!(to.change_head - from.change_head, 1);
+    let summary = fixture
+        .namespace
+        .owner
+        .storage(move |store| {
+            Box::pin(async move {
+                let ItemChangeDelta::Summary(summary) =
+                    store.item_change_summary(&space, &from, &to).await.unwrap()
+                else {
+                    panic!("expected a single publication summary");
+                };
+                Ok(summary)
+            })
+        })
+        .await
+        .unwrap();
+    assert!(!summary.existing_edges_changed && !summary.files_changed);
+    assert_eq!(
+        summary
+            .touched_item_ids
+            .difference(&summary.created_item_ids)
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([fixture.tag.clone(), file_id.clone()])
+    );
+    assert!(!summary.title_item_ids.contains(&fixture.tag));
+    assert!(!summary.membership_item_ids.contains(&fixture.tag));
+    assert!(summary.untyped_item_ids.contains(&file_id));
+    assert!(summary.membership_item_ids.contains(&file_id));
+    for (relation, target) in [
+        (WORK_TAG_RELATION, &fixture.tag),
+        (ARTIFACT_FILE_RELATION, &file_id),
+    ] {
+        assert!(summary.added_edges.iter().any(|edge| {
+            edge.relation == relation
+                && &edge.child == target
+                && summary.created_item_ids.contains(&edge.parent)
+        }));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn date_refresh_localizes_file_claim_with_existing_tag_enrichment() {
+    let mut fixture = DateFixture::new().await;
+    let (previous, control) = Box::pin(publish_reusing_tag(&mut fixture, false)).await;
+    let snapshot = fixture.pin().await;
+    Box::pin(assert_new_file_refresh(
+        &fixture, &previous, &snapshot, &control, "other", "new.jpg",
+    ))
+    .await;
+    drop(snapshot);
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn date_refresh_requires_full_for_claim_with_existing_author_tag() {
+    let mut fixture = DateFixture::new().await;
+    let (previous, _) = Box::pin(publish_reusing_tag(&mut fixture, true)).await;
+    let snapshot = fixture.pin().await;
+    let refresh = snapshot
+        .reader
+        .plan_refresh(&previous, &snapshot.input)
+        .await
+        .unwrap();
+    assert!(
+        matches!(refresh, DerivedRefresh::Full(_)),
+        "a tag with a second role cannot be assumed independent of the date view"
     );
     drop(snapshot);
     fixture.close().await;

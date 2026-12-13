@@ -3,8 +3,8 @@
 use super::*;
 use trove_core::library::catalog::{
     ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION, CATALOG_TYPE, FILE_TYPE,
-    IN_COLLECTION_RELATION, LOCATED_AT_RELATION, SOURCE_LOCATION_TYPE, WORK_ARTIFACT_RELATION,
-    WORK_TYPE,
+    IN_COLLECTION_RELATION, LOCATED_AT_RELATION, SOURCE_LOCATION_TYPE, TAG_TYPE,
+    WORK_ARTIFACT_RELATION, WORK_TAG_RELATION, WORK_TYPE,
 };
 use weft_storage::{
     items::publication::{publication_edges_from, publication_edges_to, publication_item},
@@ -22,6 +22,7 @@ pub(super) struct MemberChanges {
     owners: BTreeSet<String>,
     existing_works: BTreeSet<String>,
     existing_titled: BTreeSet<String>,
+    reused_tags: BTreeSet<String>,
     claimed_files: BTreeSet<String>,
     created_item_ids: BTreeSet<String>,
     allow_existing_artifacts: bool,
@@ -74,6 +75,7 @@ pub(super) fn visibility_changes(
         owners: touched,
         existing_works: BTreeSet::new(),
         existing_titled: BTreeSet::new(),
+        reused_tags: BTreeSet::new(),
         claimed_files: BTreeSet::new(),
         created_item_ids: BTreeSet::new(),
         allow_existing_artifacts: false,
@@ -121,6 +123,7 @@ pub(super) fn representation_metadata_changes(
         owners: BTreeSet::new(),
         existing_works: touched,
         existing_titled: BTreeSet::new(),
+        reused_tags: BTreeSet::new(),
         claimed_files: BTreeSet::new(),
         created_item_ids: BTreeSet::new(),
         allow_existing_artifacts: true,
@@ -137,11 +140,17 @@ pub(super) fn publication_changes(
         return None;
     }
     let mut added_bound_files = BTreeSet::new();
+    let mut new_works = BTreeSet::new();
     let mut owners = BTreeSet::new();
     let mut members = BTreeSet::new();
     for edge in &summary.added_edges {
         let artifact = match edge.relation.as_str() {
-            WORK_ARTIFACT_RELATION => &edge.child,
+            WORK_ARTIFACT_RELATION => {
+                if summary.created_item_ids.contains(&edge.parent) {
+                    new_works.insert(&edge.parent);
+                }
+                &edge.child
+            }
             ARTIFACT_FILE_RELATION => {
                 if summary.created_item_ids.contains(&edge.parent) {
                     added_bound_files.insert(edge.child.clone());
@@ -177,6 +186,18 @@ pub(super) fn publication_changes(
         .intersection(&summary.title_item_ids)
         .cloned()
         .collect();
+    // A new Work may enrich a tag already present in the catalog. Only the
+    // exact targets of its new tag edges qualify for the retained role check.
+    let reused_tags = summary
+        .added_edges
+        .iter()
+        .filter(|edge| {
+            edge.relation == WORK_TAG_RELATION
+                && new_works.contains(&edge.parent)
+                && existing_works.contains(&edge.child)
+        })
+        .map(|edge| edge.child.clone())
+        .collect();
     if members.is_empty() {
         // Pure metadata enrichment on existing Works (e.g. updating published_ms/date_facts)
         // without creating items or edges can still be localized to those Works' Artifacts.
@@ -197,6 +218,7 @@ pub(super) fn publication_changes(
         owners,
         existing_works,
         existing_titled,
+        reused_tags,
         claimed_files,
         created_item_ids: summary.created_item_ids.clone(),
         allow_existing_artifacts: false,
@@ -233,7 +255,13 @@ async fn read_at(
     }
     let mut owners = changes.owners;
     for id in &changes.existing_works {
-        if Box::pin(exclusive_work(tx, space, id)).await? {
+        if changes.reused_tags.contains(id) {
+            if changes.existing_titled.contains(id)
+                || !Box::pin(exclusive_publication_tag(tx, space, id)).await?
+            {
+                return Ok(None);
+            }
+        } else if Box::pin(exclusive_work(tx, space, id)).await? {
             owners.insert(id.clone());
         } else if changes.allow_existing_artifacts
             && Box::pin(exclusive_artifact(tx, space, id)).await?
@@ -381,6 +409,31 @@ async fn exclusive_artifact(
     Ok(true)
 }
 
+async fn exclusive_publication_tag(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    id: &str,
+) -> ItemResult<bool> {
+    let Some(item) = publication_item(tx, space, id).await? else {
+        return Ok(false);
+    };
+    if !item.summary.alive
+        || item.summary.kind != ItemContentKind::Metadata
+        || !item.summary.types.iter().any(|kind| kind == TAG_TYPE)
+        || item
+            .summary
+            .types
+            .iter()
+            .any(|kind| !matches!(kind.as_str(), CATALOG_TYPE | TAG_TYPE))
+        || !publication_edges_from(tx, space, id, AUTHORED_RELATION, None, 1)
+            .await?
+            .is_empty()
+    {
+        return Ok(false);
+    }
+    no_placement_or_incoming_author_edges(tx, space, id).await
+}
+
 /// Prove that an existing item is strictly a live `trove:author` metadata node
 /// without any work/artifact/file/source-location role or non-author structural edges.
 async fn exclusive_pure_author(
@@ -403,6 +456,16 @@ async fn exclusive_pure_author(
     {
         return Ok(false);
     }
+    no_placement_or_incoming_author_edges(tx, space, id).await
+}
+
+// Include hidden assertions. Probe each structural role directly so the cost
+// does not grow with the number of Works sharing a popular tag or author.
+async fn no_placement_or_incoming_author_edges(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    id: &str,
+) -> ItemResult<bool> {
     for relation in [
         WORK_ARTIFACT_RELATION,
         ARTIFACT_FILE_RELATION,
