@@ -52,17 +52,6 @@ impl Management {
 }
 
 impl Worker {
-    async fn is_provider_registered(&self, provider_id: &str) -> bool {
-        self.plugins.lock().await.contains_key(provider_id)
-    }
-
-    /// True when the account & credentials still exist in the store, and the failure is strictly
-    /// because the provider plugin has not finished registering yet (e.g. startup restoration).
-    async fn is_provider_not_yet_registered(&self, account_id: Uuid, provider_id: &str) -> bool {
-        !self.is_provider_registered(provider_id).await
-            && self.store.inventory_account(account_id).await.is_ok()
-    }
-
     /// Drive durable `PendingInventoryEffect` records persisted atomically during `apply_inventory`.
     /// Each effect is isolated so a transient failure on one effect never blocks others, and an
     /// effect is deleted ONLY once durably applied or definitively superseded.
@@ -110,6 +99,7 @@ impl Worker {
             PendingInventoryEffectPayload::AutoCancelCandidate {
                 workspace_id,
                 provider_id,
+                artifact,
                 account_id,
                 collection,
                 membership,
@@ -121,6 +111,7 @@ impl Worker {
                     &effect.effect_key,
                     &workspace_id,
                     &provider_id,
+                    &artifact,
                     &account_id,
                     &collection,
                     membership,
@@ -246,6 +237,7 @@ impl Worker {
         effect_key: &str,
         workspace_id: &str,
         provider_id: &str,
+        artifact: &str,
         account_id: &str,
         collection: &str,
         membership: wire::Membership,
@@ -254,11 +246,20 @@ impl Worker {
         reason_id: Option<String>,
     ) -> Result<()> {
         let account_uuid = Uuid::parse_str(account_id).map_err(|_| Error::Schema)?;
-        if !self.is_provider_registered(provider_id).await {
+        if self
+            .plugins
+            .lock()
+            .await
+            .version(provider_id, artifact)
+            .is_none()
+        {
             // Startup restoration: provider plugin not yet registered; keep pending for retry.
             return Ok(());
         }
-        let session = match self.inventory_session(account_uuid).await {
+        let session = match self
+            .bound_inventory_session(account_uuid, Some((provider_id, artifact)))
+            .await
+        {
             Ok(session) => session,
             Err(Error::NotFound) => {
                 if self.store.inventory_account(account_uuid).await.is_ok() {
@@ -271,12 +272,6 @@ impl Worker {
             }
             Err(error) => return Err(error),
         };
-        if session.access.provider.provider_id != provider_id {
-            self.store
-                .delete_pending_inventory_effect(provider_id, effect_key)
-                .await?;
-            return Ok(());
-        }
         let result = self
             .observe_inventory(
                 &session,
@@ -441,14 +436,16 @@ impl Worker {
 
         let account_uuid = Uuid::parse_str(&reservation.account_id).map_err(|_| Error::Schema)?;
         // Always-enforced identity, account/credential revision, and observation checks.
-        let session = match self.inventory_session(account_uuid).await {
+        let session = match self
+            .bound_inventory_session(
+                account_uuid,
+                Some((&reservation.provider_id, &reservation.artifact)),
+            )
+            .await
+        {
             Ok(session) => session,
-            Err(Error::NotFound)
-                if self
-                    .is_provider_not_yet_registered(account_uuid, &reservation.provider_id)
-                    .await =>
-            {
-                // Startup restoration: provider plugin is not yet registered; keep retryable.
+            Err(Error::NotFound) if self.store.inventory_account(account_uuid).await.is_ok() => {
+                // A missing artifact is retryable even if registration just completed.
                 return Ok(());
             }
             Err(error) => {
@@ -913,7 +910,10 @@ impl Worker {
             .plugins
             .lock()
             .await
-            .get(&session.access.provider.provider_id)
+            .version(
+                &session.access.provider.provider_id,
+                &session.access.provider.artifact,
+            )
             .cloned();
         let Some(plugin) = plugin else {
             // Provider plugin detached/not registered yet; keep retryable rather than alerting.
@@ -976,6 +976,18 @@ impl Worker {
         incomplete_items: Vec<String>,
         report: &mut AutoCancelTickReport,
     ) -> Result<()> {
+        // A competing tick may have won the fence while we were settling the pull.
+        match reservation.state {
+            AutoCancelState::PendingVerification => {
+                return self
+                    .verify_pending_auto_cancel(workspace, reservation, report)
+                    .await;
+            }
+            AutoCancelState::Completed | AutoCancelState::Revoked | AutoCancelState::Alerted => {
+                return Ok(());
+            }
+            _ => {}
+        }
         let reviewed_terms = match self
             .review_for_auto_cancel(session, membership_key, route, reservation)
             .await
@@ -1142,11 +1154,8 @@ impl Worker {
                 return Ok(());
             }
         };
-        if matches!(
-            review.receipt.state,
-            crate::account_inventory::CancellationState::RenewalOff
-                | crate::account_inventory::CancellationState::Ended
-        ) {
+        if review.receipt.state != crate::account_inventory::CancellationState::PendingVerification
+        {
             let outcome = match (review.receipt.state, review.receipt.verified.clone()) {
                 (crate::account_inventory::CancellationState::RenewalOff, Some(membership)) => {
                     wire::CancellationVerification::RenewalOff { membership }
@@ -1168,6 +1177,8 @@ impl Worker {
                 .await?;
             if updated.state == AutoCancelState::Completed {
                 report.verified += 1;
+            } else if updated.state == AutoCancelState::Alerted {
+                report.alerted += 1;
             }
             return Ok(());
         }
@@ -1175,15 +1186,16 @@ impl Worker {
             .route
             .clone()
             .unwrap_or_else(|| review.route.clone());
-        let session = match self.inventory_session(review.access.account.id).await {
+        // A manual confirmation can win the same cycle's fence on a different
+        // artifact. Only the persisted review identifies the dispatch owner.
+        let session = match self.billing_session(&review).await {
             Ok(session) => session,
             Err(Error::NotFound)
                 if self
-                    .is_provider_not_yet_registered(
-                        review.access.account.id,
-                        &review.access.provider.provider_id,
-                    )
-                    .await =>
+                    .store
+                    .inventory_account(review.access.account.id)
+                    .await
+                    .is_ok() =>
             {
                 // Startup restoration: provider plugin not yet registered; keep PendingVerification retryable.
                 return Ok(());

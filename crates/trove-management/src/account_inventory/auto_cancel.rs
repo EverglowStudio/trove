@@ -601,6 +601,7 @@ impl ManagementStore {
                 workspace_id: workspace_id.into(),
                 account_id,
                 provider_id: access.provider.provider_id.clone(),
+                artifact: access.provider.artifact.clone(),
                 remote_account_key: access.remote_account.key.clone(),
                 target_key: target_key.clone(),
                 plan_key: plan_key.clone(),
@@ -1062,6 +1063,9 @@ impl ManagementStore {
                 AutoCancelState::Scheduled | AutoCancelState::Pulling
             ) {
                 return Ok((current, None));
+            }
+            if current.artifact != artifact {
+                return Err(Error::Conflict);
             }
             let account_uuid = Uuid::parse_str(&current.account_id).map_err(|_| Error::Schema)?;
             let (acc, acc_rev) = match load_account_in(&tx, account_uuid).await {
@@ -1633,6 +1637,9 @@ impl ManagementStore {
                     ));
                 }
                 verify_access(self, &tx, access).await?;
+                if access.provider.artifact != res.artifact {
+                    return Err(Error::Conflict);
+                }
                 if access.account.id.to_string() != res.account_id
                     || res.account_revision != Some(access.account.revision)
                     || access.provider.provider_id != res.provider_id
@@ -2009,12 +2016,14 @@ impl ManagementStore {
                 .await?
             {
                 let mut review = billing_model(&row)?;
+                if review.access != *access {
+                    return Err(Error::Conflict);
+                }
                 if review.receipt.state == CancellationState::PendingVerification {
                     review.receipt.state = CancellationState::TermsChanged;
                     save_review(&tx, row, &review, false).await?;
                 }
             }
-            let _ = access;
             let mut res = records::read_inventory_auto_cancel_in(
                 &tx,
                 workspace_id,
@@ -2060,6 +2069,10 @@ impl ManagementStore {
             )
             .await?
             .ok_or(Error::NotFound)?;
+            // A late Pending result cannot undo another verifier's committed completion.
+            if res.state == AutoCancelState::Completed {
+                return Ok(res);
+            }
             match receipt.state {
                 CancellationState::RenewalOff => {
                     res.state = AutoCancelState::Completed;

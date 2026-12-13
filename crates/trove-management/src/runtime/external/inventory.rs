@@ -63,6 +63,31 @@ impl Management {
         let Some(claim) = self.store.claim_inventory_pull(now).await? else {
             return Ok(());
         };
+        // Registration can still be restoring retained artifacts at startup.
+        // Keep the original command and let other due rules run in the meantime.
+        let waiting = match self
+            .store
+            .inventory_batch_binding(claim.command_id, None)
+            .await?
+        {
+            Some((provider, batch)) if batch.applied_revision.is_none() => self
+                .plugins
+                .lock()
+                .await
+                .version(&provider, &batch.artifact)
+                .is_none(),
+            None => {
+                let plugins = self.plugins.lock().await;
+                claim
+                    .provider_id
+                    .as_ref()
+                    .is_some_and(|id| !plugins.current.contains_key(id))
+            }
+            _ => false,
+        };
+        if waiting {
+            return self.store.defer_inventory_pull(&claim, now).await;
+        }
         let result = Box::pin(self.run_inventory_pull(&claim)).await;
         if self.stop.is_cancelled() {
             return Ok(());
@@ -108,7 +133,12 @@ impl Management {
         let Ok((account, _)) = self.store.inventory_account(uuid).await else {
             return Ok(());
         };
-        let plugin_registered = self.plugins.lock().await.contains_key(&account.provider);
+        let plugin_registered = self
+            .plugins
+            .lock()
+            .await
+            .current
+            .contains_key(&account.provider);
         if !plugin_registered || self.routes.is_none() {
             return Ok(());
         }
@@ -234,6 +264,11 @@ pub(super) struct Session {
     pub(super) access: AccountAccess,
     pub(super) credentials: store::CredentialSnapshot,
     pub(super) client: Client,
+}
+
+enum PullSession {
+    Open(Session),
+    Finished(inventory::BatchReceipt),
 }
 
 impl Worker {
@@ -520,7 +555,10 @@ impl Worker {
             .plugins
             .lock()
             .await
-            .get(&session.access.provider.provider_id)
+            .version(
+                &session.access.provider.provider_id,
+                &session.access.provider.artifact,
+            )
             .map(|plugin| plugin.metadata.clone());
         if rule.subscription.initial_window.is_some()
             || rule.subscription.filters.video_quality.is_some()
@@ -582,13 +620,26 @@ impl Worker {
     ) -> Result<inventory::BatchReceipt> {
         let receipt = {
             let _gate = self.store.subscription_gate.lock().await;
-            let provider_id = self.store.inventory_batch_provider(batch_id).await?;
-            let metadata = self
-                .plugins
-                .lock()
-                .await
-                .get(&provider_id)
-                .map(|plugin| plugin.metadata.clone());
+            let (provider_id, batch) = self
+                .store
+                .inventory_batch_binding(batch_id, None)
+                .await?
+                .ok_or(Error::NotFound)?;
+            // Publication drafts are already durable after Apply. Replaying
+            // their publication must still work after the artifact retires.
+            let metadata = if batch.applied_revision.is_some() {
+                None
+            } else {
+                Some(
+                    self.plugins
+                        .lock()
+                        .await
+                        .version(&provider_id, &batch.artifact)
+                        .ok_or(Error::NotFound)?
+                        .metadata
+                        .clone(),
+                )
+            };
             let receipt = Box::pin(self.store.apply_inventory_with_metadata(
                 batch_id,
                 base_revision,
@@ -687,8 +738,23 @@ impl Worker {
     }
 
     pub(super) async fn inventory_session(&self, id: Uuid) -> Result<Session> {
+        self.bound_inventory_session(id, None).await
+    }
+
+    pub(super) async fn bound_inventory_session(
+        &self,
+        id: Uuid,
+        binding: Option<(&str, &str)>,
+    ) -> Result<Session> {
         let (account, credentials) = self.store.inventory_account(id).await?;
-        let client = self.client(&account.provider).await?;
+        if let Some((provider, _)) = binding
+            && provider != account.provider
+        {
+            return Err(Error::Conflict);
+        }
+        let client = self
+            .bound_client(&account.provider, binding.map(|(_, artifact)| artifact))
+            .await?;
         let descriptor = client.descriptor();
         descriptor.capability(wire::Capability::AccountInventory)?;
         let access = AccountAccess {
@@ -708,6 +774,36 @@ impl Worker {
             credentials,
             client,
         })
+    }
+
+    pub(super) async fn billing_session(&self, review: &BillingReview) -> Result<Session> {
+        let provider = &review.access.provider;
+        self.bound_inventory_session(
+            review.access.account.id,
+            Some((&provider.provider_id, &provider.artifact)),
+        )
+        .await
+    }
+
+    async fn pull_session(
+        &self,
+        id: Uuid,
+        fingerprint: wire::Digest,
+        account_id: Uuid,
+    ) -> Result<PullSession> {
+        let prior = self
+            .store
+            .inventory_batch_binding(id, Some(fingerprint))
+            .await?;
+        let session = match prior {
+            Some((_, batch)) if batch.finished => return Ok(PullSession::Finished(batch)),
+            Some((provider, batch)) => {
+                self.bound_inventory_session(account_id, Some((&provider, &batch.artifact)))
+                    .await?
+            }
+            None => self.inventory_session(account_id).await?,
+        };
+        Ok(PullSession::Open(session))
     }
 
     pub(super) async fn prepare_inventory(
@@ -790,7 +886,10 @@ impl Worker {
         route: &RouteChoice,
     ) -> Result<inventory::BatchReceipt> {
         inventory::collection_id(collection)?;
-        let session = self.inventory_session(account_id).await?;
+        let session = match self.pull_session(id, fingerprint, account_id).await? {
+            PullSession::Open(session) => session,
+            PullSession::Finished(receipt) => return Ok(receipt),
+        };
         let action = InventoryAction::Page {
             collection: collection.into(),
             after: None,
@@ -893,7 +992,10 @@ impl Worker {
         if rows.len() > wire::MAX_PAGE_ROWS {
             return Err(Error::Capacity);
         }
-        let session = self.inventory_session(account_id).await?;
+        let session = match self.pull_session(id, fingerprint, account_id).await? {
+            PullSession::Open(session) => session,
+            PullSession::Finished(receipt) => return Ok(receipt),
+        };
         let spec = session
             .client
             .descriptor()
@@ -1009,7 +1111,7 @@ impl Worker {
             let route = review.route.clone();
             return Box::pin(self.verify_cancellation(review, &route)).await;
         }
-        let session = self.inventory_session(review.access.account.id).await?;
+        let session = self.billing_session(&review).await?;
         if review.access != session.access {
             return Err(Error::Conflict);
         }
@@ -1076,7 +1178,7 @@ impl Worker {
         if review.receipt.state != CancellationState::PendingVerification {
             return Ok(review.receipt);
         }
-        let session = self.inventory_session(review.access.account.id).await?;
+        let session = self.billing_session(&review).await?;
         if session.access.provider != review.access.provider
             || session.access.remote_account != review.access.remote_account
         {

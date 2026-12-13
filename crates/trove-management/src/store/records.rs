@@ -555,6 +555,7 @@ pub struct InventoryAutoCancelReservation {
     pub workspace_id: String,
     pub account_id: String,
     pub provider_id: String,
+    pub artifact: String,
     pub remote_account_key: String,
     pub target_key: String,
     pub plan_key: String,
@@ -616,6 +617,7 @@ impl Default for InventoryAutoCancelReservation {
             workspace_id: String::new(),
             account_id: String::new(),
             provider_id: String::new(),
+            artifact: String::new(),
             remote_account_key: String::new(),
             target_key: String::new(),
             plan_key: String::new(),
@@ -659,6 +661,7 @@ impl InventoryAutoCancelReservation {
         }
         uuid(&self.account_id)?;
         text(&self.provider_id, 128)?;
+        text(&self.artifact, 256)?;
         text(&self.remote_account_key, 1024)?;
         text(&self.target_key, 2048)?;
         text(&self.plan_key, 2048)?;
@@ -768,6 +771,7 @@ pub(crate) enum PendingInventoryEffectPayload {
     AutoCancelCandidate {
         workspace_id: String,
         provider_id: String,
+        artifact: String,
         account_id: String,
         collection: String,
         membership: trove_integration_protocol::Membership,
@@ -811,6 +815,7 @@ impl PendingInventoryEffect {
             PendingInventoryEffectPayload::AutoCancelCandidate {
                 workspace_id,
                 provider_id,
+                artifact,
                 account_id,
                 collection,
                 membership,
@@ -820,6 +825,7 @@ impl PendingInventoryEffect {
             } => {
                 text(workspace_id, 256)?;
                 text(provider_id, 128)?;
+                text(artifact, 256)?;
                 uuid(account_id)?;
                 crate::account_inventory::collection_id(collection)?;
                 text(&membership.key.target.key, 2048)?;

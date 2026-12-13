@@ -309,6 +309,75 @@ async fn sqlite_verified_renewal_opens_a_new_cancellation_cycle() {
     Box::pin(renewal_contract(&database)).await;
 }
 
+#[tokio::test]
+async fn billing_fence_survives_artifact_and_reference_format_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = format!("sqlite:{}", directory.path().join("versions.db").display());
+    let core = Store::open(&database).await.unwrap();
+    let store = ManagementStore::open(&core).await.unwrap();
+    let old = account(&store, "alice").await;
+    let monthly = plan("monthly");
+    let mut new = old.clone();
+    new.provider.artifact = "replacement".into();
+    new.remote_account.format.version += 1;
+    let mut upgraded = monthly.clone();
+    upgraded.key.target.format.version += 1;
+    upgraded.key.plan.format.version += 1;
+    let a = review(&old, &monthly);
+    let b = review(&new, &upgraded);
+    for preview in [&a, &b] {
+        store.save_billing_review(preview.clone()).await.unwrap();
+    }
+    let (left, right) = tokio::join!(
+        confirm(&store, &a, Uuid::now_v7()),
+        confirm(&store, &b, Uuid::now_v7()),
+    );
+    let (winner, loser) = match (left, right) {
+        (Ok((_, true)), Err(Error::Conflict)) => (&a, &b),
+        (Err(Error::Conflict), Ok((_, true))) => (&b, &a),
+        _ => panic!("one membership must have exactly one dispatch owner"),
+    };
+    let id = winner.receipt.preview_id;
+    assert!(matches!(
+        store
+            .update_billing(id, &loser.access, BillingUpdate::ChangedBeforeSend)
+            .await,
+        Err(Error::Conflict)
+    ));
+    let (replay, send) = confirm(&store, winner, Uuid::now_v7()).await.unwrap();
+    assert!(!send);
+    assert_eq!(replay.receipt.state, CancellationState::PendingVerification);
+    let mut off = winner.receipt.terms.membership.clone();
+    off.renews = Some(false);
+    store
+        .update_billing(
+            id,
+            &winner.access,
+            BillingUpdate::Verified(p::CancellationVerification::RenewalOff { membership: off }),
+        )
+        .await
+        .unwrap();
+    let (retired, send) = confirm(&store, loser, Uuid::now_v7()).await.unwrap();
+    assert!(!send);
+    assert_eq!(retired.receipt.state, CancellationState::TermsChanged);
+    let mut next = loser.receipt.terms.membership.clone();
+    next.renews_at_ms = next.renews_at_ms.map(|time| time + 86_400_000);
+    let snapshot = snapshot(
+        &store,
+        &loser.access,
+        COLLECTION,
+        true,
+        std::slice::from_ref(&next),
+    )
+    .await;
+    apply(&store, &snapshot).await;
+    let renewed = review(&loser.access, &next);
+    store.save_billing_review(renewed.clone()).await.unwrap();
+    assert!(confirm(&store, &renewed, Uuid::now_v7()).await.unwrap().1);
+    drop(store);
+    core.close().await.unwrap();
+}
+
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database"]

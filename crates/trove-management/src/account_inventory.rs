@@ -224,6 +224,7 @@ pub struct InventoryPreview {
 pub struct BatchReceipt {
     pub batch_id: Uuid,
     pub account_id: Uuid,
+    pub artifact: String,
     pub collection: String,
     pub base_revision: u64,
     pub rule_revision: u64,

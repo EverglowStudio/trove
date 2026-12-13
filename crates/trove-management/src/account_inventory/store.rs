@@ -300,6 +300,12 @@ impl ManagementStore {
             if review.receipt.state != CancellationState::PendingVerification {
                 return Ok(review.receipt);
             }
+            if access.account.id != review.access.account.id
+                || access.remote_account != review.access.remote_account
+                || access.provider != review.access.provider
+            {
+                return Err(Error::Conflict);
+            }
             let fenced = match update {
                 BillingUpdate::ChangedBeforeSend => {
                     review.receipt.state = CancellationState::TermsChanged;
@@ -307,12 +313,6 @@ impl ManagementStore {
                 }
                 BillingUpdate::Verified(outcome) => {
                     verify_access(self, &tx, access).await?;
-                    if access.account.id != review.access.account.id
-                        || access.remote_account != review.access.remote_account
-                        || access.provider != review.access.provider
-                    {
-                        return Err(Error::Conflict);
-                    }
                     match outcome {
                         p::CancellationVerification::RenewalOff { membership } => {
                             review.receipt.state = CancellationState::RenewalOff;
@@ -330,6 +330,9 @@ impl ManagementStore {
                         self.now_ms(),
                     ))
                     .await?;
+                    // A competing preview can no longer authorize a cancellation.
+                    // Release its artifact as soon as the winning review settles.
+                    retire_open_reviews(&tx, &row.member).await?;
                     true
                 }
             };
@@ -367,12 +370,16 @@ pub(super) async fn verify_access(
 }
 
 pub(super) fn membership_id(review: &BillingReview) -> Result<String> {
+    // Match reservation identity across artifact and wire format revisions.
+    // The full typed terms and original artifact remain in the review digest.
+    let key = &review.receipt.terms.membership.key;
     Ok(p::digest(&(
-        "trove.account-membership.v1",
+        "trove.account-membership.v2",
         review.access.account.id,
         &review.access.provider.provider_id,
-        &review.access.remote_account,
-        &review.receipt.terms.membership.key,
+        &review.access.remote_account.key,
+        &key.target.key,
+        &key.plan.key,
     ))?
     .to_hex())
 }
@@ -416,17 +423,27 @@ async fn retire_open_reviews(tx: &DatabaseTransaction, member: &str) -> Result<(
 }
 
 /// A complete snapshot at the current revision can start another billing cycle.
-/// Retire earlier open reviews even when the provider restores the same terms.
 pub(super) async fn release_renewed_memberships(
     tx: &DatabaseTransaction,
     account: &api::Account,
     observations: &BTreeMap<String, p::InventoryObservation>,
 ) -> Result<()> {
-    let renews = |value: &p::InventoryObservation| {
-        matches!(value, p::InventoryObservation::Membership { membership }
-            if membership.state == p::MembershipState::Active && membership.renews == Some(true))
-    };
-    if !observations.values().any(renews) {
+    let mut renewals = BTreeMap::new();
+    for value in observations.values() {
+        if let p::InventoryObservation::Membership { membership } = value
+            && membership.state == p::MembershipState::Active
+            && membership.renews == Some(true)
+        {
+            let key = &membership.key;
+            // If two formats describe one membership, both must prove a newer cycle.
+            let cycle = membership.billing_charge_at_ms();
+            renewals
+                .entry((&key.target.key, &key.plan.key))
+                .and_modify(|prior: &mut Option<i64>| *prior = (*prior).min(cycle))
+                .or_insert(cycle);
+        }
+    }
+    if renewals.is_empty() {
         return Ok(());
     }
     let rows = cancellation::Entity::find()
@@ -444,30 +461,12 @@ pub(super) async fn release_renewed_memberships(
         {
             continue;
         }
-        let prior_cycle = review.receipt.terms.membership.billing_charge_at_ms();
-        let identity = p::InventoryObservation::Membership {
-            membership: review.receipt.terms.membership,
-        }
-        .identity()?
-        .to_hex();
-        // Both RenewalOff (KeepAccessUntilExpiry) and Ended (EndAccessImmediately) fences
-        // remain closed for the SAME billing cycle; release ONLY on evidence of a strictly
-        // later billing cycle (or when prior review carried no charge timestamp).
-        let release = match observations.get(&identity) {
-            Some(p::InventoryObservation::Membership { membership })
-                if membership.state == p::MembershipState::Active
-                    && membership.renews == Some(true) =>
-            {
-                match (prior_cycle, membership.billing_charge_at_ms()) {
-                    (Some(old_cycle), Some(new_cycle)) => new_cycle > old_cycle,
-                    (None, Some(_)) => true,
-                    _ => false,
-                }
-            }
-            _ => false,
-        };
-        if release {
-            retire_open_reviews(tx, &row.member).await?;
+        let prior = &review.receipt.terms.membership;
+        if let Some(Some(next)) = renewals.get(&(&prior.key.target.key, &prior.key.plan.key))
+            && prior
+                .billing_charge_at_ms()
+                .is_none_or(|cycle| *next > cycle)
+        {
             let mut update = row.into_active_model();
             update.fenced = Set(false);
             update.update(tx).await?;

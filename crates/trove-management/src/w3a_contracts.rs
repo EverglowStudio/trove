@@ -1055,6 +1055,15 @@ impl VirtualHost {
         state: Arc<Mutex<MockState>>,
         declaration: Option<Declaration>,
     ) {
+        let registration = self.start_provider(state).await;
+        let handle = self.host.register(registration).await.unwrap();
+        self.management
+            .attach_plugin(handle, declaration)
+            .await
+            .unwrap();
+    }
+
+    async fn start_provider(&mut self, state: Arc<Mutex<MockState>>) -> Registration {
         let (provider_id, artifact, whoami) = {
             let s = state.lock().await;
             (s.provider_id.clone(), s.artifact.clone(), s.supports_whoami)
@@ -1071,21 +1080,13 @@ impl VirtualHost {
         self.plugin_tasks.push(tokio::spawn(
             async move { server.serve(listener, stop).await },
         ));
-        let handle = self
-            .host
-            .register(Registration {
-                plugin_id: provider_id,
-                artifact,
-                endpoint: Endpoint::DevelopmentSocket(socket),
-                startup_timeout: Duration::from_secs(10),
-                shutdown_timeout: Duration::from_secs(5),
-            })
-            .await
-            .unwrap();
-        self.management
-            .attach_plugin(handle, declaration)
-            .await
-            .unwrap();
+        Registration {
+            plugin_id: provider_id,
+            artifact,
+            endpoint: Endpoint::DevelopmentSocket(socket),
+            startup_timeout: Duration::from_secs(10),
+            shutdown_timeout: Duration::from_secs(5),
+        }
     }
 
     async fn create_account(&self, provider: &str, remote_id: &str, label: &str) -> Uuid {
@@ -2606,6 +2607,7 @@ async fn w3a_mirror_cascade_pause_and_cross_account_shared_catalog() {
             workspace_id: SPACE.into(),
             account_id: acc_b.to_string(),
             provider_id: PROVIDER.into(),
+            artifact: ARTIFACT.into(),
             remote_account_key: "remote-b".into(),
             target_key: shared_target.into(),
             plan_key: plan_key.into(),
@@ -7182,4 +7184,5 @@ async fn w3a_p1_whoami_guards_inflight_wake_and_mirror_filter_exclusion() {
     check_offline_url(&url).await;
 }
 
+mod artifact_pins;
 mod target_overrides;

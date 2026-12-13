@@ -493,6 +493,23 @@ async fn schedule_retry_inventory_keeps_failed_pages_out_of_the_committed_snapsh
             .stage_inventory_page(id, &access, vec![])
             .await
             .unwrap();
+        if prior == 0 {
+            // Waiting for the retained artifact at startup must preserve both
+            // the original scheduler command and its interrupted batch.
+            store.defer_inventory_pull(&claim, due).await.unwrap();
+            assert!(store.claim_inventory_pull(due).await.unwrap().is_none());
+            due = store
+                .inventory_rule(account, collection)
+                .await
+                .unwrap()
+                .next_pull_at_ms
+                .unwrap();
+            let resumed = store.claim_inventory_pull(due).await.unwrap().unwrap();
+            assert_eq!(resumed.command_id, id);
+            let batch = store.inventory_batch(id).await.unwrap();
+            assert_eq!(batch.artifact, access.provider.artifact);
+            assert_eq!(batch.pages, 1);
+        }
         let after = if prior == 1 { 5_000 } else { 0 };
         let decision = streak.record(&claim, Some(Fault::Network), after).unwrap();
         assert!(decision.wait_ms >= after);
@@ -1144,6 +1161,7 @@ async fn schema_v17_zero_ddl_check_offline_and_legacy_v17_db_compatibility() {
         version: 1,
         account_id: account.account.id.to_string(),
         provider_id: CAPABLE_PROVIDER.into(),
+        artifact: account.provider.artifact.clone(),
         remote_account_key: "acct-v17".into(),
         target_key: "creator/10".into(),
         plan_key: "monthly".into(),
@@ -4443,6 +4461,7 @@ async fn inventory_auto_cancel_keys_distinct_targets_sharing_plan_and_cycle() {
         version: 1,
         account_id: account.account.id.to_string(),
         provider_id: CAPABLE_PROVIDER.into(),
+        artifact: account.provider.artifact.clone(),
         remote_account_key: "acct-cancel".into(),
         target_key: "creator/10".into(),
         plan_key: "monthly".into(),

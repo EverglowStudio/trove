@@ -107,6 +107,23 @@ async fn inventory_contract(url: &str) {
 
     let reopened = Store::open(url).await.unwrap();
     let store = ManagementStore::open(&reopened).await.unwrap();
+    let mut replacement = alice.clone();
+    replacement.provider.artifact = "replacement".into();
+    assert!(matches!(
+        store
+            .begin_inventory(pending, fingerprint, &replacement, COLLECTION)
+            .await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        store
+            .stage_inventory_page(pending, &replacement, vec![annual.clone()])
+            .await,
+        Err(Error::Conflict)
+    ));
+    let staged = store.inventory_batch(pending).await.unwrap();
+    assert_eq!(staged.artifact, alice.provider.artifact);
+    assert_eq!((staged.observed, staged.pages), (1, 1));
     let (batch, started) = store
         .begin_inventory(pending, fingerprint, &alice, COLLECTION)
         .await

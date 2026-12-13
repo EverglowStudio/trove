@@ -77,6 +77,7 @@ impl ManagementStore {
         collection: &str,
     ) -> Result<(BatchReceipt, bool)> {
         collection_id(collection)?;
+        crate::store::text(&access.provider.artifact, 256)?;
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
@@ -90,9 +91,8 @@ impl ManagementStore {
                     return Ok((receipt, false));
                 }
                 verify_access(self, &tx, access).await?;
-                if sql_revision(access.account.revision)? != row.account_revision
-                    || sql_revision(access.credential_revision)? != row.credential_revision
-                {
+                check_batch_access(&row, &receipt, access)?;
+                if receipt.collection != collection {
                     return Err(Error::Conflict);
                 }
                 // An interrupted pull has no proven snapshot. Read it again
@@ -137,6 +137,7 @@ impl ManagementStore {
             let receipt = BatchReceipt {
                 batch_id: id,
                 account_id: access.account.id,
+                artifact: access.provider.artifact.clone(),
                 collection: collection.into(),
                 base_revision,
                 rule_revision: super::publication::read_rule(&tx, access.account.id, collection)
@@ -169,11 +170,28 @@ impl ManagementStore {
     }
 
     pub(crate) async fn inventory_batch(&self, id: Uuid) -> Result<BatchReceipt> {
-        let row = batch::Entity::find_by_id(id.to_string())
+        self.inventory_batch_binding(id, None)
+            .await?
+            .map(|(_, receipt)| receipt)
+            .ok_or(Error::NotFound)
+    }
+
+    pub(crate) async fn inventory_batch_binding(
+        &self,
+        id: Uuid,
+        fingerprint: Option<p::Digest>,
+    ) -> Result<Option<(String, BatchReceipt)>> {
+        let Some(row) = batch::Entity::find_by_id(id.to_string())
             .one(&self.connection)
             .await?
-            .ok_or(Error::NotFound)?;
-        batch_receipt(&row)
+        else {
+            return Ok(None);
+        };
+        if fingerprint.is_some_and(|digest| row.digest != digest.to_hex()) {
+            return Err(Error::Conflict);
+        }
+        let receipt = batch_receipt(&row)?;
+        Ok(Some((row.provider_id, receipt)))
     }
 
     pub(crate) async fn stage_inventory_page(
@@ -193,6 +211,7 @@ impl ManagementStore {
             if receipt.finished || receipt.pages >= MAX_INVENTORY_ROWS as u32 {
                 return Err(Error::Conflict);
             }
+            check_batch_access(&row, &receipt, access)?;
             verify_access(self, &tx, access).await?;
             for value in observations {
                 let identity = value.identity()?.to_hex();
@@ -257,14 +276,6 @@ impl ManagementStore {
         }
         .await;
         finish(tx, result).await
-    }
-
-    pub(crate) async fn inventory_batch_provider(&self, id: Uuid) -> Result<String> {
-        let row = batch::Entity::find_by_id(id.to_string())
-            .one(&self.connection)
-            .await?
-            .ok_or(Error::NotFound)?;
-        Ok(row.provider_id)
     }
 
     #[cfg(test)]
@@ -376,6 +387,7 @@ impl ManagementStore {
                             crate::store::records::PendingInventoryEffectPayload::AutoCancelCandidate {
                                 workspace_id: candidate.workspace_id.clone(),
                                 provider_id: row.provider_id.clone(),
+                                artifact: receipt.artifact.clone(),
                                 account_id: account_str,
                                 collection: candidate.collection.clone(),
                                 membership: candidate.membership.clone(),
@@ -611,10 +623,27 @@ pub(super) async fn discard_unfinished_pull(
     Ok(())
 }
 
+fn check_batch_access(
+    row: &batch::Model,
+    receipt: &BatchReceipt,
+    access: &p::AccountAccess,
+) -> Result<()> {
+    if row.provider_id != access.provider.provider_id
+        || receipt.artifact != access.provider.artifact
+        || receipt.account_id != access.account.id
+        || row.account_revision != sql_revision(access.account.revision)?
+        || row.credential_revision != sql_revision(access.credential_revision)?
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
 fn batch_receipt(row: &batch::Model) -> Result<BatchReceipt> {
     let receipt: BatchReceipt = decode(&row.receipt)?;
     if receipt.batch_id.to_string() != row.id
         || receipt.account_id.is_nil()
+        || crate::store::text(&receipt.artifact, 256).is_err()
         || collection_id(&receipt.collection).is_err()
         || row.account_revision <= 0
         || row.credential_revision <= 0
