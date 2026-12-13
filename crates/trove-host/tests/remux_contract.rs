@@ -358,11 +358,11 @@ async fn authenticated_probe_explicit_mp4_whole_ready_reuse_and_compaction() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "central queue only: real blocked probe, fixed media fixture and TLS"]
+#[ignore = "run with tools/nas/rollout_check.py --ephemeral, blocked probe and TLS"]
 async fn nas_drain_fences_lan_media_without_interrupting_a_probe_or_blocking_cancel() {
     use trove_host::remote_remux::{RemoteRemux, TrustedVideoTools};
 
-    let h = Harness::open().await;
+    let h = Harness::open_with_media(path("TROVE_NAS_PROBE_MEDIA")).await;
     let wanted = request(&h.probe().await);
     let management = h.host.management();
     let service = RemoteRemux::start_with_admission(

@@ -93,6 +93,10 @@ pub struct Harness {
 
 impl Harness {
     pub async fn open() -> Self {
+        Self::open_with_media(sample()).await
+    }
+
+    pub async fn open_with_media(media: PathBuf) -> Self {
         let root = tempfile::tempdir_in("/tmp").unwrap();
         let control = root.path().join("control");
         std::fs::create_dir(&control).unwrap();
@@ -174,7 +178,7 @@ os.execv(real,[real]+args)
         let ingest = host.files().ingest();
         let client = Client::direct(owner.clone());
         let library = Library::new(client.clone(), "m13-remux-host");
-        let manifest = host.files().files().import_file(sample()).await.unwrap();
+        let manifest = host.files().files().import_file(media).await.unwrap();
         let expected = ItemFile {
             hash: manifest.hash,
             size: manifest.size,
