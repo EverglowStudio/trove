@@ -1,4 +1,6 @@
 #!/bin/sh
+# trove-nas-deploy-protocol: 1
+# Protocol 1 requires plugin rollout, host drain and checked script replacement.
 # Run in the deployment directory. FD 3 carries streamed images or release assets.
 set -eu
 umask 077
@@ -439,6 +441,21 @@ def compose(release, *args):
     return docker("compose", "--project-name", project, "--env-file", path, *files, *args)
 
 
+def rollout_releases():
+    releases = {}
+    for path in sorted((root / "releases").glob("*.env")):
+        check(not path.is_symlink() and path.is_file() and path == env_path(path.stem), "invalid_release")
+        values = read_env(path)
+        check(values.get("COMPOSE_PROJECT_NAME") == project, "wrong_release_project")
+        releases[path] = values
+    for name in ("current", "previous"):
+        if release := pointer(name):
+            check(env_path(release) in releases, "missing_release_env")
+    if releases:
+        check_plugin_root(*releases.values())
+    return releases
+
+
 def install_deploy(args, registered):
     previous, expected = args.from_deploy_sha256, args.to_deploy_sha256
     for checksum in (previous, expected):
@@ -467,7 +484,7 @@ def install_deploy(args, registered):
                  installed_deploy=expected if args.apply else installed, candidate_deploy=expected)
 
 
-def upgrade_layout(args, reg):
+def upgrade_layout(args, reg, releases):
     global scratch_root
     check(bool(session), "unowned_project")
     deploy_bytes = SCRIPT.read_bytes()
@@ -556,31 +573,16 @@ def upgrade_layout(args, reg):
         if h := history_binding(registered_root(other)):
             check(not paths_overlap(target_scratch, safe_root(h["ops"]), mounts), "project_root_conflict")
 
-    own_envs = sorted((root / "releases").glob("*.env"))
-    for p in own_envs:
-        check(not p.is_symlink() and p.is_file() and p == env_path(p.stem), "invalid_release")
-    _, external_binds = release_refs(own_envs)
+    _, external_binds = release_refs(releases)
     check(not any(paths_overlap(target_scratch, b, mounts) for b in external_binds), "external_release_bind")
-    current = pointer("current")
-    previous = pointer("previous")
-    for ptr in (current, previous):
-        if ptr is not None:
-            check(env_path(ptr) in own_envs, "missing_release_env")
-    parsed_envs = []
-    for p in own_envs:
-        vals = read_env(p)
-        check(vals["COMPOSE_PROJECT_NAME"] == project, "wrong_release_project")
+    for vals in releases.values():
         check(safe_root(vals["PG_ROOT"]) == root / "pg" and safe_root(vals["VOLUME_ROOT"]) == volume_root
               and safe_root(vals["CONFIG_ROOT"]) == root / "config" and safe_root(vals["INPUT_ROOT"]) == root / "input",
               "foreign_release_bind")
-        pbind = safe_root(vals["PLUGIN_ROOT"])
-        check(pbind == root / "plugins" or (pbind.parent.parent == root / "releases" and pbind.name == "plugins"),
-              "foreign_plugin_root")
-        parsed_envs.append((p, vals))
 
     nas_uid = nas_gid = None
-    if current:
-        cur_vals = read_env(env_path(current))
+    if current := pointer("current"):
+        cur_vals = releases[env_path(current)]
         if cur_vals.get("TROVE_UID") is not None and cur_vals.get("TROVE_GID") is not None:
             nas_uid, nas_gid = int(cur_vals["TROVE_UID"]), int(cur_vals["TROVE_GID"])
         else:
@@ -629,7 +631,7 @@ def upgrade_layout(args, reg):
         return updated
 
     if not args.apply:
-        backfill = [p.stem for p, vals in parsed_envs if planned_env(vals, shared_db) != vals]
+        backfill = [p.stem for p, vals in releases.items() if planned_env(vals, shared_db) != vals]
         facts.update(dry_run=True, scratch_root=str(target_scratch), scratch_free_bytes=free_bytes,
                      db_volume_shared_path=shared_db, backfilled_releases=backfill,
                      previous_deploy=installed_deploy, candidate_deploy=candidate_deploy,
@@ -672,7 +674,7 @@ def upgrade_layout(args, reg):
                                                   expected_identity=sroot_id)
             shared_db = resolve_db_volume_shared_path(root / "pg", target_scratch, volume_root)
         backfilled = []
-        for p, vals in parsed_envs:
+        for p, vals in releases.items():
             updated = planned_env(vals, shared_db)
             if updated != vals:
                 orig_st = p.lstat()
@@ -1192,9 +1194,10 @@ def verify_plugins_tree(plugin_root, release=None, *, target=None):
     return data["plugins"], companions_map
 
 
-def check_plugin_root(values):
+def check_plugin_root(*release_envs):
     path = root / "plugins"
-    check(values.get("PLUGIN_ROOT") == str(path), "plugin_rollout_requires_new_installation")
+    check(all(values.get("PLUGIN_ROOT") == str(path) for values in release_envs),
+          "plugin_rollout_requires_new_installation")
     guard_tree(path)
     versions = path / "versions"
     check(not versions.is_symlink() and versions.is_dir() and stat.S_IMODE(versions.lstat().st_mode) == 0o700
@@ -2661,6 +2664,9 @@ def locked(action, args):
             raise Refused("layout_upgrade_incomplete")
         plugins_only = action.startswith(("plugin-", "executor-")) or (action == "state" and args.plugins_only)
         assert_ownership(*resources(), plugins_only=plugins_only)
+        if action in ("install-deploy", "upgrade-layout"):
+            # Even pending image recovery must leave an incompatible installation untouched.
+            releases = rollout_releases()
         is_read_only = plugins_only or action in ("state", "upgrade-layout") or (
             action in ("prune", "install-deploy", "history-input") and not args.apply)
         if session.get("pending_image"):
@@ -2719,7 +2725,7 @@ def locked(action, args):
               "compose_file_changed")
         install_deploy(args, reg)
     elif action == "upgrade-layout":
-        upgrade_layout(args, reg)
+        upgrade_layout(args, reg, releases)
     elif action == "import-image":
         import_image(args.release)
     elif action == "stage":
