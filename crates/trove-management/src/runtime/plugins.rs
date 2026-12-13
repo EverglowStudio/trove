@@ -231,6 +231,19 @@ pub(crate) struct PluginTable {
 }
 
 impl PluginTable {
+    pub(super) fn view_conflict(&self, id: &str, view: &ProviderViewSpec) -> bool {
+        self.current
+            .values()
+            .chain(self.retained.values())
+            .any(|p| {
+                p.handle.manifest().plugin_id != id
+                    && p.metadata
+                        .view
+                        .as_ref()
+                        .is_some_and(|existing| existing.id == view.id)
+            })
+    }
+
     pub(super) fn version(&self, id: &str, artifact: &str) -> Option<&RegisteredPlugin> {
         self.current
             .get(id)
@@ -370,7 +383,7 @@ impl PluginRegistry {
     pub(super) async fn launch(
         &self,
         reg: Registration,
-    ) -> Result<PluginHandle, weft_plugin_host::Error> {
+    ) -> std::result::Result<PluginHandle, weft_plugin_host::Error> {
         match self.executor.as_deref() {
             None => self.host.register_version(reg).await,
             Some(version) => self.host.register_executor(version, reg).await,
@@ -381,7 +394,7 @@ impl PluginRegistry {
         &self,
         id: &str,
         artifact: &str,
-    ) -> Result<weft_plugin_host::ExitReport, weft_plugin_host::Error> {
+    ) -> std::result::Result<weft_plugin_host::ExitReport, weft_plugin_host::Error> {
         match self.executor.as_deref() {
             None => self.host.remove_version(id, artifact).await,
             Some(version) => self.host.remove_executor(version, id, artifact).await,
@@ -702,7 +715,7 @@ impl PluginRegistry {
         }
 
         // Step 3: Spawn replacement WITHOUT holding `self.plugins`.
-        let new_handle = match self.launch(spec.to_registration()).await {
+        let mut new_handle = match self.launch(spec.to_registration()).await {
             Ok(handle) => handle,
             Err(error) => {
                 // Retain the replacement handshake failure as authoritative quarantine state
@@ -722,6 +735,10 @@ impl PluginRegistry {
         };
 
         // Step 4: Validate manifest, view uniqueness, and shutdown state before committing.
+        if let Err(error) = new_handle.inherit_borrows(&old_handle) {
+            let _ = self.unload(id, artifact).await;
+            return Err(Error::Plugin(error));
+        }
         let new_manifest = new_handle.manifest();
         let parsed_metadata = ProviderManifestMetadata::parse(&new_manifest.metadata)
             .ok()
@@ -749,14 +766,7 @@ impl PluginRegistry {
 
         let mut plugins = self.plugins.lock().await;
         if let Some(view) = &metadata.view
-            && plugins.current.iter().any(|(other_id, existing)| {
-                other_id != id
-                    && existing
-                        .metadata
-                        .view
-                        .as_ref()
-                        .is_some_and(|v| v.id == view.id)
-            })
+            && plugins.view_conflict(id, view)
         {
             drop(plugins);
             let _ = self.unload(id, artifact).await;

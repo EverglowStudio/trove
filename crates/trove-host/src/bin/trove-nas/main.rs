@@ -2,6 +2,8 @@
 #[cfg(unix)]
 mod config;
 #[cfg(unix)]
+mod executor;
+#[cfg(unix)]
 #[path = "../host_support/mod.rs"]
 mod host_support;
 #[cfg(unix)]
@@ -64,6 +66,15 @@ enum Command {
 #[cfg(unix)]
 #[tokio::main(worker_threads = 2)]
 async fn main() -> std::process::ExitCode {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|role| role == "executor")
+    {
+        return match executor::run().await {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => std::process::ExitCode::FAILURE,
+        };
+    }
     match execute(Args::parse()).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

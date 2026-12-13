@@ -145,7 +145,12 @@ impl Management {
         let usage = self.plugin_usage().await?;
         let index = &catalog.index;
         for (version, id, artifact) in usage.executors.keys() {
-            if !index.executors.contains(version) || table.version(id, artifact).is_none() {
+            if !index.executors.contains(version)
+                || !index
+                    .entries
+                    .iter()
+                    .any(|e| &e.key.0 == id && &e.key.1 == artifact)
+            {
                 return Err(invalid());
             }
         }
@@ -153,6 +158,7 @@ impl Management {
             let requested = index
                 .entries
                 .iter()
+                .filter(|entry| table.version(&entry.key.0, &entry.key.1).is_some())
                 .filter(|entry| {
                     (entry.current && version == &index.executor)
                         || usage.executors.contains_key(&(
@@ -170,10 +176,11 @@ impl Management {
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
-            self.stage_group(catalog, version, None, requested)
-                .await?
-                .install(table)
-                .await;
+            match self.stage_group(catalog, version, None, requested).await {
+                Ok(staged) => staged.install(table).await,
+                Err(_) if version != &index.executor => continue,
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
@@ -263,8 +270,9 @@ impl Management {
                     return Err(Error::Closed);
                 }
                 if retire {
-                    let group = table.executors.get(&version).ok_or_else(invalid)?;
-                    if group.plugins.lock().await.retained.values().any(in_use) {
+                    if let Some(group) = table.executors.get(&version)
+                        && group.plugins.lock().await.retained.values().any(in_use)
+                    {
                         return Err(Error::Conflict);
                     }
                 }
@@ -314,6 +322,8 @@ impl Management {
                         group.unload(&id, &artifact).await?;
                     }
                 }
+            }
+            if retire {
                 report.retired = version;
             }
             Ok(report)
@@ -381,9 +391,12 @@ async fn status(index: &Index, table: &plugins::PluginTable, usage: &Counts) -> 
             map.retained
                 .values()
                 .all(|p| !p.handle.is_stopped() && p.quarantine_failure.is_none())
-        } else {
+        } else if version == store::BUILTIN {
             blockers.push("builtin".into());
             table.current.values().all(|p| !p.handle.is_stopped())
+        } else {
+            blockers.push("unavailable".into());
+            false
         };
         versions.push(ExecutorVersion {
             version: version.clone(),

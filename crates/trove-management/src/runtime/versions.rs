@@ -173,14 +173,7 @@ fn validate_view(table: &plugins::PluginTable, candidate: &RegisteredPlugin) -> 
         return Err(Error::Plugin(weft_plugin_host::Error::Closed));
     }
     if let Some(view) = &candidate.metadata.view
-        && table.current.iter().any(|(other, existing)| {
-            other != id
-                && existing
-                    .metadata
-                    .view
-                    .as_ref()
-                    .is_some_and(|v| v.id == view.id)
-        })
+        && table.view_conflict(id, view)
     {
         return Err(Error::Conflict);
     }
@@ -255,14 +248,15 @@ impl Management {
             let mut inputs = Vec::new();
             for entry in &index.entries {
                 let input = if entry.release.is_empty() {
-                    initial.remove(&entry.key).ok_or_else(invalid)?
+                    initial.remove(&entry.key).ok_or_else(invalid)
                 } else {
-                    load(&entry.release)?
+                    load(&entry.release)
                 };
-                if key(&input.0) != entry.key {
-                    return Err(invalid());
+                match input {
+                    Ok(input) if key(&input.0) == entry.key => inputs.push((entry.clone(), input)),
+                    _ if !entry.current => continue,
+                    _ => return Err(invalid()),
                 }
-                inputs.push((entry.clone(), input));
             }
             if initial.keys().any(|key| {
                 !index
@@ -284,14 +278,18 @@ impl Management {
         .await??;
         let mut launches =
             futures::stream::iter(inputs.into_iter().map(|(entry, input)| async move {
-                self.launch_in(&self.registry, input)
-                    .await
-                    .map(|plugin| (entry, plugin))
+                (entry, self.launch_in(&self.registry, input).await)
             }))
             .buffer_unordered(8);
         let mut table = plugins::PluginTable::default();
-        while let Some(result) = launches.next().await {
-            let (entry, plugin) = result?;
+        while let Some((entry, result)) = launches.next().await {
+            // An inactive build may be the very reason the operator rolled back.
+            // Its pins remain durable and unavailable, never rebound to the default.
+            let plugin = match result {
+                Ok(plugin) => plugin,
+                Err(_) if !entry.current => continue,
+                Err(error) => return Err(error),
+            };
             validate_view(&table, &plugin)?;
             if entry.current {
                 table.current.insert(entry.key.0, plugin);
@@ -442,10 +440,12 @@ impl Management {
                 drop(unused);
                 let _ = owner.host.remove_version(&k.0, &k.1).await;
             }
-            let mut report = result?;
+            let (mut report, attached) = result?;
             if retire {
                 executors::release_plugin(&owner.plugins, &k).await?;
-                owner.host.remove_version(&k.0, &k.1).await?;
+                if attached {
+                    owner.host.remove_version(&k.0, &k.1).await?;
+                }
                 report.retired = entry.release;
             } else {
                 owner.wake_subscription_scheduler();
@@ -463,7 +463,7 @@ impl Management {
         candidate: &mut Option<RegisteredPlugin>,
         retire: bool,
         staged: &mut Option<executors::Staged>,
-    ) -> Result<PluginVersions> {
+    ) -> Result<(PluginVersions, bool)> {
         // Admission holds a read guard through binding commit, or the subscription
         // gate through selection and creation of a frozen subscription attempt.
         let _subscription = self.store.subscription_gate.lock().await;
@@ -472,14 +472,12 @@ impl Management {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
-        let selected = candidate
-            .as_ref()
-            .or_else(|| table.version(&k.0, &k.1))
-            .ok_or(Error::NotFound)?;
+        let selected = candidate.as_ref().or_else(|| table.version(&k.0, &k.1));
+        let attached = selected.is_some_and(|p| !p.detached_from_host);
         // A final borrowed client can still commit the first durable pin. Observe
         // zero borrowers BEFORE taking the snapshot, excluding new borrows until
         // the generation has been removed.
-        if retire && (in_use(selected) || executors::in_use_for(&table, k).await) {
+        if retire && (selected.is_some_and(in_use) || executors::in_use_for(&table, k).await) {
             return Err(Error::Conflict);
         }
         let usage = self.plugin_usage().await?;
@@ -492,6 +490,7 @@ impl Management {
             return Err(Error::Conflict);
         }
         if !retire {
+            let selected = selected.ok_or(Error::NotFound)?;
             validate_view(&table, selected)?;
             if let Some(old) = table.current.get(&k.0)
                 && candidate.is_some()
@@ -539,7 +538,7 @@ impl Management {
             File::open(path.parent().expect("index directory"))?.sync_all()
         })
         .await??;
-        Ok(status)
+        Ok((status, attached))
     }
 }
 
@@ -561,10 +560,12 @@ fn report(
     let mut versions = Vec::new();
     for entry in &index.entries {
         let (id, artifact) = &entry.key;
-        let plugin = table.version(id, artifact).ok_or_else(invalid)?;
-        let healthy = !plugin.handle.is_stopped()
-            && !plugin.detached_from_host
-            && plugin.quarantine_failure.is_none();
+        let plugin = table.version(id, artifact);
+        let healthy = plugin.is_some_and(|plugin| {
+            !plugin.handle.is_stopped()
+                && !plugin.detached_from_host
+                && plugin.quarantine_failure.is_none()
+        });
         let live = usage.get(&entry.key);
         let active = live.map_or(0, |u| u.active);
         let pending = live.map_or(0, |u| u.pending);
@@ -578,7 +579,10 @@ fn report(
         if pending != 0 {
             blockers.push("recovery".into());
         }
-        if in_use(plugin) {
+        if plugin.is_none() {
+            blockers.push("unavailable".into());
+        }
+        if plugin.is_some_and(in_use) {
             blockers.push("in_use".into());
         }
         versions.push(PluginVersion {
