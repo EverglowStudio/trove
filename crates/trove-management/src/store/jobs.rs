@@ -106,7 +106,10 @@ impl ManagementStore {
         validate::known_fields(&submit)?;
         let key = job_key(&submit.command_id)?;
         uuid(&submit.source_id)?;
-        text(&submit.artifact, 256)?;
+        let defaults = self.plugin_defaults.read().await;
+        if defaults.is_none() || !submit.artifact.is_empty() {
+            text(&submit.artifact, 256)?;
+        }
         let start_on_submit = submit.start.unwrap_or(true);
         submit.start = Some(start_on_submit);
         let placement = placement.map(|intent| intent.canonical()).transpose()?;
@@ -115,22 +118,24 @@ impl ManagementStore {
         {
             return Err(Error::Conflict);
         }
-        let digest = match &placement {
-            Some(intent) => intent.digest()?,
-            None => blake3::hash(&encode(&submit)?).to_hex().to_string(),
-        };
         let tx = self.begin().await?;
         let result = async {
+            let digest = |submit: &Submit| -> Result<String> {
+                match &placement {
+                    Some(intent) => intent.digest(),
+                    None => Ok(blake3::hash(&encode(submit)?).to_hex().to_string()),
+                }
+            };
             Self::lock(&tx).await?;
             if let Some(row) = binding::Entity::find_by_id(submit.command_id.clone())
                 .one(&tx)
                 .await?
             {
-                if row.digest != digest {
-                    return Err(Error::Conflict);
-                }
                 let binding = binding_projection::decode(&row)?;
-                if binding.request.target_node != self.node_id {
+                if submit.artifact.is_empty() {
+                    submit.artifact.clone_from(&binding.request.artifact);
+                }
+                if row.digest != digest(&submit)? || binding.request.target_node != self.node_id {
                     return Err(Error::Conflict);
                 }
                 match (&placement, &binding.placement) {
@@ -161,6 +166,15 @@ impl ManagementStore {
             if !source.enabled {
                 return Err(Error::Disabled);
             }
+            if let Some(defaults) = defaults.as_ref() {
+                let current = defaults.get(&source.provider).ok_or(Error::NotFound)?;
+                if submit.artifact.is_empty() {
+                    submit.artifact.clone_from(current);
+                } else if current != &submit.artifact {
+                    return Err(Error::Conflict);
+                }
+            }
+            let digest = digest(&submit)?;
             let publication_scope = publication_scope(
                 &source.id,
                 &source.provider,

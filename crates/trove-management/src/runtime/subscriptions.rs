@@ -122,6 +122,7 @@ impl Management {
         self.plugins
             .lock()
             .await
+            .current
             .get(provider_id)
             .map(|plugin| plugin.metadata.clone())
     }
@@ -561,6 +562,7 @@ impl Management {
             .plugins
             .lock()
             .await
+            .current
             .get(provider)
             .cloned()
             .ok_or(Error::NotFound)?;
@@ -687,6 +689,7 @@ impl Management {
         let plugins_snapshot: BTreeMap<String, (String, Vec<u8>)> = {
             let plugins = self.plugins.lock().await;
             plugins
+                .current
                 .iter()
                 .filter(|(id, _)| provider_filter.is_none_or(|expected| id.as_str() == expected))
                 .map(|(id, registered)| {

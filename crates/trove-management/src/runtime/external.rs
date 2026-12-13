@@ -486,7 +486,9 @@ impl Worker {
                 }
                 let request = self.store.external_quote_plan(&input).await?;
                 let row = self.store.external_plan(input.operation_id).await?;
-                let client = self.client(&row.provider).await?;
+                let client = self
+                    .bound_client(&row.provider, Some(&row.artifact))
+                    .await?;
                 self.descriptor(&row, &client)?;
                 let attempt = Attempt::new(input.command_id.to_string(), 1)?;
                 let (context, permit) = self
@@ -526,7 +528,9 @@ impl Worker {
                 }
                 let request = self.store.external_inspect_plan(&input).await?;
                 let row = self.store.external_plan(input.operation_id).await?;
-                let client = self.client(&row.provider).await?;
+                let client = self
+                    .bound_client(&row.provider, Some(&row.artifact))
+                    .await?;
                 self.descriptor(&row, &client)?;
                 let attempt = Attempt::new(input.command_id.to_string(), 1)?;
                 let (context, permit) = self
@@ -561,10 +565,14 @@ impl Worker {
     }
 
     async fn client(&self, provider: &str) -> Result<Client> {
+        self.bound_client(provider, None).await
+    }
+
+    async fn bound_client(&self, provider: &str, artifact: Option<&str>) -> Result<Client> {
         if self.cancel.is_cancelled() {
             return Err(Error::Closed);
         }
-        let handle = self.registry.ensure_healthy_plugin(provider).await?;
+        let (handle, _) = self.registry.resolve(provider, artifact).await?;
         let attempt = Attempt::new(Uuid::now_v7().to_string(), 1)?;
         super::operations::bind_operation_provider(&handle.manifest().plugin_id);
         let pending = Client::attach(handle, &attempt, Duration::from_secs(30));
@@ -726,7 +734,9 @@ impl Worker {
             return self.store.external_command(input.command_id).await;
         }
         let row = self.store.external_plan(input.operation_id).await?;
-        let client = self.client(&row.provider).await?;
+        let client = self
+            .bound_client(&row.provider, Some(&row.artifact))
+            .await?;
         self.descriptor(&row, &client)?;
         let attempt = Attempt::new(input.command_id.to_string(), 1)?;
         let (context, permit) = self

@@ -185,10 +185,8 @@ async fn dispatch(
                 .plugins
                 .lock()
                 .await
-                .get(&binding.request.plugin_id)
-                .is_some_and(|registered| {
-                    registered.handle.manifest().artifact == binding.request.artifact
-                })
+                .version(&binding.request.plugin_id, &binding.request.artifact)
+                .is_some()
     {
         return Ok(());
     }

@@ -64,6 +64,10 @@ pub struct ManagementStore {
     pull_receiver: std::sync::Arc<private_pull::Receiver>,
     pub(crate) operations: Option<HostPaths>,
     job_budget: JobBudget,
+    // The NAS selector is held through commit of a new binding. Command replays
+    // compare their original input before consulting today's deployment.
+    pub(crate) plugin_defaults:
+        std::sync::Arc<tokio::sync::RwLock<Option<std::collections::BTreeMap<String, String>>>>,
     pub(crate) subscription_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub(crate) schedule_changed: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) inventory_wake: std::sync::Arc<tokio::sync::Notify>,
@@ -165,6 +169,7 @@ impl ManagementStore {
             owner: None,
             fixed_routes: Default::default(),
             pull_receiver: Default::default(),
+            plugin_defaults: Default::default(),
             subscription_gate: Default::default(),
             operations: None,
             schedule_changed: Default::default(),
@@ -205,6 +210,7 @@ impl ManagementStore {
             owner: None,
             fixed_routes: Default::default(),
             pull_receiver: Default::default(),
+            plugin_defaults: Default::default(),
             subscription_gate: Default::default(),
             operations: None,
             schedule_changed: Default::default(),

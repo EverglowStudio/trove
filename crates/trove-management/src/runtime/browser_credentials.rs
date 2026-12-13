@@ -27,7 +27,10 @@ impl Management {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
-        let plugin = plugins.get(&account.provider).ok_or(Error::Conflict)?;
+        let plugin = plugins
+            .current
+            .get(&account.provider)
+            .ok_or(Error::Conflict)?;
         let declaration = plugin.browser_credentials.as_ref().ok_or(Error::Conflict)?;
         if declaration.rule_ref(&plugin.handle.manifest().artifact)? != *rule {
             return Err(Error::Conflict);
@@ -53,7 +56,10 @@ impl Management {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
-        let plugin = plugins.get(&account.provider).ok_or(Error::NotFound)?;
+        let plugin = plugins
+            .current
+            .get(&account.provider)
+            .ok_or(Error::NotFound)?;
         let declaration = plugin.browser_credentials.as_ref().ok_or(Error::Invalid(
             "plugin has no browser credential declaration",
         ))?;
@@ -79,7 +85,10 @@ impl Management {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
-        let plugin = plugins.get(&refresh.provider).ok_or(Error::NotFound)?;
+        let plugin = plugins
+            .current
+            .get(&refresh.provider)
+            .ok_or(Error::NotFound)?;
         let declaration = plugin.browser_credentials.as_ref().ok_or(Error::Invalid(
             "plugin has no browser credential declaration",
         ))?;

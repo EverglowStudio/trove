@@ -272,7 +272,7 @@ impl Management {
             )
             .into(),
             queued_jobs: self.store.queued_jobs().await?,
-            registered_providers: self.plugins.lock().await.len() as u64,
+            registered_providers: self.plugins.lock().await.current.len() as u64,
             received_bytes_per_second: file_io::snapshot()
                 .active
                 .iter()
@@ -337,7 +337,7 @@ async fn provider_is_known(
     plugins: &RegisteredPlugins,
     provider_id: &str,
 ) -> Result<bool> {
-    if plugins.lock().await.contains_key(provider_id) {
+    if plugins.lock().await.current.contains_key(provider_id) {
         return Ok(true);
     }
     Ok(!store
@@ -365,7 +365,7 @@ async fn verify_providers(
     {
         let registered = plugins.lock().await;
         candidates.retain(|id| {
-            if registered.contains_key(id) {
+            if registered.current.contains_key(id) {
                 known.insert(id.clone());
                 false
             } else {

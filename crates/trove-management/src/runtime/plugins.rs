@@ -204,7 +204,29 @@ pub(crate) struct RegisteredPlugin {
     pub(crate) metadata: ProviderManifestMetadata,
 }
 
-pub(crate) type RegisteredPlugins = Arc<tokio::sync::Mutex<BTreeMap<String, RegisteredPlugin>>>;
+pub(crate) type RegisteredPlugins = Arc<tokio::sync::Mutex<PluginTable>>;
+
+#[derive(Default)]
+pub(crate) struct PluginTable {
+    pub(super) current: BTreeMap<String, RegisteredPlugin>,
+    pub(super) retained: BTreeMap<(String, String), RegisteredPlugin>,
+}
+
+impl PluginTable {
+    pub(super) fn version(&self, id: &str, artifact: &str) -> Option<&RegisteredPlugin> {
+        self.current
+            .get(id)
+            .filter(|p| p.handle.manifest().artifact == artifact)
+            .or_else(|| self.retained.get(&(id.to_owned(), artifact.to_owned())))
+    }
+
+    fn version_mut(&mut self, id: &str, artifact: &str) -> Option<&mut RegisteredPlugin> {
+        self.current
+            .get_mut(id)
+            .filter(|p| p.handle.manifest().artifact == artifact)
+            .or_else(|| self.retained.get_mut(&(id.to_owned(), artifact.to_owned())))
+    }
+}
 
 fn is_identity_error(error: &weft_plugin_host::Error) -> bool {
     use weft_plugin_host::Error as E;
@@ -341,7 +363,11 @@ impl PluginRegistry {
     pub(crate) async fn list(&self) -> Plugins {
         let plugins = self.plugins.lock().await;
         Plugins {
-            plugins: plugins.values().map(|plugin| self.wire(plugin)).collect(),
+            plugins: plugins
+                .current
+                .values()
+                .map(|plugin| self.wire(plugin))
+                .collect(),
             ..Default::default()
         }
     }
@@ -352,7 +378,9 @@ impl PluginRegistry {
         let active: Vec<Owned<RespawnResult>> = {
             let plugins = self.plugins.lock().await;
             plugins
+                .current
                 .values()
+                .chain(plugins.retained.values())
                 .filter_map(|p| p.active_respawn.clone())
                 .collect()
         };
@@ -366,6 +394,7 @@ impl PluginRegistry {
         let per_plugin_lock = {
             let plugins = self.plugins.lock().await;
             plugins
+                .current
                 .get(id)
                 .map(|p| p.per_plugin_lock.clone())
                 .ok_or(Error::NotFound)?
@@ -373,7 +402,7 @@ impl PluginRegistry {
         let _plugin_guard = per_plugin_lock.lock().await;
         let detached = {
             let plugins = self.plugins.lock().await;
-            let Some(existing) = plugins.get(id) else {
+            let Some(existing) = plugins.current.get(id) else {
                 return Err(Error::NotFound);
             };
             existing.detached_from_host
@@ -383,34 +412,57 @@ impl PluginRegistry {
         } else {
             self.host.remove(id).await.map(|_| ()).map_err(Error::from)
         };
-        self.plugins.lock().await.remove(id);
+        self.plugins.lock().await.current.remove(id);
         self.diagnostics.unregister(id);
         result
     }
 
-    pub(crate) async fn plugin_uses_scratch(&self, id: &str) -> bool {
+    pub(crate) async fn plugin_uses_scratch(&self, id: &str, artifact: &str) -> bool {
         self.plugins
             .lock()
             .await
-            .get(id)
+            .version(id, artifact)
             .is_some_and(|registered| registered.uses_scratch)
     }
 
     pub(crate) async fn ensure_healthy_plugin(&self, id: &str) -> Result<PluginHandle> {
-        let (handle, _) = self.ensure_healthy_plugin_with_policy(id).await?;
+        let (handle, _) = self.resolve(id, None).await?;
         Ok(handle)
+    }
+
+    pub(super) async fn can_resume(&self, id: &str, artifact: &str) -> bool {
+        let table = self.plugins.lock().await;
+        table.version(id, artifact).is_some_and(|p| {
+            p.restart_spec.is_some()
+                && p.quarantine_failure.is_none()
+                && p.handle.is_stopped()
+                && p.handle
+                    .failure()
+                    .as_ref()
+                    .is_some_and(is_respawnable_failure)
+        })
+    }
+
+    pub(super) async fn pinned(&self, id: &str, artifact: &str) -> Result<PluginHandle> {
+        self.resolve(id, Some(artifact))
+            .await
+            .map(|(handle, _)| handle)
     }
 
     /// Look up a registered plugin and, if it is stopped with an eligible
     /// non-protocol failure, launch or join a per-plugin owned bounded respawn
     /// without holding the registry-wide mutex across `Host::remove`/`Host::register`.
-    pub(crate) async fn ensure_healthy_plugin_with_policy(&self, id: &str) -> RespawnResult {
+    pub(super) async fn resolve(&self, id: &str, artifact: Option<&str>) -> RespawnResult {
         let respawn = {
             let mut plugins = self.plugins.lock().await;
             if self.stop.is_cancelled() {
                 return Err(Error::Closed);
             }
-            let registered = plugins.get_mut(id).ok_or(Error::NotFound)?;
+            let registered = match artifact {
+                Some(artifact) => plugins.version_mut(id, artifact),
+                None => plugins.current.get_mut(id),
+            }
+            .ok_or(Error::NotFound)?;
             if let Some(in_flight) = registered.active_respawn.as_ref()
                 && in_flight.completed().is_none()
             {
@@ -447,9 +499,12 @@ impl PluginRegistry {
                 // leave `Host` and `Management` out of sync mid-respawn.
                 let registry = self.clone();
                 let plugin_id = id.to_owned();
+                let artifact = registered.handle.manifest().artifact.clone();
                 let per_plugin_lock = registered.per_plugin_lock.clone();
                 let task = tokio::spawn(async move {
-                    registry.respawn_owned(plugin_id, per_plugin_lock).await
+                    registry
+                        .respawn_owned(plugin_id, artifact, per_plugin_lock)
+                        .await
                 });
                 let owned = Owned::observe(
                     async move {
@@ -470,23 +525,24 @@ impl PluginRegistry {
     async fn respawn_owned(
         self,
         id: String,
+        artifact: String,
         per_plugin_lock: Arc<tokio::sync::Mutex<()>>,
     ) -> RespawnResult {
         let _plugin_guard = per_plugin_lock.lock().await;
-        let result = self.respawn_locked(&id).await;
-        if let Some(registered) = self.plugins.lock().await.get_mut(&id) {
+        let result = self.respawn_locked(&id, &artifact).await;
+        if let Some(registered) = self.plugins.lock().await.version_mut(&id, &artifact) {
             registered.active_respawn = None;
         }
         result
     }
 
-    async fn respawn_locked(&self, id: &str) -> RespawnResult {
+    async fn respawn_locked(&self, id: &str, artifact: &str) -> RespawnResult {
         let (old_handle, detached_from_host, spec, mut authoritative_failure) = {
             let mut plugins = self.plugins.lock().await;
             if self.stop.is_cancelled() {
                 return Err(Error::Closed);
             }
-            let registered = plugins.get_mut(id).ok_or(Error::NotFound)?;
+            let registered = plugins.version_mut(id, artifact).ok_or(Error::NotFound)?;
             let health = self.observer.health(&registered.handle);
             let stopped = health.stopped
                 || registered.detached_from_host
@@ -528,7 +584,7 @@ impl PluginRegistry {
         // the authoritative drained failure (a late protocol violation can supersede an
         // earlier crash during `Host::remove` drain).
         if !detached_from_host {
-            let remove_result = self.host.remove(id).await;
+            let remove_result = self.host.remove_version(id, artifact).await;
             let post_drain_failure = self.observer.health(&old_handle).failure;
             let non_respawnable = match &remove_result {
                 Err(error) if !is_respawnable_failure(error) => Some(error.clone()),
@@ -539,7 +595,7 @@ impl PluginRegistry {
             };
             if let Some(error) = non_respawnable {
                 let mut plugins = self.plugins.lock().await;
-                if let Some(registered) = plugins.get_mut(id) {
+                if let Some(registered) = plugins.version_mut(id, artifact) {
                     registered.detached_from_host = true;
                     registered.quarantine_failure = Some(error.clone());
                     registered.last_failure_label = Some(crate::error::plugin_failure_label(
@@ -556,7 +612,7 @@ impl PluginRegistry {
                 authoritative_failure = error;
             }
             let mut plugins = self.plugins.lock().await;
-            if let Some(registered) = plugins.get_mut(id) {
+            if let Some(registered) = plugins.version_mut(id, artifact) {
                 registered.detached_from_host = true;
                 registered.last_failure_label = Some(crate::error::plugin_failure_label(
                     &authoritative_failure,
@@ -576,7 +632,7 @@ impl PluginRegistry {
         // reap/wait can never record an already-expired timestamp and exceed 3 launches/5m.
         {
             let mut plugins = self.plugins.lock().await;
-            let registered = plugins.get_mut(id).ok_or(Error::NotFound)?;
+            let registered = plugins.version_mut(id, artifact).ok_or(Error::NotFound)?;
             let spawn_now_ms = (self.clock)();
             registered
                 .recent_restarts_ms
@@ -597,13 +653,13 @@ impl PluginRegistry {
         }
 
         // Step 3: Spawn replacement WITHOUT holding `self.plugins`.
-        let new_handle = match self.host.register(spec.to_registration()).await {
+        let new_handle = match self.host.register_version(spec.to_registration()).await {
             Ok(handle) => handle,
             Err(error) => {
                 // Retain the replacement handshake failure as authoritative quarantine state
                 // so subsequent lookups do not re-classify the old crash and retry.
                 let mut plugins = self.plugins.lock().await;
-                if let Some(registered) = plugins.get_mut(id) {
+                if let Some(registered) = plugins.version_mut(id, artifact) {
                     registered.detached_from_host = true;
                     registered.quarantine_failure = Some(error.clone());
                     registered.last_failure_label = Some(crate::error::plugin_failure_label(
@@ -623,9 +679,9 @@ impl PluginRegistry {
             .filter(|_| new_manifest.plugin_id == id && new_manifest.artifact == spec.artifact);
 
         let Some(metadata) = parsed_metadata else {
-            let _ = self.host.remove(id).await;
+            let _ = self.host.remove_version(id, artifact).await;
             let mut plugins = self.plugins.lock().await;
-            if let Some(registered) = plugins.get_mut(id) {
+            if let Some(registered) = plugins.version_mut(id, artifact) {
                 registered.detached_from_host = true;
                 registered.quarantine_failure = Some(weft_plugin_host::Error::Identity);
                 registered.last_failure_label = Some("plugin.identity".into());
@@ -634,9 +690,9 @@ impl PluginRegistry {
         };
 
         if self.stop.is_cancelled() {
-            let _ = self.host.remove(id).await;
+            let _ = self.host.remove_version(id, artifact).await;
             let mut plugins = self.plugins.lock().await;
-            if let Some(registered) = plugins.get_mut(id) {
+            if let Some(registered) = plugins.version_mut(id, artifact) {
                 registered.detached_from_host = true;
             }
             return Err(Error::Closed);
@@ -644,7 +700,7 @@ impl PluginRegistry {
 
         let mut plugins = self.plugins.lock().await;
         if let Some(view) = &metadata.view
-            && plugins.iter().any(|(other_id, existing)| {
+            && plugins.current.iter().any(|(other_id, existing)| {
                 other_id != id
                     && existing
                         .metadata
@@ -654,9 +710,9 @@ impl PluginRegistry {
             })
         {
             drop(plugins);
-            let _ = self.host.remove(id).await;
+            let _ = self.host.remove_version(id, artifact).await;
             let mut plugins = self.plugins.lock().await;
-            if let Some(registered) = plugins.get_mut(id) {
+            if let Some(registered) = plugins.version_mut(id, artifact) {
                 registered.detached_from_host = true;
                 registered.quarantine_failure = Some(weft_plugin_host::Error::Identity);
                 registered.last_failure_label = Some("plugin.identity".into());
@@ -664,14 +720,20 @@ impl PluginRegistry {
             return Err(Error::Plugin(weft_plugin_host::Error::Identity));
         }
 
-        let Some(registered) = plugins.get_mut(id) else {
+        let current = plugins
+            .current
+            .get(id)
+            .is_some_and(|p| p.handle.manifest().artifact == artifact);
+        let Some(registered) = plugins.version_mut(id, artifact) else {
             drop(plugins);
-            let _ = self.host.remove(id).await;
+            let _ = self.host.remove_version(id, artifact).await;
             return Err(Error::NotFound);
         };
 
         let new_instance_id = new_manifest.instance_id.clone();
-        self.diagnostics.register(id, metadata.diagnostics.clone());
+        if current {
+            self.diagnostics.register(id, metadata.diagnostics.clone());
+        }
         registered.handle = new_handle.clone();
         registered.detached_from_host = false;
         registered.quarantine_failure = None;

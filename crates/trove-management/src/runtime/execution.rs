@@ -26,8 +26,7 @@ impl Management {
     pub(super) async fn publication_consumer(&self, binding: &Binding) -> Publications {
         let plugins = self.plugins.lock().await;
         let view = plugins
-            .get(&binding.request.plugin_id)
-            .filter(|plugin| plugin.handle.manifest().artifact == binding.request.artifact)
+            .version(&binding.request.plugin_id, &binding.request.artifact)
             .and_then(|registered| registered.metadata.view.as_ref());
         Publications::new(
             &self.store,
@@ -134,14 +133,17 @@ impl Management {
         // respawn that happened while waiting.
         if !terminal_receipt {
             let plugins = self.plugins.lock().await;
-            let registered = plugins
-                .get(&binding.request.plugin_id)
-                .ok_or(Error::NotFound)?;
-            if captured.is_some()
-                && (registered.handle.manifest().plugin_id != binding.request.plugin_id
-                    || registered.handle.manifest().artifact != binding.request.artifact)
+            if plugins
+                .version(&binding.request.plugin_id, &binding.request.artifact)
+                .is_none()
             {
-                return Err(Error::Conflict);
+                return Err(
+                    if plugins.current.contains_key(&binding.request.plugin_id) {
+                        Error::Conflict
+                    } else {
+                        Error::NotFound
+                    },
+                );
             }
         }
         let publications = if binding.request.incremental.is_none() && self.store.has_catalog() {
@@ -456,29 +458,59 @@ async fn run(
             .reserve_publication_owner(ingest.jobs(), &binding.request, None, root)
             .await?;
     }
-    let prepared = Arc::new(Preparation::new(
-        store,
-        routes,
-        binding.request.plugin_id.clone(),
-        input.start,
-        binding
-            .request
-            .incremental
-            .is_some()
-            .then_some(SubscriptionExecution::Local),
-    ));
-    let result = execute(
-        &ingest,
-        binding,
-        &registry,
-        &snapshot,
-        input.transfer.as_ref(),
-        &prepared,
-        &control,
-    )
-    .await;
-    // Preparation and provider work have joined before the explicit Release ACK.
-    let release = prepared.release().await;
+    // Only replay the read-only data plane after a confirmed process loss.
+    // Each new claim obtains a fresh route and resumes its durable frontier.
+    let mut remaining = plugins::MAX_RESPAWNS_PER_WINDOW;
+    let mut snapshot = snapshot;
+    let mut transfer = input.transfer;
+    let (prepared, result, release) = loop {
+        let prepared = Arc::new(Preparation::new(
+            store.clone(),
+            routes.clone(),
+            binding.request.plugin_id.clone(),
+            input.start.clone(),
+            binding
+                .request
+                .incremental
+                .is_some()
+                .then_some(SubscriptionExecution::Local),
+        ));
+        let result = execute(
+            &ingest,
+            binding,
+            &registry,
+            &snapshot,
+            transfer.as_ref(),
+            &prepared,
+            &control,
+        )
+        .await;
+        let release = prepared.release().await;
+        if remaining == 0
+            || release.is_err()
+            || control.shutdown.is_cancelled()
+            || control.cancel.is_cancelled()
+            || control.pause.is_cancelled()
+            || !matches!(&result, Err(Error::Ingest(weft_ingest::Error::Provider(_))))
+            || !registry
+                .can_resume(&binding.request.plugin_id, &binding.request.artifact)
+                .await
+        {
+            break (prepared, result, release);
+        }
+        let (record, saved) = ingest
+            .jobs()
+            .query_with_transfer(&binding.request.key)
+            .await?;
+        if !matches!(&record, JobRecord::Full(job) if job.state == JobState::Failed && !job.paused_by_user)
+        {
+            break (prepared, result, release);
+        }
+        remaining -= 1;
+        control.progress.restore(&record, &saved);
+        snapshot = record;
+        transfer = Some(saved);
+    };
     if release.is_ok()
         && let Ok(ref record) = result
         && matches!(record.state(), JobState::Completed | JobState::Cancelled)
@@ -529,7 +561,7 @@ async fn execute(
         let scratch_guard = match &control.scratch_admission {
             Some(scratch)
                 if registry
-                    .plugin_uses_scratch(&binding.request.plugin_id)
+                    .plugin_uses_scratch(&binding.request.plugin_id, &binding.request.artifact)
                     .await =>
             {
                 let bytes = scratch.reservation_for_job(
@@ -584,7 +616,7 @@ async fn execute(
         // Resolve the live plugin AFTER scratch admission completes so waiting jobs
         // pick up any plugin respawn that occurred while blocked on headroom.
         let plugin = match registry
-            .ensure_healthy_plugin(&binding.request.plugin_id)
+            .pinned(&binding.request.plugin_id, &binding.request.artifact)
             .await
         {
             Ok(plugin) => plugin,
@@ -739,7 +771,10 @@ impl Management {
         request: &weft_ingest::jobs::SubmitJob,
         start: Start,
     ) -> Result<(u64, u64)> {
-        let plugin = self.plugin(&request.plugin_id).await?;
+        let plugin = self
+            .registry
+            .pinned(&request.plugin_id, &request.artifact)
+            .await?;
         let attempt = weft_plugin_host::Attempt::new(request.key.command_id.clone(), 1)?;
         let prepared = Arc::new(Preparation::new(
             self.store.clone(),

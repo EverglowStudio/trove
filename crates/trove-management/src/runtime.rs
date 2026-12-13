@@ -9,12 +9,14 @@ pub(crate) mod enrichment;
 pub(crate) mod execution;
 mod external;
 pub(crate) mod operations;
+mod plugin_usage;
 mod plugins;
 mod processing;
 mod progress;
 #[path = "placement/release/admission.rs"]
 mod release_admission;
 pub mod subscription_pull;
+pub mod versions;
 pub use plugins::{PluginCacheSnapshot, PluginHealth, PluginObserver};
 pub use progress::JobProgressStream;
 
@@ -207,7 +209,7 @@ pub struct Management {
     pub(crate) logging: Arc<Logging>,
     log_index: operations::LogIndex,
     plugins: RegisteredPlugins,
-    registration_lock: Arc<tokio::sync::Mutex<()>>,
+    registration_lock: Arc<tokio::sync::Mutex<Option<versions::Catalog>>>,
     registry: PluginRegistry,
     pub(crate) diagnostics: crate::error::ProviderDiagnostics,
     pub(crate) admission: Mutex<Admission>,
@@ -234,7 +236,7 @@ impl Management {
     }
 
     pub(crate) async fn registered_plugin_ids(&self) -> Vec<String> {
-        self.plugins.lock().await.keys().cloned().collect()
+        self.plugins.lock().await.current.keys().cloned().collect()
     }
 
     pub(crate) async fn healthy_plugin_handle(&self, provider_id: &str) -> Result<PluginHandle> {
@@ -384,7 +386,7 @@ impl Management {
             logging,
             log_index: Default::default(),
             plugins,
-            registration_lock: Arc::new(tokio::sync::Mutex::new(())),
+            registration_lock: Default::default(),
             registry,
             diagnostics,
             admission: Mutex::new(Admission {
@@ -437,11 +439,14 @@ impl Management {
         let restart_spec = RestartSpec::from_registration(&registration);
         let uses_scratch = plugins::registration_uses_scratch(&registration);
         let _reg_guard = self.registration_lock.lock().await;
+        if _reg_guard.is_some() {
+            return Err(Error::Conflict);
+        }
         let mut plugins = self.plugins.lock().await;
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
-        if plugins.contains_key(&registration.plugin_id) || plugins.len() >= 64 {
+        if plugins.current.contains_key(&registration.plugin_id) || plugins.current.len() >= 64 {
             return Err(Error::Conflict);
         }
         let plugin = self.host.register(registration).await?;
@@ -453,7 +458,7 @@ impl Management {
             }
         };
         if let Some(view) = &metadata.view
-            && plugins.values().any(|existing| {
+            && plugins.current.values().any(|existing| {
                 existing
                     .metadata
                     .view
@@ -483,7 +488,7 @@ impl Management {
             metadata,
         };
         let result = self.registry.wire(&registered);
-        plugins.insert(plugin_id.clone(), registered);
+        plugins.current.insert(plugin_id.clone(), registered);
         drop(plugins);
         drop(_reg_guard);
         if let Err(error) = self.activate_plugin(&plugin_id).await {
@@ -538,6 +543,9 @@ impl Management {
 
         let owned_commit = tokio::spawn(async move {
             let _reg_guard = registration_lock.lock_owned().await;
+            if _reg_guard.is_some() {
+                return Err(Error::Conflict);
+            }
             if task_cancel.is_cancelled() {
                 return Err(Error::Closed);
             }
@@ -546,10 +554,10 @@ impl Management {
                 if task_cancel.is_cancelled() {
                     return Err(Error::Closed);
                 }
-                if plugins.len() + prepared.len() > 64
+                if plugins.current.len() + prepared.len() > 64
                     || prepared
                         .iter()
-                        .any(|(reg, ..)| plugins.contains_key(&reg.plugin_id))
+                        .any(|(reg, ..)| plugins.current.contains_key(&reg.plugin_id))
                 {
                     return Err(Error::Conflict);
                 }
@@ -634,38 +642,39 @@ impl Management {
                 succeeded
             {
                 let plugin_id = plugin.manifest().plugin_id.clone();
-                let validation_error =
-                    if plugins.contains_key(&plugin_id) || plugins.len() + parsed.len() >= 64 {
-                        Some(Error::Conflict)
-                    } else {
-                        match ProviderManifestMetadata::parse(&plugin.manifest().metadata) {
-                            Err(_) => Some(Error::Invalid("invalid plugin manifest metadata")),
-                            Ok(metadata) => {
-                                if let Some(view) = &metadata.view
-                                    && (!batch_view_ids.insert(view.id.clone())
-                                        || plugins.values().any(|existing| {
-                                            existing
-                                                .metadata
-                                                .view
-                                                .as_ref()
-                                                .is_some_and(|v| v.id == view.id)
-                                        }))
-                                {
-                                    Some(Error::Conflict)
-                                } else {
-                                    parsed.push((
-                                        plugin,
-                                        restart_spec,
-                                        uses_scratch,
-                                        browser_credentials,
-                                        capture_account_policy,
-                                        metadata,
-                                    ));
-                                    continue;
-                                }
+                let validation_error = if plugins.current.contains_key(&plugin_id)
+                    || plugins.current.len() + parsed.len() >= 64
+                {
+                    Some(Error::Conflict)
+                } else {
+                    match ProviderManifestMetadata::parse(&plugin.manifest().metadata) {
+                        Err(_) => Some(Error::Invalid("invalid plugin manifest metadata")),
+                        Ok(metadata) => {
+                            if let Some(view) = &metadata.view
+                                && (!batch_view_ids.insert(view.id.clone())
+                                    || plugins.current.values().any(|existing| {
+                                        existing
+                                            .metadata
+                                            .view
+                                            .as_ref()
+                                            .is_some_and(|v| v.id == view.id)
+                                    }))
+                            {
+                                Some(Error::Conflict)
+                            } else {
+                                parsed.push((
+                                    plugin,
+                                    restart_spec,
+                                    uses_scratch,
+                                    browser_credentials,
+                                    capture_account_policy,
+                                    metadata,
+                                ));
+                                continue;
                             }
                         }
-                    };
+                    }
+                };
                 if let Some(error) = validation_error {
                     drop(plugins);
                     for id in attempted_ids {
@@ -704,7 +713,7 @@ impl Management {
                     metadata,
                 };
                 results.push(registry.wire(&registered));
-                plugins.insert(plugin_id.clone(), registered);
+                plugins.current.insert(plugin_id.clone(), registered);
                 committed_ids.push(plugin_id);
             }
             Ok((results, committed_ids))
@@ -747,18 +756,21 @@ impl Management {
             &plugin.manifest().artifact,
         )?;
         let _reg_guard = self.registration_lock.lock().await;
+        if _reg_guard.is_some() {
+            return Err(Error::Conflict);
+        }
         let mut plugins = self.plugins.lock().await;
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
         let id = plugin.manifest().plugin_id.clone();
-        if plugins.contains_key(&id) || plugins.len() >= 64 {
+        if plugins.current.contains_key(&id) || plugins.current.len() >= 64 {
             return Err(Error::Conflict);
         }
         let metadata = ProviderManifestMetadata::parse(&plugin.manifest().metadata)
             .map_err(|_| Error::Invalid("invalid plugin manifest metadata"))?;
         if let Some(view) = &metadata.view
-            && plugins.values().any(|existing| {
+            && plugins.current.values().any(|existing| {
                 existing
                     .metadata
                     .view
@@ -769,7 +781,7 @@ impl Management {
             return Err(Error::Conflict);
         }
         self.diagnostics.register(&id, metadata.diagnostics.clone());
-        plugins.insert(
+        plugins.current.insert(
             id.clone(),
             RegisteredPlugin {
                 handle: plugin,
@@ -790,7 +802,7 @@ impl Management {
         drop(plugins);
         drop(_reg_guard);
         if let Err(error) = self.activate_plugin(&id).await {
-            self.plugins.lock().await.remove(&id);
+            self.plugins.lock().await.current.remove(&id);
             self.diagnostics.unregister(&id);
             return Err(error);
         }
@@ -803,7 +815,12 @@ impl Management {
         self.store.notify_storage_changed().await
     }
     pub async fn remove_plugin(&self, id: &str) -> Result<()> {
+        let guard = self.registration_lock.lock().await;
+        if guard.is_some() {
+            return Err(Error::Conflict);
+        }
         let result = self.registry.remove(id).await;
+        drop(guard);
         // Removal changed the registry even when the original host close failed.
         // Wake its consumers after releasing registration, retaining both failures.
         Error::combine(result, self.store.notify_storage_changed().await)
@@ -812,6 +829,7 @@ impl Management {
         self.plugins
             .lock()
             .await
+            .current
             .values()
             .filter_map(|plugin| plugin.metadata.view.clone())
             .collect()
@@ -820,6 +838,7 @@ impl Management {
         self.plugins
             .lock()
             .await
+            .current
             .get(provider_id)
             .and_then(|plugin| plugin.metadata.view.clone())
     }
@@ -1148,7 +1167,8 @@ impl Management {
                     .plugins
                     .lock()
                     .await
-                    .contains_key(&binding.request.plugin_id)
+                    .version(&binding.request.plugin_id, &binding.request.artifact)
+                    .is_some()
             {
                 return Err(Failure::record(
                     Error::Invalid("job has no local execution; explicitly start it"),
@@ -1201,6 +1221,7 @@ impl Management {
         self.close_external().await;
         self.close_retentions().await;
         self.close_enrichment().await;
+        let _registration = self.registration_lock.lock().await;
         self.registry.drain_respawns().await;
         self.ingest.begin_close();
         let result = self.ingest.close().await;

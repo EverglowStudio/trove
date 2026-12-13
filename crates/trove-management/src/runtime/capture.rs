@@ -688,7 +688,7 @@ async fn execute_inner(
     let _scratch_guard = match &control.scratch_admission {
         Some(scratch)
             if registry
-                .plugin_uses_scratch(&binding.request.plugin_id)
+                .plugin_uses_scratch(&binding.request.plugin_id, &binding.request.artifact)
                 .await =>
         {
             let bytes =
@@ -738,7 +738,7 @@ async fn execute_inner(
     // Resolve the live plugin AFTER scratch admission so waiting captures observe
     // any plugin respawn that occurred during the scratch wait.
     let (plugin, account_policy) = registry
-        .ensure_healthy_plugin_with_policy(&binding.request.plugin_id)
+        .resolve(&binding.request.plugin_id, Some(&binding.request.artifact))
         .await?;
     if plugin.manifest().plugin_id != binding.request.plugin_id
         || plugin.manifest().artifact != binding.request.artifact

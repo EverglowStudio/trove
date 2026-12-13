@@ -52,7 +52,7 @@ impl Management {
                 Some(SubscriptionBlockReason::Credentials)
             } else if !sub.due {
                 None
-            } else if !plugins.contains_key(&sub.provider_id) {
+            } else if !plugins.current.contains_key(&sub.provider_id) {
                 Some(SubscriptionBlockReason::ProviderUnregistered)
             } else if let Some(node) = &sub.execution_node_id {
                 sub.blocked_by_subscription_id = sub

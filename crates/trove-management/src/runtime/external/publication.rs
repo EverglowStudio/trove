@@ -23,8 +23,7 @@ impl Worker {
             .plugins
             .lock()
             .await
-            .get(view_provider)
-            .filter(|plugin| plugin.handle.manifest().artifact == view_artifact)
+            .version(view_provider, view_artifact)
             .and_then(|plugin| plugin.metadata.view.clone());
         let mut plan = self
             .store
@@ -157,7 +156,7 @@ impl Worker {
                     // Resolve the live plugin AFTER scratch admission so waiting operations
                     // pick up any plugin respawn that occurred during the wait.
                     let row = self.store.external_plan(input.operation_id).await?;
-                    let client = self.client(&row.provider).await?;
+                    let client = self.bound_client(&row.provider, Some(&row.artifact)).await?;
                     self.descriptor(&row, &client)?;
                     let handle = self
                         .ingest

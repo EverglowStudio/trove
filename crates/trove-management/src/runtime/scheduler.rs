@@ -528,14 +528,13 @@ impl Management {
     }
 
     async fn retry_artifact_changed(&self, job: &JobSnapshot) -> bool {
-        job.state == JobState::Failed
-            && !job.paused_by_user
-            && self
-                .plugins
-                .lock()
-                .await
-                .get(&job.request.plugin_id)
-                .is_some_and(|plugin| plugin.handle.manifest().artifact != job.request.artifact)
+        job.state == JobState::Failed && !job.paused_by_user && {
+            let table = self.plugins.lock().await;
+            table.current.contains_key(&job.request.plugin_id)
+                && table
+                    .version(&job.request.plugin_id, &job.request.artifact)
+                    .is_none()
+        }
     }
 
     async fn check_credential_pause(
@@ -819,7 +818,7 @@ impl Management {
                 let Some(plugin) = self
                     .plugins
                     .lock()
-                    .await
+                    .await.current
                     .get(&item.subscription.source_provider)
                     .cloned()
                 else {

@@ -371,7 +371,11 @@ impl Management {
     {
         use super::super::subscription_pull::rpc_error;
         let unprepared = |error| (rpc_error(error), None);
-        let plugin = self.plugin(&request.plugin_id).await.map_err(unprepared)?;
+        let plugin = self
+            .registry
+            .pinned(&request.plugin_id, &request.artifact)
+            .await
+            .map_err(unprepared)?;
         if plugin.manifest().artifact != request.artifact
             || start.command_id != request.key.command_id
             || start.anonymous == start.account_id.is_some()
