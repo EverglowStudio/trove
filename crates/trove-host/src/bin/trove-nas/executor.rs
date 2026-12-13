@@ -1,4 +1,5 @@
 //! A single owner connection, one verified provider process and no product state.
+use crate::config::PROVIDER_CALL_TIMEOUT as CALL_TIMEOUT;
 use buffa::Message;
 use futures::{FutureExt, future::BoxFuture};
 use std::{
@@ -28,10 +29,6 @@ use weft_plugin_sdk::{
 
 #[cfg(test)]
 mod tests;
-
-// Match the NAS file-call budget. Listing and read streams keep the Host's
-// per-page and validated-byte idle semantics, with no total import deadline.
-const CALL_TIMEOUT: Duration = Duration::from_secs(3600);
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     run_with_args(env::args_os().skip(1)).await

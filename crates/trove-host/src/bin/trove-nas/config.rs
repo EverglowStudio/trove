@@ -13,6 +13,10 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
+// A provider may queue for one hour before a one-hour active transfer.
+// Both the owner and the executor must cover that single bounded wait.
+pub(super) const PROVIDER_CALL_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+
 /// Only file paths carry secrets. Deliberately has no Debug implementation.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -279,7 +283,7 @@ impl Config {
         weft_ingest::Config {
             provider_capacity: self.provider_capacity,
             lease_ms: 30_000,
-            call_timeout: Duration::from_secs(3600),
+            call_timeout: PROVIDER_CALL_TIMEOUT,
             max_staging_bytes: self.staging_bytes,
         }
     }
