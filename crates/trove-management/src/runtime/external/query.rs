@@ -119,19 +119,33 @@ async fn query_reply(done: Completion<Reply>) -> std::result::Result<AccountQuer
     }
 }
 
+enum QueryVersion<'a> {
+    Current(&'a str, &'a str),
+    Admitted(&'a PluginHandle),
+}
+
 impl Worker {
     async fn query_plugin(
         &self,
-        provider_id: &str,
-        expected_artifact: &str,
+        version: QueryVersion<'_>,
         capability: &str,
     ) -> Result<PluginHandle> {
         if self.cancel.is_cancelled() {
             return Err(Error::Closed);
         }
-        let plugin = self
+        // The caller's expectation is a precondition, never a version selector.
+        // Only the handle acquired before credentials and routing can pin a recheck.
+        let (provider_id, expected_artifact, pinned) = match version {
+            QueryVersion::Current(id, expected) => (id, expected, None),
+            QueryVersion::Admitted(handle) => {
+                let manifest = handle.manifest();
+                let artifact = manifest.artifact.as_str();
+                (manifest.plugin_id.as_str(), artifact, Some(artifact))
+            }
+        };
+        let (plugin, _) = self
             .registry
-            .pinned(provider_id, expected_artifact)
+            .resolve(provider_id, pinned)
             .await
             .map_err(|error| {
                 if matches!(error, Error::NotFound) {
@@ -220,7 +234,10 @@ impl Worker {
         input.validate()?;
         let plugin = timeout_at(
             deadline,
-            self.query_plugin(&input.provider_id, &input.expected_artifact, "action"),
+            self.query_plugin(
+                QueryVersion::Current(&input.provider_id, &input.expected_artifact),
+                "action",
+            ),
         )
         .await
         .map_err(|_| Error::Plugin(weft_plugin_host::Error::Timeout))??;
@@ -242,7 +259,7 @@ impl Worker {
         let result = async {
             timeout_at(
                 deadline,
-                self.query_plugin(&input.provider_id, &input.expected_artifact, "action"),
+                self.query_plugin(QueryVersion::Admitted(&plugin), "action"),
             )
             .await
             .map_err(|_| Error::Plugin(weft_plugin_host::Error::Timeout))??;
@@ -272,7 +289,7 @@ impl Worker {
                 return Err(Error::Plugin(weft_plugin_host::Error::Cancelled));
             }
             let metadata = decode_page_metadata(&response.payload)?;
-            self.query_plugin(&input.provider_id, &input.expected_artifact, "action")
+            self.query_plugin(QueryVersion::Admitted(&plugin), "action")
                 .await?;
             if self.cancel.is_cancelled() || permit.cancellation().is_cancelled() {
                 return Err(Error::Plugin(weft_plugin_host::Error::Cancelled));
@@ -296,7 +313,10 @@ impl Worker {
     ) -> Result<AccountQueryReceipt> {
         input.validate()?;
         let plugin = self
-            .query_plugin(&input.provider_id, &input.expected_artifact, "discover")
+            .query_plugin(
+                QueryVersion::Current(&input.provider_id, &input.expected_artifact),
+                "discover",
+            )
             .await?;
         let account = input.account_id.to_string();
         let before = self
@@ -326,7 +346,7 @@ impl Worker {
             if before != ready {
                 return Err(Error::Conflict);
             }
-            self.query_plugin(&input.provider_id, &input.expected_artifact, "discover")
+            self.query_plugin(QueryVersion::Admitted(&plugin), "discover")
                 .await?;
             let target = self
                 .call(
@@ -353,7 +373,7 @@ impl Worker {
             if before != after {
                 return Err(Error::Conflict);
             }
-            self.query_plugin(&input.provider_id, &input.expected_artifact, "discover")
+            self.query_plugin(QueryVersion::Admitted(&plugin), "discover")
                 .await?;
             if self.cancel.is_cancelled() || permit.cancellation().is_cancelled() {
                 return Err(Error::Plugin(weft_plugin_host::Error::Cancelled));

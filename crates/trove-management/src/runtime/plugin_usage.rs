@@ -3,10 +3,7 @@
 use super::Management;
 use crate::{
     AutoCancelState, Error, Result,
-    account_inventory::{
-        self, BatchReceipt, BillingReview, CancellationState,
-        schema::{batch, cancellation},
-    },
+    account_inventory::{self, BillingReview, CancellationState, schema::cancellation},
     external::{
         OperationPublication, codec,
         entities::{command, operation},
@@ -430,27 +427,9 @@ fn decode_inventory<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 }
 
 async fn inventory(tx: &DatabaseTransaction, counts: &mut Counts) -> Result<()> {
-    let mut batches = Query::select();
-    batches
-        .columns([("b", "provider_id"), ("b", "receipt")])
-        .from_as(batch::Entity, "b")
-        .and_where(Expr::col(("b", "applied")).eq(false));
-    scan(tx, batches, ("b", "id"), |row| {
-        let receipt: BatchReceipt = decode_inventory(&row.try_get::<Vec<u8>>("", "receipt")?)?;
-        if receipt.batch_id.to_string() != row.try_get::<String>("", "scan_key")?
-            || receipt.applied_revision.is_some()
-        {
-            return Err(Error::Schema);
-        }
-        pin(
-            counts,
-            row.try_get("", "provider_id")?,
-            receipt.artifact,
-            false,
-            None,
-        )
-    })
-    .await?;
+    for (provider, artifact) in crate::ManagementStore::inventory_batch_pins_in(tx).await? {
+        pin(counts, provider, artifact, false, None)?;
+    }
     for effect in records::list_pending_effects_in(tx, None).await? {
         if let PendingInventoryEffectPayload::AutoCancelCandidate {
             provider_id,

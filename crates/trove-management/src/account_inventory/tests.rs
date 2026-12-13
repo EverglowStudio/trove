@@ -81,10 +81,22 @@ fn membership(plan: &str, paid: Option<bool>) -> p::InventoryObservation {
     }
 }
 
+async fn batch_pins(store: &ManagementStore, access: &p::AccountAccess) -> usize {
+    let tx = store.begin().await.unwrap();
+    let pins = ManagementStore::inventory_batch_pins_in(&tx).await.unwrap();
+    tx.commit().await.unwrap();
+    pins.into_iter()
+        .filter(|(provider, artifact)| {
+            provider == &access.provider.provider_id && artifact == &access.provider.artifact
+        })
+        .count()
+}
+
 async fn inventory_contract(url: &str) {
     let original = Store::open(url).await.unwrap();
     let first = ManagementStore::open(&original).await.unwrap();
-    let alice = account(&first, "alice").await;
+    let mut alice = account(&first, "alice").await;
+    alice.provider.artifact = Uuid::now_v7().to_string();
     let bob = account(&first, "bob").await;
     let monthly = membership("monthly", Some(true));
     let annual = membership("annual", None);
@@ -169,6 +181,8 @@ async fn inventory_contract(url: &str) {
         .seal_inventory(partial, false, Some("unavailable"))
         .await
         .unwrap();
+    // A failed manual refresh can still apply its staged observations.
+    assert_eq!(batch_pins(&store, &alice).await, 1);
     store.apply_inventory(partial, 1).await.unwrap();
     let present = store
         .list_inventory(alice.account.id, COLLECTION, None, 16)
@@ -188,6 +202,13 @@ async fn inventory_contract(url: &str) {
         .await
         .unwrap();
     store.seal_inventory(empty, true, None).await.unwrap();
+    let interrupted = Uuid::now_v7();
+    let fingerprint = p::digest(&interrupted).unwrap();
+    store
+        .begin_inventory(interrupted, fingerprint, &alice, COLLECTION)
+        .await
+        .unwrap();
+    assert_eq!(batch_pins(&store, &alice).await, 2);
     store
         .put_credential(
             &alice.account.id.to_string(),
@@ -197,6 +218,13 @@ async fn inventory_contract(url: &str) {
         )
         .await
         .unwrap();
+    assert_eq!(batch_pins(&store, &alice).await, 0);
+    assert!(matches!(
+        store
+            .begin_inventory(interrupted, fingerprint, &alice, COLLECTION)
+            .await,
+        Err(Error::Conflict)
+    ));
     assert!(matches!(
         store.apply_inventory(empty, 2).await,
         Err(Error::Conflict)

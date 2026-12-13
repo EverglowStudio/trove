@@ -336,3 +336,285 @@ async fn inventory_and_billing_follow_dispatch_owners_across_rollout_rollback_an
     let (_root, url) = host.close().await;
     check_offline_url(&url).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn superseded_inventory_releases_only_sealed_batches_and_preserves_replay() {
+    let clock = VirtualClock::new(base_time_ms());
+    let mut host = VirtualHost::open(clock.clone()).await;
+    let first = Arc::new(Mutex::new(MockState::new(PROVIDER, ARTIFACT, true)));
+    let next = Arc::new(Mutex::new(MockState::new(PROVIDER, NEXT, true)));
+    restore(&mut host, first.clone(), None).await;
+    let account = host.create_account(PROVIDER, REMOTE, "Subscriber").await;
+    host.save_credential(account, 0, "sid=fixture").await;
+    let refresh = interrupted_refresh(&host, account).await;
+    let Reply::Batch(old) = host
+        .management
+        .account_inventory(refresh.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("expected v1 refresh");
+    };
+    assert_eq!(old.artifact, ARTIFACT);
+    assert!(old.finished && old.diff.is_some() && old.applied_revision.is_none());
+    let interrupted = interrupted_refresh(&host, account).await;
+
+    let v2 = host.start_provider(next.clone()).await;
+    host.management
+        .activate_plugin_version(NEXT.into(), (v2, None))
+        .await
+        .unwrap();
+    host.refresh_and_apply(account, COLLECTION_FOLLOWING).await;
+    assert_pins(&host, 2, 0).await;
+    let new = host
+        .refresh_and_apply(account, COLLECTION_MEMBERSHIPS)
+        .await;
+    assert_eq!(new.artifact, NEXT);
+    assert_eq!(new.applied_revision, Some(old.base_revision + 1));
+    assert!(matches!(
+        host.inventory(Action::Apply {
+            batch_id: old.batch_id,
+            base_revision: old.base_revision,
+        })
+        .await
+        .unwrap_err()
+        .cause,
+        crate::Error::Conflict
+    ));
+    assert_pins(&host, 1, 0).await;
+    assert!(matches!(
+        host.management
+            .retire_plugin_version(PROVIDER.into(), ARTIFACT.into())
+            .await,
+        Err(crate::Error::Conflict)
+    ));
+    // The interrupted v1 command can still finish its read. Sealing it
+    // against a moved baseline leaves no diff and no further recovery work.
+    let Reply::Batch(late) = host
+        .management
+        .account_inventory(interrupted)
+        .await
+        .unwrap()
+    else {
+        panic!("expected the resumed v1 refresh");
+    };
+    assert_eq!(late.artifact, ARTIFACT);
+    assert!(late.finished && late.diff.is_none());
+    assert_pins(&host, 0, 0).await;
+    let (root, url) = host.close().await;
+    check_offline_url(&url).await;
+
+    let mut host = VirtualHost::open_in(root, clock).await;
+    restore(&mut host, first, Some(next)).await;
+    assert_pins(&host, 0, 0).await;
+    host.management
+        .retire_plugin_version(PROVIDER.into(), ARTIFACT.into())
+        .await
+        .unwrap();
+    let Reply::Batch(replayed) = host
+        .management
+        .account_inventory(refresh.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("expected the original sealed receipt");
+    };
+    assert_eq!(replayed, old);
+    // Evict the completed in-memory reply before testing the durable digest.
+    let Reply::Batch(stored) = host
+        .inventory(Action::GetBatch {
+            batch_id: old.batch_id,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected a durable receipt");
+    };
+    assert_eq!(stored, old);
+    let changed = Command {
+        command_id: refresh.command_id,
+        action: Action::Refresh {
+            account_id: account,
+            collection: COLLECTION_FOLLOWING.into(),
+            page_size: 50,
+            route: direct_route(),
+        },
+    };
+    assert!(matches!(
+        host.management
+            .account_inventory(changed)
+            .await
+            .unwrap_err()
+            .cause,
+        crate::Error::Conflict
+    ));
+    let (_root, url) = host.close().await;
+    check_offline_url(&url).await;
+}
+
+struct QueryProvider {
+    inner: MockProvider,
+    entered: tokio::sync::mpsc::UnboundedSender<&'static str>,
+    release: CancellationToken,
+}
+
+impl Plugin for QueryProvider {
+    fn manifest(&self) -> Manifest {
+        self.inner.manifest()
+    }
+
+    async fn discover_stream(
+        &self,
+        call: Call,
+        request: DiscoverRequest,
+    ) -> Result<DiscoveryStream, ConnectError> {
+        assert!(request.describe_only);
+        assert_eq!(cookie_from_context(&request.context)?, "sid=fixture");
+        self.entered.send("account").unwrap();
+        self.release.cancelled().await;
+        self.inner.discover_stream(call, request).await
+    }
+
+    async fn action(
+        &self,
+        call: Call,
+        request: ActionRequest,
+    ) -> Result<ActionResponse, ConnectError> {
+        use trove_browser_contract::metadata::{
+            ACTION, PageMetadata, PageMetadataRequest, TitleSource,
+        };
+        if request.action != ACTION {
+            return self.inner.action(call, request).await;
+        }
+        let page = PageMetadataRequest::parse(&request.payload).unwrap();
+        let context: Value = serde_json::from_slice(&request.context).unwrap();
+        assert!(context.get("credentials").is_none());
+        self.entered.send("page").unwrap();
+        self.release.cancelled().await;
+        Ok(ActionResponse {
+            invocation: Some(call.invocation).into(),
+            payload: PageMetadata {
+                url: page.url,
+                title: self.inner.artifact.clone(),
+                title_source: TitleSource::Document,
+                source_key: None,
+            }
+            .encode()
+            .unwrap(),
+            ..Default::default()
+        })
+    }
+
+    async fn read(&self, _: Call, _: ReadRequest) -> Result<PluginStream, ConnectError> {
+        panic!("queries never read file content")
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rollback_rejects_new_queries_but_drains_admitted_queries_on_their_original_version() {
+    use crate::query::{PageMetadataQuery, ResolveAccount};
+    let mut host = VirtualHost::open(VirtualClock::new(base_time_ms())).await;
+    let first = Arc::new(Mutex::new(MockState::new(PROVIDER, ARTIFACT, true)));
+    restore(&mut host, first, None).await;
+    let account = host.create_account(PROVIDER, REMOTE, "Subscriber").await;
+    host.save_credential(account, 0, "sid=fixture").await;
+    let (entered, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let release = CancellationToken::new();
+    let state = Arc::new(Mutex::new(MockState::new(PROVIDER, NEXT, true)));
+    let provider = QueryProvider {
+        inner: MockProvider::new(state, PROVIDER, NEXT, true),
+        entered,
+        release: release.clone(),
+    };
+    let socket = host.root.path().join("queries.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = PluginServer::new(provider).unwrap();
+    let stop = host.plugin_stop.clone();
+    host.plugin_tasks.push(tokio::spawn(
+        async move { server.serve(listener, stop).await },
+    ));
+    let registration = Registration {
+        plugin_id: PROVIDER.into(),
+        artifact: NEXT.into(),
+        endpoint: Endpoint::DevelopmentSocket(socket),
+        startup_timeout: Duration::from_secs(10),
+        shutdown_timeout: Duration::from_secs(5),
+    };
+    host.management
+        .activate_plugin_version(NEXT.into(), (registration, None))
+        .await
+        .unwrap();
+    let resolve = |artifact: &str| ResolveAccount {
+        command_id: Uuid::now_v7(),
+        account_id: account,
+        provider_id: PROVIDER.into(),
+        expected_artifact: artifact.into(),
+        target: AUTO.into(),
+        route: direct_route(),
+    };
+    let page = || PageMetadataQuery {
+        command_id: Uuid::now_v7(),
+        provider_id: PROVIDER.into(),
+        expected_artifact: NEXT.into(),
+        url: format!("{ORIGIN}/page"),
+        route: direct_route(),
+    };
+    let (account_result, page_result, ()) = tokio::join!(
+        host.management.resolve_account(resolve(NEXT)),
+        host.management.query_page_metadata(page()),
+        async {
+            let observed = tokio::time::timeout(Duration::from_secs(10), async {
+                BTreeSet::from([
+                    requests.recv().await.unwrap(),
+                    requests.recv().await.unwrap(),
+                ])
+            })
+            .await
+            .expect("queries did not reach the v2 plugin");
+            assert_eq!(observed, BTreeSet::from(["account", "page"]));
+            select(&host, ARTIFACT).await;
+            assert!(matches!(
+                host.management
+                    .retire_plugin_version(PROVIDER.into(), NEXT.into())
+                    .await,
+                Err(crate::Error::Conflict)
+            ));
+            release.cancel();
+        }
+    );
+    let account_result = account_result.unwrap();
+    assert_eq!(account_result.artifact, NEXT);
+    assert_eq!(account_result.target.id, AUTO);
+    let page_result = page_result.unwrap();
+    assert_eq!(page_result.artifact, NEXT);
+    assert_eq!(page_result.metadata.title, NEXT);
+
+    let stale = host
+        .management
+        .resolve_account(resolve(NEXT))
+        .await
+        .unwrap_err();
+    assert!(matches!(stale.cause, crate::Error::Conflict));
+    let stale = host
+        .management
+        .query_page_metadata(page())
+        .await
+        .unwrap_err();
+    assert!(matches!(stale.cause, crate::Error::Conflict));
+    assert!(matches!(
+        requests.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    let current = host
+        .management
+        .resolve_account(resolve(ARTIFACT))
+        .await
+        .unwrap();
+    assert_eq!(current.artifact, ARTIFACT);
+    host.management
+        .retire_plugin_version(PROVIDER.into(), NEXT.into())
+        .await
+        .unwrap();
+    let (_root, url) = host.close().await;
+    check_offline_url(&url).await;
+}

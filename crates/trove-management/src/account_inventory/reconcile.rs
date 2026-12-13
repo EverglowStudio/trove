@@ -7,7 +7,7 @@ use crate::{ManagementStore, store::finish};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
     IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
-    sea_query::OnConflict,
+    sea_query::{Cond, Expr, ExprTrait, JoinType, OnConflict, Query},
 };
 use std::collections::BTreeMap;
 
@@ -68,7 +68,118 @@ pub(super) async fn list_inventory_in(
     })
 }
 
+// The scope key lives in the encoded receipt. Read one page of revision
+// fences together without fetching rule payloads or account details.
+async fn batch_scopes(
+    tx: &DatabaseTransaction,
+    keys: Cond,
+) -> Result<BTreeMap<(String, String), sea_orm::QueryResult>> {
+    use super::schema::rule;
+    use crate::store::entities::record;
+
+    let mut query = Query::select();
+    query
+        .columns([("s", "account_id"), ("s", "collection"), ("s", "revision")])
+        .expr_as(Expr::col(("r", "revision")), "rule_revision")
+        .column(("r", "pull_command"))
+        .expr_as(Expr::col(("a", "revision")), "account_revision")
+        .from_as(scope::Entity, "s")
+        .join_as(
+            JoinType::LeftJoin,
+            rule::Entity,
+            "r",
+            Cond::all()
+                .add(Expr::col(("s", "account_id")).equals(("r", "account_id")))
+                .add(Expr::col(("s", "collection")).equals(("r", "collection"))),
+        )
+        .join_as(
+            JoinType::LeftJoin,
+            record::Entity,
+            "a",
+            Expr::col(("s", "account_id")).equals(("a", "id")),
+        )
+        .cond_where(keys);
+    let mut scopes = BTreeMap::new();
+    for row in tx.query_all(&query).await? {
+        let key = (
+            row.try_get("", "account_id")?,
+            row.try_get("", "collection")?,
+        );
+        scopes.insert(key, row);
+    }
+    Ok(scopes)
+}
+
 impl ManagementStore {
+    /// Read recovery owners in the same snapshot as effects and billing reviews.
+    /// Keep every receipt intact for command replay, including superseded pulls.
+    pub(crate) async fn inventory_batch_pins_in(
+        tx: &DatabaseTransaction,
+    ) -> Result<Vec<(String, String)>> {
+        use std::collections::btree_map::Entry;
+
+        let mut pins = Vec::new();
+        let mut credentials = BTreeMap::new();
+        let mut pages = batch::Entity::find()
+            .filter(batch::Column::Applied.eq(false))
+            .order_by_asc(batch::Column::Id)
+            .paginate(tx, 32);
+        while let Some(rows) = pages.fetch_and_next().await? {
+            let mut batches = Vec::new();
+            let mut keys = Cond::any();
+            for row in rows {
+                let receipt = batch_receipt(&row)?;
+                let owner = receipt.account_id.to_string();
+                keys = keys.add(
+                    Cond::all()
+                        .add(Expr::col(("s", "account_id")).eq(&owner))
+                        .add(Expr::col(("s", "collection")).eq(&receipt.collection)),
+                );
+                batches.push((owner, row, receipt));
+            }
+            let scopes = batch_scopes(tx, keys).await?;
+            for (owner, row, receipt) in batches {
+                let key = (owner, receipt.collection);
+                let scope = scopes.get(&key).ok_or(Error::Schema)?;
+                let claim: Option<String> = scope.try_get("", "pull_command")?;
+                // The scheduler waits for this artifact before settling a claim.
+                if claim.as_deref() == Some(row.id.as_str()) {
+                    pins.push((row.provider_id, receipt.artifact));
+                    continue;
+                }
+                // Interrupted refreshes can still resume even if a later Apply
+                // has invalidated their diff. Sealed ones can only be applied.
+                let revision: i64 = scope.try_get("", "revision")?;
+                let rule: Option<i64> = scope.try_get("", "rule_revision")?;
+                if receipt.finished
+                    && (receipt.diff.is_none()
+                        || revision > sql_revision(receipt.base_revision)?
+                        || rule.unwrap_or(0) > sql_revision(receipt.rule_revision)?)
+                {
+                    continue;
+                }
+                // Both restart and Apply require the original access revisions.
+                // Temporary unavailability alone never releases a pin.
+                let account: Option<i64> = scope.try_get("", "account_revision")?;
+                if account.is_some_and(|v| v > row.account_revision) {
+                    continue;
+                }
+                let revision = match credentials.entry(key.0) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        let key = crate::account_private::key(entry.key());
+                        let metadata = weft_account_private::private_metadata_in(tx, &key).await?;
+                        *entry.insert(sql_revision(metadata.revision)?)
+                    }
+                };
+                if revision <= row.credential_revision {
+                    pins.push((row.provider_id, receipt.artifact));
+                }
+            }
+        }
+        Ok(pins)
+    }
+
     pub(crate) async fn begin_inventory(
         &self,
         id: Uuid,
