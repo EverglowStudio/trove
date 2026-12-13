@@ -147,6 +147,8 @@ def mkdir_private(path):
 
 def save_session():
     write(root / "session-manifest.json", json.dumps(session), replace=True)
+    with history_dir(root) as fd:
+        os.fsync(fd)
 
 
 def docker(*args, stdin=None, timeout=None):
@@ -1260,6 +1262,10 @@ def start(release, check_scratch_space=True, restore_ownership=False, prepared=N
         restore()
     check_release_scratch(values, owner, check_scratch_space)
     require_host_stopped()
+    if session and not pointer("current"):
+        # The first host may commit user work before Compose reports readiness.
+        session["admission_started"] = True
+        save_session()
     compose(release, "up", "--wait", "--wait-timeout", "90")
     if session and "drained_stop" in session:
         del session["drained_stop"]
@@ -1340,6 +1346,8 @@ def activate(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT):
     except Exception:
         facts["handshake_elapsed_s"] = round(time.monotonic() - started, 3)
         facts["rolled_back"] = False
+        if not old and session and not session["ephemeral"] and session.get("admission_started"):
+            facts["cleanup_deferred"] = True
         if old:
             # A failed health check can leave a candidate serving new work. Never replace it by force.
             candidate = nas_container(owned_containers())
@@ -1545,7 +1553,7 @@ def bootstrap(args):
     check(not any(paths_overlap(target, bind, mounts) for target in owned_roots() for bind in binds), "external_release_bind")
     compose_data = SCRIPT.with_name("compose.yaml").read_bytes()
     session = dict(project=project, root=str(root), volume_root=str(volume_root), scratch_root=str(scratch_root),
-                   session=str(uuid.UUID(args.session)), ephemeral=args.ephemeral,
+                   session=str(uuid.UUID(args.session)), ephemeral=args.ephemeral, admission_started=False,
                    created_dirs={}, imported_images={}, compose_sha256=hashlib.sha256(compose_data).hexdigest())
     assert_ownership(containers, networks)
     created_root = created_vroot = created_sroot = False
@@ -2390,6 +2398,7 @@ def teardown(abort, args):
     current = pointer("current")
     if abort:
         check(not current and args.session == session["session"], "cold_cleanup_refused")
+        check(session["ephemeral"] or session.get("admission_started") is False, "persistent_host_started")
     guard_tree(root)
     if volume_root != root / "volume":
         guard_tree(volume_root)
