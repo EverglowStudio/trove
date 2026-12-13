@@ -1,0 +1,41 @@
+syntax = "proto3";
+package trove.nas.v1;
+
+// Available only on the owning NAS host's private platform socket.
+service Rollout {
+  rpc Plugins(PluginRequest) returns (PluginVersions);
+}
+
+message Status {}
+
+message PluginKey {
+  string plugin_id = 1;
+  string artifact = 2;
+}
+
+message PluginRequest {
+  oneof operation {
+    string activate = 1;
+    Status status = 2;
+    PluginKey select = 3;
+    PluginKey retire = 4;
+  }
+}
+
+message PluginVersions {
+  repeated PluginVersion versions = 1;
+  // Only a successful retirement may grant removal of a non-empty release.
+  string retired = 2;
+}
+
+message PluginVersion {
+  string plugin_id = 1;
+  string artifact = 2;
+  string release = 3;
+  bool current = 4;
+  uint64 active = 5;
+  uint64 pending = 6;
+  optional int64 oldest_ms = 7;
+  bool healthy = 8;
+  repeated string blockers = 9;
+}

@@ -13,6 +13,10 @@ use std::{
 use subtle::ConstantTimeEq;
 use weft_plugin_host::{Endpoint, Registration};
 
+#[cfg(feature = "nas")]
+#[path = "plugin_release.rs"]
+pub(crate) mod release;
+
 // These are the existing plugin SDK registry and browser declaration limits.
 const MAX_PLUGINS: usize = 64;
 const MAX_DECLARATION_BYTES: usize = 32 * 1024;
@@ -25,6 +29,12 @@ pub const REMUX_WORKER_ENV: &str = "WEFT_MEDIA_REMUX_WORKER";
 #[serde(deny_unknown_fields)]
 struct Config {
     plugins: Vec<Plugin>,
+}
+
+impl Config {
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        serde_json::from_slice(bytes).map_err(|_| Error::Invalid("invalid startup plugin manifest"))
+    }
 }
 
 // No Debug: environment values must never enter startup diagnostics.
@@ -53,6 +63,51 @@ struct Companions {
 struct CompanionExecutable {
     path: PathBuf,
     sha256: String,
+}
+
+impl Plugin {
+    fn validate(&self) -> Result<()> {
+        if [&self.plugin_id, &self.artifact].into_iter().any(|value| {
+            value.is_empty() || value.len() > 256 || value.chars().any(char::is_control)
+        }) {
+            return Err(Error::Invalid("invalid startup plugin identity"));
+        }
+        if self.env.contains_key(REMUX_WORKER_ENV) {
+            return Err(Error::Invalid(
+                "managed companion environment variable is reserved",
+            ));
+        }
+        if self
+            .env
+            .iter()
+            .any(|(key, value)| key.is_empty() || key.contains(['=', '\0']) || value.contains('\0'))
+            || serde_json::to_vec(&self.env)
+                .map_err(|_| Error::Invalid("invalid plugin environment"))?
+                .len()
+                > MAX_ENVIRONMENT_BYTES
+        {
+            return Err(Error::Invalid("invalid plugin environment"));
+        }
+        Ok(())
+    }
+
+    fn into_registration(self, remux_worker: Option<PathBuf>) -> Registration {
+        let mut registration =
+            Registration::executable(self.plugin_id, self.artifact, self.executable);
+        if let Endpoint::Executable(executable) = &mut registration.endpoint {
+            executable.env = self
+                .env
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into()))
+                .collect();
+            if let Some(worker_path) = remux_worker {
+                executable
+                    .env
+                    .insert(REMUX_WORKER_ENV.into(), worker_path.into_os_string());
+            }
+        }
+        registration
+    }
 }
 
 struct Prepared {
@@ -89,22 +144,14 @@ impl Manifest {
         allow_local_import: bool,
         manifest_dir: Option<&Path>,
     ) -> Result<Self> {
-        let config: Config = serde_json::from_slice(bytes)
-            .map_err(|_| Error::Invalid("invalid startup plugin manifest"))?;
+        let config = Config::decode(bytes)?;
         if config.plugins.len() > slots {
             return Err(Error::Invalid("startup plugin registry capacity exceeded"));
         }
         let mut ids = BTreeSet::new();
         let mut prepared = Vec::with_capacity(config.plugins.len());
-        for plugin in config.plugins {
-            if [&plugin.plugin_id, &plugin.artifact]
-                .into_iter()
-                .any(|value| {
-                    value.is_empty() || value.len() > 256 || value.chars().any(char::is_control)
-                })
-            {
-                return Err(Error::Invalid("invalid startup plugin identity"));
-            }
+        for mut plugin in config.plugins {
+            plugin.validate()?;
             if !allow_local_import && plugin.plugin_id == weft_file_host::LOCAL_IMPORT_PLUGIN {
                 return Err(Error::Invalid(
                     "local-import requires its dedicated daemon options",
@@ -114,21 +161,7 @@ impl Manifest {
                 return Err(Error::Invalid("duplicate startup plugin"));
             }
             regular_file(&plugin.executable)?;
-            if plugin.env.contains_key(REMUX_WORKER_ENV) {
-                return Err(Error::Invalid(
-                    "managed companion environment variable is reserved",
-                ));
-            }
-            if plugin.env.iter().any(|(key, value)| {
-                key.is_empty() || key.contains(['=', '\0']) || value.contains('\0')
-            }) || serde_json::to_vec(&plugin.env)
-                .map_err(|_| Error::Invalid("invalid plugin environment"))?
-                .len()
-                > MAX_ENVIRONMENT_BYTES
-            {
-                return Err(Error::Invalid("invalid plugin environment"));
-            }
-            let remux_worker = match plugin.companions.and_then(|c| c.remux_worker) {
+            let remux_worker = match plugin.companions.take().and_then(|c| c.remux_worker) {
                 Some(companion) => {
                     let (anchor_dir, release_root) = resolve_release_root(manifest_dir)?;
                     verify_contained_regular_file(
@@ -151,34 +184,16 @@ impl Manifest {
                 .as_deref()
                 .map(|path| read_file(path, MAX_DECLARATION_BYTES))
                 .transpose()?;
-            let mut registration =
-                Registration::executable(plugin.plugin_id, plugin.artifact, plugin.executable);
-            if let Endpoint::Executable(executable) = &mut registration.endpoint {
-                executable.env = plugin
-                    .env
-                    .into_iter()
-                    .map(|(key, value)| (key.into(), value.into()))
-                    .collect();
-                if let Some(worker_path) = remux_worker {
-                    executable
-                        .env
-                        .insert(REMUX_WORKER_ENV.into(), worker_path.into_os_string());
-                }
-            }
             prepared.push(Prepared {
-                registration,
+                registration: plugin.into_registration(remux_worker),
                 declaration,
             });
         }
         Ok(Self(prepared))
     }
 
-    pub async fn restore(self, management: &trove_management::Management) -> Result<()> {
-        // Infer the original Declaration from register, without another DTO or
-        // dependency. Strict Deserialize runs before any manifest provider starts;
-        // Management still validates the declaration/provider/artifact binding.
-        let prepared = self
-            .0
+    fn into_inputs(self) -> Result<Vec<trove_management::PluginInput>> {
+        self.0
             .into_iter()
             .map(|plugin| {
                 let declaration = plugin
@@ -189,8 +204,26 @@ impl Manifest {
                     .map_err(|_| Error::Invalid("invalid startup browser declaration"))?;
                 Ok((plugin.registration, declaration))
             })
-            .collect::<Result<Vec<_>>>()?;
-        management.register_batch(prepared).await?;
+            .collect()
+    }
+
+    pub async fn restore(self, management: &trove_management::Management) -> Result<()> {
+        management.register_batch(self.into_inputs()?).await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "nas")]
+    pub async fn restore_nas_versions(
+        self,
+        management: &trove_management::Management,
+        path: PathBuf,
+        plugins_file: PathBuf,
+    ) -> Result<()> {
+        management
+            .restore_plugin_versions(path, self.into_inputs()?, move |name| {
+                release::load(&plugins_file, name)
+            })
+            .await?;
         Ok(())
     }
 }
@@ -346,7 +379,10 @@ fn verify_companion_executable(
 
 fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
     regular_file(path)?;
-    let file = File::open(path)?;
+    read_bounded(File::open(path)?, limit)
+}
+
+fn read_bounded(file: File, limit: usize) -> Result<Vec<u8>> {
     if !file.metadata()?.is_file() {
         return Err(Error::Invalid("regular startup file required"));
     }

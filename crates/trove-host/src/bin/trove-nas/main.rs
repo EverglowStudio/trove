@@ -45,6 +45,9 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     Init,
+    /// Control the running NAS through its existing private platform socket.
+    #[command(subcommand)]
+    Rollout(trove_host::nas_rollout::Command),
     Run {
         /// Owner-only JSON containing trusted absolute image-tool executable paths.
         #[arg(long)]
@@ -77,53 +80,68 @@ async fn execute(args: Args) -> Result<()> {
         .map_err(|error| Error::io("install shutdown signals", error))?;
     let mut config =
         tokio::task::spawn_blocking(move || config::Config::read(&args.config)).await??;
-    if let Command::Run {
-        legacy_import_shells,
-        ..
-    } = &args.command
-        && !legacy_import_shells.is_empty()
-    {
-        config
-            .legacy_import_shells
-            .extend(legacy_import_shells.iter().cloned());
-        config.validate()?;
-    }
-    let host = match &args.command {
+    let initialize = matches!(args.command, Command::Init);
+    let host = match args.command {
+        Command::Rollout(command) => {
+            let versions = tokio::select! {
+                result = command.execute(config.data_root.join("platform.sock")) => result?,
+                _ = signals.wait() => return Err(Error::Invalid("NAS rollout result unconfirmed")),
+            };
+            println!(
+                "{}",
+                serde_json::to_string(&versions)
+                    .map_err(|_| Error::Invalid("cannot encode plugin status"))?
+            );
+            return Ok(());
+        }
         Command::Init => NasHost::initialize(config).await?,
         Command::Run {
             image_tools_config,
             video_tools_config,
-            ..
-        } => match (image_tools_config, video_tools_config) {
-            (Some(path), None) => {
-                let path = path.clone();
-                let tools = tokio::task::spawn_blocking(move || image_tools::read(&path)).await??;
-                NasHost::open_with_image_preview(config, tools).await?
+            legacy_import_shells,
+        } => {
+            if !legacy_import_shells.is_empty() {
+                config.legacy_import_shells.extend(legacy_import_shells);
+                config.validate()?;
             }
-            (None, None) => NasHost::open(config).await?,
-            (image, Some(path)) => {
-                let path = path.clone();
-                let video = tokio::task::spawn_blocking(move || video_tools::read(&path)).await??;
-                let image = match image {
-                    Some(path) => {
-                        let path = path.clone();
-                        Some(tokio::task::spawn_blocking(move || image_tools::read(&path)).await??)
-                    }
-                    None => None,
-                };
-                NasHost::open_with_remote_remux(config, image, video).await?
+            match (image_tools_config, video_tools_config) {
+                (None, None) => NasHost::open(config).await?,
+                (Some(path), None) => {
+                    let tools =
+                        tokio::task::spawn_blocking(move || image_tools::read(&path)).await??;
+                    NasHost::open_with_image_preview(config, tools).await?
+                }
+                (image, Some(path)) => {
+                    let video =
+                        tokio::task::spawn_blocking(move || video_tools::read(&path)).await??;
+                    let image = match image {
+                        Some(path) => Some(
+                            tokio::task::spawn_blocking(move || image_tools::read(&path)).await??,
+                        ),
+                        None => None,
+                    };
+                    NasHost::open_with_remote_remux(config, image, video).await?
+                }
             }
-        },
+        }
     };
     let result = async {
         host.logging().install_global()?;
-        match args.command {
-            Command::Init => { println!("{}", serde_json::json!({"initialized": true, "node_id": host.owner().identity()})); Ok(()) },
-            Command::Run { .. } => {
-                // A real PG/Management query must work before announcing readiness.
-                host.management().routes().await?;
-                let endpoints = host.endpoints().ok_or(Error::Invalid("NAS listeners missing"))?;
-                println!("{}", serde_json::json!({
+        if initialize {
+            println!(
+                "{}",
+                serde_json::json!({"initialized": true, "node_id": host.owner().identity()})
+            );
+            Ok(())
+        } else {
+            // A real PG/Management query must work before announcing readiness.
+            host.management().routes().await?;
+            let endpoints = host
+                .endpoints()
+                .ok_or(Error::Invalid("NAS listeners missing"))?;
+            println!(
+                "{}",
+                serde_json::json!({
                     "management_socket": endpoints.management_socket,
                     "platform_socket": endpoints.platform_socket,
                     "listen": endpoints.listen,
@@ -131,11 +149,12 @@ async fn execute(args: Args) -> Result<()> {
                     "writeback_enabled": host.receiver().is_some(),
                     "image_preview_enabled": host.image_preview_enabled(),
                     "remote_remux_enabled": host.remote_remux_enabled(),
-                }));
-                tokio::select! { result = host.wait_stopped() => result, _ = signals.wait() => Ok(()) }
-            }
+                })
+            );
+            tokio::select! { result = host.wait_stopped() => result, _ = signals.wait() => Ok(()) }
         }
-    }.await;
+    }
+    .await;
     Error::combine(result, host.close().await)
 }
 
@@ -143,4 +162,23 @@ async fn execute(args: Args) -> Result<()> {
 fn main() -> std::process::ExitCode {
     eprintln!("Trove NAS requires a Unix host");
     std::process::ExitCode::FAILURE
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn rollout_takes_the_release_or_exact_plugin_version_as_positional_arguments() {
+    for arguments in [
+        &["plugin-status"][..],
+        &["plugin-activate", "v2"],
+        &["plugin-select", "trove.fixture", "build-1"],
+        &["plugin-retire", "trove.fixture", "build-2"],
+    ] {
+        let args = Args::try_parse_from(
+            ["trove-nas", "--config", "/config/nas.json", "rollout"]
+                .into_iter()
+                .chain(arguments.iter().copied()),
+        )
+        .unwrap();
+        assert!(matches!(args.command, Command::Rollout(_)));
+    }
 }

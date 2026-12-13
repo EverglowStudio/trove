@@ -1,4 +1,13 @@
 fn main() {
+    if std::env::var_os("CARGO_FEATURE_NAS").is_some() {
+        println!("cargo:rerun-if-changed=proto/nas_rollout.proto");
+        connectrpc_build::Config::new()
+            .files(&["proto/nas_rollout.proto"])
+            .includes(&["proto"])
+            .include_file("nas_rollout_modules.rs")
+            .compile()
+            .expect("generate NAS rollout control protocol");
+    }
     println!("cargo:rerun-if-changed=proto/subscription_pull.proto");
     connectrpc_build::Config::new()
         .files(&["proto/subscription_pull.proto"])

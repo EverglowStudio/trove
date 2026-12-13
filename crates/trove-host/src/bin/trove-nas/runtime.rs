@@ -207,8 +207,9 @@ impl Services {
                         trove_management::rpc::MAX_CONTROL_BYTES as u64,
                         true,
                     )?;
-                    trove_host::startup_plugins::Manifest::from_nas_bytes_at(&path, &bytes)
-                        .map_err(Error::from)
+                    let manifest =
+                        trove_host::startup_plugins::Manifest::from_nas_bytes_at(&path, &bytes)?;
+                    Ok::<_, Error>((path, manifest))
                 })
                 .await??,
             )
@@ -361,16 +362,18 @@ impl Services {
                 );
             }
         }
-        if let Some(manifest) = manifest {
-            manifest
-                .restore(self.management.as_ref().expect("opened management"))
-                .await?;
-        }
         if !initialize {
-            self.management
-                .as_ref()
-                .expect("opened management")
-                .start_scheduler(&config.workspace_id);
+            let management = self.management.as_ref().expect("opened management");
+            if let Some((plugins_file, manifest)) = manifest {
+                manifest
+                    .restore_nas_versions(
+                        management,
+                        layout.root.join("plugin-versions.json"),
+                        plugins_file,
+                    )
+                    .await?;
+            }
+            management.start_scheduler(&config.workspace_id);
         }
         if initialize {
             let layout = layout.clone();
@@ -504,7 +507,7 @@ impl Services {
                     owner.clone(),
                     self.management.as_ref().expect("opened Management").clone(),
                     logging,
-                    config.listen,
+                    &config,
                     super::transport::Lan {
                         workspace_id: config.workspace_id.clone(),
                         health_listen: config.health_listen,

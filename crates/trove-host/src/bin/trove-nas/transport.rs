@@ -84,7 +84,7 @@ impl Transport {
         owner: Arc<weft_core::service::Owner>,
         management: Arc<trove_management::Management>,
         logging: &weft_host_logging::Logging,
-        address: SocketAddr,
+        config: &super::config::Config,
         lan: Lan,
         stop: tokio_util::sync::CancellationToken,
     ) -> Result<Self> {
@@ -147,11 +147,16 @@ impl Transport {
             None => router,
         };
         let local_router = trove_host::platform_router(owner.clone(), true, Arc::new(|_| Ok(())));
+        let local_router = trove_host::nas_rollout::register_local(
+            local_router,
+            management.clone(),
+            config.plugins_file.clone(),
+        );
         let (local_router, router) = execution::register(lan.execution, local_router, router);
         // Bind everything before spawning. A partial bind never leaves a live task.
         let local = layout.bind("management.sock")?;
         let platform = layout.bind("platform.sock")?;
-        let listener = tokio::net::TcpListener::bind(address)
+        let listener = tokio::net::TcpListener::bind(config.listen)
             .await
             .map_err(|e| Error::io("bind TLS listener", e))?;
         let health = tokio::net::TcpListener::bind(lan.health_listen)

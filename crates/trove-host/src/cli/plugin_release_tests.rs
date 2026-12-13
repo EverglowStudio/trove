@@ -1,0 +1,243 @@
+use super::*;
+use serde_json::{Value, json};
+use std::os::unix::fs::symlink;
+
+const RELEASE: &str = "v2.0_1-test";
+
+fn chmod(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn asset(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> PathBuf {
+    let path = dir.join(format!("{name}-{:x}", Sha256::digest(bytes)));
+    fs::write(&path, bytes).unwrap();
+    chmod(&path, mode);
+    path
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+    dir: PathBuf,
+    executable: PathBuf,
+    declaration: PathBuf,
+    worker: PathBuf,
+    manifest: Value,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("versions").join(RELEASE);
+        fs::create_dir_all(&dir).unwrap();
+        chmod(dir.parent().unwrap(), 0o700);
+        let executable = asset(&dir, "executable", b"fixture plugin", 0o500);
+        let worker = asset(&dir, "remux_worker", b"fixture worker", 0o500);
+        let rules = json!({
+            "version": 1, "provider": "trove.fixture",
+            "collection": {
+                "page_scopes": [{"origin": "https://fixture.example", "include_subdomains": false}],
+                "collector": {"capability": "cookies_v1", "parameters": {"root": "fixture.example", "names": ["sid"]}},
+                "fields": [{
+                    "id": "cookie", "source": {"kind": "cookie_header"}, "required": true,
+                    "validation": {"kind": "cookie", "required": ["sid"], "allowed": ["sid"], "token_values": false}
+                }]
+            },
+            "context": {
+                "initial": {}, "guards": [],
+                "replace": [{"path": ["cookie"], "value": {"kind": "field", "id": "cookie"}, "if_absent": false}]
+            }
+        });
+        let declaration = asset(
+            &dir,
+            "browser_credentials",
+            &serde_json::to_vec(&rules).unwrap(),
+            0o400,
+        );
+        let manifest = json!({"plugins":[{
+            "plugin_id": "trove.fixture", "artifact": "build-2", "env": {},
+            "executable": executable, "browser_credentials": declaration,
+            "companions": {"remux_worker": {
+                "path": worker, "sha256": format!("{:x}", Sha256::digest(b"fixture worker"))
+            }}
+        }]});
+        Self {
+            root,
+            dir,
+            executable,
+            declaration,
+            worker,
+            manifest,
+        }
+    }
+
+    fn seal(&self) -> PathBuf {
+        let path = self.dir.join("plugins.json");
+        fs::write(&path, serde_json::to_vec(&self.manifest).unwrap()).unwrap();
+        chmod(&path, 0o400);
+        chmod(&self.dir, 0o500);
+        path
+    }
+
+    fn load(&self) -> trove_management::Result<PluginInput> {
+        load(&self.root.path().join("plugins.json"), RELEASE)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        chmod(&self.dir, 0o700);
+    }
+}
+
+#[test]
+fn loads_one_sealed_plugin_and_binds_its_declaration_and_worker() {
+    let fixture = Fixture::new();
+    fixture.seal();
+    let (registration, declaration) = fixture.load().unwrap();
+    assert_eq!(registration.plugin_id, "trove.fixture");
+    assert_eq!(registration.artifact, "build-2");
+    assert_eq!(declaration.unwrap().provider, registration.plugin_id);
+    let Endpoint::Executable(executable) = registration.endpoint else {
+        panic!("expected executable")
+    };
+    assert_eq!(executable.path, fixture.executable);
+    assert_eq!(
+        executable.env.get(std::ffi::OsStr::new(REMUX_WORKER_ENV)),
+        Some(&fixture.worker.canonicalize().unwrap().into_os_string())
+    );
+}
+
+#[test]
+fn accepts_a_standalone_executable_without_optional_assets() {
+    let mut fixture = Fixture::new();
+    fs::remove_file(&fixture.worker).unwrap();
+    fs::remove_file(&fixture.declaration).unwrap();
+    let plugin = fixture.manifest["plugins"][0].as_object_mut().unwrap();
+    plugin.remove("companions");
+    plugin.remove("browser_credentials");
+    fixture.seal();
+    let (registration, declaration) = fixture.load().unwrap();
+    assert!(declaration.is_none());
+    let Endpoint::Executable(executable) = registration.endpoint else {
+        panic!("expected executable")
+    };
+    assert!(executable.env.is_empty());
+}
+
+#[test]
+fn rejects_invalid_release_names_before_accessing_the_filesystem() {
+    for name in [
+        "",
+        ".hidden",
+        "-test",
+        "_test",
+        "../test",
+        "a/b",
+        "a b",
+        "é",
+        &"a".repeat(97),
+    ] {
+        assert!(matches!(
+            read(Path::new("unused"), name),
+            Err(Error::Invalid("invalid plugin release name"))
+        ));
+    }
+}
+
+#[test]
+fn rejects_unsealed_or_non_private_files_and_symlinks() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seal();
+    for (path, mode) in [
+        (&manifest, 0o400),
+        (&fixture.dir, 0o500),
+        (&fixture.executable, 0o500),
+        (&fixture.declaration, 0o400),
+        (&fixture.worker, 0o500),
+    ] {
+        for unsafe_mode in [mode | 0o200, mode | 0o040] {
+            chmod(path, unsafe_mode);
+            assert!(fixture.load().is_err());
+        }
+        chmod(path, mode);
+    }
+    assert!(fixture.load().is_ok());
+    for path in [
+        &manifest,
+        &fixture.executable,
+        &fixture.declaration,
+        &fixture.worker,
+    ] {
+        let outside = fixture.root.path().join("outside");
+        chmod(&fixture.dir, 0o700);
+        fs::rename(path, &outside).unwrap();
+        symlink(&outside, path).unwrap();
+        chmod(&fixture.dir, 0o500);
+        assert!(fixture.load().is_err());
+        chmod(&fixture.dir, 0o700);
+        fs::remove_file(path).unwrap();
+        fs::rename(&outside, path).unwrap();
+    }
+    chmod(&fixture.dir, 0o500);
+    let moved = fixture.dir.with_file_name("moved");
+    fs::rename(&fixture.dir, &moved).unwrap();
+    symlink(&moved, &fixture.dir).unwrap();
+    assert!(fixture.load().is_err());
+}
+
+#[test]
+fn rejects_tampering_with_every_hashed_asset() {
+    let fixture = Fixture::new();
+    fixture.seal();
+    for path in [&fixture.executable, &fixture.declaration, &fixture.worker] {
+        let original = fs::read(path).unwrap();
+        let mode = path.metadata().unwrap().mode() & 0o7777;
+        let replace = |bytes: &[u8]| {
+            chmod(path, 0o600);
+            fs::write(path, bytes).unwrap();
+            chmod(path, mode);
+        };
+        // Whitespace changes the digest while preserving a valid declaration.
+        replace(&[original.as_slice(), b" "].concat());
+        assert!(fixture.load().is_err());
+        replace(&original);
+        assert!(fixture.load().is_ok());
+    }
+}
+
+#[test]
+fn rejects_foreign_paths_multiple_plugins_and_mismatched_bindings() {
+    fn reject(change: impl FnOnce(&mut Fixture)) {
+        let mut fixture = Fixture::new();
+        change(&mut fixture);
+        fixture.seal();
+        assert!(fixture.load().is_err());
+    }
+
+    reject(|f| {
+        let outside = asset(f.root.path(), "executable", b"fixture plugin", 0o500);
+        fs::remove_file(&f.executable).unwrap();
+        f.manifest["plugins"][0]["executable"] = json!(outside);
+    });
+    reject(|f| {
+        let alias = f
+            .dir
+            .join("..")
+            .join(RELEASE)
+            .join(f.declaration.file_name().unwrap());
+        f.manifest["plugins"][0]["browser_credentials"] = json!(alias);
+    });
+    reject(|f| f.manifest["plugins"][0]["plugin_id"] = json!("trove.other"));
+    reject(|f| {
+        f.manifest["plugins"][0]["companions"]["remux_worker"]["sha256"] = json!("0".repeat(64))
+    });
+    reject(|f| f.manifest["plugins"][0]["env"][REMUX_WORKER_ENV] = json!("/outside"));
+    reject(|f| f.manifest["plugins"] = json!([]));
+    reject(|f| {
+        let entry = &f.manifest["plugins"][0];
+        f.manifest["plugins"] = json!([entry, entry]);
+    });
+    reject(|f| {
+        asset(&f.dir, "executable", b"other", 0o500);
+    });
+}

@@ -7,6 +7,8 @@ pub mod execution_placement;
 pub mod image_preview;
 #[cfg(target_os = "macos")]
 pub mod mount;
+#[cfg(feature = "nas")]
+pub mod nas_rollout;
 pub mod nofile;
 #[cfg(not(target_os = "ios"))]
 pub mod processing_worker;
