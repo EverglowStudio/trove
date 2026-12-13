@@ -4,8 +4,10 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -26,6 +28,7 @@ class PluginStaging(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         self.versions = self.root / "plugins/versions"
         self.versions.mkdir(mode=0o700, parents=True)
+        self.versions.parent.chmod(0o700)
         self.ns = deploy_namespace()
         self.ns["root"] = self.root
         self.refused = self.ns["Refused"]
@@ -84,6 +87,157 @@ class PluginStaging(unittest.TestCase):
             (directory / "unrelated").touch()
             with self.assertRaisesRegex(self.refused, "unexpected_plugin_assets"):
                 verify(directory, release)
+
+    def action(self, command, before, after=(), retired=""):
+        args = SimpleNamespace(host_release="host", plugin_id="synthetic.a", artifact="demo:1")
+        (self.root / "current").write_text("host")
+        (self.root / "releases").mkdir(exist_ok=True)
+        (self.root / "releases/host.env").write_text(f"PLUGIN_ROOT={self.versions.parent}\n")
+
+        def compose(host, *argv):
+            if argv[-1] == "plugin-status":
+                return json.dumps(dict(versions=before, retired=""))
+            self.assertEqual(argv[-3:], (command, args.plugin_id, args.artifact))
+            return json.dumps(dict(versions=after, retired=retired))
+
+        def findmnt(argv, **kwargs):
+            self.assertEqual(argv[0], "findmnt")
+            return b"447628b8-6109-4d1c-b3d1-a93e8d808b4c" if "UUID" in argv else b"/\n"
+
+        self.ns.update(registry=self.root, read_mounts=lambda: [], compose=compose, facts={},
+                       running_plugin_host=lambda host, values: None)
+        with patch.object(subprocess, "check_output", findmnt):
+            self.ns["plugin_action"](command, args)
+        return self.ns["facts"]
+
+    @staticmethod
+    def version(release, artifact="demo:1", current=False):
+        return dict(plugin_id="synthetic.a", artifact=artifact, release=release, current=current,
+                    active=0, pending=0, blockers=[])
+
+    def test_retirement_replays_after_interruption_and_completed_removal(self):
+        self.stage()
+        self.stage("active", artifact="demo:2")
+        active = self.version("active", "demo:2", True)
+        candidate = self.versions / "candidate"
+
+        def interrupt(*args, **kwargs):
+            raise InterruptedError
+
+        with patch.dict(self.ns, rmtree_same_dev=interrupt), self.assertRaises(InterruptedError):
+            self.action("plugin-retire", [self.version("candidate"), active], [active], "candidate")
+        self.assertTrue((candidate / "plugins.json").is_file())
+        retry = self.action("plugin-retire", [active], [active], "candidate")
+        self.assertEqual(retry["removed_release"], "candidate")
+        self.assertFalse(candidate.exists())
+        done = self.action("plugin-retire", [active], [active], "candidate")
+        self.assertEqual(done["retired"], "candidate")
+        self.assertNotIn("removed_release", done)
+        self.assertTrue((self.versions / "active/plugins.json").is_file())
+
+    def test_replayed_retirement_refuses_foreign_referenced_or_changed_assets(self):
+        self.stage()
+        self.stage("foreign", plugin_id="synthetic.b")
+        self.stage("other", artifact="demo:2")
+        for name in ("foreign", "other"):
+            with self.assertRaisesRegex(self.refused, "plugin_manifest_changed"):
+                self.action("plugin-retire", [], retired=name)
+            self.assertTrue((self.versions / name / "plugins.json").is_file())
+        active = self.version("candidate", "demo:2", True)
+        for before, after in (([], [active]), ([active], [])):
+            with self.assertRaisesRegex(self.refused, "plugin_retirement_unconfirmed"):
+                self.action("plugin-retire", before, after, "candidate")
+        candidate = self.versions / "candidate"
+        other = self.root / "neighbor"
+        (other / "releases").mkdir(parents=True)
+        marker = self.root / "trove-nas-project.neighbor.json"
+        marker.write_text(json.dumps({"root": str(other)}))
+        image = "sha256:" + "a" * 64
+        (other / "releases/shared.env").write_text(
+            f"NAS_IMAGE={image}\nPG_IMAGE={image}\nPLUGIN_ROOT={candidate}\nPG_ROOT={other}/pg\n"
+            f"CONFIG_ROOT={other}/config\nINPUT_ROOT={other}/input\nVOLUME_ROOT={other}/volume\n")
+        with self.assertRaisesRegex(self.refused, "external_release_bind"):
+            self.action("plugin-retire", [], retired="candidate")
+        marker.unlink()
+        asset, = candidate.glob("executable-*")
+        asset.chmod(0o700)
+        with self.assertRaisesRegex(self.refused, "invalid_plugin_asset"):
+            self.action("plugin-retire", [], retired="candidate")
+        asset.write_bytes(b"changed")
+        asset.chmod(0o500)
+        with self.assertRaisesRegex(self.refused, "plugin_sha256_mismatch"):
+            self.action("plugin-retire", [], retired="candidate")
+        self.assertEqual(asset.read_bytes(), b"changed")
+
+    def test_replayed_retirement_refuses_replaced_directory(self):
+        self.stage()
+        original = self.versions / "original"
+        remove = self.ns["rmtree_same_dev"]
+
+        def replace(directory, **kwargs):
+            directory.rename(original)
+            directory.mkdir(mode=0o700)
+            (directory / "foreign").touch()
+            remove(directory, **kwargs)
+
+        with patch.dict(self.ns, rmtree_same_dev=replace), self.assertRaisesRegex(self.refused, "directory_identity_mismatch"):
+            self.action("plugin-retire", [], retired="candidate")
+        self.assertTrue((original / "plugins.json").is_file())
+        self.assertTrue((self.versions / "candidate/foreign").is_file())
+
+    def test_select_verifies_target_files_and_shared_manifest(self):
+        plugins = self.versions.parent
+        with tempfile.TemporaryDirectory(dir=self.root) as temp:
+            bundle = Path(temp)
+            entries = []
+            for i, name in enumerate(("synthetic.a", "synthetic.b")):
+                binary, worker = bundle / f"asset{2*i}", bundle / f"asset{2*i+1}"
+                binary.write_bytes(b"shared")
+                worker.write_bytes(name.encode())
+                companion = dict(asset=worker.name, sha256=hashlib.sha256(worker.read_bytes()).hexdigest())
+                entries.append(dict(plugin_id=name, artifact="demo:1", executable=binary.name,
+                                    executable_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                                    companions=dict(remux_worker=companion)))
+            self.ns["install_plugins"](bundle, entries, plugins, "", (None, None))
+        manifest = plugins / "plugins.json"
+        data = json.loads(manifest.read_text())
+        a, b = data["plugins"]
+        first, second = (plugins / Path(row["companions"]["remux_worker"]["path"]).name for row in (a, b))
+        second.chmod(0o700)
+        second.write_bytes(b"changed")
+        second.chmod(0o500)
+        b2 = dict(self.version("b2", "demo:2", True), plugin_id="synthetic.b")
+        before = [self.version(""), self.version("a2", "demo:2", True), b2]
+        after = [self.version("", current=True), self.version("a2", "demo:2"), b2]
+        with self.assertRaisesRegex(self.refused, "unknown_plugin_artifact"):
+            self.action("plugin-select", before[1:], after)
+        with self.assertRaisesRegex(self.refused, "companion_sha256_mismatch"):
+            self.ns["verify_plugins_tree"](plugins, "")
+        self.assertEqual(self.action("plugin-select", before, after)["versions"], after)
+        self.assertNotIn("removed_release", self.action("plugin-retire", before[1:], before[1:], ""))
+        self.assertTrue(manifest.exists())
+        second.unlink()
+        self.assertEqual(self.action("plugin-select", before, after)["versions"], after)
+        shared = plugins / Path(a["executable"]).name
+        shared.chmod(0o700)
+        with self.assertRaisesRegex(self.refused, "invalid_plugin_asset"):
+            self.action("plugin-select", before, after)
+        shared.chmod(0o500)
+        first.unlink()
+        with self.assertRaisesRegex(self.refused, "missing_companion_asset"):
+            self.action("plugin-select", before, after)
+        a["artifact"] = "wrong"
+        manifest.chmod(0o600)
+        manifest.write_text(json.dumps(data))
+        manifest.chmod(0o400)
+        with self.assertRaisesRegex(self.refused, "plugin_manifest_changed"):
+            self.action("plugin-select", before, after)
+        b["plugin_id"] = a["plugin_id"]
+        manifest.chmod(0o600)
+        manifest.write_text(json.dumps(data))
+        manifest.chmod(0o400)
+        with self.assertRaisesRegex(self.refused, "plugin_registry_invalid"):
+            self.action("plugin-select", before, after)
 
 
 class Ownership(unittest.TestCase):

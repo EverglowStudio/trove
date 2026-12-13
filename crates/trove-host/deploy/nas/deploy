@@ -997,7 +997,7 @@ def verify_plugin_file(path, mode):
         check(os.access(path, os.X_OK), "plugin_not_executable")
 
 
-def verify_plugins_tree(plugin_root, release=None):
+def verify_plugins_tree(plugin_root, release=None, *, target=None):
     manifest_path = plugin_root / "plugins.json"
     managed = release is not None
     if managed:
@@ -1013,23 +1013,33 @@ def verify_plugins_tree(plugin_root, release=None):
     check(not release or len(data["plugins"]) == 1, "single_plugin_required")
     files = {"plugins.json"}
 
-    def verify_asset(field, raw, expected=None):
+    def verify_asset(field, raw, inspect, expected=None):
+        check(isinstance(raw, str), "invalid_plugin_asset")
         path = Path(raw)
         check(path.parent == plugin_prefix(release) and str(path) == raw
               and re.fullmatch(field + "-[0-9a-f]{64}", path.name), "invalid_plugin_asset")
-        asset = plugin_root / path.name
-        verify_plugin_file(asset, plugin_mode(field))
-        check(path.name == field + "-" + (expected or sha256_file(asset)), "plugin_sha256_mismatch")
+        if inspect:
+            asset = plugin_root / path.name
+            verify_plugin_file(asset, plugin_mode(field))
+            if expected is None:
+                expected = sha256_file(asset)
+        if expected is not None:
+            check(path.name == field + "-" + expected, "plugin_sha256_mismatch")
         files.add(path.name)
 
-    companions_map = {}
+    artifacts, companions_map = {}, {}
     for item in data["plugins"]:
         check(isinstance(item, dict), "invalid_plugin_manifest")
+        inspect = True
         if managed:
-            plugin_key(item.get("plugin_id"), item.get("artifact"))
-            verify_asset("executable", item["executable"])
+            name, artifact = plugin_key(item.get("plugin_id"), item.get("artifact"))
+            check(name not in artifacts and len(artifacts) < 64, "plugin_registry_invalid")
+            artifacts[name] = artifact
+            # The initial manifest is shared. Validate all declarations, but only open the selected assets.
+            inspect = target is None or target == (name, artifact)
+            verify_asset("executable", item.get("executable"), inspect)
             if "browser_credentials" in item:
-                verify_asset("browser_credentials", item["browser_credentials"])
+                verify_asset("browser_credentials", item["browser_credentials"], inspect)
         env = item.get("env")
         check(isinstance(env, dict) and "WEFT_MEDIA_REMUX_WORKER" not in env, "reserved_companion_env")
         companions = item.get("companions")
@@ -1047,10 +1057,13 @@ def verify_plugins_tree(plugin_root, release=None):
               "invalid_companion_path")
         if managed:
             check(rel_path.parent == plugin_prefix(release), "invalid_companion_path")
-        verify_companion_file(plugin_root, Path(rel_path.name) if managed else rel_path.relative_to("/plugins"), rw["sha256"])
+        if inspect:
+            verify_companion_file(plugin_root, Path(rel_path.name) if managed else rel_path.relative_to("/plugins"), rw["sha256"])
+            companions_map[item["plugin_id"]] = rw["sha256"]
         if managed:
-            verify_asset("remux_worker", rw["path"], rw["sha256"])
-        companions_map[item["plugin_id"]] = rw["sha256"]
+            verify_asset("remux_worker", rw["path"], inspect, rw["sha256"])
+    if target is not None:
+        check(artifacts.get(target[0]) == target[1], "plugin_manifest_changed")
     if release:
         check(set(os.listdir(plugin_root)) == files, "unexpected_plugin_assets")
     return data["plugins"], companions_map
@@ -1823,6 +1836,15 @@ def running_plugin_host(host, values):
           and binds[0]["Source"] == str(plugins) and binds[0].get("RW") is False, "unsafe_plugin_mount")
 
 
+def verify_retiring_release(directory, key):
+    _, binds = release_refs(set((root / "releases").glob("*.env")))
+    mounts = read_mounts()
+    check(not any(paths_overlap(directory, other, mounts) for other in binds), "external_release_bind")
+    identity = object_identity(directory)
+    verify_plugins_tree(directory, directory.name, target=key)
+    return identity
+
+
 def plugin_action(action, args):
     host = pointer("current")
     check(host and host == args.host_release, "current_release_changed")
@@ -1847,18 +1869,13 @@ def plugin_action(action, args):
         facts.update(release=release, companions=companions)
     else:
         key = plugin_key(args.plugin_id, args.artifact)
-        target = next((v for v in before["versions"] if (v["plugin_id"], v["artifact"]) == key), None)
-        check(target, "unknown_plugin_artifact")
-        release = target["release"]
-        directory = versions / release if release else root / "plugins"
-        entries, _ = verify_plugins_tree(directory, release)
-        check(any((row["plugin_id"], row["artifact"]) == key for row in entries), "plugin_manifest_changed")
+        release = next((v["release"] for v in before["versions"] if (v["plugin_id"], v["artifact"]) == key), None)
+        check(release is not None or action == "plugin-retire", "unknown_plugin_artifact")
+        if action == "plugin-retire" and release:
+            identity = verify_retiring_release(versions / release, key)
+        elif release is not None:
+            verify_plugins_tree(versions / release if release else root / "plugins", release, target=key)
         arguments = key
-    if action == "plugin-retire" and release:
-        _, binds = release_refs(set((root / "releases").glob("*.env")))
-        mounts = read_mounts()
-        check(not any(paths_overlap(directory, other, mounts) for other in binds), "external_release_bind")
-        identity = object_identity(directory)
     started = time.monotonic()
     try:
         result = rollout(host, action, *arguments)
@@ -1869,13 +1886,22 @@ def plugin_action(action, args):
     if action == "plugin-retire":
         check(not any((v["plugin_id"], v["artifact"]) == key for v in result["versions"]),
               "plugin_retirement_blocked")
-        if result["retired"]:
-            check(release == result["retired"] and not any(v["release"] == release for v in result["versions"]),
+        if retired := result["retired"]:
+            check(release in (None, retired) and not any(v["release"] == retired for v in result["versions"]),
                   "plugin_retirement_unconfirmed")
+            directory = versions / retired
+            if release is None:
+                # Only the host's durable retirement receipt can identify an already retired release.
+                check(not any(v["release"] == retired for v in before["versions"]), "plugin_retirement_unconfirmed")
+                try:
+                    directory.lstat()
+                except FileNotFoundError:
+                    return
+                identity = verify_retiring_release(directory, key)
             rmtree_same_dev(directory, expected_identity=identity)
             with history_dir(versions) as fd:
                 os.fsync(fd)
-            facts["removed_release"] = release
+            facts["removed_release"] = retired
     else:
         check(any((v["plugin_id"], v["artifact"]) == key and v["release"] == release and v["current"]
                   for v in result["versions"]), "plugin_activation_unconfirmed")
