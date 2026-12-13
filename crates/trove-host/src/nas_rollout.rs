@@ -1,5 +1,5 @@
 //! Local NAS control shares the serving Management instance and platform socket.
-use crate::startup_plugins::release;
+use crate::startup_plugins::{is_sha256_hex, release};
 use connectrpc::{
     ConnectError, Encodable, RequestContext, Response, Router, ServiceRequest, ServiceResult,
     client::{ClientConfig, Http2Connection},
@@ -7,7 +7,8 @@ use connectrpc::{
 use std::{path::PathBuf, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use trove_management::{
-    DrainStatus, Management, PluginVersion, PluginVersions, rpc::MAX_CONTROL_BYTES,
+    DrainStatus, ExecutorVersion, ExecutorVersions, Management, PluginVersion, PluginVersions,
+    rpc::MAX_CONTROL_BYTES,
 };
 
 #[allow(clippy::all)]
@@ -15,7 +16,8 @@ mod wire {
     include!(concat!(env!("OUT_DIR"), "/nas_rollout_modules.rs"));
 }
 use wire::trove::nas::v1::{
-    self as api, RolloutExt, drain_request::Operation as Drain, plugin_request::Operation,
+    self as api, RolloutExt, drain_request::Operation as Drain,
+    executor_request::Operation as Executor, plugin_request::Operation,
 };
 
 struct Control {
@@ -42,6 +44,7 @@ pub fn register_local(
     .register(router)
     .with_route_limits("/trove.nas.v1.Rollout/Plugins", limits)
     .with_route_limits("/trove.nas.v1.Rollout/Drain", limits)
+    .with_route_limits("/trove.nas.v1.Rollout/Executors", limits)
 }
 
 fn require_local(context: &RequestContext) -> Result<(), ConnectError> {
@@ -120,10 +123,44 @@ impl api::Rollout for Control {
         .map_err(|error| ConnectError::new(error.code(), "NAS drain rejected"))?;
         Ok(Response::new(api::DrainStatus::from(status)))
     }
+
+    async fn executors<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, api::ExecutorRequest>,
+    ) -> ServiceResult<impl Encodable<api::ExecutorVersions> + Send + use<'a>> {
+        require_local(&context)?;
+        let operation = request
+            .to_owned_message()
+            .operation
+            .ok_or_else(|| ConnectError::invalid_argument("missing executor operation"))?;
+        let versions = match operation {
+            Executor::Status(_) => self.management.executor_versions().await,
+            Executor::Activate(version) => self.management.activate_executor_version(version).await,
+            Executor::Select(version) => self.management.select_executor_version(version).await,
+            Executor::Retire(version) => self.management.retire_executor_version(version).await,
+        }
+        .map_err(|error| ConnectError::new(error.code(), "NAS executor rollout rejected"))?;
+        Ok(Response::new(api::ExecutorVersions::from(versions)))
+    }
 }
 
 fn rejected(error: trove_management::Error) -> ConnectError {
     ConnectError::new(error.code(), "NAS plugin rollout rejected")
+}
+
+fn executor_digest(value: &str) -> Result<String, &'static str> {
+    if !is_sha256_hex(value) {
+        return Err("expected a lowercase SHA-256 digest");
+    }
+    Ok(value.into())
+}
+
+fn executor_selection(value: &str) -> Result<String, &'static str> {
+    if value == "builtin" {
+        return Ok(value.into());
+    }
+    executor_digest(value)
 }
 
 #[derive(clap::Subcommand)]
@@ -147,6 +184,23 @@ pub enum Command {
     DrainResume { token: String },
     /// Seal an idle drain and request graceful shutdown. Verify host exit separately.
     DrainSeal { token: String },
+    /// Verify and activate a staged executor for new jobs.
+    ExecutorActivate {
+        #[arg(value_name = "SHA256", value_parser = executor_digest)]
+        version: String,
+    },
+    /// Route new jobs to a retained executor or the built-in executor.
+    ExecutorSelect {
+        #[arg(value_name = "SHA256|builtin", value_parser = executor_selection)]
+        version: String,
+    },
+    /// Retire an unused external executor.
+    ExecutorRetire {
+        #[arg(value_name = "SHA256", value_parser = executor_digest)]
+        version: String,
+    },
+    /// Report executor versions, work and retirement blockers.
+    ExecutorStatus,
 }
 
 #[derive(serde::Serialize)]
@@ -154,6 +208,7 @@ pub enum Command {
 pub enum Output {
     Plugins(PluginVersions),
     Drain(DrainStatus),
+    Executors(ExecutorVersions),
 }
 
 impl Command {
@@ -184,6 +239,15 @@ impl Command {
                 .await?;
             Ok(Output::Drain(response.into_owned().into()))
         };
+        let executors = async |operation| {
+            let response = client
+                .executors(api::ExecutorRequest {
+                    operation: Some(operation),
+                    ..Default::default()
+                })
+                .await?;
+            Ok(Output::Executors(response.into_owned().into()))
+        };
         let key = |plugin_id, artifact| api::PluginKey {
             plugin_id,
             artifact,
@@ -204,6 +268,54 @@ impl Command {
             Self::DrainStatus { token } => drain(Drain::Status(token)).await,
             Self::DrainResume { token } => drain(Drain::Resume(token)).await,
             Self::DrainSeal { token } => drain(Drain::Seal(token)).await,
+            Self::ExecutorActivate { version } => executors(Executor::Activate(version)).await,
+            Self::ExecutorSelect { version } => executors(Executor::Select(version)).await,
+            Self::ExecutorRetire { version } => executors(Executor::Retire(version)).await,
+            Self::ExecutorStatus => executors(Executor::Status(Default::default())).await,
+        }
+    }
+}
+
+impl From<ExecutorVersions> for api::ExecutorVersions {
+    fn from(value: ExecutorVersions) -> Self {
+        Self {
+            versions: value
+                .versions
+                .into_iter()
+                .map(|v| api::ExecutorVersion {
+                    version: v.version,
+                    current: v.current,
+                    healthy: v.healthy,
+                    active: v.active,
+                    pending: v.pending,
+                    oldest_ms: v.oldest_ms,
+                    blockers: v.blockers,
+                    ..Default::default()
+                })
+                .collect(),
+            retired: value.retired,
+            ..Default::default()
+        }
+    }
+}
+
+impl From<api::ExecutorVersions> for ExecutorVersions {
+    fn from(value: api::ExecutorVersions) -> Self {
+        Self {
+            versions: value
+                .versions
+                .into_iter()
+                .map(|v| ExecutorVersion {
+                    version: v.version,
+                    current: v.current,
+                    healthy: v.healthy,
+                    active: v.active,
+                    pending: v.pending,
+                    oldest_ms: v.oldest_ms,
+                    blockers: v.blockers,
+                })
+                .collect(),
+            retired: value.retired,
         }
     }
 }
@@ -314,6 +426,54 @@ fn status_json_keeps_numeric_counts_empty_values_and_optional_lease_time() {
 }
 
 #[test]
+fn executor_json_preserves_versions_retirement_and_lease_counters() {
+    use buffa::Message;
+    use serde_json::json;
+    let digest = "ab01".repeat(16);
+    let versions = ExecutorVersions {
+        versions: vec![
+            ExecutorVersion {
+                version: "builtin".into(),
+                current: true,
+                healthy: true,
+                active: 0,
+                pending: 0,
+                oldest_ms: None,
+                blockers: vec![],
+            },
+            ExecutorVersion {
+                version: digest.clone(),
+                current: false,
+                healthy: false,
+                active: 1,
+                pending: u64::MAX,
+                oldest_ms: Some(0),
+                blockers: vec!["pending".into()],
+            },
+        ],
+        retired: "c".repeat(64),
+    };
+    let encoded = api::ExecutorVersions::from(versions).encode_to_vec();
+    let response = api::ExecutorVersions::decode_from_slice(&encoded).unwrap();
+    assert_eq!(
+        serde_json::to_value(Output::Executors(response.into())).unwrap(),
+        json!({
+            "versions": [
+                {
+                    "version": "builtin", "current": true, "healthy": true,
+                    "active": 0, "pending": 0, "oldest_ms": null, "blockers": []
+                },
+                {
+                    "version": digest, "current": false, "healthy": false,
+                    "active": 1, "pending": u64::MAX, "oldest_ms": 0, "blockers": ["pending"]
+                }
+            ],
+            "retired": "c".repeat(64)
+        })
+    );
+}
+
+#[test]
 fn drain_json_preserves_numeric_counts_and_false_after_wire_round_trip() {
     use buffa::Message;
     use serde_json::json;
@@ -336,8 +496,8 @@ fn drain_json_preserves_numeric_counts_and_false_after_wire_round_trip() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn only_a_successful_local_seal_signals_host_shutdown() {
+#[cfg(test)]
+async fn with_local_control(test: impl AsyncFnOnce(PathBuf, CancellationToken)) {
     use std::time::Duration;
     let wait = Duration::from_secs(30);
     tokio::time::timeout(wait, async {
@@ -358,15 +518,63 @@ async fn only_a_successful_local_seal_signals_host_shutdown() {
         })
         .await
         .unwrap();
+        let plugins_file = root.join("plugins.json");
+        crate::startup_plugins::Manifest::from_nas_bytes_at(&plugins_file, br#"{"plugins":[]}"#)
+            .unwrap()
+            .restore_nas_versions(
+                &host.management(),
+                root.join("plugin-versions.json"),
+                plugins_file.clone(),
+            )
+            .await
+            .unwrap();
         let socket = root.join("platform.sock");
         let stop = CancellationToken::new();
         let platform_stop = weft_core::CancellationToken::new();
-        let router = register_local(Router::new(), host.management(), None, stop.clone());
+        let router = register_local(
+            Router::new(),
+            host.management(),
+            Some(plugins_file),
+            stop.clone(),
+        );
         let server = tokio::spawn(weft_core::server::serve_unix_service(
             tokio::net::UnixListener::bind(&socket).unwrap(),
             weft_core::rpc::configured_service(router),
             platform_stop.clone(),
         ));
+        test(socket, stop).await;
+        platform_stop.cancel();
+        server.await.unwrap().unwrap();
+        host.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_executor_release_leaves_builtin_serving() {
+    with_local_control(async |socket, stop| {
+        let missing = Command::ExecutorActivate {
+            version: "a".repeat(64),
+        };
+        assert!(missing.execute(socket.clone()).await.is_err());
+        let Output::Executors(report) = Command::ExecutorStatus.execute(socket).await.unwrap()
+        else {
+            panic!("unexpected rollout response");
+        };
+        assert!(report.retired.is_empty());
+        let current: Vec<_> = report.versions.iter().filter(|v| v.current).collect();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].version, "builtin");
+        assert!(current[0].healthy);
+        assert!(!stop.is_cancelled());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_successful_local_seal_signals_host_shutdown() {
+    with_local_control(async |socket, stop| {
         let call = async |command: Command| {
             let Output::Drain(status) = command.execute(socket.clone()).await? else {
                 panic!("unexpected plugin response");
@@ -429,10 +637,6 @@ async fn only_a_successful_local_seal_signals_host_shutdown() {
             .await
             .unwrap();
         assert!(stop.is_cancelled());
-        platform_stop.cancel();
-        server.await.unwrap().unwrap();
-        host.close().await.unwrap();
     })
-    .await
-    .unwrap();
+    .await;
 }

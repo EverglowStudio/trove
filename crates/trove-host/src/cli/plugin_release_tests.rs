@@ -205,6 +205,81 @@ fn rejects_tampering_with_every_hashed_asset() {
     }
 }
 
+fn sealed_executor() -> (tempfile::TempDir, String, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let bytes = b"fixture executor";
+    let version = format!("{:x}", Sha256::digest(bytes));
+    let dir = root.path().join("executors").join(&version);
+    fs::create_dir_all(&dir).unwrap();
+    chmod(dir.parent().unwrap(), 0o700);
+    let binary = dir.join("trove-nas");
+    fs::write(&binary, bytes).unwrap();
+    chmod(&binary, 0o500);
+    chmod(&dir, 0o500);
+    (root, version, binary)
+}
+
+#[test]
+fn executor_requires_a_single_sealed_binary_matching_the_directory_digest() {
+    let (root, version, binary) = sealed_executor();
+    let dir = binary.parent().unwrap();
+    let executors = dir.parent().unwrap();
+    let manifest = root.path().join("plugins.json");
+    let load = || load_executor(&manifest, &version);
+    assert_eq!(load().unwrap(), binary);
+    assert!(load_executor(Path::new("plugins.json"), &version).is_err());
+    for (path, expected, invalid) in [
+        (executors, 0o700, 0o500),
+        (dir, 0o500, 0o700),
+        (binary.as_path(), 0o500, 0o400),
+    ] {
+        for mode in [invalid, expected | 0o040] {
+            chmod(path, mode);
+            assert!(load().is_err());
+        }
+        chmod(path, expected);
+    }
+    assert_eq!(load().unwrap(), binary);
+
+    chmod(dir, 0o700);
+    let extra = dir.join("extra");
+    fs::write(&extra, b"extra").unwrap();
+    chmod(dir, 0o500);
+    assert!(load().is_err());
+    chmod(dir, 0o700);
+    fs::remove_file(extra).unwrap();
+    chmod(dir, 0o500);
+    assert!(load().is_ok());
+    chmod(&binary, 0o700);
+    fs::write(&binary, b"tampered").unwrap();
+    chmod(&binary, 0o500);
+    assert!(load().is_err());
+    chmod(dir, 0o700);
+}
+
+#[test]
+fn executor_rejects_symlinks_even_when_the_target_is_a_valid_release() {
+    let (root, version, binary) = sealed_executor();
+    let dir = binary.parent().unwrap();
+    let manifest = root.path().join("plugins.json");
+    let moved = root.path().join("moved");
+    for path in [dir.parent().unwrap(), dir, binary.as_path()] {
+        let parent = path.parent().unwrap();
+        let mode = fs::metadata(parent).unwrap().mode() & 0o7777;
+        chmod(parent, 0o700);
+        fs::rename(path, &moved).unwrap();
+        symlink(&moved, path).unwrap();
+        chmod(parent, mode);
+        assert!(load_executor(&manifest, &version).is_err());
+        chmod(parent, 0o700);
+        fs::remove_file(path).unwrap();
+        fs::rename(&moved, path).unwrap();
+        chmod(parent, mode);
+        assert_eq!(load_executor(&manifest, &version).unwrap(), binary);
+    }
+    chmod(dir, 0o700);
+}
+
 #[test]
 fn rejects_foreign_paths_multiple_plugins_and_mismatched_bindings() {
     fn reject(change: impl FnOnce(&mut Fixture)) {

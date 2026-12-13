@@ -5,6 +5,7 @@ package trove.nas.v1;
 service Rollout {
   rpc Plugins(PluginRequest) returns (PluginVersions);
   rpc Drain(DrainRequest) returns (DrainStatus);
+  rpc Executors(ExecutorRequest) returns (ExecutorVersions);
 }
 
 message DrainRequest {
@@ -26,6 +27,30 @@ message DrainStatus {
 }
 
 message Status {}
+
+message ExecutorRequest {
+  oneof operation {
+    string activate = 1;
+    Status status = 2;
+    string select = 3;
+    string retire = 4;
+  }
+}
+
+message ExecutorVersions {
+  repeated ExecutorVersion versions = 1;
+  string retired = 2;
+}
+
+message ExecutorVersion {
+  string version = 1;
+  bool current = 2;
+  bool healthy = 3;
+  uint64 active = 4;
+  uint64 pending = 5;
+  optional int64 oldest_ms = 6;
+  repeated string blockers = 7;
+}
 
 message PluginKey {
   string plugin_id = 1;

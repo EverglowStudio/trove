@@ -165,6 +165,15 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(all(test, unix))]
+fn parse_rollout(args: &[&str]) -> std::result::Result<Args, clap::Error> {
+    Args::try_parse_from(
+        ["trove-nas", "--config", "/config/nas.json", "rollout"]
+            .into_iter()
+            .chain(args.iter().copied()),
+    )
+}
+
+#[cfg(all(test, unix))]
 #[test]
 fn rollout_takes_the_release_or_exact_plugin_version_as_positional_arguments() {
     for arguments in [
@@ -173,12 +182,7 @@ fn rollout_takes_the_release_or_exact_plugin_version_as_positional_arguments() {
         &["plugin-select", "trove.fixture", "build-1"],
         &["plugin-retire", "trove.fixture", "build-2"],
     ] {
-        let args = Args::try_parse_from(
-            ["trove-nas", "--config", "/config/nas.json", "rollout"]
-                .into_iter()
-                .chain(arguments.iter().copied()),
-        )
-        .unwrap();
+        let args = parse_rollout(arguments).unwrap();
         assert!(matches!(args.command, Command::Rollout(_)));
     }
 }
@@ -186,22 +190,37 @@ fn rollout_takes_the_release_or_exact_plugin_version_as_positional_arguments() {
 #[cfg(all(test, unix))]
 #[test]
 fn rollout_drain_requires_bounded_timeout_or_one_token() {
-    let parse = |args: &[&str]| {
-        Args::try_parse_from(
-            ["trove-nas", "--config", "/config/nas.json", "rollout"]
-                .into_iter()
-                .chain(args.iter().copied()),
-        )
-    };
     for timeout in ["1", "900000"] {
-        assert!(parse(&["drain-begin", timeout]).is_ok());
+        assert!(parse_rollout(&["drain-begin", timeout]).is_ok());
     }
     for invalid in ["0", "900001", "-1", "1.5"] {
-        assert!(parse(&["drain-begin", invalid]).is_err());
+        assert!(parse_rollout(&["drain-begin", invalid]).is_err());
     }
     for operation in ["drain-status", "drain-resume", "drain-seal"] {
-        assert!(parse(&[operation, "token"]).is_ok());
-        assert!(parse(&[operation]).is_err());
-        assert!(parse(&[operation, "token", "extra"]).is_err());
+        assert!(parse_rollout(&[operation, "token"]).is_ok());
+        assert!(parse_rollout(&[operation]).is_err());
+        assert!(parse_rollout(&[operation, "token", "extra"]).is_err());
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn rollout_executor_accepts_lowercase_digests_and_selects_builtin_only_for_rollback() {
+    assert!(parse_rollout(&["executor-status"]).is_ok());
+    let digest = "ab01".repeat(16);
+    for operation in ["executor-activate", "executor-select", "executor-retire"] {
+        assert!(parse_rollout(&[operation, &digest]).is_ok());
+        assert_eq!(
+            parse_rollout(&[operation, "builtin"]).is_ok(),
+            operation == "executor-select"
+        );
+        for invalid in [
+            &digest[..63],
+            &digest.to_uppercase(),
+            &"g".repeat(64),
+            "../binary",
+        ] {
+            assert!(parse_rollout(&[operation, invalid]).is_err());
+        }
     }
 }

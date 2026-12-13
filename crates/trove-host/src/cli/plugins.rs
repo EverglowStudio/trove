@@ -219,10 +219,14 @@ impl Manifest {
         path: PathBuf,
         plugins_file: PathBuf,
     ) -> Result<()> {
+        let executor_anchor = plugins_file.clone();
         management
-            .restore_plugin_versions(path, self.into_inputs()?, move |name| {
-                release::load(&plugins_file, name)
-            })
+            .restore_nas_plugin_versions(
+                path,
+                self.into_inputs()?,
+                move |name| release::load(&plugins_file, name),
+                move |version: &str| release::load_executor(&executor_anchor, version),
+            )
             .await?;
         Ok(())
     }
@@ -303,7 +307,7 @@ fn verify_contained_regular_file(
     Ok((canonical, leaf_meta.ok_or(Error::Invalid(err_missing))?))
 }
 
-fn is_sha256_hex(value: &str) -> bool {
+pub(crate) fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()

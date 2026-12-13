@@ -1,4 +1,4 @@
-//! Read a single sealed NAS plugin release before starting a new SDK process.
+//! Verify sealed NAS plugin and executor releases before starting their processes.
 use super::*;
 use std::fs;
 use trove_browser_contract::rules::Declaration;
@@ -13,6 +13,41 @@ pub(crate) fn load(plugins_file: &Path, release: &str) -> trove_management::Resu
         .parent()
         .ok_or(trove_management::Error::Invalid("invalid NAS plugin root"))?;
     read(root, release).map_err(|_| trove_management::Error::Invalid("invalid NAS plugin release"))
+}
+
+pub(crate) fn load_executor(
+    plugins_file: &Path,
+    version: &str,
+) -> trove_management::Result<PathBuf> {
+    let root = plugins_file
+        .parent()
+        .ok_or(trove_management::Error::Invalid(
+            "invalid NAS executor root",
+        ))?;
+    read_executor(root, version)
+        .map_err(|_| trove_management::Error::Invalid("invalid NAS executor release"))
+}
+
+fn read_executor(root: &Path, version: &str) -> Result<PathBuf> {
+    if !is_sha256_hex(version) || !root.is_absolute() || !fs::symlink_metadata(root)?.is_dir() {
+        return Err(Error::Invalid("invalid NAS executor identity or root"));
+    }
+    let executors = root.join("executors");
+    let dir = executors.join(version);
+    for (path, mode) in [(&executors, 0o700), (&dir, 0o500)] {
+        weft_host::private_directory(path)?;
+        if fs::symlink_metadata(path)?.mode() & 0o7777 != mode {
+            return Err(Error::Invalid("unexpected NAS executor directory mode"));
+        }
+    }
+    let binary = dir.join("trove-nas");
+    for entry in fs::read_dir(&dir)? {
+        if entry?.path() != binary {
+            return Err(Error::Invalid("unexpected NAS executor release entry"));
+        }
+    }
+    verify_binary(&binary, version)?;
+    Ok(binary)
 }
 
 fn read(root: &Path, release: &str) -> Result<PluginInput> {
@@ -89,13 +124,18 @@ fn read(root: &Path, release: &str) -> Result<PluginInput> {
 
 fn verify_executable<'a>(dir: &Path, path: &'a Path, prefix: &str) -> Result<&'a str> {
     let digest = asset_digest(dir, path, prefix)?;
+    verify_binary(path, digest)?;
+    Ok(digest)
+}
+
+fn verify_binary(path: &Path, digest: &str) -> Result<()> {
     let mut executable = open_private(path, 0o500)?;
     if nix::unistd::access(path, AccessFlags::X_OK).is_err()
         || sha256_file(&mut executable)? != digest
     {
-        return Err(Error::Invalid("invalid plugin release executable"));
+        return Err(Error::Invalid("invalid release executable"));
     }
-    Ok(digest)
+    Ok(())
 }
 
 fn asset_digest<'a>(dir: &Path, path: &'a Path, prefix: &str) -> Result<&'a str> {

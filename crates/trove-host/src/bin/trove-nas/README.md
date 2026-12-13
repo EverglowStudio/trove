@@ -83,6 +83,18 @@ With the container restart policy disabled, `rollout drain-seal TOKEN` rechecks
 the token and idle state, then signals the owner's normal shutdown path on success.
 Check the actual container exit before replacement, even if the reply was lost.
 
+To stage an executor, extract `/usr/local/bin/trove-nas` from the candidate NAS
+image. Under the directory containing `plugins_file`, place it at
+`executors/<sha256>/trove-nas` using its lowercase SHA-256 digest. The NAS user
+must own `executors` (0700), the digest directory (0500) and its sole file (0500).
+Symlinks are rejected. Activation and restart use the same verifier.
+
+Use `rollout executor-activate SHA256` to activate a staged version and
+`rollout executor-status` to inspect leases and retirement blockers. Switch new
+jobs with `rollout executor-select SHA256` or `rollout executor-select builtin`.
+Only remove a staged version after `rollout executor-retire SHA256` returns its
+digest in `retired`.
+
 `run` requires the existing private root/lock, current CAS directories, root
 identity, valid platform schema and Management metadata table. It never initializes a
 missing Management schema or adopts a failed partial init. Owner and ingest Store must
