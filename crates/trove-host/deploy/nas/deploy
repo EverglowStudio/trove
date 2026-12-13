@@ -2366,7 +2366,7 @@ def drain_host(release, host, timeout):
         facts["drain_elapsed_s"] = round(time.monotonic() - started, 3)
 
 
-def ensure_drained(release, selected, allow_stopped, timeout):
+def ensure_drained(release, selected, allow_stopped, timeout, *, removing=False):
     if any(c["State"]["Running"] for c in selected):
         drain_host(release, nas_container(selected), timeout)
         return
@@ -2374,7 +2374,11 @@ def ensure_drained(release, selected, allow_stopped, timeout):
     receipt = session and session.get("drained_stop")
     actual = stop_signature(selected)
     check(isinstance(receipt, dict) and receipt.get("session") == session["session"]
-          and receipt.get("release") == release and bool(actual) and receipt.get("containers") == actual,
+          and receipt.get("release") == release and isinstance(receipt.get("containers"), list)
+          and receipt["containers"], "unverified_stopped_drain")
+    # Only teardown can resume after Compose already removed some of the stopped containers.
+    expected = receipt["containers"]
+    check(all(row in expected for row in actual) if removing else actual == expected,
           "unverified_stopped_drain")
 
 
@@ -2437,7 +2441,8 @@ def teardown(abort, args):
         # Keep a verified stopped receipt if removing the stack fails and needs a retry.
         drain_stop(args.drain_timeout)
     else:
-        ensure_drained(current, selected, allow_stopped=args.force_when_stopped, timeout=args.drain_timeout)
+        ensure_drained(current, selected, allow_stopped=args.force_when_stopped, timeout=args.drain_timeout,
+                       removing=True)
     if selected or any(scoped(n) for n in networks):
         check(release is not None, "missing_session_release")
         require_host_stopped()
