@@ -893,9 +893,10 @@ mod tests {
                 .unwrap()
         );
         f.check(&[("v1", 0, 1)]).await;
+        let binding = store.binding(&run.command_id).await.unwrap();
         assert!(
             !store
-                .recheck_credential_retry(&item, &run, 1, true)
+                .recheck_credential_retry(&item, &run, 1, true, &binding.request)
                 .await
                 .unwrap()
         );
