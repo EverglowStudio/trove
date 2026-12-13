@@ -22,7 +22,7 @@ use weft_core::{
 };
 use weft_ingest::jobs::{FailureKind, SourceTarget};
 use weft_plugin_host::{Attempt, PluginHandle};
-use weft_plugin_sdk::{DiscoverRequest, ReadRequest, Target};
+use weft_plugin_sdk::{DiscoverRequest, ReadRequest, ReleaseRequest, Target};
 
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -313,10 +313,10 @@ impl Execution<'_> {
                     let target = self
                         .describe(&self.assignment.request.source)
                         .await
-                        .map_err(provider_error)?;
-                    client
-                        .record(proof, &PullUpdate::Root(source(&target)))
+                        .map_err(provider_error)?
+                        .into_root()
                         .await?;
+                    client.record(proof, &PullUpdate::Root(target)).await?;
                 }
                 PullWork::Directory {
                     target,
@@ -335,18 +335,8 @@ impl Execution<'_> {
             }
         }
     }
-    async fn describe(&self, id: &str) -> Result<Target, weft_plugin_host::Error> {
-        self.plugin
-            .describe(
-                &self.attempt,
-                DiscoverRequest {
-                    target: id.to_owned(),
-                    context: self.context.clone(),
-                    ..Default::default()
-                },
-                PROVIDER_TIMEOUT,
-            )
-            .await
+    async fn describe(&self, id: &str) -> Result<Description<'_>, weft_plugin_host::Error> {
+        Description::fetch(&self.plugin, &self.attempt, &self.context, id).await
     }
 
     async fn directory(
@@ -471,44 +461,22 @@ impl Execution<'_> {
             .describe(&target.id)
             .await
             .map_err(FileError::provider)?;
-        if resolved.id != target.id
-            || resolved.directory
-            || (!target.version.is_empty() && resolved.version != target.version)
-            || target.size.zip(resolved.size).is_some_and(|(a, b)| a != b)
-        {
-            return Err(FileError::Target(ErrorCode::Aborted));
-        }
-        let mut pinned = source(&resolved);
-        pinned.size = pinned.size.or(target.size);
         let limit = self
             .assignment
             .request
             .max_file_bytes
             .min(self.worker.max_file_bytes);
-        if pinned.size.is_some_and(|size| size > limit) {
-            return Err(FileError::Target(ErrorCode::OutOfRange));
-        }
-        if self
-            .worker
-            .client
-            .record(
-                &self.assignment.proof,
-                &PullUpdate::Resolved(pinned.clone()),
-            )
+        let Some((pinned, scratch)) = resolved
+            .stage(target, limit, self.worker.scratch.path(), async |update| {
+                self.worker
+                    .client
+                    .record(&self.assignment.proof, &update)
+                    .await
+            })
             .await?
-        {
+        else {
             return Ok(());
-        }
-        let scratch = stage_file(
-            &self.plugin,
-            &self.attempt,
-            &self.context,
-            resolved,
-            pinned.size,
-            limit,
-            self.worker.scratch.path(),
-        )
-        .await?;
+        };
         let stop = weft_core::CancellationToken::new();
         let manifest = {
             let import = self
@@ -572,32 +540,146 @@ impl Execution<'_> {
     }
 }
 
+// A Describe lease belongs to this attempt and never crosses the NAS boundary.
+struct Description<'a> {
+    plugin: &'a PluginHandle,
+    attempt: &'a Attempt,
+    context: &'a [u8],
+    target: Target,
+}
+
+impl<'a> Description<'a> {
+    async fn fetch(
+        plugin: &'a PluginHandle,
+        attempt: &'a Attempt,
+        context: &'a [u8],
+        id: &str,
+    ) -> Result<Self, weft_plugin_host::Error> {
+        let target = plugin
+            .describe(
+                attempt,
+                DiscoverRequest {
+                    target: id.to_owned(),
+                    context: context.to_vec(),
+                    ..Default::default()
+                },
+                PROVIDER_TIMEOUT,
+            )
+            .await?;
+        Ok(Self {
+            plugin,
+            attempt,
+            context,
+            target,
+        })
+    }
+
+    async fn release(self) -> Result<(), ConnectError> {
+        if self.target.release_lease_id == 0 {
+            return Ok(());
+        }
+        self.plugin
+            .release_when_ready(
+                self.attempt,
+                ReleaseRequest {
+                    target: Some(self.target).into(),
+                    context: self.context.to_vec(),
+                    ..Default::default()
+                },
+                PROVIDER_TIMEOUT,
+            )
+            .await
+            .map_err(|error| {
+                // Resuming an excluded file could skip the failed cleanup.
+                use weft_plugin_host::Error as HostError;
+                provider_error(match error {
+                    HostError::Cancelled | HostError::StaleAttempt => error,
+                    _ => HostError::Cleanup(Arc::new(error)),
+                })
+            })
+    }
+
+    async fn into_root(self) -> Result<SourceTarget, ConnectError> {
+        // The NAS may exclude this root before ever assigning a File step.
+        let root = source(&self.target);
+        self.release().await?;
+        Ok(root)
+    }
+
+    async fn stage(
+        mut self,
+        expected: &SourceTarget,
+        limit: u64,
+        directory: &Path,
+        record: impl AsyncFnOnce(PullUpdate) -> Result<bool, ConnectError>,
+    ) -> Result<Option<(SourceTarget, tempfile::NamedTempFile)>, FileError> {
+        let prepared = async {
+            let resolved = &self.target;
+            if resolved.id != expected.id
+                || resolved.directory
+                || (!expected.version.is_empty() && resolved.version != expected.version)
+                || expected
+                    .size
+                    .zip(resolved.size)
+                    .is_some_and(|(a, b)| a != b)
+            {
+                return Err(FileError::Target(ErrorCode::Aborted));
+            }
+            let mut pinned = source(resolved);
+            pinned.size = pinned.size.or(expected.size);
+            if pinned.size.is_some_and(|size| size > limit) {
+                return Err(FileError::Target(ErrorCode::OutOfRange));
+            }
+            if record(PullUpdate::Resolved(pinned.clone())).await? {
+                return Ok(None);
+            }
+            let scratch = tempfile::NamedTempFile::new_in(directory).map_err(io_error)?;
+            let file = tokio::fs::File::from_std(scratch.reopen().map_err(io_error)?);
+            // Keep the exact opt-in target until the host admits Read.
+            let target = if resolved.release_lease_id == 0 {
+                std::mem::take(&mut self.target)
+            } else {
+                resolved.clone()
+            };
+            let stream = self
+                .plugin
+                .read(
+                    self.attempt,
+                    ReadRequest {
+                        target: Some(target).into(),
+                        offset: 0,
+                        length: pinned.size,
+                        context: self.context.to_vec(),
+                        ..Default::default()
+                    },
+                    PROVIDER_TIMEOUT,
+                )
+                .map_err(FileError::provider)?;
+            Ok(Some((pinned, scratch, file, stream)))
+        }
+        .await;
+        match prepared {
+            Ok(Some((pinned, scratch, file, stream))) => {
+                write_stream(stream, file, pinned.size, limit).await?;
+                Ok(Some((pinned, scratch)))
+            }
+            skipped => {
+                // A failed Release must stop the job even after a target failure.
+                self.release().await?;
+                skipped.map(|_| None)
+            }
+        }
+    }
+}
+
 // The NAS checkpoints delivered files. Each pending file starts with empty
 // scratch and one pinned Read, including empty files and unknown-length bodies.
-async fn stage_file(
-    plugin: &PluginHandle,
-    attempt: &Attempt,
-    context: &[u8],
-    target: Target,
+async fn write_stream(
+    mut stream: weft_plugin_host::ReadStream,
+    mut file: tokio::fs::File,
     size: Option<u64>,
     limit: u64,
-    directory: &Path,
-) -> Result<tempfile::NamedTempFile, FileError> {
-    let scratch = tempfile::NamedTempFile::new_in(directory).map_err(io_error)?;
-    let mut file = tokio::fs::File::from_std(scratch.reopen().map_err(io_error)?);
-    let mut stream = plugin
-        .read(
-            attempt,
-            ReadRequest {
-                target: Some(target).into(),
-                offset: 0,
-                length: size,
-                context: context.to_vec(),
-                ..Default::default()
-            },
-            PROVIDER_TIMEOUT,
-        )
-        .map_err(FileError::provider)?;
+) -> Result<(), FileError> {
     let result = async {
         let mut offset = 0u64;
         let mut complete = false;
@@ -629,8 +711,7 @@ async fn stage_file(
     if let Err(FileError::Job(e)) = closed {
         return Err(FileError::Job(e));
     }
-    result.and(closed)?;
-    Ok(scratch)
+    result.and(closed)
 }
 
 #[derive(Debug)]

@@ -1,15 +1,22 @@
 use super::*;
-use std::os::unix::fs::FileExt;
+use std::{os::unix::fs::FileExt, sync::Mutex};
 use tokio::net::UnixListener;
 use weft_plugin_host::{Endpoint, Host, Registration};
 use weft_plugin_sdk::{
-    Call, DiscoveryStream, MAX_CHUNK_BYTES, PROTOCOL_VERSION, Plugin, PluginStream, ReadFrame,
-    Server,
+    Call, DiscoveryFrame, DiscoveryStream, MAX_CHUNK_BYTES, PROTOCOL_VERSION, Plugin, PluginStream,
+    ReadFrame, Server,
 };
 
 const WAIT: Duration = Duration::from_secs(30);
 
+struct Retained {
+    target: Target,
+    context: Vec<u8>,
+}
+
+#[derive(Clone, Default)]
 struct Provider {
+    pending: Arc<Mutex<Option<Retained>>>,
     blocked: CancellationToken,
     drained: CancellationToken,
 }
@@ -20,22 +27,65 @@ impl Plugin for Provider {
             protocol_version: PROTOCOL_VERSION,
             plugin_id: "fixture".into(),
             artifact: "v1".into(),
-            capabilities: vec!["read".into()],
+            capabilities: vec!["discover".into(), "read".into()],
             ..Default::default()
         }
     }
 
     async fn discover_stream(
         &self,
-        _: Call,
-        _: DiscoverRequest,
+        call: Call,
+        request: DiscoverRequest,
     ) -> Result<DiscoveryStream, ConnectError> {
-        unreachable!()
+        assert!(request.describe_only);
+        let mut target = Target {
+            id: request.target,
+            version: "pinned".into(),
+            size: Some(3),
+            metadata: vec![0xff, 1],
+            ..Default::default()
+        };
+        if target.id != "plain" {
+            target.release_lease_id = call.invocation.lease_id;
+            let mut pending = self.pending.lock().unwrap();
+            assert!(pending.is_none(), "previous description still retained");
+            *pending = Some(Retained {
+                target: target.clone(),
+                context: request.context,
+            });
+        }
+        Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+            invocation: Some(call.invocation).into(),
+            entry: Some(target).into(),
+            sequence: 1,
+            r#final: true,
+            ..Default::default()
+        })])))
+    }
+
+    async fn release(&self, call: Call, request: ReleaseRequest) -> Result<(), ConnectError> {
+        let Retained { target, context } = self.pending.lock().unwrap().take().expect("live lease");
+        assert_eq!(request.target.as_option(), Some(&target));
+        assert_eq!(request.context, context);
+        assert_eq!(call.invocation.request_id, "pull");
+        assert_eq!(call.invocation.attempt, 1);
+        assert_ne!(call.invocation.lease_id, target.release_lease_id);
+        if target.id == "refuse" {
+            return Err(ConnectError::unavailable("release failed"));
+        }
+        Ok(())
     }
 
     async fn read(&self, call: Call, r: ReadRequest) -> Result<PluginStream, ConnectError> {
-        if self.drained.is_cancelled()
-            || r.offset != 0
+        if r.target.release_lease_id != 0 {
+            let Retained { target, context } =
+                self.pending.lock().unwrap().take().expect("live lease");
+            assert_eq!(r.target.as_option(), Some(&target));
+            assert_eq!(r.context, context);
+        } else {
+            assert!(!self.drained.is_cancelled());
+        }
+        if r.offset != 0
             || r.length != r.target.size
             || r.target.version != "pinned"
             || r.context != b"context"
@@ -86,19 +136,19 @@ impl Plugin for Provider {
     }
 }
 
-async fn stage(id: &str, size: Option<u64>, limit: u64) -> Result<u64, FileError> {
-    let root = tempfile::tempdir_in("/tmp").unwrap();
-    let scratch = tempfile::tempdir_in(root.path()).unwrap();
-    let socket = root.path().join("provider.sock");
+async fn start(
+    root: &Path,
+    provider: Provider,
+) -> (
+    Host,
+    PluginHandle,
+    CancellationToken,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let socket = root.join("provider.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let stop = CancellationToken::new();
-    let blocked = CancellationToken::new();
-    let drained = CancellationToken::new();
-    let server = Server::new(Provider {
-        blocked: blocked.clone(),
-        drained: drained.clone(),
-    })
-    .unwrap();
+    let server = Server::new(provider).unwrap();
     let task = tokio::spawn(server.serve(listener, stop.clone()));
     let host = Host::new();
     let plugin = host
@@ -111,6 +161,14 @@ async fn stage(id: &str, size: Option<u64>, limit: u64) -> Result<u64, FileError
         })
         .await
         .unwrap();
+    (host, plugin, stop, task)
+}
+
+async fn stage(id: &str, size: Option<u64>, limit: u64) -> Result<u64, FileError> {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let scratch = tempfile::tempdir_in(root.path()).unwrap();
+    let provider = Provider::default();
+    let (host, plugin, stop, task) = start(root.path(), provider.clone()).await;
     let attempt = Attempt::new("pull", 1).unwrap();
     let target = Target {
         id: id.into(),
@@ -118,26 +176,26 @@ async fn stage(id: &str, size: Option<u64>, limit: u64) -> Result<u64, FileError
         size,
         ..Default::default()
     };
-    let read = stage_file(
-        &plugin,
-        &attempt,
-        b"context",
+    let expected = source(&target);
+    let read = Description {
+        plugin: &plugin,
+        attempt: &attempt,
+        context: b"context",
         target,
-        size,
-        limit,
-        scratch.path(),
-    );
+    }
+    .stage(&expected, limit, scratch.path(), async |_| Ok(false));
     let cancel = async {
         if id == "cancel" {
-            blocked.cancelled().await;
+            provider.blocked.cancelled().await;
             attempt.cancel();
         }
     };
     let (result, ()) = tokio::time::timeout(WAIT, async { tokio::join!(read, cancel) })
         .await
         .unwrap();
-    assert!(drained.is_cancelled());
-    let result = result.map(|file| {
+    assert!(provider.drained.is_cancelled());
+    let result = result.map(|staged| {
+        let (_, file) = staged.expect("file staged");
         let len = file.as_file().metadata().unwrap().len();
         for offset in [0, 64 << 20, 256 << 20, len.saturating_sub(1)] {
             if offset < len {
@@ -192,4 +250,91 @@ async fn cancellation_and_invalid_eof_abort_the_job_but_provider_deadline_is_tar
         stage("late-error", Some(3), 3).await,
         Err(FileError::Target(ErrorCode::DeadlineExceeded))
     ));
+}
+
+#[tokio::test]
+async fn skipped_descriptions_release_the_exact_lease_before_advancing() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let provider = Provider::default();
+    let (host, plugin, stop, task) = start(root.path(), provider.clone()).await;
+    let attempt = Attempt::new("pull", 1).unwrap();
+    let describe = async |id: &str| {
+        Description::fetch(&plugin, &attempt, b"context", id)
+            .await
+            .unwrap()
+    };
+    let released = || assert!(provider.pending.lock().unwrap().is_none());
+    let expected = describe("file").await.into_root().await.unwrap();
+    released();
+    for _ in 0..33 {
+        let result = describe("file")
+            .await
+            .stage(&expected, 2, root.path(), async |_| unreachable!())
+            .await;
+        assert!(matches!(
+            result,
+            Err(FileError::Target(ErrorCode::OutOfRange))
+        ));
+        released();
+    }
+    let mut changed = expected.clone();
+    changed.version = "stale".into();
+    let result = describe("file")
+        .await
+        .stage(&changed, 3, root.path(), async |_| unreachable!())
+        .await;
+    assert!(matches!(result, Err(FileError::Target(ErrorCode::Aborted))));
+    released();
+
+    for id in ["file", "plain", "refuse"] {
+        let description = describe(id).await;
+        let target = source(&description.target);
+        let result = description
+            .stage(&target, 3, root.path(), async |update| {
+                assert!(matches!(update, PullUpdate::Resolved(ref pinned) if pinned.id == id));
+                Ok(true)
+            })
+            .await;
+        if id == "refuse" {
+            assert!(matches!(result, Err(FileError::Job(e)) if e.code == ErrorCode::Internal));
+        } else {
+            assert!(matches!(result, Ok(None)));
+        }
+        released();
+    }
+    let result = describe("file")
+        .await
+        .stage(&expected, 3, root.path(), async |_| {
+            Err(ConnectError::aborted("record rejected"))
+        })
+        .await;
+    assert!(matches!(result, Err(FileError::Job(e)) if e.code == ErrorCode::Aborted));
+    released();
+    let refused = describe("refuse").await;
+    let target = source(&refused.target);
+    let result = refused
+        .stage(&target, 2, root.path(), async |_| unreachable!())
+        .await;
+    assert!(matches!(result, Err(FileError::Job(e)) if e.code == ErrorCode::Internal));
+    released();
+    assert!(describe("refuse").await.into_root().await.is_err());
+    released();
+    let missing = root.path().join("missing");
+    let result = describe("file")
+        .await
+        .stage(&expected, 3, &missing, async |_| Ok(false))
+        .await;
+    assert!(matches!(result, Err(FileError::Job(e)) if e.code == ErrorCode::Internal));
+    released();
+    let (_, staged) = describe("file")
+        .await
+        .stage(&expected, 3, root.path(), async |_| Ok(false))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::read(staged.path()).unwrap(), [1, 1, 1]);
+    released();
+    host.close().await.unwrap();
+    stop.cancel();
+    task.await.unwrap().unwrap();
 }
