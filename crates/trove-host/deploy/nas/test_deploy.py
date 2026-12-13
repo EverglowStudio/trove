@@ -762,6 +762,22 @@ class Ownership(unittest.TestCase):
         self.assertEqual(self.volume.lstat().st_uid, self.next[0])
         self.assertEqual(self.policy, "unless-stopped")
 
+        self.assertEqual(self.ns["facts"]["pending_rollback"], "r2")
+        self.ns["session"] = json.loads((self.root / "session-manifest.json").read_bytes())
+        self.assertEqual(self.ns["pending_rollback"]()["owner"], list(self.next))
+        self.failure = None
+        self.status = {}
+        self.started = "another-host"
+        with self.assertRaisesRegex(self.refused, "pending_host_changed"):
+            self.ns["activate"]("r1", rollback=True)
+        self.assertEqual(self.active, "r2")
+        self.started = "before"
+        self.ns["activate"]("r1", rollback=True)
+        self.assert_release("r1", self.host)
+        self.assertTrue(self.ns["facts"]["rolled_back"])
+        self.assertIsNone(self.ns["pending_rollback"]())
+        self.assertIsNone(self.ns["pointer"]("previous"))
+
     def test_rollback_and_same_owner_update(self):
         self.stage()
         self.ns["activate"]("r2")

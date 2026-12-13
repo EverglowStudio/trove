@@ -35,6 +35,7 @@ SCRATCH_DIR_NAME = "remux-scratch"
 SCRATCH_MIN_FREE_BYTES = 64 * 1024**3
 DEFAULT_DRAIN_TIMEOUT = 30
 SHUTDOWN_GRACE = 30
+PENDING_ROLLBACK = "pending-rollback.json"
 SCRIPT = Path(sys.argv[1]).resolve()
 SOURCE = os.fdopen(3, "rb")
 facts = {}
@@ -1211,13 +1212,18 @@ def recorded_owner(values):
     return None, None
 
 
-def prepare_release(release, values):
-    valid_images(release)
+def release_owner(values):
     owner = resolve_nas_ugid(values["NAS_IMAGE"])
     if owner == (None, None):
         owner = recorded_owner(values)
     elif session:
         check(owner == recorded_owner(values), "nas_owner_mismatch")
+    return owner
+
+
+def prepare_release(release, values):
+    valid_images(release)
+    owner = release_owner(values)
     if owner[0] is not None:
         check_nonroot_history_compatible()
     directory = check_plugin_root(values) if session else Path(values["PLUGIN_ROOT"])
@@ -1298,7 +1304,73 @@ def start(release, check_scratch_space=True, restore_ownership=False, prepared=N
     return active_companions
 
 
+def pending_rollback():
+    path = root / PENDING_ROLLBACK
+    check(not path.is_symlink(), "invalid_pending_rollback")
+    if not path.exists():
+        return None
+    info = path.lstat()
+    check(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+          "invalid_pending_rollback")
+    pending = json.loads(path.read_bytes())
+    check(pending["session"] == (session["session"] if session else None)
+          and pending["base"] == pointer("current")
+          and pending["base_env"] == sha256_file(env_path(pending["base"]))
+          and pending["candidate_env"] == sha256_file(env_path(pending["candidate"])),
+          "pending_rollback_changed")
+    return pending
+
+
+def verify_pending_host(pending, selected):
+    host = nas_container(selected)
+    values = read_env(env_path(pending["candidate"]))
+    check(host and host["Id"] == pending["container"] and host["State"]["StartedAt"] == pending["started"]
+          and host["Image"] == pending["image"] == image_id(values["NAS_IMAGE"])
+          and list(release_owner(values)) == pending["owner"], "pending_host_changed")
+    check_release_scratch(values, tuple(pending["owner"]), False)
+
+
+def restore_release(old, previous, failed, original, changing_owner, expected_plugins):
+    if changing_owner:
+        stop_pg(failed)
+    companions = start(old, check_scratch_space=False, restore_ownership=changing_owner, prepared=original,
+                       expected_plugins=expected_plugins)
+    if pointer("previous") != previous:
+        if previous:
+            write(root / "previous", previous + "\n", replace=True)
+        else:
+            (root / "previous").unlink()
+    facts["rolled_back"] = True
+    return companions
+
+
+def resume_rollback(pending, timeout):
+    old, failed = pending["base"], pending["candidate"]
+    facts.update(pending_rollback=failed, rolled_back=False)
+    original = prepare_release(old, read_env(env_path(old)))
+    selected = owned_containers()
+    verify_pending_host(pending, selected)
+    changing_owner = bool(session) and list(original[2]) != pending["owner"]
+    if changing_owner:
+        prepare_ownership_change(original[0], original[2])
+    ensure_drained(failed, selected, allow_stopped=True, timeout=timeout)
+    expected = pending["plugins"]
+    companions = restore_release(old, pending["previous"], failed, original, changing_owner,
+                                 [tuple(key) for key in expected] if expected is not None else None)
+    (root / PENDING_ROLLBACK).unlink()
+    with history_dir(root) as fd:
+        os.fsync(fd)
+    facts.pop("pending_rollback")
+    return companions
+
+
 def activate(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT):
+    pending = pending_rollback()
+    if pending:
+        check(rollback, "rollback_required")
+        companions = resume_rollback(pending, drain_timeout)
+        facts.update(release=pending["base"], companions=companions)
+        return
     old = pointer("current")
     previous = pointer("previous")
     values = read_env(env_path(release))
@@ -1353,17 +1425,17 @@ def activate(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT):
             # A failed health check can leave a candidate serving new work. Never replace it by force.
             candidate = nas_container(owned_containers())
             if candidate and candidate["State"]["Running"]:
-                drain_host(release, candidate, drain_timeout)
-            if changing_owner:
-                stop_pg(release)
-            start(old, check_scratch_space=False, restore_ownership=changing_owner, prepared=original,
-                  expected_plugins=expected_plugins)
-            if pointer("previous") != previous:
-                if previous:
-                    write(root / "previous", previous + "\n", replace=True)
-                else:
-                    (root / "previous").unlink()
-            facts["rolled_back"] = True
+                pending = dict(session=session["session"] if session else None, base=old, previous=previous,
+                               candidate=release, candidate_env=sha256_file(env_path(release)),
+                               base_env=sha256_file(env_path(old)), image=values["NAS_IMAGE"],
+                               owner=list(target_owner), container=candidate["Id"],
+                               started=candidate["State"]["StartedAt"], plugins=expected_plugins)
+                write(root / PENDING_ROLLBACK, json.dumps(pending))
+                with history_dir(root) as fd:
+                    os.fsync(fd)
+                resume_rollback(pending, drain_timeout)
+            else:
+                restore_release(old, previous, release, original, changing_owner, expected_plugins)
         raise
     facts.update(release=release, handshake_elapsed_s=round(time.monotonic() - started, 3),
                  rolled_back=False, companions=active_companions)
@@ -1451,6 +1523,8 @@ def prune(keep, apply):
     entries = sorted((p for p in (root / "releases").glob("*.env") if p.is_file()),
                      key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
     protected = {pointer("current"), pointer("previous")} - {None}
+    if pending := pending_rollback():
+        protected.add(pending["candidate"])
     for item in protected:
         read_env(env_path(item))
     expired = [p for p in entries[keep:] if p.stem not in protected]
@@ -1840,6 +1914,7 @@ def install_plugins(bundle, rows, directory, release, owner):
 
 
 def stage(release, bundle):
+    check(not pending_rollback(), "rollback_required")
     current = pointer("current")
     request = json.loads((bundle / "request.json").read_text())
     check(request.get("kind") == "host" and request.get("nas_image") and not request.get("replace_manifest"),
@@ -2412,6 +2487,10 @@ def drain_stop(timeout=DEFAULT_DRAIN_TIMEOUT):
     current = pointer("current")
     check(current is not None, "missing_session_release")
     selected = owned_containers()
+    if pending := pending_rollback():
+        verify_pending_host(pending, selected)
+        current = pending["candidate"]
+        facts["pending_rollback"] = current
     check(any(c["State"]["Running"] for c in selected), "already_stopped")
     ensure_drained(current, selected, allow_stopped=False, timeout=timeout)
     try:
@@ -2420,7 +2499,8 @@ def drain_stop(timeout=DEFAULT_DRAIN_TIMEOUT):
         session["drained_stop"] = dict(session=session["session"], release=current, containers=stop_signature(stopped))
         save_session()
     except Exception:
-        start(current, check_scratch_space=False)
+        if not pending:
+            start(current, check_scratch_space=False)
         raise
     facts.update(stopped=len(stopped), drained=True)
 
@@ -2442,7 +2522,8 @@ def teardown(abort, args):
         guard_tree(scratch_root)
     binds_to_clean = active_binds()
     root_bind_names = {bind_path(name).name for name in binds_to_clean if bind_path(name).parent == root}
-    allowed = {*root_bind_names, "deploy", "compose.yaml", "session-manifest.json", ".deploy.lock", "current", "previous"}
+    allowed = {*root_bind_names, "deploy", "compose.yaml", "session-manifest.json", ".deploy.lock", "current", "previous",
+               PENDING_ROLLBACK}
     check(all(path.name in allowed for path in root.iterdir()), "unknown_session_files")
     containers, networks = resources()
     assert_ownership(containers, networks)
@@ -2452,6 +2533,8 @@ def teardown(abort, args):
     mounts = read_mounts()
     check(not any(paths_overlap(item, other, mounts) for item in owned_roots() for other in binds), "external_release_bind")
     release = current or next((p.stem for p in active_envs), None)
+    if pending := pending_rollback():
+        release = pending["candidate"]
     if abort:
         host = nas_container(selected)
         if host and host["State"]["Running"]:
@@ -2460,7 +2543,7 @@ def teardown(abort, args):
         # Keep a verified stopped receipt if removing the stack fails and needs a retry.
         drain_stop(args.drain_timeout)
     else:
-        ensure_drained(current, selected, allow_stopped=args.force_when_stopped, timeout=args.drain_timeout,
+        ensure_drained(release, selected, allow_stopped=args.force_when_stopped, timeout=args.drain_timeout,
                        removing=True)
     if selected or any(scoped(n) for n in networks):
         check(release is not None, "missing_session_release")
@@ -2531,7 +2614,7 @@ def locked(action, args):
     session = json.loads(receipt.read_text()) if receipt.exists() else None
     release = args.release
     if action == "rollback":
-        release = pointer("previous")
+        release = pointer("current") if pending_rollback() else pointer("previous")
     if session:
         check(session["root"] == str(root) and (not args.project or args.project == session["project"])
               and (not args.session or args.session == session["session"]), "wrong_project")
@@ -2618,6 +2701,8 @@ def locked(action, args):
                      plugin_rollout=not current or values.get("PLUGIN_ROOT") == str(root / "plugins"))
         if args.plugins_only:
             return
+        if pending := pending_rollback():
+            facts["pending_rollback"] = pending["candidate"]
         facts.update(host_drain=True, pg_image=values.get("PG_IMAGE"),
                      lan_ip=values.get("LAN_IP"), lan_port=values.get("LAN_PORT"), ephemeral=session["ephemeral"],
                      volume_root=str(volume_root),
