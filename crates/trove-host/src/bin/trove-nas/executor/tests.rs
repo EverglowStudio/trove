@@ -3,7 +3,7 @@ use std::net::Shutdown;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use weft_plugin_sdk::{
     ActionRequest, ActionResponse, DiscoveryFrame, ErrorCode, Progress, ProgressPhase,
-    ProgressStageState, ProgressTotalKind, ProgressUnit, ReadFrame, Target,
+    ProgressStageState, ProgressTotalKind, ProgressUnit, ReadFrame,
 };
 
 const ACCOUNT: &str = "ba680d2a-4141-4aec-baac-000000000001";
@@ -33,6 +33,7 @@ fn target(name: &str) -> Target {
         id: name.into(),
         version: "pinned".into(),
         directory: name == "root",
+        metadata: vec![0xff, 0, 42],
         size: (name != "root").then_some(6),
         ..Default::default()
     }
@@ -57,9 +58,19 @@ fn check(call: &Call) {
 struct Fixture {
     events: PathBuf,
     held: Mutex<Option<u64>>,
+    retained: Mutex<Option<Target>>,
 }
 
 impl Fixture {
+    fn consume(&self, target: &Target) -> Result<(), ConnectError> {
+        let mut retained = self.retained.lock().unwrap();
+        if retained.as_ref() != Some(target) {
+            return Err(ConnectError::failed_precondition("wrong retained file"));
+        }
+        *retained = None;
+        Ok(())
+    }
+
     async fn event(&self, id: u8) -> UnixStream {
         let mut peer = UnixStream::connect(&self.events).await.unwrap();
         peer.write_u8(id).await.unwrap();
@@ -79,6 +90,28 @@ impl Plugin for Fixture {
     ) -> Result<DiscoveryStream, ConnectError> {
         check(&call);
         assert_eq!(call.invocation.discovery_listing, !request.describe_only);
+        if request.target == "retained" {
+            assert!(request.describe_only);
+            assert_eq!(request.context, b"opaque");
+            let entry = Target {
+                release_lease_id: call.invocation.lease_id,
+                public_metadata: b"projected".to_vec(),
+                ..target("retained")
+            };
+            *self.retained.lock().unwrap() = Some(entry.clone());
+            self.event(b'T')
+                .await
+                .write_u64(entry.release_lease_id)
+                .await
+                .unwrap();
+            return Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 1,
+                entry: Some(entry).into(),
+                r#final: true,
+                ..Default::default()
+            })])));
+        }
         assert_eq!(request.target, "root");
         assert_eq!(request.page_size, 1);
         let frame = move |sequence, targets, cursor: Vec<u8>| DiscoveryFrame {
@@ -118,7 +151,8 @@ impl Plugin for Fixture {
                 let _gate = self.event(b'H').await;
                 return std::future::pending().await;
             }
-            "file" => {}
+            "retained" => self.consume(&request.target)?,
+            "file" => assert_eq!(request.target.as_option(), Some(&target("file"))),
             _ => panic!("unexpected target"),
         }
         let mut gate = self.event(b'R').await;
@@ -155,6 +189,17 @@ impl Plugin for Fixture {
         }))
     }
 
+    async fn release(&self, call: Call, request: ReleaseRequest) -> Result<(), ConnectError> {
+        check(&call);
+        assert_eq!(request.invocation.as_option(), Some(&call.invocation));
+        assert_eq!(request.context, b"opaque");
+        assert_ne!(request.target.release_lease_id, call.invocation.lease_id);
+        self.consume(&request.target)?;
+        *self.held.lock().unwrap() = Some(call.invocation.lease_id);
+        self.event(b'U').await.read_u8().await.unwrap();
+        Ok(())
+    }
+
     async fn action(&self, call: Call, _: ActionRequest) -> Result<ActionResponse, ConnectError> {
         Ok(ActionResponse {
             invocation: Some(call.invocation).into(),
@@ -180,6 +225,7 @@ async fn provider() {
     let fixture = Fixture {
         events: env::var_os("FIXTURE_EVENTS").unwrap().into(),
         held: Mutex::default(),
+        retained: Mutex::default(),
     };
     let mut lifetime = fixture.event(b'P').await;
     let listener = UnixListener::bind(env::var_os("WEFT_PLUGIN_SOCKET").unwrap()).unwrap();
@@ -255,6 +301,32 @@ impl Rig {
             exe.env = self.environment().into_iter().collect();
         }
         input
+    }
+
+    async fn retained(&self, plugin: &PluginHandle, attempt: &Attempt) -> Target {
+        let (sink, progress) = ProgressSink::channel();
+        let file = plugin
+            .describe(
+                &attempt.with_progress(sink),
+                DiscoverRequest {
+                    target: "retained".into(),
+                    context: b"opaque".to_vec(),
+                    ..Default::default()
+                },
+                WAIT,
+            )
+            .await
+            .unwrap();
+        let inner = self.event(b'T').await.read_u64().await.unwrap();
+        assert_ne!(file.release_lease_id, inner);
+        assert_eq!(
+            file.release_lease_id,
+            progress.latest().invocation.unwrap().lease_id
+        );
+        assert_eq!(file.public_metadata, b"projected");
+        assert_eq!(file.metadata.len(), 3 + 8 + blake3::OUT_LEN);
+        assert_eq!(file.metadata[3..11], inner.to_be_bytes());
+        file
     }
 
     async fn event(&self, expected: u8) -> UnixStream {
@@ -355,10 +427,109 @@ async fn round_trip() {
     let last = listing.message().await.unwrap().unwrap();
     assert_eq!(pages.read_u8().await.unwrap(), b'N');
     assert_eq!(last.candidate_checkpoint, [11]);
+    assert_eq!(last.targets, [target("file")]);
     assert!(listing.message().await.unwrap().is_none());
     assert!(!plugin.close().await.unwrap().forced);
     owner.close().await.unwrap();
     assert_eq!(lifetime.read_u8().await.unwrap(), b'D');
+}
+
+fn release(file: Target) -> ReleaseRequest {
+    ReleaseRequest {
+        target: Some(file).into(),
+        context: b"opaque".to_vec(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn translates_distinct_describe_leases_and_drains_release_on_cancel() {
+    timeout(WAIT, async {
+        let rig = Rig::new();
+        let owner = Host::new();
+        let plugin = owner.register(rig.executor()).await.unwrap();
+        let mut lifetime = rig.event(b'P').await;
+        let attempt = attempt();
+        // Action is refused by the Gateway after Open, advancing only the outer SDK.
+        let action = ActionRequest {
+            action: "extension".into(),
+            ..Default::default()
+        };
+        assert!(matches!(plugin.action(&attempt, action, WAIT).await,
+            Err(Error::Rpc(e)) if e.code == ErrorCode::Unimplemented));
+
+        let file = rig.retained(&plugin, &attempt).await;
+        let mut corrupt = file.clone();
+        corrupt.metadata[0] ^= 1;
+        let mut invalid = read("retained");
+        invalid.target = Some(corrupt).into();
+        let mut rejected = plugin.read(&attempt, invalid, WAIT).unwrap();
+        assert!(matches!(rejected.message().await,
+            Err(Error::Rpc(e)) if e.code == ErrorCode::InvalidArgument));
+
+        let mut request = read("retained");
+        request.target = Some(file).into();
+        let mut stream = plugin.read(&attempt, request, WAIT).unwrap();
+        rig.event(b'R').await.write_all(b"RR").await.unwrap();
+        assert_eq!(stream.message().await.unwrap().unwrap().data, b"cd");
+        assert!(stream.message().await.unwrap().unwrap().complete);
+        assert!(stream.message().await.unwrap().is_none());
+
+        let mut old = rig.retained(&plugin, &attempt).await;
+        let file = rig.retained(&plugin, &attempt).await;
+        // A late Release must reach the provider under its original Describe
+        // lease. It must never be rebound to the most recent matching file.
+        assert!(
+            matches!(plugin.release_when_ready(&attempt, release(old.clone()), WAIT).await,
+            Err(Error::Rpc(e)) if e.code == ErrorCode::FailedPrecondition)
+        );
+        old.release_lease_id = file.release_lease_id;
+        let mut truncated = file.clone();
+        truncated.metadata.truncate(3);
+        let other = Attempt::new("job", 7).unwrap();
+        other
+            .bind_account_ref(Some("ba680d2a-4141-4aec-baac-000000000002"))
+            .unwrap();
+        for (scope, invalid) in [
+            (&attempt, old),
+            (&attempt, truncated),
+            (&other, file.clone()),
+        ] {
+            assert!(
+                matches!(plugin.release_when_ready(scope, release(invalid), WAIT).await,
+                Err(Error::Rpc(e)) if e.code == ErrorCode::InvalidArgument)
+            );
+        }
+
+        let result = plugin.release_when_ready(&attempt, release(file), WAIT);
+        tokio::pin!(result);
+        tokio::select! {
+            result = &mut result => panic!("release returned before cleanup: {result:?}"),
+            mut finish = async {
+                rig.event(b'U').await.write_u8(1).await.unwrap();
+                rig.event(b'F').await
+            } => finish.write_u8(1).await.unwrap(),
+        }
+        result.await.unwrap();
+
+        let file = rig.retained(&plugin, &attempt).await;
+        let result = plugin.release_when_ready(&attempt, release(file), WAIT);
+        tokio::pin!(result);
+        let _held = tokio::select! {
+            result = &mut result => panic!("unexpected early release: {result:?}"),
+            held = rig.event(b'U') => held,
+        };
+        attempt.cancel();
+        tokio::select! {
+            result = &mut result => panic!("cancel returned before cleanup: {result:?}"),
+            mut finish = rig.event(b'F') => finish.write_u8(1).await.unwrap(),
+        }
+        assert!(matches!(result.await, Err(Error::Cancelled)));
+        owner.close().await.unwrap();
+        assert_eq!(lifetime.read_u8().await.unwrap(), b'D');
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

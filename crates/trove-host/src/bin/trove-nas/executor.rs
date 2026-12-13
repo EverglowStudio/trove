@@ -1,5 +1,6 @@
 //! A single owner connection, one verified provider process and no product state.
-use futures::future::BoxFuture;
+use buffa::Message;
+use futures::{FutureExt, future::BoxFuture};
 use std::{
     collections::HashMap,
     env,
@@ -22,7 +23,7 @@ use weft_plugin_host::{
 use weft_plugin_sdk::{
     CacheStats, Call, CancellationToken, ConnectError, DiscoverRequest, DiscoveryStream,
     Invocation, Manifest, PROTOCOL_VERSION, Plugin, PluginStream, ProviderCapacity, ReadRequest,
-    Server, process_slots,
+    ReleaseRequest, Server, Target, process_slots,
 };
 
 #[cfg(test)]
@@ -141,6 +142,7 @@ async fn session(
     let gateway = Gateway {
         disconnected: stop.clone(),
         provider: provider.clone(),
+        lease_key: blake3::hash(trove_core::capability_token()?.as_bytes()),
         calls: Mutex::default(),
     };
     let server = Server::new(gateway).map_err(io::Error::other)?;
@@ -180,9 +182,76 @@ type Drain = BoxFuture<'static, Result<(), ConnectError>>;
 struct Gateway {
     disconnected: CancellationToken,
     provider: PluginHandle,
+    lease_key: blake3::Hash,
     // Exactly one SDK Server owns this map. Its lease IDs are unique across
     // all requests, attempts and both admission lanes for its entire lifetime.
     calls: Mutex<HashMap<u64, Drain>>,
+}
+
+// Only opted-in Describe files carry this fixed trailer. Ingest keeps the
+// opaque Target until Read or Release and projects public_metadata separately.
+// Authenticate the original outer scope and the entire target (including the
+// inner lease) so another attempt, account or Describe cannot reuse the tag.
+fn lease_tag(key: &blake3::Hash, invocation: &Invocation, target: &Target) -> blake3::Hash {
+    let mut describe = invocation.clone();
+    describe.lease_id = target.release_lease_id;
+    let mut tag = blake3::Hasher::new_keyed(key.as_bytes());
+    tag.update(blake3::hash(&describe.encode_to_vec()).as_bytes());
+    tag.update(&target.encode_to_vec());
+    tag.finalize()
+}
+
+fn restore_target(
+    key: &blake3::Hash,
+    invocation: &Invocation,
+    target: Option<&mut Target>,
+) -> Result<(), ConnectError> {
+    let invalid = || ConnectError::invalid_argument("invalid executor Describe lease");
+    let target = target.ok_or_else(invalid)?;
+    if target.release_lease_id == 0 {
+        return Ok(());
+    }
+    let (body, tag) = target
+        .metadata
+        .split_last_chunk::<{ blake3::OUT_LEN }>()
+        .ok_or_else(invalid)?;
+    let tag = *tag;
+    let (original, lease) = body.split_last_chunk::<8>().ok_or_else(invalid)?;
+    let len = original.len();
+    let lease = u64::from_be_bytes(*lease);
+    target.metadata.truncate(len + 8);
+    if target.directory || lease == 0 || lease_tag(key, invocation, target) != tag {
+        return Err(invalid());
+    }
+    target.metadata.truncate(len);
+    target.release_lease_id = lease;
+    Ok(())
+}
+
+fn drain_result(result: Result<(), Error>) -> Result<(), ConnectError> {
+    match result {
+        Err(error) if error.is_protocol() => {
+            Err(ConnectError::data_loss("provider protocol failed"))
+        }
+        Err(error) if error.has_cleanup() || matches!(error, Error::WorkerStopped) => {
+            Err(ConnectError::internal("provider call did not drain"))
+        }
+        // Ordinary business errors were delivered on the call.
+        _ => Ok(()),
+    }
+}
+
+fn inner_attempt(call: &Call) -> Result<Attempt, ConnectError> {
+    let outer = &call.invocation;
+    let attempt = Attempt::new(&outer.request_id, outer.attempt).map_err(call_error)?;
+    attempt
+        .bind_account_ref(call.account_ref())
+        .map_err(call_error)?;
+    // The operation header is private to SDK Open. Give each admitted
+    // sibling its own inner operation, including lease-zero cancellation.
+    attempt
+        .child(&format!("{:064x}", outer.lease_id))
+        .map_err(call_error)
 }
 
 impl Gateway {
@@ -192,35 +261,16 @@ impl Gateway {
         open: impl FnOnce(&Attempt) -> Result<FrameStream<F>, Error>,
         mut rebind: impl FnMut(&mut F, &Invocation) -> bool + Send + 'static,
     ) -> Result<connectrpc::ServiceStream<F>, ConnectError> {
-        let outer = &call.invocation;
-        let attempt = Attempt::new(&outer.request_id, outer.attempt).map_err(call_error)?;
-        attempt
-            .bind_account_ref(call.account_ref())
-            .map_err(call_error)?;
-        // The operation header is private to SDK Open. Give each admitted
-        // sibling its own inner operation, including lease-zero cancellation.
         let (sink, mut progress) = ProgressSink::channel();
-        let attempt = attempt
-            .child(&format!("{:064x}", outer.lease_id))
-            .map_err(call_error)?
-            .with_progress(sink);
+        let attempt = inner_attempt(&call)?.with_progress(sink);
         let stream = Arc::new(tokio::sync::Mutex::new(open(&attempt).map_err(call_error)?));
         let drain = stream.clone();
         self.calls.lock().expect("executor leases").insert(
-            outer.lease_id,
+            call.invocation.lease_id,
             Box::pin(async move {
                 // The SDK drops the producer before calling finish_call, even for
                 // an unpolled stream. Join only this worker and its remote cleanup.
-                match drain.lock().await.cancel_and_wait().await {
-                    Err(error) if error.is_protocol() => {
-                        Err(ConnectError::data_loss("provider protocol failed"))
-                    }
-                    Err(error) if error.has_cleanup() || matches!(error, Error::WorkerStopped) => {
-                        Err(ConnectError::internal("provider call did not drain"))
-                    }
-                    // Ordinary business errors were delivered on the stream.
-                    _ => Ok(()),
-                }
+                drain_result(drain.lock().await.cancel_and_wait().await)
             }),
         );
         let disconnected = self.disconnected.clone();
@@ -305,20 +355,70 @@ impl Plugin for Gateway {
         call: Call,
         request: DiscoverRequest,
     ) -> Result<DiscoveryStream, ConnectError> {
+        let key = self.lease_key;
         self.forward(
             call,
             |attempt| {
                 self.provider
                     .discover_stream(attempt, request, CALL_TIMEOUT)
             },
-            |frame, invocation| {
+            move |frame, invocation| {
+                // The inner Host has already validated the marker against its
+                // own Describe invocation and rejected it on listings/directories.
+                if let Some(entry) = frame.entry.as_option_mut()
+                    && entry.release_lease_id != 0
+                {
+                    entry
+                        .metadata
+                        .extend_from_slice(&entry.release_lease_id.to_be_bytes());
+                    entry.release_lease_id = invocation.lease_id;
+                    let tag = lease_tag(&key, invocation, entry);
+                    entry.metadata.extend_from_slice(tag.as_bytes());
+                }
                 frame.invocation = Some(invocation.clone()).into();
                 true
             },
         )
     }
 
-    async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
+    async fn release(&self, call: Call, mut request: ReleaseRequest) -> Result<(), ConnectError> {
+        restore_target(
+            &self.lease_key,
+            &call.invocation,
+            request.target.as_option_mut(),
+        )?;
+        let attempt = inner_attempt(&call)?;
+        let cancel = attempt.clone();
+        let provider = self.provider.clone();
+        // The SDK can drop this unary future on cancellation. Keep the same
+        // in-flight operation alive for finish_call to cancel and join.
+        let release = async move {
+            provider
+                .release_when_ready(&attempt, request, CALL_TIMEOUT)
+                .await
+        }
+        .shared();
+        let drain = release.clone();
+        self.calls.lock().expect("executor leases").insert(
+            call.invocation.lease_id,
+            Box::pin(async move {
+                cancel.cancel();
+                drain_result(drain.await)
+            }),
+        );
+        release.await.map_err(call_error)
+    }
+
+    async fn read(
+        &self,
+        call: Call,
+        mut request: ReadRequest,
+    ) -> Result<PluginStream, ConnectError> {
+        restore_target(
+            &self.lease_key,
+            &call.invocation,
+            request.target.as_option_mut(),
+        )?;
         let mut sequence = 0;
         self.forward(
             call,
