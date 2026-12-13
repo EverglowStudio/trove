@@ -317,6 +317,7 @@ struct MockState {
     supports_whoami: bool,
     whoami_by_cookie: BTreeMap<String, p::AccountIdentity>,
     whoami_error: Option<(connectrpc::ErrorCode, String)>,
+    describe_denial: Option<String>,
     page_error: Option<String>,
     pages: BTreeMap<(String, String), (Vec<p::InventoryObservation>, bool)>,
     reviews: BTreeMap<(String, String, String), Option<p::CancellationTerms>>,
@@ -352,6 +353,7 @@ impl MockState {
             supports_whoami,
             whoami_by_cookie: BTreeMap::new(),
             whoami_error: None,
+            describe_denial: None,
             page_error: None,
             pages: BTreeMap::new(),
             reviews: BTreeMap::new(),
@@ -738,6 +740,9 @@ impl Plugin for MockProvider {
         }
         // Pure root describe_only probe: do NOT consume queued incremental steps!
         if request.describe_only {
+            if let Some(message) = self.state.lock().await.describe_denial.clone() {
+                return Err(ConnectError::permission_denied(message));
+            }
             return Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
                 invocation: Some(call.invocation).into(),
                 entry: Some(Target {
@@ -1586,6 +1591,80 @@ async fn credential_pause_repeated_denial_allows_explicit_clear_and_replacement_
         assert_eq!(host.management.job(old).await.unwrap().attempt, Some(2));
         host.close().await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn resolve_account_rpc_logs_only_registered_diagnostics_once() {
+    let mut host = VirtualHost::open(VirtualClock::new(base_time_ms())).await;
+    let state = Arc::new(Mutex::new(MockState::new(PROVIDER, ARTIFACT, true)));
+    host.attach_provider(state.clone(), None).await;
+    let socket = host.root.path().join("management.sock");
+    let stop = CancellationToken::new();
+    let server = tokio::spawn(crate::rpc::serve_local(
+        host.management.clone(),
+        UnixListener::bind(&socket).unwrap(),
+        stop.clone(),
+    ));
+    let client = crate::rpc::connect(&socket).await.unwrap();
+    let mut expected = Vec::new();
+    for (detail, label) in [
+        ("fixture access denied", DENIED_DIAGNOSTIC),
+        (
+            "fixture access denied extra",
+            "plugin.rpc/permission_denied",
+        ),
+    ] {
+        let account = host.create_account(PROVIDER, &id(), "Fixture").await;
+        host.save_credential(account, 0, "sid=private-query-marker")
+            .await;
+        state.lock().await.describe_denial = Some(detail.into());
+        let request = AccountResolve {
+            command_id: id(),
+            account_id: account.to_string(),
+            provider_id: PROVIDER.into(),
+            expected_artifact: ARTIFACT.into(),
+            target: "creator/private-query-target".into(),
+            route: Some(direct_route()).into(),
+            ..Default::default()
+        };
+        let error = client.resolve_account(request.clone()).await.unwrap_err();
+        assert_eq!(error.code, connectrpc::ErrorCode::PermissionDenied);
+        let replay = client.resolve_account(request).await.unwrap_err();
+        assert_eq!(replay.code, error.code);
+        assert_eq!(replay.message, error.message);
+        expected.push((error.message.unwrap(), label, account));
+    }
+    drop(client);
+    stop.cancel();
+    server.await.unwrap().unwrap();
+    let logging = host._logging.clone();
+    let (root, _) = host.close().await;
+    logging.close().await.unwrap();
+
+    let raw = std::fs::read_to_string(
+        root.path()
+            .join("logs")
+            .join(weft_host_logging::ACTIVE_FILE),
+    )
+    .unwrap();
+    assert!(!raw.contains("fixture access denied"));
+    assert!(!raw.contains("private-query-marker"));
+    assert!(!raw.contains("private-query-target"));
+    let mut failures = raw
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].take())
+        .filter(|fields| fields["error_id"].is_string());
+    for (message, label, account) in expected {
+        assert!(!raw.contains(&account.to_string()));
+        let fields = failures.next().unwrap();
+        assert_eq!(fields["operation"], "external_operation");
+        assert_eq!(fields["provider_id"], PROVIDER);
+        assert_eq!(fields["error"], label);
+        assert_eq!(fields["diagnostic_label"], label);
+        let id = fields["error_id"].as_str().unwrap();
+        assert_eq!(message, format!("operation failed; error_id={id}"));
+    }
+    assert!(failures.next().is_none());
 }
 
 #[tokio::test(start_paused = true)]

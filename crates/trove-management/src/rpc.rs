@@ -70,25 +70,29 @@ impl Rpc {
             .cloned()
             .ok_or_else(|| ConnectError::permission_denied("library authority required"))
     }
-    async fn finish<T>(
-        &self,
-        operation: &'static str,
-        future: impl Future<Output = Result<T>>,
-    ) -> ServiceResult<T> {
+    async fn in_operation_scope<F: Future>(&self, future: F) -> F::Output {
         crate::runtime::operations::OPERATION_SCOPE
             .scope(
                 crate::runtime::operations::OperationScope::new(Some(
                     self.management.diagnostics.clone(),
                 )),
-                async move {
-                    future
-                        .await
-                        .map(Response::new)
-                        .map_err(|e| Failure::record(e, operation).connect_error())
-                },
+                future,
             )
             .with_subscriber(self.management.dispatch())
             .await
+    }
+    async fn finish<T>(
+        &self,
+        operation: &'static str,
+        future: impl Future<Output = Result<T>>,
+    ) -> ServiceResult<T> {
+        self.in_operation_scope(async move {
+            future
+                .await
+                .map(Response::new)
+                .map_err(|e| Failure::record(e, operation).connect_error())
+        })
+        .await
     }
 }
 macro_rules! unary {
@@ -191,9 +195,7 @@ macro_rules! external_unary {
             (self.authorize)(&context)?;
             let input = ($convert)(request.to_owned_message())
                 .map_err(|error| Failure::record(error, "external_input").connect_error())?;
-            self.management
-                .$method(input)
-                .with_subscriber(self.management.dispatch())
+            self.in_operation_scope(self.management.$method(input))
                 .await
                 .map(|result| Response::new(<$response>::from(result)))
                 .map_err($error)
@@ -278,14 +280,8 @@ impl ManagementService for Rpc {
                 .map_err(|error| {
                     Failure::record(error, "account_inventory_input").connect_error()
                 })?;
-        let reply = crate::runtime::operations::OPERATION_SCOPE
-            .scope(
-                crate::runtime::operations::OperationScope::new(Some(
-                    self.management.diagnostics.clone(),
-                )),
-                self.management.account_inventory(request),
-            )
-            .with_subscriber(self.management.dispatch())
+        let reply = self
+            .in_operation_scope(self.management.account_inventory(request))
             .await
             .map_err(|failure| failure.connect_error())?;
         let private_json = crate::account_inventory::encode(&reply)
