@@ -379,6 +379,7 @@ where
             .list_subscriptions(ListSubscriptionsRequest {
                 workspace_id: workspace.clone(),
                 after,
+                include_summary: true,
                 limit: 32,
                 ..Default::default()
             })
@@ -399,19 +400,7 @@ where
                 .runtime
                 .into_option()
                 .ok_or(Failure::Local("订阅响应缺少 runtime"))?;
-            let item_id = key.item_id.clone();
-            let last = client
-                .list_subscription_runs(SubscriptionHistoryRequest {
-                    key: Some(key).into(),
-                    limit: 1,
-                    newest_first: true,
-                    ..Default::default()
-                })
-                .await?
-                .into_owned()
-                .runs
-                .into_iter()
-                .next();
+            let last = entry.last_run.into_option();
             let completed = runtime.backfills.iter().filter(|w| w.completed).count();
             let archived = runtime.backfills.iter().filter(|w| w.archived).count();
             let pending = runtime
@@ -420,11 +409,15 @@ where
                 .filter(|w| !w.completed && !w.archived)
                 .count();
             entries.push(serde_json::json!({
-                "item_id": item_id, "revision": entry.revision, "provider_id": draft.source_provider, "account_ref": draft.config.account_ref, "enabled": draft.config.enabled,
+                "item_id": key.item_id, "revision": entry.revision, "provider_id": draft.source_provider, "account_ref": draft.config.account_ref, "enabled": draft.config.enabled,
                 "paused_reason": runtime.paused_reason, "next_check_at_ms": runtime.next_check_at_ms,
                 "last_state": last.as_ref().map(|r| &r.state), "last_error": last.as_ref().and_then(|r| r.error),
                 "last_diagnostic_label": last.as_ref().and_then(|r| r.diagnostic_label.as_deref()),
                 "last_run_at_ms": last.as_ref().map(|r| r.started_at_ms),
+                "last_published": last.as_ref().map(|r| r.published),
+                "last_failed": last.as_ref().map(|r| r.failed),
+                "last_projection_quarantined": last.as_ref().map(|r| r.projection_quarantined),
+                "settled_quarantine_count": entry.settled_quarantine_count,
                 "backfill_pending": pending, "backfill_completed": completed, "backfill_archived": archived,
                 "retry_count": runtime.retry_keys.len(), "skip_count": runtime.skip_keys.len(),
             }));

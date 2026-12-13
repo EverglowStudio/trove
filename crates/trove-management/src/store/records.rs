@@ -8,6 +8,7 @@ use super::{
     *,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::catalog::{
     SubscriptionFilters, SubscriptionInitialWindow, canonical_rfc3339_utc,
     identity::{self, LocalMemberIdentity, LocalPromotionEvidence},
@@ -987,6 +988,26 @@ fn row_id(kind: &str, workspace: &str, provider: &str, remote_key: &str) -> Stri
     format!("ext:{kind}:{}", blake3::hash(&encoded).to_hex())
 }
 
+pub(crate) fn json_field(db: &impl ConnectionTrait, bytes: Expr, name: &'static str) -> Expr {
+    use sea_orm::sea_query::{Alias, Func};
+    if db.get_database_backend() == DbBackend::Sqlite {
+        Expr::from(
+            Func::cust(Alias::new("json_extract"))
+                .arg(bytes.cast_as(Alias::new("text")))
+                .arg(Expr::val(format!("$.{name}"))),
+        )
+    } else {
+        let text = Func::cust(Alias::new("convert_from"))
+            .arg(bytes)
+            .arg(Expr::val("UTF8"));
+        Expr::from(
+            Func::cust(Alias::new("json_extract_path_text"))
+                .arg(Expr::from(text).cast_as(Alias::new("json")))
+                .arg(Expr::val(name)),
+        )
+    }
+}
+
 fn encode_ext<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec(value).map_err(|_| Error::Schema)?;
     if bytes.len() > MAX_EXT_RECORD_BYTES {
@@ -1069,6 +1090,12 @@ async fn delete_ext_in(
     let id = row_id(kind, workspace, provider, remote_key);
     rows::Entity::delete_by_id(id).exec(tx).await?;
     Ok(())
+}
+
+pub(super) fn settled_quarantine_count(payload: &[u8]) -> Result<u64> {
+    let ext: SubscriptionRuntimeExt = decode_ext(payload)?;
+    ext.validate()?;
+    Ok(ext.quarantined_targets.len() as u64)
 }
 
 pub(crate) async fn read_subscription_ext_in(
@@ -1987,6 +2014,48 @@ pub(crate) async fn upsert_work_promotion_plan_in(
         plan,
     )
     .await
+}
+
+// The remote key hashes (command, target). Use the identity index's
+// kind/workspace/provider prefix once per page and group the matching commands in SQL.
+pub(super) async fn projection_quarantine_counts_in<'a>(
+    db: &impl ConnectionTrait,
+    workspace: &str,
+    commands: impl Iterator<Item = &'a (String, String)>,
+) -> Result<BTreeMap<(String, String), u64>> {
+    use sea_orm::sea_query::{Asterisk, Func, Query};
+    let (providers, ids): (BTreeSet<_>, Vec<_>) = commands.cloned().unzip();
+    let mut counts = BTreeMap::new();
+    if ids.is_empty() {
+        return Ok(counts);
+    }
+    let scoped = Query::select()
+        .column(rows::Column::Provider)
+        .expr_as(
+            json_field(db, Expr::col(rows::Column::Payload), "command_id"),
+            "command_id",
+        )
+        .from(rows::Entity)
+        .and_where(rows::Column::Kind.eq(KIND_SUBSCRIPTION_PROJECTION_QUARANTINE))
+        .and_where(rows::Column::Workspace.eq(workspace))
+        .and_where(rows::Column::Provider.is_in(providers))
+        .to_owned();
+    let query = Query::select()
+        .columns(["provider", "command_id"])
+        .expr_as(Func::count(Expr::col(Asterisk)), "total")
+        .from_subquery(scoped, "q")
+        .and_where(Expr::col("command_id").is_in(ids))
+        .group_by_columns(["provider", "command_id"])
+        .to_owned();
+    for row in db.query_all(&query).await? {
+        let key = (row.try_get("", "provider")?, row.try_get("", "command_id")?);
+        let total = row
+            .try_get::<i64>("", "total")?
+            .try_into()
+            .map_err(|_| Error::Schema)?;
+        counts.insert(key, total);
+    }
+    Ok(counts)
 }
 
 pub(crate) async fn list_projection_quarantines_for_command_in(

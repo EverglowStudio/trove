@@ -635,6 +635,11 @@ impl Management {
                 .map_err(catalog_error)?;
             entries.push(self.subscription_entry(&r.workspace_id, item).await?);
         }
+        if r.include_summary && !entries.is_empty() {
+            self.store
+                .populate_subscription_summaries(&r.workspace_id, &mut entries)
+                .await?;
+        }
         Ok(SubscriptionEntries {
             entries,
             next: if page.has_more {

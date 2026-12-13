@@ -306,6 +306,21 @@ async fn publish(
     (key, receipt.object.item_id)
 }
 
+async fn subscription_summary(h: &Harness, sub: &SubscriptionKey) -> Value {
+    let output = h
+        .cli(&["subscription", "summary", "--workspace", SPACE], &[])
+        .await;
+    assert!(output.status.success());
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+    summary["subscriptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["item_id"] == sub.item_id)
+        .unwrap()
+        .clone()
+}
+
 async fn run_state(h: &Harness, sub: &SubscriptionKey) -> (String, i32) {
     let history = h
         .management
@@ -441,6 +456,15 @@ async fn frozen_bytes_stop_until_restart_and_live_file_errors_retry() {
     until(async || (run_state(&h, &bad).await == ("completed".into(), 0)).then_some(())).await;
     repeated_live_checks(&h, &live_job).await;
     assert_eq!(reads(&h, &bad_job), 1);
+    // Both commands share one provider and one summary page.
+    assert_eq!(
+        subscription_summary(&h, &bad).await["last_projection_quarantined"],
+        1
+    );
+    assert_eq!(
+        subscription_summary(&h, &live).await["last_projection_quarantined"],
+        0
+    );
     assert_ne!(run_state(&h, &live).await, blocked);
     h.platform
         .connection()
@@ -1029,6 +1053,15 @@ async fn terminal_projection_failure_quarantines_broken_target_settles_healthy_s
 
     let h = Harness::open().await;
     let sub = subscribe(&h, "quarantine-batch").await;
+    let initial = subscription_summary(&h, &sub).await;
+    for field in [
+        "last_published",
+        "last_failed",
+        "last_projection_quarantined",
+    ] {
+        assert_eq!(initial.get(field), Some(&Value::Null), "{field}");
+    }
+    assert_eq!(initial["settled_quarantine_count"], 0);
     start(&h);
 
     let good1_meta = br#"{
@@ -1089,6 +1122,21 @@ async fn terminal_projection_failure_quarantines_broken_target_settles_healthy_s
     let r_good1 = publish_file(&h, &claim1, &targets1[0]).await;
     let _r_bad1 = publish_file(&h, &claim1, &targets1[1]).await;
     let r_good2 = publish_file(&h, &claim1, &targets1[2]).await;
+    // Acknowledged projections can include a durable quarantine before settlement.
+    h.management.wake_subscription_scheduler();
+    until(async || {
+        jobs.pending_projections(&key1, "", 1)
+            .await
+            .unwrap()
+            .is_empty()
+            .then_some(())
+    })
+    .await;
+    let active = subscription_summary(&h, &sub).await;
+    assert_eq!(active["last_state"], "running");
+    assert_eq!(active["last_failed"], 0);
+    assert_eq!(active["last_projection_quarantined"], 1);
+    assert_eq!(active["settled_quarantine_count"], 0);
     jobs.complete(&claim1).await.unwrap();
     h.management.wake_subscription_scheduler();
 
@@ -1110,6 +1158,13 @@ async fn terminal_projection_failure_quarantines_broken_target_settles_healthy_s
     assert_eq!(run1.state, "completed");
     assert_eq!(run1.failed, 1);
     assert_eq!(run1.committed_checkpoint, b"after-quarantine-batch");
+    let first = subscription_summary(&h, &sub).await;
+    assert_eq!(first["last_state"], "completed");
+    assert_eq!(first["last_published"], 3);
+    assert_eq!(first["last_failed"], 1);
+    assert_eq!(first["last_projection_quarantined"], 1);
+    assert_eq!(first["settled_quarantine_count"], 1);
+    assert_eq!(first["retry_count"], 0);
     assert!(
         jobs.pending_projections(&key1, "", 8)
             .await
@@ -1261,6 +1316,11 @@ async fn terminal_projection_failure_quarantines_broken_target_settles_healthy_s
     assert_eq!(run2.state, "completed");
     assert_eq!(run2.failed, 0);
     assert_eq!(run2.committed_checkpoint, b"after-run-2");
+    let second = subscription_summary(&h, &sub).await;
+    assert_eq!(second["last_published"], 1);
+    assert_eq!(second["last_failed"], 0);
+    assert_eq!(second["last_projection_quarantined"], 0);
+    assert_eq!(second["settled_quarantine_count"], 1);
 
     // Run 3: If the provider fixes `bad-1` with a NEW version "2" and valid metadata,
     // it passes through exclusion, projects cleanly, and clears `bad-1` from `quarantined_targets`!
@@ -1346,6 +1406,10 @@ async fn terminal_projection_failure_quarantines_broken_target_settles_healthy_s
     .await;
     assert_eq!(run3.state, "failed");
     assert_eq!(run3.failed, 1);
+    let third = subscription_summary(&h, &sub).await;
+    assert_eq!(third["last_failed"], 1);
+    assert_eq!(third["last_projection_quarantined"], 0);
+    assert_eq!(third["settled_quarantine_count"], 0);
     let ext3 = h
         .management
         .store

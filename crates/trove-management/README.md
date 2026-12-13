@@ -654,15 +654,31 @@ still in progress both show a credential pause with no next check in the digest.
 This wait does not populate `retryDecision` or `retryWaitMs`. The poller emits
 no per-check retry event.
 
-The scheduler acknowledges each durable File publication and projects any
-provider-supplied public metadata before committing the run and checkpoint. An
-invalid envelope retains the active command for retry. A file-only publication
-keeps its original File item. A backfill completes its own window. A preview
-performs discovery and records counts while preserving the head and file store.
-Only a projected file with the exact retry key can clear that key. After the
-summary commits, the scheduler compacts the job outside the completion observer.
-Compacted commands retain their original receipt and release a quota slot.
-The host reads the two local tables for run history and subscription digests.
+The scheduler projects public metadata for durable File publications. A
+transient projection failure can keep the command active for another attempt.
+A terminal defect such as an invalid metadata envelope is recorded in
+`subscription-projection-quarantine` and acknowledged so healthy siblings and
+the checkpoint can settle. A file-only publication keeps its original File
+item. An exact retry key can clear on projection, exclusion or terminal
+quarantine. Ordinary runs retain bounded target/version exclusions across
+runs, so a matching version can be skipped while a new version can proceed.
+Backfills settle their own windows. Previews preserve the head and file store.
+After settlement, compaction retains the receipt and releases a quota slot.
+
+`subscription summary` reports the active command when present, otherwise
+the newest command. Before the first run all three command counts are `null`.
+
+- `last_published` and `last_failed` are the stored run counters. Published
+  files can still fail Catalog projection. Failed includes quarantined targets
+  at settlement and can also reflect other target or command failures. Both
+  counters can still be zero while a command is running.
+- `last_projection_quarantined` counts durable Catalog quarantine records
+  for that command alone, including records written before settlement. A
+  completed command, empty retry queue or zero pending projections can coexist
+  with quarantined files.
+- `settled_quarantine_count` counts target exclusions still retained by this
+  subscription across settled ordinary runs. This bounded set can change or
+  evict entries. A same-version exclusion adds no quarantine to the new command.
 
 The dispatcher owns each accepted submission through its SQL commit and retries
 when execution capacity becomes available. An admitted Start records its account

@@ -91,8 +91,24 @@ message RecentlyDeletedEntries {
   optional int64 next_expiry_ms = 4;
   int64 observed_at_ms = 5;
 }
-message ListSubscriptionsRequest { string workspace_id = 1; string after = 2; uint32 limit = 3; }
-message SubscriptionEntry { SubscriptionKey key = 1; bytes draft_json = 2; SubscriptionRuntimeState runtime = 3; uint64 revision = 4; }
+message ListSubscriptionsRequest {
+  string workspace_id = 1; string after = 2; uint32 limit = 3;
+  bool include_summary = 4;
+}
+message SubscriptionEntry {
+  SubscriptionKey key = 1; bytes draft_json = 2; SubscriptionRuntimeState runtime = 3; uint64 revision = 4;
+  // ListSubscriptions with include_summary only. No last_run before the first command.
+  SubscriptionLastRun last_run = 5;
+  // Bounded, settled target exclusions retained across ordinary runs.
+  optional uint64 settled_quarantine_count = 6;
+}
+message SubscriptionLastRun {
+  string command_id = 1; int64 started_at_ms = 2; string state = 3;
+  optional TaskErrorCode error = 4; optional string diagnostic_label = 5;
+  uint64 published = 6; uint64 failed = 7;
+  // Durable Catalog projection quarantines for this command, including while active.
+  uint64 projection_quarantined = 8;
+}
 message SubscriptionEntries { repeated SubscriptionEntry entries = 1; string next = 2; }
 message SubscriptionCapabilitiesRequest {
   string workspace_id = 1;

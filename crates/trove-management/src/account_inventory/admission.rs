@@ -9,9 +9,9 @@ use crate::{
     store::{Binding, entities::record, finish, records},
 };
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect,
-    sea_query::{Alias, Expr, ExprTrait, Func},
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect,
+    sea_query::{Alias, Expr, ExprTrait},
 };
 use std::{collections::BTreeMap, sync::Mutex};
 use trove_core::library::catalog::{SubscriptionDraft, SubscriptionItem};
@@ -91,25 +91,6 @@ impl Snapshot {
     }
 }
 
-fn json_field(db: &impl ConnectionTrait, bytes: Expr, name: &'static str) -> Expr {
-    if db.get_database_backend() == DbBackend::Sqlite {
-        Expr::from(
-            Func::cust(Alias::new("json_extract"))
-                .arg(bytes.cast_as(Alias::new("text")))
-                .arg(Expr::val(format!("$.{name}"))),
-        )
-    } else {
-        let text = Func::cust(Alias::new("convert_from"))
-            .arg(bytes)
-            .arg(Expr::val("UTF8"));
-        Expr::from(
-            Func::cust(Alias::new("json_extract_path_text"))
-                .arg(Expr::from(text).cast_as(Alias::new("json")))
-                .arg(Expr::val(name)),
-        )
-    }
-}
-
 // Only Apply and verified membership updates advance the scope. A partial
 // Apply can leave old rows present. Check the latest Apply for this scope,
 // even if other accounts have since accumulated many more receipts.
@@ -119,7 +100,7 @@ pub(super) async fn complete_inventory(
     collection: &str,
     provider: &str,
 ) -> Result<bool> {
-    let field = |name| json_field(tx, Expr::col(batch::Column::Receipt), name);
+    let field = |name| records::json_field(tx, Expr::col(batch::Column::Receipt), name);
     let latest = batch::Entity::find()
         .filter(batch::Column::ProviderId.eq(provider))
         .filter(batch::Column::Applied.eq(true))
@@ -168,7 +149,7 @@ impl ManagementStore {
         // Independent settlement pulls record the exact command atomically at
         // admission. A reservation for the same author cannot authorize a manual
         // or periodic occurrence. Narrow the lookup before decoding its proof.
-        let field = |name| json_field(tx, Expr::col(record::Column::Payload), name);
+        let field = |name| records::json_field(tx, Expr::col(record::Column::Payload), name);
         let Some(row) = record::Entity::find()
             .filter(record::Column::Kind.eq(records::KIND_INVENTORY_AUTO_CANCEL))
             .filter(record::Column::Workspace.eq(""))

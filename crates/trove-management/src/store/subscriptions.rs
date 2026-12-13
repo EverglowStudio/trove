@@ -253,6 +253,23 @@ pub(crate) async fn state_in(
         .ok_or(Error::NotFound)
 }
 
+// Both digest and summary pages prefer the active command. The history page
+// index supplies the newest command for an idle subscription.
+fn latest_run_join() -> Expr {
+    use sea_orm::sea_query::{Func, Order, Query};
+    let last = Query::select()
+        .column(("h", "command_id"))
+        .from_as(runs::Entity, "h")
+        .and_where(Expr::col(("h", "subscription_item_id")).equals(("s", "subscription_item_id")))
+        .order_by(("h", "command_id"), Order::Desc)
+        .limit(1)
+        .to_owned();
+    Expr::col(("r", "command_id")).eq(Func::coalesce([
+        Expr::col(("s", "active_command_id")),
+        Expr::SubQuery(None, Box::new(last.into())),
+    ]))
+}
+
 impl ManagementStore {
     pub(crate) fn library(&self, workspace: &str) -> Result<trove_core::library::Library> {
         text(workspace, 256)?;
@@ -775,6 +792,85 @@ impl ManagementStore {
         Ok(())
     }
 
+    pub(crate) async fn populate_subscription_summaries(
+        &self,
+        workspace: &str,
+        entries: &mut [SubscriptionEntry],
+    ) -> Result<()> {
+        use sea_orm::sea_query::{Cond, JoinType, Query};
+        let mut page = BTreeMap::new();
+        for entry in entries {
+            entry.settled_quarantine_count = Some(0);
+            let id = entry.key.as_option().ok_or(Error::Schema)?.item_id.clone();
+            page.insert(id, entry);
+        }
+        let query = Query::select()
+            .column(("s", "subscription_item_id"))
+            .column(("s", "provider_id"))
+            .column(("e", "payload"))
+            .columns(
+                [
+                    "command_id",
+                    "started_at_ms",
+                    "state",
+                    "error",
+                    "diagnostic_label",
+                    "published",
+                    "failed",
+                ]
+                .map(|name| ("r", name)),
+            )
+            .from_as(states::Entity, "s")
+            .join_as(JoinType::InnerJoin, runs::Entity, "r", latest_run_join())
+            .join_as(
+                JoinType::LeftJoin,
+                rows::Entity,
+                "e",
+                Cond::all()
+                    .add(Expr::col(("e", "kind")).eq(records::KIND_SUBSCRIPTION_RUNTIME_EXT))
+                    .add(Expr::col(("e", "workspace")).equals(("s", "workspace_id")))
+                    .add(Expr::col(("e", "provider")).equals(("s", "provider_id")))
+                    .add(Expr::col(("e", "remote_key")).equals(("s", "subscription_item_id"))),
+            )
+            .and_where(Expr::col(("s", "workspace_id")).eq(workspace))
+            .and_where(Expr::col(("s", "subscription_item_id")).is_in(page.keys().cloned()))
+            .to_owned();
+        let mut runs = BTreeMap::new();
+        for row in self.connection.query_all(&query).await? {
+            let id: String = row.try_get("", "subscription_item_id")?;
+            let provider: String = row.try_get("", "provider_id")?;
+            let entry = page.remove(&id).ok_or(Error::Schema)?;
+            if let Some(payload) = row.try_get::<Option<Vec<u8>>>("", "payload")? {
+                entry.settled_quarantine_count = Some(records::settled_quarantine_count(&payload)?);
+            }
+            let last = SubscriptionLastRun {
+                command_id: row.try_get("", "command_id")?,
+                started_at_ms: row.try_get("", "started_at_ms")?,
+                state: row.try_get("", "state")?,
+                error: row.try_get::<Option<i32>>("", "error")?.map(Into::into),
+                diagnostic_label: row.try_get("", "diagnostic_label")?,
+                published: row
+                    .try_get::<i64>("", "published")?
+                    .try_into()
+                    .map_err(|_| Error::Schema)?,
+                failed: row
+                    .try_get::<i64>("", "failed")?
+                    .try_into()
+                    .map_err(|_| Error::Schema)?,
+                ..Default::default()
+            };
+            runs.insert((provider, last.command_id.clone()), (entry, last));
+        }
+        let counts =
+            records::projection_quarantine_counts_in(&self.connection, workspace, runs.keys())
+                .await?;
+        for (key, (entry, mut last)) in runs {
+            last.projection_quarantined = counts.get(&key).copied().unwrap_or(0);
+            entry.last_run = Some(last).into();
+        }
+        Ok(())
+    }
+
     /// Bound the scheduler candidates before consulting the indexed latest history
     /// row. Avoid loading retry queues, checkpoints, or unrelated catalog items.
     pub(crate) async fn active_subscriptions(
@@ -782,7 +878,7 @@ impl ManagementStore {
         workspace: Option<&str>,
         limit: u32,
     ) -> Result<(Vec<SubscriptionRunDigest>, bool)> {
-        use sea_orm::sea_query::{Cond, Func, JoinType, Order, Query};
+        use sea_orm::sea_query::{Cond, JoinType, Order, Query};
         let mut candidates = Query::select();
         candidates
             .columns([
@@ -810,15 +906,6 @@ impl ManagementStore {
         if let Some(workspace) = workspace {
             candidates.and_where(states::Column::WorkspaceId.eq(workspace));
         }
-        let last = Query::select()
-            .column(("h", "command_id"))
-            .from_as(runs::Entity, "h")
-            .and_where(
-                Expr::col(("h", "subscription_item_id")).equals(("s", "subscription_item_id")),
-            )
-            .order_by(("h", "command_id"), Order::Desc)
-            .limit(1)
-            .to_owned();
         let query = Query::select()
             .column(("s", sea_orm::sea_query::Asterisk))
             .columns(
@@ -833,15 +920,7 @@ impl ManagementStore {
                 .map(|name| ("r", name)),
             )
             .from_subquery(candidates, "s")
-            .join_as(
-                JoinType::LeftJoin,
-                runs::Entity,
-                "r",
-                Expr::col(("r", "command_id")).eq(Func::coalesce([
-                    Expr::col(("s", "active_command_id")),
-                    Expr::SubQuery(None, Box::new(last.into())),
-                ])),
-            )
+            .join_as(JoinType::LeftJoin, runs::Entity, "r", latest_run_join())
             .order_by_expr(Expr::col(("s", "paused_reason")).is_not_null(), Order::Asc)
             .order_by_expr(
                 Expr::col(("s", "active_command_id")).is_not_null(),
