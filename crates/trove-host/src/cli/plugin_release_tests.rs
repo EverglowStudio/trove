@@ -262,9 +262,9 @@ fn executor_rejects_symlinks_even_when_the_target_is_a_valid_release() {
     let (root, version, binary) = sealed_executor();
     let dir = binary.parent().unwrap();
     let manifest = root.path().join("plugins.json");
-    let moved = root.path().join("moved");
     for path in [dir.parent().unwrap(), dir, binary.as_path()] {
         let parent = path.parent().unwrap();
+        let moved = parent.join("moved");
         let mode = fs::metadata(parent).unwrap().mode() & 0o7777;
         chmod(parent, 0o700);
         fs::rename(path, &moved).unwrap();

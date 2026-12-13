@@ -64,6 +64,7 @@ class PluginStaging(unittest.TestCase):
             directory = self.versions / release
             verify = self.ns["verify_plugins_tree"]
             asset, = directory.glob(field + "-*")
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o500)
             mode = asset.stat().st_mode & 0o777
             asset.chmod(0o600)
             with self.assertRaisesRegex(self.refused, "invalid_plugin_asset"):
@@ -72,19 +73,25 @@ class PluginStaging(unittest.TestCase):
             asset.chmod(mode)
             with self.assertRaisesRegex(self.refused, "plugin_sha256_mismatch"):
                 verify(directory, release)
+            directory.chmod(0o700)
             asset.unlink()
             other = self.root / field
             other.write_bytes(field.encode())
             other.chmod(mode)
             asset.symlink_to(other)
+            directory.chmod(0o500)
             with self.assertRaisesRegex(self.refused, "invalid_plugin_asset"):
                 verify(directory, release)
+            directory.chmod(0o700)
             asset.unlink()
             os.link(other, asset)
+            directory.chmod(0o500)
             with self.assertRaisesRegex(self.refused, "invalid_plugin_asset"):
                 verify(directory, release)
             other.unlink()
+            directory.chmod(0o700)
             (directory / "unrelated").touch()
+            directory.chmod(0o500)
             with self.assertRaisesRegex(self.refused, "unexpected_plugin_assets"):
                 verify(directory, release)
 

@@ -323,6 +323,10 @@ def rmtree_same_dev(path, expected_identity=None):
                             os.close(sfd)
 
             def _clear_dir(dfd):
+                # Only unseal a directory once identity and the full device
+                # boundary have been checked and removal has been authorized.
+                if stat.S_IMODE(os.fstat(dfd).st_mode) == 0o500:
+                    os.fchmod(dfd, 0o700)
                 for name in os.listdir(dfd):
                     st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
                     check(st.st_dev == expected_dev, "nested_mount")
@@ -1002,7 +1006,7 @@ def verify_plugins_tree(plugin_root, release=None, *, target=None):
     managed = release is not None
     if managed:
         check(plugin_root.resolve() == plugin_root and plugin_root.is_dir()
-              and stat.S_IMODE(plugin_root.lstat().st_mode) == 0o700
+              and stat.S_IMODE(plugin_root.lstat().st_mode) == (0o500 if release else 0o700)
               and plugin_root.lstat().st_uid == (root / "plugins").lstat().st_uid, "invalid_plugin_tree")
         verify_plugin_file(manifest_path, 0o400)
     elif not manifest_path.exists():
@@ -1677,6 +1681,8 @@ def install_plugins(bundle, rows, directory, release, owner):
     if owner[0] is not None:
         chown_private_tree(directory, *owner)
     with history_dir(directory) as fd:
+        if release:
+            os.fchmod(fd, 0o500)
         os.fsync(fd)
     return verify_plugins_tree(directory, release)[1]
 
@@ -1775,18 +1781,24 @@ def stage_plugin(release, bundle, owner):
           and len(request["plugins"]) == 1, "single_plugin_required")
     versions = root / "plugins" / "versions"
     target = versions / plugin_name(release)
-    candidate = bundle / "candidate"
-    mkdir_private(candidate)
-    companions = install_plugins(bundle, request["plugins"], candidate, release, owner)
-    checksum = sha256_file(candidate / "plugins.json")
-    if target.exists() or target.is_symlink():
-        # A lost stage reply can be retried, but a release name never replaces existing bytes.
-        verify_plugins_tree(target, release)
-        check(sha256_file(target / "plugins.json") == checksum, "plugin_release_exists")
-    else:
-        os.rename(candidate, target)
-        with history_dir(versions) as fd:
-            os.fsync(fd)
+    # Seal the candidate alongside its final name. Moving a read-only
+    # directory across parents would require updating its own ".." entry.
+    candidate = Path(tempfile.mkdtemp(prefix=".stage-", dir=versions))
+    try:
+        companions = install_plugins(bundle, request["plugins"], candidate, release, owner)
+        checksum = sha256_file(candidate / "plugins.json")
+        if target.exists() or target.is_symlink():
+            verify_plugins_tree(target, release)
+            check(sha256_file(target / "plugins.json") == checksum, "plugin_release_exists")
+        else:
+            os.rename(candidate, target)
+            candidate = None
+            with history_dir(versions) as fd:
+                os.fsync(fd)
+    finally:
+        if candidate is not None:
+            os.chmod(candidate, 0o700)
+            shutil.rmtree(candidate)
     facts.update(release=release, manifest_sha256=checksum, companions=companions)
 
 
