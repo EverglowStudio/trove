@@ -735,10 +735,15 @@ message Plugin {
   CacheStats cache_stats = 10;
 }
 message Plugins { repeated Plugin plugins = 1; }
-message RouteNode { string id = 1; string name = 2; bool enabled = 3; }
+message RouteNode { string id = 1; string name = 2; bool enabled = 3; string subscription_id = 4; }
+message RouteSubscriptionSummary { string id = 1; uint32 node_count = 2; }
 message RoutePool { string id = 1; repeated string node_ids = 2; string selected_node = 3; }
-message RouteList { repeated RouteNode nodes = 1; repeated RoutePool pools = 2; bool direct_enabled = 3; uint64 generation = 4; uint64 active = 5; uint64 queued = 6; bool closed = 7; optional string failure = 8; }
+message RouteList { repeated RouteNode nodes = 1; repeated RoutePool pools = 2; bool direct_enabled = 3; uint64 generation = 4; uint64 active = 5; uint64 queued = 6; bool closed = 7; optional string failure = 8; repeated RouteSubscriptionSummary subscriptions = 9; bool candidate_pending = 10; }
 message RouteEnable { string node_id = 1; bool enabled = 2; }
+// Only an explicit direct or node choice is valid for fetching a route feed.
+// Links are write-only. Refresh accepts no replacement URL.
+message RouteSubscribe { string subscription_id = 1; string url = 2; uint32 first_port = 3; RouteChoice route = 4; }
+message RouteRefresh { string subscription_id = 1; RouteChoice route = 2; }
 message RouteImport { string subscription_id = 1; string url = 2; bytes content = 3; uint32 first_port = 4; }
 message LogFilter { string filter = 1; }
 message LogStatus { string state = 1; uint64 dropped = 2; uint64 oversized = 3; uint64 io_errors = 4; }
@@ -1025,6 +1030,8 @@ service ManagementService {
   rpc EnableRoute(RouteEnable) returns (Empty);
   rpc PutRoutePool(RoutePool) returns (Empty);
   rpc ImportRoutes(RouteImport) returns (Empty);
+  rpc SubscribeRoutes(RouteSubscribe) returns (Empty);
+  rpc RefreshRoutes(RouteRefresh) returns (Empty);
   rpc SetLogFilter(LogFilter) returns (LogStatus);
   rpc GetLogStatus(Empty) returns (LogStatus);
   rpc GetStatusDigest(StatusDigestRequest) returns (StatusDigest);

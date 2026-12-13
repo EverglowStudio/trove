@@ -528,7 +528,7 @@ changes wake that owner's observers without starting another worker or pool.
 | `Execution::wait`, `wait`, `job`, `jobs`, `pause`, `cancel` | Real weft-ingest attempts/states. Each execution has its own cancellation signal, including credential/route waits. A delayed weft-ingest submit is drained and durably withdrawn before cancellation completes; observers share its final result. A wait with no local execution cannot turn a pending job into success. |
 | `mappings(api::MappingPage)` | Pages weft-ingest's durable target results. Reports only published Item IDs and their primary Entry/parent mapping; additional parents use the existing Item `parents` API. No second publication catalog is populated after download. |
 | `resolve_local_source(api::ResolveLocal)` | Describes the registered `weft.local-import` root with an empty target and `{"root":"/absolute/path"}` to persist the plugin's stable target ID. |
-| `routes`, `enable_route`, `put_route_pool`, `import_routes` | Real shared route catalog/runtime; direct routing still requires an explicit selection. |
+| `routes`, `enable_route`, `put_route_pool`, `import_routes`, `subscribe_routes`, `refresh_routes` | Real shared route catalog/runtime; direct routing still requires an explicit selection. |
 | `log_status`, `set_log_filter` | The existing host logger's bounded output/status and dynamic filter. While running, the returned status also requests a shared diagnostic snapshot through this logger's dispatch. |
 
 The NAS starts one subscription scheduler for its configured workspace. Catalog
@@ -540,6 +540,53 @@ runs on the scheduler for that workspace after the subscription is disabled
 and its active run and queued discovery previews have drained. Either paired
 node can edit the interval. A remote assignee can retrieve the original binding
 after completion or a later reassignment.
+
+### Host-local route subscriptions
+
+Run the following commands against each execution host. Replace
+`--profile PROFILE` with `--socket SOCKET` for the private local management
+socket. Remote writes use the same authenticated HTTPS Management service as
+`routes import`, with both the Library bearer and the distinct node management
+capability. Pair or Library access alone grants no authority. There is no URL,
+document or credential export.
+
+```text
+trove --profile PROFILE routes list
+trove --profile PROFILE routes subscribe FEED_ID --node EXISTING_NODE < private-url
+trove --profile PROFILE routes refresh FEED_ID --node EXISTING_NODE
+trove --profile PROFILE routes list
+trove --profile PROFILE routes disable NODE_ID
+trove --profile PROFILE routes enable NODE_ID
+trove --profile PROFILE routes put-pool < pool.json
+trove --profile PROFILE routes provider PROVIDER --workspace WORKSPACE
+```
+
+Supply one HTTPS URL on private stdin, at most 8192 bytes plus an optional
+line ending. Choose an unused public feed ID. Each fetch requires either
+`--direct` or `--node NODE_ID` on the target host. Proxy failure stops the
+request. A host without direct access needs an existing enabled node, which
+can also be provisioned with `routes import` from private RouteImport JSON.
+The host verifies TLS, refuses redirects and userinfo, requests Clash YAML
+and allows 20 seconds including lease acquisition and at most 1 MiB of body.
+Only the existing Weft route parser's supported Trojan TCP profiles are accepted.
+
+`subscribe` assigns free listener ports starting at `--first-port` (default
+19001). `refresh` uses the host's stored URL and starts new allocations at
+the lowest existing port of that feed. Same-name nodes keep their IDs, ports
+and enabled flags. A refresh that would remove or rename an existing node
+fails before staging, since pools, provider overrides and queued jobs may
+reference even a disabled node. Use a new feed ID for a changed lineup and
+explicitly reselect the desired nodes. The fetch choice is per call and
+does not change provider policy or other hosts.
+
+Unchanged downloads leave the current generation running. A successful
+change acknowledges staging. Check `routes list` for
+`candidatePending` while existing leases finish and the engine validates the
+candidate. The active list shows public feed IDs, counts and each node's
+`subscriptionId`. Use public labels for IDs and node names. Check the active
+node and pool selections before configuring provider policy.
+
+### Subscription provider policy
 
 Use one subscription provider route on the execution node to select the route
 for future network runs in a workspace. The provider policy takes precedence
@@ -707,7 +754,7 @@ the shared namespace are accessible through the operation methods.
 
 ## CLI
 
-All commands require `--socket PATH` before the first subcommand. Data is typed
+The examples below use `--socket PATH` before the first subcommand. Data is typed
 JSON on stdout; diagnostics are on stderr with a nonzero failure exit. RPC/provider
 text is never echoed by the CLI. Credentials and subscription import URLs/content
 enter via stdin.

@@ -910,6 +910,26 @@ impl ManagementService for Rpc {
             Ok(Empty::default())
         }
     );
+    // The same node-management capability as ImportRoutes permits secret
+    // writes. Neither request can return the link or the downloaded document.
+    unary!(
+        subscribe_routes,
+        RouteSubscribe,
+        Empty,
+        |m: Arc<Management>, r| async move {
+            m.subscribe_routes(r).await?;
+            Ok(Empty::default())
+        }
+    );
+    unary!(
+        refresh_routes,
+        RouteRefresh,
+        Empty,
+        |m: Arc<Management>, r| async move {
+            m.refresh_routes(r).await?;
+            Ok(Empty::default())
+        }
+    );
     unary!(
         get_status_digest,
         StatusDigestRequest,

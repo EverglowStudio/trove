@@ -210,6 +210,21 @@ async fn profiles_connect_with_two_capabilities_and_the_remote_catalog_counts_on
         json_output(profile_cli(&profile, &["profile", "check", "test"], &[]).await)["ok"],
         true
     );
+    // An authenticated node administrator may write but never read a link.
+    // Invalid input stops before any outbound request or catalog change.
+    let subscribe = [
+        "--profile",
+        "test",
+        "routes",
+        "subscribe",
+        "alpha",
+        "--direct",
+    ];
+    let private = b"https://synthetic-marker@feed.invalid/";
+    let invalid = profile_cli(&profile, &subscribe, private).await;
+    assert!(!invalid.status.success() && invalid.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&invalid.stderr);
+    assert!(diagnostic.contains("error_id=") && !diagnostic.contains("synthetic-marker"));
     let trash = ["--profile", "test", "recently-deleted", "list"];
     let empty: RecentlyDeletedEntries =
         serde_json::from_value(json_output(profile_cli(&profile, &trash, &[]).await)).unwrap();
@@ -218,6 +233,28 @@ async fn profiles_connect_with_two_capabilities_and_the_remote_catalog_counts_on
     assert!(!profile_cli(&profile, &other, &[]).await.status.success());
     private_file(&management_path, &id().replace('-', ""));
     assert!(!profile_cli(&profile, &trash, &[]).await.status.success());
+    for (args, bytes) in [
+        (&subscribe[..], &private[..]),
+        (
+            &[
+                "--profile",
+                "test",
+                "routes",
+                "refresh",
+                "alpha",
+                "--direct",
+            ][..],
+            &[][..],
+        ),
+        (&["--profile", "test", "routes", "list"][..], &[][..]),
+    ] {
+        let rejected = profile_cli(&profile, args, bytes).await;
+        assert!(!rejected.status.success() && rejected.stdout.is_empty());
+        let diagnostic = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            diagnostic.contains("PermissionDenied") && !diagnostic.contains("synthetic-marker")
+        );
+    }
     let rejected = profile_cli(&profile, &["profile", "check", "test"], &[]).await;
     assert!(!rejected.status.success());
     let rejected_json: Value = serde_json::from_slice(&rejected.stdout).unwrap();
@@ -665,4 +702,55 @@ async fn read_diagnostics_after_restart() {
     }
     assert!(h.finish().await.is_none());
     fs::write(disk.join("verified"), DIAGNOSTIC_LABEL).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_subscription_cli_fails_closed_and_preserves_other_leases() {
+    use weft_route::{AcquireRoute, CancellationToken, RouteSelection};
+    let h = Harness::open().await;
+    let lease = h
+        .routes
+        .acquire(
+            AcquireRoute {
+                plugin_id: "synthetic".into(),
+                request_id: id(),
+                attempt: 1,
+                selection: RouteSelection::Direct,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let invalid = h
+        .cli(
+            &["routes", "subscribe", "alpha", "--direct"],
+            b"https://synthetic-marker@feed.invalid/\n",
+        )
+        .await;
+    let missing = h
+        .cli(&["routes", "refresh", "alpha", "--direct"], &[])
+        .await;
+    let canary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let link = format!("https://{}/synthetic-marker", canary.local_addr().unwrap());
+    let unavailable = tokio::select! { biased;
+        _ = canary.accept() => panic!("unknown route fell back to direct"),
+        result = h.cli(&["routes", "subscribe", "alpha", "--node", "missing"], link.as_bytes()) => result,
+    };
+    for rejected in [invalid, missing, unavailable] {
+        assert!(!rejected.status.success());
+        assert!(rejected.stdout.is_empty());
+        let diagnostic = String::from_utf8_lossy(&rejected.stderr);
+        assert!(diagnostic.contains("error_id="));
+        assert!(!diagnostic.contains("synthetic-marker"));
+    }
+    assert!(!lease.cancellation().is_cancelled());
+    let listing: RouteList =
+        serde_json::from_value(json_output(h.cli(&["routes", "list"], &[]).await)).unwrap();
+    assert_eq!(listing.active, 1);
+    assert!(
+        listing.subscriptions.is_empty() && listing.nodes.is_empty() && !listing.candidate_pending
+    );
+    lease.release_and_retire().await.unwrap();
+    assert!(h.finish().await.is_none());
 }

@@ -53,6 +53,19 @@ impl Cli {
         T: Into<std::ffi::OsString> + Clone,
     {
         use clap::{CommandFactory, error::ErrorKind};
+        // Reject a misplaced private URL before clap can quote it in a usage error.
+        let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+        if let Some(index) = args.windows(2).position(|pair| {
+            pair[0] == "routes" && (pair[1] == "subscribe" || pair[1] == "refresh")
+        }) && args[index + 2..]
+            .iter()
+            .any(|value| value.to_string_lossy().contains("://"))
+        {
+            return Err(Self::command().error(
+                ErrorKind::InvalidValue,
+                "route subscription URLs are accepted only on stdin",
+            ));
+        }
         let cli = <Self as Parser>::try_parse_from(args)?;
         let sync = matches!(
             cli.command,
@@ -498,7 +511,56 @@ enum RouteCommand {
     PutPool,
     #[command(about = "stdin 读取 RouteImport JSON，订阅 URL 和内容均不放 argv")]
     Import,
+    #[command(about = "Read one private HTTPS URL from stdin and fetch it on this host")]
+    Subscribe {
+        subscription_id: String,
+        #[arg(long, default_value_t = 19001, value_parser = clap::value_parser!(u16).range(1..))]
+        first_port: u16,
+        #[command(flatten)]
+        via: RouteFetchArgs,
+    },
+    #[command(about = "Fetch the stored URL again on this host")]
+    Refresh {
+        subscription_id: String,
+        #[command(flatten)]
+        via: RouteFetchArgs,
+    },
 }
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct RouteFetchArgs {
+    #[arg(long)]
+    direct: bool,
+    #[arg(long)]
+    node: Option<String>,
+}
+impl RouteFetchArgs {
+    fn choice(self) -> RouteChoice {
+        RouteChoice {
+            selection: Some(match self.node {
+                Some(node) => route_choice::Selection::Node(node),
+                None => route_choice::Selection::Direct(self.direct),
+            }),
+            ..Default::default()
+        }
+    }
+}
+
+fn route_url(bytes: Vec<u8>) -> Result<String, Failure> {
+    const INVALID: Failure = Failure::Local("expected one HTTPS subscription URL on stdin");
+    let mut url = String::from_utf8(bytes).map_err(|_| INVALID)?;
+    if url.ends_with('\n') {
+        url.pop();
+        if url.ends_with('\r') {
+            url.pop();
+        }
+    }
+    if !url.starts_with("https://") || url.len() > 8192 || url.chars().any(char::is_whitespace) {
+        return Err(INVALID);
+    }
+    Ok(url)
+}
+
 #[derive(Subcommand)]
 enum LogCommand {
     Status,
@@ -1432,6 +1494,31 @@ where
         ),
         Command::Routes(RouteCommand::PutPool) => call!(put_route_pool, stdin_json::<RoutePool>()?),
         Command::Routes(RouteCommand::Import) => call!(import_routes, stdin_json::<RouteImport>()?),
+        Command::Routes(RouteCommand::Subscribe {
+            subscription_id,
+            first_port,
+            via,
+        }) => call!(
+            subscribe_routes,
+            RouteSubscribe {
+                subscription_id,
+                first_port: first_port.into(),
+                route: Some(via.choice()).into(),
+                url: route_url(stdin_bytes(8192 + 2)?)?,
+                ..Default::default()
+            }
+        ),
+        Command::Routes(RouteCommand::Refresh {
+            subscription_id,
+            via,
+        }) => call!(
+            refresh_routes,
+            RouteRefresh {
+                subscription_id,
+                route: Some(via.choice()).into(),
+                ..Default::default()
+            }
+        ),
         Command::Logs(LogCommand::Status) => call!(get_log_status, Empty::default()),
         Command::Logs(LogCommand::Filter { filter }) => call!(
             set_log_filter,
@@ -2665,5 +2752,47 @@ mod credential_arguments {
         assert_eq!(resolved[0].1, "ext.code");
         assert!(enrich::parse_resolve_specs(&["bad-spec".into()]).is_err());
         assert!(enrich::parse_resolve_specs(&["id:field=unknown".into()]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod route_subscription_tests {
+    use super::*;
+
+    #[test]
+    fn route_fetch_requires_one_explicit_egress_and_a_private_line() {
+        for verb in ["subscribe", "refresh"] {
+            let base = [
+                "trove",
+                "--socket",
+                "/fixture.sock",
+                "routes",
+                verb,
+                "alpha",
+            ];
+            let parse =
+                |args: &[&str]| Cli::try_parse_from(base.into_iter().chain(args.iter().copied()));
+            assert!(parse(&[]).is_err());
+            assert!(parse(&["--direct", "--node", "alpha"]).is_err());
+            assert!(parse(&["--pool", "pool"]).is_err());
+            assert!(parse(&["--url", "synthetic", "--direct"]).is_err());
+            let error = parse(&["--direct", "https://feed.invalid/synthetic-marker"])
+                .err()
+                .unwrap();
+            assert!(!error.to_string().contains("synthetic-marker"));
+            assert!(parse(&["--direct"]).is_ok());
+            assert!(parse(&["--node", "existing"]).is_ok());
+        }
+        assert!(
+            matches!(route_url(b"https://feed.invalid/\r\n".to_vec()), Ok(value) if value == "https://feed.invalid/")
+        );
+        for bad in [
+            vec![],
+            vec![0xff],
+            b"https://feed.invalid/\nextra".to_vec(),
+            vec![0; 8193],
+        ] {
+            assert!(route_url(bad).is_err());
+        }
     }
 }
