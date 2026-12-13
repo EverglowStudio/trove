@@ -172,7 +172,7 @@ def resources():
     return inventory("container"), inventory("network")
 
 
-def assert_ownership(containers, networks):
+def assert_ownership(containers, networks, *, plugins_only=False):
     owned = {obj["Id"] for obj in containers if scoped(obj)}
     for obj in containers + networks:
         if scoped(obj):
@@ -183,7 +183,9 @@ def assert_ownership(containers, networks):
     for net in networks:
         if scoped(net):
             check(set(net.get("Containers") or {}) <= owned, "foreign_network_endpoint")
-    roots = owned_roots()
+    # Rollouts never touch the host release, PG, scratch or library. A separate
+    # analyzer may keep those mounted, but must never bind the plugin tree.
+    roots = (root / "plugins",) if plugins_only else owned_roots()
     mounts = read_mounts()
     for obj in containers:
         if not scoped(obj):
@@ -931,9 +933,13 @@ def list_cli(release, *args):
 
 def sha256_file(path):
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
+    before = path.lstat()
+    with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+        opened = os.fstat(stream.fileno())
+        check(stat.S_ISREG(opened.st_mode) and os.path.samestat(before, opened), "invalid_plugin_asset")
         while chunk := stream.read(65536):
             digest.update(chunk)
+        check(os.path.samestat(opened, path.lstat()), "invalid_plugin_asset")
     return digest.hexdigest()
 
 
@@ -959,16 +965,71 @@ def verify_companion_file(plugin_root, rel_path, expected_sha256):
     check(sha256_file(cur) == expected_sha256, "companion_sha256_mismatch")
 
 
-def verify_plugins_tree(plugin_root):
+def plugin_name(value):
+    check(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", value),
+          "invalid_plugin_identity")
+    return value
+
+
+def plugin_key(plugin_id, artifact):
+    check(isinstance(artifact, str) and 0 < len(artifact.encode()) <= 256
+          and artifact.isprintable() and not artifact.startswith("-"), "invalid_plugin_identity")
+    return plugin_name(plugin_id), artifact
+
+
+def plugin_prefix(release):
+    return Path("/plugins/versions") / plugin_name(release) if release else Path("/plugins")
+
+
+def plugin_mode(field):
+    return 0o400 if field == "browser_credentials" else 0o500
+
+
+def verify_plugin_file(path, mode):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise Refused("missing_plugin_asset") from None
+    check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size > 0
+          and stat.S_IMODE(info.st_mode) == mode and info.st_uid == path.parent.lstat().st_uid,
+          "invalid_plugin_asset")
+    if mode == 0o500:
+        check(os.access(path, os.X_OK), "plugin_not_executable")
+
+
+def verify_plugins_tree(plugin_root, release=None):
     manifest_path = plugin_root / "plugins.json"
-    if not manifest_path.exists():
-        return {}
+    managed = release is not None
+    if managed:
+        check(plugin_root.resolve() == plugin_root and plugin_root.is_dir()
+              and stat.S_IMODE(plugin_root.lstat().st_mode) == 0o700
+              and plugin_root.lstat().st_uid == (root / "plugins").lstat().st_uid, "invalid_plugin_tree")
+        verify_plugin_file(manifest_path, 0o400)
+    elif not manifest_path.exists():
+        return [], {}
     check(not manifest_path.is_symlink() and manifest_path.is_file(), "invalid_plugin_manifest")
     data = json.loads(manifest_path.read_text())
     check(isinstance(data, dict) and isinstance(data.get("plugins"), list), "invalid_plugin_manifest")
+    check(not release or len(data["plugins"]) == 1, "single_plugin_required")
+    files = {"plugins.json"}
+
+    def verify_asset(field, raw, expected=None):
+        path = Path(raw)
+        check(path.parent == plugin_prefix(release) and str(path) == raw
+              and re.fullmatch(field + "-[0-9a-f]{64}", path.name), "invalid_plugin_asset")
+        asset = plugin_root / path.name
+        verify_plugin_file(asset, plugin_mode(field))
+        check(path.name == field + "-" + (expected or sha256_file(asset)), "plugin_sha256_mismatch")
+        files.add(path.name)
+
     companions_map = {}
     for item in data["plugins"]:
         check(isinstance(item, dict), "invalid_plugin_manifest")
+        if managed:
+            plugin_key(item.get("plugin_id"), item.get("artifact"))
+            verify_asset("executable", item["executable"])
+            if "browser_credentials" in item:
+                verify_asset("browser_credentials", item["browser_credentials"])
         env = item.get("env")
         check(isinstance(env, dict) and "WEFT_MEDIA_REMUX_WORKER" not in env, "reserved_companion_env")
         companions = item.get("companions")
@@ -984,9 +1045,29 @@ def verify_plugins_tree(plugin_root):
         rel_path = Path(rw["path"])
         check(rel_path.is_absolute() and ".." not in rel_path.parts and Path("/plugins") in rel_path.parents,
               "invalid_companion_path")
-        verify_companion_file(plugin_root, rel_path.relative_to("/plugins"), rw["sha256"])
+        if managed:
+            check(rel_path.parent == plugin_prefix(release), "invalid_companion_path")
+        verify_companion_file(plugin_root, Path(rel_path.name) if managed else rel_path.relative_to("/plugins"), rw["sha256"])
+        if managed:
+            verify_asset("remux_worker", rw["path"], rw["sha256"])
         companions_map[item["plugin_id"]] = rw["sha256"]
-    return companions_map
+    if release:
+        check(set(os.listdir(plugin_root)) == files, "unexpected_plugin_assets")
+    return data["plugins"], companions_map
+
+
+def check_plugin_root(values):
+    path = root / "plugins"
+    check(values.get("PLUGIN_ROOT") == str(path), "plugin_rollout_requires_new_installation")
+    guard_tree(path)
+    versions = path / "versions"
+    check(not versions.is_symlink() and versions.is_dir() and stat.S_IMODE(versions.lstat().st_mode) == 0o700
+          and stat.S_IMODE(path.lstat().st_mode) == 0o700, "invalid_plugin_tree")
+    config = root / "config" / "nas.json"
+    check(config.resolve() == config and config.is_file()
+          and json.loads(config.read_text()).get("plugins_file") == "/plugins/plugins.json",
+          "plugin_rollout_requires_new_installation")
+    return path
 
 
 def recorded_owner(values):
@@ -1004,10 +1085,17 @@ def prepare_release(release, values):
         check(owner == recorded_owner(values), "nas_owner_mismatch")
     if owner[0] is not None:
         check_nonroot_history_compatible()
-    return values, verify_plugins_tree(Path(values["PLUGIN_ROOT"])), owner
+    directory = check_plugin_root(values) if session else Path(values["PLUGIN_ROOT"])
+    _, companions = verify_plugins_tree(directory, "" if session else None)
+    return values, companions, owner
 
 
-def start(release, check_scratch_space=True, restore_ownership=False, prepared=None):
+def selected_plugins(release):
+    return sorted((row["plugin_id"], row["artifact"], row["release"])
+                  for row in rollout(release, "plugin-status")["versions"] if row["current"])
+
+
+def start(release, check_scratch_space=True, restore_ownership=False, prepared=None, expected_plugins=None):
     values, active_companions, (nas_uid, nas_gid) = prepared or prepare_release(release, read_env(env_path(release)))
     needs_scratch = b"${SCRATCH_ROOT" in (root / "compose.yaml").read_bytes()
     if session:
@@ -1034,9 +1122,25 @@ def start(release, check_scratch_space=True, restore_ownership=False, prepared=N
                         container).decode().strip()
         check(actual == "true " + config["services"][service]["image"], "service_image_mismatch")
     verify = values.get("VERIFY_PLUGINS_MANIFEST", os.environ.get("VERIFY_PLUGINS_MANIFEST", ""))
-    if verify and verify not in ("false", "0"):
-        path = (Path(values["PLUGIN_ROOT"]) / "plugins.json" if verify in ("1", "true") else Path(verify))
-        expect = [(p["plugin_id"], p["artifact"]) for p in json.loads(path.read_text())["plugins"]]
+    if session or (verify and verify not in ("false", "0")):
+        if session:
+            active = selected_plugins(release)
+            if not pointer("current"):
+                initial = json.loads((root / "plugins/plugins.json").read_text())["plugins"]
+                expected_plugins = sorted((p["plugin_id"], p["artifact"], "") for p in initial)
+            check(expected_plugins is None or active == expected_plugins, "plugin_handshake_mismatch")
+            expect = [(name, artifact) for name, artifact, _ in active]
+            baseline = {name for name, _, version in active if not version}
+            active_companions = {name: sha for name, sha in active_companions.items() if name in baseline}
+            for name, artifact, version in active:
+                if version:
+                    rows, companions = verify_plugins_tree(root / "plugins/versions" / version, version)
+                    check((rows[0]["plugin_id"], rows[0]["artifact"]) == (name, artifact),
+                          "plugin_handshake_mismatch")
+                    active_companions.update(companions)
+        else:
+            path = (Path(values["PLUGIN_ROOT"]) / "plugins.json" if verify in ("1", "true") else Path(verify))
+            expect = [(p["plugin_id"], p["artifact"]) for p in json.loads(path.read_text())["plugins"]]
         found = [(p.get("pluginId", p.get("plugin_id")), p["artifact"])
                  for p in list_cli(release, "plugin", "list").get("plugins", [])]
         check(sorted(expect) == sorted(found), "plugin_handshake_mismatch")
@@ -1050,6 +1154,19 @@ def activate(release, rollback=False):
     base = values.get("BASE_RELEASE")
     if not rollback and old != release and base is not None:
         check((old or "") == base, "current_release_changed")
+    expected_plugins = None
+    if session:
+        check_plugin_root(values)
+        if old:
+            check_plugin_root(read_env(env_path(old)))
+            if any(c["State"]["Running"] for c in owned_containers()):
+                expected_plugins = selected_plugins(old)
+        # Probe the candidate's CLI without mounting any live state, before any stop or rollback.
+        try:
+            docker("run", "--rm", "--network", "none", "--pull=never", "--entrypoint", "/usr/local/bin/trove-nas",
+                   image_id(values["NAS_IMAGE"]), "--config", "/config/nas.json", "rollout", "plugin-status", "--help")
+        except subprocess.CalledProcessError:
+            raise Refused("plugin_rollout_unsupported_image") from None
     prepared = None
     if session and old and old != release:
         owner = recorded_owner(read_env(env_path(old)))
@@ -1069,7 +1186,8 @@ def activate(release, rollback=False):
             change = prepare_ownership_change(values, target_owner)
             changing_owner = True
             change()
-        active_companions = start(release, check_scratch_space=not rollback, prepared=prepared)
+        active_companions = start(release, check_scratch_space=not rollback, prepared=prepared,
+                                  expected_plugins=expected_plugins)
         if old and old != release:
             write(root / "previous", old + "\n", replace=True)
         write(root / "current", release + "\n", replace=True)
@@ -1080,7 +1198,7 @@ def activate(release, rollback=False):
             if changing_owner and any(c["State"]["Running"] for c in owned_containers()):
                 # A failed health check can leave the candidate running under its new UID.
                 stop_services(release)
-            start(old, check_scratch_space=False, restore_ownership=changing_owner)
+            start(old, check_scratch_space=False, restore_ownership=changing_owner, expected_plugins=expected_plugins)
             if pointer("previous") != previous:
                 if previous:
                     write(root / "previous", previous + "\n", replace=True)
@@ -1448,7 +1566,13 @@ def prepare_ownership_change(values, owner):
         owner = os.geteuid(), os.getegid()
     else:
         check_nonroot_history_compatible()
-    return prepare_tree_ownership(nas_binds((safe_root(values["PLUGIN_ROOT"]),)), *owner)
+    plugins = safe_root(values["PLUGIN_ROOT"])
+    guard_tree(plugins)
+    for path in plugins.rglob("*"):
+        info = path.lstat()
+        check(stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+              "invalid_plugin_tree")
+    return prepare_tree_ownership(nas_binds((plugins,)), *owner)
 
 
 def init_config(request):
@@ -1487,63 +1611,70 @@ def init_config(request):
           volume={"id": str(vol)}, plugins_file="/plugins/plugins.json", tls_cert_file="/config/tls.crt",
           tls_key_file="/config/tls.key", token_file="/config/library.token",
           management_token_file="/config/management.token", staging_bytes=16 * 1024**3, log_filter="info")))
-    write(root / "plugins" / "plugins.json", '{"plugins":[]}')
+    mkdir_private(root / "plugins" / "versions")
     if nas_uid is not None:
         change = prepare_tree_ownership(nas_binds((root / "plugins",)), nas_uid, nas_gid)
         change()
     return nas_uid, nas_gid
 
 
-def managed_assets(items):
-    assets = set()
-    for item in items:
-        for key in ("executable", "browser_credentials"):
-            if item.get(key) and Path("/plugins") in Path(item[key]).parents and ".." not in Path(item[key]).parts:
-                assets.add(Path(item[key]).relative_to("/plugins").as_posix())
-        rw = (item.get("companions") or {}).get("remux_worker")
-        if rw and rw.get("path") and Path("/plugins") in Path(rw["path"]).parents and ".." not in Path(rw["path"]).parts:
-            assets.add(Path(rw["path"]).relative_to("/plugins").as_posix())
-    return assets
+def install_plugins(bundle, rows, directory, release, owner):
+    prefix = plugin_prefix(release)
+    entries, names, assets = [], set(), set()
 
+    def install(field, source, digest):
+        check(isinstance(source, str) and re.fullmatch(r"asset[0-9]+", source) and source not in assets,
+              "invalid_upload")
+        assets.add(source)
+        data = bundle / source
+        check(not data.is_symlink() and data.is_file() and data.stat().st_size > 0, "missing_plugin_asset")
+        check(sha256_file(data) == digest,
+              "companion_sha256_mismatch" if field == "remux_worker" else "plugin_sha256_mismatch")
+        destination = directory / (field + "-" + digest)
+        if not destination.exists():
+            os.chmod(data, plugin_mode(field))
+            with data.open("rb") as stream:
+                os.fsync(stream.fileno())
+            os.rename(data, destination)
+        return str(prefix / destination.name)
 
-def copy_plugins(src, dst, link_owner):
-    check(src.resolve() == src and (src == root / "plugins" or src.parent.parent == root / "releases"),
-          "foreign_plugin_root")
-    for path in src.rglob("*"):
-        check(not path.is_symlink() and (path.is_dir() or path.is_file()), "invalid_plugin_tree")
-    companion_rels = set()
-    manifest_path = src / "plugins.json"
-    if manifest_path.is_file():
-        for item in json.loads(manifest_path.read_text()).get("plugins", []):
-            rw = (item.get("companions") or {}).get("remux_worker")
-            if rw and isinstance(rw.get("path"), str) and Path("/plugins") in Path(rw["path"]).parents:
-                companion_rels.add(Path(rw["path"]).relative_to("/plugins").as_posix())
-
-    def copy_item(src_file, dst_file):
-        rel = Path(src_file).relative_to(src).as_posix()
-        if rel in companion_rels or Path(src_file).name.startswith("remux_worker-"):
-            # Isolate companion workers from cross-release inode sharing with read-only execute mode.
-            shutil.copy2(src_file, dst_file)
-            os.chmod(dst_file, 0o500)
-            return
-        info = Path(src_file).lstat()
-        if (info.st_uid, info.st_gid) == link_owner:
-            os.link(src_file, dst_file)
-        else:
-            # Changing the owner of a hard link would change the live release too.
-            shutil.copy2(src_file, dst_file)
-
-    shutil.copytree(src, dst, copy_function=copy_item)
-    os.chmod(dst, 0o700)
-    for path in dst.rglob("*"):
-        if path.is_dir():
-            os.chmod(path, 0o700)
+    check(isinstance(rows, list) and len(rows) <= 64, "plugin_registry_invalid")
+    for row in rows:
+        name, artifact = plugin_key(row["plugin_id"], row["artifact"])
+        check(name not in names, "plugin_registry_invalid")
+        names.add(name)
+        env = row.get("env", {})
+        check(isinstance(env, dict) and "WEFT_MEDIA_REMUX_WORKER" not in env, "reserved_companion_env")
+        entry = dict(plugin_id=name, artifact=artifact, env=env)
+        check("executable" in row, "missing_plugin_binary")
+        for field in ("executable", "browser_credentials"):
+            if field in row:
+                entry[field] = install(field, row[field], row.get(field + "_sha256"))
+        companions = row.get("companions")
+        if companions is not None:
+            check(isinstance(companions, dict) and set(companions) <= {"remux_worker"}, "invalid_companion_manifest")
+            worker = companions.get("remux_worker")
+            if worker is not None:
+                check(isinstance(worker, dict) and set(worker) == {"asset", "sha256"}, "invalid_companion_manifest")
+                path = install("remux_worker", worker["asset"], worker["sha256"])
+                entry["companions"] = {"remux_worker": dict(path=path, sha256=worker["sha256"])}
+        entries.append(entry)
+    check(all(p.name in assets for p in bundle.glob("asset*")), "unexpected_plugin_assets")
+    write(directory / "plugins.json", json.dumps(dict(plugins=entries), sort_keys=True), mode=0o400)
+    if owner[0] is not None:
+        chown_private_tree(directory, *owner)
+    with history_dir(directory) as fd:
+        os.fsync(fd)
+    return verify_plugins_tree(directory, release)[1]
 
 
 def stage(release, bundle):
     current = pointer("current")
     request = json.loads((bundle / "request.json").read_text())
+    check(request.get("kind") == "host" and request.get("nas_image") and not request.get("replace_manifest"),
+          "host_deploy_protocol_required")
     check(request["base"] == current, "current_release_changed")
+    check(not current or not request.get("plugins"), "plugin_manifest_only_at_init")
     target = root / "releases" / release_id(release)
     check(not target.exists() and not env_path(release).exists(), "release_exists")
     if "revision" in request:
@@ -1565,16 +1696,14 @@ def stage(release, bundle):
         env = dict(COMPOSE_PROJECT_NAME=project, PG_ROOT=str(root / "pg"), VOLUME_ROOT=str(volume_root),
                    CONFIG_ROOT=str(root / "config"), PLUGIN_ROOT=str(root / "plugins"), INPUT_ROOT=str(root / "input"),
                    TROVE_EPHEMERAL=str(session["ephemeral"]).lower(), TROVE_SESSION_ID=session["session"])
+    plugins = check_plugin_root(env)
     for key in ("nas_image", "pg_image", "lan_ip", "lan_port"):
         if request.get(key) is not None:
             env[key.upper()] = str(request[key])
     for key in ("NAS_IMAGE", "PG_IMAGE"):
         image_id(env[key])
     if current:
-        if request.get("nas_image") is not None or request.get("nas_uid") is not None or request.get("nas_gid") is not None:
-            nas_uid, nas_gid = resolve_nas_ugid(env["NAS_IMAGE"], request)
-        else:
-            nas_uid, nas_gid = recorded_owner(env)
+        nas_uid, nas_gid = resolve_nas_ugid(env["NAS_IMAGE"], request)
     owner = recorded_owner(env) if current else (nas_uid, nas_gid)
     if nas_uid is not None:
         check_nonroot_history_compatible()
@@ -1587,79 +1716,11 @@ def stage(release, bundle):
     check(0 < int(env["LAN_PORT"]) < 65536, "invalid_lan_port")
     mkdir_private(target)
     try:
-        plugins = target / "plugins"
-        target_owner = (nas_uid, nas_gid) if nas_uid is not None else (os.geteuid(), os.getegid())
-        copy_plugins(Path(env["PLUGIN_ROOT"]), plugins, target_owner if owner == (nas_uid, nas_gid) else None)
-        existing = {e["plugin_id"]: e for e in json.loads((plugins / "plugins.json").read_text())["plugins"]}
-        entries = dict(existing)
-        changes = request.get("plugins", [])
-        preserved = sorted(set(entries) - {e["plugin_id"] for e in changes})
-        if request["replace_manifest"]:
-            entries.clear()
-            preserved = []
-        for change in changes:
-            name = change["plugin_id"]
-            digest = hashlib.sha256(name.encode()).hexdigest()
-            base_entry = {"plugin_id": name, "env": {}} if request["replace_manifest"] else dict(existing.get(name, {"plugin_id": name, "env": {}}))
-            entry = dict(base_entry, artifact=change["artifact"], env=dict(base_entry.get("env", {})))
-            if "env" in change:
-                entry["env"] = dict(change["env"]) if request["replace_manifest"] else dict(entry["env"], **change["env"])
-            check("WEFT_MEDIA_REMUX_WORKER" not in entry["env"], "reserved_companion_env")
-            for field, mode in (("executable", 0o700), ("browser_credentials", 0o600)):
-                if "existing_" + field in change:
-                    original = Path(change["existing_" + field])
-                    check(Path("/plugins") in original.parents and ".." not in original.parts and
-                          (plugins / original.relative_to("/plugins")).is_file(), "missing_plugin_asset")
-                    entry[field] = str(original)
-                if field not in change:
-                    continue
-                data = bundle / change[field]
-                check(data.parent == bundle and data.is_file(), "missing_plugin_asset")
-                destination = plugins / (field + "-" + digest)
-                os.chmod(data, mode)
-                os.replace(data, destination)  # Replacing a hard link leaves the previous release immutable.
-                entry[field] = "/plugins/" + destination.name
-            if "companions" in change:
-                companions = change["companions"]
-                if companions is None:
-                    entry.pop("companions", None)
-                else:
-                    check(isinstance(companions, dict) and set(companions) <= {"remux_worker"}, "invalid_companion_manifest")
-                    rw = companions.get("remux_worker")
-                    if rw is None:
-                        entry.pop("companions", None)
-                    else:
-                        check(isinstance(rw, dict) and isinstance(rw.get("sha256"), str)
-                              and re.fullmatch(r"[0-9a-f]{64}", rw["sha256"]), "invalid_companion_manifest")
-                        if "existing_path" in rw:
-                            check(set(rw) == {"existing_path", "sha256"}, "invalid_companion_manifest")
-                            original = Path(rw["existing_path"])
-                            check(Path("/plugins") in original.parents and ".." not in original.parts, "invalid_companion_path")
-                            verify_companion_file(plugins, original.relative_to("/plugins"), rw["sha256"])
-                            entry["companions"] = {"remux_worker": {"path": str(original), "sha256": rw["sha256"]}}
-                        else:
-                            check(set(rw) == {"asset", "sha256"}, "invalid_companion_manifest")
-                            data = bundle / rw["asset"]
-                            check(data.parent == bundle and not data.is_symlink() and data.is_file()
-                                  and data.stat().st_size > 0, "missing_companion_asset")
-                            check(sha256_file(data) == rw["sha256"], "companion_sha256_mismatch")
-                            destination = plugins / ("remux_worker-" + digest)
-                            os.chmod(data, 0o500)
-                            os.replace(data, destination)
-                            entry["companions"] = {"remux_worker": {"path": "/plugins/" + destination.name, "sha256": rw["sha256"]}}
-            elif "executable" in change:
-                entry.pop("companions", None)
-            check("executable" in entry, "missing_plugin_binary")
-            entries[name] = entry
-        obsolete_managed = managed_assets(existing.values()) - managed_assets(entries.values())
-        for rel in sorted(obsolete_managed):
-            obsolete_path = plugins / rel
-            if obsolete_path.is_file() and not obsolete_path.is_symlink():
-                obsolete_path.unlink()
-        write(plugins / "plugins.json", json.dumps({"plugins": list(entries.values())}), replace=True)
-        staged_companions = verify_plugins_tree(plugins)
+        if current:
+            _, staged_companions = verify_plugins_tree(plugins, "")
+        else:
+            staged_companions = install_plugins(bundle, request["plugins"], plugins, "", owner)
         if nas_uid is not None:
-            chown_private_tree(plugins, nas_uid, nas_gid)
             env["TROVE_UID"] = str(nas_uid)
             env["TROVE_GID"] = str(nas_gid)
         else:
@@ -1673,25 +1734,151 @@ def stage(release, bundle):
                 env["TROVE_NAS_DB_VOLUME_SHARED_PATH"] = shared_db
             else:
                 env.pop("TROVE_NAS_DB_VOLUME_SHARED_PATH", None)
-        env.update(PLUGIN_ROOT=str(plugins), BASE_RELEASE=current or "", VERIFY_PLUGINS_MANIFEST="true")
+        env.update(BASE_RELEASE=current or "", VERIFY_PLUGINS_MANIFEST="true")
         write(env_path(release), "".join(k + "=" + v + "\n" for k, v in env.items()), mode=0o400)
     except Exception:
         shutil.rmtree(target)
         raise
-    facts.update(release=release, preserved_plugins=preserved, nas_image=env["NAS_IMAGE"],
+    facts.update(release=release, nas_image=env["NAS_IMAGE"],
                  companions=staged_companions,
                  **({"scratch_root": str(scratch_root), "db_volume_shared_path": shared_db} if scratch_root is not None else {}))
 
 
-def read_bundle(release):
-    with tempfile.TemporaryDirectory(dir=str(root)) as tmp:
+@contextlib.contextmanager
+def read_bundle(directory):
+    with tempfile.TemporaryDirectory(dir=str(directory), prefix=".upload-") as tmp:
         bundle = Path(tmp)
         with tarfile.open(fileobj=SOURCE, mode="r|") as archive:
             for member in archive:
                 check(member.isfile() and re.fullmatch(r"request\.json|asset[0-9]+", member.name), "invalid_upload")
                 with (bundle / member.name).open("xb") as out:
                     shutil.copyfileobj(archive.extractfile(member), out)
-        stage(release, bundle)
+        yield bundle
+
+
+def stage_plugin(release, bundle, owner):
+    request = json.loads((bundle / "request.json").read_text())
+    check(request.get("kind") == "plugin" and isinstance(request.get("plugins"), list)
+          and len(request["plugins"]) == 1, "single_plugin_required")
+    versions = root / "plugins" / "versions"
+    target = versions / plugin_name(release)
+    candidate = bundle / "candidate"
+    mkdir_private(candidate)
+    companions = install_plugins(bundle, request["plugins"], candidate, release, owner)
+    checksum = sha256_file(candidate / "plugins.json")
+    if target.exists() or target.is_symlink():
+        # A lost stage reply can be retried, but a release name never replaces existing bytes.
+        verify_plugins_tree(target, release)
+        check(sha256_file(target / "plugins.json") == checksum, "plugin_release_exists")
+    else:
+        os.rename(candidate, target)
+        with history_dir(versions) as fd:
+            os.fsync(fd)
+    facts.update(release=release, manifest_sha256=checksum, companions=companions)
+
+
+def rollout(host, command, *args):
+    try:
+        raw = compose(host, "exec", "-T", "nas", "trove-nas", "--config", "/config/nas.json",
+                      "rollout", command, *args)
+    except subprocess.CalledProcessError:
+        raise Refused("plugin_rollout_unavailable" if command == "plugin-status" else
+                      command.replace("-", "_") + "_failed") from None
+    result = json.loads(raw)
+    error = "invalid_plugin_rollout_response"
+    check(isinstance(result, dict) and isinstance(result.get("versions"), list)
+          and isinstance(result.get("retired"), str), error)
+    if result["retired"]:
+        check(command == "plugin-retire", error)
+        plugin_name(result["retired"])
+    keys, current = set(), set()
+    for row in result["versions"]:
+        check(isinstance(row, dict) and isinstance(row.get("release"), str)
+              and type(row.get("current")) is bool and isinstance(row.get("blockers"), list)
+              and all(isinstance(value, str) for value in row["blockers"])
+              and all(type(row.get(key)) is int and row[key] >= 0 for key in ("active", "pending")), error)
+        key = plugin_key(row.get("plugin_id"), row.get("artifact"))
+        check(key not in keys and not (row["current"] and key[0] in current), error)
+        keys.add(key)
+        if row["current"]:
+            current.add(key[0])
+        if row["release"]:
+            plugin_name(row["release"])
+    return dict(versions=result["versions"], retired=result["retired"])
+
+
+def running_plugin_host(host, values):
+    plugins = check_plugin_root(values)
+    uid, _ = recorded_owner(values)
+    check(plugins.lstat().st_uid == (os.geteuid() if uid is None else uid)
+          and (plugins / "versions").lstat().st_uid == plugins.lstat().st_uid, "invalid_plugin_ownership")
+    container = compose(host, "ps", "-q", "nas").decode().strip()
+    check(container and len(container.split()) == 1, "plugin_host_not_running")
+    item = json.loads(docker("container", "inspect", container))[0]
+    check(scoped(item) and item["State"]["Running"] and item["Image"] == image_id(values["NAS_IMAGE"]),
+          "service_image_mismatch")
+    binds = [m for m in item["Mounts"] if m.get("Destination") == "/plugins"
+             or m.get("Destination", "").startswith("/plugins/")]
+    check(len(binds) == 1 and binds[0]["Destination"] == "/plugins" and binds[0]["Type"] == "bind"
+          and binds[0]["Source"] == str(plugins) and binds[0].get("RW") is False, "unsafe_plugin_mount")
+
+
+def plugin_action(action, args):
+    host = pointer("current")
+    check(host and host == args.host_release, "current_release_changed")
+    values = read_env(env_path(host))
+    running_plugin_host(host, values)
+    before = rollout(host, "plugin-status")
+    if action == "plugin-status":
+        facts.update(before)
+        return
+    if action == "plugin-stage":
+        with read_bundle(root / "plugins") as bundle:
+            stage_plugin(args.release, bundle, recorded_owner(values))
+        return
+    versions = root / "plugins" / "versions"
+    if action == "plugin-activate":
+        release = plugin_name(args.release)
+        directory = versions / release
+        entries, companions = verify_plugins_tree(directory, release)
+        check(sha256_file(directory / "plugins.json") == args.plugin_manifest_sha256, "plugin_manifest_changed")
+        key = entries[0]["plugin_id"], entries[0]["artifact"]
+        arguments = (release,)
+        facts.update(release=release, companions=companions)
+    else:
+        key = plugin_key(args.plugin_id, args.artifact)
+        target = next((v for v in before["versions"] if (v["plugin_id"], v["artifact"]) == key), None)
+        check(target, "unknown_plugin_artifact")
+        release = target["release"]
+        directory = versions / release if release else root / "plugins"
+        entries, _ = verify_plugins_tree(directory, release)
+        check(any((row["plugin_id"], row["artifact"]) == key for row in entries), "plugin_manifest_changed")
+        arguments = key
+    if action == "plugin-retire" and release:
+        _, binds = release_refs(set((root / "releases").glob("*.env")))
+        mounts = read_mounts()
+        check(not any(paths_overlap(directory, other, mounts) for other in binds), "external_release_bind")
+        identity = object_identity(directory)
+    started = time.monotonic()
+    try:
+        result = rollout(host, action, *arguments)
+    except Refused:
+        facts["versions"] = before["versions"]
+        raise
+    facts.update(result, handshake_elapsed_s=round(time.monotonic() - started, 3))
+    if action == "plugin-retire":
+        check(not any((v["plugin_id"], v["artifact"]) == key for v in result["versions"]),
+              "plugin_retirement_blocked")
+        if result["retired"]:
+            check(release == result["retired"] and not any(v["release"] == release for v in result["versions"]),
+                  "plugin_retirement_unconfirmed")
+            rmtree_same_dev(directory, expected_identity=identity)
+            with history_dir(versions) as fd:
+                os.fsync(fd)
+            facts["removed_release"] = release
+    else:
+        check(any((v["plugin_id"], v["artifact"]) == key and v["release"] == release and v["current"]
+                  for v in result["versions"]), "plugin_activation_unconfirmed")
 
 
 def drain(release):
@@ -1888,8 +2075,10 @@ def locked(action, args):
             check("scratch_root" not in reg and "scratch_identity" not in reg, "wrong_project_root")
         if reg.get("pending_layout_upgrade") and action != "upgrade-layout":
             raise Refused("layout_upgrade_incomplete")
-        assert_ownership(*resources())
-        is_read_only = (action in ("state", "upgrade-layout")) or (action in ("prune", "install-deploy", "history-input") and not args.apply)
+        plugins_only = action.startswith("plugin-") or (action == "state" and args.plugins_only)
+        assert_ownership(*resources(), plugins_only=plugins_only)
+        is_read_only = plugins_only or action in ("state", "upgrade-layout") or (
+            action in ("prune", "install-deploy", "history-input") and not args.apply)
         if session.get("pending_image"):
             check(session["pending_image"] not in image_ids(), "image_import_unconfirmed")
             if is_read_only:
@@ -1923,9 +2112,13 @@ def locked(action, args):
     elif action == "state":
         current = pointer("current")
         values = read_env(env_path(current)) if current else {}
-        facts.update(current=current, nas_image=values.get("NAS_IMAGE"), pg_image=values.get("PG_IMAGE"),
+        facts.update(current=current, nas_image=values.get("NAS_IMAGE"), session=session["session"],
+                     plugin_rollout=not current or values.get("PLUGIN_ROOT") == str(root / "plugins"))
+        if args.plugins_only:
+            return
+        facts.update(pg_image=values.get("PG_IMAGE"),
                      lan_ip=values.get("LAN_IP"), lan_port=values.get("LAN_PORT"), ephemeral=session["ephemeral"],
-                     session=session["session"], volume_root=str(volume_root),
+                     volume_root=str(volume_root),
                      scratch_root=str(scratch_root) if scratch_root is not None else None,
                      db_volume_shared_path=values.get("TROVE_NAS_DB_VOLUME_SHARED_PATH") or None,
                      images=sorted(image_ids()))
@@ -1943,7 +2136,12 @@ def locked(action, args):
     elif action == "import-image":
         import_image(args.release)
     elif action == "stage":
-        read_bundle(release)
+        with read_bundle(root) as bundle:
+            stage(release, bundle)
+    elif action.startswith("plugin-"):
+        check(SCRIPT == root / "deploy" and sha256_file(SCRIPT) == reg["deploy_sha256"],
+              "wrong_installed_deploy")
+        plugin_action(action, args)
     elif action == "profile-material":
         check((session["ephemeral"] or args.allow_formal_profile) and release == pointer("current"),
               "ephemeral_profile_required")
@@ -1986,8 +2184,14 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["bootstrap", "state", "stage", "import-image", "init", "deploy",
                                            "rollback", "stop", "prune", "ephemeral-down", "abort", "profile-material",
+                                           "plugin-stage", "plugin-activate", "plugin-status", "plugin-select", "plugin-retire",
                                            "history-input", "install-deploy", "upgrade-layout"])
     parser.add_argument("release", nargs="?")
+    parser.add_argument("--host-release")
+    parser.add_argument("--plugins-only", action="store_true")
+    parser.add_argument("--plugin-manifest-sha256")
+    parser.add_argument("--plugin-id")
+    parser.add_argument("--artifact")
     parser.add_argument("--project")
     parser.add_argument("--root")
     parser.add_argument("--volume-root")
@@ -2007,6 +2211,7 @@ def main():
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--apply", action="store_true")
     args = parser.parse_args(sys.argv[2:])
+    check(not args.plugins_only or args.action == "state", "invalid_plugin_preflight")
     root = safe_root(args.root if args.action == "bootstrap" else str(Path.cwd()))
     project = project_name(args.project) if args.project else None
     registry = Path(os.environ.get("TROVE_DEPLOY_REGISTRY", "/var/lib"))

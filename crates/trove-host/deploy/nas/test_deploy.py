@@ -1,4 +1,5 @@
-"""Exercise ownership transitions on temporary files with a simulated container and UID map."""
+"""Exercise release staging and ownership transitions on temporary files."""
+import hashlib
 import io
 import json
 import os
@@ -9,22 +10,97 @@ import unittest
 from unittest.mock import patch
 
 
+def deploy_namespace():
+    script = Path(__file__).with_name("deploy")
+    body = script.read_text().split("<<'PY'\n", 1)[1].rsplit("\ntry:\n    main()", 1)[0]
+    namespace = {}
+    with patch.object(sys, "argv", ["deploy", str(script)]), patch.object(os, "fdopen", return_value=io.BytesIO()):
+        exec(compile(body, str(script), "exec"), namespace)
+    return namespace
+
+
+class PluginStaging(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.versions = self.root / "plugins/versions"
+        self.versions.mkdir(mode=0o700, parents=True)
+        self.ns = deploy_namespace()
+        self.ns["root"] = self.root
+        self.refused = self.ns["Refused"]
+
+    def stage(self, release="candidate", count=1, **changes):
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            bundle = Path(tmp)
+            entry = dict(plugin_id="synthetic.a", artifact="demo:1", env={})
+            for n, field in enumerate(("executable", "browser_credentials")):
+                asset = bundle / f"asset{n}"
+                asset.write_bytes(field.encode())
+                entry[field] = asset.name
+                entry[field + "_sha256"] = hashlib.sha256(asset.read_bytes()).hexdigest()
+            entry.update(changes)
+            (bundle / "request.json").write_text(json.dumps(dict(kind="plugin", plugins=[entry] * count)))
+            self.ns["stage_plugin"](release, bundle, (None, None))
+
+    def test_bad_uploads_never_publish_a_release(self):
+        for changes in ({"executable_sha256": "0" * 64}, {"browser_credentials_sha256": "1" * 64},
+                        {"plugin_id": "x" * 97}, {"plugin_id": "bad/id"}, {"env": {"WEFT_MEDIA_REMUX_WORKER": "x"}},
+                        {"executable": "../asset0"}, {"count": 0}, {"count": 2},
+                        {"release": "../escape"}, {"release": "_invalid"}, {"release": "x" * 97}):
+            with self.subTest(keys=changes.keys()), self.assertRaises(self.refused):
+                self.stage(**changes)
+            self.assertEqual(list(self.versions.iterdir()), [])
+        self.stage(release="x" * 96)
+        self.assertTrue((self.versions / ("x" * 96) / "plugins.json").is_file())
+
+    def test_version_must_remain_a_closed_tree_of_private_immutable_assets(self):
+        for name, field in enumerate(("executable", "browser_credentials")):
+            release = str(name)
+            self.stage(release=release)
+            directory = self.versions / release
+            verify = self.ns["verify_plugins_tree"]
+            asset, = directory.glob(field + "-*")
+            mode = asset.stat().st_mode & 0o777
+            asset.chmod(0o600)
+            with self.assertRaisesRegex(self.refused, "invalid_plugin_asset"):
+                verify(directory, release)
+            asset.write_bytes(b"mutated")
+            asset.chmod(mode)
+            with self.assertRaisesRegex(self.refused, "plugin_sha256_mismatch"):
+                verify(directory, release)
+            asset.unlink()
+            other = self.root / field
+            other.write_bytes(field.encode())
+            other.chmod(mode)
+            asset.symlink_to(other)
+            with self.assertRaisesRegex(self.refused, "invalid_plugin_asset"):
+                verify(directory, release)
+            asset.unlink()
+            os.link(other, asset)
+            with self.assertRaisesRegex(self.refused, "invalid_plugin_asset"):
+                verify(directory, release)
+            other.unlink()
+            (directory / "unrelated").touch()
+            with self.assertRaisesRegex(self.refused, "unexpected_plugin_assets"):
+                verify(directory, release)
+
+
 class Ownership(unittest.TestCase):
     def setUp(self):
-        script = Path(__file__).with_name("deploy")
-        body = script.read_text().split("<<'PY'\n", 1)[1].rsplit("\ntry:\n    main()", 1)[0]
-        self.ns = {}
-        with patch.object(sys, "argv", ["deploy", str(script)]), patch.object(os, "fdopen", return_value=io.BytesIO()):
-            exec(compile(body, str(script), "exec"), self.ns)
+        self.ns = deploy_namespace()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.volume = self.root / "volume"
         self.scratch = self.root / "remux-scratch"
-        self.plugin = self.root / "releases/r1/plugins"
-        for path in (self.volume, self.scratch, self.root / "input", self.root / "config", self.plugin):
+        self.plugin = self.root / "plugins"
+        for path in (self.volume, self.scratch, self.root / "input", self.root / "config", self.root / "releases",
+                     self.plugin, self.plugin / "versions"):
             path.mkdir(mode=0o700, parents=True)
         (self.plugin / "plugins.json").write_text('{"plugins":[]}')
+        (self.plugin / "plugins.json").chmod(0o400)
+        (self.root / "config/nas.json").write_text('{"plugins_file":"/plugins/plugins.json"}')
         (self.plugin / "asset").write_text("executable")
         (self.volume / "object").write_text("data")
         (self.root / "config/pg-password").touch()
@@ -49,6 +125,7 @@ class Ownership(unittest.TestCase):
                        valid_images=lambda release: None, resolve_nas_ugid=lambda image, *args: self.next
                        if image == self.target else (None, None), compose=self.compose,
                        docker=lambda *args: b"true image", list_cli=self.cli,
+                       rollout=lambda *args: {"versions": [], "retired": ""},
                        resources=lambda: ([{"Id": "test", "State": {"Running": bool(self.active)}}], []),
                        scoped=lambda container: True, assert_ownership=lambda *args: None)
         self.refused = self.ns["Refused"]
@@ -92,14 +169,15 @@ class Ownership(unittest.TestCase):
         return b"service"
 
     def stage(self, release="r2"):
-        request = dict(base=self.active, nas_image=self.target, replace_manifest=False)
+        request = dict(kind="host", base=self.active, nas_image=self.target, plugins=[])
         (self.root / "request.json").write_text(json.dumps(request))
         self.ns["stage"](release, self.root)
 
     def assert_release(self, release, owner):
         self.assertEqual(self.active, release)
         self.assertEqual(self.ns["pointer"]("current"), release)
-        for path in (self.volume, self.volume / "object", self.scratch, self.root / "config", self.root / "input"):
+        for path in (self.volume, self.volume / "object", self.scratch, self.root / "config", self.root / "input",
+                     self.plugin, self.plugin / "asset"):
             st = path.lstat()
             self.assertEqual((st.st_uid, st.st_gid), owner, path)
         self.assertNotIn((self.root / "config/pg-password").stat().st_ino, self.owners)
@@ -111,7 +189,7 @@ class Ownership(unittest.TestCase):
         self.assertFalse((self.root / "releases/r2").exists())
         self.free = self.ns["SCRATCH_MIN_FREE_BYTES"]
         self.stage()
-        self.assertFalse((self.plugin / "asset").samefile(self.root / "releases/r2/plugins/asset"))
+        self.assertFalse((self.root / "releases/r2/plugins").exists())
         self.busy = True
         with self.assertRaisesRegex(self.refused, "jobs_or_routes_active"):
             self.ns["activate"]("r2")
@@ -123,6 +201,16 @@ class Ownership(unittest.TestCase):
         with self.assertRaisesRegex(self.refused, "invalid_owned_path"):
             self.ns["activate"]("r2")
         self.assertNotIn(self.volume.stat().st_ino, self.owners)
+        self.assert_release("r1", self.host)
+
+    def test_owner_transfer_refuses_external_plugin_hardlinks(self):
+        self.stage()
+        other = self.root / "unmanaged"
+        other.write_bytes(b"external")
+        os.link(other, self.plugin / "unmanaged")
+        with self.assertRaisesRegex(self.refused, "invalid_plugin_tree"):
+            self.ns["activate"]("r2")
+        self.assertNotIn(other.stat().st_ino, self.owners)
         self.assert_release("r1", self.host)
 
     def test_only_verified_stops_permit_transfer(self):
@@ -164,6 +252,6 @@ class Ownership(unittest.TestCase):
 
         with patch.object(os, "listdir", check_scan):
             self.stage("r3")
-            self.assertTrue((self.root / "releases/r2/plugins/asset").samefile(self.root / "releases/r3/plugins/asset"))
+            self.assertEqual(self.ns["read_env"](self.root / "releases/r3.env")["PLUGIN_ROOT"], str(self.plugin))
             self.ns["activate"]("r3")
         self.assert_release("r3", self.next)
