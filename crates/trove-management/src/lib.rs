@@ -79,7 +79,9 @@ pub use runtime::scheduler::publications::{
 #[cfg(unix)]
 pub use runtime::subscription_pull;
 #[cfg(unix)]
-pub use runtime::versions::{PluginInput, PluginVersion, PluginVersions};
+pub use runtime::versions::{
+    ExecutorVersion, ExecutorVersions, PluginInput, PluginVersion, PluginVersions,
+};
 #[cfg(unix)]
 pub use runtime::{
     CaptureWritebackPage, DrainStatus, Execution, JobProgressStream, Management,

@@ -11,6 +11,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod executors;
+pub use executors::{ExecutorVersion, ExecutorVersions};
+
 pub type PluginInput = (Registration, Option<Declaration>);
 type Key = (String, String);
 
@@ -44,12 +47,15 @@ struct Entry {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Index {
+    executor: String,
+    executors: BTreeSet<String>,
     entries: Vec<Entry>,
     // Never allow a new executable to impersonate an earlier durable binding.
     retired: Vec<Entry>,
 }
 
 pub(super) struct Catalog {
+    load_executor: executors::Loader,
     path: PathBuf,
     index: Index,
 }
@@ -74,7 +80,26 @@ impl Index {
             .collect()
     }
 
+    fn selection(&self) -> store::ExecutionDefaults {
+        store::ExecutionDefaults {
+            plugins: self.defaults(),
+            executor: self.executor.clone(),
+        }
+    }
+
     fn validate(&self) -> Result<()> {
+        if !self.executors.contains(store::BUILTIN)
+            || !self.executors.contains(&self.executor)
+            || self.executors.iter().any(|v| {
+                v != store::BUILTIN
+                    && (v.len() != 64
+                        || !v
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            })
+        {
+            return Err(invalid());
+        }
         let defaults = self.defaults();
         let mut seen = BTreeSet::new();
         let mut releases = BTreeSet::new();
@@ -99,6 +124,8 @@ impl Index {
         let value = match fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| invalid())?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self {
+                executor: store::BUILTIN.into(),
+                executors: BTreeSet::from([store::BUILTIN.into()]),
                 entries: initial
                     .keys()
                     .map(|key| Entry {
@@ -161,8 +188,9 @@ fn validate_view(table: &plugins::PluginTable, candidate: &RegisteredPlugin) -> 
 }
 
 impl Management {
-    async fn launch_version(
+    async fn launch_in(
         &self,
+        registry: &PluginRegistry,
         (registration, declaration): PluginInput,
     ) -> Result<RegisteredPlugin> {
         let (id, artifact) = key(&registration);
@@ -170,10 +198,10 @@ impl Management {
             validate_declaration(declaration, &id, &artifact)?;
         let restart_spec = RestartSpec::from_registration(&registration);
         let uses_scratch = plugins::registration_uses_scratch(&registration);
-        let handle = self.host.register_version(registration).await?;
+        let handle = registry.launch(registration).await?;
         let metadata = ProviderManifestMetadata::parse(&handle.manifest().metadata);
         if self.stop.is_cancelled() || metadata.is_err() || handle.is_stopped() {
-            let _ = self.host.remove_version(&id, &artifact).await;
+            let _ = registry.unload(&id, &artifact).await;
             return Err(invalid());
         }
         Ok(RegisteredPlugin {
@@ -199,6 +227,17 @@ impl Management {
         path: PathBuf,
         base: Vec<PluginInput>,
         load: impl Fn(&str) -> Result<PluginInput> + Send + 'static,
+    ) -> Result<()> {
+        self.restore_nas_plugin_versions(path, base, load, |_| Err(invalid()))
+            .await
+    }
+
+    pub async fn restore_nas_plugin_versions(
+        &self,
+        path: PathBuf,
+        base: Vec<PluginInput>,
+        load: impl Fn(&str) -> Result<PluginInput> + Send + 'static,
+        load_executor: impl Fn(&str) -> Result<PathBuf> + Send + Sync + 'static,
     ) -> Result<()> {
         let _work = self.admit_work()?;
         let mut guard = self.registration_lock.lock().await;
@@ -233,12 +272,19 @@ impl Management {
             }) {
                 return Err(invalid());
             }
-            Ok((Catalog { path, index }, inputs))
+            Ok((
+                Catalog {
+                    path,
+                    index,
+                    load_executor: Arc::new(load_executor),
+                },
+                inputs,
+            ))
         })
         .await??;
         let mut launches =
             futures::stream::iter(inputs.into_iter().map(|(entry, input)| async move {
-                self.launch_version(input)
+                self.launch_in(&self.registry, input)
                     .await
                     .map(|plugin| (entry, plugin))
             }))
@@ -257,8 +303,9 @@ impl Management {
             self.diagnostics
                 .register(id, plugin.metadata.diagnostics.clone());
         }
-        let defaults = catalog.index.defaults();
-        let ids = defaults.keys().cloned().collect::<Vec<_>>();
+        self.restore_executors(&catalog, &mut table).await?;
+        let defaults = catalog.index.selection();
+        let ids = defaults.plugins.keys().cloned().collect::<Vec<_>>();
         *self.store.plugin_defaults.write().await = Some(defaults);
         *self.plugins.lock().await = table;
         *guard = Some(catalog);
@@ -275,7 +322,7 @@ impl Management {
         let catalog = guard.as_ref().ok_or_else(invalid)?;
         let usage = self.plugin_usage().await?;
         let plugins = self.plugins.lock().await;
-        report(&catalog.index, &plugins, &usage)
+        report(&catalog.index, &plugins, &usage.plugins)
     }
 
     pub async fn activate_plugin_version(
@@ -322,7 +369,7 @@ impl Management {
             if retire && let Some(old) = next.retired.iter().find(|old| old.key == k) {
                 let usage = owner.plugin_usage().await?;
                 let table = owner.plugins.lock().await;
-                let mut status = report(&catalog.index, &table, &usage)?;
+                let mut status = report(&catalog.index, &table, &usage.plugins)?;
                 status.retired = old.release.clone();
                 return Ok(status);
             }
@@ -345,7 +392,7 @@ impl Management {
                         release,
                         current: true,
                     };
-                    candidate = Some(owner.launch_version(*input).await?);
+                    candidate = Some(owner.launch_in(&owner.registry, *input).await?);
                     entry
                 }
                 Change::Select | Change::Retire => {
@@ -376,15 +423,28 @@ impl Management {
                     ..entry.clone()
                 });
             }
-            let result = owner
-                .commit_version(catalog, next, &k, &mut candidate, retire)
-                .await;
+            let mut staged = None;
+            let result = async {
+                if !retire {
+                    staged = owner
+                        .prepare_plugin_executor(catalog, &k, candidate.as_ref())
+                        .await?;
+                }
+                owner
+                    .commit_version(catalog, next, &k, &mut candidate, retire, &mut staged)
+                    .await
+            }
+            .await;
+            if let Some(unused) = staged {
+                unused.discard().await;
+            }
             if let Some(unused) = candidate {
                 drop(unused);
                 let _ = owner.host.remove_version(&k.0, &k.1).await;
             }
             let mut report = result?;
             if retire {
+                executors::release_plugin(&owner.plugins, &k).await?;
                 owner.host.remove_version(&k.0, &k.1).await?;
                 report.retired = entry.release;
             } else {
@@ -402,6 +462,7 @@ impl Management {
         k: &Key,
         candidate: &mut Option<RegisteredPlugin>,
         retire: bool,
+        staged: &mut Option<executors::Staged>,
     ) -> Result<PluginVersions> {
         // Admission holds a read guard through binding commit, or the subscription
         // gate through selection and creation of a frozen subscription attempt.
@@ -418,12 +479,13 @@ impl Management {
         // A final borrowed client can still commit the first durable pin. Observe
         // zero borrowers BEFORE taking the snapshot, excluding new borrows until
         // the generation has been removed.
-        if retire && in_use(selected) {
+        if retire && (in_use(selected) || executors::in_use_for(&table, k).await) {
             return Err(Error::Conflict);
         }
         let usage = self.plugin_usage().await?;
         if retire
             && usage
+                .plugins
                 .get(k)
                 .is_some_and(|u| u.active != 0 || u.pending != 0)
         {
@@ -465,9 +527,12 @@ impl Management {
                     .insert((k.0.clone(), old.handle.manifest().artifact.clone()), old);
             }
         }
-        *defaults = Some(next.defaults());
+        if let Some(staged) = staged.take() {
+            staged.install(&mut table).await;
+        }
+        *defaults = Some(next.selection());
         catalog.index = next;
-        let status = report(&catalog.index, &table, &usage)?;
+        let status = report(&catalog.index, &table, &usage.plugins)?;
         drop(table);
         let path = catalog.path.clone();
         tokio::task::spawn_blocking(move || {

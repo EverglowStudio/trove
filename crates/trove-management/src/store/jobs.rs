@@ -6,6 +6,7 @@ use weft_storage::items::ItemSpaceKey;
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Binding {
+    pub executor: String,
     pub start_on_submit: bool,
     pub recovery_start: Option<Start>,
     pub source_id: String,
@@ -167,7 +168,10 @@ impl ManagementStore {
                 return Err(Error::Disabled);
             }
             if let Some(defaults) = defaults.as_ref() {
-                let current = defaults.get(&source.provider).ok_or(Error::NotFound)?;
+                let current = defaults
+                    .plugins
+                    .get(&source.provider)
+                    .ok_or(Error::NotFound)?;
                 if submit.artifact.is_empty() {
                     submit.artifact.clone_from(current);
                 } else if current != &submit.artifact {
@@ -182,6 +186,7 @@ impl ManagementStore {
                 &self.node_id,
             )?;
             let mut binding = Binding {
+                executor: executor(defaults.as_ref()),
                 start_on_submit,
                 recovery_start: start_on_submit
                     .then(|| anonymous_start(&submit.command_id, &source.provider)),

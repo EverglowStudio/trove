@@ -148,6 +148,23 @@ impl RestartSpec {
         })
     }
 
+    pub(super) fn in_executor(&self, path: &std::path::Path) -> Registration {
+        let mut spec = self.clone();
+        spec.args.splice(
+            0..0,
+            [
+                OsString::from("executor"),
+                OsString::from(&self.plugin_id),
+                OsString::from(&self.artifact),
+                self.path.clone().into_os_string(),
+            ],
+        );
+        spec.path = path.to_owned();
+        spec.startup_timeout = self.startup_timeout.saturating_add(Duration::from_secs(5));
+        spec.shutdown_timeout = self.shutdown_timeout.saturating_add(Duration::from_secs(2));
+        spec.to_registration()
+    }
+
     fn to_registration(&self) -> Registration {
         let mut executable = Executable::new(&self.path);
         executable.args.clone_from(&self.args);
@@ -208,6 +225,7 @@ pub(crate) type RegisteredPlugins = Arc<tokio::sync::Mutex<PluginTable>>;
 
 #[derive(Default)]
 pub(crate) struct PluginTable {
+    pub(super) executors: BTreeMap<String, PluginRegistry>,
     pub(super) current: BTreeMap<String, RegisteredPlugin>,
     pub(super) retained: BTreeMap<(String, String), RegisteredPlugin>,
 }
@@ -280,6 +298,7 @@ pub(crate) fn is_respawnable_failure(error: &weft_plugin_host::Error) -> bool {
 
 #[derive(Clone)]
 pub(crate) struct PluginRegistry {
+    executor: Option<String>,
     pub(crate) plugins: RegisteredPlugins,
     host: Arc<Host>,
     observer: Arc<dyn PluginObserver>,
@@ -316,6 +335,7 @@ impl PluginRegistry {
         stop: CancellationToken,
     ) -> Self {
         Self {
+            executor: None,
             plugins: Default::default(),
             host,
             observer,
@@ -323,6 +343,48 @@ impl PluginRegistry {
             diagnostics,
             clock,
             stop,
+        }
+    }
+
+    pub(super) fn group(&self, version: &str) -> Self {
+        Self {
+            executor: Some(version.to_owned()),
+            plugins: Default::default(),
+            ..self.clone()
+        }
+    }
+
+    pub(super) async fn for_run(&self, version: &str) -> Result<Self> {
+        if version == store::BUILTIN {
+            return Ok(self.clone());
+        }
+        self.plugins
+            .lock()
+            .await
+            .executors
+            .get(version)
+            .cloned()
+            .ok_or(Error::Conflict)
+    }
+
+    pub(super) async fn launch(
+        &self,
+        reg: Registration,
+    ) -> Result<PluginHandle, weft_plugin_host::Error> {
+        match self.executor.as_deref() {
+            None => self.host.register_version(reg).await,
+            Some(version) => self.host.register_executor(version, reg).await,
+        }
+    }
+
+    pub(super) async fn unload(
+        &self,
+        id: &str,
+        artifact: &str,
+    ) -> Result<weft_plugin_host::ExitReport, weft_plugin_host::Error> {
+        match self.executor.as_deref() {
+            None => self.host.remove_version(id, artifact).await,
+            Some(version) => self.host.remove_executor(version, id, artifact).await,
         }
     }
 
@@ -571,7 +633,7 @@ impl PluginRegistry {
         // the authoritative drained failure (a late protocol violation can supersede an
         // earlier crash during `Host::remove` drain).
         if !detached_from_host {
-            let remove_result = self.host.remove_version(id, artifact).await;
+            let remove_result = self.unload(id, artifact).await;
             let post_drain_failure = self.observer.health(&old_handle).failure;
             let non_respawnable = match &remove_result {
                 Err(error) if !is_respawnable_failure(error) => Some(error.clone()),
@@ -640,7 +702,7 @@ impl PluginRegistry {
         }
 
         // Step 3: Spawn replacement WITHOUT holding `self.plugins`.
-        let new_handle = match self.host.register_version(spec.to_registration()).await {
+        let new_handle = match self.launch(spec.to_registration()).await {
             Ok(handle) => handle,
             Err(error) => {
                 // Retain the replacement handshake failure as authoritative quarantine state
@@ -666,7 +728,7 @@ impl PluginRegistry {
             .filter(|_| new_manifest.plugin_id == id && new_manifest.artifact == spec.artifact);
 
         let Some(metadata) = parsed_metadata else {
-            let _ = self.host.remove_version(id, artifact).await;
+            let _ = self.unload(id, artifact).await;
             let mut plugins = self.plugins.lock().await;
             if let Some(registered) = plugins.version_mut(id, artifact) {
                 registered.detached_from_host = true;
@@ -677,7 +739,7 @@ impl PluginRegistry {
         };
 
         if self.stop.is_cancelled() {
-            let _ = self.host.remove_version(id, artifact).await;
+            let _ = self.unload(id, artifact).await;
             let mut plugins = self.plugins.lock().await;
             if let Some(registered) = plugins.version_mut(id, artifact) {
                 registered.detached_from_host = true;
@@ -697,7 +759,7 @@ impl PluginRegistry {
             })
         {
             drop(plugins);
-            let _ = self.host.remove_version(id, artifact).await;
+            let _ = self.unload(id, artifact).await;
             let mut plugins = self.plugins.lock().await;
             if let Some(registered) = plugins.version_mut(id, artifact) {
                 registered.detached_from_host = true;
@@ -713,7 +775,7 @@ impl PluginRegistry {
             .is_some_and(|p| p.handle.manifest().artifact == artifact);
         let Some(registered) = plugins.version_mut(id, artifact) else {
             drop(plugins);
-            let _ = self.host.remove_version(id, artifact).await;
+            let _ = self.unload(id, artifact).await;
             return Err(Error::NotFound);
         };
 

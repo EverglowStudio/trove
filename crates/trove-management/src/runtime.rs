@@ -1243,6 +1243,17 @@ impl Management {
         self.close_enrichment().await;
         let _registration = self.registration_lock.lock().await;
         self.registry.drain_respawns().await;
+        let groups: Vec<_> = self
+            .plugins
+            .lock()
+            .await
+            .executors
+            .values()
+            .cloned()
+            .collect();
+        for group in groups {
+            group.drain_respawns().await;
+        }
         self.ingest.begin_close();
         let result = self.ingest.close().await;
         for execution in executions {

@@ -504,6 +504,7 @@ async fn prepared_lookup_is_complete_or_capacity_and_survives_actual_reopen() {
             ReleaseRecord::from_ensures(&p, epoch.clone(), records(&p, &epoch)).unwrap(),
         ));
         let value = store::Binding {
+            executor: store::BUILTIN.into(),
             capture_writeback: None,
             view: None,
             start_on_submit: false,

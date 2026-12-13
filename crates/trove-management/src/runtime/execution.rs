@@ -454,6 +454,9 @@ async fn run(
         )
         .await;
     }
+    // Only the lease owner prepares context, checkpoints and publishes. A
+    // worker can produce data only for the generation fixed by this binding.
+    let registry = registry.for_run(&binding.executor).await?;
     if let Some(root) = binding.request.expected_root.as_ref() {
         store
             .reserve_publication_owner(ingest.jobs(), &binding.request, None, root)

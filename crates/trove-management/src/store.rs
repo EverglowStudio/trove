@@ -54,6 +54,17 @@ pub(crate) struct HostPaths {
     pub(crate) database_volume_shared_path: Option<std::path::PathBuf>,
 }
 
+pub(crate) const BUILTIN: &str = "builtin";
+
+pub(crate) struct ExecutionDefaults {
+    pub plugins: std::collections::BTreeMap<String, String>,
+    pub executor: String,
+}
+
+pub(crate) fn executor(defaults: Option<&ExecutionDefaults>) -> String {
+    defaults.map_or_else(|| BUILTIN.to_owned(), |d| d.executor.clone())
+}
+
 /// Borrows the platform pool. It does not close the database or start workers.
 #[derive(Clone)]
 pub struct ManagementStore {
@@ -66,8 +77,7 @@ pub struct ManagementStore {
     job_budget: JobBudget,
     // The NAS selector is held through commit of a new binding. Command replays
     // compare their original input before consulting today's deployment.
-    pub(crate) plugin_defaults:
-        std::sync::Arc<tokio::sync::RwLock<Option<std::collections::BTreeMap<String, String>>>>,
+    pub(crate) plugin_defaults: std::sync::Arc<tokio::sync::RwLock<Option<ExecutionDefaults>>>,
     pub(crate) subscription_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub(crate) schedule_changed: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) inventory_wake: std::sync::Arc<tokio::sync::Notify>,

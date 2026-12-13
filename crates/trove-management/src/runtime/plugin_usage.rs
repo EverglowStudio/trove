@@ -37,10 +37,14 @@ pub(super) struct Usage {
     pub(super) oldest_ms: Option<i64>,
 }
 
-type Counts = BTreeMap<(String, String), Usage>;
+#[derive(Debug, Default)]
+pub(super) struct Counts {
+    pub plugins: BTreeMap<(String, String), Usage>,
+    pub executors: BTreeMap<(String, String, String), Usage>,
+}
 
 impl Management {
-    pub(super) async fn plugin_usage(&self) -> Result<BTreeMap<(String, String), Usage>> {
+    pub(super) async fn plugin_usage(&self) -> Result<Counts> {
         snapshot(&self.platform, &self.store.node_id).await
     }
 }
@@ -59,7 +63,7 @@ async fn snapshot(platform: &Store, node: &str) -> Result<Counts> {
         db.begin().await?
     };
     let result = async {
-        let mut counts = Counts::new();
+        let mut counts = Counts::default();
         files(&tx, node, &mut counts).await?;
         active_subscriptions(&tx, node, &mut counts).await?;
         external(&tx, node, &mut counts).await?;
@@ -79,7 +83,15 @@ fn pin(
 ) -> Result<()> {
     store::text(&provider, 256)?;
     store::text(&artifact, 256)?;
-    let usage = counts.entry((provider, artifact)).or_default();
+    observe(
+        counts.plugins.entry((provider, artifact)).or_default(),
+        active,
+        started,
+    );
+    Ok(())
+}
+
+fn observe(usage: &mut Usage, active: bool, started: Option<i64>) {
     if active {
         usage.active += 1;
         if let Some(ms) = started {
@@ -88,7 +100,6 @@ fn pin(
     } else {
         usage.pending += 1;
     }
-    Ok(())
 }
 
 // Bound decoded payloads independently of the number of retained receipts.
@@ -143,7 +154,7 @@ fn job(
     row: &QueryResult,
     request: SubmitJob,
     node: &str,
-    retry_failed: bool,
+    executor: Option<String>,
 ) -> Result<()> {
     let state: Option<String> = row.try_get("", "job_state")?;
     let digest: Option<String> = row.try_get("", "request_digest")?;
@@ -161,10 +172,19 @@ fn job(
         None | Some("pending" | "paused") => false,
         // Explicit Start can reclaim a full file job. A failed publication
         // command, in contrast, only replays its saved receipt.
-        Some("failed") if retry_failed => false,
+        Some("failed") if executor.is_some() => false,
         Some("completed" | "cancelled" | "failed") => return Ok(()),
         Some(_) => return Err(Error::Schema),
     };
+    if let Some(executor) = executor {
+        store::text(&executor, 256)?;
+        let key = (
+            executor,
+            request.plugin_id.clone(),
+            request.artifact.clone(),
+        );
+        observe(counts.executors.entry(key).or_default(), active, started);
+    }
     pin(counts, request.plugin_id, request.artifact, active, started)
 }
 
@@ -207,7 +227,7 @@ async fn files(tx: &DatabaseTransaction, node: &str, counts: &mut Counts) -> Res
         {
             return Ok(());
         }
-        job(counts, row, binding.request, node, true)
+        job(counts, row, binding.request, node, Some(binding.executor))
     })
     .await
 }
@@ -243,14 +263,14 @@ async fn active_subscriptions(
     join_job(&mut query, command);
     scan(tx, query, ("s", "subscription_item_id"), |row| {
         let run = runs::Model::from_query_result(row, "")?;
-        let (request, dry) = match subscriptions::preview_request(&run)? {
-            Some(request) => (request, true),
+        let (request, executor) = match subscriptions::preview_request(&run)? {
+            Some(request) => (request, None),
             None => {
                 let binding = store::decode_binding(&row.try_get::<Vec<u8>>("", "payload")?)?;
                 if binding.source_id != run.subscription_item_id {
                     return Err(Error::Schema);
                 }
-                (binding.request, false)
+                (binding.request, Some(binding.executor))
             }
         };
         request.validate()?;
@@ -262,14 +282,14 @@ async fn active_subscriptions(
         {
             return Err(Error::Schema);
         }
-        if dry {
+        if executor.is_none() {
             let active = run.state == "running"
                 && row
                     .try_get::<Option<String>>("", "paused_reason")?
                     .is_none();
             pin(counts, request.plugin_id, request.artifact, active, None)
         } else {
-            job(counts, row, request, node, true)
+            job(counts, row, request, node, executor)
         }
     })
     .await
@@ -359,7 +379,7 @@ async fn external(tx: &DatabaseTransaction, node: &str, counts: &mut Counts) -> 
         if !matches!(state.as_deref(), Some("completed" | "cancelled" | "failed")) {
             publishing.insert(row.try_get::<String>("", "operation_id")?);
         }
-        job(counts, row, plan.request, node, false)
+        job(counts, row, plan.request, node, None)
     })
     .await?;
 
@@ -536,7 +556,10 @@ mod tests {
         }
 
         async fn check(&self, expected: &[(&str, u64, u64)]) -> Option<i64> {
-            let counts = snapshot(&self.platform, &self.store.node_id).await.unwrap();
+            let counts = snapshot(&self.platform, &self.store.node_id)
+                .await
+                .unwrap()
+                .plugins;
             assert_eq!(counts.len(), expected.len(), "{counts:?}");
             let mut started = None;
             for &(artifact, active, pending) in expected {
