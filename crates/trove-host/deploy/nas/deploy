@@ -33,6 +33,8 @@ LEGACY_BINDS = ("pg", "volume", "config", "plugins", "input", "releases")
 BINDS = ("pg", "volume", "scratch", "config", "plugins", "input", "releases")
 SCRATCH_DIR_NAME = "remux-scratch"
 SCRATCH_MIN_FREE_BYTES = 64 * 1024**3
+DEFAULT_DRAIN_TIMEOUT = 30
+SHUTDOWN_GRACE = 30
 SCRIPT = Path(sys.argv[1]).resolve()
 SOURCE = os.fdopen(3, "rb")
 facts = {}
@@ -147,15 +149,23 @@ def save_session():
     write(root / "session-manifest.json", json.dumps(session), replace=True)
 
 
-def docker(*args, stdin=None):
+def docker(*args, stdin=None, timeout=None):
     return subprocess.run(["docker", *map(str, args)], stdin=stdin or subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=timeout).stdout
 
 
-def inventory(kind):
+def time_left(deadline):
+    if deadline is None:
+        return None
+    seconds = deadline - time.monotonic()
+    check(seconds > 0, "drain_timeout")
+    return seconds
+
+
+def inventory(kind, deadline=None):
     args = ("ps", "-aq") if kind == "container" else ("network", "ls", "-q")
-    ids = docker(*args).decode().split()
-    return json.loads(docker(kind, "inspect", *ids)) if ids else []
+    ids = docker(*args, timeout=time_left(deadline)).decode().split()
+    return json.loads(docker(kind, "inspect", *ids, timeout=time_left(deadline))) if ids else []
 
 
 def labels(obj):
@@ -168,8 +178,8 @@ def scoped(obj):
             or obj.get("Name", "").lstrip("/") in (project + "_default", project + "-nas-1", project + "-pg-1"))
 
 
-def resources():
-    return inventory("container"), inventory("network")
+def resources(deadline=None):
+    return inventory("container", deadline), inventory("network", deadline)
 
 
 def assert_ownership(containers, networks, *, plugins_only=False):
@@ -177,8 +187,8 @@ def assert_ownership(containers, networks, *, plugins_only=False):
     for obj in containers + networks:
         if scoped(obj):
             tags = labels(obj)
-            expected = {"managed": "true", "project": project, "session": session["session"],
-                        "ephemeral": str(session["ephemeral"]).lower()}
+            expected = {"managed": "true", "project": project, "session": session["session"] if session else "",
+                        "ephemeral": str(session["ephemeral"]).lower() if session else "false"}
             check(all(tags.get(LABEL + key) == val for key, val in expected.items()), "foreign_project_resource")
     for net in networks:
         if scoped(net):
@@ -186,6 +196,9 @@ def assert_ownership(containers, networks, *, plugins_only=False):
     # Rollouts never touch the host release, PG, scratch or library. A separate
     # analyzer may keep those mounted, but must never bind the plugin tree.
     roots = (root / "plugins",) if plugins_only else owned_roots()
+    if not session:
+        roots += tuple(Path(m["Source"]).resolve() for c in containers if scoped(c)
+                       for m in c.get("Mounts", []) if m.get("Type") == "bind")
     mounts = read_mounts()
     for obj in containers:
         if not scoped(obj):
@@ -1150,12 +1163,21 @@ def prepare_release(release, values):
 
 
 def selected_plugins(release):
-    return sorted((row["plugin_id"], row["artifact"], row["release"])
-                  for row in rollout(release, "plugin-status")["versions"] if row["current"])
+    selected, companions = [], {}
+    for row in rollout(release, "plugin-status")["versions"]:
+        key = row["plugin_id"], row["artifact"]
+        version = row["release"]
+        if version:
+            rows, files = verify_plugins_tree(root / "plugins/versions" / version, version)
+            check((rows[0]["plugin_id"], rows[0]["artifact"]) == key, "plugin_handshake_mismatch")
+            if row["current"]:
+                companions.update(files)
+        if row["current"]:
+            selected.append((*key, version))
+    return sorted(selected), companions
 
 
-def start(release, check_scratch_space=True, restore_ownership=False, prepared=None, expected_plugins=None):
-    values, active_companions, (nas_uid, nas_gid) = prepared or prepare_release(release, read_env(env_path(release)))
+def check_release_scratch(values, owner, check_space):
     needs_scratch = b"${SCRATCH_ROOT" in (root / "compose.yaml").read_bytes()
     if session:
         target_scratch = scratch_root
@@ -1163,17 +1185,24 @@ def start(release, check_scratch_space=True, restore_ownership=False, prepared=N
         target_scratch = safe_root(values["SCRATCH_ROOT"]) if values.get("SCRATCH_ROOT") else None
         if needs_scratch:
             check(target_scratch is not None, "missing_release_bind")
-    if restore_ownership and session:
-        restore = prepare_ownership_change(values, (nas_uid, nas_gid))
-        restore()
     if target_scratch is not None:
-        verify_scratch_preflight(target_scratch, nas_uid, nas_gid, check_space=check_scratch_space,
+        verify_scratch_preflight(target_scratch, *owner, check_space=check_space,
                                  expected_identity=session["created_dirs"]["scratch"] if session else None,
                                  extra_binds=values)
+
+
+def start(release, check_scratch_space=True, restore_ownership=False, prepared=None, expected_plugins=None):
+    values, active_companions, owner = prepared or prepare_release(release, read_env(env_path(release)))
+    if restore_ownership and session:
+        require_host_stopped()
+        restore = prepare_ownership_change(values, owner)
+        restore()
+    check_release_scratch(values, owner, check_scratch_space)
+    require_host_stopped()
+    compose(release, "up", "--wait", "--wait-timeout", "90")
     if session and "drained_stop" in session:
         del session["drained_stop"]
         save_session()
-    compose(release, "up", "--wait", "--wait-timeout", "90")
     config = json.loads(compose(release, "config", "--format", "json"))
     for service in ("pg", "nas"):
         container = compose(release, "ps", "-q", service).decode().strip()
@@ -1183,7 +1212,7 @@ def start(release, check_scratch_space=True, restore_ownership=False, prepared=N
     verify = values.get("VERIFY_PLUGINS_MANIFEST", os.environ.get("VERIFY_PLUGINS_MANIFEST", ""))
     if session or (verify and verify not in ("false", "0")):
         if session:
-            active = selected_plugins(release)
+            active, selected_companions = selected_plugins(release)
             if not pointer("current"):
                 initial = json.loads((root / "plugins/plugins.json").read_text())["plugins"]
                 expected_plugins = sorted((p["plugin_id"], p["artifact"], "") for p in initial)
@@ -1191,12 +1220,7 @@ def start(release, check_scratch_space=True, restore_ownership=False, prepared=N
             expect = [(name, artifact) for name, artifact, _ in active]
             baseline = {name for name, _, version in active if not version}
             active_companions = {name: sha for name, sha in active_companions.items() if name in baseline}
-            for name, artifact, version in active:
-                if version:
-                    rows, companions = verify_plugins_tree(root / "plugins/versions" / version, version)
-                    check((rows[0]["plugin_id"], rows[0]["artifact"]) == (name, artifact),
-                          "plugin_handshake_mismatch")
-                    active_companions.update(companions)
+            active_companions.update(selected_companions)
         else:
             path = (Path(values["PLUGIN_ROOT"]) / "plugins.json" if verify in ("1", "true") else Path(verify))
             expect = [(p["plugin_id"], p["artifact"]) for p in json.loads(path.read_text())["plugins"]]
@@ -1206,43 +1230,45 @@ def start(release, check_scratch_space=True, restore_ownership=False, prepared=N
     return active_companions
 
 
-def activate(release, rollback=False):
+def activate(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT):
     old = pointer("current")
     previous = pointer("previous")
     values = read_env(env_path(release))
     base = values.get("BASE_RELEASE")
     if not rollback and old != release and base is not None:
         check((old or "") == base, "current_release_changed")
-    expected_plugins = None
+    prepared = prepare_release(release, values)
+    target_owner = prepared[2]
+    # Keep a validated rollback target even if a partial chown leaves mixed owners.
+    original = prepare_release(old, read_env(env_path(old))) if old and old != release else prepared
+    owner = original[2] if session else target_owner
+    check_release_scratch(values, owner, not rollback)
+    # Probe the exact image without mounting live state. Every replacement must itself be drainable.
+    commands = ["drain-begin", "drain-status", "drain-resume", "drain-seal"]
     if session:
-        check_plugin_root(values)
-        if old:
-            check_plugin_root(read_env(env_path(old)))
-            if any(c["State"]["Running"] for c in owned_containers()):
-                expected_plugins = selected_plugins(old)
-        # Probe the candidate's CLI without mounting any live state, before any stop or rollback.
+        commands.insert(0, "plugin-status")
+    for command in commands:
         try:
             docker("run", "--rm", "--network", "none", "--pull=never", "--entrypoint", "/usr/local/bin/trove-nas",
-                   image_id(values["NAS_IMAGE"]), "--config", "/config/nas.json", "rollout", "plugin-status", "--help")
+                   image_id(values["NAS_IMAGE"]), "--config", "/config/nas.json", "rollout", command, "--help")
         except subprocess.CalledProcessError:
-            raise Refused("plugin_rollout_unsupported_image") from None
-    prepared = None
-    if session and old and old != release:
-        owner = recorded_owner(read_env(env_path(old)))
-        target_owner = recorded_owner(values)
-        if owner != target_owner:
-            # Validate the candidate while shared binds still belong to the running release.
-            prepared = prepare_release(release, values)
-            if scratch_root is not None:
-                verify_scratch_preflight(scratch_root, *owner, check_space=not rollback,
-                                         expected_identity=session["created_dirs"]["scratch"], extra_binds=values)
-            ensure_drained(old, owned_containers(), allow_stopped=True)
+            raise Refused("plugin_rollout_unsupported_image" if command == "plugin-status"
+                          else "drain_unsupported_image") from None
+    change = prepare_ownership_change(values, target_owner) if owner != target_owner else None
+    selected = owned_containers()
+    host = nas_container(selected)
+    expected_plugins = None
+    if old:
+        if session and host and host["State"]["Running"]:
+            expected_plugins, _ = selected_plugins(old)
+        ensure_drained(old, selected, allow_stopped=True, timeout=drain_timeout)
+    else:
+        check(host is None, "untracked_host")
     started = time.monotonic()
     changing_owner = False
     try:
-        if prepared is not None:
-            stop_services(old)
-            change = prepare_ownership_change(values, target_owner)
+        if change:
+            stop_pg(old)
             changing_owner = True
             change()
         active_companions = start(release, check_scratch_space=not rollback, prepared=prepared,
@@ -1253,11 +1279,15 @@ def activate(release, rollback=False):
     except Exception:
         facts["handshake_elapsed_s"] = round(time.monotonic() - started, 3)
         facts["rolled_back"] = False
-        if old and old != release:
-            if changing_owner and any(c["State"]["Running"] for c in owned_containers()):
-                # A failed health check can leave the candidate running under its new UID.
-                stop_services(release)
-            start(old, check_scratch_space=False, restore_ownership=changing_owner, expected_plugins=expected_plugins)
+        if old:
+            # A failed health check can leave a candidate serving new work. Never replace it by force.
+            candidate = nas_container(owned_containers())
+            if candidate and candidate["State"]["Running"]:
+                drain_host(release, candidate, drain_timeout)
+            if changing_owner:
+                stop_pg(release)
+            start(old, check_scratch_space=False, restore_ownership=changing_owner, prepared=original,
+                  expected_plugins=expected_plugins)
             if pointer("previous") != previous:
                 if previous:
                     write(root / "previous", previous + "\n", replace=True)
@@ -1626,12 +1656,22 @@ def prepare_ownership_change(values, owner):
     else:
         check_nonroot_history_compatible()
     plugins = safe_root(values["PLUGIN_ROOT"])
-    guard_tree(plugins)
-    for path in plugins.rglob("*"):
-        info = path.lstat()
-        check(stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
-              "invalid_plugin_tree")
-    return prepare_tree_ownership(nas_binds((plugins,)), *owner)
+
+    def check_plugins():
+        guard_tree(plugins)
+        for path in plugins.rglob("*"):
+            info = path.lstat()
+            check(stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                  "invalid_plugin_tree")
+
+    check_plugins()
+    apply = prepare_tree_ownership(nas_binds((plugins,)), *owner)
+
+    def change():
+        check_plugins()
+        apply()
+
+    return change
 
 
 def init_config(request):
@@ -2082,8 +2122,9 @@ def rollout_action(action, args):
                   for v in result["versions"]), "plugin_activation_unconfirmed")
 
 
-def drain(release):
-    digest = list_cli(release, "status-digest", "--limit", "1")
+def verify_idle(cid, timeout):
+    digest = json.loads(docker("exec", cid, "trove", "--socket", "/volume/library/management.sock",
+                               "status-digest", "--limit", "1", timeout=timeout))
     for group, keys in (("workload", ("activeJobs", "queuedJobs")), ("routes", ("activeLeases", "queuedLeases"))):
         check(isinstance(digest.get(group), dict), "missing_drain_digest")
         for key in keys:
@@ -2098,40 +2139,176 @@ def stop_signature(containers):
                   for c in containers)
 
 
-def owned_containers():
-    containers, networks = resources()
+def owned_containers(deadline=None):
+    containers, networks = resources(deadline)
     assert_ownership(containers, networks)
     return [c for c in containers if scoped(c)]
 
 
-def ensure_drained(release, selected, allow_stopped):
+def nas_container(selected):
+    hosts = []
+    for item in selected:
+        service = labels(item).get("com.docker.compose.service")
+        check(service in ("nas", "pg") and not item["State"].get("Restarting"), "unexpected_service_state")
+        if service == "nas":
+            hosts.append(item)
+    check(len(hosts) <= 1, "ambiguous_host")
+    return hosts[0] if hosts else None
+
+
+def require_host_stopped():
+    host = nas_container(owned_containers())
+    check(not host or not host["State"]["Running"], "containers_still_running")
+
+
+def restart_policy(host):
+    policy = host["HostConfig"]["RestartPolicy"]
+    name = policy["Name"]
+    check(name in ("no", "always", "unless-stopped", "on-failure"), "unknown_restart_policy")
+    if name == "on-failure" and policy.get("MaximumRetryCount"):
+        return name + ":" + str(policy["MaximumRetryCount"])
+    return name
+
+
+def inspect_host(host, timeout=5):
+    item, = json.loads(docker("container", "inspect", host["Id"], timeout=timeout))
+    check(item["Id"] == host["Id"] and item["State"]["StartedAt"] == host["State"]["StartedAt"]
+          and not item["State"].get("Restarting"), "drain_host_changed")
+    return item
+
+
+def drain_rpc(cid, command, argument, timeout):
+    return docker("exec", cid, "trove-nas", "--config", "/config/nas.json", "rollout",
+                  command, argument, timeout=timeout)
+
+
+def restore_policy(host, policy):
+    # An update can take effect even when Docker loses its reply.
+    for _ in range(2):
+        try:
+            docker("update", "--restart=" + policy, host["Id"], timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if restart_policy(inspect_host(host)) == policy:
+            return
+    raise Refused("restart_policy_restore_failed")
+
+
+def seal_host(host, token, deadline):
+    cid, policy = host["Id"], restart_policy(host)
+    seconds = time_left(deadline)
+    try:
+        docker("update", "--restart=no", cid, timeout=seconds)
+        current = inspect_host(host, time_left(deadline))
+        check(current["State"]["Running"] and restart_policy(current) == "no", "restart_policy_not_disabled")
+        # A successful seal can close the socket or the exec process before it replies.
+        try:
+            drain_rpc(cid, "drain-seal", token, time_left(deadline))
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            pass
+        exit_deadline = time.monotonic() + SHUTDOWN_GRACE
+        while True:
+            state = inspect_host(host)["State"]
+            if not state["Running"]:
+                check(state["Status"] == "exited" and state["ExitCode"] == 0 and not state.get("OOMKilled"),
+                      "unclean_host_exit")
+                return
+            check(time.monotonic() < exit_deadline, "host_exit_unconfirmed")
+            time.sleep(0.25)
+    finally:
+        restore_policy(host, policy)
+
+
+def drain_host(release, host, timeout):
+    check(host and host["State"]["Running"] and host["Image"] == image_id(read_env(env_path(release))["NAS_IMAGE"]),
+          "service_image_mismatch")
+    cid = host["Id"]
+    started = time.monotonic()
+    deadline = started + timeout
+    token = None
+    sealing = False
+    try:
+        while True:
+            try:
+                command, argument = ("drain-status", token) if token else ("drain-begin", timeout * 1000)
+                result = json.loads(drain_rpc(cid, command, argument, time_left(deadline)))
+            except subprocess.CalledProcessError:
+                time_left(deadline)
+                raise Refused("drain_status_failed" if token else "drain_unavailable") from None
+            except ValueError:
+                raise Refused("invalid_drain_response") from None
+            check(isinstance(result, dict) and isinstance(result.get("token"), str) and result["token"]
+                  and (token is None or token == result["token"]), "invalid_drain_response")
+            token = result["token"]
+            counts = ("active", "queued", "routes")
+            check(type(result.get("ready")) is bool and all(type(result.get(k)) is int and result[k] >= 0
+                  for k in (*counts, "remaining_ms")) and result["remaining_ms"] <= timeout * 1000,
+                  "invalid_drain_response")
+            facts["drain"] = {k: result[k] for k in (*counts, "remaining_ms", "ready")}
+            deadline = min(deadline, time.monotonic() + result["remaining_ms"] / 1000)
+            if result["ready"]:
+                check(not any(result[k] for k in counts), "jobs_or_routes_active")
+                break
+            time.sleep(min(0.5, time_left(deadline)))
+
+        verify_idle(cid, time_left(deadline))
+        # Recheck project boundaries after the wait, including late external analyzers.
+        current = nas_container(owned_containers(deadline))
+        check(current and current["Id"] == cid and current["State"]["Running"]
+              and current["State"]["StartedAt"] == host["State"]["StartedAt"], "drain_host_changed")
+        sealing = True
+        seal_host(current, token, deadline)
+    except BaseException as error:
+        if token:
+            try:
+                drain_rpc(cid, "drain-resume", token, 5)
+                facts["drain_resumed"] = True
+            except (OSError, subprocess.SubprocessError):
+                # An expired token already reopens admission. A sealed host may have exited.
+                facts["drain_resumed"] = False
+                if sealing and not inspect_host(host)["State"]["Running"]:
+                    docker("start", cid, timeout=30)
+                    facts["host_restarted"] = True
+        if isinstance(error, subprocess.TimeoutExpired):
+            raise Refused("drain_timeout") from None
+        raise
+    finally:
+        facts["drain_elapsed_s"] = round(time.monotonic() - started, 3)
+
+
+def ensure_drained(release, selected, allow_stopped, timeout):
     if any(c["State"]["Running"] for c in selected):
-        drain(release)
+        drain_host(release, nas_container(selected), timeout)
         return
     check(allow_stopped, "stopped_confirmation_required")
-    receipt = session.get("drained_stop")
+    receipt = session and session.get("drained_stop")
     actual = stop_signature(selected)
     check(isinstance(receipt, dict) and receipt.get("session") == session["session"]
           and receipt.get("release") == release and bool(actual) and receipt.get("containers") == actual,
           "unverified_stopped_drain")
 
 
-def stop_services(release):
-    compose(release, "stop")
+def stop_pg(release):
+    require_host_stopped()
+    compose(release, "stop", "pg")
     stopped = owned_containers()
     check(stopped and not any(c["State"]["Running"] for c in stopped), "containers_still_running")
     return stopped
 
 
-def drain_stop():
+def drain_stop(timeout=DEFAULT_DRAIN_TIMEOUT):
     current = pointer("current")
     check(current is not None, "missing_session_release")
-    check(any(c["State"]["Running"] for c in owned_containers()), "already_stopped")
-    drain(current)
-    stopped = stop_services(current)
-    if session:
+    selected = owned_containers()
+    check(any(c["State"]["Running"] for c in selected), "already_stopped")
+    ensure_drained(current, selected, allow_stopped=False, timeout=timeout)
+    try:
+        stopped = stop_pg(current)
         session["drained_stop"] = dict(session=session["session"], release=current, containers=stop_signature(stopped))
         save_session()
+    except Exception:
+        start(current, check_scratch_space=False)
+        raise
     facts.update(stopped=len(stopped), drained=True)
 
 
@@ -2156,15 +2333,23 @@ def teardown(abort, args):
     containers, networks = resources()
     assert_ownership(containers, networks)
     selected = [c for c in containers if scoped(c)]
-    if not abort:
-        ensure_drained(current, selected, allow_stopped=args.force_when_stopped)
     active_envs = [p for p in (root / "releases").glob("*.env") if p.is_file()]
     refs, binds = release_refs(active_envs)
     mounts = read_mounts()
     check(not any(paths_overlap(item, other, mounts) for item in owned_roots() for other in binds), "external_release_bind")
+    release = current or next((p.stem for p in active_envs), None)
+    if abort:
+        host = nas_container(selected)
+        if host and host["State"]["Running"]:
+            drain_host(release, host, args.drain_timeout)
+    elif any(c["State"]["Running"] for c in selected):
+        # Keep a verified stopped receipt if removing the stack fails and needs a retry.
+        drain_stop(args.drain_timeout)
+    else:
+        ensure_drained(current, selected, allow_stopped=args.force_when_stopped, timeout=args.drain_timeout)
     if selected or any(scoped(n) for n in networks):
-        release = current or next((p.stem for p in active_envs), None)
         check(release is not None, "missing_session_release")
+        require_host_stopped()
         compose(release, "down")
     containers, networks = resources()
     assert_ownership(containers, networks)
@@ -2293,6 +2478,7 @@ def locked(action, args):
         if action == "init":
             check(pointer("current") is None, "already_initialized")
             valid_images(release)
+            check(nas_container(owned_containers()) is None, "untracked_host")
             needs_scratch = b"${SCRATCH_ROOT" in (root / "compose.yaml").read_bytes()
             target_scratch = scratch_root if session else (safe_root(values["SCRATCH_ROOT"]) if values.get("SCRATCH_ROOT") else None)
             if not session and needs_scratch:
@@ -2307,7 +2493,7 @@ def locked(action, args):
             compose(release, "up", "--wait", "--wait-timeout", "90", "pg")
             compose(release, "run", "--rm", "--no-deps", "nas", "--config", "/config/nas.json", "init")
         else:
-            activate(release, rollback=action == "rollback")
+            activate(release, rollback=action == "rollback", drain_timeout=args.drain_timeout)
     elif action == "prune":
         prune(args.keep, args.apply)
     elif action == "state":
@@ -2317,7 +2503,7 @@ def locked(action, args):
                      plugin_rollout=not current or values.get("PLUGIN_ROOT") == str(root / "plugins"))
         if args.plugins_only:
             return
-        facts.update(pg_image=values.get("PG_IMAGE"),
+        facts.update(host_drain=True, pg_image=values.get("PG_IMAGE"),
                      lan_ip=values.get("LAN_IP"), lan_port=values.get("LAN_PORT"), ephemeral=session["ephemeral"],
                      volume_root=str(volume_root),
                      scratch_root=str(scratch_root) if scratch_root is not None else None,
@@ -2375,7 +2561,7 @@ def locked(action, args):
             transfer.write(json.dumps(material).encode() + b"\n")
         facts["profile_exported"] = True
     elif action == "stop":
-        drain_stop()
+        drain_stop(args.drain_timeout)
     elif action in ("ephemeral-down", "abort"):
         teardown(action == "abort", args)
 
@@ -2408,11 +2594,14 @@ def main():
     parser.add_argument("--ephemeral", action="store_true")
     parser.add_argument("--allow-formal-profile", action="store_true")
     parser.add_argument("--force-when-stopped", action="store_true")
+    parser.add_argument("--drain-timeout", type=int, default=DEFAULT_DRAIN_TIMEOUT,
+                        help="Seconds to wait for jobs and routes before abandoning the switch (1-900, default 30)")
     parser.add_argument("--keep", type=int, default=2)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--apply", action="store_true")
     args = parser.parse_args(sys.argv[2:])
+    check(1 <= args.drain_timeout <= 900, "invalid_drain_timeout")
     check(not args.plugins_only or args.action == "state", "invalid_plugin_preflight")
     root = safe_root(args.root if args.action == "bootstrap" else str(Path.cwd()))
     project = project_name(args.project) if args.project else None
