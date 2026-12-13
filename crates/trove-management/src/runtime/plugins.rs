@@ -430,19 +430,6 @@ impl PluginRegistry {
         Ok(handle)
     }
 
-    pub(super) async fn can_resume(&self, id: &str, artifact: &str) -> bool {
-        let table = self.plugins.lock().await;
-        table.version(id, artifact).is_some_and(|p| {
-            p.restart_spec.is_some()
-                && p.quarantine_failure.is_none()
-                && p.handle.is_stopped()
-                && p.handle
-                    .failure()
-                    .as_ref()
-                    .is_some_and(is_respawnable_failure)
-        })
-    }
-
     pub(super) async fn pinned(&self, id: &str, artifact: &str) -> Result<PluginHandle> {
         self.resolve(id, Some(artifact))
             .await

@@ -491,10 +491,10 @@ async fn run(
             || control.shutdown.is_cancelled()
             || control.cancel.is_cancelled()
             || control.pause.is_cancelled()
-            || !matches!(&result, Err(Error::Ingest(weft_ingest::Error::Provider(_))))
-            || !registry
-                .can_resume(&binding.request.plugin_id, &binding.request.artifact)
-                .await
+            || !matches!(
+                &result,
+                Err(Error::Ingest(weft_ingest::Error::ProviderLost))
+            )
         {
             break (prepared, result, release);
         }
@@ -502,7 +502,7 @@ async fn run(
             .jobs()
             .query_with_transfer(&binding.request.key)
             .await?;
-        if !matches!(&record, JobRecord::Full(job) if job.state == JobState::Failed && !job.paused_by_user)
+        if !matches!(&record, JobRecord::Full(job) if job.state == JobState::Paused && !job.paused_by_user)
         {
             break (prepared, result, release);
         }
@@ -626,7 +626,7 @@ async fn execute(
             }
         };
         match ingest
-            .start_with_target_exclusion(
+            .start_resumable(
                 &binding.request.key,
                 plugin,
                 prepared.callback(),

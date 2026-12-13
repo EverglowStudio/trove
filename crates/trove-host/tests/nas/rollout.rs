@@ -401,7 +401,10 @@ async fn exercise() {
     for file in ["-fault-a.read", "-fault-b.read"] {
         assert_eq!(fs::read(root.join(file)).unwrap(), b"a2");
     }
-    println!("crash_recovered_ms={} attempt=2", start.elapsed().as_millis());
+    println!(
+        "crash_recovered_ms={} attempt=2",
+        start.elapsed().as_millis()
+    );
     cli(&input.path, &["plugin-select", "alpha", "a2"], true).await;
     stop.cancel();
     println!(

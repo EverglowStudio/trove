@@ -529,6 +529,7 @@ impl<'a> Node<'a> {
                 use weft_ingest::Error as E;
                 match error {
                     E::Closed => Leaf(Cause::plain("ingest.closed")),
+                    E::ProviderLost => Leaf(Cause::plain("plugin.crashed")),
                     E::Cancelled => Leaf(Cause::plain("ingest.cancelled")),
                     E::Capacity => Leaf(Cause::plain("ingest.capacity")),
                     E::DownloadAdmission(error) => {
