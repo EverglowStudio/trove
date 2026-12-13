@@ -59,9 +59,11 @@ impl SdkPlugin for ObsFixtureProvider {
         } else {
             "obs-v1".into()
         };
+        let plugin_id = std::env::var("OBS_PLUGIN_ID").unwrap_or_else(|_| "obs-fixture".into());
         Manifest {
             protocol_version: PROTOCOL_VERSION,
-            plugin_id: std::env::var("OBS_PLUGIN_ID").unwrap_or_else(|_| "obs-fixture".into()),
+            incremental_discovery: plugin_id == "obs-backfill",
+            plugin_id,
             artifact,
             capabilities: vec!["discover".into(), "read".into()],
             ..Default::default()
@@ -891,6 +893,148 @@ async fn scratch_admission_gate_waits_resumes_pauses_cancels_and_replays_cleanly
     assert_eq!(replayed.state, "completed");
     assert_eq!(replayed.published_files, 1);
 
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quarantined_backfill_settles_unclaimed_job() {
+    use trove_core::library::catalog::{
+        ExternalId, SubscriptionConfig, SubscriptionDraft, SubscriptionKind, SubscriptionRoute,
+    };
+    use weft_ingest::{JobKey, JobRecord, JobState};
+
+    let observer = Arc::new(MockObserver::default());
+    let h = TestHost::open(None, Some(observer.clone()), None, None).await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let registered = h
+        .management
+        .register(fixture_registration("obs-backfill"), None)
+        .await
+        .unwrap();
+    let mut draft = SubscriptionDraft {
+        kind: SubscriptionKind::Collection,
+        title: "Backfill fixture".into(),
+        external_id: ExternalId {
+            namespace: "fixture".into(),
+            value: "multi-dir".into(),
+        },
+        source_provider: "obs-backfill".into(),
+        config: SubscriptionConfig {
+            enabled: false,
+            interval_secs: 3600,
+            execution_node_id: h.platform.identity().await.unwrap(),
+            parent_item_id: None,
+            account_ref: None,
+            route_policy: SubscriptionRoute::Direct,
+            filters: Default::default(),
+            initial_window: None,
+        },
+    };
+    let entry = client
+        .ensure_subscription(api::EnsureSubscriptionRequest {
+            command_id: id(),
+            workspace_id: "ws-test".into(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let key = entry.key.into_option().unwrap();
+    client
+        .seed_subscription_runtime(api::SeedSubscriptionRuntimeRequest {
+            key: Some(key.clone()).into(),
+            checkpoint: b"previous".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let window_id = id();
+    client
+        .put_subscription_backfill(api::PutSubscriptionBackfillRequest {
+            key: Some(key.clone()).into(),
+            window_id: window_id.clone(),
+            after: b"lo".to_vec(),
+            through: b"hi".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    draft.config.enabled = true;
+    client
+        .update_subscription(api::UpdateSubscriptionRequest {
+            command_id: id(),
+            key: Some(key.clone()).into(),
+            expected_revision: entry.revision,
+            config_json: serde_json::to_vec(&draft.config).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    observer.set_health(
+        &registered.instance_id,
+        PluginHealth {
+            stopped: true,
+            failure: Some(weft_plugin_host::Error::Rpc(Arc::new(
+                connectrpc::ConnectError::data_loss("synthetic protocol breach"),
+            ))),
+        },
+    );
+    h.management.start_scheduler("ws-test");
+    let history = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let history = client
+                .list_subscription_runs(api::SubscriptionHistoryRequest {
+                    key: Some(key.clone()).into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_owned();
+            if history.runs.iter().any(|run| run.finished_at_ms.is_some()) {
+                break history;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("backfill settlement");
+    let [run] = history.runs.as_slice() else {
+        panic!("expected one backfill")
+    };
+    assert_eq!(run.window_id.as_deref(), Some(window_id.as_str()));
+    assert_eq!(run.state, "failed");
+    assert_eq!(run.error, Some(api::TaskErrorCode::DataLoss.into()));
+    assert_eq!(
+        run.diagnostic_label.as_deref(),
+        Some("plugin.rpc/data_loss")
+    );
+    assert_eq!(run.previous_checkpoint, b"previous");
+    assert_eq!(run.committed_checkpoint, run.previous_checkpoint);
+    let entry = client.get_subscription(key).await.unwrap().into_owned();
+    assert!(entry.runtime.active_command_id.is_none());
+    assert_eq!(entry.runtime.checkpoint, run.previous_checkpoint);
+    assert_eq!(entry.runtime.backfills[0].window_id, window_id);
+    assert!(!entry.runtime.backfills[0].completed);
+
+    let job_key = JobKey {
+        namespace: "trove".into(),
+        command_id: run.command_id.clone(),
+    };
+    let JobRecord::Full(job) = h.ingest.jobs().query(&job_key).await.unwrap() else {
+        panic!("missing backfill evidence")
+    };
+    assert_eq!(job.state, JobState::Cancelled);
+    assert_eq!((job.attempt, job.targets), (0, 0));
+    assert!(job.worker_id.is_none() && job.lease_until_ms.is_none());
+    let plugins = client
+        .list_plugins(Empty::default())
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(plugins.plugins[0].quarantined);
+    assert_eq!(plugins.plugins[0].restart_count, 0);
     h.close().await;
 }
 

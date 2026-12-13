@@ -975,7 +975,18 @@ impl Management {
                 record = self.ingest.cancel_and_wait(&key).await?;
             }
             let mut failure = None;
+            // A saved failure fences redispatch on either side of the ingest cancellation.
+            let mut withdrew_unclaimed = !deleted
+                && run.execution_node_id == self.store.node_id
+                && matches!(&record, JobRecord::Full(job) if recovering_withdrawal(&run, job));
             let mut retry_after_ms = 0;
+            if withdrew_unclaimed {
+                retry_after_ms = run
+                    .diagnostic_label
+                    .as_deref()
+                    .and_then(store::retry::provider_wait_ms)
+                    .unwrap_or(0);
+            }
             let binding = self.store.binding(&run.command_id).await?;
             // Admission may predate today's inventory. A never-claimed local
             // occurrence can be withdrawn and settled through the normal path
@@ -1070,7 +1081,49 @@ impl Management {
                     }
                     return Ok(None);
                 }
+                // Only this scheduler can dispatch the local subscription. Its worker
+                // has joined, and pull assignments exclude the local node. Recheck
+                // after the join because the worker may have acquired a lease.
+                let started_unclaimed = job.state == JobState::Pending && never_claimed(job);
                 record = self.ingest.jobs().query(&key).await?;
+                if started_unclaimed
+                    && let Some(code) = failure
+                    && code != connectrpc::ErrorCode::Unauthenticated
+                    && let JobRecord::Full(current) = &record
+                    && matches!(current.state, JobState::Pending | JobState::Running)
+                {
+                    if current.state != JobState::Pending || !never_claimed(current) {
+                        return Err(Error::Conflict);
+                    }
+                    // Persist the primary failure before retiring ingest. A failed
+                    // settlement can then resume without changing it to Cancelled.
+                    let label = self
+                        .store
+                        .job_diagnostic(&run.command_id)
+                        .await?
+                        .unwrap_or_else(|| format!("connect/{}", code.as_str()));
+                    let label = store::retry::history_label(code, label, retry_after_ms)?;
+                    let saved = runs::Entity::update_many()
+                        .col_expr(runs::Column::State, Expr::val("projecting"))
+                        .col_expr(runs::Column::Error, Expr::val(code.grpc_code() as i32))
+                        .col_expr(runs::Column::DiagnosticLabel, Expr::val(label))
+                        .filter(runs::Column::CommandId.eq(&run.command_id))
+                        .filter(runs::Column::FinishedAtMs.is_null())
+                        .exec(&self.store.connection)
+                        .await?;
+                    if saved.rows_affected != 1 {
+                        return Err(Error::Conflict);
+                    }
+                    withdrew_unclaimed = true;
+                }
+            }
+            if withdrew_unclaimed && record.state() == JobState::Pending {
+                record = self.ingest.cancel_and_wait(&key).await?;
+                if !matches!(&record, JobRecord::Full(job)
+                    if job.state == JobState::Cancelled && never_claimed(job))
+                {
+                    return Err(Error::Conflict);
+                }
             }
             let JobRecord::Full(job) = record else {
                 if let Some(guard) = account_guard.as_mut() {
@@ -1083,7 +1136,7 @@ impl Management {
             let published = job.published_files;
             let failure = match job.state {
                 JobState::Failed => Some(failed_run_code(&job, &run, failure)),
-                JobState::Cancelled => Some(connectrpc::ErrorCode::Canceled),
+                JobState::Cancelled if !withdrew_unclaimed => Some(connectrpc::ErrorCode::Canceled),
                 JobState::Completed => None,
                 _ => failure.or_else(|| saved_projection_error(&run)),
             };
@@ -1150,7 +1203,7 @@ impl Management {
             }
             let state = match job.state {
                 JobState::Completed => "completed",
-                JobState::Cancelled => "cancelled",
+                JobState::Cancelled if !withdrew_unclaimed => "cancelled",
                 _ if job.paused_by_user => "paused",
                 _ if failure == Some(connectrpc::ErrorCode::Canceled) => "cancelled",
                 _ => "failed",
@@ -1236,6 +1289,20 @@ impl Management {
         self.wake_subscription_scheduler();
         Ok(None)
     }
+}
+
+fn recovering_withdrawal(run: &runs::Model, job: &JobSnapshot) -> bool {
+    matches!(job.state, JobState::Pending | JobState::Cancelled)
+        && never_claimed(job)
+        && saved_projection_error(run).is_some()
+}
+
+fn never_claimed(job: &JobSnapshot) -> bool {
+    job.attempt == 0
+        && job.targets == 0
+        && job.worker_id.is_none()
+        && job.lease_until_ms.is_none()
+        && !job.paused_by_user
 }
 
 fn should_run_local_job(run: &runs::Model, job: &JobSnapshot, local_node_id: &str) -> bool {
@@ -1487,6 +1554,20 @@ mod tests {
             saved_projection_error(&run),
             Some(connectrpc::ErrorCode::Unavailable)
         );
+        let mut empty = job;
+        empty.state = JobState::Pending;
+        assert!(!recovering_withdrawal(&run, &empty));
+        empty.attempt = 0;
+        run.error = Some(connectrpc::ErrorCode::DataLoss.grpc_code() as i32);
+        assert!(recovering_withdrawal(&run, &empty));
+        empty.state = JobState::Cancelled;
+        assert!(recovering_withdrawal(&run, &empty));
+        assert_eq!(
+            saved_projection_error(&run),
+            Some(connectrpc::ErrorCode::DataLoss)
+        );
+        run.state = "running".into();
+        assert!(!recovering_withdrawal(&run, &empty));
     }
 
     #[tokio::test]
