@@ -264,6 +264,10 @@ class ExecutorStaging(unittest.TestCase):
         self.executors = self.plugins / "executors"
         self.version = self.executors / self.digest
         self.binary = self.version / "trove-nas"
+        self.binds = set()
+        self.ns.update(object_identity=lambda p: ["local", p.lstat().st_ino],
+                       guard_tree=lambda p: self.assertIn(self.plugins, p.parents),
+                       release_refs=lambda excluded: (set(), self.binds), read_mounts=lambda: [])
 
     def stage(self, data=None, digest=None):
         self.ns["SOURCE"] = io.BytesIO(self.payload if data is None else data)
@@ -336,6 +340,101 @@ class ExecutorStaging(unittest.TestCase):
         os.link(self.binary, self.plugins.parent / "hardlink")
         with self.assertRaisesRegex(self.refused, "invalid_plugin_asset"):
             self.verify()
+
+    def test_executor_interrupted_uploads_are_verified_then_recovered_under_lock(self):
+        with patch.object(os, "rename", side_effect=OSError("interrupted")), self.assertRaisesRegex(OSError, "interrupted"):
+            self.stage()
+        self.assertFalse(self.executors.exists())
+        self.assertEqual(self.verify(), ([], {}))
+        pending = self.plugins / ".executor-init"
+        initial = pending.stat()
+        (pending / "foreign").touch()
+        with self.assertRaisesRegex(self.refused, "invalid_executor_temporary"):
+            self.stage()
+        (pending / "foreign").unlink()
+        self.stage()
+        self.assertTrue(os.path.samestat(initial, self.executors.stat()))
+        installed = self.binary.stat()
+        for phase in ("empty", "partial", "sealed"):
+            with self.subTest(phase=phase):
+                scratch = Path(tempfile.mkdtemp(dir=self.executors, prefix=".upload-"))
+                if phase != "empty":
+                    binary = scratch / "trove-nas"
+                    binary.write_bytes(b"partial")
+                    binary.chmod(0o600 if phase == "partial" else 0o500)
+                if phase == "sealed":
+                    scratch.chmod(0o500)
+                self.assertEqual(self.verify(), ([], {}))
+                self.assertTrue(scratch.is_dir())
+                self.stage()
+                self.assertFalse(scratch.exists())
+                self.assertTrue(os.path.samestat(installed, self.binary.stat()))
+
+    def test_executor_untrusted_scratch_never_gets_deleted(self):
+        self.stage()
+        path = Path(tempfile.mkdtemp(dir=self.executors, prefix=".upload-"))
+        binary = path / "trove-nas"
+        binary.symlink_to(self.binary)
+        with self.assertRaisesRegex(self.refused, "invalid_executor_temporary"):
+            self.stage()
+        self.assertTrue(binary.is_symlink())
+        binary.unlink()
+        os.link(self.binary, binary)
+        with self.assertRaisesRegex(self.refused, "invalid_executor_temporary"):
+            self.stage()
+        self.assertEqual(binary.stat().st_nlink, 2)
+        binary.unlink()
+        binary.write_bytes(b"other")
+        binary.chmod(0o600)
+        extra = path / "extra"
+        extra.touch()
+        with self.assertRaisesRegex(self.refused, "invalid_executor_temporary"):
+            self.verify()
+        extra.unlink()
+        self.binds.add(path)
+        with self.assertRaisesRegex(self.refused, "external_release_bind"):
+            self.stage()
+        self.binds.clear()
+        forged = self.executors / f".retired-{self.digest}-{path.stat().st_ino}"
+        path.rename(forged)
+        (forged / "trove-nas").chmod(0o500)
+        with self.assertRaisesRegex(self.refused, "invalid_executor_temporary"):
+            self.stage()
+        self.assertEqual((forged / "trove-nas").read_bytes(), b"other")
+        self.assertEqual(self.binary.read_bytes(), self.payload)
+
+    def test_executor_interrupted_retirement_never_exposes_a_partial_digest(self):
+        confirmed = True
+
+        def rollout(host, command, *args):
+            self.assertEqual(host, "online")
+            retired = args[0] if command == "executor-retire" and confirmed else ""
+            return dict(versions=[{"version": "builtin"}], retired=retired)
+
+        self.ns["rollout"] = rollout
+
+        def retire():
+            self.ns["executor_action"]("online", "executor-retire", self.digest)
+
+        for operation in ("fchmod", "unlink", "rmdir"):
+            with self.subTest(operation=operation):
+                self.stage()
+                inode = self.version.stat().st_ino
+                with patch.object(os, operation, side_effect=OSError("interrupted")), self.assertRaisesRegex(
+                        OSError, "interrupted"):
+                    retire()
+                scratch = self.executors / f".retired-{self.digest}-{inode}"
+                self.assertTrue(scratch.is_dir())
+                self.assertFalse(self.version.exists())
+                self.assertEqual(self.verify(), ([], {}))
+                confirmed = False
+                with self.assertRaisesRegex(self.refused, "executor_retirement_unconfirmed"):
+                    retire()
+                self.assertTrue(scratch.is_dir())
+                confirmed = True
+                retire()
+                self.assertTrue(self.ns["facts"]["already_absent"])
+                self.assertEqual(os.listdir(self.executors), [])
 
     def test_executor_status_requires_unique_versions_and_typed_lease_facts(self):
         builtin = dict(version="builtin", current=False, healthy=True, active=1, pending=2,

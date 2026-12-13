@@ -1027,9 +1027,23 @@ def executor_root(plugins, create=False):
     except FileNotFoundError:
         if not create:
             return None
-        mkdir_private(directory)
-        if owner.st_uid != os.geteuid():
-            os.chown(directory, owner.st_uid, owner.st_gid, follow_symlinks=False)
+        # An interrupted first upload may have stopped before assigning the NAS owner.
+        staging = plugins / ".executor-init"
+        try:
+            staging.mkdir(mode=0o700)
+        except FileExistsError:
+            guard_tree(staging)
+            retirement_identity(staging)
+        info = staging.lstat()
+        check(stat.S_ISDIR(info.st_mode) and info.st_dev == owner.st_dev
+              and info.st_uid in (os.geteuid(), owner.st_uid) and stat.S_IMODE(info.st_mode) == 0o700,
+              "invalid_executor_temporary")
+        with history_dir(staging) as fd:
+            check(os.path.samestat(info, os.fstat(fd)) and not os.listdir(fd), "invalid_executor_temporary")
+            if owner.st_uid != info.st_uid:
+                os.fchown(fd, owner.st_uid, owner.st_gid)
+            os.fsync(fd)
+            os.rename(staging, directory)
         with history_dir(plugins) as fd:
             os.fsync(fd)
         info = directory.lstat()
@@ -1051,6 +1065,53 @@ def verify_executor(directory, digest):
     verify_plugin_file(binary, 0o500)
     check(sha256_file(binary) == digest, "executor_sha256_mismatch")
     return target
+
+
+def executor_entries(executors, *, clean_uploads=False, confirmed_retirement=None):
+    # Deployment commands hold the registry and project locks. A leftover upload
+    # was never published. Only a confirmed retirement enters the other namespace.
+    versions = []
+    error = "invalid_executor_temporary"
+    with history_dir(executors) as parent:
+        base = os.fstat(parent)
+        for name in os.listdir(parent):
+            retired = re.fullmatch(r"\.retired-([0-9a-f]{64})-([1-9][0-9]{0,19})", name)
+            if not retired and not re.fullmatch(r"\.upload-[a-z0-9_]{8}", name):
+                versions.append(executor_digest(name))
+                continue
+            path = executors / name
+            info = path.lstat()
+            writable_upload = not retired and stat.S_IMODE(info.st_mode) == 0o700
+            owners = {base.st_uid, os.geteuid()} if writable_upload else {base.st_uid}
+            check(stat.S_ISDIR(info.st_mode) and info.st_dev == base.st_dev
+                  and info.st_uid in owners and stat.S_IMODE(info.st_mode) in (0o500, 0o700)
+                  and (not retired or int(retired[2]) == info.st_ino), error)
+            with history_dir(name, parent) as fd:
+                check(os.path.samestat(info, os.fstat(fd)), error)
+                files = os.listdir(fd)
+                check(files in ([], ["trove-nas"]), error)
+                if files:
+                    asset = os.stat("trove-nas", dir_fd=fd, follow_symlinks=False)
+                    mode = stat.S_IMODE(asset.st_mode)
+                    check(stat.S_ISREG(asset.st_mode) and asset.st_dev == base.st_dev and asset.st_nlink == 1
+                          and (mode == 0o500 and asset.st_uid == base.st_uid
+                               or writable_upload and mode == 0o600 and asset.st_uid in owners), error)
+                    if retired:
+                        check(sha256_file(path / "trove-nas") == retired[1], error)
+                # Require a fresh matching host receipt to finish an interrupted retirement.
+                if (retired and retired[1] != confirmed_retirement) or (not retired and not clean_uploads):
+                    continue
+                guard_tree(path)
+                check(retirement_identity(path)[1] == info.st_ino and os.path.samestat(info, path.lstat()), error)
+                if files:
+                    check(os.path.samestat(asset, os.stat("trove-nas", dir_fd=fd, follow_symlinks=False)), error)
+                    os.fchmod(fd, 0o700)
+                    os.unlink("trove-nas", dir_fd=fd)
+                    os.fsync(fd)
+                check(os.path.samestat(info, path.lstat()), error)
+                os.rmdir(name, dir_fd=parent)
+                os.fsync(parent)
+    return versions
 
 
 def verify_plugins_tree(plugin_root, release=None, *, target=None):
@@ -1123,7 +1184,7 @@ def verify_plugins_tree(plugin_root, release=None, *, target=None):
     if release:
         check(set(os.listdir(plugin_root)) == files, "unexpected_plugin_assets")
     elif managed and (executors := executor_root(plugin_root)):
-        for digest in os.listdir(executors):
+        for digest in executor_entries(executors):
             verify_executor(executors, digest)
     return data["plugins"], companions_map
 
@@ -1889,11 +1950,12 @@ def stage_executor(plugins, digest):
     executor_digest(digest)
     owner = plugins.lstat()
     executors = executor_root(plugins, create=True)
+    executor_entries(executors, clean_uploads=True)
     # Rename within one parent so the sealed directory never needs write access.
     with tempfile.TemporaryDirectory(dir=executors, prefix=".upload-") as tmp:
         candidate = Path(tmp)
         binary = candidate / "trove-nas"
-        with binary.open("xb") as out:
+        with open(binary, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as out:
             shutil.copyfileobj(SOURCE, out)
             out.flush()
             check(out.tell() > 0, "empty_executor")
@@ -2002,20 +2064,16 @@ def verify_retiring_release(directory, key):
     return identity
 
 
-def remove_executor(executors, version, identity):
+def isolate_executor(executors, version, identity):
     target = verify_executor(executors, version)
     guard_tree(target)
-    check(object_identity(target) == identity, "directory_identity_mismatch")
+    check(retirement_identity(target) == identity, "directory_identity_mismatch")
     with history_dir(executors) as parent, history_dir(version, parent) as fd:
         check(os.fstat(fd).st_ino == identity[1], "directory_identity_mismatch")
-        # Grant write access for unlink only after confirmed retirement.
-        os.fchmod(fd, 0o700)
-        try:
-            os.unlink("trove-nas", dir_fd=fd)
-            os.rmdir(version, dir_fd=parent)
-        except OSError:
-            os.fchmod(fd, 0o500)
-            raise
+        # Never change permissions or unlink bytes under a published digest.
+        name = f".retired-{version}-{identity[1]}"
+        check(name not in os.listdir(parent), "invalid_executor_temporary")
+        os.rename(version, name, src_dir_fd=parent, dst_dir_fd=parent)
         os.fsync(parent)
 
 
@@ -2034,13 +2092,20 @@ def executor_action(host, action, version):
     if action == "executor-update":
         stage_executor(plugins, version)
         action = "executor-activate"
+    elif action == "executor-retire":
+        # A rejected upload or a lost retirement reply can leave files without
+        # a status row. Only Management can confirm absence of durable references.
+        directory = plugins / "executors" / version
+        if directory.is_symlink() or directory.exists():
+            identity = retirement_identity(verify_executor(executors, version))
+        else:
+            retirement_identity(executors or plugins)
+            identity = None
     else:
         check(any(v["version"] == version for v in before["versions"]), "unknown_executor_version")
         if version != "builtin":
             check(executors, "invalid_executor_tree")
-            directory = verify_executor(executors, version)
-            if action == "executor-retire":
-                identity = retirement_identity(directory)
+            verify_executor(executors, version)
     started = time.monotonic()
     try:
         result = rollout(host, action, version)
@@ -2052,8 +2117,12 @@ def executor_action(host, action, version):
     if action == "executor-retire":
         check(target is None, "executor_retirement_blocked")
         check(result["retired"] == version, "executor_retirement_unconfirmed")
-        remove_executor(executors, version, identity)
-        facts["removed_version"] = version
+        if identity is not None:
+            isolate_executor(executors, version, identity)
+        if executors:
+            executor_entries(executors, confirmed_retirement=version)
+        check(not directory.is_symlink() and not directory.exists(), "directory_identity_mismatch")
+        facts.update(removed_version=version, already_absent=identity is None)
     else:
         check(target and target["current"] and target["healthy"], "executor_activation_unconfirmed")
 
