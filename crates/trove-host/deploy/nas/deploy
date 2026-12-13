@@ -1267,8 +1267,9 @@ def start(release, check_scratch_space=True, restore_ownership=False, prepared=N
         session["admission_started"] = True
         save_session()
     compose(release, "up", "--wait", "--wait-timeout", "90")
-    if session and "drained_stop" in session:
-        del session["drained_stop"]
+    if session and ("drained_stop" in session or "sealed_host" in session):
+        session.pop("drained_stop", None)
+        session.pop("sealed_host", None)
         save_session()
     config = json.loads(compose(release, "config", "--format", "json"))
     for service in ("pg", "nas"):
@@ -2298,11 +2299,12 @@ def seal_host(host, token, deadline):
             pass
         exit_deadline = time.monotonic() + SHUTDOWN_GRACE
         while True:
-            state = inspect_host(host)["State"]
+            stopped = inspect_host(host)
+            state = stopped["State"]
             if not state["Running"]:
                 check(state["Status"] == "exited" and state["ExitCode"] == 0 and not state.get("OOMKilled"),
                       "unclean_host_exit")
-                return
+                return stopped
             check(time.monotonic() < exit_deadline, "host_exit_unconfirmed")
             time.sleep(0.25)
     finally:
@@ -2347,7 +2349,12 @@ def drain_host(release, host, timeout):
         check(current and current["Id"] == cid and current["State"]["Running"]
               and current["State"]["StartedAt"] == host["State"]["StartedAt"], "drain_host_changed")
         sealing = True
-        seal_host(current, token, deadline)
+        stopped = seal_host(current, token, deadline)
+        if session:
+            # An external bind can block all further project operations even while PG stays up.
+            session["sealed_host"] = dict(session=session["session"], release=release,
+                                          image=host["Image"], container=stop_signature([stopped])[0])
+            save_session()
     except BaseException as error:
         if token:
             try:
@@ -2367,10 +2374,21 @@ def drain_host(release, host, timeout):
 
 
 def ensure_drained(release, selected, allow_stopped, timeout, *, removing=False):
-    if any(c["State"]["Running"] for c in selected):
-        drain_host(release, nas_container(selected), timeout)
+    host = nas_container(selected)
+    if host and host["State"]["Running"]:
+        drain_host(release, host, timeout)
         return
-    check(allow_stopped, "stopped_confirmation_required")
+    running = any(c["State"]["Running"] for c in selected)
+    check(allow_stopped or running, "stopped_confirmation_required")
+    if host and session and "sealed_host" in session:
+        state = host["State"]
+        check(state.get("Status") == "exited" and state.get("ExitCode") == 0 and not state.get("OOMKilled")
+              and host["Image"] == image_id(read_env(env_path(release))["NAS_IMAGE"])
+              and session["sealed_host"] == dict(session=session["session"], release=release,
+                                                 image=host["Image"], container=stop_signature([host])[0]),
+              "unverified_stopped_drain")
+        return
+    check(not running, "unverified_stopped_drain")
     receipt = session and session.get("drained_stop")
     actual = stop_signature(selected)
     check(isinstance(receipt, dict) and receipt.get("session") == session["session"]
@@ -2398,6 +2416,7 @@ def drain_stop(timeout=DEFAULT_DRAIN_TIMEOUT):
     ensure_drained(current, selected, allow_stopped=False, timeout=timeout)
     try:
         stopped = stop_pg(current)
+        session.pop("sealed_host", None)
         session["drained_stop"] = dict(session=session["session"], release=current, containers=stop_signature(stopped))
         save_session()
     except Exception:
