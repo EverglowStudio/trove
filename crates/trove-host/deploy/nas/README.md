@@ -72,27 +72,61 @@ automatically dispatched download can start after capacity returns.
 ./deploy prune --keep 2 --apply
 ```
 
-The script serializes changes with `.deploy.lock`. With
-`VERIFY_PLUGINS_MANIFEST=true`, Compose must report both services healthy and
-the management socket must list every ID and artifact from
-`$PLUGIN_ROOT/plugins.json`. An absolute host manifest path can also be given.
-Only then does the script advance `current` and record `previous`. A failed
-activation restores the old release under the same lock. Rollback requires a
-release that reads the current PG and CAS formats.
+The script serializes changes with `.deploy.lock`. On managed installations,
+the host keeps a single read-only `/plugins` bind mount. The base manifest
+seeds the first launch. Later launches restore the owner's durable selections.
+A replacement must report healthy services and the expected selected plugins
+before `current` advances. Only use a rollback image that can read the current
+PostgreSQL, CAS, manifest and binding formats.
 
 Both containers and the default network carry the labels
 `io.frain.trove.nas.{managed,project,ephemeral,session}`. Ordinary projects
 default to `ephemeral=false` and an empty session ID. The workspace
 `just trove-nas` entry point creates a dedicated session, provisioned bind
-directories, credentials and immutable releases. Its `plugin-update` copies
-the active manifest and hard-links existing binaries and browser declarations
-into a new release before replacing the requested plugin. A change of UID or GID
-uses independent plugin copies. Staging checks scratch space and permissions
-against the current owner. Activation verifies that jobs and route leases have
-drained and the old containers have stopped before changing shared ownership.
-If activation fails, the script stops any running candidate and restores the
-previous ownership before restarting the old release. Unchanged identities
-skip recursive ownership checks on shared data.
+directories, credentials and immutable releases.
+
+### Live changes on a managed host
+
+Use one root and project for all the following commands. The plugin manifest
+describes one uniquely identified artifact. The executor manifest is the output
+of a verified NAS image build.
+
+```sh
+just trove-nas plugin-update --root "$root" --project "$project" --plugin-manifest-json "$plugin"
+just trove-nas plugin-status --root "$root" --project "$project"
+just trove-nas plugin-select --root "$root" --project "$project" --plugin-id "$id" --artifact "$previous"
+just trove-nas executor-update --root "$root" --project "$project" --manifest "$build"
+just trove-nas executor-status --root "$root" --project "$project"
+just trove-nas executor-select --root "$root" --project "$project" --version builtin
+```
+
+`plugin-update` seals the executable and declared assets in a fresh version
+directory. `executor-update` extracts the Linux binary by image ID and stages
+it by SHA-256. The owner handshakes before switching new jobs. Existing jobs
+and retries keep their original versions. The executor handles discovery and
+read streams. The owner retains the lock, storage, lease checks, publication,
+credentials and billing. A separate analyzer may keep its data and log mounts.
+External mounts overlapping the plugin tree block these operations.
+
+After an uncertain reply, inspect status. Keep old versions for rollback until
+all leases, recoverable work and borrowed handles have drained. Use
+`plugin-retire` with the same identity arguments as `plugin-select`, or
+`executor-retire --version SHA256`. The host checks durable references again
+and the deployment command verifies the exact receipt before deleting files.
+The base manifest and built-in executor stay on disk. If the selected external
+executor is unavailable at startup, select a healthy version from management.
+Restoring the original artifact is required to finish jobs pinned to it.
+
+### Owner maintenance
+
+`deploy`, `rollback` and `stop` require a host that supports the private drain
+commands. Use `--drain-timeout SECONDS` (1 to 900, default 30). A new image is
+verified before admission pauses. Expiry reopens admission. A sealed owner
+shuts down gracefully with automatic restart disabled. Replacement and shared
+ownership changes require verified exit and exclusive access to the mounts.
+Retry an expired deployment with the same release ID and identical inputs.
+Keep persistent data after a failed first startup that may have accepted work.
+
 Pass `--volume-root` during `--init` to place `VOLUME_ROOT` on a disjoint data
 volume while keeping PostgreSQL and release state on SSD, and optionally pass
 `--scratch-root` (default `${ROOT}/remux-scratch`) to bind a dedicated `0700`
