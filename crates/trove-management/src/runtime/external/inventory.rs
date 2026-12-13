@@ -44,6 +44,7 @@ impl Management {
                     };
                     if run_bg_auto_cancel
                         && let Err(error) = Box::pin(manager.run_auto_cancel_tick(None)).await
+                        && !matches!(error, Error::Conflict)
                         && !stop.is_cancelled()
                     {
                         Failure::record(error, "account_inventory_auto_cancel");
@@ -59,6 +60,9 @@ impl Management {
     }
 
     async fn run_due_inventory_pull(&self, failures: &mut inventory::PullFailures) -> Result<()> {
+        let Ok(_work) = self.admit_work() else {
+            return Ok(());
+        };
         let now = self.store.now_ms();
         let Some(claim) = self.store.claim_inventory_pull(now).await? else {
             return Ok(());

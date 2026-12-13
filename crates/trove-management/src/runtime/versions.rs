@@ -200,6 +200,7 @@ impl Management {
         base: Vec<PluginInput>,
         load: impl Fn(&str) -> Result<PluginInput> + Send + 'static,
     ) -> Result<()> {
+        let _work = self.admit_work()?;
         let mut guard = self.registration_lock.lock().await;
         if guard.is_some() || !self.plugins.lock().await.current.is_empty() {
             return Err(Error::Conflict);
@@ -307,6 +308,7 @@ impl Management {
         // The caller may lose its response. The host must finish commit or cleanup.
         let owner = self.clone();
         tokio::spawn(async move {
+            let _work = owner.admit_work()?;
             let mut guard = owner.registration_lock.lock().await;
             let catalog = guard.as_mut().ok_or_else(invalid)?;
             if owner.stop.is_cancelled() {

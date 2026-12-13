@@ -487,6 +487,11 @@ async fn run(
         )
         .await;
         let release = prepared.release().await;
+        if control.cancel.is_cancelled()
+            && matches!(result, Err(Error::Ingest(weft_ingest::Error::ProviderLost)))
+        {
+            break (prepared, withdraw(&ingest, binding).await, release);
+        }
         if remaining == 0
             || release.is_err()
             || control.shutdown.is_cancelled()

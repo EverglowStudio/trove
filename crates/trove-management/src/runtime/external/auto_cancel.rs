@@ -19,6 +19,7 @@ impl Management {
         &self,
         account_id: Option<Uuid>,
     ) -> Result<AutoCancelTickReport> {
+        let _work = self.admit_work()?;
         let worker = Worker {
             platform: self.platform.clone(),
             download_admission: self.download_admission.clone(),
@@ -36,6 +37,7 @@ impl Management {
     /// Deterministically drain durable pending inventory effects (Mirror cascade pauses and
     /// auto-cancel reservation candidates) persisted atomically by `apply_inventory`.
     pub async fn drain_pending_inventory_effects(&self, account_id: Option<Uuid>) -> Result<()> {
+        let _work = self.admit_work()?;
         let worker = Worker {
             platform: self.platform.clone(),
             download_admission: self.download_admission.clone(),
