@@ -647,7 +647,7 @@ impl Management {
             };
             let resumed = self
                 .store
-                .resume_credential_run(&run, failed_revision, now)
+                .resume_credential_run(item, &run, failed_revision, now)
                 .await?;
             if !resumed {
                 if let Some(mut guard) = guard {
@@ -659,7 +659,7 @@ impl Management {
         } else {
             let left = self
                 .store
-                .leave_credential_pause(&run, failed_revision, now, false)
+                .leave_credential_pause(item, &run, failed_revision, now, false)
                 .await?;
             let abandoned =
                 (left && run.dry_request.is_none() && run.execution_node_id == self.store.node_id)
@@ -782,13 +782,16 @@ impl Management {
                         // before the failed job was claimed with its frozen artifact.
                         if !left_pause && run.state == "retrying"
                             && let JobRecord::Full(job) = &record
-                            && self.retry_artifact_changed(job).await
+                            && job.state == JobState::Failed && !job.paused_by_user
                         {
                             let revision = state.paused_credential_revision.ok_or(Error::Schema)?;
-                            if self.store.restore_credential_pause(&run, revision).await? {
-                                self.wake_subscription_scheduler();
+                            let changed = self.retry_artifact_changed(job).await;
+                            if !self.store.recheck_credential_retry(&item, &run, revision, changed).await? {
+                                if changed {
+                                    self.wake_subscription_scheduler();
+                                }
+                                return Ok(None);
                             }
-                            return Ok(None);
                         }
                         pending = record.state() == JobState::Pending;
                         matches!(

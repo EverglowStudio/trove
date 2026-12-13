@@ -1,4 +1,5 @@
 //! Private account observations, versioned reconciliation and billing receipts.
+mod admission;
 mod attributes;
 pub(crate) mod auto_cancel;
 mod publication;
@@ -9,6 +10,7 @@ pub(crate) mod schema;
 mod store;
 #[cfg(test)]
 mod tests;
+pub(crate) use admission::PaidInventory;
 pub(crate) use reconcile::collection_id;
 pub(crate) use schedule::{PullClaim, PullFailures};
 pub(crate) use store::BillingUpdate;

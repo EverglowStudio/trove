@@ -281,7 +281,7 @@ impl Management {
                 }
                 Err(error) => return Err(super::subscriptions::catalog_error(error)),
             };
-            let config = item.subscription.config;
+            let config = &item.subscription.config;
             if !config.enabled
                 || config.execution_node_id != node
                 || config.account_ref.as_ref() != Some(account)
@@ -311,7 +311,7 @@ impl Management {
                 }
                 if !self
                     .store
-                    .resume_credential_run(&run, failed_revision, scheduler::now_ms())
+                    .resume_credential_run(&item, &run, failed_revision, scheduler::now_ms())
                     .await?
                 {
                     return Ok(PullClaim::Idle);

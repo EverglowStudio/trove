@@ -85,6 +85,7 @@ pub struct ManagementStore {
     pub(crate) plugin_defaults: std::sync::Arc<tokio::sync::RwLock<Option<ExecutionDefaults>>>,
     pub(crate) subscription_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub(crate) schedule_changed: std::sync::Arc<tokio::sync::Notify>,
+    pub(crate) paid_inventory: std::sync::Arc<crate::account_inventory::PaidInventory>,
     pub(crate) inventory_wake: std::sync::Arc<tokio::sync::Notify>,
     clock: std::sync::Arc<dyn Fn() -> i64 + Send + Sync>,
     #[cfg(test)]
@@ -188,6 +189,7 @@ impl ManagementStore {
             subscription_gate: Default::default(),
             operations: None,
             schedule_changed: Default::default(),
+            paid_inventory: Default::default(),
             inventory_wake: Default::default(),
             clock: system_clock(),
             #[cfg(test)]
@@ -241,6 +243,7 @@ impl ManagementStore {
             subscription_gate: Default::default(),
             operations: None,
             schedule_changed: Default::default(),
+            paid_inventory: Default::default(),
             inventory_wake: Default::default(),
             clock: system_clock(),
             #[cfg(test)]

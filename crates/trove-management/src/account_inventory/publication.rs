@@ -579,13 +579,10 @@ pub(super) async fn prepare_publication<'a>(
         if still_active_upstream {
             upstream_present_targets.insert(target_hash.clone());
         }
-        let selected = (rule.include_targets.is_empty()
-            || rule.include_targets.contains(&target.key))
-            && !rule.exclude_targets.contains(&target.key);
-        let paid = matches!(observation, p::InventoryObservation::Membership { membership }
-            if membership.paid == Some(true) && membership.state == p::MembershipState::Active
-                && membership.expires_at_ms.is_none_or(|end| end > now_ms));
-        if selected && (!rule.paid_only || paid) {
+        if rule.selects(&target.key)
+            && (!rule.paid_only
+                || super::admission::paid_until(observation).is_some_and(|end| end > now_ms))
+        {
             let entry = desired.entry(target_hash).or_insert_with(|| DesiredTarget {
                 target_key: target.key.clone(),
                 display_name: None,

@@ -1485,6 +1485,17 @@ impl ManagementStore {
         {
             return Ok(None);
         }
+        if !Box::pin(self.inventory_allows_subscription_in(tx, workspace, draft, now)).await? {
+            // Keep excluded subscriptions out of the due queue without pausing
+            // them. Recheck even if the next inventory only reuses old links.
+            if matches!(admission, Admission::Scheduled) {
+                let mut update = state.into_active_model();
+                let delay = retry::Fault::Other.plan(config.interval_secs, 0, 0).wait_ms;
+                update.next_check_at_ms = Set(Some(now.saturating_add(delay)));
+                update.update(tx).await?;
+            }
+            return Ok(None);
+        }
         let manual = if matches!(admission, Admission::Manual) {
             state.next_check_at_ms.map(|due| ManualCheck {
                 due,
@@ -1894,20 +1905,23 @@ impl ManagementStore {
 
     pub(crate) async fn resume_credential_run(
         &self,
+        item: &SubscriptionItem,
         run: &runs::Model,
         failed_revision: i64,
         now: i64,
     ) -> Result<bool> {
-        self.leave_credential_pause(run, failed_revision, now, true)
+        self.leave_credential_pause(item, run, failed_revision, now, true)
             .await
     }
 
-    /// Undo only the interrupted resume. The normal pause check must revalidate
-    /// the current binding and credentials before settling the frozen command.
-    pub(crate) async fn restore_credential_pause(
+    /// An interrupted retry still owns the failed command. Restore its original
+    /// pause if the artifact or inventory changed before the job was claimed.
+    pub(crate) async fn recheck_credential_retry(
         &self,
+        item: &SubscriptionItem,
         run: &runs::Model,
         failed_revision: i64,
+        artifact_changed: bool,
     ) -> Result<bool> {
         let tx = self.begin().await?;
         let result = async {
@@ -1921,6 +1935,17 @@ impl ManagementStore {
             else {
                 return Ok(false);
             };
+            if !artifact_changed
+                && Box::pin(self.inventory_allows_subscription_in(
+                    &tx,
+                    &row.workspace_id,
+                    &item.subscription,
+                    self.now_ms(),
+                ))
+                .await?
+            {
+                return Ok(true);
+            }
             let changed = runs::Entity::update_many()
                 .col_expr(runs::Column::State, Expr::val("failed"))
                 .filter(runs::Column::CommandId.eq(&run.command_id))
@@ -1936,7 +1961,7 @@ impl ManagementStore {
             runtime.paused_reason = Set(Some("credentials".into()));
             runtime.next_check_at_ms = Set(None);
             runtime.update(&tx).await?;
-            Ok(true)
+            Ok(false)
         }
         .await;
         finish(tx, result).await
@@ -1945,6 +1970,7 @@ impl ManagementStore {
     /// A changed account or plugin artifact needs a fresh occurrence.
     pub(crate) async fn leave_credential_pause(
         &self,
+        item: &SubscriptionItem,
         run: &runs::Model,
         failed_revision: i64,
         now: i64,
@@ -1963,6 +1989,16 @@ impl ManagementStore {
                     .active_command_id
                     .as_ref()
                     .is_some_and(|id| id != &run.command_id)
+            {
+                return Ok(false);
+            }
+            if !Box::pin(self.inventory_allows_subscription_in(
+                &tx,
+                &row.workspace_id,
+                &item.subscription,
+                now,
+            ))
+            .await?
             {
                 return Ok(false);
             }

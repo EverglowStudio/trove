@@ -154,6 +154,16 @@ async fn inventory_contract(url: &str) {
     assert!(preview.next.is_some());
     let finished = store.apply_inventory(pending, 0).await.unwrap();
     assert_eq!(finished.applied_revision, Some(1));
+    assert!(
+        admission::complete_inventory(
+            &store.connection,
+            &alice.account.id.to_string(),
+            COLLECTION,
+            &alice.provider.provider_id,
+        )
+        .await
+        .unwrap()
+    );
     assert_eq!(store.apply_inventory(pending, 0).await.unwrap(), finished);
     assert!(matches!(
         store.preview_inventory(pending, 0, None, 1).await,
@@ -184,6 +194,16 @@ async fn inventory_contract(url: &str) {
     // A failed manual refresh can still apply its staged observations.
     assert_eq!(batch_pins(&store, &alice).await, 1);
     store.apply_inventory(partial, 1).await.unwrap();
+    assert!(
+        !admission::complete_inventory(
+            &store.connection,
+            &alice.account.id.to_string(),
+            COLLECTION,
+            &alice.provider.provider_id,
+        )
+        .await
+        .unwrap()
+    );
     let present = store
         .list_inventory(alice.account.id, COLLECTION, None, 16)
         .await

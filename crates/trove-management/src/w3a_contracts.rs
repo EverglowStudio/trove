@@ -1739,6 +1739,8 @@ async fn account_inventory_rpc_logs_only_registered_diagnostics_once() {
     }
 }
 
+mod paid_inventory_guard;
+
 #[tokio::test(start_paused = true)]
 async fn paid_inventory_publishes_only_confirmed_current_memberships() {
     let now = base_time_ms();
