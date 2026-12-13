@@ -180,6 +180,42 @@ fn stage(root: &Path, release: &str, version: &str) {
     seal(&dir, 0o500);
 }
 
+fn stage_executor(dir: &Path, valid: bool) -> String {
+    let root = dir.join("executors");
+    fs::create_dir_all(&root).unwrap();
+    seal(&root, 0o700);
+    let mut hash = Sha256::new();
+    let source = env!("CARGO_BIN_EXE_trove-nas");
+    if valid {
+        std::io::copy(&mut fs::File::open(source).unwrap(), &mut hash).unwrap();
+    }
+    let version = if valid {
+        format!("{:x}", hash.finalize())
+    } else {
+        "0".repeat(64)
+    };
+    let dest = root.join(&version);
+    fs::create_dir(&dest).unwrap();
+    let path = dest.join("trove-nas");
+    if valid {
+        fs::copy(source, &path).unwrap();
+    } else {
+        fs::write(&path, b"tampered").unwrap();
+    }
+    seal(&path, 0o500);
+    seal(&dest, 0o500);
+    version
+}
+
+fn worker<'a>(report: &'a Value, version: &str) -> &'a Value {
+    report["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["version"] == version)
+        .unwrap()
+}
+
 async fn cli(config: &Path, args: &[&str], success: bool) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_trove-nas"))
         .arg("--config")
@@ -344,6 +380,22 @@ async fn exercise() {
         }
         total
     });
+    let drain = cli(&input.path, &["drain-begin", "10000"], true).await;
+    let token = drain["token"].as_str().unwrap();
+    assert_eq!(drain["ready"], false);
+    assert!(drain["active"].as_u64().unwrap() >= 1);
+    let mut blocked = pending.clone();
+    blocked.command_id = support::id();
+    assert!(client.submit_job(blocked).await.is_err());
+    cli(&input.path, &["drain-seal", token], false).await;
+    cli(&input.path, &["drain-resume", token], true).await;
+    cli(&input.path, &["drain-seal", token], false).await;
+    println!(
+        "drain_aborted_ms={} active={} queued={}",
+        start.elapsed().as_millis(),
+        drain["active"],
+        drain["queued"]
+    );
     stage(root, "reject", "broken");
     cli(&input.path, &["plugin-activate", "reject"], false).await;
     let report = cli(&input.path, &["plugin-status"], true).await;
@@ -361,6 +413,17 @@ async fn exercise() {
     );
     cli(&input.path, &["plugin-retire", "alpha", "a1"], false).await;
     client.submit_job(pending.clone()).await.unwrap();
+    let invalid = stage_executor(&dir, false);
+    cli(&input.path, &["executor-activate", &invalid], false).await;
+    let valid = stage_executor(&dir, true);
+    let report = cli(&input.path, &["executor-activate", &valid], true).await;
+    assert_eq!(worker(&report, &valid)["current"], true);
+    assert_eq!(worker(&report, "builtin")["active"], 1);
+    assert_eq!(worker(&report, "builtin")["pending"], 1);
+    println!(
+        "executor_switch_ms={} versions={report}",
+        start.elapsed().as_millis()
+    );
     let fresh = submit(&client, &node, "alpha", "fresh", true).await;
     let other = submit(&client, &node, "beta", "other", true).await;
     completed(&client, &fresh, 1, 1).await;
@@ -369,6 +432,8 @@ async fn exercise() {
     assert_eq!(fs::read(root.join("other.read")).unwrap(), b"b1");
     let cancel = submit(&client, &node, "alpha", "long-cancel", true).await;
     let cancelled = gate(&events, "a2").await;
+    let report = cli(&input.path, &["executor-status"], true).await;
+    assert_eq!(worker(&report, &valid)["active"], 1);
     let (report, withdrawn) = tokio::join!(
         cli(&input.path, &["plugin-select", "alpha", "a1"], true),
         client.cancel_job(key(&cancel))
@@ -380,6 +445,18 @@ async fn exercise() {
     completed(&client, &rolled, 1, 1).await;
     assert_eq!(fs::read(root.join("rolled.read")).unwrap(), b"a1");
     cli(&input.path, &["plugin-select", "alpha", "a2"], true).await;
+    let waiting = submit(&client, &node, "alpha", "worker-pending", false).await;
+    let second = submit(&client, &node, "alpha", "long-second", true).await;
+    let mut executing = gate(&events, "a2").await;
+    let report = cli(&input.path, &["executor-select", "builtin"], true).await;
+    assert_eq!(worker(&report, &valid)["current"], false);
+    assert_eq!(worker(&report, &valid)["pending"], 1);
+    assert_eq!(worker(&report, &valid)["active"], 1);
+    cli(&input.path, &["executor-retire", &valid], false).await;
+    let rollback = submit(&client, &node, "alpha", "executor-rollback", true).await;
+    completed(&client, &rollback, 1, 1).await;
+    executing.write_u8(b'r').await.unwrap();
+    completed(&client, &second, 2, 1).await;
     old.write_u8(b'r').await.unwrap();
     completed(&client, &long, 2, 1).await;
     for file in ["-first-a.read", "-first-b.read"] {
@@ -415,7 +492,7 @@ async fn exercise() {
     drop(client);
     nas.close().await.unwrap();
     drop(nas);
-    let nas = NasHost::open(input.config).await.unwrap();
+    let nas = NasHost::open(input.config.clone()).await.unwrap();
     let client = rpc::connect(&socket).await.unwrap();
     let report = cli(&input.path, &["plugin-status"], true).await;
     assert_eq!(version(&report, "alpha", "a1")["pending"], 1);
@@ -435,6 +512,38 @@ async fn exercise() {
         .unwrap();
     completed(&client, &pending, 1, 1).await;
     assert_eq!(fs::read(root.join("pending.read")).unwrap(), b"a1");
+    let report = cli(&input.path, &["executor-status"], true).await;
+    assert_eq!(worker(&report, &valid)["pending"], 1);
+    assert_eq!(worker(&report, "builtin")["current"], true);
+    client
+        .start_job(api::Start {
+            command_id: waiting.command_id.clone(),
+            anonymous: true,
+            route: Some(api::RouteChoice {
+                selection: Some(api::route_choice::Selection::Direct(true)),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    completed(&client, &waiting, 1, 1).await;
+    // Publication is durable before the final SDK cleanup is observed. Wait
+    // for a positive release signal rather than racing that last borrower.
+    loop {
+        let report = cli(&input.path, &["executor-status"], true).await;
+        let state = worker(&report, &valid);
+        assert_eq!(state["active"], 0);
+        assert_eq!(state["pending"], 0);
+        if state["blockers"].as_array().unwrap().is_empty() {
+            break;
+        }
+        assert_eq!(state["blockers"], json!(["in_use"]));
+        tokio::task::yield_now().await;
+    }
+    let report = cli(&input.path, &["executor-retire", &valid], true).await;
+    assert_eq!(report["retired"], valid);
     let report = cli(&input.path, &["plugin-retire", "alpha", "a1"], true).await;
     assert!(
         report["versions"]
@@ -443,7 +552,41 @@ async fn exercise() {
             .iter()
             .all(|p| p["artifact"] != "a1")
     );
-    for release in ["second", "reject"] {
+    stage(root, "third", "a3");
+    cli(&input.path, &["plugin-activate", "third"], true).await;
+    cli(&input.path, &["plugin-select", "alpha", "a2"], true).await;
+    drop(client);
+    nas.close().await.unwrap();
+    drop(nas);
+    let bad = dir.join("versions/third/plugins.json");
+    seal(&bad, 0o600);
+    fs::write(&bad, b"invalid").unwrap();
+    seal(&bad, 0o400);
+    let nas = NasHost::open(input.config).await.unwrap();
+    let report = cli(&input.path, &["plugin-status"], true).await;
+    assert_eq!(version(&report, "alpha", "a3")["healthy"], false);
+    assert_eq!(version(&report, "alpha", "a2")["current"], true);
+    for _ in 0..2 {
+        let report = cli(&input.path, &["plugin-retire", "alpha", "a3"], true).await;
+        assert_eq!(report["retired"], "third");
+    }
+    let drain = cli(&input.path, &["drain-begin", "10000"], true).await;
+    assert_eq!(drain["ready"], true, "{drain}");
+    cli(
+        &input.path,
+        &["drain-seal", drain["token"].as_str().unwrap()],
+        true,
+    )
+    .await;
+    nas.wait_stopped().await.unwrap();
+    println!(
+        "sealed_idle_ms={} restart_and_reclamation=passed",
+        start.elapsed().as_millis()
+    );
+    for version in [valid, invalid] {
+        seal(&dir.join("executors").join(version), 0o700);
+    }
+    for release in ["second", "reject", "third"] {
         seal(&dir.join("versions").join(release), 0o700);
     }
     nas.close().await.unwrap();
