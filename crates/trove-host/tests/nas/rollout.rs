@@ -481,6 +481,8 @@ async fn exercise() {
         tokio::task::yield_now().await;
     }
     crashing.write_u8(b'x').await.unwrap();
+    let resumed = nas.management().wait(&fault.command_id).await.unwrap();
+    assert_eq!(resumed.attempt, Some(2));
     completed(&client, &fault, 2, 2).await;
     for file in ["-fault-a.read", "-fault-b.read"] {
         assert_eq!(fs::read(root.join(file)).unwrap(), b"a2");
