@@ -1,0 +1,336 @@
+//! A single owner connection, one verified provider process and no product state.
+use futures::future::BoxFuture;
+use std::{
+    collections::HashMap,
+    env,
+    ffi::{OsStr, OsString},
+    io,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::copy,
+    net::{UnixListener, UnixStream},
+    time::timeout,
+};
+use weft_plugin_host::{
+    Attempt, CONTROL_TIMEOUT, Endpoint, Error, Executable, FrameStream, Host, PluginHandle,
+    ProgressReceiver, ProgressSink, Registration,
+};
+use weft_plugin_sdk::{
+    CacheStats, Call, CancellationToken, ConnectError, DiscoverRequest, DiscoveryStream,
+    Invocation, Manifest, PROTOCOL_VERSION, Plugin, PluginStream, ProviderCapacity, ReadRequest,
+    Server, process_slots,
+};
+
+#[cfg(test)]
+mod tests;
+
+// Match the NAS file-call budget. Listing and read streams keep the Host's
+// per-page and validated-byte idle semantics, with no total import deadline.
+const CALL_TIMEOUT: Duration = Duration::from_secs(3600);
+
+pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    run_with_args(env::args_os().skip(1)).await
+}
+
+async fn run_with_args(
+    args: impl Iterator<Item = OsString>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let socket = env::var_os("WEFT_PLUGIN_SOCKET")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or("missing executor socket")?;
+    if env::var("WEFT_PLUGIN_PROTOCOL_VERSION")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        != Some(PROTOCOL_VERSION)
+        || env::var_os(Executable::INHERITED_FD_ENV).is_some()
+    {
+        return Err("invalid executor environment".into());
+    }
+    let registration = registration(args, env::vars_os())?;
+    serve(socket, registration).await?;
+    Ok(())
+}
+
+fn registration(
+    mut args: impl Iterator<Item = OsString>,
+    environment: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Result<Registration, &'static str> {
+    if args.next().as_deref() != Some(OsStr::new("executor")) {
+        return Err("invalid executor role");
+    }
+    let mut identity = || {
+        args.next()
+            .and_then(|value| value.into_string().ok())
+            .filter(|value| !value.is_empty())
+            .ok_or("missing provider identity")
+    };
+    let id = identity()?;
+    let artifact = identity()?;
+    let path = args
+        .next()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or("expected an absolute provider executable")?;
+    let mut registration = Registration::executable(id, artifact, path);
+    if let Endpoint::Executable(exe) = &mut registration.endpoint {
+        exe.args = args.collect();
+        // The owner used Host's env_clear and supplied only this provider's
+        // explicit environment. Each hop owns its own socket, slots and protocol.
+        exe.env = environment
+            .into_iter()
+            .filter(|(key, _)| !key.as_bytes().starts_with(b"WEFT_PLUGIN_"))
+            .collect();
+    }
+    Ok(registration)
+}
+
+async fn serve(socket: PathBuf, registration: Registration) -> io::Result<()> {
+    let mut signals = weft_host::Signals::install()?;
+    let slots = process_slots().map_err(io::Error::other)?;
+    let capacity = ProviderCapacity::new(slots, slots).map_err(io::Error::other)?;
+    weft_host::private_directory(
+        socket
+            .parent()
+            .ok_or_else(|| io::Error::other("invalid socket"))?,
+    )?;
+    let (bound, listener) = weft_host::BoundSocket::bind(&socket)?;
+    let (owner, _) = tokio::select! {
+        _ = signals.wait() => return Ok(()),
+        result = timeout(CONTROL_TIMEOUT, listener.accept()) => result??,
+    };
+    drop(listener);
+    drop(bound);
+
+    let host = Host::with_capacity(capacity);
+    let result = session(&host, registration, owner, &mut signals).await;
+    // This also joins a startup cancelled before its handshake completed.
+    let close = host.close().await;
+    result?;
+    close.map_err(|_| io::Error::other("executor provider shutdown failed"))
+}
+
+async fn session(
+    host: &Host,
+    registration: Registration,
+    owner: UnixStream,
+    signals: &mut weft_host::Signals,
+) -> io::Result<()> {
+    // Server::serve normally accepts another connection after EOF. Give it
+    // one private connection so losing this owner also retires idle providers.
+    let directory = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let path = directory.path().join("sdk.sock");
+    let listener = UnixListener::bind(&path)?;
+    let local = UnixStream::connect(&path).await?;
+    directory.close()?;
+    let mut transport = Box::pin(relay_connection(owner, local));
+    let provider = tokio::select! {
+        biased;
+        _ = signals.wait() => return Ok(()),
+        result = &mut transport => return result,
+        result = host.register(registration) =>
+            result.map_err(|_| io::Error::other("executor provider handshake failed"))?,
+    };
+    let gateway = Gateway {
+        provider: provider.clone(),
+        calls: Mutex::default(),
+    };
+    let server = Server::new(gateway).map_err(io::Error::other)?;
+    let stop = CancellationToken::new();
+    let service = server.serve(listener, stop.clone());
+    tokio::pin!(service);
+    let result = tokio::select! {
+        result = &mut service => {
+            result?;
+            // Flush the SDK Shutdown reply before closing the owner's stream.
+            return timeout(CONTROL_TIMEOUT, transport).await?;
+        }
+        _ = provider.wait_exit() => Err(io::Error::other("executor provider exited")),
+        _ = signals.wait() => Ok(()),
+        result = &mut transport => result,
+    };
+    stop.cancel();
+    // On provider exit there is no peer left to drain. Close both halves
+    // immediately so neither SDK grace nor a stalled reader delays reaping.
+    drop(transport);
+    service.await?;
+    result
+}
+
+async fn relay_connection(mut owner: UnixStream, mut local: UnixStream) -> io::Result<()> {
+    let (mut owner_in, mut owner_out) = owner.split();
+    let (mut local_in, mut local_out) = local.split();
+    // Stop on either EOF, even if the other side is waiting for an active call.
+    tokio::select! {
+        result = copy(&mut owner_in, &mut local_out) => result,
+        result = copy(&mut local_in, &mut owner_out) => result,
+    }
+    .map(|_| ())
+}
+
+type Drain = BoxFuture<'static, Result<(), ConnectError>>;
+
+struct Gateway {
+    provider: PluginHandle,
+    // Exactly one SDK Server owns this map. Its lease IDs are unique across
+    // all requests, attempts and both admission lanes for its entire lifetime.
+    calls: Mutex<HashMap<u64, Drain>>,
+}
+
+impl Gateway {
+    fn forward<F: Send + 'static>(
+        &self,
+        call: Call,
+        open: impl FnOnce(&Attempt) -> Result<FrameStream<F>, Error>,
+        mut rebind: impl FnMut(&mut F, &Invocation) -> bool + Send + 'static,
+    ) -> Result<connectrpc::ServiceStream<F>, ConnectError> {
+        let outer = &call.invocation;
+        let attempt = Attempt::new(&outer.request_id, outer.attempt).map_err(call_error)?;
+        attempt
+            .bind_account_ref(call.account_ref())
+            .map_err(call_error)?;
+        // The operation header is private to SDK Open. Give each admitted
+        // sibling its own inner operation, including lease-zero cancellation.
+        let (sink, mut progress) = ProgressSink::channel();
+        let attempt = attempt
+            .child(&format!("{:064x}", outer.lease_id))
+            .map_err(call_error)?
+            .with_progress(sink);
+        let stream = Arc::new(tokio::sync::Mutex::new(open(&attempt).map_err(call_error)?));
+        let drain = stream.clone();
+        self.calls.lock().expect("executor leases").insert(
+            outer.lease_id,
+            Box::pin(async move {
+                // The SDK drops the producer before calling finish_call, even for
+                // an unpolled stream. Join only this worker and its remote cleanup.
+                match drain.lock().await.cancel_and_wait().await {
+                    Err(error) if error.is_protocol() => {
+                        Err(ConnectError::data_loss("provider protocol failed"))
+                    }
+                    Err(error) if error.has_cleanup() || matches!(error, Error::WorkerStopped) => {
+                        Err(ConnectError::internal("provider call did not drain"))
+                    }
+                    // Ordinary business errors were delivered on the stream.
+                    _ => Ok(()),
+                }
+            }),
+        );
+        Ok(Box::pin(async_stream::try_stream! {
+            let mut stream = stream.lock().await;
+            while let Some(mut frame) = next(&mut stream, &mut progress, &call).await? {
+                if rebind(&mut frame, &call.invocation) {
+                    yield frame;
+                }
+            }
+        }))
+    }
+}
+
+async fn next<F>(
+    stream: &mut FrameStream<F>,
+    progress: &mut ProgressReceiver,
+    call: &Call,
+) -> Result<Option<F>, ConnectError> {
+    // Keep the same receive/ACK and deadline across coalesced observations.
+    let message = stream.message();
+    tokio::pin!(message);
+    loop {
+        tokio::select! {
+            biased;
+            _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("executor call cancelled")),
+            Some(update) = progress.changed() => {
+                if let Some(value) = update.progress {
+                    call.progress.report(value)?;
+                }
+            }
+            result = &mut message => return result.map_err(call_error),
+        }
+    }
+}
+
+fn call_error(error: Error) -> ConnectError {
+    match error {
+        Error::Rpc(remote) | Error::RemoteTimeout(remote) => (*remote).clone(),
+        Error::Cancelled => ConnectError::canceled("provider call cancelled"),
+        Error::StaleAttempt => ConnectError::aborted("provider attempt retired"),
+        Error::Timeout => ConnectError::deadline_exceeded("provider call deadline exceeded"),
+        Error::Capacity => ConnectError::resource_exhausted("provider capacity exhausted"),
+        Error::Invalid(_) => ConnectError::invalid_argument("invalid provider request"),
+        _ => ConnectError::internal("provider execution failed"),
+    }
+}
+
+impl Plugin for Gateway {
+    fn manifest(&self) -> Manifest {
+        // Preserve the full verified declaration for the owner's comparison.
+        // Server assigns its own instance ID. Action keeps SDK's refusal.
+        self.provider.manifest().clone()
+    }
+
+    fn cache_stats(&self) -> Option<CacheStats> {
+        self.provider.cache_stats().map(|stats| CacheStats {
+            cache_hits: stats.cache_hits,
+            cache_misses: stats.cache_misses,
+            cache_evictions: stats.cache_evictions,
+            cold_rebuilds: stats.cold_rebuilds,
+            cache_entries: stats.cache_entries,
+            cache_bytes: stats.cache_bytes,
+            ..Default::default()
+        })
+    }
+
+    async fn discover_stream(
+        &self,
+        call: Call,
+        request: DiscoverRequest,
+    ) -> Result<DiscoveryStream, ConnectError> {
+        self.forward(
+            call,
+            |attempt| {
+                self.provider
+                    .discover_stream(attempt, request, CALL_TIMEOUT)
+            },
+            |frame, invocation| {
+                frame.invocation = Some(invocation.clone()).into();
+                true
+            },
+        )
+    }
+
+    async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
+        let mut sequence = 0;
+        self.forward(
+            call,
+            |attempt| self.provider.read(attempt, request, CALL_TIMEOUT),
+            move |frame, invocation| {
+                // Host merges Observe and in-band progress. Use one reporter
+                // per stage and keep byte/completion credits contiguous.
+                if frame.progress.is_set() {
+                    return false;
+                }
+                sequence += 1;
+                frame.sequence = sequence;
+                frame.invocation = Some(invocation.clone()).into();
+                true
+            },
+        )
+    }
+
+    async fn finish_call(&self, call: Call) -> Result<(), ConnectError> {
+        let drain = self
+            .calls
+            .lock()
+            .expect("executor leases")
+            .remove(&call.invocation.lease_id);
+        match drain {
+            Some(drain) => drain.await,
+            None => Ok(()),
+        }
+    }
+}
