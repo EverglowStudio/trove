@@ -339,6 +339,14 @@ pub struct Server {
 
 impl Server {
     pub async fn open(host: &TroveHost) -> Self {
+        let router = weft_core::rpc::router(weft_core::rpc::Handler::Owner {
+            owner: host.files().owner(),
+            allow_proxy: false,
+        });
+        Self::listen(host.register_remote_remux(router).unwrap()).await
+    }
+
+    pub async fn listen(router: connectrpc::Router) -> Self {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
         let cert = cert.pem();
@@ -350,11 +358,6 @@ impl Server {
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("https://{}", listener.local_addr().unwrap());
-        let router = weft_core::rpc::router(weft_core::rpc::Handler::Owner {
-            owner: host.files().owner(),
-            allow_proxy: false,
-        });
-        let router = host.register_remote_remux(router).unwrap();
         let stop = CancellationToken::new();
         let task = tokio::spawn(weft_core::lan::serve_lan_service(
             listener,

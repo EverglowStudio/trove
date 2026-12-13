@@ -28,16 +28,42 @@ mod transport;
 pub mod writeback;
 
 use fixture::Fixture;
+use futures::future::BoxFuture;
 use runtime::NasHost;
-use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
+use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
 use support::{WAIT, id, space};
-use weft_core::{ErrorCode, items::*};
+use weft_core::{
+    ErrorCode,
+    files::{FileError, FileRemote, FileResult, Manifest, ManifestPage},
+    items::*,
+    managed_files::ManagedFileError,
+};
 use writeback::{
     config::{MacConfig, ReceiverConfig},
     mac::MacRole,
     rpc::ReceiverClient,
-    types::Reply,
+    types::{Reply, Stage},
 };
+
+// Hold the real destination writer for the same hash without publishing any bytes.
+struct PendingManifest(tokio::sync::Notify);
+
+impl FileRemote for PendingManifest {
+    fn manifest<'a>(&'a self, _: &'a str) -> BoxFuture<'a, FileResult<Manifest>> {
+        Box::pin(async move {
+            self.0.notify_one();
+            futures::future::pending().await
+        })
+    }
+
+    fn manifest_page<'a>(&'a self, _: &'a str, _: u64) -> BoxFuture<'a, FileResult<ManifestPage>> {
+        panic!("manifest still pending")
+    }
+
+    fn chunk<'a>(&'a self, _: &'a str, _: u64) -> BoxFuture<'a, FileResult<Vec<u8>>> {
+        panic!("manifest still pending")
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offline_continuous_versions_reopen_as_exact_unacknowledged_writeback_receipts() {
@@ -193,6 +219,19 @@ async fn exact_offline_versions_cross_real_pair_tls_cas_before_each_ack_and_surv
     fixture.pending(&mac, 0).await;
     std::fs::rename(&quarantine, &source).unwrap();
 
+    let pending = Arc::new(PendingManifest(tokio::sync::Notify::new()));
+    let blocker = nas
+        .owner()
+        .files()
+        .unwrap()
+        .download(pending.clone(), &request.receipt.file.hash)
+        .await
+        .unwrap();
+    let cancel_blocker = blocker.cancellation_token().drop_guard();
+    tokio::time::timeout(WAIT, pending.0.notified())
+        .await
+        .unwrap();
+
     // Admission is synchronous, so these calls prove capacity independently
     // of network timing: no second request can queue behind the active one.
     let receiver = nas.receiver().unwrap();
@@ -208,7 +247,43 @@ async fn exact_offline_versions_cross_real_pair_tls_cas_before_each_ack_and_surv
     let mut observer = Box::pin(rpc.receive(&request));
     let _ = futures::poll!(observer.as_mut());
     drop(observer);
+    // The current-thread worker has not polled the queue yet. Drain must already
+    // see the admission, even with no ingest attempt or response observer.
+    let management = nas.management();
+    let drain = management.begin_drain(90_000).await.unwrap();
+    assert!(drain.active > 0 && !drain.ready);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match rpc.receive(&request).await.unwrap() {
+                Reply::Pending(Stage::Receiving) => break,
+                Reply::Pending(_) => continue,
+                Reply::Ready(_) => panic!("receipt completed with its CAS writer blocked"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(management.seal_drain(drain.token.clone()).await.is_err());
+    drop(cancel_blocker);
+    assert!(matches!(
+        tokio::time::timeout(WAIT, blocker.wait()).await.unwrap(),
+        Err(ManagedFileError::File(FileError::Cancelled))
+    ));
     let v1 = fixture::ready(&rpc, &request).await.unwrap();
+    assert!(
+        management
+            .drain_status(drain.token.clone())
+            .await
+            .unwrap()
+            .ready
+    );
+    assert!(
+        matches!(rpc.receive(&second).await, Err(host_support::Error::Connect(e)) if e.code == ErrorCode::Unavailable)
+    );
+    // A rejected new transfer cannot evict the last exact receipt.
+    assert_eq!(fixture::ready(&rpc, &request).await.unwrap(), v1);
+    management.resume_drain(drain.token).await.unwrap();
+    drop(management);
     fixture::contents(&nas, &fixture.receipts[0], &fixture.bytes[0]).await;
     fixture.pending(&mac, 0).await;
     fixture.pending(&mac, 1).await;

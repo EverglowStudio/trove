@@ -3,7 +3,7 @@ use connectrpc::{
     ConnectError, Encodable, RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream,
 };
 use std::sync::Arc;
-use trove_core::library::remux::{self, RemoteRemuxEvent, api};
+use trove_core::library::remux::{self, RemoteRemuxEvent, RemoteRemuxRequest, api};
 
 struct Rpc(Arc<RemoteRemux>);
 
@@ -42,7 +42,11 @@ impl api::RemoteRemux for Rpc {
     ) -> ServiceResult<ServiceStream<impl Encodable<api::RemoteRemuxEvent> + Send + use<>>> {
         authorize(&context)?;
         let request = request.to_owned_message().try_into()?;
-        let run = self.0.remux(request).await.map_err(failure::connect)?;
+        let run = self
+            .0
+            .prepare_new(RemoteRemuxRequest::Remux(request))
+            .await
+            .map_err(failure::connect)?;
         Ok(Response::stream(events(run)))
     }
 

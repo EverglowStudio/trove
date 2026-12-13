@@ -9,7 +9,8 @@ use super::{
 use crate::host_support::{Error, Result};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::task_tracker::TaskTrackerToken};
+use trove_management::Management;
 use weft_core::{
     ErrorCode,
     client::Client,
@@ -34,9 +35,10 @@ struct State {
 
 pub struct Receiver {
     identity: PeerService,
+    management: Arc<Management>,
     config: ReceiverConfig,
     state: Arc<Mutex<State>>,
-    tx: mpsc::Sender<Request>,
+    tx: mpsc::Sender<(Request, TaskTrackerToken)>,
     stop: CancellationToken,
     done: Completion,
 }
@@ -53,6 +55,7 @@ struct Worker {
 impl Receiver {
     pub fn start(
         owner: Arc<Owner>,
+        management: Arc<Management>,
         config: ReceiverConfig,
         pairing_id: String,
     ) -> Result<Arc<Self>> {
@@ -84,6 +87,7 @@ impl Receiver {
         let task = tokio::spawn(worker.run(rx));
         Ok(Arc::new(Self {
             identity,
+            management,
             config,
             state,
             tx,
@@ -136,12 +140,18 @@ impl Receiver {
             }
             return result.map(|ready| Reply::Ready(Box::new(ready)));
         }
+        // Polling an existing receipt remains available throughout a drain.
+        // Only a new transfer needs admission, before it can replace that receipt.
+        let work = self
+            .management
+            .admit_work()
+            .map_err(|_| weft_core::ConnectError::unavailable("writeback admission paused"))?;
         state.terminal = None;
         state.active = Some(Active {
             request: request.clone(),
             stage: Stage::WaitingMetadata,
         });
-        if self.tx.try_send(request).is_err() {
+        if self.tx.try_send((request, work)).is_err() {
             state.active = None;
             return Err(weft_core::ConnectError::unavailable("receiver worker unavailable").into());
         }
@@ -170,10 +180,11 @@ impl Drop for Receiver {
 }
 
 impl Worker {
-    async fn run(self, mut rx: mpsc::Receiver<Request>) -> Result<()> {
+    async fn run(self, mut rx: mpsc::Receiver<(Request, TaskTrackerToken)>) -> Result<()> {
         let lifetime = self.owner.lifetime();
         loop {
-            let request = tokio::select! { biased;
+            // Hold admission through transfer join, client close and terminal publication.
+            let (request, _work) = tokio::select! { biased;
                 _ = self.stop.cancelled() => break,
                 _ = lifetime.cancelled() => {
                     self.state.lock().expect("receiver owner closed").closing = true;

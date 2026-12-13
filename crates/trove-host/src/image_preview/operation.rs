@@ -1,6 +1,7 @@
 use super::{Close, Result, failure::failure};
 use futures::FutureExt;
 use std::{future::Future, panic::AssertUnwindSafe, sync::Arc, sync::Mutex};
+use tokio_util::task::task_tracker::TaskTrackerToken;
 use trove_core::library::preview::{
     ImagePixelSize, ImageSourceMetadata, PreviewFailure, PreviewFailureCode as Code,
     PreviewFinished, PreviewOperation, PreviewReady, PreviewRequest, ReadyPreview, ReadyTile,
@@ -10,6 +11,11 @@ use weft_core::{CancellationToken, ConnectError, files::FileUse};
 use weft_media_derive::ReadyDerivation;
 
 pub(super) type Completion = weft_core::task::Owned<Result<ReadyDerivation>>;
+
+pub(super) struct Guards {
+    pub file_use: FileUse,
+    pub work: Option<TaskTrackerToken>,
+}
 
 #[derive(Default)]
 pub(super) struct State {
@@ -56,7 +62,7 @@ pub struct PreviewRun {
 pub(super) fn admit<F, Fut>(
     shared: &Arc<Mutex<State>>,
     operation: PreviewOperation,
-    file_use: FileUse,
+    guards: Guards,
     execute: F,
 ) -> Result<PreviewRun>
 where
@@ -72,9 +78,9 @@ where
     // The task starts while the slot lock is held, and cannot publish completion
     // until registration finishes. No handler owns its JoinHandle exclusively.
     let task = tokio::spawn(async move {
-        // Captured before spawn; observers never own the sole CAS guard.
-        // Keep it through the original failure/completed/slot bookkeeping below.
-        let _file_use = file_use;
+        // Release CAS use before reporting idle, after terminal bookkeeping.
+        let _work = guards.work;
+        let _file_use = guards.file_use;
         let result = AssertUnwindSafe(execute(cancelled))
             .catch_unwind()
             .await

@@ -14,12 +14,17 @@ pub use tools::TrustedImageTools;
 
 use failure::failure;
 use operation::State;
-use std::{path::PathBuf, sync::Arc, sync::Mutex};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, Weak},
+};
+use tokio_util::task::task_tracker::TaskTrackerToken;
 use tools::CheckedTools;
 use trove_core::library::preview::{
     PreviewFailure, PreviewFailureCode as Code, PreviewFinished, PreviewOperation, PreviewRequest,
     ThumbnailRequest, TileRequest,
 };
+use trove_management::Management;
 use weft_core::{CancellationToken, ConnectError, service::Owner};
 use weft_ingest::IngestRuntime;
 use weft_media_derive::ReadyDerivation;
@@ -28,10 +33,27 @@ type Result<T> = std::result::Result<T, PreviewFailure>;
 type Startup = weft_core::task::Owned<Result<CheckedTools>>;
 type Close = weft_core::task::Owned<Result<()>>;
 
+/// Both NAS media adapters borrow Management. Placement recovery can retain
+/// the video adapter, so a strong reference here would form an ownership cycle.
+pub(crate) fn admit_nas_work(
+    management: Option<&Weak<Management>>,
+) -> Result<Option<TaskTrackerToken>> {
+    management
+        .map(|management| {
+            let management = management.upgrade().ok_or_else(|| failure(Code::Closed))?;
+            management.admit_work().map_err(|error| match error {
+                trove_management::Error::Conflict => failure(Code::Busy),
+                _ => failure(Code::Closed),
+            })
+        })
+        .transpose()
+}
+
 /// A single admitted preview, with owned startup and completion barriers.
 pub struct ImagePreview {
     owner: Arc<Owner>,
     ingest: Arc<IngestRuntime>,
+    management: Option<Weak<Management>>,
     cas_root: PathBuf,
     scratch_root: PathBuf,
     startup: Startup,
@@ -41,13 +63,25 @@ pub struct ImagePreview {
 impl ImagePreview {
     /// Borrow the existing host's resources and inspect trusted tools before any
     /// preview admission. Keep this adapter until close has joined its work.
-    #[cfg(not(target_os = "ios"))]
     pub fn start(
         owner: Arc<Owner>,
         ingest: Arc<IngestRuntime>,
         cas_root: PathBuf,
         scratch_root: PathBuf,
         tools: TrustedImageTools,
+    ) -> Result<Arc<Self>> {
+        Self::start_with_admission(owner, ingest, cas_root, scratch_root, tools, None)
+    }
+
+    /// The NAS host supplies its existing drain gate before registering the service.
+    #[cfg(not(target_os = "ios"))]
+    pub fn start_with_admission(
+        owner: Arc<Owner>,
+        ingest: Arc<IngestRuntime>,
+        cas_root: PathBuf,
+        scratch_root: PathBuf,
+        tools: TrustedImageTools,
+        management: Option<&Arc<Management>>,
     ) -> Result<Arc<Self>> {
         tools.validate()?;
         if !cas_root.is_absolute() || !scratch_root.is_absolute() {
@@ -57,6 +91,7 @@ impl ImagePreview {
         Ok(Arc::new(Self {
             owner,
             ingest,
+            management: management.map(Arc::downgrade),
             cas_root,
             scratch_root,
             startup: weft_core::task::Owned::observe(
@@ -68,12 +103,13 @@ impl ImagePreview {
     }
 
     #[cfg(target_os = "ios")]
-    pub fn start(
+    pub fn start_with_admission(
         _owner: Arc<Owner>,
         _ingest: Arc<IngestRuntime>,
         _cas_root: PathBuf,
         _scratch_root: PathBuf,
         _tools: TrustedImageTools,
+        _management: Option<&Arc<Management>>,
     ) -> Result<Arc<Self>> {
         Err(failure(Code::Unsupported))
     }
@@ -117,8 +153,9 @@ impl ImagePreview {
             let state = self.state.lock().expect("preview admission");
             state.check_available()?;
         }
+        let work = admit_nas_work(self.management.as_ref())?;
         let tools = self.startup.clone().await?;
-        // Read metadata before admission, then deliver its business result through
+        // Read metadata before slot admission, then deliver its business result through
         // the typed terminal. Accepted identifies the owned slot, not media derivation startup.
         // Failed preflight never starts a worker or submits a durable job.
         let preflight = verify::original(&self.owner, &request).await;
@@ -137,8 +174,11 @@ impl ImagePreview {
         let execution = operation.clone();
         // Acquire from this Owner before the original synchronous slot admission.
         // The owned operation retains it through verification and terminal cleanup.
-        let file_use = verify::acquire_use(&self.owner).await?;
-        operation::admit(&self.state, operation, file_use, move |stop| async move {
+        let guards = operation::Guards {
+            file_use: verify::acquire_use(&self.owner).await?,
+            work,
+        };
+        operation::admit(&self.state, operation, guards, move |stop| async move {
             preflight?;
             verify::execute(
                 owner,

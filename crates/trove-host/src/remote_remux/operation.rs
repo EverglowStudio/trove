@@ -1,6 +1,7 @@
 use super::{Close, Result, failure::failure};
 use futures::FutureExt;
 use std::{collections::VecDeque, future::Future, panic::AssertUnwindSafe, sync::Arc, sync::Mutex};
+use tokio_util::task::task_tracker::TaskTrackerToken;
 use trove_core::library::remux::{
     CONTROL_TIMEOUT, PreviewFailure, PreviewFailureCode as Code, RemoteRemuxFinished,
     RemoteRemuxOperation, RemoteRemuxResult,
@@ -84,6 +85,7 @@ impl RemoteRemuxRun {
 pub(super) fn admit<F, Fut>(
     shared: &Arc<Mutex<State>>,
     operation: RemoteRemuxOperation,
+    work: Option<TaskTrackerToken>,
     execute: F,
 ) -> Result<RemoteRemuxRun>
 where
@@ -103,6 +105,8 @@ where
     let identity = operation.clone();
     // Registration holds the lock until the independently owned join is saved.
     let task = tokio::spawn(async move {
+        // Include queue wait, probe, cancellation cleanup and terminal publication.
+        let _work = work;
         let result = AssertUnwindSafe(async move {
             tokio::select! { biased;
                 _ = ready.notified() => {}

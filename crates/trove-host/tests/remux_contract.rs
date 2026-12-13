@@ -358,6 +358,78 @@ async fn authenticated_probe_explicit_mp4_whole_ready_reuse_and_compaction() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central queue only: real blocked probe, fixed media fixture and TLS"]
+async fn nas_drain_fences_lan_media_without_interrupting_a_probe_or_blocking_cancel() {
+    use trove_host::remote_remux::{RemoteRemux, TrustedVideoTools};
+
+    let h = Harness::open().await;
+    let wanted = request(&h.probe().await);
+    let management = h.host.management();
+    let service = RemoteRemux::start_with_admission(
+        h.host.files().owner(),
+        h.host.files().ingest(),
+        h.host.files().cas_root().to_owned(),
+        h.root.path().join("nas-media-scratch"),
+        TrustedVideoTools {
+            worker_executable: h.worker.clone(),
+            ffmpeg: path("WEFT_M10_FFMPEG"),
+            ffprobe: h.ffprobe.clone(),
+            video_hwaccel: weft_media_derive::VideoHwAccel::None,
+        },
+        Some(&management),
+    )
+    .unwrap();
+    service.initialized().await.unwrap();
+    let server = Server::listen(service.register(connectrpc::Router::new())).await;
+    let client = server.client(TOKEN);
+    let remote = RemoteRemuxClient::new(client.clone()).unwrap();
+    h.gate();
+    let mut probe = remote.probe(h.source.clone()).await.unwrap();
+    assert!(matches!(
+        probe.next().await,
+        Some(Ok(RemoteRemuxEvent::Accepted(_)))
+    ));
+    h.entered().await;
+    let mut queued = remote.remux(wanted.clone()).await.unwrap();
+    let Some(Ok(RemoteRemuxEvent::Accepted(operation))) = queued.next().await else {
+        panic!("queued remux was not accepted")
+    };
+    let drain = management.begin_drain(240_000).await.unwrap();
+    assert!(drain.active >= 2 && !drain.ready);
+    assert_eq!(drain.routes, 0);
+    assert_eq!(h.host.files().ingest().active_attempts(), 0);
+    drop(queued);
+    let cancelled = remote.cancel_and_wait(operation).await.unwrap();
+    assert_eq!(
+        cancelled.outcome.unwrap_err().primary,
+        PreviewFailureCode::Cancelled
+    );
+    assert!(management.seal_drain(drain.token.clone()).await.is_err());
+    for rejected in [
+        remote.probe(h.source.clone()).await,
+        remote.remux(wanted).await,
+    ] {
+        let error = match rejected {
+            Err(error) => error,
+            Ok(mut events) => events.next().await.unwrap().unwrap_err(),
+        };
+        assert_eq!(error.code, ErrorCode::ResourceExhausted);
+    }
+    h.release();
+    let Some(Ok(RemoteRemuxEvent::Finished(finished))) = probe.next().await else {
+        panic!("admitted probe did not finish")
+    };
+    assert!(matches!(finished.outcome, Ok(RemoteRemuxResult::Probed(_))));
+    assert!(probe.next().await.is_none());
+    h.reaped();
+    assert!(management.seal_drain(drain.token).await.unwrap().ready);
+    client.close().await;
+    server.close().await;
+    service.close().await.unwrap();
+    h.host.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "central queue only: real worker/process gates and fixed media fixture source"]
 async fn real_observer_drop_cancel_disconnect_and_host_close_join_children() {
     let h = Harness::open().await;

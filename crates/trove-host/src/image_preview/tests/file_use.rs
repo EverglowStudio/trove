@@ -12,7 +12,7 @@ use std::{
 };
 use trove_core::library::preview::{PreviewFailure, PreviewFailureCode as Code, PreviewRequest};
 use weft_core::{
-    files::{ExactReleaseGuard, FileError, FileResult, FileStore, FileUse, Manifest},
+    files::{ExactReleaseGuard, FileError, FileResult, FileStore, Manifest},
     service::Owner,
 };
 use weft_ingest::IngestRuntime;
@@ -45,11 +45,15 @@ impl Cas {
         .unwrap()
     }
 
-    pub(super) async fn acquire(&self) -> FileUse {
+    pub(super) async fn acquire(&self) -> operation::Guards {
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || store.acquire_use().unwrap())
+        let file_use = tokio::task::spawn_blocking(move || store.acquire_use().unwrap())
             .await
-            .unwrap()
+            .unwrap();
+        operation::Guards {
+            file_use,
+            work: None,
+        }
     }
 
     fn exclusive(&self) -> FileResult<ExactReleaseGuard> {
@@ -75,7 +79,7 @@ impl Cas {
 #[tokio::test(flavor = "current_thread")]
 async fn accepted_use_precedes_first_poll_and_survives_inner_join_observer_drop_and_close_error() {
     let cas = Cas::open().await;
-    let outer = cas.acquire().await;
+    let mut outer = cas.acquire().await;
     let inner = cas.acquire().await;
     let state = Arc::new(Mutex::new(operation::State::default()));
     let called = Arc::new(AtomicBool::new(false));
@@ -87,6 +91,8 @@ async fn accepted_use_precedes_first_poll_and_survives_inner_join_observer_drop_
         cleanup: vec![Code::Io, Code::Host],
     };
     let result = expected.clone();
+    let work = tokio_util::task::TaskTracker::new();
+    outer.work = Some(work.token());
     let run = operation::admit(&state, identity(), outer, move |stop| async move {
         entered.store(true, Ordering::SeqCst);
         drop(inner);
@@ -114,12 +120,14 @@ async fn accepted_use_precedes_first_poll_and_survives_inner_join_observer_drop_
     let close = operation::finish_close(&state, Some(active));
     tokio::pin!(close);
     assert!(poll!(close.as_mut()).is_pending());
+    assert_eq!(work.len(), 1);
     cas.busy();
     settle.send(()).unwrap();
     assert_eq!(close.await.unwrap_err(), expected);
     assert_eq!(state.lock().unwrap().failure.as_ref(), Some(&expected));
     assert!(state.lock().unwrap().active.is_none());
     cas.free();
+    assert!(work.is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -221,6 +229,7 @@ impl PreviewFixture {
         let preview = ImagePreview {
             owner: owner.clone(),
             ingest: ingest.clone(),
+            management: None,
             cas_root: cas.directory.path().join("cas"),
             scratch_root: cas.directory.path().join("scratch"),
             startup: weft_core::task::Owned::observe(async move { Ok(tools) }, || {
@@ -288,6 +297,69 @@ async fn real_prepare_rejects_gate_busy_before_slot_and_retains_metadata_failure
     fixture.cas.free();
     fixture.no_jobs().await;
     drop(run);
+    fixture.close(Err(expected)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nas_drain_tracks_preflight_and_worker_but_not_the_terminal_observer() {
+    let mut fixture = PreviewFixture::open().await;
+    let mut store = trove_management::ManagementStore::open(&fixture.platform)
+        .await
+        .unwrap();
+    store.attach_owner(&fixture.owner);
+    let plugins = Arc::new(weft_plugin_host::Host::new());
+    let logging = Arc::new(
+        weft_host_logging::Logging::open(fixture.cas.directory.path().join("logs"), "warn")
+            .unwrap(),
+    );
+    let management = trove_management::Management::new(
+        store,
+        fixture.platform.clone(),
+        fixture.ingest.clone(),
+        plugins.clone(),
+        None,
+        logging.clone(),
+    );
+    fixture.preview.management = Some(Arc::downgrade(&management));
+    let startup = fixture.preview.startup.clone();
+    let (resume, resumed) = tokio::sync::oneshot::channel();
+    fixture.preview.startup = weft_core::task::Owned::observe(
+        async move {
+            resumed.await.unwrap();
+            startup.await
+        },
+        || Err(failure(Code::Worker)),
+    );
+    let PreviewRequest::Thumbnail(request) = identity().request else {
+        unreachable!()
+    };
+    let mut pending = Box::pin(fixture.preview.thumbnail(request));
+    assert!(poll!(pending.as_mut()).is_pending());
+    let drain = management.begin_drain(30_000).await.unwrap();
+    assert!(drain.active > 0 && !drain.ready);
+    assert!(management.seal_drain(drain.token.clone()).await.is_err());
+    let PreviewRequest::Tile(tile) = super::tile_identity().request else {
+        unreachable!()
+    };
+    let rejected = tokio::time::timeout(WAIT, fixture.preview.tile(tile))
+        .await
+        .unwrap();
+    assert_eq!(rejected.err().unwrap().primary, Code::Busy);
+    resume.send(()).unwrap();
+    let run = pending.await.unwrap();
+    // The newly registered worker has not polled yet on this executor.
+    let status = management.drain_status(drain.token.clone()).await.unwrap();
+    assert!(status.active > 0 && !status.ready);
+    let expected = run.wait().await.unwrap_err();
+    assert_eq!(expected.primary, Code::NotReady);
+    fixture.no_jobs().await;
+    assert!(management.seal_drain(drain.token).await.unwrap().ready);
+    drop(run);
+    assert_eq!(fixture.preview.close().await, Err(expected.clone()));
+    management.close().await.unwrap();
+    drop(management);
+    plugins.close().await.unwrap();
+    logging.close().await.unwrap();
     fixture.close(Err(expected)).await;
 }
 

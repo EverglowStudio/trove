@@ -17,12 +17,17 @@ pub use tools::TrustedVideoTools;
 
 use failure::failure;
 use operation::State;
-use std::{path::PathBuf, sync::Arc, sync::Mutex};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, Weak},
+};
+use tokio_util::task::task_tracker::TaskTrackerToken;
 use tools::CheckedTools;
 use trove_core::library::remux::{
     PreviewFailure, PreviewFailureCode as Code, RemoteRemuxFinished, RemoteRemuxOperation,
     RemoteRemuxRequest, RemuxRequest, VideoSourceRequest,
 };
+use trove_management::Management;
 use weft_core::{ConnectError, service::Owner};
 use weft_ingest::IngestRuntime;
 
@@ -34,6 +39,7 @@ type Close = weft_core::task::Owned<Result<()>>;
 pub struct RemoteRemux {
     owner: Arc<Owner>,
     ingest: Arc<IngestRuntime>,
+    lan_management: Option<Weak<Management>>,
     #[cfg(not(target_os = "ios"))]
     cas_root: PathBuf,
     #[cfg(not(target_os = "ios"))]
@@ -45,13 +51,25 @@ pub struct RemoteRemux {
 impl RemoteRemux {
     /// Start owned inspection of operator-supplied absolute executable paths.
     /// The host must retain this adapter and close it before closing ingest/CAS.
-    #[cfg(not(target_os = "ios"))]
     pub fn start(
         owner: Arc<Owner>,
         ingest: Arc<IngestRuntime>,
         cas_root: PathBuf,
         scratch_root: PathBuf,
         tools: TrustedVideoTools,
+    ) -> Result<Arc<Self>> {
+        Self::start_with_admission(owner, ingest, cas_root, scratch_root, tools, None)
+    }
+
+    /// The NAS host supplies its existing drain gate for new LAN requests.
+    #[cfg(not(target_os = "ios"))]
+    pub fn start_with_admission(
+        owner: Arc<Owner>,
+        ingest: Arc<IngestRuntime>,
+        cas_root: PathBuf,
+        scratch_root: PathBuf,
+        tools: TrustedVideoTools,
+        management: Option<&Arc<Management>>,
     ) -> Result<Arc<Self>> {
         tools.validate()?;
         if !cas_root.is_absolute() || !scratch_root.is_absolute() {
@@ -61,6 +79,7 @@ impl RemoteRemux {
         Ok(Arc::new(Self {
             owner,
             ingest,
+            lan_management: management.map(Arc::downgrade),
             cas_root,
             scratch_root,
             startup: weft_core::task::Owned::observe(
@@ -72,12 +91,13 @@ impl RemoteRemux {
     }
 
     #[cfg(target_os = "ios")]
-    pub fn start(
+    pub fn start_with_admission(
         _owner: Arc<Owner>,
         _ingest: Arc<IngestRuntime>,
         _cas_root: PathBuf,
         _scratch_root: PathBuf,
         _tools: TrustedVideoTools,
+        _management: Option<&Arc<Management>>,
     ) -> Result<Arc<Self>> {
         Err(failure(Code::Unsupported))
     }
@@ -122,14 +142,24 @@ impl RemoteRemux {
     }
 
     pub async fn probe(&self, request: VideoSourceRequest) -> Result<RemoteRemuxRun> {
-        self.prepare(RemoteRemuxRequest::Probe(request)).await
+        self.prepare_new(RemoteRemuxRequest::Probe(request)).await
     }
 
     pub async fn remux(&self, request: RemuxRequest) -> Result<RemoteRemuxRun> {
-        self.prepare(RemoteRemuxRequest::Remux(request)).await
+        // A running placement already owns Management admission for this continuation.
+        self.prepare(RemoteRemuxRequest::Remux(request), None).await
     }
 
-    async fn prepare(&self, request: RemoteRemuxRequest) -> Result<RemoteRemuxRun> {
+    async fn prepare_new(&self, request: RemoteRemuxRequest) -> Result<RemoteRemuxRun> {
+        let work = crate::image_preview::admit_nas_work(self.lan_management.as_ref())?;
+        self.prepare(request, work).await
+    }
+
+    async fn prepare(
+        &self,
+        request: RemoteRemuxRequest,
+        work: Option<TaskTrackerToken>,
+    ) -> Result<RemoteRemuxRun> {
         request
             .validate()
             .map_err(|_| failure(Code::InvalidInput))?;
@@ -158,7 +188,7 @@ impl RemoteRemux {
             tools,
             request: operation.request.clone(),
         };
-        operation::admit(&self.state, operation, move |stop| async move {
+        operation::admit(&self.state, operation, work, move |stop| async move {
             let _file_use = file_use;
             input.execute(stop).await
         })

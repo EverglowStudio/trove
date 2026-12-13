@@ -25,7 +25,8 @@ async fn dropped_wire_stream_signals_but_cannot_release_an_unjoined_operation() 
     };
     let (signal, signaled) = tokio::sync::oneshot::channel();
     let (release, released) = tokio::sync::oneshot::channel();
-    let run = operation::admit(&state, id.clone(), |stop| async move {
+    let work = tokio_util::task::TaskTracker::new();
+    let run = operation::admit(&state, id.clone(), Some(work.token()), |stop| async move {
         stop.cancelled().await;
         signal.send(()).unwrap();
         released.await.unwrap();
@@ -37,6 +38,7 @@ async fn dropped_wire_stream_signals_but_cannot_release_an_unjoined_operation() 
     assert_eq!(accepted, RemoteRemuxEvent::Accepted(id.clone()));
     drop(stream);
     signaled.await.unwrap();
+    assert_eq!(work.len(), 1);
     assert!(state.lock().unwrap().check_available().is_ok());
     let observer = operation::observe(&state, &id).unwrap();
     release.send(()).unwrap();
@@ -44,6 +46,7 @@ async fn dropped_wire_stream_signals_but_cannot_release_an_unjoined_operation() 
         observer.finished().await.outcome.unwrap_err().primary,
         Code::Cancelled
     );
+    assert!(work.is_empty());
     assert!(state.lock().unwrap().check_available().is_ok());
 }
 
@@ -63,7 +66,7 @@ async fn too_many_causes_are_a_capacity_trailer_never_a_truncated_finished() {
             },
         }),
     };
-    let run = operation::admit(&state, id.clone(), |_| async {
+    let run = operation::admit(&state, id.clone(), None, |_| async {
         Err(trove_core::library::remux::PreviewFailure {
             primary: Code::Cancelled,
             cleanup: vec![Code::Host; 32],

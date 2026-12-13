@@ -383,16 +383,18 @@ impl Services {
             tokio::task::spawn_blocking(move || layout.finish_initialize(identity)).await??;
         } else {
             let (lan, control_authorizer) = lan.expect("validated TLS");
+            let management = self.management.as_ref().expect("opened Management");
             if let Some(tools) = tools {
                 // The adapter borrows the existing attached CAS. No SQLite host,
                 // new database, CAS writer or independent ingest is opened.
                 self.preview = Some(
-                    ImagePreview::start(
+                    ImagePreview::start_with_admission(
                         owner.clone(),
                         self.ingest.as_ref().expect("opened ingest").clone(),
                         layout.root.join("cas"),
                         layout.root.join("media-derive-scratch"),
                         tools,
+                        Some(management),
                     )
                     .map_err(host_error)?,
                 );
@@ -405,12 +407,13 @@ impl Services {
             }
             if let Some(tools) = video_tools {
                 self.remux = Some(
-                    RemoteRemux::start(
+                    RemoteRemux::start_with_admission(
                         owner.clone(),
                         self.ingest.as_ref().expect("opened ingest").clone(),
                         layout.root.join("cas"),
                         layout.root.join("media-derive-scratch"),
                         tools,
+                        Some(management),
                     )
                     .map_err(trove_host::remote_remux::host_error)?,
                 );
@@ -434,6 +437,7 @@ impl Services {
                 pair.save(owner).await?;
                 self.receiver = Some(crate::writeback::receiver::Receiver::start(
                     owner.clone(),
+                    management.clone(),
                     writeback.clone(),
                     pair.pairing_id().to_owned(),
                 )?);

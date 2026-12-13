@@ -24,7 +24,8 @@ async fn dropped_observers_keep_the_worker_and_32_queued_commands_drain_in_order
     let state = Arc::new(Mutex::new(State::default()));
     let id = identity();
     let (release, released) = tokio::sync::oneshot::channel();
-    let active = admit(&state, id.clone(), |stop| async move {
+    let work = tokio_util::task::TaskTracker::new();
+    let active = admit(&state, id.clone(), Some(work.token()), |stop| async move {
         released.await.unwrap();
         assert!(!stop.is_cancelled());
         Err(failure(Code::NotReady))
@@ -36,21 +37,29 @@ async fn dropped_observers_keep_the_worker_and_32_queued_commands_drain_in_order
     for index in 0..QUEUE_CAPACITY {
         let order = order.clone();
         queued.push(
-            admit(&state, identity(), move |_| async move {
-                order.lock().unwrap().push(index);
-                Err(failure(Code::Cancelled))
-            })
+            admit(
+                &state,
+                identity(),
+                Some(work.token()),
+                move |_| async move {
+                    order.lock().unwrap().push(index);
+                    Err(failure(Code::Cancelled))
+                },
+            )
             .unwrap(),
         );
     }
     assert!(order.lock().unwrap().is_empty());
     assert_eq!(
-        admit(&state, identity(), |_| async { panic!("overflow ran") })
-            .err()
-            .unwrap()
-            .primary,
+        admit(&state, identity(), Some(work.token()), |_| async {
+            panic!("overflow ran")
+        })
+        .err()
+        .unwrap()
+        .primary,
         Code::Busy
     );
+    assert_eq!(work.len(), QUEUE_CAPACITY + 1);
     let observer = observe(&state, &id).unwrap();
     release.send(()).unwrap();
     assert_eq!(observer.wait().await.unwrap_err().primary, Code::NotReady);
@@ -62,6 +71,7 @@ async fn dropped_observers_keep_the_worker_and_32_queued_commands_drain_in_order
         (0..QUEUE_CAPACITY).collect::<Vec<_>>()
     );
     assert!(state.lock().unwrap().active.is_empty());
+    assert!(work.is_empty());
     println!(
         "REMUX_QUEUE pending={} accepted_consecutive=5 busy_before_capacity=0",
         QUEUE_CAPACITY
@@ -79,7 +89,7 @@ async fn exact_cancel_and_close_wait_for_completion_and_preserve_each_cleanup_ca
         cleanup: vec![Code::Io, Code::Host, Code::Host],
     };
     let error = expected.clone();
-    let run = admit(&state, id.clone(), |stop| async move {
+    let run = admit(&state, id.clone(), None, |stop| async move {
         stop.cancelled().await;
         signaled.send(()).unwrap();
         reaped.await.unwrap();
@@ -131,7 +141,7 @@ async fn exact_cancel_and_close_wait_for_completion_and_preserve_each_cleanup_ca
 #[tokio::test]
 async fn one_terminal_retained_without_observers_and_evicted_identity_is_not_ack() {
     let state = Arc::new(Mutex::new(State::default()));
-    let first = admit(&state, identity(), |_| async {
+    let first = admit(&state, identity(), None, |_| async {
         Err(failure(Code::Cancelled))
     })
     .unwrap();
@@ -147,7 +157,7 @@ async fn one_terminal_retained_without_observers_and_evicted_identity_is_not_ack
             .primary,
         Code::Cancelled
     );
-    let second = admit(&state, identity(), |_| async {
+    let second = admit(&state, identity(), None, |_| async {
         Err(failure(Code::Cancelled))
     })
     .unwrap();
@@ -163,12 +173,12 @@ async fn one_terminal_retained_without_observers_and_evicted_identity_is_not_ack
 #[tokio::test]
 async fn later_cleanup_keeps_first_business_error_without_double_counting_join() {
     let state = Arc::new(Mutex::new(State::default()));
-    let first = admit(&state, identity(), |_| async {
+    let first = admit(&state, identity(), None, |_| async {
         Err(failure(Code::VersionChanged))
     })
     .unwrap();
     first.wait().await.unwrap_err();
-    let next = admit(&state, identity(), |_| async {
+    let next = admit(&state, identity(), None, |_| async {
         Err(PreviewFailure {
             primary: Code::Cancelled,
             cleanup: vec![Code::Io, Code::Host],
@@ -209,7 +219,7 @@ async fn cancel_identity_includes_expected_producer_and_explicit_map() {
         streams: vec![17, 42],
     });
     let state = Arc::new(Mutex::new(State::default()));
-    let run = admit(&state, id.clone(), |stop| async move {
+    let run = admit(&state, id.clone(), None, |stop| async move {
         stop.cancelled().await;
         Err(failure(Code::Cancelled))
     })
