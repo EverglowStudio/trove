@@ -113,7 +113,6 @@ impl Management {
         after_waiting_command: &str,
         ready: Option<&CredentialReady>,
     ) -> Result<PullClaim<(String, Start, JobClaim)>> {
-        let _work = self.admit_work()?;
         if !after_waiting_command.is_empty() {
             store::uuid(after_waiting_command)?;
         }
@@ -155,6 +154,12 @@ impl Management {
                 }
             }
             if !full_page {
+                // Only a frozen assignment may cross the fence, never an idle
+                // poll or a request to refresh credentials.
+                self.admission
+                    .lock()
+                    .expect("management admission")
+                    .require_open()?;
                 return Ok(waiting);
             }
         }
@@ -233,10 +238,20 @@ impl Management {
             return Ok(PullClaim::Idle);
         }
         let jobs = self.ingest.jobs();
-        let retry = match (run.state.as_str(), state.paused_reason.as_deref()) {
-            ("running", None) if ready.is_none() => false,
-            ("retrying", None) if ready.is_none() => true,
-            ("failed", Some("credentials")) if offer_wait || ready.is_some() => true,
+        // The assignment page may predate the drain. Only the active command
+        // rechecked under the subscription gate can continue its original run.
+        let (retry, _work) = match (run.state.as_str(), state.paused_reason.as_deref()) {
+            ("running" | "retrying", None) if ready.is_none() => {
+                (run.state == "retrying", self.continue_work()?)
+            }
+            ("failed", Some("credentials")) if offer_wait || ready.is_some() => {
+                let work = match self.admit_work() {
+                    // A paused assignment must not hide a later active one.
+                    Err(Error::Conflict) if ready.is_none() => return Ok(PullClaim::Idle),
+                    result => result?,
+                };
+                (true, work)
+            }
             _ => return Ok(PullClaim::Idle),
         };
         if let Some(account_id) = assignment.start.account_id.as_deref()

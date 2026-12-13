@@ -5198,6 +5198,192 @@ async fn scheduler_reclaims_settled_subscription_stages_and_preserves_credential
     host.close().await;
 }
 
+async fn record_pull_root(manager: &Management, claim: &weft_ingest::jobs::JobClaim) {
+    let root = weft_ingest::jobs::SourceTarget {
+        id: claim.snapshot().request.source.clone(),
+        name: "root".into(),
+        version: "1".into(),
+        directory: true,
+        size: None,
+        public_metadata: Vec::new(),
+    };
+    manager
+        .record_subscription_pull(
+            &claim.lease_proof(),
+            crate::subscription_pull::PullUpdate::Root(root),
+        )
+        .await
+        .unwrap();
+}
+
+async fn finish_empty_pull(manager: &Management, claim: &weft_ingest::jobs::JobClaim) {
+    use crate::subscription_pull::{PullUpdate, PullWork};
+    let proof = claim.lease_proof();
+    let PullWork::Directory {
+        target, root: true, ..
+    } = manager.next_subscription_pull_work(&proof).await.unwrap()
+    else {
+        panic!("expected discovery to continue from the recorded root");
+    };
+    manager
+        .record_subscription_pull(
+            &proof,
+            PullUpdate::Page {
+                directory: target.key(),
+                cursor: Vec::new(),
+                next_cursor: Vec::new(),
+                targets: Vec::new(),
+                candidate_checkpoint: b"pull-head".to_vec(),
+                confirmed_skips: 0,
+                checkpoints: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    manager.complete_subscription_pull(&proof).await.unwrap();
+}
+
+#[tokio::test]
+async fn drain_claims_and_recovers_only_frozen_remote_subscriptions() {
+    use crate::subscription_pull::{CredentialReady, PullClaim, PullUpdate};
+    use sea_orm::sea_query::{Expr, ExprTrait, Query};
+    use weft_ingest::jobs::{FailureKind, JobError};
+
+    let mut host = TestHost::open().await;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", None).await;
+    let m = &host.management;
+    let node = "remote-pull-worker";
+    let create = async |target: &str, account: Option<String>| {
+        let draft = base_draft(node, CAPABLE_PROVIDER, target, account);
+        m.ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .key
+        .into_option()
+        .unwrap()
+    };
+    let check = async |key: &SubscriptionKey| {
+        m.check_subscription_for_test(SPACE, &key.item_id)
+            .await
+            .unwrap();
+        m.get_subscription(key.clone())
+            .await
+            .unwrap()
+            .runtime
+            .into_option()
+            .unwrap()
+    };
+    let claim = async || {
+        let PullClaim::Assigned(assignment) = m
+            .claim_subscription_pull(node, SPACE, "", None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a frozen remote assignment");
+        };
+        assignment
+    };
+
+    // A credential wait can precede a claimable assignment in the same scan.
+    let account = create_account(&m.store, CAPABLE_PROVIDER, "paused").await;
+    let paused = create("creator/paused", Some(account.account.id.to_string())).await;
+    check(&paused).await;
+    let (_, _, failed) = claim().await;
+    m.record_subscription_pull(
+        &failed.lease_proof(),
+        PullUpdate::Failed {
+            kind: FailureKind::Authentication,
+            credential_revision: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let pause = check(&paused).await;
+    assert_eq!(pause.paused_reason.as_deref(), Some("credentials"));
+    let PullClaim::Waiting(wait) = m
+        .claim_subscription_pull(node, SPACE, "", None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a credential wait");
+    };
+    let ready = CredentialReady {
+        command_id: wait.command_id,
+        failed_attempt: wait.failed_attempt,
+        revision: wait.failed_revision + 1,
+    };
+    let pending = create("creator/pending", None).await;
+    let fresh = create("creator/fresh", None).await;
+    let command = check(&pending).await.active_command_id.unwrap();
+
+    // Start the credential retry first, but fence admissions before it can
+    // inspect the paused command under the subscription gate.
+    let gate = m.store.subscription_gate.lock().await;
+    let (resume, drain) = tokio::join!(
+        biased;
+        m.claim_subscription_pull(node, SPACE, "", Some(&ready)),
+        async {
+            let drain = m.begin_drain(30_000).await.unwrap();
+            drop(gate);
+            drain
+        },
+    );
+    assert_eq!(drain.queued, 1);
+    assert!(matches!(resume, Err(Error::Conflict)));
+    assert_eq!(check(&paused).await, pause);
+    assert!(check(&fresh).await.active_command_id.is_none());
+    let (item, _, first) = claim().await;
+    let stale = first.lease_proof();
+    assert_eq!(item, pending.item_id);
+    assert_eq!(stale.key.command_id, command);
+    assert_eq!(stale.attempt, 1);
+    assert!(matches!(
+        m.claim_subscription_pull(node, SPACE, "", None).await,
+        Err(Error::Conflict)
+    ));
+    record_pull_root(m, &first).await;
+    m.resume_drain(drain.token).await.unwrap();
+
+    // The worker disappears after recording the root. Expire its database
+    // lease deterministically before the next drain starts.
+    host.platform
+        .connection()
+        .execute(
+            Query::update()
+                .table("weft_ingest_job")
+                .value("lease_until_ms", 0_i64)
+                .and_where(Expr::col("namespace").eq(&stale.key.namespace))
+                .and_where(Expr::col("command_id").eq(&command)),
+        )
+        .await
+        .unwrap();
+    let drain = m.begin_drain(30_000).await.unwrap();
+    assert!(drain.active > 0 && !drain.ready);
+    let (_, _, recovered) = claim().await;
+    let proof = recovered.lease_proof();
+    assert_eq!(proof.key, stale.key);
+    assert_eq!(proof.attempt, stale.attempt + 1);
+    assert!(matches!(
+        m.heartbeat_subscription_pull(&stale).await,
+        Err(Error::Job(JobError::LeaseLost))
+    ));
+    finish_empty_pull(m, &recovered).await;
+    assert!(matches!(
+        m.seal_drain(drain.token.clone()).await,
+        Err(Error::Conflict)
+    ));
+    let settled = check(&pending).await;
+    assert_eq!(settled.checkpoint, b"pull-head");
+    assert!(settled.active_command_id.is_none());
+    assert!(m.seal_drain(drain.token).await.unwrap().ready);
+    host.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pull_claims_serialize_pre_admitted_same_account_runs_per_node() {
     use crate::subscription_pull::PullClaim;
@@ -5312,44 +5498,8 @@ async fn pull_claims_serialize_pre_admitted_same_account_runs_per_node() {
     } else {
         &claim2
     };
-    let proof = acct_a_claim.lease_proof();
-    let root = weft_ingest::jobs::SourceTarget {
-        id: acct_a_claim.snapshot().request.source.clone(),
-        name: "root".into(),
-        version: "1".into(),
-        directory: true,
-        size: None,
-        public_metadata: Vec::new(),
-    };
-    let dir_key = root.key();
-    host.management
-        .record_subscription_pull(&proof, crate::subscription_pull::PullUpdate::Root(root))
-        .await
-        .unwrap();
-    let _ = host
-        .management
-        .next_subscription_pull_work(&proof)
-        .await
-        .unwrap();
-    host.management
-        .record_subscription_pull(
-            &proof,
-            crate::subscription_pull::PullUpdate::Page {
-                directory: dir_key,
-                cursor: Vec::new(),
-                next_cursor: Vec::new(),
-                targets: Vec::new(),
-                candidate_checkpoint: b"pull-head".to_vec(),
-                confirmed_skips: 0,
-                checkpoints: Vec::new(),
-            },
-        )
-        .await
-        .unwrap();
-    host.management
-        .complete_subscription_pull(&proof)
-        .await
-        .unwrap();
+    record_pull_root(&host.management, acct_a_claim).await;
+    finish_empty_pull(&host.management, acct_a_claim).await;
 
     let PullClaim::Assigned((sub3, start3, _claim3)) = host
         .management
