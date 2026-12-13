@@ -886,12 +886,22 @@ mod tests {
             .await
             .unwrap();
         f.check(&[("v1", 0, 1)]).await;
-        assert!(store.resume_credential_run(&run, 1, 13).await.unwrap());
-        f.check(&[("v1", 0, 1)]).await;
-        assert!(store.restore_credential_pause(&run, 1).await.unwrap());
         assert!(
             store
-                .leave_credential_pause(&run, 1, 14, false)
+                .resume_credential_run(&item, &run, 1, 13)
+                .await
+                .unwrap()
+        );
+        f.check(&[("v1", 0, 1)]).await;
+        assert!(
+            !store
+                .recheck_credential_retry(&item, &run, 1, true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .leave_credential_pause(&item, &run, 1, 14, false)
                 .await
                 .unwrap()
         );
