@@ -303,6 +303,9 @@ impl Services {
         };
         let routes = weft_route::attach_routes(owner, engine, config.provider_capacity).await?;
         let mut store = ManagementStore::open(platform).await?;
+        if !initialize {
+            store.recover_dispatches_on_owner_start().await?;
+        }
         store.attach_owner(owner);
         store.bind_private_pull_workspace(&config.workspace_id)?;
         if !initialize {

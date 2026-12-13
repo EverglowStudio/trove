@@ -195,6 +195,18 @@ impl ManagementStore {
         finish(tx, result).await
     }
 
+    /// Before starting any NAS workers, the exclusive owner resolves uncertain
+    /// dispatches to Unknown. A crash can never authorize another send.
+    pub async fn recover_dispatches_on_owner_start(&self) -> Result<u64> {
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            crate::external::recover_in_transaction(&tx, &self.node_id).await
+        }
+        .await;
+        finish(tx, result).await
+    }
+
     pub async fn open(store: &weft_storage::Store) -> Result<Self> {
         Self::open_with_job_budget(store, JobBudget::default()).await
     }

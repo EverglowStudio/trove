@@ -26,6 +26,8 @@ mod pair;
 mod remote_read;
 #[path = "../src/bin/trove-nas/retention.rs"]
 mod retention;
+#[path = "nas/rollout.rs"]
+mod rollout;
 #[path = "../src/bin/trove-nas/runtime.rs"]
 mod runtime;
 #[path = "../src/bin/trove-nas/schema.rs"]
