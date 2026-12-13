@@ -65,8 +65,9 @@ impl Admission {
 }
 
 impl Management {
+    /// Admit a host-owned task under the same gate as ingestion and scheduling.
     /// Transfer the token to the actual owner if the observer can detach.
-    pub(crate) fn admit_work(&self) -> Result<TaskTrackerToken> {
+    pub fn admit_work(&self) -> Result<TaskTrackerToken> {
         let admission = self.admission.lock().expect("management admission");
         admission.require_open()?;
         Ok(admission.work.token())
