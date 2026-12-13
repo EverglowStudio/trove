@@ -4,6 +4,25 @@ package trove.nas.v1;
 // Available only on the owning NAS host's private platform socket.
 service Rollout {
   rpc Plugins(PluginRequest) returns (PluginVersions);
+  rpc Drain(DrainRequest) returns (DrainStatus);
+}
+
+message DrainRequest {
+  oneof operation {
+    uint64 begin_timeout_ms = 1;
+    string status = 2;
+    string resume = 3;
+    string seal = 4;
+  }
+}
+
+message DrainStatus {
+  string token = 1;
+  uint64 remaining_ms = 2;
+  uint64 active = 3;
+  uint64 queued = 4;
+  uint64 routes = 5;
+  bool ready = 6;
 }
 
 message Status {}

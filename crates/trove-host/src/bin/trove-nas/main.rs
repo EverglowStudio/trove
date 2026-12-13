@@ -83,14 +83,14 @@ async fn execute(args: Args) -> Result<()> {
     let initialize = matches!(args.command, Command::Init);
     let host = match args.command {
         Command::Rollout(command) => {
-            let versions = tokio::select! {
+            let status = tokio::select! {
                 result = command.execute(config.data_root.join("platform.sock")) => result?,
                 _ = signals.wait() => return Err(Error::Invalid("NAS rollout result unconfirmed")),
             };
             println!(
                 "{}",
-                serde_json::to_string(&versions)
-                    .map_err(|_| Error::Invalid("cannot encode plugin status"))?
+                serde_json::to_string(&status)
+                    .map_err(|_| Error::Invalid("cannot encode rollout status"))?
             );
             return Ok(());
         }
@@ -180,5 +180,28 @@ fn rollout_takes_the_release_or_exact_plugin_version_as_positional_arguments() {
         )
         .unwrap();
         assert!(matches!(args.command, Command::Rollout(_)));
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn rollout_drain_requires_bounded_timeout_or_one_token() {
+    let parse = |args: &[&str]| {
+        Args::try_parse_from(
+            ["trove-nas", "--config", "/config/nas.json", "rollout"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+    };
+    for timeout in ["1", "900000"] {
+        assert!(parse(&["drain-begin", timeout]).is_ok());
+    }
+    for invalid in ["0", "900001", "-1", "1.5"] {
+        assert!(parse(&["drain-begin", invalid]).is_err());
+    }
+    for operation in ["drain-status", "drain-resume", "drain-seal"] {
+        assert!(parse(&[operation, "token"]).is_ok());
+        assert!(parse(&[operation]).is_err());
+        assert!(parse(&[operation, "token", "extra"]).is_err());
     }
 }

@@ -72,6 +72,17 @@ trove-nas --config /srv/trove-p19/private/nas.json init
 trove-nas --config /srv/trove-p19/private/nas.json run
 ```
 
+The running owner accepts rollout commands only through its private `platform.sock`.
+Use `trove-nas --config PATH rollout drain-begin TIMEOUT_MS` with 1 to 900000 ms
+to pause admission of new jobs. The JSON result contains `token`, `remaining_ms`,
+`active`, `queued`, `routes` and `ready`. Pass the token to `rollout drain-status`
+to poll or `rollout drain-resume` to abandon the drain. Expiry resumes admission
+and invalidates the token.
+
+With the container restart policy disabled, `rollout drain-seal TOKEN` rechecks
+the token and idle state, then signals the owner's normal shutdown path on success.
+Check the actual container exit before replacement, even if the reply was lost.
+
 `run` requires the existing private root/lock, current CAS directories, root
 identity, valid platform schema and Management metadata table. It never initializes a
 missing Management schema or adopts a failed partial init. Owner and ingest Store must

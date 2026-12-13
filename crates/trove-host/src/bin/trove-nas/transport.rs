@@ -151,6 +151,7 @@ impl Transport {
             local_router,
             management.clone(),
             config.plugins_file.clone(),
+            stop.clone(),
         );
         let (local_router, router) = execution::register(lan.execution, local_router, router);
         // Bind everything before spawning. A partial bind never leaves a live task.
