@@ -1043,7 +1043,9 @@ async fn scheduler_discovers_external_enable_and_reports_manual_queue_and_settle
     assert!(status.success());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+// The logger deliberately drops simultaneous producers on contention.
+// Serialize the fixture's producers so the contract can assert exact events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[ignore = "isolated scheduler log contract host"]
 async fn queue_log_host() {
     use trove_core::library::{ItemMutation, ItemRef, Library};
