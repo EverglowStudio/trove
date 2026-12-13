@@ -309,9 +309,11 @@ pub(crate) fn is_respawnable_failure(error: &weft_plugin_host::Error) -> bool {
     )
 }
 
+type ExecutorLoader = Arc<dyn Fn(&str) -> Result<PathBuf> + Send + Sync>;
+
 #[derive(Clone)]
 pub(crate) struct PluginRegistry {
-    executor: Option<String>,
+    executor: Option<(String, ExecutorLoader)>,
     pub(crate) plugins: RegisteredPlugins,
     host: Arc<Host>,
     observer: Arc<dyn PluginObserver>,
@@ -359,9 +361,9 @@ impl PluginRegistry {
         }
     }
 
-    pub(super) fn group(&self, version: &str) -> Self {
+    pub(super) fn group(&self, version: &str, loader: ExecutorLoader) -> Self {
         Self {
-            executor: Some(version.to_owned()),
+            executor: Some((version.to_owned(), loader)),
             plugins: Default::default(),
             ..self.clone()
         }
@@ -384,9 +386,9 @@ impl PluginRegistry {
         &self,
         reg: Registration,
     ) -> std::result::Result<PluginHandle, weft_plugin_host::Error> {
-        match self.executor.as_deref() {
+        match &self.executor {
             None => self.host.register_version(reg).await,
-            Some(version) => self.host.register_executor(version, reg).await,
+            Some((version, _)) => self.host.register_executor(version, reg).await,
         }
     }
 
@@ -395,9 +397,9 @@ impl PluginRegistry {
         id: &str,
         artifact: &str,
     ) -> std::result::Result<weft_plugin_host::ExitReport, weft_plugin_host::Error> {
-        match self.executor.as_deref() {
+        match &self.executor {
             None => self.host.remove_version(id, artifact).await,
-            Some(version) => self.host.remove_executor(version, id, artifact).await,
+            Some((version, _)) => self.host.remove_executor(version, id, artifact).await,
         }
     }
 
@@ -598,8 +600,17 @@ impl PluginRegistry {
         result
     }
 
+    async fn quarantine_identity(&self, id: &str, artifact: &str) -> Error {
+        if let Some(registered) = self.plugins.lock().await.version_mut(id, artifact) {
+            registered.detached_from_host = true;
+            registered.quarantine_failure = Some(weft_plugin_host::Error::Identity);
+            registered.last_failure_label = Some("plugin.identity".into());
+        }
+        Error::Plugin(weft_plugin_host::Error::Identity)
+    }
+
     async fn respawn_locked(&self, id: &str, artifact: &str) -> RespawnResult {
-        let (old_handle, detached_from_host, spec, mut authoritative_failure) = {
+        let (old_handle, detached_from_host, mut spec, mut authoritative_failure) = {
             let mut plugins = self.plugins.lock().await;
             if self.stop.is_cancelled() {
                 return Err(Error::Closed);
@@ -690,6 +701,17 @@ impl PluginRegistry {
             return Err(Error::Closed);
         }
 
+        // A cached path is not proof that the pinned executor is still sealed.
+        if let Some((version, loader)) = self.executor.clone() {
+            let Ok(Ok(path)) = tokio::task::spawn_blocking(move || loader(&version)).await else {
+                return Err(self.quarantine_identity(id, artifact).await);
+            };
+            spec.path = path;
+            if self.stop.is_cancelled() {
+                return Err(Error::Closed);
+            }
+        }
+
         // Step 2: Sample `now_ms` right BEFORE launching the replacement so a delayed
         // reap/wait can never record an already-expired timestamp and exceed 3 launches/5m.
         {
@@ -746,13 +768,7 @@ impl PluginRegistry {
 
         let Some(metadata) = parsed_metadata else {
             let _ = self.unload(id, artifact).await;
-            let mut plugins = self.plugins.lock().await;
-            if let Some(registered) = plugins.version_mut(id, artifact) {
-                registered.detached_from_host = true;
-                registered.quarantine_failure = Some(weft_plugin_host::Error::Identity);
-                registered.last_failure_label = Some("plugin.identity".into());
-            }
-            return Err(Error::Plugin(weft_plugin_host::Error::Identity));
+            return Err(self.quarantine_identity(id, artifact).await);
         };
 
         if self.stop.is_cancelled() {
@@ -770,13 +786,7 @@ impl PluginRegistry {
         {
             drop(plugins);
             let _ = self.unload(id, artifact).await;
-            let mut plugins = self.plugins.lock().await;
-            if let Some(registered) = plugins.version_mut(id, artifact) {
-                registered.detached_from_host = true;
-                registered.quarantine_failure = Some(weft_plugin_host::Error::Identity);
-                registered.last_failure_label = Some("plugin.identity".into());
-            }
-            return Err(Error::Plugin(weft_plugin_host::Error::Identity));
+            return Err(self.quarantine_identity(id, artifact).await);
         }
 
         let current = plugins
@@ -818,6 +828,9 @@ impl PluginRegistry {
         Ok((new_handle, policy))
     }
 }
+
+#[cfg(test)]
+mod respawn_tests;
 
 #[cfg(test)]
 mod tests {
