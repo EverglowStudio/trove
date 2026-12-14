@@ -741,6 +741,65 @@ const relayFormats = {
   selected_ref_format_name: "relay.ref.v3", selected_ref_format_version: 3
 };
 
+test("A single relay request only reconciles an operation listed for its own work", async (t) => {
+  resetSiteAdapters();
+  t.after(() => resetSiteAdapters());
+  const target = "file:shared", provider = "trove.relay", target_node_id = "mac-local";
+  const pending = { action_kind: "external_operation", provider, target_node_id, operation_id: "op-a" };
+  let owner = "work:b";
+  registerSiteAdapter({
+    id: "article", provider: "trove.article",
+    matchesUrl: (url) => url.hostname === "article.example",
+    extractCapture: () => ({
+      provider: "article", viewKind: "work_detail", work_external_id: owner, items: [],
+      relay: { provider, label: "Relay", requests: [{
+        id: target, label: target, target, action_kind: "relay_download", ...relayFormats,
+        origin_provider: "trove.article", origin_source_target: owner, selection_json: "{}"
+      }] }
+    })
+  });
+  const state = sampleBridgeState();
+  async function open(operations) {
+    const { doc, elements } = await createDomFromPopupHtml();
+    const calls = [];
+    const api = {
+      tabs: { query: async () => [{ id: 91, url: `https://article.example/${owner}` }] },
+      scripting: { executeScript: async () => [] },
+      runtime: {
+        onMessage: { addListener() {} },
+        async sendMessage(message) {
+          if (message.type === "bridge_snapshot") return { connected: true, state, unconfirmed: [pending] };
+          if (message.type === "tab_sniff_state") return { media: [], observations: [] };
+          if (message.action?.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+          if (message.action?.kind === "external_operation") {
+            calls.push(message.action.operation);
+            return { result: { type: "external_operations", operations } };
+          }
+          return {};
+        }
+      }
+    };
+    const ui = initUnifiedUi({ doc, api, win: { location: { search: "" } } });
+    await ui.ready;
+    assert.deepEqual(calls, [{ op: "list", target, origin_provider: "trove.article", origin_source_target: owner, limit: 16 }]);
+    assert.deepEqual(ui.getState().unconfirmedOps, [pending]);
+    const buttons = elements.get("relay-requests-section").findAll((b) => b.dataset.relayReconcileReqId === target);
+    return { request: ui.getState().relayRequestStates[target], buttons };
+  }
+
+  const empty = await open([]);
+  assert.equal(empty.request, undefined);
+  assert.deepEqual(empty.buttons, []);
+  const receipt = { provider, target_node_id, target, revision: 1, state: "quoted" };
+  const other = await open([{ ...receipt, operation_id: "op-b" }]);
+  assert.equal(other.request.operationId, "op-b");
+  assert.deepEqual(other.buttons, []);
+  owner = "work:a";
+  const original = await open([{ ...receipt, operation_id: "op-a" }]);
+  assert.equal(original.request.phase, "unconfirmed");
+  assert.deepEqual(original.buttons.map((b) => b.dataset.operationId), ["op-a"]);
+});
+
 test("An adapter can offer a single background import per owned target without submitting page media", async (t) => {
   t.after(() => resetSiteAdapters());
   resetSiteAdapters();

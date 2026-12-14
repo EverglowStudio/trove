@@ -2339,75 +2339,71 @@ impl BridgeRuntime {
 
         let mut results = Vec::new();
         for (source_id, source_remote_id) in sources {
-            let remaining = (cap as usize).saturating_sub(results.len());
-            if remaining == 0 {
-                break;
-            }
-            let page_limit = remaining.min(128) as u32;
-            let receipts: Vec<ExternalReceipt> = match target {
-                ExternalTarget::Local => {
-                    let Ok(source_uuid) = uuid::Uuid::parse_str(&source_id) else {
-                        continue;
-                    };
-                    let page = self
-                        .management
-                        .list_operations(OperationPage {
-                            source_id: source_uuid,
-                            after: None,
-                            limit: page_limit,
-                        })
-                        .await
-                        .map_err(map_management_failure)?;
-                    page.operations
-                        .into_iter()
-                        .map(ExternalReceipt::from)
-                        .collect()
-                }
-                ExternalTarget::Remote(remote) => {
-                    let page = tokio::time::timeout(
+            let mut request = ExternalPage {
+                source_id,
+                limit: cap - results.len() as u32,
+                ..Default::default()
+            };
+            loop {
+                let page: api::ExternalOperations = match target {
+                    ExternalTarget::Local => {
+                        let Ok(page) = OperationPage::try_from(request.clone()) else {
+                            break;
+                        };
+                        self.management
+                            .list_operations(page)
+                            .await
+                            .map_err(map_management_failure)?
+                            .into()
+                    }
+                    ExternalTarget::Remote(remote) => tokio::time::timeout(
                         RPC_TIMEOUT,
-                        remote.rpc.list_operations(ExternalPage {
-                            source_id: source_id.clone(),
-                            after: None,
-                            limit: page_limit,
-                            ..Default::default()
-                        }),
+                        remote.rpc.list_operations(request.clone()),
                     )
                     .await
                     .map_err(|_| BridgeErrorCode::NodeOffline)?
                     .map_err(map_connect_error)?
-                    .into_owned();
-                    page.operations
-                }
-            };
-            for receipt in receipts {
-                // Two works can share a download target. Resume only this origin's operation.
-                if let Some((provider_id, source_id)) = &expected_origin {
-                    let Some(origin) = receipt
-                        .selection
-                        .as_option()
-                        .and_then(|s| s.origin.as_option())
-                    else {
-                        continue;
-                    };
-                    if !origin
-                        .provider
-                        .as_option()
-                        .is_some_and(|p| p.provider_id == *provider_id)
-                        || !origin
-                            .source
+                    .into_owned(),
+                };
+                for receipt in page.operations {
+                    // Two works can share a download target. Resume only this origin's operation.
+                    if let Some((provider_id, source_id)) = &expected_origin {
+                        let Some(origin) = receipt
+                            .selection
                             .as_option()
-                            .is_some_and(|s| &s.id == source_id)
-                    {
-                        continue;
+                            .and_then(|s| s.origin.as_option())
+                        else {
+                            continue;
+                        };
+                        if !origin
+                            .provider
+                            .as_option()
+                            .is_some_and(|p| p.provider_id == *provider_id)
+                            || !origin
+                                .source
+                                .as_option()
+                                .is_some_and(|s| &s.id == source_id)
+                        {
+                            continue;
+                        }
+                    }
+                    results.push(project_external_receipt(
+                        target_node_id,
+                        provider,
+                        &receipt,
+                        Some(source_remote_id.clone()),
+                    ));
+                    if results.len() == cap as usize {
+                        return Ok(results);
                     }
                 }
-                results.push(project_external_receipt(
-                    target_node_id,
-                    provider,
-                    &receipt,
-                    Some(source_remote_id.clone()),
-                ));
+                let Some(next) = page.next else {
+                    break;
+                };
+                if next.is_empty() || request.after.as_ref().is_some_and(|after| &next <= after) {
+                    return Err(BridgeErrorCode::Failed);
+                }
+                request.after = Some(next);
             }
         }
         Ok(results)
@@ -4351,7 +4347,7 @@ mod tests {
         use http_body_util::BodyExt;
         use hyper::{Request, Response, body::Incoming, service::service_fn};
         use hyper_util::rt::{TokioExecutor, TokioIo};
-        use std::{convert::Infallible, sync::Mutex};
+        use std::{collections::BTreeMap, convert::Infallible, ops::Bound, sync::Mutex};
 
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let host = TroveHost::initialize(crate::Config {
@@ -4397,7 +4393,7 @@ mod tests {
         let published_source_id = uuid::Uuid::now_v7().to_string();
         let registered_only_source_id = uuid::Uuid::now_v7().to_string();
         let published_job_cmd = uuid::Uuid::now_v7().to_string();
-        let server_state = Arc::new(Mutex::new(HashMap::<String, ExternalReceipt>::new()));
+        let server_state = Arc::new(Mutex::new(BTreeMap::<String, ExternalReceipt>::new()));
         let recorded_calls = Arc::new(Mutex::new(Vec::<String>::new()));
         let fail_cred_lookup = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fail_dispatch_unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4944,21 +4940,23 @@ mod tests {
                                 "/trove.management.v1.ManagementService/ListOperations" => {
                                     let req_msg = ExternalPage::decode_from_slice(&raw).unwrap();
                                     let map = state.lock().unwrap();
-                                    let ops: Vec<ExternalReceipt> = map
-                                        .values()
-                                        .filter(|r| {
-                                            r.binding
-                                                .as_option()
-                                                .and_then(|b| b.source.as_option())
-                                                .is_some_and(|s| s.id == req_msg.source_id)
-                                        })
-                                        .cloned()
-                                        .collect();
-                                    api::ExternalOperations {
-                                        operations: ops,
-                                        ..Default::default()
+                                    let mut page = api::ExternalOperations::default();
+                                    let after = Bound::Excluded(req_msg.after.unwrap_or_default());
+                                    for (id, receipt) in map.range((after, Bound::Unbounded)) {
+                                        if receipt
+                                            .binding
+                                            .as_option()
+                                            .and_then(|b| b.source.as_option())
+                                            .is_some_and(|s| s.id == req_msg.source_id)
+                                        {
+                                            page.operations.push(receipt.clone());
+                                            if page.operations.len() == req_msg.limit as usize {
+                                                page.next = Some(id.clone());
+                                                break;
+                                            }
+                                        }
                                     }
-                                    .encode_to_vec()
+                                    page.encode_to_vec()
                                 }
                                 "/trove.management.v1.ManagementService/ConfirmOperation" => {
                                     let req_msg = ExternalConfirm::decode_from_slice(&raw).unwrap();
@@ -5646,7 +5644,28 @@ mod tests {
         assert_eq!(dispatched.state, ExternalOperationState::Accepted);
         assert_eq!(dispatched.revision, 5);
 
-        // #11: List returns active operations for existing target and empty Vec (without creating source) for missing target!
+        // The first 16 operations share the target but belong to another work.
+        // The requested work must recover its operation from the second page.
+        {
+            let mut map = server_state.lock().unwrap();
+            let mut other = map[&op_id].clone();
+            other
+                .selection
+                .as_option_mut()
+                .unwrap()
+                .origin
+                .as_option_mut()
+                .unwrap()
+                .source
+                .as_option_mut()
+                .unwrap()
+                .id = published_source_id.clone();
+            for n in 1..=16 {
+                let id = format!("00000000-0000-7000-8000-{n:012}");
+                other.operation.as_option_mut().unwrap().id = id.clone();
+                map.insert(id, other.clone());
+            }
+        }
         let list_resp = send(BridgeAction::ExternalOperation {
             target_node_id: "nas-remote-1".into(),
             provider: "trove.relay-provider".into(),

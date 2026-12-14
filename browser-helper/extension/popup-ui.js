@@ -1500,14 +1500,13 @@ export function initUnifiedUi({
     const reqGen = scanGeneration;
     const reqNode = targetNodeId;
 
-    const pendingExternalByOpId = new Map();
-    const pendingExternalForProvider = [];
+    // A pending operation belongs to this work only if its scoped list includes the ID.
+    const pendingExternalIds = new Set();
     for (const op of unconfirmedOps) {
       if (op.action_kind !== "external_operation") continue;
       if (op.provider && op.provider !== relay.provider) continue;
       if (op.target_node_id && op.target_node_id !== targetNodeId) continue;
-      if (op.operation_id) pendingExternalByOpId.set(op.operation_id, op);
-      pendingExternalForProvider.push(op);
+      if (op.operation_id) pendingExternalIds.add(op.operation_id);
     }
 
     for (const req of requests) {
@@ -1546,31 +1545,12 @@ export function initUnifiedUi({
         const latest = sorted[0];
         if (!latest || latest.state === "withdrawn") continue;
         const hydrated = applyExternalReceiptToRelayState(relayRequestStates.get(req.id), latest);
-        if (pendingExternalByOpId.has(latest.operation_id)) {
+        if (pendingExternalIds.has(latest.operation_id)) {
           hydrated.phase = "unconfirmed";
           hydrated.errorMessage = "上次变更操作结果未确认 (unconfirmed)，请先核对状态。";
-          pendingExternalByOpId.delete(latest.operation_id);
         }
         relayRequestStates.set(req.id, hydrated);
       } catch { /* Best-effort rehydration. */ }
-    }
-
-    // If any unconfirmed external op for this relay provider/node wasn't returned by `list`,
-    // keep it visible on the matching (or single) request so it can always be reconciled via `Get`.
-    if (scanGeneration !== reqGen || effectiveCaptureNodeId() !== reqNode) return;
-    for (const op of pendingExternalForProvider) {
-      if (!op.operation_id) continue;
-      const alreadyTracked = [...relayRequestStates.values()].some((st) => st.operationId === op.operation_id);
-      if (alreadyTracked) continue;
-      if (requests.length === 1) {
-        const onlyReq = requests[0];
-        relayRequestStates.set(onlyReq.id, {
-          ...emptyRelayState(),
-          phase: "unconfirmed",
-          operationId: op.operation_id,
-          errorMessage: "上次变更操作结果未确认 (unconfirmed)，请先核对状态。"
-        });
-      }
     }
   }
 
