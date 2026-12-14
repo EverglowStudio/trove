@@ -36,6 +36,7 @@ BINDS = ("pg", "volume", "scratch", "config", "plugins", "input", "releases")
 SCRATCH_DIR_NAME = "remux-scratch"
 SCRATCH_MIN_FREE_BYTES = 64 * 1024**3
 DEFAULT_DRAIN_TIMEOUT = 30
+STARTUP_TIMEOUT = 90
 SHUTDOWN_GRACE = 30
 PENDING_ROLLBACK = "pending-rollback.json"
 SCRIPT = Path(sys.argv[1]).resolve()
@@ -159,11 +160,11 @@ def docker(*args, stdin=None, timeout=None):
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=timeout).stdout
 
 
-def time_left(deadline):
+def time_left(deadline, error="drain_timeout"):
     if deadline is None:
         return None
     seconds = deadline - time.monotonic()
-    check(seconds > 0, "drain_timeout")
+    check(seconds > 0, error)
     return seconds
 
 
@@ -385,7 +386,7 @@ def pointer(name):
     return release_id(path.read_text().strip()) if path.exists() else None
 
 
-def compose(release, *args):
+def compose(release, *args, deadline=None):
     path = env_path(release)
     values = read_env(path)
     check(values["COMPOSE_PROJECT_NAME"] == project, "wrong_release_project")
@@ -438,7 +439,8 @@ def compose(release, *args):
         check(not override.is_symlink() and override.read_bytes() == history_override(directory),
               "history_compose_changed")
         files.extend(("-f", override))
-    return docker("compose", "--project-name", project, "--env-file", path, *files, *args)
+    return docker("compose", "--project-name", project, "--env-file", path, *files, *args,
+                  timeout=time_left(deadline, "startup_timeout"))
 
 
 def rollout_releases():
@@ -948,9 +950,9 @@ def valid_images(release):
               "image_identity_mismatch")
 
 
-def list_cli(release, *args):
+def list_cli(release, *args, deadline=None):
     return json.loads(compose(release, "exec", "-T", "nas", "trove", "--socket",
-                              "/volume/library/management.sock", *args))
+                              "/volume/library/management.sock", *args, deadline=deadline))
 
 
 def sha256_file(path):
@@ -1234,9 +1236,9 @@ def prepare_release(release, values):
     return values, companions, owner
 
 
-def selected_plugins(release):
+def selected_plugins(release, deadline=None):
     selected, companions = [], {}
-    for row in rollout(release, "plugin-status")["versions"]:
+    for row in rollout(release, "plugin-status", deadline=deadline)["versions"]:
         key = row["plugin_id"], row["artifact"]
         version = row["release"]
         if version:
@@ -1263,6 +1265,54 @@ def check_release_scratch(values, owner, check_space):
                                  extra_binds=values)
 
 
+def startup_ids(release, deadline):
+    ids = {service: compose(release, "ps", "-q", "--no-trunc", service, deadline=deadline).decode().strip()
+           for service in ("pg", "nas")}
+    check(len(set(ids.values())) == 2 and all(len(cid.split()) == 1 for cid in ids.values()), "unexpected_service_state")
+    return ids
+
+
+def startup_health(ids, values, deadline, expected=None):
+    items = json.loads(docker("container", "inspect", *ids.values(), timeout=time_left(deadline, "startup_timeout")))
+    check(len(items) == 2, "unexpected_service_state")
+    instances, health = {}, {}
+    for (service, cid), item in zip(ids.items(), items):
+        state = item["State"]
+        check(item["Id"] == cid and scoped(item) and labels(item).get("com.docker.compose.service") == service
+              and state.get("Running") is True and state.get("Status") == "running" and not state.get("Restarting")
+              and isinstance(state.get("StartedAt"), str) and state["StartedAt"], "unexpected_service_state")
+        check(item["Image"] == image_id(values[service.upper() + "_IMAGE"]), "service_image_mismatch")
+        instances[service] = (cid, state["StartedAt"])
+        health[service] = (state.get("Health") or {}).get("Status")
+    check(health["pg"] == "healthy" and health["nas"] in ("healthy", "unhealthy"), "startup_health_unverified")
+    if expected is None:
+        assert_ownership(items, [])
+    else:
+        check(instances == expected, "startup_instance_changed")
+    time_left(deadline, "startup_timeout")
+    return instances, health["nas"]
+
+
+def start_services(release, values, deadline):
+    try:
+        compose(release, "up", "--wait", "--wait-timeout", str(STARTUP_TIMEOUT), deadline=deadline)
+        time_left(deadline, "startup_timeout")
+    except subprocess.CalledProcessError as error:
+        # Compose can fail on the first unhealthy verdict, before its wait timeout.
+        # Only a witnessed recovery of that same running NAS can override the error.
+        if error.returncode != 1:
+            raise
+        ids = startup_ids(release, deadline)
+        instances, health = startup_health(ids, values, deadline)
+        if health != "unhealthy":
+            raise
+        facts["startup_unhealthy"] = True
+        while health != "healthy":
+            time.sleep(min(1, time_left(deadline, "startup_timeout")))
+            _, health = startup_health(ids, values, deadline, instances)
+        return instances
+
+
 def start(release, check_scratch_space=True, restore_ownership=False, prepared=None, expected_plugins=None):
     values, active_companions, owner = prepared or prepare_release(release, read_env(env_path(release)))
     if restore_ownership and session:
@@ -1275,21 +1325,30 @@ def start(release, check_scratch_space=True, restore_ownership=False, prepared=N
         # The first host may commit user work before Compose reports readiness.
         session["admission_started"] = True
         save_session()
-    compose(release, "up", "--wait", "--wait-timeout", "90")
+    deadline = time.monotonic() + STARTUP_TIMEOUT
+    try:
+        return startup_handshake(release, values, active_companions, expected_plugins, deadline)
+    except subprocess.TimeoutExpired:
+        raise Refused("startup_timeout") from None
+
+
+def startup_handshake(release, values, active_companions, expected_plugins, deadline):
+    recovered = start_services(release, values, deadline)
     if session and ("drained_stop" in session or "sealed_host" in session):
         session.pop("drained_stop", None)
         session.pop("sealed_host", None)
         save_session()
-    config = json.loads(compose(release, "config", "--format", "json"))
-    for service in ("pg", "nas"):
-        container = compose(release, "ps", "-q", service).decode().strip()
+    config = json.loads(compose(release, "config", "--format", "json", deadline=deadline))
+    ids = startup_ids(release, deadline)
+    for service, container in ids.items():
+        check(not recovered or recovered[service][0] == container, "startup_instance_changed")
         actual = docker("inspect", "--type", "container", "--format", "{{.State.Running}} {{.Image}}",
-                        container).decode().strip()
+                        container, timeout=time_left(deadline, "startup_timeout")).decode().strip()
         check(actual == "true " + config["services"][service]["image"], "service_image_mismatch")
     verify = values.get("VERIFY_PLUGINS_MANIFEST", os.environ.get("VERIFY_PLUGINS_MANIFEST", ""))
     if session or (verify and verify not in ("false", "0")):
         if session:
-            active, selected_companions = selected_plugins(release)
+            active, selected_companions = selected_plugins(release, deadline)
             if not pointer("current"):
                 initial = json.loads((root / "plugins/plugins.json").read_text())["plugins"]
                 expected_plugins = sorted((p["plugin_id"], p["artifact"], "") for p in initial)
@@ -1302,8 +1361,13 @@ def start(release, check_scratch_space=True, restore_ownership=False, prepared=N
             path = (Path(values["PLUGIN_ROOT"]) / "plugins.json" if verify in ("1", "true") else Path(verify))
             expect = [(p["plugin_id"], p["artifact"]) for p in json.loads(path.read_text())["plugins"]]
         found = [(p.get("pluginId", p.get("plugin_id")), p["artifact"])
-                 for p in list_cli(release, "plugin", "list").get("plugins", [])]
+                 for p in list_cli(release, "plugin", "list", deadline=deadline).get("plugins", [])]
         check(sorted(expect) == sorted(found), "plugin_handshake_mismatch")
+    if recovered:
+        ids = startup_ids(release, deadline)
+        _, health = startup_health(ids, values, deadline, recovered)
+        check(health == "healthy", "startup_health_unverified")
+    time_left(deadline, "startup_timeout")
     return active_companions
 
 
@@ -2103,10 +2167,10 @@ def executor_response(result, command):
     return dict(versions=result["versions"], retired=result["retired"])
 
 
-def rollout(host, command, *args):
+def rollout(host, command, *args, deadline=None):
     try:
         raw = compose(host, "exec", "-T", "nas", "trove-nas", "--config", "/config/nas.json",
-                      "rollout", command, *args)
+                      "rollout", command, *args, deadline=deadline)
     except subprocess.CalledProcessError:
         raise Refused(command.split("-")[0] + "_rollout_unavailable" if command.endswith("-status") else
                       command.replace("-", "_") + "_failed") from None

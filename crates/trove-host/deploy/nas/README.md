@@ -127,6 +127,13 @@ ownership changes require verified exit and exclusive access to the mounts.
 Retry an expired deployment with the same release ID and identical inputs.
 Keep persistent data after a failed first startup that may have accepted work.
 
+Each host startup has one 90-second budget for Compose, health checks and
+plugin verification. If Compose exits early with a running, unhealthy NAS and
+a healthy PostgreSQL service, the driver records `startup_unhealthy` and polls
+the same container IDs and start times for the remaining budget. It rechecks
+both services after plugin verification without issuing another `up`. Expiry
+reports `startup_timeout` and leaves `current` unchanged.
+
 Pass `--volume-root` during `--init` to place `VOLUME_ROOT` on a disjoint data
 volume while keeping PostgreSQL and release state on SSD, and optionally pass
 `--scratch-root` (default `${ROOT}/remux-scratch`) to bind a dedicated `0700`

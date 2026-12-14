@@ -101,7 +101,7 @@ class PluginStaging(unittest.TestCase):
         (self.root / "releases").mkdir(exist_ok=True)
         (self.root / "releases/host.env").write_text(f"PLUGIN_ROOT={self.versions.parent}\n")
 
-        def compose(host, *argv):
+        def compose(host, *argv, deadline=None):
             if argv[-1] == "plugin-status":
                 return json.dumps(dict(versions=before, retired=""))
             self.assertEqual(argv[-3:], (command, args.plugin_id, args.artifact))
@@ -477,6 +477,8 @@ class Ownership(unittest.TestCase):
             f"NAS_IMAGE={self.image}\nPG_IMAGE={self.image}\nPLUGIN_ROOT={self.plugin}\nLAN_IP=127.0.0.1\nLAN_PORT=8787\n")
         self.active = "r1"
         self.failure = None
+        self.up_exit = None
+        self.healthy_at = 72
         self.clock = 0
         self.policy = "unless-stopped"
         self.accepting = True
@@ -490,14 +492,14 @@ class Ownership(unittest.TestCase):
         self.host = (os.geteuid(), os.getegid())
         self.next = (self.host[0] + 10000, self.host[1] + 10000)
         self.ns.update(root=self.root, volume_root=self.volume, scratch_root=self.scratch, project="test",
-                       session=dict(session="test", created_dirs={"scratch": self.scratch.stat().st_ino}),
+                       session=dict(session="test", ephemeral=False, created_dirs={"scratch": self.scratch.stat().st_ino}),
                        object_identity=lambda path: path.stat().st_ino, read_mounts=lambda: [],
                        guard_tree=lambda path: self.assertIn(self.root, path.parents),
                        available_bytes=lambda path: self.free, resolve_db_volume_shared_path=lambda *args: None,
                        valid_images=lambda release: None, resolve_nas_ugid=lambda image, *args: self.next
                        if image == self.target else (None, None), compose=self.compose,
                        docker=self.docker, list_cli=self.cli,
-                       rollout=lambda *args: {"versions": [], "retired": ""},
+                       rollout=lambda *args, deadline=None: {"versions": [], "retired": ""},
                        resources=lambda deadline=None: ([self.container()], []),
                        time=SimpleNamespace(monotonic=lambda: self.clock, sleep=self.advance),
                        scoped=lambda container: True, assert_ownership=lambda *args: None)
@@ -527,8 +529,11 @@ class Ownership(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
-    def cli(self, release, *args):
+    def cli(self, release, *args, deadline=None):
         self.assertEqual(self.active, release)
+        if self.up_exit:
+            self.assertGreaterEqual(self.clock, self.healthy_at)
+            self.assertLess(self.clock, deadline)
         return {"plugins": []}
 
     def advance(self, seconds):
@@ -543,6 +548,13 @@ class Ownership(unittest.TestCase):
                           "StartedAt": self.started, "FinishedAt": "" if self.active else "after",
                           "ExitCode": self.exit_code}}
 
+    def startup_pair(self):
+        pg = {"Id": "pg", "Image": self.image, "Config": {"Labels": {"com.docker.compose.service": "pg"}},
+              "State": {"Running": True, "Status": "running", "StartedAt": "pg-start", "Health": {"Status": "healthy"}}}
+        nas = self.container()
+        nas["State"]["Health"] = {"Status": "unhealthy" if self.clock < self.healthy_at else "healthy"}
+        return pg, nas
+
     def docker(self, *args, timeout=None):
         if args[0] == "run":
             if self.failure == args[-2]:
@@ -550,6 +562,10 @@ class Ownership(unittest.TestCase):
             return b""
         if args[0] == "inspect":
             return b"true image"
+        if args == ("container", "inspect", "pg", "test"):
+            self.assertGreater(timeout, 0)
+            self.assertAlmostEqual(self.clock + timeout, 90)
+            return json.dumps(self.startup_pair())
         if args == ("container", "inspect", "test"):
             return json.dumps([self.container()])
         if args[0] == "update":
@@ -600,20 +616,29 @@ class Ownership(unittest.TestCase):
         status.update(self.pending.pop(0) if self.pending else self.status)
         return json.dumps(status)
 
-    def compose(self, release, command, *args):
+    def compose(self, release, command, *args, deadline=None):
         if command == "stop":
             self.assertEqual(args, ("pg",))
             self.assertIsNone(self.active)
         elif command == "up":
             self.assertIsNone(self.active, "compose replaced a running host")
             self.assertEqual(self.policy, "unless-stopped")
+            self.assertEqual(args, ("--wait", "--wait-timeout", "90"))
+            self.assertEqual(deadline, self.clock + 90)
+            if not self.ns["pointer"]("current"):
+                self.assertTrue(json.loads((self.root / "session-manifest.json").read_bytes())["admission_started"])
             self.active = release
             self.accepting = True
             self.events.append((release, "up"))
             if self.failure == release:
                 raise OSError(release)
+            if self.up_exit:
+                self.advance(61.8)
+                raise subprocess.CalledProcessError(self.up_exit, args, stderr=b"private diagnostic")
         elif command == "config":
             return b'{"services":{"pg":{"image":"image"},"nas":{"image":"image"}}}'
+        elif command == "ps":
+            return b"pg" if args[-1] == "pg" else b"test"
         return b"service"
 
     def stage(self, release="r2"):
@@ -629,6 +654,127 @@ class Ownership(unittest.TestCase):
             st = path.lstat()
             self.assertEqual((st.st_uid, st.st_gid), owner, path)
         self.assertNotIn((self.root / "config/pg-password").stat().st_ino, self.owners)
+
+    def first_start(self):
+        (self.root / "current").unlink()
+        self.active = None
+        self.accepting = False
+        self.up_exit = 1
+        self.ns["resources"] = lambda deadline=None: ([self.container()] if self.active else [], [])
+
+    def assert_first_start_preserved(self):
+        self.assertTrue(self.ns["facts"]["cleanup_deferred"])
+        self.assertIsNone(self.ns["pointer"]("current"))
+        self.assertTrue(self.accepting)
+        self.assertEqual(self.active, "r1")
+        self.assertEqual(self.events, [("r1", "up")])
+        self.assertNotIn("private diagnostic", json.dumps(self.ns["facts"]))
+
+    def test_slow_first_start_commits_only_after_health_and_plugin_handshake(self):
+        self.first_start()
+        self.ns["activate"]("r1")
+        self.assert_release("r1", self.host)
+        self.assertTrue(self.ns["facts"]["startup_unhealthy"])
+        self.assertGreaterEqual(self.ns["facts"]["handshake_elapsed_s"], self.healthy_at)
+        self.assertLess(self.clock, 90)
+        self.assertNotIn("cleanup_deferred", self.ns["facts"])
+        self.assertEqual(self.events, [("r1", "up")])
+        self.assertNotIn("private diagnostic", json.dumps(self.ns["facts"]))
+
+    def test_unhealthy_first_start_does_not_reset_the_timeout_or_discard_work(self):
+        self.first_start()
+        self.healthy_at = 91
+        with self.assertRaisesRegex(self.refused, "startup_timeout"):
+            self.ns["activate"]("r1")
+        self.assertEqual(self.clock, 90)
+        self.assert_first_start_preserved()
+
+    def test_compose_failure_without_observed_unhealthy_nas_is_fatal(self):
+        self.first_start()
+        self.healthy_at = 0
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.ns["activate"]("r1")
+        self.assertEqual(self.clock, 61.8)
+        self.assert_first_start_preserved()
+
+    def test_plugin_timeout_consumes_only_remaining_startup_budget(self):
+        self.first_start()
+
+        def stalled(release, *args, deadline):
+            self.assertGreaterEqual(self.clock, self.healthy_at)
+            remaining = deadline - self.clock
+            self.advance(remaining)
+            raise subprocess.TimeoutExpired(args, remaining)
+
+        self.ns["list_cli"] = stalled
+        with self.assertRaisesRegex(self.refused, "startup_timeout"):
+            self.ns["activate"]("r1")
+        self.assertEqual(self.clock, 90)
+        self.assert_first_start_preserved()
+
+    def test_recovery_rejects_changed_or_unverifiable_service_state(self):
+        self.first_start()
+        initial = self.startup_pair
+        for mutate, code in (
+            (lambda pg, nas: nas.update(Id="changed"), "unexpected_service_state"),
+            (lambda pg, nas: nas["State"].update(StartedAt="new-process"), "startup_instance_changed"),
+            (lambda pg, nas: pg["State"].update(StartedAt="new-process"), "startup_instance_changed"),
+            (lambda pg, nas: nas["State"].update(Restarting=True), "unexpected_service_state"),
+            (lambda pg, nas: nas["State"].update(Running=False, Status="exited"), "unexpected_service_state"),
+            (lambda pg, nas: nas.update(Image=self.target), "service_image_mismatch"),
+            (lambda pg, nas: nas["State"].pop("Health"), "startup_health_unverified"),
+            (lambda pg, nas: pg["State"]["Health"].update(Status="unhealthy"), "startup_health_unverified"),
+        ):
+            def changed():
+                pair = initial()
+                if self.clock > 61.8:
+                    mutate(*pair)
+                return pair
+
+            with self.subTest(code=code), patch.object(self, "startup_pair", changed):
+                self.clock = 0
+                self.active = None
+                self.events.clear()
+                self.ns["facts"].clear()
+                with self.assertRaisesRegex(self.refused, code):
+                    self.ns["activate"]("r1")
+                self.assertEqual(self.clock, 62.8)
+                self.assert_first_start_preserved()
+
+    def test_recovery_rechecks_the_same_process_after_plugin_verification(self):
+        self.first_start()
+
+        def restart(*args, **kwargs):
+            self.started = "another-start"
+            return self.cli(*args, **kwargs)
+
+        self.ns["list_cli"] = restart
+        with self.assertRaisesRegex(self.refused, "startup_instance_changed"):
+            self.ns["activate"]("r1")
+        self.assert_first_start_preserved()
+
+    def test_recovered_health_cannot_bypass_plugin_mismatch(self):
+        self.first_start()
+        self.ns["list_cli"] = lambda *args, **kwargs: {"plugins": [{"pluginId": "other", "artifact": "other"}]}
+        with self.assertRaisesRegex(self.refused, "plugin_handshake_mismatch"):
+            self.ns["activate"]("r1")
+        self.assert_first_start_preserved()
+
+    def test_unhealthy_timeout_preserves_busy_replacement_for_drained_rollback(self):
+        self.stage()
+        self.up_exit = 1
+        self.healthy_at = 91
+        self.pending = [{}, {}]
+        self.status = {"queued": 1, "ready": False}
+        with self.assertRaisesRegex(self.refused, "drain_timeout"):
+            self.ns["activate"]("r2", drain_timeout=1)
+        self.assertEqual(self.ns["facts"]["handshake_elapsed_s"], 90)
+        self.assertEqual(self.ns["pending_rollback"]()["candidate"], "r2")
+        self.assertEqual(self.ns["pointer"]("current"), "r1")
+        self.assertTrue(self.accepting)
+        self.assertEqual(self.active, "r2")
+        self.assertEqual(self.volume.lstat().st_uid, self.next[0])
+        self.assertNotIn(("r2", "drain-seal"), self.events)
 
     def test_preflight_and_busy_refusals_preserve_live_binds(self):
         self.free = 0
