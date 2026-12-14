@@ -2,12 +2,17 @@
 //! complete prefix already visited by job queries. A cursor ahead of that
 //! prefix still seeks directly to its own offset, including after a restart.
 use super::*;
+use blake3::Hash;
 use std::{
     collections::HashMap,
     os::unix::fs::FileExt,
     sync::{Arc, Mutex},
 };
-use uuid::Uuid;
+
+pub(super) fn job_digest(id: &str) -> Option<Hash> {
+    let request = crate::store::job_key(id).ok()?.request_id().ok()?;
+    Hash::from_hex(request).ok()
+}
 
 type Segments = HashMap<String, Arc<Mutex<Prefix>>>;
 
@@ -18,7 +23,7 @@ struct Prefix {
     // Keep the inode alive even on filesystems without a creation timestamp.
     _file: File,
     end: u64,
-    jobs: HashMap<Uuid, Vec<Posting>>,
+    jobs: HashMap<Hash, Vec<Posting>>,
 }
 
 struct Posting {
@@ -42,26 +47,32 @@ struct Header<'a> {
 #[derive(serde::Deserialize)]
 struct Fields<'a> {
     job_id: Option<&'a str>,
+    event: Option<&'a str>,
 }
 
-fn job_record(line: &[u8]) -> Result<Option<(Uuid, i64)>> {
+fn job_record(line: &[u8]) -> Result<Option<(Hash, i64)>> {
     let (id, ms) = match serde_json::from_slice::<Header>(line) {
         Ok(h) if matches!(h.level, "TRACE" | "DEBUG" | "INFO" | "WARN" | "ERROR") => {
-            if h.target != "trove::management" {
-                return Ok(None);
-            }
-            (
-                h.fields.job_id.and_then(|s| Uuid::parse_str(s).ok()),
-                h.timestamp_ms,
-            )
+            let id = match (h.target, h.fields.event) {
+                ("trove::management", _) => h.fields.job_id.and_then(job_digest),
+                ("weft.ingest", Some("ingest.stage")) => h
+                    .fields
+                    .job_id
+                    .filter(|id| crate::runtime::valid_target_key(id))
+                    .and_then(|id| Hash::from_hex(id).ok()),
+                _ => None,
+            };
+            (id, h.timestamp_ms)
         }
         _ => {
             let entry = record::project(line, None)?;
             (
-                entry
-                    .job_id
-                    .as_deref()
-                    .and_then(|s| Uuid::parse_str(s).ok()),
+                entry.job_id.as_deref().and_then(job_digest).or_else(|| {
+                    entry
+                        .ingest_request_id
+                        .as_deref()
+                        .and_then(|id| Hash::from_hex(id).ok())
+                }),
                 entry.timestamp_ms,
             )
         }
@@ -107,6 +118,11 @@ impl LogIndex {
         let mut line = Vec::new();
         let mut project = |line: &[u8], position: &Cursor| -> Result<bool> {
             let mut entry = record::project(line, Some(query.diagnostics))?;
+            if let (Some(job), Some(digest)) = (query.job, &entry.ingest_request_id)
+                && job.to_hex().as_str() == digest
+            {
+                entry.job_id.clone_from(&query.filter.job_id);
+            }
             if record::matches(query.filter, &entry) {
                 entry.cursor = position.encode();
                 return Ok(deliver(entry));
@@ -170,6 +186,9 @@ impl LogIndex {
                             len: bytes as u32,
                         });
                     }
+                    query
+                        .indexed_bytes
+                        .set(query.indexed_bytes.get() + bytes as u64);
                     index.end = position.offset;
                 }
                 if !hit.is_some_and(|(id, ms)| id == job && query.in_range(ms)) {

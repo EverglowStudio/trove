@@ -11,19 +11,31 @@ use weft_ingest::{ProgressOutcome, ProgressSnapshot};
 // observer misses the end of one member of a multi-target publication.
 const MAX_PENDING_SUMMARIES: usize = 256;
 
-#[derive(Default)]
 pub(in crate::runtime) struct StageLog {
+    pub(in crate::runtime) observation_id: Uuid,
+    previous: Option<u64>,
     // Download slots are independent of Discover, Publish and Cleanup summaries.
     slots: BTreeMap<(Option<String>, Option<i32>), Stage>,
 }
 
+impl Default for StageLog {
+    fn default() -> Self {
+        Self {
+            observation_id: Uuid::now_v7(),
+            previous: None,
+            slots: BTreeMap::new(),
+        }
+    }
+}
+
 struct Stage {
+    observation_id: Uuid,
+    sampled_at_ms: i64,
     id: Uuid,
     attempt: Option<u64>,
     phase: TaskPhase,
     instance: Option<(u64, Option<u64>)>,
     started: Option<Instant>,
-    initial_ms: u64,
     elapsed_ms: Option<u64>,
     received: Option<u64>,
     source: Option<u64>,
@@ -45,6 +57,13 @@ impl Stage {
                 target_key = target,
                 phase = self.phase as i32,
                 stage_id = %self.id,
+                process_session = %*super::PROCESS_SESSION,
+                observation_id = %self.observation_id,
+                sequence = self.sequence,
+                sampled_at_ms = self.sampled_at_ms,
+                observed_duration_ms = self.started.filter(|_| self.closed).map(|start| start.elapsed().as_millis() as u64),
+                missing_start = self.started.is_none(),
+                missing_end = self.closed && !matches!(state, "completed" | "reused"),
                 stage_state = state,
                 duration_ms,
                 received_bytes = self.received,
@@ -58,14 +77,7 @@ impl Stage {
             return;
         }
         self.closed = true;
-        let duration = elapsed_ms.or_else(|| {
-            self.started.map(|start| {
-                self.initial_ms
-                    .saturating_add(start.elapsed().as_millis() as u64)
-                    .max(self.elapsed_ms.unwrap_or_default())
-            })
-        });
-        self.emit(target, state, duration);
+        self.emit(target, state, elapsed_ms);
     }
 }
 
@@ -80,12 +92,36 @@ struct Sample<'a> {
 
 impl StageLog {
     pub(in crate::runtime) fn interrupt(&mut self) {
+        self.previous = None;
+        self.observation_id = Uuid::now_v7();
         for ((target, _), mut stage) in std::mem::take(&mut self.slots) {
             stage.close(target.as_deref(), "interrupted", None);
         }
     }
 
+    pub(in crate::runtime) fn sequence_event(
+        &self,
+        input: &ProgressSnapshot,
+        state: &'static str,
+        gap: Option<u64>,
+    ) {
+        let _ = JOB_LOG.try_with(|job| {
+            tracing::info!(
+                target: "trove::management", event = "job.sequence",
+                job_id = %job.job_id, provider_id = %job.provider_id, subscription_id = job.subscription_id.as_deref(),
+                process_session = %*super::PROCESS_SESSION, observation_id = %self.observation_id,
+                attempt = input.attempt, sequence = input.sequence, sequence_state = state, sequence_gap = gap,
+            );
+        });
+    }
+
     pub(in crate::runtime) fn observe(&mut self, input: &ProgressSnapshot) {
+        if let Some(previous) = self.previous
+            && input.sequence > previous.saturating_add(1)
+        {
+            self.sequence_event(input, "gap", Some(input.sequence - previous - 1));
+        }
+        self.previous = Some(input.sequence);
         for active in &input.active_targets {
             self.sample(
                 input,
@@ -250,7 +286,8 @@ impl StageLog {
             phase,
             instance,
             started: running.then(Instant::now),
-            initial_ms: sample.elapsed_ms.unwrap_or_default(),
+            sampled_at_ms: 0,
+            observation_id: self.observation_id,
             elapsed_ms: sample.elapsed_ms,
             received: sample.received,
             source: None,
@@ -258,6 +295,7 @@ impl StageLog {
             sequence: input.sequence,
         });
         stage.sequence = input.sequence;
+        stage.sampled_at_ms = crate::runtime::scheduler::now_ms();
         if instance.is_some_and(|(_, lease)| lease.is_some()) || stage.instance.is_none() {
             stage.instance = instance;
         }
@@ -327,7 +365,7 @@ mod tests {
                 tracing::dispatcher::with_default(&logging.dispatch(), || {
                     let mut log = StageLog::default();
                     log.observe(&snapshot);
-                    snapshot.sequence += 1;
+                    snapshot.sequence += 3;
                     snapshot.active_targets[0].completed = 11;
                     snapshot.active_targets[0].duration_ms = 25;
                     snapshot.active_targets[0].stage_state = ProgressStageState::Finished;
@@ -377,7 +415,15 @@ mod tests {
                 &Default::default(),
             )
             .unwrap();
-        assert_eq!(entries.len(), 8);
+        assert_eq!(entries.len(), 9);
+        let gap = entries
+            .iter()
+            .find(|entry| entry.sequence_state.as_deref() == Some("gap"))
+            .unwrap();
+        assert_eq!(gap.sequence_gap, Some(2));
+        assert_eq!(gap.sequence, Some(3));
+        assert!(gap.observation_id.is_some());
+        assert!(gap.process_session.is_some());
         for (target, phase, state, bytes, ms) in [
             (&a, TaskPhase::SourceDownload, "completed", Some(11), 25),
             (&b, TaskPhase::SourceDownload, "reused", None, 0),
@@ -395,6 +441,11 @@ mod tests {
             assert_eq!(pair[0].duration_ms, None);
             assert_eq!(pair[1].stage_state.as_deref(), Some(state));
             assert_eq!(pair[1].duration_ms, Some(ms));
+            assert_eq!(pair[1].missing_start, Some(false));
+            assert_eq!(pair[1].missing_end, Some(false));
+            assert!(pair[1].sampled_at_ms.is_some());
+            assert!(pair[1].observed_duration_ms.is_some());
+            assert_eq!(pair[1].observation_id, gap.observation_id);
             assert_eq!(pair[1].source_download_bytes, bytes);
         }
     }

@@ -21,6 +21,56 @@ fn filter() -> HostLogFilter {
 }
 
 #[test]
+fn job_filter_matches_only_the_corresponding_ingest_digest_in_append_order() {
+    let root = tempfile::tempdir().unwrap();
+    let digest = crate::store::job_key(JOB).unwrap().request_id().unwrap();
+    let event = |id: &str, event: &str| {
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "timestamp_ms":102, "level":"INFO", "target":"weft.ingest",
+                "fields":{"job_id":id,"event":event,"attempt":3,"stage_state":1,"duration_ms":21}
+            })
+        )
+    };
+    let logs = [
+        line(JOB, 100),
+        event(&digest, "ignored"),
+        event(&"b".repeat(64), "ingest.stage"),
+        event(&digest, "ingest.stage"),
+        line(JOB, 104),
+    ]
+    .concat();
+    fs::write(root.path().join(ACTIVE_FILE), &logs).unwrap();
+    let index = LogIndex::default();
+    for bytes in [logs.len() as u64, 0] {
+        let batch = index
+            .read(
+                root.path(),
+                &filter(),
+                None,
+                8,
+                &CancellationToken::new(),
+                &Default::default(),
+            )
+            .unwrap();
+        assert_eq!(batch.indexed_bytes, bytes);
+        assert_eq!(
+            batch
+                .entries
+                .iter()
+                .map(|v| v.timestamp_ms)
+                .collect::<Vec<_>>(),
+            [100, 102, 104]
+        );
+        let stage = &batch.entries[1];
+        assert_eq!(stage.job_id.as_deref(), Some(JOB));
+        assert_eq!(stage.attempt, Some(3));
+        assert_eq!(stage.ingest_request_id.as_deref(), Some(digest.as_str()));
+    }
+}
+
+#[test]
 fn sparse_job_since_crosses_unordered_segments() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();

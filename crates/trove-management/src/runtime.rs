@@ -99,7 +99,9 @@ fn owned_with_job<T: Clone + Send + Sync + 'static>(
             let (mut failure, label) =
                 Failure::record_for(error, operation, job.as_ref().map(|(job, _)| job));
             if let Some((job, store)) = &job
-                && let Err(cleanup) = store.set_job_diagnostic(&job.job_id, Some(&label)).await
+                && let Err(cleanup) = store
+                    .persist_job_failure(&job.job_id, Some(&label), Some(&failure.id))
+                    .await
             {
                 failure = Failure::record(
                     Error::Cleanup {
@@ -945,6 +947,11 @@ impl Management {
                 .await?
         {
             failure.diagnostic_label = Some(label);
+            value.error_id = store::records::job_error_id(
+                &self.store.connection,
+                &binding.request.key.command_id,
+            )
+            .await?;
         }
         if let Some(execution) = self
             .admission
@@ -1380,7 +1387,7 @@ fn job_wire(
             value.failure = snapshot
                 .failure
                 .clone()
-                .map(PublicationFailure::from)
+                .map(operations::results::public_failure)
                 .into();
         }
         JobRecord::Compacting(receipt) | JobRecord::Compacted(receipt) => {

@@ -432,6 +432,14 @@ enum JobCommand {
         #[arg(long, default_value = "")]
         after: String,
     },
+    #[command(about = "分页查看作业逐件脱敏结果及保留范围")]
+    Results {
+        command_id: String,
+        #[arg(long, default_value = "")]
+        after: String,
+        #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=128))]
+        limit: u32,
+    },
     Mappings {
         command_id: String,
         #[arg(long, default_value = "")]
@@ -1358,6 +1366,19 @@ where
                 after_target_key: after,
                 limit,
                 filter: filter.into(),
+                ..Default::default()
+            }
+        ),
+        Command::Job(JobCommand::Results {
+            command_id,
+            after,
+            limit,
+        }) => call!(
+            list_job_results,
+            MappingPage {
+                command_id,
+                after,
+                limit,
                 ..Default::default()
             }
         ),

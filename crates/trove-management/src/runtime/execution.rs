@@ -302,6 +302,14 @@ impl Management {
                                 jobs.query_with_transfer(&submission.key).await?;
                             job_wire(&binding, &record, Some(&transfer))?
                         };
+                        if job.state == "completed"
+                            && let Err(error) = processing_store
+                                .index_job_results(jobs, &submission.key)
+                                .await
+                        {
+                            // An observation failure cannot undo a committed publication.
+                            Failure::record(error, "index_job_results");
+                        }
                         if (job.state == "completed"
                             || recover_cancelled_original
                                 && job.state == "cancelled"

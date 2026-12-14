@@ -969,6 +969,51 @@ async fn single_entry_directory_capture_expands_children_and_honors_selected_ass
         .await
         .unwrap();
     assert_eq!(compacted.published_files, 3);
+    let mut after = String::new();
+    let mut observed = Vec::new();
+    for page_index in 0..2 {
+        let output = h
+            .cli(
+                &[
+                    "job",
+                    "results",
+                    &full_command,
+                    "--limit",
+                    "2",
+                    "--after",
+                    &after,
+                ],
+                &[],
+            )
+            .await;
+        assert!(output.status.success());
+        let page: trove_management::api::JobResults =
+            serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(page.coverage, "complete");
+        assert!(!page.gap);
+        assert_eq!(page.total, 4);
+        assert_eq!(page.retained, Some(4));
+        assert_eq!(page.attempt, full_job.attempt);
+        assert!(page.indexed_at_ms.is_some() && page.expires_at_ms > page.indexed_at_ms);
+        assert_eq!(page.results.len(), 2);
+        assert_eq!(page.next.is_empty(), page_index == 1);
+        after = page.next;
+        observed.extend(page.results);
+    }
+    for (result, mapping) in observed.iter().zip(&mappings) {
+        assert_eq!(result.target_key, mapping.target_key);
+        assert_eq!(result.item_id.as_ref(), Some(&mapping.item_id));
+        assert_eq!(result.entry_id, mapping.entry_id);
+        assert_eq!(result.parent_item_id, mapping.parent_item_id);
+        assert_eq!(
+            result.version_digest,
+            blake3::hash(mapping.version.as_bytes()).to_hex().as_str()
+        );
+    }
+    assert_eq!(
+        observed.iter().filter_map(|r| r.bytes).sum::<u64>(),
+        expected_full_bytes
+    );
 
     // Case 2: Narrowed `selected_asset_ids` on single-entry `media:<blake3>` publishes ONLY `p2`.
     read_ids.lock().unwrap().clear();

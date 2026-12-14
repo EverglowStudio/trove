@@ -305,9 +305,19 @@ impl ManagementStore {
     }
 
     pub(crate) async fn set_job_diagnostic(&self, id: &str, label: Option<&str>) -> Result<()> {
+        self.persist_job_failure(id, label, None).await
+    }
+
+    pub(crate) async fn persist_job_failure(
+        &self,
+        id: &str,
+        label: Option<&str>,
+        error_id: Option<&str>,
+    ) -> Result<()> {
         let tx = self.begin().await?;
         let result = async {
             use super::entities::subscription_run;
+            records::record_job_error(&tx, id, error_id).await?;
             binding::Entity::update_many()
                 .col_expr(binding::Column::DiagnosticLabel, Expr::val(label))
                 .filter(binding::Column::CommandId.eq(id))

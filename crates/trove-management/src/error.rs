@@ -318,7 +318,41 @@ impl Failure {
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("connect/{}", cause.code().as_str())),
         };
+        let cleanup = match &cause {
+            Error::Cleanup { cleanup, .. } => Some(cleanup.as_ref().clone()),
+            Error::Ingest(weft_ingest::Error::Cleanup { cleanup, .. }) => {
+                Some(Error::Ingest(cleanup.as_ref().clone()))
+            }
+            Error::Plugin(weft_plugin_host::Error::CallCleanup { cleanup, .. })
+            | Error::Ingest(weft_ingest::Error::Provider(weft_plugin_host::Error::CallCleanup {
+                cleanup,
+                ..
+            })) => Some(Error::Plugin(cleanup.as_ref().clone())),
+            Error::Job(weft_ingest::jobs::JobError::Cleanup { cleanup, .. })
+            | Error::Ingest(weft_ingest::Error::Job(weft_ingest::jobs::JobError::Cleanup {
+                cleanup,
+                ..
+            })) => Some(Error::Job(cleanup.as_ref().clone())),
+            _ => None,
+        };
+        let cleanup_label = cleanup.as_ref().map(|e| {
+            let value = diagnostic::project_for(e, provider, diagnostics.as_ref());
+            validate_diagnostic_label(&value.primary, diagnostics.as_ref())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("connect/{}", e.code().as_str()))
+        });
+        let sizes = match &cause {
+            Error::Job(weft_ingest::jobs::JobError::FileSizeLimit { observed, limit })
+            | Error::Ingest(weft_ingest::Error::Job(
+                weft_ingest::jobs::JobError::FileSizeLimit { observed, limit },
+            )) => Some((*observed, *limit)),
+            _ => None,
+        };
         tracing::error!(target: "trove::management", error_id = %id, error_code = cause.code().grpc_code(),
+            process_session = %*crate::runtime::operations::PROCESS_SESSION,
+            cleanup_error_code = cleanup.as_ref().map(|e| e.code().grpc_code()),
+            cleanup_diagnostic_label = cleanup_label.as_deref(),
+            observed_bytes = sizes.map(|(used,_)| used), limit_bytes = sizes.map(|(_,limit)|limit),
             job_id = job.map(|j| j.job_id.as_str()), provider_id = provider,
             subscription_id = job.and_then(|j| j.subscription_id.as_deref()),
             phase = job.map(|_| crate::api::TaskPhase::Failed as i32), operation,

@@ -638,6 +638,10 @@ message JobProgress {
   bool restored = 26;
   repeated ActiveTargetProgress active_targets = 27;
   SourceDownloadProgress source_download = 28;
+  optional int64 sampled_at_ms = 29;
+  optional uint64 ingest_sequence = 30;
+  optional string observation_id = 31;
+  optional uint64 sequence_gap = 32;
   // Set only from this stream's original owned completion. Absent while running
   // or Unobserved; a terminal failure always carries the original error_id.
   oneof result {
@@ -681,6 +685,34 @@ message Mapping {
   string target_key = 9;
 }
 message Mappings { repeated Mapping mappings = 1; string next = 2; }
+// An observation of one durable ingest target. No provider material or names.
+message JobResult {
+  string target_key = 1;
+  string version_digest = 2;
+  optional string item_id = 3;
+  optional string entry_id = 4;
+  optional string parent_item_id = 5;
+  bool directory = 6;
+  string outcome = 7;
+  optional uint64 bytes = 8;
+  PublicationFailure failure = 9;
+  optional uint64 object_revision = 10;
+  optional int64 first_published_at_ms = 11;
+  optional int64 replaced_at_ms = 12;
+  bool projected = 13;
+  uint64 high_water_bytes = 14;
+}
+message JobResults {
+  repeated JobResult results = 1;
+  string next = 2; // Exclusive target digest.
+  string coverage = 3; // live, complete, partial, expired, evicted, unavailable.
+  optional int64 indexed_at_ms = 4;
+  optional int64 expires_at_ms = 5;
+  uint64 total = 6;
+  optional uint64 attempt = 7;
+  bool gap = 8;
+  optional uint64 retained = 9;
+}
 enum JobTargetFilter {
   JOB_TARGET_FILTER_UNSPECIFIED = 0;
   JOB_TARGET_FILTER_ALL = 1;
@@ -762,7 +794,7 @@ message RouteSubscribe { string subscription_id = 1; string url = 2; uint32 firs
 message RouteRefresh { string subscription_id = 1; RouteChoice route = 2; }
 message RouteImport { string subscription_id = 1; string url = 2; bytes content = 3; uint32 first_port = 4; }
 message LogFilter { string filter = 1; }
-message LogStatus { string state = 1; uint64 dropped = 2; uint64 oversized = 3; uint64 io_errors = 4; }
+message LogStatus { string state = 1; uint64 dropped = 2; uint64 oversized = 3; uint64 io_errors = 4; string process_session = 5; int64 sampled_at_ms = 6; }
 
 // An empty page cursor starts at the oldest retained complete record. Both time
 // bounds are inclusive and level is an exact match. All supplied filters AND.
@@ -821,8 +853,29 @@ message HostLogEntry {
   optional uint32 retry_attempt = 21;
   optional string manual_command_id = 22;
   optional uint32 verified_siblings = 23;
+  optional string operation = 24;
+  optional TaskErrorCode cleanup_error_code = 25;
+  optional bool diagnostic_truncated = 26;
+  optional uint64 sequence = 27; // Ingest snapshot sequence, scoped to one observation.
+  optional uint64 sequence_gap = 28;
+  optional uint64 observed_duration_ms = 29;
+  optional string ingest_request_id = 30;
+  optional string sequence_state = 31;
+  optional int64 sampled_at_ms = 32;
+  optional bool missing_start = 33;
+  optional bool missing_end = 34;
+  optional string observation_id = 35;
+  optional string process_session = 36;
+  optional string cleanup_diagnostic_label = 37;
+  optional uint64 observed_bytes = 38;
+  optional uint64 limit_bytes = 39;
 }
-message LogPage { repeated HostLogEntry entries = 1; string next = 2; }
+message LogPage {
+  repeated HostLogEntry entries = 1;
+  string next = 2;
+  optional uint64 query_duration_ms = 3;
+  optional uint64 indexed_bytes = 4; // Newly indexed JSONL bytes during this query.
+}
 
 // Zero limits select the default (32); explicit limits must be at most 128.
 // Both cursors are exclusive canonical UUIDs.
@@ -1036,6 +1089,7 @@ service ManagementService {
   rpc GetJobProgress(JobKey) returns (JobProgress);
   rpc WatchJobProgress(JobKey) returns (stream JobProgress);
   rpc ListJobs(JobPage) returns (Jobs);
+  rpc ListJobResults(MappingPage) returns (JobResults);
   rpc ListJobTargets(ListJobTargetsRequest) returns (ListJobTargetsResponse);
   rpc ListMappings(MappingPage) returns (Mappings);
   rpc ResolveLocalSource(ResolveLocal) returns (Receipt);
@@ -1246,7 +1300,15 @@ message PublicationSubmitJob {
 }
 enum PublicationJobState { PUBLICATION_JOB_STATE_UNSPECIFIED = 0; PUBLICATION_JOB_STATE_PENDING = 1; PUBLICATION_JOB_STATE_RUNNING = 2; PUBLICATION_JOB_STATE_PAUSED = 3; PUBLICATION_JOB_STATE_COMPLETED = 4; PUBLICATION_JOB_STATE_CANCELLED = 5; PUBLICATION_JOB_STATE_FAILED = 6; }
 enum PublicationFailureKind { PUBLICATION_FAILURE_KIND_UNSPECIFIED = 0; PUBLICATION_FAILURE_KIND_AUTHENTICATION = 1; PUBLICATION_FAILURE_KIND_ROUTE = 2; PUBLICATION_FAILURE_KIND_PROVIDER = 3; PUBLICATION_FAILURE_KIND_PROTOCOL = 4; PUBLICATION_FAILURE_KIND_SOURCE_CHANGED = 5; PUBLICATION_FAILURE_KIND_DISK = 6; PUBLICATION_FAILURE_KIND_DATABASE = 7; PUBLICATION_FAILURE_KIND_ITEM = 8; PUBLICATION_FAILURE_KIND_CAPACITY = 9; PUBLICATION_FAILURE_KIND_WORKER = 10; }
-message PublicationFailure { PublicationFailureKind kind = 1; string operation = 2; string detail = 3; optional string diagnostic_label = 4; }
+message PublicationFailure {
+  PublicationFailureKind kind = 1;
+  string operation = 2;
+  string detail = 3;
+  optional string diagnostic_label = 4;
+  optional TaskErrorCode error_code = 5;
+  optional uint64 observed_bytes = 6;
+  optional uint64 limit_bytes = 7;
+}
 message PublicationSnapshot {
   PublicationSubmitJob request = 1; string request_digest = 2; PublicationJobState state = 3; uint64 attempt = 4;
   optional string worker_id = 5; optional int64 lease_until_ms = 6; uint64 revision = 7; optional string root_target = 8;

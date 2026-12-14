@@ -966,10 +966,44 @@ impl SubscriptionEnabledCommandReceipt {
     }
 }
 
+const KIND_JOB_ERROR: &str = "job-error";
+
+pub(crate) async fn job_error_id(
+    db: &impl ConnectionTrait,
+    command: &str,
+) -> Result<Option<String>> {
+    let id: Option<String> = read_ext_in(db, KIND_JOB_ERROR, "", "", command).await?;
+    if let Some(value) = id.as_deref() {
+        uuid(value).map_err(|_| Error::Schema)?;
+    }
+    Ok(id)
+}
+
+pub(crate) async fn record_job_error(
+    tx: &DatabaseTransaction,
+    command: &str,
+    id: Option<&str>,
+) -> Result<()> {
+    uuid(command)?;
+    match id {
+        Some(value) => {
+            uuid(value)?;
+            upsert_ext_in(tx, KIND_JOB_ERROR, "", "", command, &value).await
+        }
+        None => delete_ext_in(tx, KIND_JOB_ERROR, "", "", command).await,
+    }
+}
+
+pub(crate) const KIND_JOB_RESULTS: &str = "job-results";
+pub(crate) const KIND_JOB_RESULT_PAGE: &str = "job-result-page";
+
 pub(crate) fn is_internal_kind(kind: &str) -> bool {
     matches!(
         kind,
-        KIND_SUBSCRIPTION_RUNTIME_EXT
+        KIND_JOB_ERROR
+            | KIND_JOB_RESULTS
+            | KIND_JOB_RESULT_PAGE
+            | KIND_SUBSCRIPTION_RUNTIME_EXT
             | KIND_INVENTORY_ASSOCIATION_META
             | KIND_INVENTORY_AUTO_CANCEL
             | KIND_INVENTORY_AUTO_CANCEL_CMD
@@ -982,7 +1016,7 @@ pub(crate) fn is_internal_kind(kind: &str) -> bool {
     )
 }
 
-fn row_id(kind: &str, workspace: &str, provider: &str, remote_key: &str) -> String {
+pub(crate) fn row_id(kind: &str, workspace: &str, provider: &str, remote_key: &str) -> String {
     let encoded =
         serde_json::to_vec(&(kind, workspace, provider, remote_key)).expect("ext row key");
     format!("ext:{kind}:{}", blake3::hash(&encoded).to_hex())
@@ -1008,7 +1042,7 @@ pub(crate) fn json_field(db: &impl ConnectionTrait, bytes: Expr, name: &'static 
     }
 }
 
-fn encode_ext<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+pub(crate) fn encode_ext<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec(value).map_err(|_| Error::Schema)?;
     if bytes.len() > MAX_EXT_RECORD_BYTES {
         return Err(Error::Capacity);
@@ -1016,7 +1050,7 @@ fn encode_ext<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode_ext<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+pub(crate) fn decode_ext<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     if bytes.len() > MAX_EXT_RECORD_BYTES {
         return Err(Error::Schema);
     }
@@ -2319,6 +2353,16 @@ pub(super) async fn validate_offline_row(
         return Err(Error::Schema);
     }
     match row.kind.as_str() {
+        KIND_JOB_ERROR => {
+            if !row.workspace.is_empty() || !row.provider.is_empty() {
+                return Err(Error::Schema);
+            }
+            uuid(&row.remote_key).map_err(|_| Error::Schema)?;
+            uuid(&decode_ext::<String>(&row.payload)?).map_err(|_| Error::Schema)
+        }
+        KIND_JOB_RESULTS | KIND_JOB_RESULT_PAGE => {
+            crate::runtime::operations::results::validate_row(row)
+        }
         KIND_SUBSCRIPTION_RUNTIME_EXT => {
             let ext: SubscriptionRuntimeExt = decode_ext(&row.payload)?;
             ext.validate()?;

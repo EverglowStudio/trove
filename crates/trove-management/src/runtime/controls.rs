@@ -68,6 +68,8 @@ impl Management {
             dropped: counts.dropped,
             oversized: counts.oversized,
             io_errors: counts.io_errors,
+            process_session: operations::PROCESS_SESSION.clone(),
+            sampled_at_ms: self.store.now_ms(),
             ..Default::default()
         }
     }

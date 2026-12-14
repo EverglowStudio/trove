@@ -2,6 +2,7 @@ mod active;
 mod logs;
 pub(super) use logs::LogIndex;
 mod record;
+pub(crate) mod results;
 mod stages;
 pub(super) use stages::StageLog;
 #[cfg(test)]
@@ -16,6 +17,9 @@ use std::{
 };
 use weft_core::diagnostics::file_io::{self, Counter, TaskKind};
 use weft_route::RouteStore;
+
+pub(crate) static PROCESS_SESSION: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| uuid::Uuid::now_v7().to_string());
 
 #[derive(Clone)]
 pub(crate) struct JobLog {
@@ -110,6 +114,7 @@ impl Management {
     }
 
     pub(crate) async fn query_logs(&self, request: QueryLogsRequest) -> Result<LogPage> {
+        let started = std::time::Instant::now();
         let limit = page_limit(request.limit)? as usize;
         if request.tail && !request.after.is_empty() {
             return Err(Error::Invalid("tail cannot be combined with after cursor"));
@@ -129,14 +134,16 @@ impl Management {
             let stop = self.stop.child_token();
             let _request = stop.clone().drop_guard();
             let diagnostics = self.diagnostics.clone();
-            let mut entries = tokio::task::spawn_blocking(move || {
-                index.read_tail(&dir, &filter, limit, &stop, &diagnostics)
+            let (mut entries, indexed_bytes) = tokio::task::spawn_blocking(move || {
+                index.read_tail_measured(&dir, &filter, limit, &stop, &diagnostics)
             })
             .await??;
             verify_providers(&self.store, &self.plugins, &mut entries, filter_provider).await?;
             return Ok(LogPage {
                 entries,
                 next: String::new(),
+                query_duration_ms: Some(started.elapsed().as_millis() as u64),
+                indexed_bytes: Some(indexed_bytes),
                 ..Default::default()
             });
         }
@@ -175,6 +182,8 @@ impl Management {
         Ok(LogPage {
             entries: batch.entries,
             next,
+            query_duration_ms: Some(started.elapsed().as_millis() as u64),
+            indexed_bytes: Some(batch.indexed_bytes),
             ..Default::default()
         })
     }

@@ -93,6 +93,7 @@ pub(super) fn project(
             store::uuid(value).ok()?;
             Some(value.to_owned())
         };
+        entry.process_session = uuid("process_session");
         entry.diagnostic_label = fields
             .get("diagnostic_label")
             .and_then(Value::as_str)
@@ -101,8 +102,72 @@ pub(super) fn project(
         entry.job_id = uuid("job_id");
         entry.subscription_id = uuid("subscription_id");
         entry.error_id = uuid("error_id");
+        if entry.error_id.is_some() {
+            entry.operation = fields
+                .get("operation")
+                .and_then(Value::as_str)
+                .filter(|op| {
+                    matches!(
+                        *op,
+                        "run_job"
+                            | "submit_job"
+                            | "get_job"
+                            | "list_jobs"
+                            | "start_job"
+                            | "cancel_job"
+                            | "wait_job"
+                            | "pause_job"
+                            | "get_job_progress"
+                            | "watch_job_progress"
+                            | "list_job_results"
+                            | "list_job_targets"
+                            | "list_mappings"
+                            | "index_job_results"
+                            | "recover_job"
+                            | "retry_job_admission"
+                            | "retire_route_attempt"
+                            | "persist_job_diagnostic"
+                            | "subscription_preview"
+                            | "subscription_projection"
+                            | "check_subscription"
+                            | "compact_subscription"
+                            | "record_projection_error"
+                            | "subscription_scheduler"
+                            | "load_subscription_schedule"
+                            | "account_inventory"
+                            | "inventory_pull"
+                            | "query_logs"
+                            | "tail_logs"
+                            | "close"
+                    )
+                })
+                .map(str::to_owned);
+            entry.cleanup_error_code = number("cleanup_error_code")
+                .and_then(TaskErrorCode::from_i32)
+                .map(Into::into);
+            entry.cleanup_diagnostic_label = fields
+                .get("cleanup_diagnostic_label")
+                .and_then(Value::as_str)
+                .and_then(|label| crate::error::validate_diagnostic_label(label, diagnostics))
+                .map(str::to_owned);
+            entry.diagnostic_truncated =
+                fields.get("diagnostic_truncated").and_then(Value::as_bool);
+            entry.observed_bytes = fields.get("observed_bytes").and_then(Value::as_u64);
+            entry.limit_bytes = fields.get("limit_bytes").and_then(Value::as_u64);
+        }
         if entry.job_id.is_some() {
             match fields.get("event").and_then(Value::as_str) {
+                Some("job.sequence" | "job.stage") => {
+                    entry.attempt = fields.get("attempt").and_then(Value::as_u64);
+                    entry.observation_id = uuid("observation_id");
+                    entry.sequence = fields.get("sequence").and_then(Value::as_u64);
+                    entry.sequence_gap = fields.get("sequence_gap").and_then(Value::as_u64);
+                    entry.sequence_state = fields
+                        .get("sequence_state")
+                        .and_then(Value::as_str)
+                        .filter(|s| matches!(*s, "duplicate" | "out_of_order" | "gap"))
+                        .map(str::to_owned);
+                }
                 Some("schedule.retry") => {
                     entry.retry_decision = fields
                         .get("retry_decision")
@@ -173,7 +238,13 @@ pub(super) fn project(
             && fields.get("event").and_then(Value::as_str) == Some("job.stage")
         {
             entry.stage_id = uuid("stage_id");
-            entry.attempt = fields.get("attempt").and_then(Value::as_u64);
+            entry.sampled_at_ms = fields
+                .get("sampled_at_ms")
+                .and_then(Value::as_i64)
+                .filter(|ms| *ms >= 0);
+            entry.observed_duration_ms = fields.get("observed_duration_ms").and_then(Value::as_u64);
+            entry.missing_start = fields.get("missing_start").and_then(Value::as_bool);
+            entry.missing_end = fields.get("missing_end").and_then(Value::as_bool);
             if entry.phase == Some(TaskPhase::SourceDownload.into())
                 && entry.stage_id.is_some()
                 && matches!(
@@ -191,8 +262,13 @@ pub(super) fn project(
     } else if component == "ingest"
         && fields.get("event").and_then(Value::as_str) == Some("ingest.stage")
     {
-        // Structured `weft.ingest` stage transitions carry only a 64-hex target digest,
-        // numeric enum phase/stage_state, duration_ms, and received_bytes — never names/URLs.
+        // Weft uses JobKey::request_id. Only a matching UUID filter can recover the command.
+        entry.ingest_request_id = fields
+            .get("job_id")
+            .and_then(Value::as_str)
+            .filter(|id| crate::runtime::valid_target_key(id))
+            .map(str::to_owned);
+        entry.attempt = fields.get("attempt").and_then(Value::as_u64);
         entry.target_key = fields
             .get("target_key")
             .and_then(Value::as_str)
@@ -223,6 +299,45 @@ pub(super) fn project(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn projected_failure_keeps_cleanup_and_suppresses_untrusted_payloads() {
+        let root = tempfile::tempdir().unwrap();
+        let logging = weft_host_logging::Logging::open(root.path(), "info").unwrap();
+        let failure = tracing::dispatcher::with_default(&logging.dispatch(), || {
+            crate::Failure::record(
+                Error::Cleanup {
+                    cause: std::sync::Arc::new(Error::Invalid("private field")),
+                    cleanup: std::sync::Arc::new(Error::Capacity),
+                },
+                "run_job",
+            )
+        });
+        logging.close().await.unwrap();
+        let raw = std::fs::read(root.path().join(weft_host_logging::ACTIVE_FILE)).unwrap();
+        let entry = project(&raw, None).unwrap();
+        assert_eq!(entry.error_id, Some(failure.id));
+        assert_eq!(entry.operation.as_deref(), Some("run_job"));
+        assert_eq!(
+            entry.error_code,
+            Some(TaskErrorCode::InvalidArgument.into())
+        );
+        assert_eq!(
+            entry.cleanup_error_code,
+            Some(TaskErrorCode::ResourceExhausted.into())
+        );
+        assert_eq!(entry.diagnostic_truncated, Some(false));
+        let mut tampered: Value = serde_json::from_slice(&raw).unwrap();
+        tampered["fields"]["operation"] = "private field".into();
+        tampered["fields"]["cleanup_diagnostic_label"] = "private field".into();
+        let projected = project(&serde_json::to_vec(&tampered).unwrap(), None).unwrap();
+        assert!(projected.operation.is_none() && projected.cleanup_diagnostic_label.is_none());
+        assert!(
+            !serde_json::to_string(&projected)
+                .unwrap()
+                .contains("private field")
+        );
+    }
 
     #[test]
     fn retry_decisions_are_typed_and_bounded() {

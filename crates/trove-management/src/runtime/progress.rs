@@ -224,6 +224,10 @@ impl ProgressState {
             // The next RunHandle owns a fresh sequence. The underlying job still
             // has its previous durable state, attempt and transfer counters.
             projection.ingest_sequence = None;
+            projection.value.ingest_sequence = None;
+            projection.value.observation_id = None;
+            projection.value.sequence_gap = None;
+            projection.value.sampled_at_ms = None;
             projection.stages.interrupt();
             projection.value.state = TaskState::Running.into();
             projection.value.p12_state = IngestState::Unobserved.into();
@@ -250,15 +254,31 @@ impl ProgressState {
             if input.job.namespace != current.namespace
                 || input.job.command_id != current.command_id
                 || input.execution_node_id != current.execution_node_id
-                || projection
-                    .ingest_sequence
-                    .is_some_and(|previous| previous >= input.sequence)
-                || current
-                    .attempt
-                    .is_some_and(|previous| input.attempt.is_none_or(|attempt| attempt < previous))
             {
                 return false;
             }
+            let previous = projection.ingest_sequence;
+            if previous.is_some_and(|n| n >= input.sequence)
+                || current
+                    .attempt
+                    .is_some_and(|n| input.attempt.is_none_or(|a| a < n))
+            {
+                projection.stages.sequence_event(
+                    &input,
+                    if previous == Some(input.sequence) {
+                        "duplicate"
+                    } else {
+                        "out_of_order"
+                    },
+                    None,
+                );
+                return false;
+            }
+            current.observation_id = Some(projection.stages.observation_id.to_string());
+            current.ingest_sequence = Some(input.sequence);
+            current.sampled_at_ms = Some(scheduler::now_ms());
+            current.sequence_gap =
+                previous.map(|n| input.sequence.saturating_sub(n).saturating_sub(1));
             projection.observed_at = Instant::now();
             if current.attempt != input.attempt
                 || current.target_key != input.target_key

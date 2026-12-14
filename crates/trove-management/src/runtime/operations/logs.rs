@@ -165,13 +165,15 @@ pub(super) struct Batch {
     pub(super) entries: Vec<HostLogEntry>,
     pub(super) position: Cursor,
     pub(super) at_end: bool,
+    pub(super) indexed_bytes: u64,
 }
 
 mod index;
 pub(crate) use index::LogIndex;
 
 struct Query<'a> {
-    job: Option<uuid::Uuid>,
+    job: Option<blake3::Hash>,
+    indexed_bytes: std::cell::Cell<u64>,
     filter: &'a HostLogFilter,
     stop: &'a tokio_util::sync::CancellationToken,
     diagnostics: &'a crate::error::ProviderDiagnostics,
@@ -184,10 +186,8 @@ impl<'a> Query<'a> {
         diagnostics: &'a crate::error::ProviderDiagnostics,
     ) -> Self {
         Self {
-            job: filter
-                .job_id
-                .as_deref()
-                .and_then(|id| uuid::Uuid::parse_str(id).ok()),
+            job: filter.job_id.as_deref().and_then(index::job_digest),
+            indexed_bytes: std::cell::Cell::new(0),
             filter,
             stop,
             diagnostics,
@@ -245,6 +245,7 @@ impl LogIndex {
                     entries,
                     position,
                     at_end: false,
+                    indexed_bytes: query.indexed_bytes.get(),
                 });
             }
         }
@@ -252,10 +253,12 @@ impl LogIndex {
             entries,
             position,
             at_end: true,
+            indexed_bytes: query.indexed_bytes.get(),
         })
     }
 
     /// Visit the newest segments first, then return the matching tail in append order.
+    #[cfg(test)]
     pub(super) fn read_tail(
         &self,
         dir: &Path,
@@ -264,6 +267,18 @@ impl LogIndex {
         stop: &tokio_util::sync::CancellationToken,
         diagnostics: &crate::error::ProviderDiagnostics,
     ) -> Result<Vec<HostLogEntry>> {
+        self.read_tail_measured(dir, filter, limit, stop, diagnostics)
+            .map(|v| v.0)
+    }
+
+    pub(super) fn read_tail_measured(
+        &self,
+        dir: &Path,
+        filter: &HostLogFilter,
+        limit: usize,
+        stop: &tokio_util::sync::CancellationToken,
+        diagnostics: &crate::error::ProviderDiagnostics,
+    ) -> Result<(Vec<HostLogEntry>, u64)> {
         let mut segments = self.retained(dir)?;
         let query = Query::new(filter, stop, diagnostics);
         let last = segments.len() - 1;
@@ -288,7 +303,10 @@ impl LogIndex {
             remaining -= tail.len();
             chunks.push(tail);
         }
-        Ok(chunks.into_iter().rev().flatten().collect())
+        Ok((
+            chunks.into_iter().rev().flatten().collect(),
+            query.indexed_bytes.get(),
+        ))
     }
 }
 

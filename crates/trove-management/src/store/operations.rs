@@ -403,7 +403,7 @@ impl ManagementStore {
                 Some(bytes) => {
                     let parsed: weft_ingest::jobs::JobFailure =
                         serde_json::from_slice(&bytes).map_err(|_| Error::Schema)?;
-                    Some(PublicationFailure::from(parsed))
+                    Some(crate::runtime::operations::results::public_failure(parsed))
                 }
                 None => None,
             };
