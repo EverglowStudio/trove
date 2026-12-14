@@ -1386,6 +1386,15 @@ async fn native_partitioning_scopes_creator_rename_move_delete_top_groups_and_fa
         NativeRefreshPlan::Full,
         "mutating SOURCE_PROVIDER without old ownership must fall back safely to Full"
     );
+    let mut unrelated = old_owner.clone();
+    unrelated[0].work_id = seed.created_items["w-b1"].clone();
+    for incomplete in [Vec::new(), unrelated] {
+        assert_eq!(
+            localize(prev_ver.clone(), next_ver.clone(), Some(incomplete)).await,
+            NativeRefreshPlan::Full,
+            "proof for another Work cannot authorize an overwritten provider"
+        );
+    }
     let NativeRefreshPlan::Partial(proven) =
         localize(prev_ver.clone(), next_ver.clone(), Some(old_owner)).await
     else {

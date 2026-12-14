@@ -952,12 +952,7 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                         let mut sound = true;
                         if target.version != current.binding.input.version {
                             match namespace
-                                .native_data_dirty_sets(
-                                    &new_plan,
-                                    &root,
-                                    &target,
-                                    current.binding.input.version.clone(),
-                                )
+                                .native_data_dirty_sets(&new_plan, &root, &target, &current.binding)
                                 .await
                             {
                                 Ok(Some((data_dirs, data_subtrees))) => {

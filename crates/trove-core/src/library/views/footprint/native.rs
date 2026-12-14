@@ -82,6 +82,74 @@ pub enum NativeRefreshPlan {
 }
 
 impl ViewPlan {
+    /// Recover the group of one installed native file from its parent key.
+    /// The caller must supply every occurrence of the same representation.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn native_ownership_from_parent(
+        &self,
+        work_id: &str,
+        parent: &DirectoryKey,
+    ) -> Option<NativeWorkOwnership> {
+        use presets::NativeViewLayout::{
+            ChannelDateFlat, CreatorFlat, CreatorMediaHybrid, CreatorWorks, FlatWorks, SourceTree,
+            YearFlat,
+        };
+        self.validate_descendant(&self.root, parent).ok()?;
+        let mut groups = parent.groups.iter().map(|group| &group.value);
+        let provider = match (groups.next()?, groups.next()?) {
+            (GroupValue::Branch { id: arm }, GroupValue::Branch { id }) if arm == "registered" => {
+                provider_layout(self, Some(id))?;
+                Some(id.clone())
+            }
+            (
+                GroupValue::Branch { id: arm },
+                GroupValue::Scalar {
+                    value: crate::library::ItemScalar::String(id),
+                },
+            ) if arm == "unregistered" && provider_layout(self, Some(id)).is_none() => {
+                Some(id.clone())
+            }
+            (GroupValue::Branch { id: arm }, GroupValue::Missing) if arm == "unregistered" => None,
+            _ => return None,
+        };
+        let mut owner = NativeWorkOwnership {
+            work_id: work_id.into(),
+            provider,
+            ..Default::default()
+        };
+        match provider_layout(self, owner.provider.as_deref()) {
+            Some(CreatorWorks | CreatorMediaHybrid | CreatorFlat) => match groups.next() {
+                Some(GroupValue::Item { id }) => {
+                    owner.creator_ids.insert(id.clone());
+                }
+                None | Some(GroupValue::Missing) => owner.include_unowned = true,
+                _ => owner.provider_subtree_fallback = true,
+            },
+            Some(ChannelDateFlat) => match (groups.next(), groups.next()) {
+                (Some(GroupValue::Branch { id: arm }), Some(GroupValue::Item { id }))
+                    if arm == "collections" =>
+                {
+                    owner.collection_ids.insert(id.clone());
+                }
+                (Some(GroupValue::Branch { id: arm }), Some(GroupValue::Item { id }))
+                    if arm == "creators" =>
+                {
+                    owner.creator_ids.insert(id.clone());
+                }
+                _ => owner.provider_subtree_fallback = true,
+            },
+            Some(YearFlat) => match groups.next() {
+                Some(GroupValue::Date { key }) => owner.year = Some(*key),
+                _ => owner.provider_subtree_fallback = true,
+            },
+            // Locations are per artifact, not per Work. One representation
+            // cannot prove which other top directories the Work occupied.
+            Some(SourceTree) => owner.provider_subtree_fallback = true,
+            Some(FlatWorks) | None => {}
+        }
+        Some(owner)
+    }
+
     /// Union previous-generation and new-snapshot `Work` ownership to produce
     /// exact ancestor `dirty_directories` (always covering `root` and every
     /// affected `provider_dir`) and scoped `dirty_subtrees` (`creator` /
@@ -683,15 +751,11 @@ async fn localize_native_in_tx(
     let mut candidate_files = BTreeSet::<String>::new();
 
     let mut old_work_ids = BTreeSet::<String>::new();
-    let mut old_owned_year_works = BTreeSet::<String>::new();
     if let Some(old) = old_ownership {
         for item in old {
             if !item.work_id.is_empty() {
                 candidate_works.insert(item.work_id.clone());
                 old_work_ids.insert(item.work_id.clone());
-                if item.year.is_some() {
-                    old_owned_year_works.insert(item.work_id.clone());
-                }
             }
         }
     }
@@ -715,8 +779,11 @@ async fn localize_native_in_tx(
     let author_membership_changed = summary.membership_types.contains(AUTHOR_TYPE);
     let collection_membership_changed = summary.membership_types.contains(COLLECTION_TYPE);
     let location_membership_changed = summary.membership_types.contains(SOURCE_LOCATION_TYPE);
-    let existing_source_provider_unknown =
-        summary.properties.contains(SOURCE_PROVIDER) && old_ownership.is_none();
+    let source_changed = summary.properties.contains(SOURCE_PROVIDER);
+    let owner_reparented = summary.existing_edges_changed
+        && summary.edge_reparented
+        && (summary.relations.contains(AUTHORED_RELATION)
+            || summary.relations.contains(IN_COLLECTION_RELATION));
 
     for id in inspect_ids {
         let Some(item) = publication_item(tx, space, &id).await? else {
@@ -735,7 +802,12 @@ async fn localize_native_in_tx(
             // non-work item (e.g. a staged raw file promoted to `trove:file`
             // during 2-phase subscription ingest) in the same commit as a
             // newly created `trove:work` stays partial.
-            if existing_touched && existing_source_provider_unknown {
+            if ((existing_touched && source_changed)
+                || (owner_reparented
+                    && summary.edge_endpoint_ids.contains(&id)
+                    && !summary.created_item_ids.contains(&id)))
+                && !old_work_ids.contains(&id)
+            {
                 return Ok(NativeRefreshPlan::Full);
             }
             candidate_works.insert(id.clone());
@@ -851,8 +923,7 @@ async fn localize_native_in_tx(
     let existing_rel_path_edited = summary.properties.contains(SOURCE_REL_PATH)
         && !summary
             .touched_item_ids
-            .is_subset(&summary.created_item_ids)
-        && old_ownership.is_none();
+            .is_subset(&summary.created_item_ids);
     let existing_date_edited = date_property_changed(summary)
         && !summary
             .touched_item_ids
@@ -885,7 +956,6 @@ async fn localize_native_in_tx(
         year_edge_or_artifact_changed,
         created_work_ids: summary.created_item_ids.clone(),
         old_owned_works: old_work_ids,
-        old_owned_year_works,
     };
 
     let work_vec: Vec<String> = candidate_works.into_iter().collect();
@@ -918,7 +988,6 @@ struct OwnershipReadOptions {
     year_edge_or_artifact_changed: bool,
     created_work_ids: BTreeSet<String>,
     old_owned_works: BTreeSet<String>,
-    old_owned_year_works: BTreeSet<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -951,6 +1020,11 @@ async fn read_works_ownership_in_tx(
         };
         let layout = provider_layout(plan, provider.as_deref());
         let role = presets::creator_role_for(provider.as_deref(), &plan.definition.providers);
+        // Once the old groups are known, only live edges belong to the
+        // destination. A tombstoned creator might also own unrelated Works
+        // at the new provider.
+        let retain = opts.include_retained_edges && !opts.old_owned_works.contains(work_id);
+        let all_roles = retain && opts.include_all_authored_roles;
 
         let mut owner = NativeWorkOwnership {
             work_id: work_id.clone(),
@@ -977,19 +1051,19 @@ async fn read_works_ownership_in_tx(
                         .get(ROLE_PROPERTY)
                         .and_then(serde_json::Value::as_str);
                     let role_matches = edge_role == Some(role);
-                    if !role_matches && !opts.include_all_authored_roles {
+                    if !role_matches && !all_roles {
                         continue;
                     }
                     let live = edge.alive && edge.visible;
                     if live && role_matches {
                         has_live_creator = true;
                     }
-                    if opts.include_retained_edges || live {
+                    if retain || live {
                         owner.creator_ids.insert(edge.parent);
                     }
                 }
-                let may_have_left_unowned = !opts.created_work_ids.contains(work_id)
-                    && !opts.old_owned_works.contains(work_id)
+                let may_have_left_unowned = retain
+                    && !opts.created_work_ids.contains(work_id)
                     && opts.authored_may_have_gained_owner;
                 if (!has_live_creator && item.summary.alive) || may_have_left_unowned {
                     owner.include_unowned = true;
@@ -1013,7 +1087,7 @@ async fn read_works_ownership_in_tx(
                     if live {
                         has_live_collection = true;
                     }
-                    if !opts.include_retained_edges && !live {
+                    if !retain && !live {
                         continue;
                     }
                     owner.collection_ids.insert(edge.parent);
@@ -1031,19 +1105,19 @@ async fn read_works_ownership_in_tx(
                         .get(ROLE_PROPERTY)
                         .and_then(serde_json::Value::as_str);
                     let role_matches = edge_role == Some(role);
-                    if !role_matches && !opts.include_all_authored_roles {
+                    if !role_matches && !all_roles {
                         continue;
                     }
                     let live = edge.alive && edge.visible;
                     if live && role_matches {
                         has_live_creator = true;
                     }
-                    if opts.include_retained_edges || live {
+                    if retain || live {
                         owner.creator_ids.insert(edge.parent);
                     }
                 }
-                let may_have_left_unowned = !opts.created_work_ids.contains(work_id)
-                    && !opts.old_owned_works.contains(work_id)
+                let may_have_left_unowned = retain
+                    && !opts.created_work_ids.contains(work_id)
                     && (opts.authored_may_have_gained_owner
                         || opts.collection_may_have_gained_owner);
                 if (!has_live_collection && !has_live_creator && item.summary.alive)
@@ -1053,7 +1127,10 @@ async fn read_works_ownership_in_tx(
                 }
             }
             Some(presets::NativeViewLayout::SourceTree) => {
-                if opts.fallback_source_tree_top_group {
+                if retain
+                    && opts.fallback_source_tree_top_group
+                    && !opts.created_work_ids.contains(work_id)
+                {
                     owner.provider_subtree_fallback = true;
                 } else {
                     let Some(art_edges) = collect_outgoing_edges(
@@ -1071,7 +1148,7 @@ async fn read_works_ownership_in_tx(
                         owner.has_unlocated_or_empty = true;
                     }
                     for art_edge in art_edges {
-                        if !opts.include_retained_edges && (!art_edge.alive || !art_edge.visible) {
+                        if !retain && (!art_edge.alive || !art_edge.visible) {
                             continue;
                         }
                         let Some(loc_edges) = collect_outgoing_edges(
@@ -1087,9 +1164,7 @@ async fn read_works_ownership_in_tx(
                         };
                         let mut any_live_loc = false;
                         for loc_edge in loc_edges {
-                            if !opts.include_retained_edges
-                                && (!loc_edge.alive || !loc_edge.visible)
-                            {
+                            if !retain && (!loc_edge.alive || !loc_edge.visible) {
                                 continue;
                             }
                             if loc_edge.alive && loc_edge.visible {
@@ -1131,9 +1206,7 @@ async fn read_works_ownership_in_tx(
                     .find_map(|field| {
                         date_layout::year_key_from_property(&item.properties, field, &tz)
                     });
-                let old_year_unknown = opts.include_retained_edges
-                    && !opts.created_work_ids.contains(work_id)
-                    && !opts.old_owned_year_works.contains(work_id);
+                let old_year_unknown = retain && !opts.created_work_ids.contains(work_id);
                 let year_may_have_shifted = old_year_unknown
                     && (opts.existing_date_edited
                         || (!item.summary.alive && unit_year.is_none())

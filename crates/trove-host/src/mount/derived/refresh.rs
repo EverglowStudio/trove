@@ -27,6 +27,7 @@ use weft_storage::{
     },
 };
 
+mod native;
 mod retained;
 
 const MAX_LOCATION_PROBES: usize = 2048;
@@ -37,6 +38,7 @@ enum Scope {
     ImportDays(Vec<String>),
     RetainedImportDays(ImportDayPartitions),
     NativePartitioned(NativePartitionedRefresh),
+    NativeFull(&'static str),
     SimilarMediaPartitioned(SimilarMediaPartitionedRefresh),
     Full,
 }
@@ -82,7 +84,7 @@ impl Namespace {
         let from = current.input.version.clone();
         let footprint = Arc::new(ViewFootprint::of(&plan, &root).map_err(catalog_error)?);
         let paths = if from != expected && plan.is_partitioned(&root) {
-            Box::pin(self.partitioned_changes(&plan, &root, footprint, target, snapshot, from))
+            Box::pin(self.partitioned_changes(&plan, &root, footprint, target, snapshot, current))
                 .await?
         } else if from != expected
             && let Some(tree) = location_tree_spec(&plan, &root, &footprint)
@@ -162,14 +164,14 @@ impl Namespace {
         new_plan: &ViewPlan,
         root: &DirectoryKey,
         target: &DerivedInputVersion,
-        from: ItemReadVersion,
+        previous: &DerivedBinding,
     ) -> CatalogResult<Option<(BTreeSet<Vec<u8>>, BTreeSet<Vec<u8>>)>> {
         if !new_plan.has_partitioned_native(root) {
             return Ok(None);
         }
         let footprint = Arc::new(ViewFootprint::of(new_plan, root).map_err(catalog_error)?);
         let Some((dirs, subtrees, _)) =
-            Box::pin(self.partitioned_changes(new_plan, root, footprint, target, None, from))
+            Box::pin(self.partitioned_changes(new_plan, root, footprint, target, None, previous))
                 .await?
         else {
             return Ok(None);
@@ -219,8 +221,11 @@ impl Namespace {
         footprint: Arc<ViewFootprint>,
         target: &DerivedInputVersion,
         snapshot: Option<&ItemReadSnapshot>,
-        mut from: ItemReadVersion,
+        previous: &DerivedBinding,
     ) -> CatalogResult<Option<PartitionedRefresh>> {
+        let mut from = previous.input.version.clone();
+        let native = plan.has_partitioned_native(root);
+        let previous = native.then(|| Arc::new(previous.clone()));
         let is_import_days = plan.has_partitioned_import_days(root);
         let rebound = plan
             .with_input_version(&target.space, &target.version)
@@ -233,23 +238,37 @@ impl Namespace {
         let mut subtrees = BTreeMap::<Vec<u8>, DirectoryKey>::new();
         let mut direction = ItemSortDirection::Asc;
         let mut check_calendar = false;
+        let mut pages = 0usize;
 
         while from != target.version {
             let candidate = plan.clone();
             let boundary = root.clone();
             let footprint = footprint.clone();
             let input = target.clone();
+            let previous = previous.clone();
             let Some((through, scope)) = self
                 .read_refresh(snapshot, move |store| {
                     Box::pin(async move {
-                        partitioned_page(store, &input, &from, &candidate, &boundary, &footprint)
-                            .await
+                        partitioned_page(
+                            store,
+                            &input,
+                            &from,
+                            &candidate,
+                            &boundary,
+                            &footprint,
+                            previous.as_deref(),
+                        )
+                        .await
                     })
                 })
                 .await?
             else {
+                if native {
+                    native::record_full("summary_unavailable", pages);
+                }
                 return Ok(None);
             };
+            pages += 1;
             from = through;
             match scope {
                 Scope::Unchanged => continue,
@@ -308,11 +327,31 @@ impl Namespace {
                         subtrees.insert(encode(&subtree, MAX_DERIVED_KEY_BYTES)?, subtree);
                     }
                 }
-                Scope::Directories(_) | Scope::Full => return Ok(None),
+                Scope::NativeFull(reason) => {
+                    native::record_full(reason, pages);
+                    return Ok(None);
+                }
+                Scope::Directories(_) | Scope::Full => {
+                    if native {
+                        native::record_full("summary_not_localizable", pages);
+                    }
+                    return Ok(None);
+                }
             }
         }
 
         if !is_import_days {
+            if native && !dirty_dirs.is_empty() {
+                tracing::info!(
+                    target: "trove::views",
+                    category = "native_refresh",
+                    scope = "partial",
+                    pages,
+                    providers = root_entries.len(),
+                    subtrees = subtrees.len(),
+                    "native refresh planned"
+                );
+            }
             // `native` re-lists only the boundary root and affected `provider`
             // ancestors (`dirty_dirs`) while recompiling strictly the affected
             // `creator`/`top_group`/`work` subtrees (`subtrees`) and CoW-sharing
@@ -536,16 +575,7 @@ async fn non_partitioned_page(
     if page.through == *from {
         return Ok(None);
     }
-    let page_scope = scope(
-        store,
-        &target.space,
-        &target.version,
-        plan,
-        root,
-        footprint,
-        &page.summary,
-    )
-    .await?;
+    let page_scope = scope(store, target, None, plan, root, footprint, &page.summary).await?;
     Ok(Some((page.through, page_scope)))
 }
 
@@ -879,6 +909,7 @@ async fn partitioned_page(
     plan: &ViewPlan,
     root: &DirectoryKey,
     footprint: &ViewFootprint,
+    previous: Option<&DerivedBinding>,
 ) -> ItemResult<Option<(ItemReadVersion, Scope)>> {
     let mut end = target.version.change_head;
     loop {
@@ -893,8 +924,8 @@ async fn partitioned_page(
         }
         let scope = scope(
             store,
-            &target.space,
-            &target.version,
+            target,
+            previous,
             plan,
             root,
             footprint,
@@ -902,7 +933,7 @@ async fn partitioned_page(
         )
         .await?;
         let count = page.through.change_head - from.change_head;
-        if !matches!(scope, Scope::Full) || count <= 1 {
+        if !matches!(scope, Scope::Full | Scope::NativeFull(_)) || count <= 1 {
             return Ok(Some((page.through, scope)));
         }
         // Coalescing batches can hide the evidence needed to scope a page.
@@ -1157,14 +1188,16 @@ async fn additive_unrelated_definitions_only(
 #[inline(never)]
 fn scope<'a>(
     store: &'a Store,
-    key: &'a ItemSpaceKey,
-    version: &'a ItemReadVersion,
+    target: &'a DerivedInputVersion,
+    previous: Option<&'a DerivedBinding>,
     plan: &'a ViewPlan,
     root: &'a DirectoryKey,
     f: &'a ViewFootprint,
     s: &'a ItemChangeSummary,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ItemResult<Scope>> + Send + 'a>> {
     Box::pin(async move {
+        let key = &target.space;
+        let version = &target.version;
         if s.sets_overflow
             || s.items_overflow
             || s.edges_overflow
@@ -1278,7 +1311,20 @@ fn scope<'a>(
             let claimed_only = s.properties.contains(SOURCE_PROVIDER)
                 && !s.touched_item_ids.is_subset(&s.created_item_ids)
                 && retained::only_claimed_files(store, key, version, plan, s).await?;
-            let old_ownership = claimed_only.then_some(&[][..]);
+            let old_ownership = if claimed_only {
+                Some(Vec::new())
+            } else if s.properties.contains(SOURCE_PROVIDER)
+                && !s.touched_item_ids.is_subset(&s.created_item_ids)
+                && let Some(previous) = previous
+            {
+                match Box::pin(native::previous_ownership(store, target, plan, previous, s)).await?
+                {
+                    Ok(owners) => (!owners.is_empty()).then_some(owners),
+                    Err(reason) => return Ok(Scope::NativeFull(reason)),
+                }
+            } else {
+                None
+            };
             return match Box::pin(localize_native_refresh(
                 store,
                 key,
@@ -1286,13 +1332,17 @@ fn scope<'a>(
                 plan,
                 root,
                 s,
-                old_ownership,
+                old_ownership.as_deref(),
             ))
             .await?
             {
                 NativeRefreshPlan::Unchanged => Ok(Scope::Unchanged),
                 NativeRefreshPlan::Partial(partitions) => Ok(Scope::NativePartitioned(partitions)),
-                NativeRefreshPlan::Full => Ok(Scope::Full),
+                NativeRefreshPlan::Full => Ok(Scope::NativeFull(if s.edge_reparented {
+                    "unproven_edge_move"
+                } else {
+                    "ownership_or_limit"
+                })),
             };
         }
         if plan.has_partitioned_similar_media(root) {

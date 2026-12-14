@@ -1512,8 +1512,8 @@ async fn exercise_native_full_fallbacks() {
     ))
     .await;
 
-    // Fallback 1: Editing `trove:source_provider` moves a Work across partitions (`alpha` -> `beta`)
-    // without prior ownership -> old provider is unprovable and MUST fall back to Full.
+    // A missing previous generation must not be substituted with another
+    // generation of the same view, even at exactly the same input head.
     library
         .apply(
             id(),
@@ -1526,10 +1526,39 @@ async fn exercise_native_full_fallbacks() {
         )
         .await
         .unwrap();
-    root = Box::pin(assert_native_full_fallback(
-        &namespace, &catalog, mount_id, &space, &request, root,
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    let mut absent = current_binding(&catalog, mount_id).await;
+    absent.generation_id = id();
+    assert!(matches!(
+        snapshot
+            .reader
+            .plan_refresh(&absent, &snapshot.input)
+            .await
+            .unwrap(),
+        DerivedRefresh::Full(_)
+    ));
+    root = Box::pin(complete_partial_native(
+        &catalog,
+        mount_id,
+        &request,
+        &snapshot,
+        root,
+        &["alpha", "beta"],
     ))
     .await;
+    let (_, tree) = Box::pin(snapshot_tree(
+        &catalog,
+        mount_id,
+        root.occurrence_id,
+        now_ns(),
+    ))
+    .await;
+    assert!(!tree.keys().any(|key| key.starts_with("Alpha/Creator A")));
+    assert!(
+        tree.keys()
+            .any(|key| key.starts_with("Beta/Creator A/") && key.ends_with(".mp4"))
+    );
+    drop(snapshot);
 
     // Creator rename (`SetTitle` on Author) stays partitioned to the affected
     // creator subtree (`beta` ancestor + creator subtree) while CoW-sharing
@@ -2209,6 +2238,193 @@ async fn exercise_unowned_hybrid_assign_first_creator() {
         "remaining unowned work must stay visible under Alpha/other/: {after_tree:?}"
     );
 
+    h.root = Box::pin(assert_matches_full(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        h.compile_floor_ns,
+    ))
+    .await;
+    drop(snapshot);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_moves_shared_work_between_providers_and_creators_without_stale_copies() {
+    Box::pin(exercise_shared_provider_move()).await;
+}
+
+async fn exercise_shared_provider_move() {
+    let mut h = Box::pin(NativeHarness::new()).await;
+    // The old creator must survive with one other Work. A root-only
+    // refresh would leave the moved file in this still-visible directory.
+    Box::pin(publish_work_media(
+        &h.library,
+        &h.host.files().owner(),
+        &h.scratch,
+        "alpha",
+        "creator-a",
+        "Creator A",
+        "another",
+        "Another Clip",
+        "second",
+        "second.mp4",
+        "video",
+        b"second-video",
+        JULY_01,
+    ))
+    .await;
+    let snapshot = h
+        .namespace
+        .pin(&h.request.plan, &h.space)
+        .await
+        .unwrap()
+        .unwrap();
+    h.root = Box::pin(complete_partial_native(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        &["alpha"],
+    ))
+    .await;
+    drop(snapshot);
+
+    h.library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::SetTitle {
+                item: ItemRef::Id(h.gamma_work_id.clone()),
+                title: "Renamed".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    let snapshot = h
+        .namespace
+        .pin(&h.request.plan, &h.space)
+        .await
+        .unwrap()
+        .unwrap();
+    h.root = Box::pin(complete_partial_native(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        &["gamma"],
+    ))
+    .await;
+    drop(snapshot);
+    let old = lookup_path(&h.catalog, &h.mount_id, &h.root, "Alpha/Creator A").await;
+    assert!(weft_mount_catalog::shared_occurrence_ordinal(old.occurrence_id).is_some());
+    let sibling = lookup_path(&h.catalog, &h.mount_id, &h.root, "Alpha/Creator A2").await;
+    let sibling_file = first_child(&h.catalog, &h.mount_id, &sibling).await;
+    let author = h
+        .library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Parents {
+                    child: h.alpha_work_id.clone(),
+                    relation: trove_core::library::catalog::AUTHORED_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            4,
+        )
+        .await
+        .unwrap();
+    let edge_id = author.entries[0].edge.as_ref().unwrap().id.clone();
+    h.library
+        .apply(
+            id(),
+            None,
+            vec![
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(h.alpha_work_id.clone()),
+                    key: SOURCE_PROVIDER.into(),
+                    value: Some("beta".into()),
+                },
+                ItemMutation::Create {
+                    temp_id: "new-creator".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![AUTHOR_TYPE.into()],
+                    title: "New Creator".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::MoveEdge {
+                    edge_id,
+                    parent: ItemRef::Temp("new-creator".into()),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let snapshot = h
+        .namespace
+        .pin(&h.request.plan, &h.space)
+        .await
+        .unwrap()
+        .unwrap();
+    h.root = Box::pin(complete_partial_native(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        &["alpha", "beta"],
+    ))
+    .await;
+    let sibling = lookup_path(&h.catalog, &h.mount_id, &h.root, "Alpha/Creator A2").await;
+    let shared = first_child(&h.catalog, &h.mount_id, &sibling).await;
+    assert_eq!(shared.file_id, sibling_file.file_id);
+    assert!(weft_mount_catalog::shared_occurrence_ordinal(shared.occurrence_id).is_some());
+    let other = lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
+    assert!(
+        weft_mount_catalog::shared_occurrence_ordinal(
+            first_child(&h.catalog, &h.mount_id, &other)
+                .await
+                .occurrence_id
+        )
+        .is_some()
+    );
+    let unrelated = lookup_path(&h.catalog, &h.mount_id, &h.root, "gamma").await;
+    assert!(
+        weft_mount_catalog::shared_occurrence_ordinal(
+            first_child(&h.catalog, &h.mount_id, &unrelated)
+                .await
+                .occurrence_id
+        )
+        .is_some()
+    );
+    let (_, tree) = Box::pin(snapshot_tree(
+        &h.catalog,
+        &h.mount_id,
+        h.root.occurrence_id,
+        h.compile_floor_ns,
+    ))
+    .await;
+    assert_eq!(
+        tree.keys()
+            .filter(|p| p.starts_with("Alpha/Creator A/") && p.ends_with(".mp4"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        tree.keys()
+            .filter(|p| p.starts_with("Beta/New Creator/") && p.ends_with(".mp4"))
+            .count(),
+        1
+    );
     h.root = Box::pin(assert_matches_full(
         &h.catalog,
         &h.mount_id,
