@@ -1931,7 +1931,7 @@ impl ManagementStore {
         }
         runtime.active_command_id = Set(Some(command));
         runtime.update(tx).await?;
-        if row.window_id.is_none() && !matches!(admission, Admission::Manual) {
+        if row.window_id.is_none() && matches!(admission, Admission::Scheduled) {
             manual::merge_pending(tx, key, item, &row.command_id, now).await?;
         }
         if verified_siblings > 0 {
