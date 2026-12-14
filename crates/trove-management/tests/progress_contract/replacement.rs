@@ -222,10 +222,12 @@ async fn completed_e1_failure_survives_e2_success_before_old_cli_eof() {
     .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    assert!(
-        text.lines()
-            .any(|line| line == format!("操作失败；error_id={}", failure.id))
-    );
+    assert!(text.lines().any(|line| line
+        == format!(
+            "操作失败；error_id={} code={}",
+            failure.id,
+            failure.connect_error().code.as_str()
+        )));
     assert!(!text.contains("completion fixture"));
     stop.cancel();
     if let Err(error) = server.await.unwrap() {

@@ -749,7 +749,7 @@ fn report_failure(error: &Failure) {
                 .nth(1)
                 .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok());
             match id {
-                Some(id) => eprintln!("操作失败；error_id={id}"),
+                Some(id) => eprintln!("操作失败；error_id={id} code={}", error.code.as_str()),
                 None => eprintln!("连接或协议失败；code={:?}", error.code),
             }
         }
