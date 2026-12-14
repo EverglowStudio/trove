@@ -174,7 +174,7 @@ fn ingest(error: &weft_ingest::Error, out: &mut Vec<CaptureFailure>) {
         E::Invalid(_) => push(out, Kind::InvalidInput),
         E::SourceChanged => push(out, Kind::Conflict),
         E::Io(_) => push(out, Kind::Io),
-        E::Worker(_) => push(out, Kind::Worker),
+        E::ProviderLost | E::Worker(_) => push(out, Kind::Worker),
         E::Job(_) | E::Item(_) | E::Cas(_) | E::Storage(_) => push(out, Kind::Storage),
     }
 }
@@ -247,4 +247,22 @@ fn code(value: weft_core::ErrorCode) -> Kind {
         // Connect's public enum is non-exhaustive, even at the fixed platform revision.
         _ => Kind::Unknown,
     }
+}
+
+#[test]
+fn provider_loss_reports_a_worker_failure_before_cleanup() {
+    use weft_ingest::Error as Ingest;
+    let cause = Ingest::Cleanup {
+        cause: Ingest::ProviderLost.into(),
+        cleanup: Ingest::Closed.into(),
+    };
+    let error = trove_host::Error::Management(trove_management::Error::Ingest(cause));
+    let CaptureError::Failed {
+        first_error,
+        cleanup_errors,
+    } = CaptureError::from(error);
+    assert_eq!(first_error.kind, Kind::Worker);
+    assert_eq!(first_error.error_id, None);
+    assert_eq!(cleanup_errors.len(), 1);
+    assert_eq!(cleanup_errors[0].kind, Kind::Closed);
 }

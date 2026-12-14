@@ -301,12 +301,11 @@ impl Management {
                 if owner.stop.is_cancelled() {
                     return Err(Error::Closed);
                 }
-                if retire {
-                    if let Some(group) = table.executors.get(&version)
-                        && group.plugins.lock().await.retained.values().any(in_use)
-                    {
-                        return Err(Error::Conflict);
-                    }
+                if retire
+                    && let Some(group) = table.executors.get(&version)
+                    && group.plugins.lock().await.retained.values().any(in_use)
+                {
+                    return Err(Error::Conflict);
                 }
                 let usage = owner.plugin_usage().await?;
                 if retire && usage.executors.keys().any(|key| key.0 == version) {
