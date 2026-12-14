@@ -184,3 +184,221 @@ async fn run_now_cli_admits_one_ordinary_check_and_replays_after_restart() {
     ));
     assert!(reopened.finish().await.is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn run_now_does_not_reuse_an_occurrence_frozen_for_another_parent() {
+    let h = Harness::open().await;
+    let (key, mut config) = ensure_disabled(&h, "manual-parent").await;
+    let parents = Library::local(h.route_owner.clone(), SPACE)
+        .apply(
+            id(),
+            None,
+            ["first", "second"]
+                .into_iter()
+                .map(|name| ItemMutation::Create {
+                    temp_id: name.into(),
+                    kind: weft_core::items::ItemContentKind::Metadata,
+                    types: vec![weft_core::items::DIRECTORY_TYPE.into()],
+                    title: name.into(),
+                    properties: Default::default(),
+                    file: None,
+                })
+                .collect(),
+        )
+        .await
+        .unwrap()
+        .created_items;
+    config.enabled = true;
+    let update = async |name: &str| {
+        let entry = h.management.get_subscription(key.clone()).await.unwrap();
+        h.management
+            .update_subscription(UpdateSubscriptionRequest {
+                command_id: id(),
+                expected_revision: entry.revision,
+                key: Some(key.clone()).into(),
+                config_json: serde_json::to_vec(&SubscriptionConfig {
+                    parent_item_id: Some(parents[name].clone()),
+                    ..config.clone()
+                })
+                .unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .revision
+    };
+    let first = update("first").await;
+    h.management.start_scheduler(SPACE);
+    let assignment = until(async || {
+        h.management
+            .store
+            .pull_subscription_assignments("fixture-peer", "", 1)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+    })
+    .await;
+    assert_eq!(
+        assignment.request.parent_item_id.as_ref(),
+        Some(&parents["first"])
+    );
+    let command = assignment.request.key.command_id;
+    let check = async |revision| {
+        h.management
+            .run_subscription_now(RunSubscriptionNowRequest {
+                command_id: id(),
+                key: Some(key.clone()).into(),
+                expected_revision: revision,
+                defer: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+    };
+    let same = check(first).await;
+    assert_eq!(same.status, "reused");
+    assert_eq!(same.run_command_id, command);
+    let second = update("second").await;
+    assert_ne!(first, second);
+    let blocked = check(second).await;
+    assert_eq!(blocked.status, "deferred");
+    assert_eq!(blocked.reason, "conflicting_run");
+    assert!(blocked.pending && blocked.run_command_id.is_empty());
+    assert_eq!(blocked.blocking_run_command_id.as_ref(), Some(&command));
+    let state = h.management.get_subscription(key.clone()).await.unwrap();
+    assert_eq!(state.runtime.active_command_id.as_ref(), Some(&command));
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn run_now_due_schedule_keeps_waiting_for_a_usable_route() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let h = Harness::open().await;
+    let draft = SubscriptionDraft {
+        title: "Route check".into(),
+        kind: SubscriptionKind::PublicIdentity,
+        source_provider: "management-fixture".into(),
+        external_id: ExternalId {
+            namespace: "fixture".into(),
+            value: "subscription-gated:route".into(),
+        },
+        config: SubscriptionConfig {
+            enabled: true,
+            interval_secs: 3600,
+            execution_node_id: h.platform.identity().await.unwrap(),
+            parent_item_id: None,
+            account_ref: None,
+            route_policy: SubscriptionRoute::Inherit,
+            filters: Default::default(),
+            initial_window: None,
+        },
+    };
+    let entry = h
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            command_id: id(),
+            workspace_id: SPACE.into(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let key = entry.key.into_option().unwrap();
+    let command = RunSubscriptionNowRequest {
+        command_id: id(),
+        key: Some(key.clone()).into(),
+        expected_revision: entry.revision,
+        defer: true,
+        ..Default::default()
+    };
+    h.management.start_scheduler(SPACE);
+    let initial = h
+        .management
+        .run_subscription_now(command.clone())
+        .await
+        .unwrap();
+    assert!(initial.pending);
+    assert_eq!(initial.reason, "route_unavailable");
+    assert!(
+        initial
+            .original_next_check_at_ms
+            .is_some_and(|due| due <= initial.requested_at_ms)
+    );
+
+    let policy = id();
+    let select = async |revision: u64, route: Value| {
+        let input = serde_json::to_vec(&serde_json::json!({
+            "commandId": id(), "expectedRevision": revision.to_string(),
+            "record": {"subscriptionProviderRoute": {
+                "id": policy, "workspaceId": SPACE, "provider": draft.source_provider, "route": route
+            }}
+        })).unwrap();
+        assert!(h.cli(&["mutate"], &input).await.status.success());
+    };
+    select(0, serde_json::json!({"node": "unavailable-node"})).await;
+    // A later due assignment witnesses the scheduler scanning past the local
+    // subscription with a valid selector but no corresponding enabled node.
+    let peer = subscribe(&h, "route-scan-witness").await;
+    until(async || {
+        h.management
+            .get_subscription(peer.clone())
+            .await
+            .unwrap()
+            .runtime
+            .active_command_id
+            .clone()
+    })
+    .await;
+    let query = RunSubscriptionNowRequest {
+        query: true,
+        defer: false,
+        ..command.clone()
+    };
+    let waiting = h
+        .management
+        .run_subscription_now(query.clone())
+        .await
+        .unwrap();
+    assert!(waiting.pending && waiting.run_command_id.is_empty());
+    assert_eq!(waiting.reason, "route_unavailable");
+    let state = h.management.get_subscription(key.clone()).await.unwrap();
+    assert!(state.runtime.active_command_id.is_none());
+    assert_eq!(
+        state.runtime.next_check_at_ms,
+        initial.original_next_check_at_ms
+    );
+
+    select(1, serde_json::json!({"direct": true})).await;
+    let (mut gate, _) = tokio::time::timeout(Duration::from_secs(15), h.events.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut tag = [0; 7];
+    gate.read_exact(&mut tag).await.unwrap();
+    assert_eq!(&tag, b"g\x05route");
+    let admitted = h.management.run_subscription_now(query).await.unwrap();
+    assert!(!admitted.pending && !admitted.run_command_id.is_empty());
+    assert_eq!(
+        admitted.deferred_reason.as_deref(),
+        Some("route_unavailable")
+    );
+    gate.write_u8(b'r').await.unwrap();
+    until(async || (run_state(&h, &key).await.0 == "completed").then_some(())).await;
+    let runs = h
+        .management
+        .list_subscription_runs(SubscriptionHistoryRequest {
+            key: Some(key).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .runs;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].command_id, admitted.run_command_id);
+    let replay = h.management.run_subscription_now(command).await.unwrap();
+    assert!(replay.duplicate);
+    assert_eq!(replay.run_command_id, admitted.run_command_id);
+    assert!(h.finish().await.is_none());
+}

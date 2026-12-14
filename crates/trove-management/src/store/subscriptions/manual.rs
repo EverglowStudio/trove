@@ -192,26 +192,6 @@ async fn pending(db: &impl ConnectionTrait, key: &SubscriptionKey) -> Result<Opt
     read_order(db, PENDING, &key.workspace_id, &key.item_id).await
 }
 
-// Automatic admission and its manual receipt share a transaction. A crash
-// cannot leave a completed occurrence followed by a second, deferred check.
-pub(super) async fn merge_pending(
-    tx: &DatabaseTransaction,
-    key: &SubscriptionKey,
-    item: &SubscriptionItem,
-    command: &str,
-    now: i64,
-) -> Result<()> {
-    if let Some(mut order) = pending(tx, key).await? {
-        if order.request.expected_revision == item.revision {
-            order.reuse(command, "automatic_run", now);
-        } else {
-            order.reject("revision_changed");
-        }
-        order.save(tx, true, now).await?;
-    }
-    Ok(())
-}
-
 pub(crate) struct ManualProvider<'a> {
     pub artifact: &'a str,
     pub route_ready: bool,
@@ -221,6 +201,36 @@ pub(crate) struct ManualProvider<'a> {
 }
 
 impl ManagementStore {
+    // Reserve the receipt in the same transaction as the automatic occurrence.
+    // Returning false leaves both the pending intent and the due time untouched.
+    pub(super) async fn prepare_scheduled_merge(
+        &self,
+        tx: &DatabaseTransaction,
+        key: &SubscriptionKey,
+        item: &SubscriptionItem,
+        command: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let Some(mut order) = pending(tx, key).await? else {
+            return Ok(true);
+        };
+        let config = &item.subscription.config;
+        if order.request.expected_revision != item.revision {
+            order.reject("revision_changed");
+        } else if config.execution_node_id == self.node_id
+            && config.route_policy != SubscriptionRoute::Local
+        {
+            // Each scheduler pass runs try_manual_check before scanning due rows.
+            // Only that path has checked the live route runtime and catalog. If
+            // the intent is still pending, a selector alone cannot release it.
+            return Ok(false);
+        } else {
+            order.reuse(command, "automatic_run", now);
+        }
+        order.save(tx, true, now).await?;
+        Ok(true)
+    }
+
     async fn manual_account_ready(
         &self,
         tx: &DatabaseTransaction,
@@ -391,7 +401,13 @@ impl ManagementStore {
                 && offered_filters(&run)?.normalized() == config.filters.normalized()
                 && check.matches_binding(tx, command, false).await?
             {
-                order.reuse(command, "in_flight", now);
+                if retry && provider.is_none() {
+                    order.defer("provider_missing", "provider", None);
+                } else if retry && provider.as_ref().is_some_and(|p| !p.route_ready) {
+                    order.defer("route_unavailable", "route", None);
+                } else {
+                    order.reuse(command, "in_flight", now);
+                }
             } else {
                 order.defer("conflicting_run", "active_run", Some(command.into()));
             }

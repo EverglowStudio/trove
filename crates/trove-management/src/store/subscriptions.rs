@@ -94,6 +94,7 @@ impl ManualCheck<'_> {
             && request.space.workspace_id == self.workspace
             && request.plugin_id == self.item.subscription.source_provider
             && request.source == self.item.subscription.external_id.value
+            && request.parent_item_id == self.item.subscription.config.parent_item_id
             && matches!(
                 request.incremental,
                 Some(IncrementalDiscovery::Initial | IncrementalDiscovery::Checkpoint(_))
@@ -1639,6 +1640,15 @@ impl ManagementStore {
         } else {
             next_window(&queue, config.enabled).cloned()
         };
+        let command = ::uuid::Uuid::now_v7().to_string();
+        if window.is_none()
+            && matches!(admission, Admission::Scheduled)
+            && !self
+                .prepare_scheduled_merge(tx, key, item, &command, now)
+                .await?
+        {
+            return Ok(None);
+        }
         let dry = window.as_ref().is_some_and(|w| w.dry_run);
         if dry && config.execution_node_id != self.node_id {
             return Err(Error::Invalid(
@@ -1774,7 +1784,6 @@ impl ManagementStore {
                 Some(filters_for_plugin(&pending.previous_filters, target_caps)?);
         }
         let effective_filters = filters_for_plugin(&config.filters, target_caps)?;
-        let command = ::uuid::Uuid::now_v7().to_string();
         let request = SubmitJob {
             key: job_key(&command)?,
             publication_scope: jobs::publication_scope(
@@ -1931,9 +1940,6 @@ impl ManagementStore {
         }
         runtime.active_command_id = Set(Some(command));
         runtime.update(tx).await?;
-        if row.window_id.is_none() && matches!(admission, Admission::Scheduled) {
-            manual::merge_pending(tx, key, item, &row.command_id, now).await?;
-        }
         if verified_siblings > 0 {
             tracing::info!(target: "trove::management", event="subscription.admit", job_id=%row.command_id,
                 subscription_id=%item.item_id, provider_id=%draft.source_provider, verified_siblings,
