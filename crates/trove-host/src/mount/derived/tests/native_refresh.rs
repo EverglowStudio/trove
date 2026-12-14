@@ -469,10 +469,26 @@ async fn complete_partial_native(
     let expected: BTreeSet<String> = expected_providers.iter().map(|s| (*s).to_owned()).collect();
     assert_eq!(decode_dirty_providers(&dirty_subtrees), expected);
     assert!(dirty_subtrees.is_subset(&dirty_directories));
-    // Boundary root + affected provider ancestors + affected creator/top-group subtrees.
+    // A day refresh must also re-list its channel to discover inserted days.
+    let mut channels = BTreeSet::new();
+    for raw in &dirty_subtrees {
+        let mut key: DirectoryKey = decode(raw, MAX_DERIVED_KEY_BYTES).unwrap();
+        if let Some(group) = key.groups.pop()
+            && matches!(
+                group.value,
+                GroupValue::Date {
+                    key: DateGroupKey::Day { .. }
+                }
+            )
+        {
+            key.node = group.node;
+            channels.insert(encode(&key, MAX_DERIVED_KEY_BYTES).unwrap());
+        }
+    }
+    assert!(channels.is_subset(&dirty_directories));
     assert_eq!(
         dirty_directories.len(),
-        1 + expected.len() + dirty_subtrees.len()
+        1 + expected.len() + channels.len() + dirty_subtrees.len()
     );
 
     let candidate = catalog
@@ -606,6 +622,10 @@ struct NativeHarness {
 
 impl NativeHarness {
     async fn new() -> Self {
+        Box::pin(Self::with_providers(native_providers())).await
+    }
+
+    async fn with_providers(providers: Vec<ProviderViewSpec>) -> Self {
         let compile_floor_ns = now_ns();
         let tmp = tempfile::tempdir().unwrap();
         let host = crate::TroveHost::initialize(mount_tests::library(&tmp.path().join("library")))
@@ -695,7 +715,6 @@ impl NativeHarness {
         ))
         .await;
 
-        let providers = native_providers();
         let def = presets::native_with_providers(&providers);
         let matching = presets::registry().unwrap().compile(&def.query).unwrap();
         let plan = ViewPlan::from_compiled(
@@ -755,6 +774,117 @@ impl NativeHarness {
         self.mount.close().await.unwrap();
         self.host.close().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_channel_same_day_additions_share_history_and_match_full() {
+    let mut providers = native_providers();
+    let beta = providers.iter_mut().find(|p| p.id == "beta").unwrap();
+    beta.layout = NativeViewLayout::ChannelDateFlat;
+    let mut h = Box::pin(NativeHarness::with_providers(providers)).await;
+    let owner = h.host.files().owner();
+
+    // The harness already has July 1. Install a second day before adding
+    // nine distinct Works with colliding leaf names to that existing day.
+    for batch in [0..1, 1..10] {
+        let mut works = BTreeSet::new();
+        let mut files = BTreeSet::new();
+        for index in batch.clone() {
+            let (work, file) = Box::pin(publish_work_media(
+                &h.library,
+                &owner,
+                &h.scratch,
+                "beta",
+                "creator-b",
+                "Creator B",
+                &format!("episode-{index}"),
+                "Episode",
+                &format!("clip-{index}"),
+                "episode.mp4",
+                "video",
+                format!("video-{index}").as_bytes(),
+                JULY_02 + index,
+            ))
+            .await;
+            let item = h.library.get(work.clone()).await.unwrap();
+            assert_eq!(
+                item.properties[TimeField::Published.property()].as_i64(),
+                Some(JULY_02 + index)
+            );
+            assert!(works.insert(work));
+            assert!(files.insert(file));
+        }
+        let history = lookup_path(
+            &h.catalog,
+            &h.mount_id,
+            &h.root,
+            "Beta/Creator B/2026-07-01",
+        )
+        .await;
+        let old_file = first_child(&h.catalog, &h.mount_id, &history).await;
+        let snapshot = h
+            .namespace
+            .pin(&h.request.plan, &h.space)
+            .await
+            .unwrap()
+            .unwrap();
+        h.root = Box::pin(complete_partial_native(
+            &h.catalog,
+            &h.mount_id,
+            &h.request,
+            &snapshot,
+            h.root,
+            &["beta"],
+        ))
+        .await;
+        let history = lookup_path(
+            &h.catalog,
+            &h.mount_id,
+            &h.root,
+            "Beta/Creator B/2026-07-01",
+        )
+        .await;
+        let file = first_child(&h.catalog, &h.mount_id, &history).await;
+        assert_eq!(file.file_id, old_file.file_id);
+        assert!(weft_mount_catalog::shared_occurrence_ordinal(file.occurrence_id).is_some());
+        let channel = lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
+        let days = h
+            .catalog
+            .page(&h.mount_id, channel.occurrence_id, "", 16)
+            .await
+            .unwrap();
+        assert_eq!(
+            days.entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            ["2026-07-02", "2026-07-01"]
+        );
+        let today = h
+            .catalog
+            .page(&h.mount_id, days.entries[0].occurrence_id, "", 16)
+            .await
+            .unwrap();
+        assert_eq!(today.entries.len(), batch.end as usize);
+        for file in today.entries {
+            let attrs = h
+                .catalog
+                .attributes_native(&h.mount_id, file.occurrence_id, file.native_incarnation)
+                .await
+                .unwrap();
+            assert_eq!(attrs.attributes.link_count, 1);
+        }
+        h.root = Box::pin(assert_matches_full(
+            &h.catalog,
+            &h.mount_id,
+            &h.request,
+            &snapshot,
+            h.root,
+            h.compile_floor_ns,
+        ))
+        .await;
+    }
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

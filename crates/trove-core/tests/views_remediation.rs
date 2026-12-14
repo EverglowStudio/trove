@@ -2966,6 +2966,216 @@ async fn canonical_provider_order_matches_digests_branch_listing_and_cursors_acr
 }
 
 #[tokio::test]
+async fn channel_date_flat_created_days_match_browse_and_wider_changes_win() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("channel-days.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let library = init_library(&owner, "channel-days").await;
+    let views = library
+        .views_with_providers(&native_test_providers())
+        .unwrap();
+    let native = ViewRef {
+        id: NATIVE_VIEW.into(),
+        version: presets::VIEW_VERSION,
+    };
+    let collection = library
+        .apply(
+            "channel".into(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "channel".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![COLLECTION_TYPE.into()],
+                title: "Channel".into(),
+                properties: ItemProperties::new(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap()
+        .created_items["channel"]
+        .clone();
+    let episode = |id: &str, dates: &[(&str, i64)]| {
+        let mut properties = ItemProperties::new();
+        properties.insert(SOURCE_PROVIDER.into(), "delta".into());
+        for &(field, value) in dates {
+            properties.insert(field.into(), value.into());
+        }
+        [
+            ItemMutation::Create {
+                temp_id: id.into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![WORK_TYPE.into()],
+                title: id.into(),
+                properties,
+                file: None,
+            },
+            link(
+                format!("edge-{id}"),
+                ItemRef::Id(collection.clone()),
+                ItemRef::Temp(id.into()),
+                IN_COLLECTION_RELATION,
+                ItemProperties::new(),
+            ),
+        ]
+    };
+    let localize = |from: ItemReadVersion,
+                    old: Vec<trove_core::library::views::NativeWorkOwnership>| {
+        let owner = owner.clone();
+        let library = &library;
+        let views = &views;
+        let native = &native;
+        async move {
+            let plan = views.open(native).await.unwrap();
+            let space = library.space();
+            let to = ItemReadVersion::from(&library.state().await.unwrap());
+            let summary = change_summary(&owner, library, &from, &to).await;
+            let refresh = owner
+                .storage(move |store| {
+                    Box::pin(async move {
+                        localize_native_refresh(
+                            store,
+                            &space,
+                            &to,
+                            &plan,
+                            &plan.root,
+                            &summary,
+                            (!old.is_empty()).then_some(old.as_slice()),
+                        )
+                        .await
+                        .map_err(|e| weft_core::ConnectError::internal(format!("{e:?}")))
+                    })
+                })
+                .await
+                .unwrap();
+            let NativeRefreshPlan::Partial(partitions) = refresh else {
+                panic!("expected a partial channel refresh");
+            };
+            partitions
+        }
+    };
+    let published = TimeField::Published;
+    let created = TimeField::ContentCreated;
+    // The instant is June 2 in Shanghai's historical summer time. The civil
+    // value outranks a lower-priority instant and stays in its own calendar.
+    let before = ItemReadVersion::from(&library.state().await.unwrap());
+    let added = library
+        .apply(
+            "episodes".into(),
+            None,
+            [
+                episode(
+                    "summer",
+                    &[
+                        (published.property(), 581_182_200_000),
+                        (published.civil_property(), 0),
+                    ],
+                ),
+                episode(
+                    "civil",
+                    &[(published.civil_property(), 1), (created.property(), 0)],
+                ),
+                episode("same", &[(created.civil_property(), 1)]),
+                episode("instant", &[(created.property(), 0)]),
+                // A live collection excludes the creator arm even when both
+                // relationships exist on a newly created Work.
+                [
+                    ItemMutation::Create {
+                        temp_id: "author".into(),
+                        kind: ItemContentKind::Metadata,
+                        types: vec![AUTHOR_TYPE.into()],
+                        title: "Author".into(),
+                        properties: ItemProperties::new(),
+                        file: None,
+                    },
+                    link(
+                        "author-edge",
+                        ItemRef::Temp("author".into()),
+                        ItemRef::Temp("same".into()),
+                        AUTHORED_RELATION,
+                        [(ROLE_PROPERTY.into(), "creator".into())].into(),
+                    ),
+                ],
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+        .await
+        .unwrap();
+    let scoped = localize(before, vec![]).await;
+    assert_eq!(scoped.dirty_directories.len(), 3);
+    let channel = scoped
+        .dirty_directories
+        .iter()
+        .find(|dir| {
+            matches!(
+                dir.groups.last().map(|g| &g.value),
+                Some(GroupValue::Item { id }) if id == &collection
+            )
+        })
+        .unwrap();
+    let plan = views.open(&native).await.unwrap();
+    let days = views
+        .materialize_directory(&native, channel, &plan.generation, 16)
+        .await
+        .unwrap();
+    assert_eq!(
+        days.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+        ["1988-06-02", "1970-01-02", "1970-01-01"]
+    );
+    assert_eq!(scoped.dirty_subtrees.len(), days.len());
+    for day in &days {
+        let ViewTarget::Directory { key } = &day.target else {
+            panic!("expected day")
+        };
+        assert!(scoped.dirty_subtrees.contains(key));
+    }
+
+    // An unknown Work in the same summary prevents narrowing the channel.
+    let before = ItemReadVersion::from(&library.state().await.unwrap());
+    library
+        .apply(
+            "unknown".into(),
+            None,
+            [
+                episode("dated", &[(published.property(), 0)]),
+                episode("undated", &[]),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        localize(before, vec![]).await.dirty_subtrees,
+        vec![channel.clone()]
+    );
+
+    // A pre-existing Work changing dates must also evict the previous day.
+    let old_work = &added.created_items["summer"];
+    let ViewTarget::Directory { key } = &days[0].target else {
+        unreachable!()
+    };
+    let previous = plan.native_ownership_from_parent(old_work, key).unwrap();
+    let before = ItemReadVersion::from(&library.state().await.unwrap());
+    let mut changes = Vec::from(episode("new", &[(published.property(), 0)]));
+    changes.push(ItemMutation::SetProperty {
+        item: ItemRef::Id(old_work.clone()),
+        key: published.property().into(),
+        value: Some(0.into()),
+    });
+    library.apply("mixed".into(), None, changes).await.unwrap();
+    assert_eq!(
+        localize(before, vec![previous]).await.dirty_subtrees,
+        vec![channel.clone()]
+    );
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn channel_date_flat_unlinking_collection_or_changing_author_role_refreshes_provider_subtree()
 {
     let temp = tempfile::tempdir().unwrap();

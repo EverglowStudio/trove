@@ -66,7 +66,7 @@ pub struct NativePartitionedRefresh {
     /// Ancestor directories to re-list without recompiling untouched child
     /// subtrees (always includes the boundary root and each affected `provider_dir`).
     pub dirty_directories: Vec<DirectoryKey>,
-    /// Affected `creator`, `collection`, `year`, `location` top-group, or `work`
+    /// Affected creator, collection, channel day, year, location, or Work
     /// subtrees to recompile recursively.
     pub dirty_subtrees: Vec<DirectoryKey>,
 }
@@ -159,6 +159,15 @@ impl ViewPlan {
         old_ownership: &[NativeWorkOwnership],
         new_ownership: &[NativeWorkOwnership],
     ) -> Option<NativePartitionedRefresh> {
+        self.native_partitions_with_created_days(old_ownership, new_ownership, &BTreeMap::new())
+    }
+
+    fn native_partitions_with_created_days(
+        &self,
+        old_ownership: &[NativeWorkOwnership],
+        new_ownership: &[NativeWorkOwnership],
+        created_days: &BTreeMap<String, DateGroupKey>,
+    ) -> Option<NativePartitionedRefresh> {
         if !self.has_partitioned_native(&self.root) {
             return None;
         }
@@ -208,6 +217,7 @@ impl ViewPlan {
         let mut root_entries = BTreeMap::<(String, String), ViewEntry>::new();
         let mut dirty_directories = BTreeMap::<String, DirectoryKey>::new();
         let mut dirty_subtrees = BTreeMap::<String, DirectoryKey>::new();
+        let mut channel_days = Vec::new();
 
         let insert_dir =
             |map: &mut BTreeMap<String, DirectoryKey>, key: DirectoryKey| -> Option<()> {
@@ -257,6 +267,8 @@ impl ViewPlan {
                     &provider_dir,
                     &branch.next,
                     owner,
+                    created_days.get(&owner.work_id).copied(),
+                    &mut channel_days,
                     &mut dirty_subtrees,
                 )?;
             } else {
@@ -310,6 +322,21 @@ impl ViewPlan {
             }
         }
 
+        // An existing Work or an unproven date can dirty the same channel
+        // (or its entire provider). Apply those broader scopes first, regardless
+        // of Work ID order.
+        for pending in channel_days {
+            let channel_key = serde_json::to_string(&pending.channel).ok()?;
+            if !dirty_subtrees.contains_key(&pending.provider_key)
+                && !dirty_subtrees.contains_key(&channel_key)
+            {
+                dirty_directories
+                    .entry(channel_key)
+                    .or_insert(pending.channel);
+                insert_dir(&mut dirty_subtrees, pending.day)?;
+            }
+        }
+
         Some(NativePartitionedRefresh {
             direction: *direction,
             root_entries: root_entries.into_values().collect(),
@@ -319,10 +346,18 @@ impl ViewPlan {
     }
 }
 
+struct ChannelDay {
+    provider_key: String,
+    channel: DirectoryKey,
+    day: DirectoryKey,
+}
+
 fn mark_registered_provider_subtrees(
     provider_dir: &DirectoryKey,
     provider_node: &Node,
     owner: &NativeWorkOwnership,
+    created_day: Option<DateGroupKey>,
+    channel_days: &mut Vec<ChannelDay>,
     dirty_subtrees: &mut BTreeMap<String, DirectoryKey>,
 ) -> Option<()> {
     let mut push_subtree = |key: DirectoryKey| -> Option<()> {
@@ -427,66 +462,57 @@ fn mark_registered_provider_subtrees(
                 branches.iter().find(|b| b.id == "collections"),
                 branches.iter().find(|b| b.id == "creators"),
             ) {
-                if owner.include_unowned {
-                    // Unowned works render into day directories directly under
-                    // `provider_dir`; refresh the provider subtree so both the
-                    // prior collection/creator bucket and destination unowned day
-                    // stay consistent.
-                    push_subtree(provider_dir.clone())?;
-                } else {
-                    if !owner.collection_ids.is_empty() {
-                        if let Operation::Group { next: col_days, .. } = &col_arm.next.operation {
-                            let col_parent = plan::child_key(
-                                provider_dir,
-                                provider_node,
-                                GroupValue::Branch {
-                                    id: col_arm.id.clone(),
-                                },
-                                &col_arm.next,
-                            );
-                            for col_id in &owner.collection_ids {
-                                let col_dir = plan::child_key(
-                                    &col_parent,
-                                    &col_arm.next,
-                                    GroupValue::Item { id: col_id.clone() },
-                                    col_days,
-                                );
-                                push_subtree(col_dir)?;
-                            }
-                        } else {
-                            push_subtree(provider_dir.clone())?;
-                        }
+                if owner.include_unowned
+                    || (owner.collection_ids.is_empty() && owner.creator_ids.is_empty())
+                {
+                    // Unowned days live directly under the provider.
+                    return push_subtree(provider_dir.clone());
+                }
+                for (arm, ids) in [
+                    (col_arm, &owner.collection_ids),
+                    (cr_arm, &owner.creator_ids),
+                ] {
+                    if ids.is_empty() {
+                        continue;
                     }
-                    if owner.collection_ids.is_empty() || !owner.creator_ids.is_empty() {
-                        // When a work leaves its last collection it moves into creators (and vice versa).
-                        if let Operation::OptionalLevel { next: cr_days, .. } =
-                            &cr_arm.next.operation
-                        {
-                            if !owner.creator_ids.is_empty() {
-                                let cr_parent = plan::child_key(
-                                    provider_dir,
-                                    provider_node,
-                                    GroupValue::Branch {
-                                        id: cr_arm.id.clone(),
+                    let days = match &arm.next.operation {
+                        Operation::Group { next, .. } | Operation::OptionalLevel { next, .. } => {
+                            next
+                        }
+                        _ => return push_subtree(provider_dir.clone()),
+                    };
+                    let parent = plan::child_key(
+                        provider_dir,
+                        provider_node,
+                        GroupValue::Branch { id: arm.id.clone() },
+                        &arm.next,
+                    );
+                    for id in ids {
+                        let channel = plan::child_key(
+                            &parent,
+                            &arm.next,
+                            GroupValue::Item { id: id.clone() },
+                            days,
+                        );
+                        if let Some(key) = created_day
+                            && let Operation::Group {
+                                key:
+                                    Grouping::Calendar {
+                                        granularity: DateGranularity::Day,
                                     },
-                                    &cr_arm.next,
-                                );
-                                for creator_id in &owner.creator_ids {
-                                    let cr_dir = plan::child_key(
-                                        &cr_parent,
-                                        &cr_arm.next,
-                                        GroupValue::Item {
-                                            id: creator_id.clone(),
-                                        },
-                                        cr_days,
-                                    );
-                                    push_subtree(cr_dir)?;
-                                }
-                            } else if owner.collection_ids.is_empty() {
-                                push_subtree(provider_dir.clone())?;
-                            }
+                                direction: crate::library::ItemSortDirection::Desc,
+                                next,
+                            } = &days.operation
+                        {
+                            let day =
+                                plan::child_key(&channel, days, GroupValue::Date { key }, next);
+                            channel_days.push(ChannelDay {
+                                provider_key: serde_json::to_string(provider_dir).ok()?,
+                                channel,
+                                day,
+                            });
                         } else {
-                            push_subtree(provider_dir.clone())?;
+                            push_subtree(channel)?;
                         }
                     }
                 }
@@ -648,7 +674,7 @@ pub async fn read_native_work_ownership(
     let opts = OwnershipReadOptions::default();
     let result = read_works_ownership_in_tx(&tx, space, version, plan, work_ids, &opts).await;
     tx.rollback().await?;
-    result
+    Ok(result?.map(|snapshot| snapshot.owners))
 }
 
 /// Localize a `native` view refresh from one `ItemChangeSummary` at the exact
@@ -966,7 +992,11 @@ async fn localize_native_in_tx(
     };
 
     let old_slice = old_ownership.unwrap_or(&[]);
-    let Some(partitions) = plan.native_partitions_from_ownership(old_slice, &new_ownership) else {
+    let Some(partitions) = plan.native_partitions_with_created_days(
+        old_slice,
+        &new_ownership.owners,
+        &new_ownership.created_days,
+    ) else {
         return Ok(NativeRefreshPlan::Full);
     };
     if partitions.root_entries.is_empty() {
@@ -990,6 +1020,15 @@ struct OwnershipReadOptions {
     old_owned_works: BTreeSet<String>,
 }
 
+// Keep creation evidence local to this summary. A saved or caller-supplied
+// ownership record can never authorize a day-only refresh.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct OwnershipSnapshot {
+    owners: Vec<NativeWorkOwnership>,
+    created_days: BTreeMap<String, DateGroupKey>,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 async fn read_works_ownership_in_tx(
     tx: &DatabaseTransaction,
@@ -998,12 +1037,15 @@ async fn read_works_ownership_in_tx(
     plan: &ViewPlan,
     work_ids: &[String],
     opts: &OwnershipReadOptions,
-) -> ItemResult<Option<Vec<NativeWorkOwnership>>> {
+) -> ItemResult<Option<OwnershipSnapshot>> {
     let state = Store::item_state_in_transaction(tx, space).await?;
     if ItemReadVersion::from(&state) != *version {
         return Err(ItemError::StaleVersion);
     }
-    let mut out = Vec::with_capacity(work_ids.len());
+    let mut out = OwnershipSnapshot {
+        owners: Vec::with_capacity(work_ids.len()),
+        ..Default::default()
+    };
     let mut edges_read = 0usize;
 
     for work_id in work_ids {
@@ -1124,6 +1166,17 @@ async fn read_works_ownership_in_tx(
                     || may_have_left_unowned
                 {
                     owner.include_unowned = true;
+                } else if item.summary.alive
+                    && opts.created_work_ids.contains(work_id)
+                    && !opts.old_owned_works.contains(work_id)
+                    && let Some(day) = created_channel_day(&item.properties, &plan.definition.dates)
+                {
+                    // The creator arm excludes Works with a live collection.
+                    // Only a new Work has no previous arm to invalidate.
+                    if has_live_collection {
+                        owner.creator_ids.clear();
+                    }
+                    out.created_days.insert(work_id.clone(), day);
                 }
             }
             Some(presets::NativeViewLayout::SourceTree) => {
@@ -1198,7 +1251,7 @@ async fn read_works_ownership_in_tx(
                 let Some(tz) = date_layout::resolve_group_tz(&plan.definition.dates.group_tz)
                 else {
                     owner.provider_subtree_fallback = true;
-                    out.push(owner);
+                    out.owners.push(owner);
                     continue;
                 };
                 let unit_year = [TimeField::Published, TimeField::ContentCreated]
@@ -1225,10 +1278,49 @@ async fn read_works_ownership_in_tx(
             Some(presets::NativeViewLayout::FlatWorks) | None => {}
         }
 
-        out.push(owner);
+        out.owners.push(owner);
     }
 
     Ok(Some(out))
+}
+
+/// Only the leading Work-owned fields of `native_dates` are independent of
+/// branch witnesses. Within each field an instant outranks a civil day.
+/// An invalid fact or a required Artifact reduction leaves the channel dirty.
+#[cfg(not(target_arch = "wasm32"))]
+fn created_channel_day(
+    properties: &crate::library::ItemProperties,
+    dates: &DatePolicy,
+) -> Option<DateGroupKey> {
+    for field in &dates.fields {
+        if field.source != DateSourceSelector::Unit {
+            return None;
+        }
+        let [instant] = field.instant_path.as_deref()? else {
+            return None;
+        };
+        let [civil] = field.civil_path.as_deref()? else {
+            return None;
+        };
+        let date = if let Some(ms) = properties.get(instant) {
+            jiff::Timestamp::from_millisecond(ms.as_i64()?)
+                .ok()?
+                .to_zoned(date_layout::resolve_group_tz(&dates.group_tz)?)
+                .date()
+        } else if let Some(day) = properties.get(civil) {
+            jiff::civil::Date::constant(1970, 1, 1)
+                .checked_add(jiff::Span::new().try_days(day.as_i64()?).ok()?)
+                .ok()?
+        } else {
+            continue;
+        };
+        return Some(DateGroupKey::Day {
+            year: date.year(),
+            month: u8::try_from(date.month()).ok()?,
+            day: u8::try_from(date.day()).ok()?,
+        });
+    }
+    None
 }
 
 #[cfg(not(target_arch = "wasm32"))]
