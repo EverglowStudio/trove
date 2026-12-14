@@ -111,10 +111,115 @@ test("a complete receipt authorizes the second capture, never a duplicate dispat
 
 test("snapshot order and selected ordinals stay associated even when the display is reordered", () => {
   const selectable = [{ id: "a" }, { id: "b" }, { id: "c" }];
-  const capture = { capture_id: uuidv7(), media: [], observed_snapshot: {
+  const capture = { capture_id: uuidv7(), media: [], selected_asset_ids: ["a", "c"], observed_snapshot: {
     assets: [{ asset_id: "c" }, { asset_id: "b" }, { asset_id: "a" }]
   } };
   const batch = captureBatch([{ capture, chosen: [selectable[0], selectable[2]] }], selectable,
     { at: Date.now(), start: performance.now(), selection: 1 });
   assert.deepEqual(batch.entries[0].groups, [[3], [1]]);
+});
+
+test("a full adapter media list produces one command per selected item in host dispatch order", async () => {
+  const { open, storage } = fixture();
+  const selectable = ["a", "b", "c", "d"].map((key) => ({ id: key, sourceKey: "private-" + key }));
+  const chosen = [selectable[1], selectable[3]];
+  const capture = {
+    capture_id: crypto.randomUUID(), provider: "example",
+    media: ["c", "d", "a", "b"].map((key) => ({ source_key: "private-" + key })),
+    selected_asset_ids: chosen.map((item) => item.sourceKey)
+  };
+  const batch = captureBatch([{ capture, chosen }], selectable,
+    { at: Date.now(), start: performance.now(), selection: 1 });
+  const journal = open();
+  const action = { kind: "submit_capture", target_node_id: "node", capture };
+  const result = await journal.submit({ batch, action, index: 0 }, async (wire, id) => {
+    assert.equal(wire.capture.capture_id, capture.capture_id);
+    assert.equal(wire.command_ids.length, 2);
+    assert.ok(wire.command_ids.every((cmd) => cmd[14] === "7"));
+    const reply = report(wire, id);
+    Object.assign(reply.result.commands[1], { admission: "rejected", error: "failed", start_ms: null });
+    return reply;
+  });
+  assert.equal(result.result.type, "capture_incomplete");
+  const restored = open();
+  await restored.restore();
+  const [{ commands, capture_key }] = restored.batches[0].entries;
+  assert.deepEqual(commands.map((c) => [c.ordinals, c.admission]), [[[4], "admitted"], [[2], "rejected"]]);
+  assert.match(capture_key, /^[0-9a-f]{64}$/);
+  assert.equal(result.result.capture_key, capture_key);
+  assert.equal(JSON.stringify(await storage.get()).includes(capture.capture_id), false);
+  assert.doesNotMatch(JSON.stringify(restored.batches), /private-/);
+});
+
+test("prebuilt capture IDs follow the capture grammar while batch and command IDs stay UUIDv7", async () => {
+  for (const id of [crypto.randomUUID(), "adapter-v1.private_reference"]) {
+    const { open, message, storage } = fixture();
+    message.batch.entries[0].capture_id = id;
+    message.action.capture.capture_id = id;
+    const journal = open();
+    const result = await journal.submit(message, async (action, requestId) => {
+      assert.equal(action.capture.capture_id, id);
+      assert.equal(requestId[14], "7");
+      return report(action, requestId);
+    });
+    assert.equal(result.result.type, "capture_submitted");
+    assert.equal(JSON.stringify(await storage.get()).includes(id), false);
+  }
+  const other = fixture();
+  other.message.batch.id = crypto.randomUUID();
+  assert.equal((await other.open().submit(other.message, () => assert.fail())).result.code, "invalid_request");
+  const { open, message } = fixture();
+  const reply = await open().submit(message, async (action, requestId) => {
+    const response = report(action, requestId);
+    response.result.commands[0].command_id = crypto.randomUUID();
+    return response;
+  });
+  assert.equal(reply.result.type, "unconfirmed");
+});
+
+test("unconfirmed capture correlation rejects a mismatched late reply even after restoration", async () => {
+  const { open, message } = fixture();
+  const originalId = crypto.randomUUID();
+  message.batch.entries[0].capture_id = originalId;
+  message.action.capture.capture_id = originalId;
+  const journal = open();
+  let response;
+  const result = await journal.submit(message, async (wire, request_id) => {
+    response = report(wire, request_id);
+    return { request_id, result: { type: "unconfirmed" } };
+  });
+  assert.equal(result.result.type, "unconfirmed");
+  assert.equal(JSON.stringify(result).includes(originalId), false);
+  const restored = open();
+  await restored.restore();
+  assert.equal(restored.uncertain[0].capture_key, result.result.capture_key);
+  await restored.accept({ ...response, result: { ...response.result, capture_id: crypto.randomUUID() } });
+  assert.equal(restored.uncertain.length, 1);
+  await restored.accept(response);
+  assert.equal(restored.uncertain.length, 0);
+});
+
+test("invalid capture identifiers never dispatch and never enter the session journal", async () => {
+  for (const id of ["", "a".repeat(129), "private/value", 42, null]) {
+    const { open, message, storage } = fixture();
+    message.batch.entries[0].capture_id = id;
+    message.action.capture.capture_id = id;
+    const reply = await open().submit(message, () => assert.fail());
+    assert.equal(reply.result.code, "invalid_request");
+    assert.deepEqual(await storage.get(), {});
+  }
+});
+
+test("selected children of a work stay grouped, and generic ordinals keep the popup positions", () => {
+  const selectable = ["a", "b", "c", "d"].map((id) => ({ id }));
+  const click = { at: Date.now(), start: performance.now(), selection: 1 };
+  const work = { capture_id: uuidv7(), provider: "example", media: [{ source_key: "work" }],
+    selected_asset_ids: ["a", "c"] };
+  const generic = { capture_id: uuidv7(), provider: "browser", media: [{}, {}],
+    selected_asset_ids: ["#ordinal=1", "#ordinal=2"] };
+  const batch = captureBatch([
+    { capture: work, chosen: [selectable[0], selectable[2]] },
+    { capture: generic, chosen: [selectable[1], selectable[3]] },
+  ], selectable, click);
+  assert.deepEqual(batch.entries.map((e) => e.groups), [[[1, 3]], [[2], [4]]]);
 });

@@ -3,8 +3,18 @@ import { MAX_MEDIA } from "./protocol.js";
 
 const SESSION_KEY = "troveCaptureReceipts";
 const MAX_BATCHES = 16;
-const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const validId = (value) => typeof value === "string" && ID.test(value);
+const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const validV7 = (value) => typeof value === "string" && UUID_V7.test(value);
+
+// Capture IDs originate in adapters and follow Capture::validate_structure.
+// Bind them to this request without keeping adapter text in the journal or UI.
+async function captureKey(requestId, captureId) {
+  if (typeof captureId !== "string" || !/^[A-Za-z0-9_.-]{1,128}$/.test(captureId)) throw new Error("capture");
+  const bytes = new TextEncoder().encode(`trove-capture-v1:${requestId}:${captureId}`);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 const time = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
 const errors = new Set(["expired", "invalid_request", "host_unavailable", "node_offline",
   "missing_plugin", "conflict", "not_found", "unconfirmed", "failed"]);
@@ -16,20 +26,51 @@ const duration = (start) => Math.round(performance.now() - start);
 // selected children and a media-less snapshot materialized in snapshot order.
 function commandGroups({ capture, chosen }, selectable) {
   const ordinal = (item) => selectable.indexOf(item) + 1;
-  if (capture.media?.length === 1) return [chosen.map(ordinal)];
-  const byKey = new Map(chosen.map((item) => [item.sourceKey || item.id, item]));
-  if (!capture.media?.length && capture.observed_snapshot) {
-    return capture.observed_snapshot.assets.filter((asset) => byKey.has(asset.asset_id))
+  const media = capture.media ?? [];
+  const selected = new Set(capture.selected_asset_ids ?? []);
+  const byKey = new Map(chosen.map((item) => [item.id, item]));
+  for (const item of chosen) if (item.sourceKey) byKey.set(item.sourceKey, item);
+
+  // A work-level media entry carries the child selection to the provider.
+  if (media.length === 1 && capture.provider !== "browser") {
+    return [chosen.map(ordinal)];
+  }
+  if (!media.length && capture.observed_snapshot) {
+    return capture.observed_snapshot.assets
+      .filter((asset) => !selected.size || selected.has(asset.asset_id))
       .map((asset) => [ordinal(byKey.get(asset.asset_id))]);
   }
-  return capture.media.map((media, i) => [ordinal(byKey.get(media.source_key) ?? chosen[i])]);
+
+  // Browser ordinal tokens describe already filtered media. Their positions
+  // may be relative to Deep Search, unlike the ordinals in the whole popup.
+  const ordinals = capture.provider === "browser" && [...selected].some((id) => id.startsWith("#ordinal="));
+  if (ordinals && (selected.size !== media.length || [...selected].some((id) => !/^#ordinal=[1-9][0-9]*$/.test(id)))) {
+    throw new Error("selection");
+  }
+  const byUrl = new Map(chosen.filter((item) => item.url).map((item) => [item.url, item]));
+  const groups = [];
+  for (const [index, item] of media.entries()) {
+    const choice = byKey.get(item.source_key) ?? byUrl.get(item.url);
+    if (selected.size && !ordinals && !selected.has(item.source_key)) {
+      // Computed media IDs come from Rust. Only match one already supplied
+      // by the adapter for this candidate, never derive one from a locator.
+      const mediaId = choice?.mediaExternalId ?? choice?.media_external_id ?? choice?.id;
+      if (!mediaId?.startsWith("media:") || !selected.has(mediaId)) continue;
+    }
+    // Positional matching is only safe for an already narrowed, unkeyed list.
+    const match = choice ?? (media.length === chosen.length && !item.source_key ? chosen[index] : null);
+    groups.push([ordinal(match)]);
+  }
+  return groups;
 }
 
 export function captureBatch(submissions, selectable, click) {
   const prepared = performance.now();
   const entries = submissions.map(({ capture, chosen }) => {
     const groups = commandGroups({ capture, chosen }, selectable);
-    if (groups.flat().length !== chosen.length || groups.flat().includes(0)) throw new Error("selection");
+    const ordinals = groups.flat();
+    if (!chosen.length || ordinals.length !== chosen.length || ordinals.includes(0)
+        || new Set(ordinals).size !== chosen.length) throw new Error("selection");
     return { capture_id: capture.capture_id, groups };
   });
   // Measure encoding separately from Chrome's transport, which is not timed by its API.
@@ -39,13 +80,13 @@ export function captureBatch(submissions, selectable, click) {
     prepare_ms: Math.round(prepared - click.start), encode_ms: duration(encoding), entries };
 }
 
-function newBatch(raw, node) {
-  if (!validId(raw?.id) || !Array.isArray(raw.entries) || !raw.entries.length || raw.entries.length > 2
+async function newBatch(raw, node) {
+  if (!validV7(raw?.id) || !Array.isArray(raw.entries) || !raw.entries.length || raw.entries.length > 2
       || typeof node !== "string" || !/^[\w.:-]{1,128}$/.test(node)) throw new Error("batch");
   const ordinals = new Set();
   const captures = new Set();
-  const entries = raw.entries.map(({ capture_id, groups }) => {
-    if (!validId(capture_id) || captures.has(capture_id) || !Array.isArray(groups)
+  const entries = await Promise.all(raw.entries.map(async ({ capture_id, groups }) => {
+    if (captures.has(capture_id) || !Array.isArray(groups)
         || !groups.length || groups.length > MAX_MEDIA) throw new Error("capture");
     captures.add(capture_id);
     const commands = groups.map((group) => {
@@ -56,20 +97,21 @@ function newBatch(raw, node) {
       }
       return { command_id: uuidv7(), ordinals: [...group], admission: "unsent" };
     });
-    return { capture_id, request_id: uuidv7(), commands };
-  });
+    const request_id = uuidv7();
+    return { capture_key: await captureKey(request_id, capture_id), request_id, commands };
+  }));
   return { id: raw.id, clicked_at_ms: time(raw.clicked_at_ms), selection_ms: time(raw.selection_ms),
     prepare_ms: time(raw.prepare_ms), encode_ms: time(raw.encode_ms), target_node_id: node, entries };
 }
 
 function receiptCommand(command, reply) {
-  if (reply?.command_id !== command.command_id || !admissions.has(reply.admission)
+  if (!validV7(reply?.command_id) || reply.command_id !== command.command_id || !admissions.has(reply.admission)
       || (reply.error != null && !errors.has(reply.error))
       || (reply.cancellation != null && !cancellations.has(reply.cancellation))
       || (reply.admission === "admitted" && (reply.error || time(reply.start_ms) == null
         || time(reply.submit_ms) == null || time(reply.source_ms) == null))) return null;
   return { command_id: command.command_id, ordinals: command.ordinals, admission: reply.admission,
-    error: reply.error ?? null, error_id: validId(reply.error_id) ? reply.error_id : null,
+    error: reply.error ?? null, error_id: validV7(reply.error_id) ? reply.error_id : null,
     source_ms: time(reply.source_ms), submit_ms: time(reply.submit_ms), start_ms: time(reply.start_ms),
     cancellation: reply.cancellation ?? null, cancel_ms: time(reply.cancel_ms) };
 }
@@ -103,7 +145,7 @@ export class CaptureReceipts {
 
   get uncertain() {
     return this.#batches.flatMap((batch) => batch.entries.filter((e) => !e.acknowledged && unresolved(e)).map((entry) => ({
-      action_kind: "submit_capture", request_id: entry.request_id, capture_id: entry.capture_id,
+      action_kind: "submit_capture", request_id: entry.request_id, capture_key: entry.capture_key,
       target_node_id: batch.target_node_id
     })));
   }
@@ -128,13 +170,15 @@ export class CaptureReceipts {
       if (this.uncertain.length) return { result: { type: "unconfirmed", ...this.uncertain[0] } };
       let record = this.#batches.find((b) => b.id === batch.id);
       if (!record && index === 0) {
-        record = newBatch(batch, action.target_node_id);
+        record = await newBatch(batch, action.target_node_id);
         this.#batches = [...this.#batches.slice(1 - MAX_BATCHES), record];
       }
-      entry = record?.entries[index];
-      if (!entry || record.target_node_id !== action.target_node_id || entry.capture_id !== action.capture.capture_id
-          || entry.dispatched_at_ms != null || record.entries.slice(0, index).some((e) =>
+      const candidate = record?.entries[index];
+      if (!candidate || record.target_node_id !== action.target_node_id || candidate.dispatched_at_ms != null
+          || candidate.capture_key !== await captureKey(candidate.request_id, action.capture.capture_id)
+          || record.entries.slice(0, index).some((e) =>
             e.commands.some((c) => c.admission !== "admitted" || c.cancellation))) return reject("conflict");
+      entry = candidate;
       entry.captured_at_ms = time(action.capture.captured_at_ms);
       entry.expires_at_ms = time(action.capture.expires_at_ms);
       entry.dispatched_at_ms = Date.now();
@@ -148,12 +192,13 @@ export class CaptureReceipts {
       entry.roundtrip_ms = duration(sent);
       await this.accept(response);
       if (unresolved(entry)) return { result: { type: "unconfirmed", request_id: entry.request_id,
-        capture_id: entry.capture_id, commands: entry.commands } };
+        capture_key: entry.capture_key, commands: entry.commands } };
       const success = entry.commands.every((c) => c.admission === "admitted" && !c.cancellation);
       return { result: { type: success ? "capture_submitted" : "capture_incomplete",
+        request_id: entry.request_id, capture_key: entry.capture_key,
         code: entry.commands.find((c) => c.error)?.error, commands: entry.commands } };
     } catch {
-      if (posted) return { result: { type: "unconfirmed", request_id: entry.request_id, capture_id: entry.capture_id } };
+      if (posted) return { result: { type: "unconfirmed", request_id: entry.request_id, capture_key: entry.capture_key } };
       for (const c of entry?.commands ?? []) c.admission = "unsent";
       return reject("invalid_request");
     } finally {
@@ -167,7 +212,7 @@ export class CaptureReceipts {
     const entry = batch?.entries.find((e) => e.request_id === request_id);
     if (!entry || !unresolved(entry)) return;
     if (result?.type === "capture_report" && result.target_node_id === batch.target_node_id
-        && result.capture_id === entry.capture_id && Array.isArray(result.commands)
+        && Array.isArray(result.commands) && entry.capture_key === await captureKey(request_id, result.capture_id)
         && result.commands.length === entry.commands.length) {
       const commands = entry.commands.map((c, i) => receiptCommand(c, result.commands[i]));
       if (commands.every(Boolean)) {

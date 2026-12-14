@@ -3,6 +3,66 @@ use api::{JobProgress, TaskPhase, TaskTotalKind};
 use futures::{StreamExt, stream};
 use native::BridgeProgress;
 
+const JOBS_PER_NODE: usize = 32;
+
+// Unfiltered pages are oldest first. Query active states independently so a
+// full history page cannot hide a new admission. Deduplicate within this node.
+pub(super) async fn snapshot_jobs<F, Fut>(list: F) -> Vec<Job>
+where
+    F: Fn(JobPage) -> Fut,
+    Fut: Future<Output = Option<api::Jobs>>,
+{
+    let active = |state: &str| JobPage {
+        state: Some(state.into()),
+        limit: JOBS_PER_NODE as u32,
+        ..Default::default()
+    };
+    let (pending, running) = tokio::join!(list(active("pending")), list(active("running")));
+    let mut seen = HashSet::new();
+    let mut jobs = Vec::with_capacity(JOBS_PER_NODE);
+    // Prefer running if a command advanced between the two queries.
+    for page in [running, pending].into_iter().flatten() {
+        for job in page.jobs {
+            if matches!(job.state.as_str(), "pending" | "running")
+                && seen.insert(job.command_id.clone())
+            {
+                jobs.push(job);
+                if jobs.len() == JOBS_PER_NODE {
+                    return jobs;
+                }
+            }
+        }
+    }
+
+    // A history page can overlap active rows. One extra full page covers
+    // all such overlaps without scanning the full history on every poll.
+    let mut after = String::new();
+    for limit in [JOBS_PER_NODE - jobs.len(), JOBS_PER_NODE] {
+        let Some(page) = list(JobPage {
+            after,
+            limit: limit as u32,
+            ..Default::default()
+        })
+        .await
+        else {
+            break;
+        };
+        for job in page.jobs {
+            if seen.insert(job.command_id.clone()) {
+                jobs.push(job);
+                if jobs.len() == JOBS_PER_NODE {
+                    return jobs;
+                }
+            }
+        }
+        if page.next.is_empty() {
+            break;
+        }
+        after = page.next;
+    }
+    jobs
+}
+
 #[derive(Default)]
 pub(super) struct JobObservations(std::sync::Mutex<HashMap<(String, String), BridgeJobStatus>>);
 
@@ -250,6 +310,131 @@ pub(super) fn project_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row(id: usize, state: &str) -> Job {
+        Job {
+            command_id: format!("cmd-{id:03}"),
+            state: state.into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn local_snapshot_includes_a_pending_command_after_a_full_history_page() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let host = TroveHost::initialize(crate::Config {
+            files: weft_file_host::Config {
+                data_root: dir.path().join("library"),
+                log_filter: "warn".into(),
+                ingest: weft_ingest::Config {
+                    provider_capacity: Default::default(),
+                    lease_ms: 3_000,
+                    call_timeout: Duration::from_secs(30),
+                    max_staging_bytes: 16 * 1024 * 1024,
+                },
+            },
+            routes: None,
+        })
+        .await
+        .unwrap();
+        let runtime = BridgeRuntime {
+            observations: Default::default(),
+            local_node_id: host.files.owner().identity().to_owned(),
+            local_label: "Test".into(),
+            local_destination: Destination {
+                workspace_id: "ws-local".into(),
+                parent_item_id: None,
+                route: RouteChoice {
+                    selection: Some(route_choice::Selection::Direct(true)),
+                    ..Default::default()
+                },
+                max_file_bytes: 1024 * 1024,
+            },
+            management: host.management(),
+            remotes: Vec::new(),
+        };
+        let source = runtime
+            .ensure_local_source("trove.browser", "media:fixture", "sample")
+            .await
+            .unwrap();
+        let mut ids: Vec<_> = (0..=JOBS_PER_NODE)
+            .map(|_| uuid::Uuid::now_v7().to_string())
+            .collect();
+        ids.sort();
+        for (index, id) in ids.iter().enumerate() {
+            runtime
+                .management
+                .submit(Submit {
+                    start: Some(false),
+                    command_id: id.clone(),
+                    source_id: source.id.clone(),
+                    artifact: "fixture-v1".into(),
+                    max_file_bytes: 4096,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            if index < JOBS_PER_NODE {
+                assert_eq!(
+                    runtime.management.cancel(id).await.unwrap().state,
+                    "cancelled"
+                );
+            }
+        }
+        let snapshot = runtime.collect_snapshot().await;
+        assert_eq!(snapshot.jobs.len(), JOBS_PER_NODE);
+        assert_eq!(snapshot.jobs[0].node_id, runtime.local_node_id);
+        assert_eq!(snapshot.jobs[0].command_id, ids[JOBS_PER_NODE]);
+        assert_eq!(snapshot.jobs[0].state, BridgeJobState::Pending);
+        assert!(
+            snapshot.jobs[1..]
+                .iter()
+                .all(|job| job.state == BridgeJobState::Cancelled)
+        );
+        runtime
+            .management
+            .cancel(&ids[JOBS_PER_NODE])
+            .await
+            .unwrap();
+        drop(runtime);
+        host.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn transition_and_history_overlap_preserve_one_slot_per_command() {
+        let jobs = snapshot_jobs(|page| {
+            let (jobs, next) = match page.state.as_deref() {
+                Some("running") => (vec![row(0, "running")], ""),
+                Some("pending") => (vec![row(0, "pending"), row(1, "pending")], ""),
+                None if page.after.is_empty() => {
+                    let rows = (0..page.limit as usize)
+                        .map(|id| row(id, "completed"))
+                        .collect();
+                    (rows, "cmd-029")
+                }
+                None if page.after == "cmd-029" => {
+                    (vec![row(30, "completed"), row(31, "completed")], "")
+                }
+                _ => panic!("unexpected job page"),
+            };
+            std::future::ready(Some(api::Jobs {
+                jobs,
+                next: next.into(),
+                ..Default::default()
+            }))
+        })
+        .await;
+        assert_eq!(jobs[0].state, "running");
+        assert_eq!(jobs[1].state, "pending");
+        assert_eq!(
+            jobs.iter()
+                .map(|j| &j.command_id)
+                .collect::<HashSet<_>>()
+                .len(),
+            JOBS_PER_NODE
+        );
+        assert_eq!(jobs.len(), JOBS_PER_NODE);
+    }
 
     #[test]
     fn live_projection_preserves_unknowns_and_does_not_refresh_on_poll_or_rate_decay() {

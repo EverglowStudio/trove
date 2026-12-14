@@ -1006,7 +1006,7 @@ export function initUnifiedUi({
           {
             request_id: resp.result.request_id,
             action_kind: "submit_capture",
-            capture_id: resp.result.capture_id ?? capture.capture_id,
+            capture_key: resp.result.capture_key,
             target_node_id: targetNodeId
           }
         ];
@@ -2552,7 +2552,7 @@ export function initUnifiedUi({
       };
       line(batch.id, timing("选定", batch.selection_ms), timing("准备", batch.prepare_ms), timing("编码", batch.encode_ms));
       for (const entry of batch.entries) {
-        line(`采集 ${entry.capture_id}`, `请求 ${entry.request_id}`, timing("后台", entry.worker_ms),
+        line(`采集 ${entry.capture_key}`, `请求 ${entry.request_id}`, timing("后台", entry.worker_ms),
           timing("桥接往返", entry.roundtrip_ms), timing("规划", entry.plan_ms), timing("宿主", entry.elapsed_ms));
         for (const command of entry.commands) {
           const job = jobs.find((j) => j.node_id === batch.target_node_id && j.command_id === command.command_id);
@@ -3545,12 +3545,12 @@ export function initUnifiedUi({
             {
               request_id: resp.result.request_id,
               action_kind: "submit_capture",
-              capture_id: resp.result.capture_id ?? entry.capture.capture_id,
+              capture_key: resp.result.capture_key,
               target_node_id: targetNodeId
             }
           ];
           if (feedback) {
-            feedback.textContent = `提交超时，状态未确认 (unconfirmed, capture=${entry.capture.capture_id.slice(0, 8)})：请点击核对任务状态。`;
+            feedback.textContent = "状态未确认 (unconfirmed)，请点击核对任务状态。";
           }
           break;
         } else {

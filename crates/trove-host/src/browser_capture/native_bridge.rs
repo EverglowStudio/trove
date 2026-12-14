@@ -442,18 +442,14 @@ impl BridgeRuntime {
             plugins: project_plugins(&local_plugins.plugins, false),
             ready_accounts: local_accounts,
         });
-        if let Ok(local_jobs) = self
-            .management
-            .jobs(JobPage {
-                limit: 32,
-                ..Default::default()
-            })
-            .await
-        {
-            for job in local_jobs.jobs {
-                jobs.push((self.local_node_id.clone(), job));
-            }
-        }
+        let local_jobs =
+            live_jobs::snapshot_jobs(|page| async move { self.management.jobs(page).await.ok() })
+                .await;
+        jobs.extend(
+            local_jobs
+                .into_iter()
+                .map(|job| (self.local_node_id.clone(), job)),
+        );
 
         // Paired remote node projections over live ManagementServiceClient RPCs
         // (including W2-S `GetSubscriptionCapabilities` for authoritative scheduling readiness).
@@ -581,18 +577,14 @@ impl BridgeRuntime {
         .ok()
         .and_then(|r| r.ok())
         .map(|c| c.into_owned());
-        let jobs = tokio::time::timeout(
-            RPC_TIMEOUT,
-            remote.rpc.list_jobs(JobPage {
-                limit: 32,
-                ..Default::default()
-            }),
-        )
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .map(|j| j.into_owned().jobs)
-        .unwrap_or_default();
+        let jobs = live_jobs::snapshot_jobs(|page| async move {
+            tokio::time::timeout(RPC_TIMEOUT, remote.rpc.list_jobs(page))
+                .await
+                .ok()?
+                .ok()
+                .map(|reply| reply.into_owned())
+        })
+        .await;
 
         // When `GetSubscriptionCapabilities` succeeded, accounts come directly from its
         // authoritative `SchedulingAccountStatus` entries; fall back only if unavailable.
@@ -6034,8 +6026,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_default_route_mode_overrides_projected_default_and_falls_back_when_absent() {
+    async fn remote_snapshots_prioritize_active_commands_and_apply_route_overrides() {
         use buffa::Message;
+        use http_body_util::BodyExt;
         use hyper::{Request, Response, body::Incoming, service::service_fn};
         use hyper_util::rt::{TokioExecutor, TokioIo};
         use std::convert::Infallible;
@@ -6115,7 +6108,31 @@ mod tests {
                             }
                             .encode_to_vec(),
                             "/trove.management.v1.ManagementService/ListJobs" => {
-                                api::Jobs::default().encode_to_vec()
+                                let raw = req.into_body().collect().await.unwrap().to_bytes();
+                                let page = JobPage::decode_from_slice(&raw).unwrap();
+                                // Identical IDs on different nodes represent independent jobs.
+                                let jobs = (0..34)
+                                    .map(|index| Job {
+                                        command_id: format!("cmd-{index:03}"),
+                                        state: match index {
+                                            32 => "pending",
+                                            33 => "running",
+                                            _ => "completed",
+                                        }
+                                        .into(),
+                                        provider_id: "trove.browser".into(),
+                                        ..Default::default()
+                                    })
+                                    .filter(|job| {
+                                        page.state.as_ref().is_none_or(|state| state == &job.state)
+                                    })
+                                    .take(page.limit as usize)
+                                    .collect();
+                                api::Jobs {
+                                    jobs,
+                                    ..Default::default()
+                                }
+                                .encode_to_vec()
                             }
                             "/trove.management.v1.ManagementService/List" => {
                                 api::Records::default().encode_to_vec()
@@ -6198,6 +6215,18 @@ mod tests {
 
         let state = next_bridge_state_with_connected(&mut browser_read, true).await;
         let nodes = state["state"]["nodes"].as_array().unwrap();
+        let jobs = state["state"]["jobs"].as_array().unwrap();
+        for node in nodes.iter().filter(|n| n["kind"] == "remote") {
+            let active: Vec<_> = jobs
+                .iter()
+                .filter(|job| job["node_id"] == node["node_id"] && job["state"] != "completed")
+                .collect();
+            assert_eq!(active.len(), 2);
+            assert_eq!(active[0]["command_id"], "cmd-033");
+            assert_eq!(active[0]["state"], "running");
+            assert_eq!(active[1]["command_id"], "cmd-032");
+            assert_eq!(active[1]["state"], "pending");
+        }
         let find_default = |node_id: &str| {
             nodes.iter().find(|n| n["node_id"] == node_id).unwrap()["default_route_mode"]
                 .as_str()

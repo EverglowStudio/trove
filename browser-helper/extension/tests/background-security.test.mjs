@@ -18,6 +18,7 @@ async function bootBackground(t, { sessionStorage = {}, permittedOrigins = null 
   };
   const postedToNative = [];
   const hello = Promise.withResolvers();
+  const bridgeRequest = Promise.withResolvers();
   const pushedToUi = [];
   const storage = { nativeBrowserId: "01941234-5678-7abc-8def-0123456789ab" };
   const extId = "a".repeat(32);
@@ -25,7 +26,11 @@ async function bootBackground(t, { sessionStorage = {}, permittedOrigins = null 
   const port = {
     onMessage: { addListener: (fn) => listeners.portMessage.push(fn) },
     onDisconnect: { addListener: (fn) => listeners.portDisconnect.push(fn) },
-    postMessage: (msg) => { postedToNative.push(msg); if (msg.type === "hello") hello.resolve(); },
+    postMessage: (msg) => {
+      postedToNative.push(msg);
+      if (msg.type === "hello") hello.resolve();
+      if (msg.type === "bridge_request") bridgeRequest.resolve(msg);
+    },
     disconnect: () => {}
   };
 
@@ -75,7 +80,7 @@ async function bootBackground(t, { sessionStorage = {}, permittedOrigins = null 
 
   const mod = await import(`../background.js?sec=${++seq}`);
   await hello.promise;
-  return { mod, listeners, postedToNative, pushedToUi, extId, sessionStorage };
+  return { mod, listeners, postedToNative, pushedToUi, extId, sessionStorage, bridgeRequest: bridgeRequest.promise };
 }
 
 test("background rejects content scripts on privileged bridge/sniff messages while accepting sanitized main-frame passive_observation", async (t) => {
@@ -148,11 +153,11 @@ test("background rejects content scripts on privileged bridge/sniff messages whi
   assert.ok(pushedToUi.some((m) => m.type === "bridge_state_push" && m.state.nodes.length === 1));
 });
 
-test("background marks disconnected in-flight mutating bridge write as unconfirmed retaining original capture_id", async (t) => {
-  const { listeners, postedToNative, pushedToUi, extId } = await bootBackground(t);
+test("a disconnected capture keeps an anonymous receipt bound to the native request", async (t) => {
+  const { listeners, bridgeRequest, pushedToUi, extId } = await bootBackground(t);
   const popupSender = { id: extId, url: `chrome-extension://${extId}/popup.html` };
 
-  const captureId = "01941234-5678-7abc-8def-111111111111";
+  const captureId = crypto.randomUUID();
   const pendingReply = new Promise((resolve) => {
     const isAsync = listeners.onMessage[0]({
       type: "bridge_rpc",
@@ -167,17 +172,15 @@ test("background marks disconnected in-flight mutating bridge write as unconfirm
     assert.equal(isAsync, true);
   });
 
-  await new Promise(setImmediate);
-  const sentFrame = postedToNative.find((m) => m.type === "bridge_request");
-  assert.ok(sentFrame);
-
-  // Native port disconnects mid-write -> MUST resolve as `unconfirmed` retaining exact capture_id & request_id!
+  const sentFrame = await bridgeRequest;
+  assert.equal(sentFrame.action.capture.capture_id, captureId);
   listeners.portDisconnect[0]();
   const reply = await pendingReply;
   assert.equal(reply.result.type, "unconfirmed");
-  assert.equal(reply.result.capture_id, captureId);
+  assert.match(reply.result.capture_key, /^[0-9a-f]{64}$/);
+  assert.equal(reply.result.capture_id, undefined);
   assert.equal(reply.result.request_id, sentFrame.request_id);
-  assert.ok(pushedToUi.some((m) => m.type === "bridge_state_push" && m.unconfirmed.some((u) => u.capture_id === captureId)));
+  assert.ok(pushedToUi.some((m) => m.type === "bridge_state_push" && m.unconfirmed.some((u) => u.capture_key === reply.result.capture_key)));
 });
 
 test("background records unconfirmed ops for mutating external_operation steps (confirm/dispatch/publish) and gates probe_hls_playlist", async (t) => {
@@ -876,8 +879,7 @@ test("native multi-command receipt survives a worker restart without replaying t
   const pending = send(worker, { type: "bridge_rpc", batch, index: 0, action: {
     kind: "submit_capture", target_node_id: "node", capture: { capture_id, page: { title: "private title" } }
   } });
-  await new Promise(setImmediate);
-  const frame = worker.postedToNative.find((f) => f.type === "bridge_request");
+  const frame = await worker.bridgeRequest;
   assert.equal(frame.action.command_ids.length, 3);
   assert.doesNotMatch(JSON.stringify(storage), /private title/);
   worker.listeners.portMessage[0]({
@@ -896,6 +898,8 @@ test("native multi-command receipt survives a worker restart without replaying t
   assert.equal(receipt.request_id, frame.request_id);
   assert.deepEqual(receipt.commands.map((c) => c.admission), ["admitted", "unknown", "unsent"]);
   assert.deepEqual(receipt.commands.map((c) => c.command_id), frame.action.command_ids);
-  assert.equal(snapshot.unconfirmed[0].capture_id, capture_id);
+  assert.match(receipt.capture_key, /^[0-9a-f]{64}$/);
+  assert.equal(snapshot.unconfirmed[0].capture_key, receipt.capture_key);
+  assert.equal(JSON.stringify(storage).includes(capture_id), false);
   assert.equal(rebooted.postedToNative.some((m) => m.type === "bridge_request"), false);
 });
