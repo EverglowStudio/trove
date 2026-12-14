@@ -501,8 +501,26 @@ async fn busy_shutdown_unmount_retries_concurrently_during_close_drain_and_prese
         host.close().await.unwrap_err();
 
         let captured = events.lock().unwrap().clone();
-        assert_eq!(captured.len(), 1, "expected one warning, got {captured:?}");
-        let warn = &captured[0];
+        let mut warnings = captured.iter().filter(|event| event.level == tracing::Level::WARN);
+        let warn = warnings.next().expect("ordinary unmount busy warning");
+        assert!(warnings.next().is_none());
+        let stage = |name: &str, outcome: &str| {
+            captured.iter().position(|event| {
+                let has = |key: &str, value: &str| event.fields.iter().any(|(k, v)| k == key && v == value);
+                has("operation", "shutdown") && has("stage", name) && has("outcome", outcome)
+                    && has("first_error", "cancelled") && has("first_stage", "startup")
+                    && event.fields.iter().any(|(k, _)| k == "elapsed_ms")
+            }).expect("shutdown stage must retain the initiating failure")
+        };
+        let publisher = stage("publisher_drain", "ok");
+        let unmount = stage("ordinary_unmount", "failed");
+        let closing = stage("native_close", "waiting");
+        let drained = stage("native_close", "ok");
+        let listener = stage("listener", "ok");
+        assert!(publisher < unmount && unmount < closing && closing < drained);
+        assert!(drained < listener && listener < stage("complete", "failed"));
+        assert!(captured[unmount].fields.iter().any(|(k, v)| k == "error" && v == "mount_command"));
+        assert!(captured[unmount].fields.iter().any(|(k, v)| k == "cleanup_error" && v == "invalid"));
         assert_eq!(warn.target, "trove::mount");
         assert_eq!(warn.level, tracing::Level::WARN);
         assert!(warn

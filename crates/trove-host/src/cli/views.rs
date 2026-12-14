@@ -288,8 +288,9 @@ pub(super) async fn publish(
         {
             tracing::info!(
                 target: "trove::views",
-                view = %generation.name,
-                boundary_id = %generation.boundary_id,
+                operation = "derived_unpublish",
+                view_key = derived::observation_key(&generation.boundary_id),
+                generation_key = derived::observation_key(&generation.binding.generation_id),
                 "unpublished unselected saved view boundary"
             );
             unpublished_any = true;
@@ -303,6 +304,7 @@ pub(super) async fn publish(
     }
     let ordered = order_for_publication(selections, &view_ids);
     let total = ordered.len();
+    let queued = Instant::now();
 
     for (index, selection) in ordered.into_iter().enumerate() {
         let started = Instant::now();
@@ -390,12 +392,15 @@ pub(super) async fn publish(
             name: selection.name.clone(),
             plan: encoded.clone(),
         };
-        let can_defer = generations
+        let view_key = derived::observation_key(&boundary_id);
+        let current = generations
             .iter()
-            .find(|row| row.boundary_id == boundary_id && row.phase == DerivedPhase::Current)
-            .is_some_and(|current| {
-                derived::can_defer_startup_rule_switch(&current.binding.plan, &plan)
-            });
+            .find(|row| row.boundary_id == boundary_id && row.phase == DerivedPhase::Current);
+        let can_defer = current
+            .is_some_and(|row| derived::can_defer_startup_rule_switch(&row.binding.plan, &plan));
+        let generation_key =
+            current.map(|row| derived::observation_key(&row.binding.generation_id));
+        let change_head = current.map(|row| row.binding.input.version.change_head);
         let action_label = match classify_boundary(
             &generations,
             &boundary_id,
@@ -482,12 +487,16 @@ pub(super) async fn publish(
         };
         tracing::info!(
             target: "trove::views",
-            view = %selection.name,
+            operation = "derived_startup",
+            view = derived::view_category(&saved_item.definition.identity.id),
+            view_key, previous_generation_key = generation_key, previous_change_head = change_head,
+            plan_key = derived::observation_key(&encoded.digest),
+            queue_ms = started.duration_since(queued).as_millis(),
             action = action_label,
             elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             order_index = index + 1,
             total_views = total,
-            "published saved view boundary"
+            "resolved startup view boundary"
         );
         if let Some(emitter) = progress {
             emitter.emit(ProgressUpdate {

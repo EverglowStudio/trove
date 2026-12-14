@@ -29,6 +29,8 @@ use weft_storage::{
     items::{ItemError, ItemReadVersion, ItemSpaceKey},
 };
 
+pub(super) mod observation;
+pub use observation::{observation_key, view_category};
 pub(super) mod pacing;
 pub(super) mod recent;
 mod refresh;
@@ -579,7 +581,7 @@ impl PageCursor {
 const MAX_PENDING_FAILURES: usize = 64;
 
 /// Structured failure metadata captured when derived planning or materialization
-/// fails so `mount.rs` logs the exact view, generation, stage, and error string
+/// fails so `mount.rs` logs the view category, generation, stage, and error class
 /// and scopes orphan cleanup strictly to the failed boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DerivedFailureContext {
@@ -588,7 +590,7 @@ pub(crate) struct DerivedFailureContext {
     pub view_name: Option<String>,
     pub plan_digest: Option<String>,
     pub root_key: Option<Vec<u8>>,
-    pub error: String,
+    pub error: &'static str,
 }
 
 pub(super) struct ActiveGenerationGuard<'a> {
@@ -795,7 +797,7 @@ impl Namespace {
                 view_name,
                 plan_digest: plan.map(|p| p.digest.clone()),
                 root_key: plan.map(|p| p.root.key.clone()),
-                error: error.to_string(),
+                error: super::observation::catalog_error_kind(error),
             });
         }
     }
@@ -1179,6 +1181,10 @@ pub fn saved_plan(plan: &ViewPlan, root: &DirectoryKey) -> CatalogResult<Derived
 }
 
 impl DerivedNamespace for Namespace {
+    fn observe_build(&self, observation: weft_mount_catalog::DerivedBuildObservation) {
+        observation::build(observation);
+    }
+
     fn live_directories(&self, encoded: &DerivedPlan) -> bool {
         if let Some(hints) = cached_plan_hints(encoded) {
             return hints.live_directories;
@@ -1304,7 +1310,7 @@ impl DerivedNamespace for Namespace {
                     current.plan.clone(),
                 ));
             }
-            self.refresh_plan(current, target, None).await
+            self.observed_refresh(current, target, None).await
         })
     }
 
@@ -1355,7 +1361,7 @@ impl DerivedNamespace for PinnedViewReader<'_> {
     ) -> DerivedFuture<'a, DerivedRefresh> {
         Box::pin(
             self.namespace
-                .refresh_plan(current, target, Some(self.reads.items())),
+                .observed_refresh(current, target, Some(self.reads.items())),
         )
     }
 
@@ -1457,18 +1463,18 @@ pub async fn publish(
     mount: &weft_file_host::mount::MountHost,
     request: Publication,
 ) -> weft_file_host::Result<GenerationPublication> {
-    mount
-        .publish_derived(
-            request.operation_id,
-            DerivedMount {
-                boundary_id: request.boundary_id,
-                parent: request.parent,
-                name: request.name,
-                plan: saved_plan(&request.plan, &request.directory)?,
-            },
-            request.expected,
-        )
-        .await
+    observation::publish(
+        mount,
+        request.operation_id,
+        DerivedMount {
+            boundary_id: request.boundary_id,
+            parent: request.parent,
+            name: request.name,
+            plan: saved_plan(&request.plan, &request.directory)?,
+        },
+        request.expected,
+    )
+    .await
 }
 
 pub struct Publication {

@@ -5,9 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use trove_host::mount::RemoteVolume;
+#[cfg(target_os = "macos")]
+use weft_core::peer::RouteError;
 use weft_core::peer::{PeerScope, RouteConfig};
 #[cfg(target_os = "macos")]
-use weft_core::peer::{RouteError, RouteSession};
+#[path = "metadata_sync.rs"]
+mod metadata_sync;
 #[cfg(target_os = "macos")]
 use weft_core::service::Owner;
 #[cfg(target_os = "macos")]
@@ -47,9 +50,9 @@ impl MountPeer {
     pub(super) async fn start_metadata(
         &mut self,
         owner: &Arc<Owner>,
-    ) -> std::result::Result<Option<RouteSession>, RouteError> {
+    ) -> std::result::Result<Option<metadata_sync::MetadataSession>, RouteError> {
         match self.metadata.take() {
-            Some((route, peer)) => RouteSession::open_fixed_with_item_sync(owner, route, peer)
+            Some((route, peer)) => metadata_sync::MetadataSession::open(owner, route, peer)
                 .await
                 .map(Some),
             None => Ok(None),

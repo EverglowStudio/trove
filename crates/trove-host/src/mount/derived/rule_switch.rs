@@ -527,7 +527,7 @@ pub(crate) async fn cleanup_orphan_preparing_for_boundary(
                     mount_id = %mount_id,
                     boundary_id = %row.boundary_id,
                     generation = %row.binding.generation_id,
-                    view_name = %row.name,
+                    view_key = observation_key(&row.boundary_id),
                     "released orphaned preparing derived generation"
                 );
             }
@@ -811,7 +811,7 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
         let mut contended = false;
         let mut last_desired: Option<(DerivedGeneration, DerivedMount)> = None;
 
-        for _attempt in 0..MAX_RULE_SWITCH_RETRIES {
+        for attempt in 0..MAX_RULE_SWITCH_RETRIES {
             let Some(current) = catalog
                 .current_derived_generation(mount_id, &initial.boundary_id)
                 .await
@@ -857,11 +857,11 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                     tracing::warn!(
                         target: "trove::views",
                         category = "derived_candidate_failed",
-                        view_name = %current.name,
+                        view_key = observation_key(&current.boundary_id),
                         boundary_id = %current.boundary_id,
                         generation = %current.binding.generation_id,
                         stage = "rule_switch_resolve_saved_view",
-                        error = %error,
+                        error = ?error.code,
                         "failed to resolve saved preset view for rule switch; keeping active generation"
                     );
                     break;
@@ -878,11 +878,11 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                     tracing::warn!(
                         target: "trove::views",
                         category = "derived_candidate_failed",
-                        view_name = %current.name,
+                        view_key = observation_key(&current.boundary_id),
                         boundary_id = %current.boundary_id,
                         generation = %current.binding.generation_id,
                         stage = "rule_switch_plan",
-                        error = %error,
+                        error = crate::mount::observation::catalog_error_kind(&error),
                         "runtime provider view plan compilation failed; keeping active generation"
                     );
                     break;
@@ -892,7 +892,7 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                 tracing::warn!(
                     target: "trove::views",
                     category = "derived_candidate_failed",
-                    view_name = %current.name,
+                    view_key = observation_key(&current.boundary_id),
                     boundary_id = %current.boundary_id,
                     generation = %current.binding.generation_id,
                     stage = "rule_switch_root",
@@ -907,11 +907,11 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                     tracing::warn!(
                         target: "trove::views",
                         category = "derived_candidate_failed",
-                        view_name = %current.name,
+                        view_key = observation_key(&current.boundary_id),
                         boundary_id = %current.boundary_id,
                         generation = %current.binding.generation_id,
                         stage = "rule_switch_encode",
-                        error = %error,
+                        error = crate::mount::observation::catalog_error_kind(&error),
                         "runtime provider view plan encoding failed; keeping active generation"
                     );
                     break;
@@ -930,11 +930,11 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                     tracing::warn!(
                         target: "trove::views",
                         category = "derived_candidate_failed",
-                        view_name = %current.name,
+                        view_key = observation_key(&current.boundary_id),
                         boundary_id = %current.boundary_id,
                         generation = %current.binding.generation_id,
                         stage = "rule_switch_check",
-                        error = %error,
+                        error = crate::mount::observation::catalog_error_kind(&error),
                         "derived_rule_switch_needed failed; keeping active generation"
                     );
                     break;
@@ -973,12 +973,18 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                 };
 
             last_desired = Some((current.clone(), desired.clone()));
+            let started = std::time::Instant::now();
+            tracing::info!(target: "trove::views", operation = "derived_rule_switch", stage = "prepare",
+                view_key = observation_key(&current.boundary_id),
+                generation_key = observation_key(&current.binding.generation_id),
+                plan_key = observation_key(&desired.plan.digest), attempt = attempt + 1,
+                change_head = current.binding.input.version.change_head, reuse = reuse.is_some());
             match mounted
                 .prepare_derived_rule_switch(desired.clone(), reuse, stop.clone())
                 .await
             {
                 Ok(None) => break,
-                Ok(Some(_root_ref)) => {
+                Ok(Some(candidate)) => {
                     if promote_ready_boundary(
                         mounted,
                         &catalog,
@@ -991,9 +997,12 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                         switched_this = true;
                         tracing::info!(
                             target: "trove::views",
-                            view_name = %current.name,
+                            view_key = observation_key(&current.boundary_id),
                             boundary_id = %current.boundary_id,
-                            digest = %desired.plan.digest,
+                            operation = "derived_rule_switch", stage = "current_plan",
+                            candidate_key = observation_key(&candidate.generation_id),
+                            plan_key = observation_key(&desired.plan.digest),
+                            elapsed_ms = started.elapsed().as_millis(),
                             migrated,
                             "hot-switched derived view rules with zero CRDT writes"
                         );
@@ -1016,11 +1025,11 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                     tracing::warn!(
                         target: "trove::views",
                         category = "derived_candidate_failed",
-                        view_name = %current.name,
+                        view_key = observation_key(&current.boundary_id),
                         boundary_id = %current.boundary_id,
                         generation = %current.binding.generation_id,
                         stage = "rule_switch_compile",
-                        error = %error,
+                        error = crate::mount::file_error_kind(&error),
                         "derived rule switch candidate failed; cleaned up preparing generation and kept active generation"
                     );
                     contended = false;
@@ -1048,17 +1057,15 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                 &current.binding.generation_id,
                 &desired.plan.digest,
             );
-            match mounted
-                .publish_derived(op_id, desired.clone(), Some(applied.stamp()))
-                .await
+            match observation::publish(mounted, op_id, desired.clone(), Some(applied.stamp())).await
             {
                 Ok(_) => {
                     switched_this = true;
                     tracing::info!(
                         target: "trove::views",
-                        view_name = %current.name,
+                        view_key = observation_key(&current.boundary_id),
                         boundary_id = %current.boundary_id,
-                        digest = %desired.plan.digest,
+                        plan_key = observation_key(&desired.plan.digest),
                         "hot-switched derived view rules via serialized publish_derived with zero CRDT writes"
                     );
                 }
@@ -1066,11 +1073,11 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                     tracing::warn!(
                         target: "trove::views",
                         category = "derived_candidate_failed",
-                        view_name = %current.name,
+                        view_key = observation_key(&current.boundary_id),
                         boundary_id = %current.boundary_id,
                         generation = %current.binding.generation_id,
                         stage = "rule_switch_fallback_publish",
-                        error = %error,
+                        error = crate::mount::file_error_kind(&error),
                         "serialized derived rule switch failed; keeping active generation"
                     );
                 }
@@ -1160,7 +1167,7 @@ pub(crate) async fn maintain(
                 category = "derived_candidate_failed",
                 mount_id = %mount_id,
                 stage = "rule_switch_maintain",
-                error = %error,
+                error = crate::mount::observation::error_kind(&error),
                 "runtime rule hot-switch reconciliation failed; active generations preserved"
             );
         }

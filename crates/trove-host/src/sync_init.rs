@@ -1690,6 +1690,7 @@ async fn wait_for_convergence(
             }
             seen_connected = true;
 
+            let started = tokio::time::Instant::now();
             let remote = match await_bounded(host, cancel, deadline, "syncing", counters, async {
                 Ok(lease.client().item_state(space.clone()).await)
             })
@@ -1701,6 +1702,8 @@ async fn wait_for_convergence(
                     return Ok(None);
                 }
             };
+            let remote_ms = started.elapsed().as_millis();
+            let remote_change_head = remote.change_head;
             let local = await_bounded(host, cancel, deadline, "syncing", counters, async {
                 owner.item_state(space.clone()).await.map_err(Error::from)
             })
@@ -1714,6 +1717,18 @@ async fn wait_for_convergence(
                 })
                 .map_err(Error::from)?;
 
+            let (phase, sample) = match &decision {
+                ConvergenceDecision::Converged(summary) => ("converged", summary),
+                ConvergenceDecision::NeedsWriterWitness { progress, .. } => {
+                    ("writer_witness", progress)
+                }
+                ConvergenceDecision::InProgress(summary) => ("waiting", summary),
+            };
+            tracing::info!(target: "trove::sync", operation = "initial_convergence", phase,
+                route_generation = attempt_generation, remote_change_head, remote_ms,
+                change_head = sample.local_change_head, pending = sample.local_pending,
+                remote_pending = sample.remote_pending, missing_operations = sample.missing_operations,
+                covers_target = sample.covers_target, elapsed_ms = started.elapsed().as_millis());
             match decision {
                 ConvergenceDecision::Converged(summary) => {
                     if let Some(emitter) = progress {

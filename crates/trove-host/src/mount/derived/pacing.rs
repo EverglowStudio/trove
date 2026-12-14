@@ -799,7 +799,8 @@ impl RefreshPacer {
         priority: ViewRefreshPriority,
         space: &ItemSpaceKey,
     ) {
-        for _ in 0..MAX_BACKPRESSURE_CYCLES {
+        let queued = self.driver.now();
+        for cycle in 0..MAX_BACKPRESSURE_CYCLES {
             let pressure = self.driver.pressure().await;
             let snapshot = self.driver.space_snapshot(space).await;
             let now = self.driver.now();
@@ -851,6 +852,24 @@ impl RefreshPacer {
                     PressureLevel::Normal => {}
                 }
             }
+            let wait_reason = match action {
+                PacingAction::ProceedNow => "proceed",
+                PacingAction::Coalesce { reason, .. } => match reason {
+                    CoalesceReason::CriticalPressure => "critical_pressure",
+                    CoalesceReason::ElevatedPressure => "elevated_pressure",
+                    CoalesceReason::SyncCatchup => "sync_catchup",
+                    CoalesceReason::ForegroundPriority => "foreground_priority",
+                    CoalesceReason::Burst => "burst",
+                },
+            };
+            tracing::info!(target: "trove::views", operation = "derived_queue",
+                plan_key = super::observation_key(plan_digest), cycle = cycle + 1, ?priority,
+                change_head = snapshot.map(|value| value.change_head),
+                pending = snapshot.map(|value| value.pending), active_foreground = active_fg,
+                dirty_foreground = pressure.dirty_foreground_views, wal_bytes = pressure.wal_bytes,
+                retiring = pressure.retiring, generations = pressure.total, realized_entries = pressure.realized_entries,
+                queue_ms = self.driver.now().saturating_sub(queued).as_millis(),
+                reason = wait_reason);
             match action {
                 PacingAction::ProceedNow => return,
                 PacingAction::Coalesce { wait, reason } => {
@@ -863,7 +882,13 @@ impl RefreshPacer {
                         }
                     };
                     let head = snapshot.map(|snap| snap.change_head);
+                    let started = self.driver.now();
                     let outcome = self.driver.wait(wait, reason, space, head, threshold).await;
+                    let ended = self.driver.now();
+                    tracing::info!(target: "trove::views", operation = "derived_wait",
+                        plan_key = super::observation_key(plan_digest), cycle = cycle + 1, reason = wait_reason, ?outcome,
+                        budget_ms = wait.as_millis(), elapsed_ms = ended.saturating_sub(started).as_millis(),
+                        queue_ms = ended.saturating_sub(queued).as_millis());
                     match outcome {
                         WaitOutcome::Cancelled
                         | WaitOutcome::Flushed
@@ -1136,6 +1161,40 @@ mod tests {
                 None
             )
         );
+    }
+
+    #[tokio::test]
+    async fn queue_reports_actual_wait_and_release_without_plan_text() {
+        use tracing::instrument::WithSubscriber;
+        use weft_host_logging::{ACTIVE_FILE, Logging};
+
+        let temp = tempfile::tempdir().unwrap();
+        let log = Logging::open(temp.path(), "info").unwrap();
+        let driver = ScriptedDriver::new();
+        let pacer = RefreshPacer::with_driver(RefreshPolicy::default(), driver.clone());
+        driver.push_step(
+            snap(20, 4),
+            GenerationPressure::default(),
+            Some(WaitOutcome::Elapsed),
+        );
+        driver.push_step(snap(24, 0), GenerationPressure::default(), None);
+        pacer
+            .wait_before_pin("private-plan", ViewRefreshPriority::Foreground, &space())
+            .with_subscriber(log.dispatch())
+            .await;
+        log.close().await.unwrap();
+        let output = std::fs::read_to_string(temp.path().join(ACTIVE_FILE)).unwrap();
+        assert!(!output.contains("private-plan"));
+        let events: Vec<_> = output
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["fields"].clone())
+            .collect();
+        assert_eq!(events[0]["pending"], 4);
+        assert_eq!(events[1]["reason"], "sync_catchup");
+        assert_eq!(events[1]["elapsed_ms"], 750);
+        assert_eq!(events[2]["queue_ms"], 750);
+        assert_eq!(events[2]["change_head"], 24);
+        assert_eq!(events[2]["reason"], "proceed");
     }
 
     #[tokio::test]

@@ -182,13 +182,58 @@ pub(super) async fn retry_ordinary_unmount_until_stopped(
     retry_ordinary_unmount_with_driver(&mut driver, stop).await;
 }
 
+async fn check_ownership(
+    driver: &mut impl UnmountDriver,
+    stage: &'static str,
+    attempt: u64,
+) -> Result<bool> {
+    let started = driver.now();
+    let result = driver.is_owned().await;
+    let outcome = match &result {
+        Ok(true) => "owned",
+        Ok(false) => "absent",
+        Err(_) => "unknown",
+    };
+    let now = driver.now();
+    tracing::info!(target: "trove::mount", operation = "unmount_ownership", stage, attempt,
+        outcome, error = result.as_ref().err().map(super::observation::error_kind),
+        elapsed_ms = now.as_millis(), check_ms = now.saturating_sub(started).as_millis());
+    result
+}
+
+async fn run_ordinary(
+    driver: &mut impl UnmountDriver,
+    stop: Option<CancellationToken>,
+    attempt: u64,
+) -> Result<command::Output> {
+    let stage = if stop.is_some() { "drain" } else { "initial" };
+    let started = driver.now();
+    let result = driver.run_ordinary(stop).await;
+    let now = driver.now();
+    let outcome = match &result {
+        Ok(output) if output.resource_busy() => "busy",
+        Ok(output) => match output.success("unmount") {
+            Ok(()) => "ok",
+            Err(Error::MountCancelled) => "cancelled",
+            Err(_) => "failed",
+        },
+        Err(error) => super::observation::error_kind(error),
+    };
+    tracing::info!(target: "trove::mount", operation = "ordinary_unmount", stage, attempt, outcome,
+        exit_code = result.as_ref().ok().and_then(|output| output.status.code()),
+        elapsed_ms = now.as_millis(), command_ms = now.saturating_sub(started).as_millis());
+    result
+}
+
 async fn unmount_with_driver(driver: &mut impl UnmountDriver) -> UnmountOutcome {
     let timeout = driver.now() + ORDINARY_UNMOUNT_TIMEOUT;
     let mut delay = ORDINARY_UNMOUNT_INITIAL_DELAY;
+    let mut attempt = 0;
     // FSKit can keep the volume busy briefly after the publisher releases its
     // last vnode. Recheck the exact resource and nested mounts on each attempt.
     loop {
-        match driver.is_owned().await {
+        attempt += 1;
+        match check_ownership(driver, "initial", attempt).await {
             Ok(true) => {}
             Ok(false) => {
                 // MountHost.close still awaits the native Detach/exit proof.
@@ -204,7 +249,7 @@ async fn unmount_with_driver(driver: &mut impl UnmountDriver) -> UnmountOutcome 
                 };
             }
         }
-        let output = match driver.run_ordinary(None).await {
+        let output = match run_ordinary(driver, None, attempt).await {
             Ok(output) => output,
             Err(error) => {
                 return UnmountOutcome {
@@ -220,7 +265,7 @@ async fn unmount_with_driver(driver: &mut impl UnmountDriver) -> UnmountOutcome 
             continue;
         }
         let result = output.success("unmount");
-        let owned = driver.is_owned().await;
+        let owned = check_ownership(driver, "verify", attempt).await;
         let still_busy_owned = output.resource_busy() && matches!(owned, Ok(true));
         let gone = match owned {
             Ok(false) => Ok(()),
@@ -238,6 +283,7 @@ async fn retry_ordinary_unmount_with_driver(
     driver: &mut impl UnmountDriver,
     stop: CancellationToken,
 ) {
+    let mut attempt = 0;
     while !stop.is_cancelled() {
         let deadline = driver.now() + DRAIN_UNMOUNT_RETRY_INTERVAL;
         let stopped = tokio::select! {
@@ -248,14 +294,15 @@ async fn retry_ordinary_unmount_with_driver(
         if stopped || stop.is_cancelled() {
             break;
         }
-        match driver.is_owned().await {
+        attempt += 1;
+        match check_ownership(driver, "drain", attempt).await {
             Ok(true) => {}
             Ok(false) | Err(_) => break,
         }
         if stop.is_cancelled() {
             break;
         }
-        match driver.run_ordinary(Some(stop.clone())).await {
+        match run_ordinary(driver, Some(stop.clone()), attempt).await {
             Ok(output) if output.resource_busy() => continue,
             Ok(_) | Err(_) => break,
         }
@@ -396,6 +443,41 @@ mod tests {
 
     fn busy_deadline_attempts() -> usize {
         expected_busy_backoff().len() + 1
+    }
+
+    #[tokio::test]
+    async fn busy_retry_records_ownership_command_and_elapsed_without_output() {
+        use tracing::instrument::WithSubscriber;
+        use weft_host_logging::{ACTIVE_FILE, Logging};
+
+        let temp = tempfile::tempdir().unwrap();
+        let logging = Logging::open(temp.path(), "info").unwrap();
+        let mut busy = command::Output::busy(1);
+        busy.stdout = b"private-output".to_vec();
+        let mut driver = FakeUnmountDriver::new(
+            [Ok(true), Ok(true), Ok(false)],
+            [Ok(busy), Ok(command::Output::ok())],
+        );
+        let outcome = unmount_with_driver(&mut driver)
+            .with_subscriber(logging.dispatch())
+            .await;
+        outcome.result.unwrap();
+        logging.close().await.unwrap();
+        let output = std::fs::read_to_string(temp.path().join(ACTIVE_FILE)).unwrap();
+        assert!(!output.contains("private-output"));
+        let events: Vec<_> = output
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["fields"].clone())
+            .collect();
+        assert_eq!(events[0]["outcome"], "owned");
+        assert_eq!(events[1]["outcome"], "busy");
+        assert_eq!(events[1]["exit_code"], 1);
+        assert_eq!(events[2]["attempt"], 2);
+        assert_eq!(events[2]["outcome"], "owned");
+        assert_eq!(events[3]["elapsed_ms"], 100);
+        assert_eq!(events[3]["outcome"], "ok");
+        assert_eq!(events[4]["stage"], "verify");
+        assert_eq!(events[4]["outcome"], "absent");
     }
 
     #[tokio::test]

@@ -49,19 +49,19 @@ impl Directory<'_> {
                 ));
             }
         };
-        self.host
-            .publish_derived(
-                uuid::Uuid::now_v7().to_string(),
-                DerivedMount {
-                    boundary_id: self.boundary.clone(),
-                    parent,
-                    name: recent::NAME.to_owned(),
-                    plan: recent::plan(&self.config.workspace_id)
-                        .map_err(weft_file_host::Error::from)?,
-                },
-                expected,
-            )
-            .await?;
+        super::derived::observation::publish(
+            self.host,
+            uuid::Uuid::now_v7().to_string(),
+            DerivedMount {
+                boundary_id: self.boundary.clone(),
+                parent,
+                name: recent::NAME.to_owned(),
+                plan: recent::plan(&self.config.workspace_id)
+                    .map_err(weft_file_host::Error::from)?,
+            },
+            expected,
+        )
+        .await?;
         Ok(())
     }
 }
@@ -110,7 +110,7 @@ pub(super) async fn maintain(
             }
             Err(error) => {
                 if !failed {
-                    tracing::warn!(target: "trove::views", category = "recently_deleted_refresh", %error);
+                    tracing::warn!(target: "trove::views", category = "recently_deleted_refresh", error = super::observation::error_kind(&error));
                 }
                 failed = true;
                 Duration::from_secs(2)

@@ -5,6 +5,8 @@
 mod command;
 pub mod derived;
 mod filesystem;
+mod observation;
+use observation::file_error_kind;
 mod recent;
 mod reclamation;
 mod trash;
@@ -42,7 +44,11 @@ pub async fn wait_for_inputs(
         workspace_id: workspace.into(),
     };
     let mut changes = owner.changes();
-    tokio::time::timeout(deadline, async {
+    let started = std::time::Instant::now();
+    let mut ready = 0usize;
+    let inputs = saved_views.len() + 1;
+    tracing::info!(target: "trove::sync", operation = "mount_inputs", outcome = "waiting", inputs);
+    let result = tokio::time::timeout(deadline, async {
         let inputs = std::iter::once((root, DIRECTORY_TYPE))
             .chain(saved_views.iter().map(|id| (*id, SAVED_VIEW_TYPE)));
         for (id, required_type) in inputs {
@@ -59,6 +65,7 @@ pub async fn wait_for_inputs(
                         if item.summary.kind == ItemContentKind::Metadata
                             && item.summary.types.iter().any(|ty| ty == required_type) =>
                     {
+                        ready += 1;
                         break;
                     }
                     Ok(_) => {
@@ -75,8 +82,15 @@ pub async fn wait_for_inputs(
         }
         Ok(())
     })
-    .await
-    .map_err(|_| Error::Invalid("mount metadata did not arrive before the deadline"))?
+    .await;
+    let outcome = match &result {
+        Ok(Ok(())) => "ready",
+        Ok(Err(_)) => "failed",
+        Err(_) => "timeout",
+    };
+    tracing::info!(target: "trove::sync", operation = "mount_inputs", outcome, inputs, ready,
+        elapsed_ms = started.elapsed().as_millis());
+    result.map_err(|_| Error::Invalid("mount metadata did not arrive before the deadline"))?
 }
 
 /// The root Item and mount directory must already exist. No namespace override
@@ -600,8 +614,16 @@ where
         .and_then(|mounted| {
             reclamation::Worker::start(files, management.clone(), mounted, &config)
         });
+    let mount_key = derived::observation_key(&config.mount_id);
+    let session_key = result
+        .as_ref()
+        .ok()
+        .map(|mounted| derived::observation_key(&mounted.info.session.session_id));
+    if let Some(session_key) = session_key {
+        tracing::info!(target: "trove::mount", operation = "attach", outcome = "ready", mount_key, session_key);
+    }
     let _ = ready.send(result.clone());
-    let mut result = match result {
+    let (mut result, trigger) = match result {
         Ok(_) => {
             let mounted = host.as_ref().expect("attached host");
             let connection = listener.as_ref().expect("attached listener");
@@ -636,35 +658,46 @@ where
                     .await;
                 }
                 tokio::select! { biased;
-                    error = &mut service_failure => break Err(error),
-                    _ = stop.cancelled() => break Ok(()),
-                    result = &mut private_directory => break result,
-                    result = &mut rule_switcher => break result,
-                    error = mounted.wait_failure() => break Err(error.into()),
-                    result = connection.done.clone() => break match result {
+                    error = &mut service_failure => break (Err(error), "file_services"),
+                    _ = stop.cancelled() => break (Ok(()), "requested"),
+                    result = &mut private_directory => break (result, "private_directory"),
+                    result = &mut rule_switcher => break (result, "rule_switch"),
+                    error = mounted.wait_failure() => break (Err(error.into()), "mount_host"),
+                    result = connection.done.clone() => break (match result {
                         Err(error) => Err(error),
                         Ok(()) => Err(Error::Invalid("mount listener stopped unexpectedly")),
-                    },
+                    }, "listener"),
                     changed = derived.changed() => {
                         if changed.is_err() {
-                            break Err(Error::Invalid("derived failure stream closed"));
+                            break (Err(Error::Invalid("derived failure stream closed")), "derived_stream");
                         }
                     },
                 }
             }
         }
-        Err(error) => Err(error),
+        Err(error) => (Err(error), "startup"),
     };
+    let mut shutdown = observation::Shutdown::start(mount_key, session_key, trigger, &result);
     attached.send_replace(None);
     attached_namespace.send_replace(None);
     retain_failure(&failure, &result);
     if let Some(reclamation) = reclamation {
-        result = Error::combine(result, reclamation.close().await);
+        result = Error::combine(
+            result,
+            shutdown.drain("reclamation", reclamation.close()).await,
+        );
     }
     if let Some(mounted) = host.as_ref() {
         // Drain publisher syscalls and release its mounted root descriptor
         // before OS unmount. Ordinary sync and native reply RPCs remain served.
-        result = Error::combine(result, mounted.prepare_unmount().await.map_err(Error::from));
+        result = Error::combine(
+            result,
+            shutdown
+                .drain("publisher_drain", async {
+                    mounted.prepare_unmount().await.map_err(Error::from)
+                })
+                .await,
+        );
         retain_failure(&failure, &result);
     }
     let mut still_busy_owned = false;
@@ -672,7 +705,9 @@ where
         let connection = listener.as_ref().expect("attempted mount listener");
         // A failed command can still have installed a volume. The exact private
         // resource in the actual table is the authority for our cleanup scope.
+        let start = shutdown.begin("ordinary_unmount");
         let outcome = (commands.unmount)(&config.path, &connection.resource).await;
+        shutdown.reply("ordinary_unmount", start, &outcome.result);
         still_busy_owned = outcome.still_busy_owned;
         result = Error::combine(result, outcome.result);
         retain_failure(&failure, &result);
@@ -680,6 +715,7 @@ where
     if let Some(mounted) = host {
         // No timeout, socket event or failed command can discharge native reply
         // ownership. A probe-only session may await real Detach/NOTE_EXIT here.
+        let start = shutdown.begin("native_close");
         let close_result = if still_busy_owned {
             let connection = listener.as_ref().expect("attempted mount listener");
             tracing::warn!(
@@ -692,6 +728,9 @@ where
             let close = async {
                 let close_result = mounted.close().await.map_err(Error::from);
                 stop_on_close.cancel();
+                tracing::info!(target: "trove::mount", operation = "shutdown", stage = "native_reply",
+                    mount_key, session_key, stage_ms = start.elapsed().as_millis(),
+                    error = close_result.as_ref().err().map(observation::error_kind));
                 close_result
             };
             let retry = (commands.retry_unmount)(&config.path, &connection.resource, retry_stop);
@@ -700,13 +739,15 @@ where
         } else {
             mounted.close().await.map_err(Error::from)
         };
+        shutdown.reply("native_close", start, &close_result);
         result = Error::combine(result, close_result);
         retain_failure(&failure, &result);
     }
     if let Some(connection) = listener {
-        result = Error::combine(result, connection.close().await);
+        result = Error::combine(result, shutdown.drain("listener", connection.close()).await);
     }
     retain_failure(&failure, &result);
+    shutdown.finish(&result);
     result
 }
 
@@ -754,8 +795,8 @@ async fn report_and_cleanup_derived_failure_inner(
             boundary_id = "unknown",
             generation = "none",
             stage = "refresh",
-            error = %error,
-            detail = %error,
+            error = file_error_kind(error),
+            detail = file_error_kind(error),
             "derived candidate failed; active generation remains readable"
         );
         return 0;
@@ -768,7 +809,7 @@ async fn report_and_cleanup_derived_failure_inner(
 
     let mut total_cleaned = 0usize;
     for context in contexts {
-        let mut view_name = context.view_name.clone();
+        let mut view_name = context.view_name.as_deref().map(derived::view_category);
         let mut generation = context.generation_id.clone();
         let mut boundary_id: Option<String> = None;
         let mut expected_preparing_gen: Option<String> = None;
@@ -794,7 +835,9 @@ async fn report_and_cleanup_derived_failure_inner(
                     Some(first)
                 });
             if let Some(row) = matched {
-                view_name = Some(row.name.clone());
+                view_name = derived::plan_view_id(&row.binding.plan)
+                    .as_deref()
+                    .map(derived::view_category);
                 boundary_id = Some(row.boundary_id.clone());
                 if generation.is_none() {
                     generation = Some(row.binding.generation_id.clone());
@@ -811,12 +854,13 @@ async fn report_and_cleanup_derived_failure_inner(
             target: "trove::views",
             category = "derived_candidate_failed",
             mount_id = %mount_id,
-            view_name = %view_name.as_deref().unwrap_or("unknown"),
+            view_name = view_name.unwrap_or("unknown"),
+            view_key = boundary_id.as_deref().map(derived::observation_key),
             boundary_id = %boundary_id.as_deref().unwrap_or("unknown"),
             generation = %generation.as_deref().unwrap_or("none"),
             stage = context.stage,
-            error = %error,
-            detail = %context.error,
+            error = file_error_kind(error),
+            detail = context.error,
             "derived candidate failed; active generation remains readable"
         );
 
@@ -850,7 +894,7 @@ async fn report_and_cleanup_derived_failure_inner(
                     mount_id = %mount_id,
                     boundary_id = %failed_boundary_id,
                     stage = "orphan_preparing_cleanup",
-                    error = %cleanup_error,
+                    error = observation::error_kind(&cleanup_error),
                     "failed to clean up orphaned preparing derived generation"
                 );
             }
