@@ -10,9 +10,8 @@ use weft_storage::items::{ItemChangeDelta, MAX_CHANGE_SUMMARY_IDS};
 const MEDIA_COUNT: usize = 134;
 const JULY_03: i64 = JULY_02 + DAY_MS;
 const JULY_04: i64 = JULY_03 + DAY_MS;
-const ADDITIONS: &[(u8, &str)] = &[(2, "video"), (2, "other"), (4, "other")];
-const WITH_VISIBILITY_CHANGE: &[(u8, &str)] =
-    &[(2, "video"), (2, "other"), (3, "video"), (4, "other")];
+const ADDITIONS: &[u8] = &[2, 4];
+const WITH_VISIBILITY_CHANGE: &[u8] = &[2, 3, 4];
 
 async fn assert_many_change_pages(
     owner: &Owner,
@@ -60,10 +59,53 @@ async fn assert_many_change_pages(
         .unwrap();
 }
 
+pub(super) fn assert_dirty_days(refresh: &DerivedRefresh, days: &[u8], other_days: &[u8]) {
+    let DerivedRefresh::Partial {
+        dirty_directories,
+        dirty_subtrees,
+        ..
+    } = refresh
+    else {
+        panic!("expected a partial refresh for {days:?}, got {refresh:?}");
+    };
+    let mut actual_days = BTreeSet::new();
+    let mut actual_other = BTreeSet::new();
+    assert_eq!(dirty_directories.len(), 1 + days.len() + other_days.len());
+    assert_eq!(dirty_subtrees.len(), other_days.len());
+    for raw in dirty_directories {
+        let directory: DirectoryKey = decode(raw, MAX_DERIVED_KEY_BYTES).unwrap();
+        let Some((calendar, rest)) = directory.groups.split_first() else {
+            continue;
+        };
+        let GroupValue::Date {
+            key:
+                DateGroupKey::Day {
+                    year: 2026,
+                    month: 7,
+                    day,
+                },
+        } = calendar.value
+        else {
+            panic!("expected a July calendar day");
+        };
+        if rest.is_empty() {
+            assert!(actual_days.insert(day));
+        } else {
+            assert_eq!(rest.len(), 2);
+            assert_eq!(rest[1].value, GroupValue::Branch { id: "other".into() });
+            assert!(dirty_subtrees.contains(raw));
+            assert!(actual_other.insert(day));
+        }
+    }
+    assert_eq!(actual_days, days.iter().copied().collect());
+    assert_eq!(actual_other, other_days.iter().copied().collect());
+}
+
 pub(super) async fn partial_plan(
     snapshot: &DerivedSnapshot<'_>,
     previous: &DerivedBinding,
-    expected: &[(u8, &str)],
+    days: &[u8],
+    other_days: &[u8],
     merge_calendar: bool,
 ) -> DerivedRefresh {
     let refresh = snapshot
@@ -71,60 +113,13 @@ pub(super) async fn partial_plan(
         .plan_refresh(previous, &snapshot.input)
         .await
         .unwrap();
-    let DerivedRefresh::Partial {
-        dirty_directories,
-        dirty_subtrees,
-        root_append,
-        ..
-    } = &refresh
-    else {
-        let decision = match refresh {
-            DerivedRefresh::Unchanged(_) => "Unchanged",
-            DerivedRefresh::Full(_) => "Full",
-            DerivedRefresh::Partial { .. } => unreachable!(),
-        };
-        panic!("expected a partial refresh for {expected:?}, got {decision}");
+    assert_dirty_days(&refresh, days, other_days);
+    let DerivedRefresh::Partial { root_append, .. } = &refresh else {
+        unreachable!()
     };
-    let date_count = expected
-        .iter()
-        .map(|(day, _)| day)
-        .collect::<BTreeSet<_>>()
-        .len();
-    assert_eq!(dirty_directories.len(), 1 + date_count + expected.len());
     assert_eq!(
         root_append.as_ref().map(|append| append.entries.len()),
-        merge_calendar.then_some(date_count)
-    );
-    let partitions: BTreeSet<_> = dirty_subtrees
-        .iter()
-        .map(|key| {
-            let directory: DirectoryKey = decode(key, MAX_DERIVED_KEY_BYTES).unwrap();
-            let [calendar, category] = directory.groups.as_slice() else {
-                panic!("expected a category within a calendar day");
-            };
-            let GroupValue::Date {
-                key:
-                    DateGroupKey::Day {
-                        year: 2026,
-                        month: 7,
-                        day,
-                    },
-            } = calendar.value
-            else {
-                panic!("expected a July calendar day");
-            };
-            let GroupValue::Branch { id } = &category.value else {
-                panic!("expected a media category");
-            };
-            (day, id.clone())
-        })
-        .collect();
-    assert_eq!(
-        partitions,
-        expected
-            .iter()
-            .map(|&(day, category)| (day, category.to_owned()))
-            .collect()
+        merge_calendar.then_some(days.len())
     );
     refresh
 }
@@ -251,13 +246,13 @@ async fn paged_import_days() {
     )
     .await;
     let previous = current(&catalog, mount_id).await;
-    let control = lookup_path(&catalog, mount_id, &old, "2026-07-01/video")
+    let control = lookup_path(&catalog, mount_id, &old, "2026-07-01/other")
         .await
         .unwrap();
-    let existing = lookup_path(&catalog, mount_id, &old, "2026-07-02/video")
+    let existing = lookup_path(&catalog, mount_id, &old, "2026-07-02")
         .await
         .unwrap();
-    let original_path = "2026-07-03/video/fixture. selected.mp4";
+    let original_path = "2026-07-03/fixture. selected.mp4";
     let original = lookup_path(&catalog, mount_id, &old, original_path)
         .await
         .unwrap();
@@ -282,7 +277,7 @@ async fn paged_import_days() {
     }
     let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
     assert_many_change_pages(&owner, &previous.input, &snapshot.input).await;
-    let additions = partial_plan(&snapshot, &previous, ADDITIONS, true).await;
+    let additions = partial_plan(&snapshot, &previous, ADDITIONS, ADDITIONS, true).await;
     namespace.remove_file(&id(), &selected).await.unwrap();
     let (stale, result) = complete(
         &catalog, mount_id, &request, &snapshot, &previous, &additions,
@@ -297,7 +292,14 @@ async fn paged_import_days() {
     assert_eq!(current(&catalog, mount_id).await, previous);
 
     let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
-    let with_delete = partial_plan(&snapshot, &previous, WITH_VISIBILITY_CHANGE, false).await;
+    let with_delete = partial_plan(
+        &snapshot,
+        &previous,
+        WITH_VISIBILITY_CHANGE,
+        ADDITIONS,
+        false,
+    )
+    .await;
     let (_, result) = complete(
         &catalog,
         mount_id,
@@ -316,14 +318,14 @@ async fn paged_import_days() {
             .await,
         Err(CatalogError::NotFound)
     ));
-    let unchanged = lookup_path(&catalog, mount_id, &after_delete, "2026-07-01/video")
+    let unchanged = lookup_path(&catalog, mount_id, &after_delete, "2026-07-01/other")
         .await
         .unwrap();
     assert_eq!(unchanged.file_id, control.file_id);
     assert!(weft_mount_catalog::shared_occurrence_ordinal(unchanged.occurrence_id).is_some());
     assert_eq!(unchanged.native_incarnation, unchanged.occurrence_id.0);
     assert_ne!(unchanged.native_incarnation, control.native_incarnation);
-    let refreshed = lookup_path(&catalog, mount_id, &after_delete, "2026-07-02/video")
+    let refreshed = lookup_path(&catalog, mount_id, &after_delete, "2026-07-02")
         .await
         .unwrap();
     assert_eq!(refreshed.file_id, existing.file_id);
@@ -353,7 +355,14 @@ async fn paged_import_days() {
         .await
         .unwrap();
     let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
-    partial_plan(&snapshot, &previous, WITH_VISIBILITY_CHANGE, true).await;
+    partial_plan(
+        &snapshot,
+        &previous,
+        WITH_VISIBILITY_CHANGE,
+        ADDITIONS,
+        true,
+    )
+    .await;
     let after_restore = complete_partial(
         &catalog,
         mount_id,
@@ -375,17 +384,52 @@ async fn paged_import_days() {
     assert_eq!(restored.canonical_item_id, original.canonical_item_id);
     let actual = all_files(&catalog, mount_id, after_restore.occurrence_id).await;
     assert_eq!(actual.len(), MEDIA_COUNT + 3);
-    assert!(actual.contains_key("2026-07-02/video/fixture. member-000.mp4"));
+    assert!(actual.contains_key("2026-07-02/fixture. member-000.mp4"));
     assert!(actual.contains_key("2026-07-02/other/fixture. member-001.jpg"));
     assert!(actual.contains_key("2026-07-04/other/fixture. member-133.jpg"));
 
+    drop(snapshot);
+
+    // Adding a direct video on a mixed day re-lists that day and shares
+    // the existing non-video subtree, including its original file identity.
+    let photo = "2026-07-02/other/fixture. member-001.jpg";
+    let before = lookup_path(&catalog, mount_id, &after_restore, photo)
+        .await
+        .unwrap();
+    publish(&library, &owner, &input, "extra.mp4", b"extra", JULY_02).await;
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    let updated = complete_partial(
+        &catalog,
+        mount_id,
+        &request,
+        &snapshot,
+        after_restore,
+        &[DateGroupKey::Day {
+            year: 2026,
+            month: 7,
+            day: 2,
+        }],
+        true,
+    )
+    .await;
+    let after = lookup_path(&catalog, mount_id, &updated, photo)
+        .await
+        .unwrap();
+    assert_eq!(after.file_id, before.file_id);
+    assert!(weft_mount_catalog::shared_occurrence_ordinal(after.occurrence_id).is_some());
+    let mixed = all_files(&catalog, mount_id, updated.occurrence_id).await;
+    assert_eq!(mixed.len(), actual.len() + 1);
+    assert_body(&owner, &mixed, "extra.mp4", b"extra").await;
+    for (path, file) in actual {
+        assert_eq!(mixed.get(&path), Some(&file));
+    }
+
     let (_, result) = complete_full(&catalog, mount_id, &request, &snapshot).await;
     let rebuilt =
-        generation::install_generation(&catalog, result.unwrap(), Some(after_restore.stamp()))
-            .await;
+        generation::install_generation(&catalog, result.unwrap(), Some(updated.stamp())).await;
     assert_eq!(
         all_files(&catalog, mount_id, rebuilt.occurrence_id).await,
-        actual
+        mixed
     );
     drop(snapshot);
     mount.close().await.unwrap();

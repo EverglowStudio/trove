@@ -215,7 +215,7 @@ async fn all_files(
 }
 
 async fn assert_body(owner: &Owner, files: &BTreeMap<String, ItemFile>, name: &str, bytes: &[u8]) {
-    let path = format!("2026-07-02/video/{}", mounted_name(name));
+    let path = format!("2026-07-02/{}", mounted_name(name));
     let file = files
         .get(&path)
         .unwrap_or_else(|| panic!("missing {path} in {files:?}"));
@@ -240,7 +240,7 @@ async fn assert_mounted_body(
     };
     let leaf_name = mounted_name(name);
     let mut chain = vec![root.clone()];
-    for component in ["date-type", "2026-07-02", "video", leaf_name.as_str()] {
+    for component in ["date-type", "2026-07-02", leaf_name.as_str()] {
         let item = mount
             .lookup(wire::LookupRequest {
                 target: target(chain.last().unwrap()),
@@ -317,19 +317,19 @@ async fn complete_partial(
     else {
         panic!("the member change should refresh {expected_days:?}, calendar merge {append_days}");
     };
-    assert_eq!(dirty_directories.len(), 1 + 2 * expected_days.len());
-    assert_eq!(dirty_subtrees.len(), expected_days.len());
+    assert_eq!(dirty_directories.len(), 1 + expected_days.len());
+    assert!(dirty_directories.contains(&request.plan.root.key));
+    assert!(dirty_subtrees.is_empty(), "video changes must reuse other");
     assert_eq!(
         root_append.as_ref().map(|append| append.entries.len()),
         append_days.then_some(expected_days.len())
     );
-    for raw in &dirty_subtrees {
+    for raw in &dirty_directories {
+        if raw == &request.plan.root.key {
+            continue;
+        }
         let dirty_day: DirectoryKey = decode(raw, MAX_DERIVED_KEY_BYTES).unwrap();
-        assert_eq!(dirty_day.groups.len(), 2);
-        assert_eq!(
-            dirty_day.groups[1].value,
-            GroupValue::Branch { id: "video".into() }
-        );
+        assert_eq!(dirty_day.groups.len(), 1);
         let GroupValue::Date { key } = dirty_day.groups[0].value else {
             panic!("a date partition requires a calendar key")
         };
@@ -526,12 +526,12 @@ async fn pinned_import_days() {
     let latest = generation::install_generation(&catalog, next.unwrap(), Some(full.stamp())).await;
     let files = all_files(&catalog, mount_id, latest.occurrence_id).await;
     assert_eq!(files.len(), 3);
-    assert!(!files.contains_key("2026-07-02/video/fixture. a.mp4"));
+    assert!(!files.contains_key("2026-07-02/fixture. a.mp4"));
     assert_body(&owner, &files, "b.mp4", b"publication B").await;
     assert_body(&owner, &files, "c.mp4", b"publication C").await;
     drop(snapshot);
 
-    let b_version = &files["2026-07-02/video/fixture. b.mp4"];
+    let b_version = &files["2026-07-02/fixture. b.mp4"];
     library
         .catalog()
         .project_metadata(
@@ -562,8 +562,8 @@ async fn pinned_import_days() {
         generation::install_generation(&catalog, moved.unwrap(), Some(latest.stamp())).await;
     let after_move = all_files(&catalog, mount_id, moved.occurrence_id).await;
     assert_eq!(after_move.len(), 3);
-    assert!(!after_move.contains_key("2026-07-02/video/fixture. b.mp4"));
-    assert_eq!(&after_move["2026-07-04/video/fixture. b.mp4"], b_version);
+    assert!(!after_move.contains_key("2026-07-02/fixture. b.mp4"));
+    assert_eq!(&after_move["2026-07-04/fixture. b.mp4"], b_version);
     assert_body(&owner, &after_move, "c.mp4", b"publication C").await;
     drop(snapshot);
     #[cfg(target_os = "macos")]
@@ -659,12 +659,26 @@ async fn retained_day() {
         .lookup(mount_id, old.occurrence_id, "2026-07-03")
         .await
         .unwrap();
-    let video = catalog
-        .lookup(mount_id, day.occurrence_id, "video")
+    let first = catalog
+        .page(mount_id, day.occurrence_id, "", 1)
         .await
         .unwrap();
+    assert_eq!(first.entries[0].name, "other");
+    assert!(first.has_more);
+    assert!(
+        catalog
+            .page(mount_id, first.entries[0].occurrence_id, "", 1)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert!(matches!(
+        catalog.lookup(mount_id, day.occurrence_id, "video").await,
+        Err(CatalogError::NotFound)
+    ));
     let original = catalog
-        .lookup(mount_id, video.occurrence_id, "fixture. selected.mp4")
+        .lookup(mount_id, day.occurrence_id, "fixture. selected.mp4")
         .await
         .unwrap();
     let selected = catalog
@@ -714,8 +728,8 @@ async fn retained_day() {
     let remaining = all_files(&catalog, mount_id, after_delete.occurrence_id).await;
     assert_eq!(remaining.len(), 1);
     assert_eq!(
-        remaining["2026-07-01/video/fixture. control.mp4"],
-        files["2026-07-01/video/fixture. control.mp4"]
+        remaining["2026-07-01/fixture. control.mp4"],
+        files["2026-07-01/fixture. control.mp4"]
     );
     drop(snapshot);
 
@@ -764,12 +778,8 @@ async fn retained_day() {
         .lookup(mount_id, restored.occurrence_id, "2026-07-03")
         .await
         .unwrap();
-    let video = catalog
-        .lookup(mount_id, day.occurrence_id, "video")
-        .await
-        .unwrap();
     let restored_file = catalog
-        .lookup(mount_id, video.occurrence_id, &original.name)
+        .lookup(mount_id, day.occurrence_id, &original.name)
         .await
         .unwrap();
     assert_eq!(restored_file.file_id, original.file_id);
@@ -844,7 +854,7 @@ async fn retained_day() {
     let additional = all_files(&catalog, mount_id, with_member.occurrence_id).await;
     assert_eq!(additional.len(), 3);
     assert_eq!(
-        &additional["2026-07-04/video/fixture. Edited Work.mp4"],
+        &additional["2026-07-04/fixture. Edited Work.mp4"],
         restored_file.file.as_ref().unwrap()
     );
     let (_, full) = complete_full(&catalog, mount_id, &request, &snapshot).await;

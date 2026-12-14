@@ -176,40 +176,45 @@ async fn saved_members_fixture() {
     assert!(day_entries[0].mtime_ns > day_entries[1].mtime_ns);
     assert!(day_entries[1].mtime_ns > day_entries[2].mtime_ns);
     let mut members = BTreeSet::new();
-    for (day, kind, name) in [
+    for (day, name) in [
         (
             &day_entries[0],
-            "other",
             "st.素材组 [20-02-01] Old source message.pdf",
         ),
         (
             &day_entries[1],
-            "video",
             "st.素材组 [20-02-01] Old source message.mp4",
         ),
         (
             &day_entries[2],
-            "video",
             "st.素材组 [20-02-01] Old source message.mp4",
         ),
     ] {
-        let types = saved
+        let entries = saved
             .page(view.clone(), list(directory(day)))
             .await
-            .unwrap();
-        let folder = directory(
-            types
-                .entries
-                .iter()
-                .find(|entry| entry.name == kind)
-                .unwrap(),
-        );
+            .unwrap()
+            .entries;
+        assert_eq!(entries[0].name, "other");
+        let other = directory(&entries[0]);
+        let non_videos = saved
+            .page(view.clone(), list(other.clone()))
+            .await
+            .unwrap()
+            .entries;
+        let (folder, listed) = if name.ends_with(".pdf") {
+            assert_eq!(entries.len(), 1);
+            (other, non_videos)
+        } else {
+            assert!(non_videos.is_empty());
+            (directory(day), entries.into_iter().skip(1).collect())
+        };
         let found = saved
             .lookup(
                 view.clone(),
                 ViewLookupRequest {
                     view: plan.definition.identity.clone(),
-                    directory: folder.clone(),
+                    directory: folder,
                     generation: plan.generation.clone(),
                     name: name.into(),
                 },
@@ -218,8 +223,7 @@ async fn saved_members_fixture() {
             .unwrap()
             .entry
             .unwrap();
-        let page = saved.page(view.clone(), list(folder)).await.unwrap();
-        assert_eq!(page.entries, vec![found.clone()]);
+        assert_eq!(listed, vec![found.clone()]);
         let EntryIdentity::Representation {
             work,
             artifact,
@@ -274,18 +278,16 @@ async fn published_members_fixture() {
         .unwrap();
     let external = |value: &str| json!({"namespace":provider,"value":value});
     let mut artifacts = BTreeSet::new();
-    for (day, time, folder, name, media_kind) in [
+    for (day, time, name, media_kind) in [
         (
             "2026-06-01",
             "2026-06-01T15:59:59Z",
-            "video",
             "clip.mp4",
             MediaKind::Video,
         ),
         (
             "2026-06-02",
             "2026-06-01T16:00:01Z",
-            "other",
             "note.pdf",
             MediaKind::Document,
         ),
@@ -358,21 +360,23 @@ async fn published_members_fixture() {
             )
         };
         let date = lookup(plan.root.clone(), day).await.unwrap().entry.unwrap();
-        let kind = lookup(directory(&date), folder)
-            .await
-            .unwrap()
-            .entry
-            .unwrap();
-        let expected_leaf = if media_kind == MediaKind::Video {
-            "st.素材组 [20-02-01 08.00] Source work.mp4"
+        let (parent, expected_leaf) = if media_kind == MediaKind::Video {
+            (
+                directory(&date),
+                "st.素材组 [20-02-01 08.00] Source work.mp4",
+            )
         } else {
-            "st.素材组 [20-02-01 08.00] Source work.pdf"
+            let other = lookup(directory(&date), "other")
+                .await
+                .unwrap()
+                .entry
+                .unwrap();
+            (
+                directory(&other),
+                "st.素材组 [20-02-01 08.00] Source work.pdf",
+            )
         };
-        let entry = lookup(directory(&kind), expected_leaf)
-            .await
-            .unwrap()
-            .entry
-            .unwrap();
+        let entry = lookup(parent, expected_leaf).await.unwrap().entry.unwrap();
         let EntryIdentity::Representation { artifact, file, .. } = entry.identity else {
             panic!("expected representation");
         };
@@ -522,21 +526,7 @@ async fn date_type_video_names_fixture() {
     let days = page(&views, &plan, plan.root.clone(), String::new(), 128).await;
     assert_eq!(days.entries.len(), 1);
     assert_eq!(days.entries[0].name, "2026-06-01");
-    let types = page(
-        &views,
-        &plan,
-        directory(&days.entries[0]),
-        String::new(),
-        128,
-    )
-    .await;
-    let video = directory(
-        types
-            .entries
-            .iter()
-            .find(|entry| entry.name == "video")
-            .unwrap(),
-    );
+    let day = directory(&days.entries[0]);
     let mut duplicate_bindings = ["first", "second", "third"].map(|key| edges[key].clone());
     duplicate_bindings.sort();
     let mut expected = ["st. clip.mp4", "st. clip (2).mp4", "st. clip (3).mp4"]
@@ -544,10 +534,10 @@ async fn date_type_video_names_fixture() {
         .zip(duplicate_bindings)
         .collect::<BTreeMap<_, _>>();
     expected.insert("st. untitled.mp4", edges["unknown"].clone());
-    // Resolve every filename before the video directory has been listed.
+    // Resolve every filename before the day has been listed.
     let mut cold = BTreeMap::new();
     for (name, binding) in expected {
-        let entry = readable::lookup(&views, &plan, video.clone(), name).await;
+        let entry = readable::lookup(&views, &plan, day.clone(), name).await;
         assert_eq!(entry.name, name);
         assert_eq!(
             entry.identity,
@@ -562,19 +552,23 @@ async fn date_type_video_names_fixture() {
         assert!(matches!(entry.target, ViewTarget::File { .. }));
         cold.insert(name.to_owned(), entry);
     }
+    let other = readable::lookup(&views, &plan, day.clone(), "other").await;
+    assert!(matches!(other.target, ViewTarget::Directory { .. }));
+    cold.insert("other".to_owned(), other);
     for limit in [1, 2] {
-        let first = page(&views, &plan, video.clone(), String::new(), limit).await;
+        let first = page(&views, &plan, day.clone(), String::new(), limit).await;
         assert_eq!(first.entries.len(), limit as usize);
+        assert_eq!(first.entries[0].name, "other");
         assert!(first.has_more);
         assert_eq!(
-            readable::entries(&views, &plan, video.clone(), limit).await,
+            readable::entries(&views, &plan, day.clone(), limit).await,
             cold
         );
     }
     assert!(
         boxed_fixture(|| views.lookup(ViewLookupRequest {
             view: plan.definition.identity.clone(),
-            directory: video,
+            directory: day,
             generation: plan.generation.clone(),
             name: "clip.mp4 (2)".into(),
         }))

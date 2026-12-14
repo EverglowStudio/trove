@@ -46,12 +46,14 @@ struct DirectoryRead<'a> {
 
 pub struct ImportDayPartitions {
     pub direction: crate::library::ItemSortDirection,
+    /// Re-list these days, including their direct video bindings.
     pub days: Vec<ViewEntry>,
+    /// Rebuild only the affected non-video directories and descendants.
     pub subtrees: Vec<DirectoryKey>,
 }
 
 /// Generalized partitioned incremental refresh target for both `date-type`
-/// (day + media_kind partitions) and `native` (provider partitions).
+/// (days and their non-video subtrees) and `native` (provider partitions).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PartitionedViewRefresh {
     pub direction: crate::library::ItemSortDirection,
@@ -67,6 +69,40 @@ impl From<ImportDayPartitions> for PartitionedViewRefresh {
             subtrees: value.subtrees,
         }
     }
+}
+
+// The day split is transparent. Include its virtual binding in the real
+// `other` directory key, exactly as page and lookup do.
+fn date_other_key(day: &DirectoryKey, split: &Node) -> Option<DirectoryKey> {
+    let Operation::Branch {
+        branches,
+        directories: false,
+    } = &split.operation
+    else {
+        return None;
+    };
+    let arm = branches.first()?;
+    let Operation::Branch {
+        branches,
+        directories: true,
+    } = &arm.next.operation
+    else {
+        return None;
+    };
+    let [folder] = branches.as_slice() else {
+        return None;
+    };
+    let child = |parent: &DirectoryKey, node: &Node, branch: &Branch| {
+        plan::child_key(
+            parent,
+            node,
+            GroupValue::Branch {
+                id: branch.id.clone(),
+            },
+            &branch.next,
+        )
+    };
+    Some(child(&child(day, split, arm), &arm.next, folder))
 }
 
 impl ViewPlan {
@@ -86,9 +122,6 @@ impl ViewPlan {
         else {
             return None;
         };
-        let Operation::Branch { branches, .. } = &next.operation else {
-            return None;
-        };
         let tz = date_layout::resolve_group_tz(&self.definition.dates.group_tz)?;
         let mut days = BTreeMap::new();
         let mut subtrees = BTreeMap::new();
@@ -97,38 +130,14 @@ impl ViewPlan {
             let label = read::calendar_name(key);
             let mtime_ns = date_layout::calendar_mtime_ns(key);
             let day = plan::child_key(&self.root, calendar, GroupValue::Date { key }, next);
-            let provider = properties
-                .get(SOURCE_PROVIDER)
-                .and_then(serde_json::Value::as_str);
-            let grouped_video = self.definition.providers.iter().any(|spec| {
-                spec.group_as_work_in_date_type
-                    && !spec.date_keep_videos_flat
-                    && provider.is_none_or(|provider| spec.id == provider)
-            });
-            let kind = match properties
+            if properties
                 .get(MEDIA_KIND)
                 .and_then(serde_json::Value::as_str)
+                != Some("video")
+                && let std::collections::btree_map::Entry::Vacant(entry) =
+                    subtrees.entry(label.clone())
             {
-                Some("video") if !grouped_video => Some("video"),
-                None | Some("video") => None,
-                Some(_) => Some("other"),
-            };
-            for branch in branches
-                .iter()
-                .filter(|branch| kind.is_none_or(|kind| branch.id == kind))
-            {
-                subtrees
-                    .entry((label.clone(), branch.id.clone()))
-                    .or_insert_with(|| {
-                        plan::child_key(
-                            &day,
-                            next,
-                            GroupValue::Branch {
-                                id: branch.id.clone(),
-                            },
-                            &branch.next,
-                        )
-                    });
+                entry.insert(date_other_key(&day, next)?);
             }
             days.entry(label.clone())
                 .or_insert_with(|| directory_entry_with_mtime(day, label, mtime_ns));
@@ -327,8 +336,8 @@ impl<'a, R: ViewRead> Views<'a, R> {
         plan.check_read_state(&self.reader.state().await?)
     }
 
-    /// Find the fixed type directories reached by newly added Artifact
-    /// anchors, using the same first-match branches and calendar as browsing.
+    /// Find the days to re-list and the non-video subtrees to rebuild using
+    /// the same branch predicates and calendar as browsing.
     pub async fn import_day_partitions(
         &self,
         view: &ViewRef,
@@ -347,24 +356,16 @@ impl<'a, R: ViewRead> Views<'a, R> {
         else {
             return Err(plan::invalid("view does not group by day"));
         };
+        if !plan.has_partitioned_import_days(&plan.root) {
+            return Err(plan::invalid("expected the import-day preset"));
+        }
         let Operation::Branch {
             branches,
-            directories: true,
+            directories: false,
         } = &next.operation
         else {
-            return Err(plan::invalid("date root requires fixed type directories"));
+            return Err(plan::invalid("expected an inline day split"));
         };
-        if branches
-            .last()
-            .is_none_or(|branch| branch.predicate != ItemPredicate::default())
-            || branches
-                .iter()
-                .any(|branch| !branch.date_sources.is_empty())
-        {
-            return Err(plan::invalid(
-                "date type partitions must cover the whole day",
-            ));
-        }
         selection.narrow_units(ItemPredicate::Ids { ids: artifacts });
         let mut days = BTreeMap::new();
         let mut subtrees = Vec::new();
@@ -387,10 +388,18 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         return Err(plan::invalid("calendar returned a non-date key"));
                     };
                     let day = plan::child_key(&plan.root, node, GroupValue::Date { key }, next);
-                    let branch_key = GroupValue::Branch {
-                        id: branch.id.clone(),
-                    };
-                    subtrees.push(plan::child_key(&day, next, branch_key, &branch.next));
+                    if matches!(
+                        branch.next.operation,
+                        Operation::Branch {
+                            directories: true,
+                            ..
+                        }
+                    ) {
+                        subtrees.push(
+                            date_other_key(&day, next)
+                                .ok_or_else(|| plan::invalid("expected a non-video directory"))?,
+                        );
+                    }
                     let mtime_ns = date_layout::calendar_mtime_ns(key);
                     days.entry(row.title.clone())
                         .or_insert_with(|| directory_entry_with_mtime(day, row.title, mtime_ns));

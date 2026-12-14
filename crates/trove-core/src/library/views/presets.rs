@@ -22,6 +22,8 @@ pub const RATED_QUERY: &str = "trove:rated:works";
 pub const SIMILAR_MEDIA_VIEW: &str = "trove:similar_media";
 pub const SIMILAR_MEDIA_QUERY: &str = "trove:similar_media:clusters";
 pub const VIEW_VERSION: u32 = 1;
+// This versions the saved preset inputs. The compiled digest includes the
+// layout tree, so layout-only changes recompile existing saved presets.
 pub const DATE_TYPE_VIEW_VERSION: u32 = 9;
 pub const SIMILAR_MEDIA_VIEW_VERSION: u32 = 3;
 pub const ARTIFACT_RELATION: &str = WORK_ARTIFACT_RELATION;
@@ -1321,12 +1323,12 @@ fn date_type_flat_files(id: &str, name: NameTemplate) -> Node {
     )
 }
 
-fn date_creator_branches(providers: &[ProviderViewSpec], type_group: &str) -> Vec<Branch> {
+fn date_creator_branches(providers: &[ProviderViewSpec]) -> Vec<Branch> {
     providers
         .iter()
         .filter_map(|spec| {
             let threshold = spec.date_creator_split_at?;
-            let id = format!("date_type:{type_group}:{}:creator", spec.id);
+            let id = format!("date_type:other:{}:creator", spec.id);
             let role = spec.effective_creator_role();
             let creator_step = step(
                 AUTHORED_RELATION,
@@ -1402,57 +1404,15 @@ fn date_creator_branches(providers: &[ProviderViewSpec], type_group: &str) -> Ve
         .collect()
 }
 
-fn flat_files(type_group: &str, id: &str, predicate: ItemPredicate) -> Branch {
-    Branch {
-        id: id.into(),
-        label: id.into(),
-        predicate,
-        date_sources: Vec::new(),
-        independent: false,
-        omit_if_empty: false,
-        next: date_type_flat_files(
-            &format!("date_type:{type_group}:{id}"),
-            date_layout::flat_template(),
-        ),
-    }
-}
-
 pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
     let mut canonical = providers.to_vec();
     canonical.sort_by(|a, b| a.id.cmp(&b.id));
-    let grouped_videos = canonical
-        .iter()
-        .filter(|spec| spec.group_as_work_in_date_type && !spec.date_keep_videos_flat)
-        .map(|spec| property(SOURCE_PROVIDER, &spec.id))
-        .collect::<Vec<_>>();
-    let video = if grouped_videos.is_empty() {
-        property(MEDIA_KIND, "video")
-    } else {
-        plan::predicate_and(
-            property(MEDIA_KIND, "video"),
-            ItemPredicate::Not {
-                predicate: Box::new(plan::predicate_or(grouped_videos)),
-            },
-        )
-    };
     let work_predicates = canonical
         .iter()
         .filter(|spec| spec.group_as_work_in_date_type)
-        .map(|spec| {
-            let mut predicate = property(SOURCE_PROVIDER, &spec.id);
-            if spec.date_keep_videos_flat {
-                predicate = plan::predicate_and(
-                    predicate,
-                    ItemPredicate::Not {
-                        predicate: Box::new(property(MEDIA_KIND, "video")),
-                    },
-                );
-            }
-            predicate
-        })
+        .map(|spec| property(SOURCE_PROVIDER, &spec.id))
         .collect::<Vec<_>>();
-
-    let mut other_branches = date_creator_branches(&canonical, "other");
+    let mut other_branches = date_creator_branches(&canonical);
     if !work_predicates.is_empty() {
         other_branches.push(Branch {
             id: "work".into(),
@@ -1477,15 +1437,38 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
             ),
         });
     }
-    other_branches.push(flat_files("other", "files", ItemPredicate::default()));
+    other_branches.push(Branch {
+        id: "files".into(),
+        label: "files".into(),
+        predicate: ItemPredicate::default(),
+        date_sources: Vec::new(),
+        independent: false,
+        omit_if_empty: false,
+        next: date_type_flat_files("date_type:other:files", date_layout::flat_template()),
+    });
 
-    let mut video_branches = date_creator_branches(&canonical, "video");
-    video_branches.push(flat_files("video", "files", ItemPredicate::default()));
-    let video_files = node(
-        "date_type:video:policy",
+    // The transparent split lists the fixed directory before the day's video
+    // bindings. Only non-video members participate in provider grouping.
+    let video = property(MEDIA_KIND, "video");
+    let other = node(
+        "date_type:other:dir",
         Operation::Branch {
-            branches: video_branches,
-            directories: false,
+            directories: true,
+            branches: vec![Branch {
+                id: "other".into(),
+                label: "other".into(),
+                predicate: ItemPredicate::default(),
+                date_sources: Vec::new(),
+                independent: false,
+                omit_if_empty: false,
+                next: node(
+                    "date_type:other:policy",
+                    Operation::Branch {
+                        directories: false,
+                        branches: other_branches,
+                    },
+                ),
+            }],
         },
     );
 
@@ -1504,30 +1487,29 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
                 next: Box::new(node(
                     "date_type:types",
                     Operation::Branch {
-                        directories: true,
+                        directories: false,
                         branches: vec![
                             Branch {
-                                id: "video".into(),
+                                id: "non-video".into(),
+                                label: "other".into(),
+                                predicate: ItemPredicate::Not {
+                                    predicate: Box::new(video.clone()),
+                                },
                                 date_sources: Vec::new(),
                                 independent: false,
                                 omit_if_empty: false,
-                                label: "video".into(),
-                                predicate: video,
-                                next: video_files,
+                                next: other,
                             },
                             Branch {
-                                id: "other".into(),
+                                id: "video".into(),
+                                label: "video".into(),
+                                predicate: video,
                                 date_sources: Vec::new(),
-                                independent: false,
+                                independent: true,
                                 omit_if_empty: false,
-                                label: "other".into(),
-                                predicate: ItemPredicate::default(),
-                                next: node(
-                                    "date_type:other:policy",
-                                    Operation::Branch {
-                                        directories: false,
-                                        branches: other_branches,
-                                    },
+                                next: date_type_flat_files(
+                                    "date_type:video:files",
+                                    date_layout::flat_template(),
                                 ),
                             },
                         ],

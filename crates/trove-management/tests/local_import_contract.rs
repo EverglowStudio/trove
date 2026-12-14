@@ -675,7 +675,7 @@ async fn local_date_view_excludes_observed_companions_and_preserves_attachment_b
         let ready = h.files.ready_path(&file.hash).await.unwrap();
         assert_eq!(fs::read(ready).unwrap(), bytes);
         if role == "primary" {
-            let kind = if name == "film.mp4" { "video" } else { "other" };
+            let kind = if name == "film.mp4" { "" } else { "other" };
             expected.insert(
                 (kind.into(), format!("lc.films {name}")),
                 mapping.item_id.clone(),
@@ -777,13 +777,19 @@ async fn local_date_view_excludes_observed_companions_and_preserves_attachment_b
         let ViewTarget::Directory { key } = day.target else {
             panic!("day directory required")
         };
-        for category in page(key).await.unwrap().entries {
-            let ViewTarget::Directory { key } = category.target else {
-                panic!("category directory required")
-            };
-            let leaves = page(key.clone()).await.unwrap();
-            assert!(!leaves.has_more);
-            for leaf in leaves.entries {
+        let mut day_entries = page(key.clone()).await.unwrap().entries.into_iter();
+        let other = day_entries.next().unwrap();
+        assert_eq!(other.name, "other");
+        let ViewTarget::Directory { key: other_key } = other.target else {
+            panic!("non-video directory required")
+        };
+        let other_entries = page(other_key.clone()).await.unwrap();
+        assert!(!other_entries.has_more);
+        for (category, key, leaves) in [
+            ("", key, day_entries),
+            ("other", other_key, other_entries.entries.into_iter()),
+        ] {
+            for leaf in leaves {
                 let ViewTarget::File { item } = &leaf.target else {
                     panic!("leaf file required")
                 };
@@ -802,7 +808,7 @@ async fn local_date_view_excludes_observed_companions_and_preserves_attachment_b
                 assert_eq!(lookup.entry.as_ref(), Some(&leaf));
                 assert!(
                     actual
-                        .insert((category.name.clone(), leaf.name), item.id.clone())
+                        .insert((category.to_owned(), leaf.name), item.id.clone())
                         .is_none()
                 );
             }

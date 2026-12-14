@@ -19,10 +19,13 @@ async fn dynamic_date_names_fixture() {
     owner.attach_files(FileStore::open(&cas).unwrap()).unwrap();
     let library = Library::local(owner.clone(), "date-name-allocation");
     library.catalog().initialize().await.unwrap();
-    let spec = test_providers()
+    let mut spec = test_providers()
         .into_iter()
         .find(|spec| spec.id == "stream")
         .unwrap();
+    // Even a provider that splits creators and groups Works cannot nest videos.
+    spec.date_creator_split_at = Some(1);
+    spec.group_as_work_in_date_type = true;
     let saved = library.saved_views();
     saved.initialize().await.unwrap();
     let definition = presets::date_type_with_providers(std::slice::from_ref(&spec));
@@ -302,12 +305,7 @@ async fn listing_on_day(
         .entry
         .unwrap();
     assert!(day.mtime_ns.is_some());
-    let kind = lookup(directory(&day), "video".into())
-        .await
-        .unwrap()
-        .entry
-        .unwrap();
-    let parent = directory(&kind);
+    let parent = directory(&day);
     let state = library.state().await.unwrap();
     let compiler = ViewCompiler::new(owner.clone(), state.key.clone(), (&state).into());
     let materialized = compiler
@@ -348,6 +346,14 @@ async fn listing_on_day(
         after = page.through;
     }
     assert_eq!(entries, materialized);
+    let other = entries.remove(0);
+    assert_eq!(other.name, "other");
+    assert!(matches!(other.target, ViewTarget::Directory { .. }));
+    assert!(
+        entries
+            .iter()
+            .all(|entry| matches!(entry.target, ViewTarget::File { .. }))
+    );
     entries
 }
 

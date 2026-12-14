@@ -288,6 +288,25 @@ fn compiled_plan_digest_includes_renderer_version_and_is_invariant_to_provider_o
     let plan_b = ViewPlan::from_compiled(def_b, matching, &state).unwrap();
     assert_eq!(plan_a.generation.plan, plan_b.generation.plan);
     assert_eq!(RENDERER_VERSION, 4);
+
+    // Changing just the layout must invalidate a mounted generation without
+    // changing the saved preset or the root selected by the mount.
+    let mut nested = plan_a.definition.clone();
+    let Operation::Group { next, .. } = &mut nested.tree.operation else {
+        panic!()
+    };
+    let Operation::Branch { directories, .. } = &mut next.operation else {
+        panic!()
+    };
+    *directories = true;
+    let nested = ViewPlan::from_compiled(nested, plan_a.matching.clone(), &state).unwrap();
+    assert_eq!(nested.root, plan_a.root);
+    assert_eq!(nested.definition.identity, plan_a.definition.identity);
+    assert_ne!(nested.generation.plan, plan_a.generation.plan);
+    assert_ne!(
+        nested.derived_plan_digest(1, &nested.root).unwrap(),
+        plan_a.derived_plan_digest(1, &plan_a.root).unwrap()
+    );
 }
 
 #[tokio::test]
@@ -583,7 +602,7 @@ async fn placeholder_bin_views_fixture() {
         .unwrap()
         .entry
         .unwrap();
-    let video_dir = saved
+    let obsolete = saved
         .lookup(
             date_view.clone(),
             ViewLookupRequest {
@@ -595,20 +614,21 @@ async fn placeholder_bin_views_fixture() {
         )
         .await
         .unwrap()
-        .entry
-        .unwrap();
-    let video_entries = date_views
+        .entry;
+    assert!(obsolete.is_none());
+    let day_entries = date_views
         .materialize_directory(
             &date_plan.definition.identity,
-            &directory(&video_dir),
+            &directory(&day),
             &date_plan.generation,
             16,
         )
         .await
         .unwrap();
-    assert_eq!(video_entries.len(), 1);
+    assert_eq!(day_entries.len(), 2);
+    assert_eq!(day_entries[0].name, "other");
     assert_eq!(
-        video_entries[0].name,
+        day_entries[1].name,
         "ch.Feed Alpha [26-06-02 16.00] 3761.mp4"
     );
     assert_eq!(
@@ -617,7 +637,7 @@ async fn placeholder_bin_views_fixture() {
                 date_view.clone(),
                 ViewLookupRequest {
                     view: date_plan.definition.identity.clone(),
-                    directory: directory(&video_dir),
+                    directory: directory(&day),
                     generation: date_plan.generation.clone(),
                     name: "ch.Feed Alpha [26-06-02 16.00] 3761.mp4".into(),
                 },
@@ -644,6 +664,7 @@ async fn placeholder_bin_views_fixture() {
         .unwrap()
         .entry
         .unwrap();
+    assert_eq!(day_entries[0], other_dir);
     let other_entries = date_views
         .materialize_directory(
             &date_plan.definition.identity,

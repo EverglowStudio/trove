@@ -60,11 +60,10 @@ The three independent cases are:
   materialized pages. Restoring the definition must permit refresh and clear the
   typed failure.
 
-The date/type preset always lists video bindings directly and generic other Work
-directories directly, including above 800 members. Explicit date/type, native
-creator and source-tree organization remain intact. The 799/800/801/800 workload
-exercises paged CRUD and generation changes; it no longer expects provider/creator
-directories to appear or disappear at a count boundary. Shared fixture page and
+Each import day lists `other/` first, even on a video-only day, followed by
+direct video bindings. This fixture groups non-video members by Work inside
+`other/`, including above 800 members. The 799/800/801/800 workload exercises
+paged CRUD and generation changes with stable Work paths. Shared fixture page and
 lookup helpers use each selection's saved definition for both built-in plans and
 the explicit failure plan.
 

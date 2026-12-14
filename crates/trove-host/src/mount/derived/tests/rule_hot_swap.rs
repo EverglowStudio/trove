@@ -255,16 +255,11 @@ async fn exercise_rule_hot_swap() {
     let name_v2 = "b2.Creator One Autumn Walk.mp4";
 
     // Verify v1 filename on `page`/`lookup` and keep an open file handle across the swap.
-    let v1_dir_chain = lookup_chain(
-        &mount,
-        &session,
-        &info.root,
-        &["date-type", "2026-07-01", "video"],
-    )
-    .await;
+    let v1_dir_chain =
+        lookup_chain(&mount, &session, &info.root, &["date-type", "2026-07-01"]).await;
     assert_eq!(
         list_names(&mount, &session, v1_dir_chain.last().unwrap()).await,
-        vec![name_v1]
+        vec!["other", name_v1]
     );
     let old_file_snap = mount
         .lookup(wire::LookupRequest {
@@ -369,16 +364,11 @@ async fn exercise_rule_hot_swap() {
 
     // New generation immediately exposes the new filename on `page` and `lookup`,
     // and rejects the old filename with NotFound.
-    let v2_dir_chain = lookup_chain(
-        &mount,
-        &session,
-        &info.root,
-        &["date-type", "2026-07-01", "video"],
-    )
-    .await;
+    let v2_dir_chain =
+        lookup_chain(&mount, &session, &info.root, &["date-type", "2026-07-01"]).await;
     assert_eq!(
         list_names(&mount, &session, v2_dir_chain.last().unwrap()).await,
-        vec![name_v2]
+        vec!["other", name_v2]
     );
     assert!(matches!(
         mount
@@ -501,16 +491,11 @@ async fn exercise_rule_hot_swap() {
     )
     .await;
     assert_ne!(root_v3.canonical_item_id, root_v2.canonical_item_id);
-    let v3_dir_chain = lookup_chain(
-        &mount,
-        &session,
-        &info.root,
-        &["date-type", "2026-07-01", "video"],
-    )
-    .await;
+    let v3_dir_chain =
+        lookup_chain(&mount, &session, &info.root, &["date-type", "2026-07-01"]).await;
     assert_eq!(
         list_names(&mount, &session, v3_dir_chain.last().unwrap()).await,
-        vec![name_v1]
+        vec!["other", name_v1]
     );
     reclaim_chain(&mount, &session, v3_dir_chain).await;
 
@@ -788,13 +773,7 @@ async fn exercise_runtime_manifest_rule_hot_switch() {
     let session = info.session.clone();
 
     // Open a file handle on v1 (`a1.*`) BEFORE the runtime rule hot-switch.
-    let v1_chain = lookup_chain(
-        &mount,
-        &session,
-        &info.root,
-        &["date-type", "2026-07-01", "video"],
-    )
-    .await;
+    let v1_chain = lookup_chain(&mount, &session, &info.root, &["date-type", "2026-07-01"]).await;
     let old_name = "a1.Creator Alpha Alpha Work.mp4";
     let new_name = "a2.Creator Alpha Alpha Work.mp4";
     assert!(
@@ -929,13 +908,7 @@ async fn exercise_runtime_manifest_rule_hot_switch() {
     );
 
     // Verify new `date-type` name (`a2.*`) and new `native` directory label (`AlphaV2`, `Beta`).
-    let v2_chain = lookup_chain(
-        &mount,
-        &session,
-        &info.root,
-        &["date-type", "2026-07-01", "video"],
-    )
-    .await;
+    let v2_chain = lookup_chain(&mount, &session, &info.root, &["date-type", "2026-07-01"]).await;
     let v2_names = list_names(&mount, &session, v2_chain.last().unwrap()).await;
     assert!(v2_names.contains(&new_name.to_owned()), "got {v2_names:?}");
     assert!(!v2_names.contains(&old_name.to_owned()), "got {v2_names:?}");

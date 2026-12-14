@@ -1,5 +1,5 @@
 use super::{
-    paged::{complete, lookup_path, partial_plan},
+    paged::{assert_dirty_days, complete, lookup_path, partial_plan},
     *,
 };
 use std::collections::BTreeSet;
@@ -16,8 +16,8 @@ use weft_file_host::mount::MountHost;
 
 const PROVIDER: &str = "fixture";
 const TAG: &str = "archive-tag";
-const CONTROL: &str = "2026-07-01/video/fixture. old.mp4";
-const RENAMED: &str = "2026-07-01/video/fixture. renamed.mp4";
+const CONTROL: &str = "2026-07-01/fixture. old.mp4";
+const RENAMED: &str = "2026-07-01/fixture. renamed.mp4";
 
 struct DateFixture {
     host: Arc<crate::TroveHost>,
@@ -370,7 +370,7 @@ async fn publication_then_subscription_edit() {
     fixture.edit_subscription(true).await;
     let snapshot = fixture.pin().await;
     assert_publication_and_config_batches(&fixture, &previous.input, &snapshot, published).await;
-    assert_new_file_refresh(&fixture, &previous, &snapshot, &control, "video", "new.mp4").await;
+    assert_new_file_refresh(&fixture, &previous, &snapshot, &control, false, "new.mp4").await;
     drop(snapshot);
     fixture.close().await;
 }
@@ -380,12 +380,13 @@ async fn assert_new_file_refresh(
     previous: &DerivedBinding,
     snapshot: &DerivedSnapshot<'_>,
     control: &Entry,
-    group: &str,
+    in_other: bool,
     name: &str,
 ) {
     let catalog = &fixture.catalog;
     let mount = &fixture.config.mount_id;
-    let refresh = partial_plan(snapshot, previous, &[(2, group)], true).await;
+    let other_days: &[u8] = if in_other { &[2] } else { &[] };
+    let refresh = partial_plan(snapshot, previous, &[2], other_days, true).await;
     let (_, result) = complete(
         catalog,
         mount,
@@ -402,7 +403,8 @@ async fn assert_new_file_refresh(
     assert_eq!(unchanged.native_incarnation, control.native_incarnation);
     let changed = all_files(catalog, mount, next.occurrence_id).await;
     assert_eq!(changed.len(), 2);
-    assert!(changed.contains_key(&format!("2026-07-02/{group}/fixture. {name}")));
+    let prefix = if in_other { "other/" } else { "" };
+    assert!(changed.contains_key(&format!("2026-07-02/{prefix}fixture. {name}")));
     let (_, full) = complete_full(catalog, mount, &fixture.request, snapshot).await;
     let rebuilt = generation::install_generation(catalog, full.unwrap(), Some(next.stamp())).await;
     assert_eq!(
@@ -542,7 +544,7 @@ async fn date_refresh_localizes_file_claim_with_existing_tag_enrichment() {
     let (previous, control) = Box::pin(publish_reusing_tag(&mut fixture, false)).await;
     let snapshot = fixture.pin().await;
     Box::pin(assert_new_file_refresh(
-        &fixture, &previous, &snapshot, &control, "other", "new.jpg",
+        &fixture, &previous, &snapshot, &control, true, "new.jpg",
     ))
     .await;
     drop(snapshot);
@@ -649,7 +651,7 @@ async fn existing_placement_changes() {
     let files = all_files(catalog, mount, renamed.occurrence_id).await;
     assert!(!files.contains_key(CONTROL));
     assert_eq!(files[RENAMED], old.file.unwrap());
-    assert!(files.contains_key("2026-07-02/video/fixture. peer.mp4"));
+    assert!(files.contains_key("2026-07-02/fixture. peer.mp4"));
 
     // A File without a date facet can still be a visible representation. The
     // File's old placement cannot be established from its current Item alone.
@@ -678,7 +680,7 @@ async fn existing_placement_changes() {
     let replaced = install_full_for_unproved_change(&fixture, &renamed).await;
     let files = all_files(catalog, mount, replaced.occurrence_id).await;
     assert_eq!(files[RENAMED], new_body);
-    assert!(files.contains_key("2026-07-03/video/fixture. later.mp4"));
+    assert!(files.contains_key("2026-07-03/fixture. later.mp4"));
     fixture.close().await;
 }
 
@@ -969,16 +971,7 @@ async fn binding_subscription_to_existing_author_is_unchanged_and_renaming_autho
             .plan_refresh(&previous, &snapshot.input)
             .await
             .unwrap();
-        let DerivedRefresh::Partial { dirty_subtrees, .. } = &refresh else {
-            panic!(
-                "publishing work alongside existing author enrichment must stay Partial, got {refresh:?}"
-            );
-        };
-        assert_eq!(
-            dirty_subtrees.len(),
-            1,
-            "only the newly published JULY_03 day/branch should be dirty"
-        );
+        assert_dirty_days(&refresh, &[3], &[]);
         // Also confirm native's `only_claimed_files` accepts this exact commit for a
         // Work-typed native plan (while rejecting an Author-typed custom native plan).
         let native_def = trove_core::library::views::presets::native_with_providers(&[]);
@@ -1147,14 +1140,7 @@ async fn binding_subscription_to_existing_author_is_unchanged_and_renaming_autho
             .plan_refresh(&previous, &snapshot.input)
             .await
             .unwrap();
-        let DerivedRefresh::Partial { dirty_subtrees, .. } = &refresh else {
-            panic!("pure existing work metadata enrichment must stay Partial, got {refresh:?}");
-        };
-        assert_eq!(
-            dirty_subtrees.len(),
-            1,
-            "existing work metadata enrichment must dirty only its JULY_01 day/branch"
-        );
+        assert_dirty_days(&refresh, &[1], &[]);
         let (_, full) = complete_full(catalog, mount, &fixture.request, &snapshot).await;
         root = generation::install_generation(catalog, full.unwrap(), Some(root.stamp())).await;
     }
@@ -1181,14 +1167,7 @@ async fn binding_subscription_to_existing_author_is_unchanged_and_renaming_autho
             .plan_refresh(&previous, &snapshot.input)
             .await
             .unwrap();
-        let DerivedRefresh::Partial { dirty_subtrees, .. } = &refresh else {
-            panic!("renaming author should plan Partial, got {refresh:?}");
-        };
-        assert_eq!(
-            dirty_subtrees.len(),
-            2,
-            "author rename must dirty only its JULY_01 and JULY_03 day/branches, not JULY_02"
-        );
+        assert_dirty_days(&refresh, &[1, 3], &[]);
     }
 
     // 3. Deleting the author (alive=false) must still fail closed to Full.
@@ -1386,14 +1365,7 @@ async fn date_type_representation_metadata_resync_stays_partial_and_structural_e
             .plan_refresh(&previous, &snapshot.input)
             .await
             .unwrap();
-        let DerivedRefresh::Partial { dirty_subtrees, .. } = &refresh else {
-            panic!("display-only representation resync must plan Partial, got {refresh:?}");
-        };
-        assert_eq!(
-            dirty_subtrees.len(),
-            1,
-            "resync must dirty only JULY_01 video branch, not JULY_02"
-        );
+        assert_dirty_days(&refresh, &[1], &[]);
     }
 
     // 2. Editing a structural/partition property (`trove:time:first_import_ms`) on the

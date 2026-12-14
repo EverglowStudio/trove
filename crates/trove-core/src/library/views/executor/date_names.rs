@@ -517,6 +517,19 @@ fn is_dynamic_date_node(node: &Node) -> bool {
     }
 }
 
+// Prefixed video leaves cannot collide with the preset's fixed folder.
+// Opening it or paging past it should not scan every video on a wide day.
+fn fixed_date_other(context: DirectoryRead<'_>, name: &str) -> Option<DirectoryKey> {
+    if name == "other"
+        && context.directory.groups.len() == 1
+        && context.plan.has_partitioned_import_days(&context.plan.root)
+    {
+        date_other_key(context.directory, context.node)
+    } else {
+        None
+    }
+}
+
 impl<R: ViewRead> Views<'_, R> {
     /// Stream a code-narrowed (or directory-scoped) slice of a `date-type`
     /// directory and resolve only the targeted collision buckets so arbitrarily
@@ -628,6 +641,9 @@ impl<R: ViewRead> Views<'_, R> {
         let mut by_code = BTreeMap::<Option<String>, (Vec<usize>, BTreeSet<String>)>::new();
         for (slot, item) in executed.iter().enumerate() {
             let literal = normalized_literal(item);
+            if fixed_date_other(context, &literal).is_some() {
+                continue;
+            }
             let code = if is_dynamic_date_node(context.node) && !has_creator_group_arm(context.node)
             {
                 extract_code_prefix(&literal, &context.plan.definition.providers).map(str::to_owned)
@@ -670,8 +686,14 @@ impl<R: ViewRead> Views<'_, R> {
             directory,
             node,
         } = context;
-        // Calendar days and fixed top-level branches (`video`, `other`) keep
-        // O(1) / indexed lookup directly.
+        if let Some(key) = fixed_date_other(context, name) {
+            return Ok(Some(directory_entry_with_mtime(
+                key,
+                name.to_owned(),
+                inherited_calendar_mtime(directory),
+            )));
+        }
+        // Calendar groups and fixed directory branches support direct lookup.
         match &node.operation {
             Operation::Group {
                 key: Grouping::Calendar { granularity },

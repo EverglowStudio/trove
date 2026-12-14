@@ -1719,8 +1719,8 @@ async fn custom_native_mtimes_and_partitions_fixture() {
     assert_eq!(undated_partitions.days[0].mtime_ns, None);
     assert_eq!(
         undated_partitions.subtrees.len(),
-        2,
-        "undated artifact without media_kind must retain both video and other subtrees under unknown-date"
+        1,
+        "the day listing covers videos and only the other directory needs subtree invalidation"
     );
 
     drop(date_views);

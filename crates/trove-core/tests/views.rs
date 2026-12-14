@@ -1062,43 +1062,34 @@ fn explicit_thresholds_and_builtin_fixed_lists_are_separate_policies() {
     };
     let Operation::Branch {
         branches,
-        directories: true,
+        directories: false,
     } = &next.operation
     else {
-        panic!("each date must have fixed video and other directories");
+        panic!("the day must combine the non-video directory and flat video files");
     };
-    assert_eq!(
-        branches
-            .iter()
-            .map(|branch| branch.id.as_str())
-            .collect::<Vec<_>>(),
-        ["video", "other"]
-    );
-    let Operation::Branch {
-        branches: video,
-        directories: false,
-    } = &branches[0].next.operation
-    else {
-        panic!("video policy branches must share the same directory");
+    let [non_video, video] = branches.as_slice() else {
+        panic!()
     };
-    assert_eq!(
-        video
-            .iter()
-            .map(|branch| branch.id.as_str())
-            .collect::<Vec<_>>(),
-        ["creator-alpha", "files"]
-    );
     assert!(matches!(
-        video[0].next.operation,
-        Operation::Group {
-            key: Grouping::Relation { .. },
-            ..
-        }
+        video.next.operation,
+        Operation::Representations { .. }
     ));
+    let Operation::Branch {
+        branches: folders,
+        directories: true,
+    } = &non_video.next.operation
+    else {
+        panic!()
+    };
+    let [folder] = folders.as_slice() else {
+        panic!()
+    };
+    assert_eq!(folder.label, "other");
+    assert!(!folder.omit_if_empty);
     let Operation::Branch {
         branches: other,
         directories: false,
-    } = &branches[1].next.operation
+    } = &folder.next.operation
     else {
         panic!()
     };
@@ -1117,15 +1108,13 @@ fn explicit_thresholds_and_builtin_fixed_lists_are_separate_policies() {
             ..
         }
     ));
-    for group in [video, other] {
-        let files = group.last().unwrap();
-        assert_eq!(files.id, "files");
-        assert_eq!(files.predicate, ItemPredicate::default());
-        assert!(matches!(
-            files.next.operation,
-            Operation::Representations { .. }
-        ));
-    }
+    let files = other.last().unwrap();
+    assert_eq!(files.id, "files");
+    assert_eq!(files.predicate, ItemPredicate::default());
+    assert!(matches!(
+        files.next.operation,
+        Operation::Representations { .. }
+    ));
     for threshold in [500, 800] {
         assert!(!split_group(u64::from(threshold - 1), threshold));
         assert!(!split_group(u64::from(threshold), threshold));
@@ -1266,17 +1255,17 @@ async fn builtin_date_type_fixture() {
         let days = page(&views, &plan, plan.root.clone(), String::new(), 128).await;
         assert_eq!(days.entries.len(), 1);
         assert_eq!(days.entries[0].name, "2026-08-31");
-        let types = page(
-            &views,
-            &plan,
-            directory(&days.entries[0]),
-            String::new(),
-            128,
-        )
-        .await;
-        let selected = directory(types.entries.iter().find(|row| row.name == branch).unwrap());
+        let day = directory(&days.entries[0]);
+        let first = page(&views, &plan, day.clone(), String::new(), 1).await;
+        assert_eq!(first.entries.len(), 1);
+        assert_eq!(first.entries[0].name, "other");
+        let (selected, mut after) = if kind == MediaKind::Video {
+            assert!(first.has_more);
+            (day, first.through)
+        } else {
+            (directory(&first.entries[0]), String::new())
+        };
         let mut seen = BTreeSet::new();
-        let mut after = String::new();
         for page_index in 0..7 {
             let current = page(&views, &plan, selected.clone(), after.clone(), 128).await;
             assert_eq!(
@@ -2290,12 +2279,8 @@ async fn date_type_work_names_fixture() {
         .apply("work-name-links".into(), None, relations)
         .await
         .unwrap();
-    let mut providers = test_providers();
-    providers
-        .iter_mut()
-        .find(|spec| spec.id == "beta")
-        .unwrap()
-        .date_keep_videos_flat = true;
+    // Work grouping applies only to the non-video members of this mixed Work.
+    let providers = test_providers();
     let views = library.views_with_providers(&providers).unwrap();
     let plan = views.open(&presets::date_type().identity).await.unwrap();
     let days = page(&views, &plan, plan.root.clone(), String::new(), 128).await;
@@ -2309,24 +2294,20 @@ async fn date_type_work_names_fixture() {
         128,
     )
     .await;
-    let video = directory(
-        types
-            .entries
-            .iter()
-            .find(|entry| entry.name == "video")
-            .unwrap(),
-    );
-    let direct = readable::lookup(&views, &plan, video, "bt.作者 [23-11-26 12.00] 标题.mp4").await;
+    assert_eq!(types.entries.len(), 2);
+    assert_eq!(types.entries[0].name, "other");
+    let direct = readable::lookup(
+        &views,
+        &plan,
+        directory(&days.entries[0]),
+        "bt.作者 [23-11-26 12.00] 标题.mp4",
+    )
+    .await;
+    assert_eq!(types.entries[1], direct);
     assert!(
         matches!(&direct.identity, EntryIdentity::Representation { artifact, .. } if artifact == &ids["video"])
     );
-    let other = directory(
-        types
-            .entries
-            .iter()
-            .find(|entry| entry.name == "other")
-            .unwrap(),
-    );
+    let other = directory(&types.entries[0]);
     let works = page(&views, &plan, other.clone(), String::new(), 128).await;
     assert_eq!(works.entries.len(), 1);
     assert_eq!(works.entries[0].name, "bt.作者 [23-11-26 12.00] 标题");
