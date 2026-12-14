@@ -98,24 +98,41 @@ async fn operational_digest_reads_admitted_work_storage_and_public_credentials()
     assert_eq!(second.storage.cas_ready_bytes, CONTENT.len() as u64);
     // A real job produces correlated host events. The final failure/code is
     // handled by the same owner that records these successful phase transitions.
-    h.logging.close().await.unwrap();
-    let log = client
-        .query_logs(QueryLogsRequest {
-            filter: Some(HostLogFilter {
-                job_id: Some(command),
-                provider_id: Some("management-fixture".into()),
-                ..Default::default()
-            })
-            .into(),
+    let counts = h.logging.close().await.unwrap();
+    // This fixture can produce more than one page. Verify the terminal event
+    // across the retained range even when the first page ends during upload.
+    let mut request = QueryLogsRequest {
+        filter: Some(HostLogFilter {
+            job_id: Some(command),
+            provider_id: Some("management-fixture".into()),
             ..Default::default()
         })
-        .await
-        .unwrap()
-        .into_owned();
-    assert!(
-        log.entries
+        .into(),
+        limit: 8,
+        ..Default::default()
+    };
+    let mut cursors = std::collections::BTreeSet::new();
+    let mut done = false;
+    loop {
+        let page = client
+            .query_logs(request.clone())
+            .await
+            .unwrap()
+            .into_owned();
+        done |= page
+            .entries
             .iter()
-            .any(|e| e.phase == Some(TaskPhase::Done.into()))
+            .any(|e| e.phase == Some(TaskPhase::Done.into()));
+        if page.next.is_empty() {
+            break;
+        }
+        assert!(!page.entries.is_empty() && cursors.insert(page.next.clone()));
+        request.after = page.next;
+    }
+    assert!(
+        done,
+        "no terminal phase in retained logs, dropped={}",
+        counts.dropped
     );
     assert_eq!(h.finish().await, None);
 }
