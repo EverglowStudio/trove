@@ -172,7 +172,7 @@ mod index;
 pub(crate) use index::LogIndex;
 
 struct Query<'a> {
-    job: Option<blake3::Hash>,
+    job: Option<index::JobIdentity>,
     indexed_bytes: std::cell::Cell<u64>,
     filter: &'a HostLogFilter,
     stop: &'a tokio_util::sync::CancellationToken,
@@ -186,7 +186,7 @@ impl<'a> Query<'a> {
         diagnostics: &'a crate::error::ProviderDiagnostics,
     ) -> Self {
         Self {
-            job: filter.job_id.as_deref().and_then(index::job_digest),
+            job: filter.job_id.as_deref().and_then(index::JobIdentity::parse),
             indexed_bytes: std::cell::Cell::new(0),
             filter,
             stop,
@@ -241,6 +241,7 @@ impl LogIndex {
                 entries.push(entry);
                 entries.len() == limit
             })? {
+                record::mark_sequence_gaps(&mut entries);
                 return Ok(Batch {
                     entries,
                     position,
@@ -249,6 +250,7 @@ impl LogIndex {
                 });
             }
         }
+        record::mark_sequence_gaps(&mut entries);
         Ok(Batch {
             entries,
             position,
@@ -303,10 +305,9 @@ impl LogIndex {
             remaining -= tail.len();
             chunks.push(tail);
         }
-        Ok((
-            chunks.into_iter().rev().flatten().collect(),
-            query.indexed_bytes.get(),
-        ))
+        let mut entries = chunks.into_iter().rev().flatten().collect::<Vec<_>>();
+        record::mark_sequence_gaps(&mut entries);
+        Ok((entries, query.indexed_bytes.get()))
     }
 }
 

@@ -559,7 +559,11 @@ async fn log_query_retains_distinct_source_stages_after_job_cancellation() {
     let source: Vec<_> = logs
         .entries
         .iter()
-        .filter(|e| e.phase == Some(TaskPhase::SourceDownload.into()) && e.stage_id.is_some())
+        .filter(|e| {
+            e.component == "management"
+                && e.phase == Some(TaskPhase::SourceDownload.into())
+                && e.stage_id.is_some()
+        })
         .collect();
     let root: Vec<_> = source
         .iter()
@@ -594,7 +598,24 @@ async fn log_query_retains_distinct_source_stages_after_job_cancellation() {
     assert_eq!(target[1].attempt, Some(1));
     assert_eq!(target[1].received_bytes, Some(0));
     assert_eq!(target[1].source_download_bytes, Some(11));
-    assert!(target[1].duration_ms.is_some());
+    assert!(target[1].observed_duration_ms.is_some());
+    assert_eq!(target[1].missing_end, Some(true));
+    assert!(target[1].duration_ms.is_none());
+    let producer = logs
+        .entries
+        .iter()
+        .find(|e| {
+            e.component == "ingest"
+                && e.target_key == value.target_key
+                && e.operation.as_deref() == Some("provider")
+                && e.phase == Some(TaskPhase::SourceDownload.into())
+                && e.stage_state.as_deref() == Some("active")
+        })
+        .expect("producer stage for the cancelled file");
+    assert!(producer.run_id.is_some() && producer.sequence.is_some());
+    assert!(producer.host_run_id.is_some() && producer.monotonic_us.is_some());
+    assert!(producer.stage_id.is_some());
+    assert_ne!(producer.stage_id, target[0].stage_id);
     assert!(matches!(
         target[1].stage_state.as_deref(),
         Some("interrupted" | "unobserved")

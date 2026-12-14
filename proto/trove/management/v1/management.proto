@@ -808,7 +808,15 @@ message RouteSubscribe { string subscription_id = 1; string url = 2; uint32 firs
 message RouteRefresh { string subscription_id = 1; RouteChoice route = 2; }
 message RouteImport { string subscription_id = 1; string url = 2; bytes content = 3; uint32 first_port = 4; }
 message LogFilter { string filter = 1; }
-message LogStatus { string state = 1; uint64 dropped = 2; uint64 oversized = 3; uint64 io_errors = 4; string process_session = 5; int64 sampled_at_ms = 6; }
+message LogStatus {
+  string state = 1;
+  uint64 dropped = 2;
+  uint64 oversized = 3;
+  uint64 io_errors = 4;
+  string process_session = 5;
+  int64 sampled_at_ms = 6;
+  string host_run_id = 7; // Logger lifetime for the counters above.
+}
 
 // An empty page cursor starts at the oldest retained complete record. Both time
 // bounds are inclusive and level is an exact match. All supplied filters AND.
@@ -826,6 +834,7 @@ message HostLogFilter {
   optional LogLevel level = 3;
   optional string provider_id = 4;
   optional string subscription_id = 5;
+  // Exact canonical command UUID or an ingest request digest for non-UUID commands.
   optional string job_id = 6;
 }
 // When tail is true, returns the most recent `limit` matching entries in
@@ -855,7 +864,8 @@ message HostLogEntry {
   optional string target_key = 13;
   optional string stage_state = 14;
   optional uint64 duration_ms = 15;
-  // A Management observation ID pairs active with its one closing record.
+  // Producer and Management stage IDs have independent lifetimes.
+  // Pair within the component and run or observation that emitted them.
   // Only completed/reused attest stage completion. A missing end is unknown.
   optional string stage_id = 16;
   optional uint64 attempt = 17;
@@ -870,10 +880,13 @@ message HostLogEntry {
   optional string operation = 24;
   optional TaskErrorCode cleanup_error_code = 25;
   optional bool diagnostic_truncated = 26;
-  optional uint64 sequence = 27; // Ingest snapshot sequence, scoped to one observation.
+  // Producer event number within run_id or snapshot number within observation_id.
+  optional uint64 sequence = 27;
+  // Producer gaps compare only events visible on this page in one run.
+  // Stitch pages by run_id + sequence. A gap by itself does not prove loss.
   optional uint64 sequence_gap = 28;
   optional uint64 observed_duration_ms = 29;
-  optional string ingest_request_id = 30;
+  optional string ingest_request_id = 30; // Only non-UUID ingest commands.
   optional string sequence_state = 31;
   optional int64 sampled_at_ms = 32;
   optional bool missing_start = 33;
@@ -883,6 +896,23 @@ message HostLogEntry {
   optional string cleanup_diagnostic_label = 37;
   optional uint64 observed_bytes = 38;
   optional uint64 limit_bytes = 39;
+  optional string run_id = 40; // One ingest execution. Independent of the logging session.
+  optional string host_run_id = 41;
+  optional uint64 host_sequence = 42;
+  optional uint64 monotonic_us = 43; // Relative to host_run_id.
+  // Writer-wide counters sampled at admission. Never attribute these to one job.
+  optional uint64 dropped = 44;
+  optional uint64 oversized = 45;
+  optional uint64 io_errors = 46;
+  optional uint64 overwritten_files = 47;
+  optional uint64 redacted_fields = 48; // Only this record.
+  optional string failure_kind = 49;
+  optional string publication_effect = 50;
+  optional bool ready = 51;
+  optional bool failed = 52;
+  optional bool interrupted = 53;
+  optional bool skipped = 54;
+  optional bool unobserved = 55;
 }
 message LogPage {
   repeated HostLogEntry entries = 1;

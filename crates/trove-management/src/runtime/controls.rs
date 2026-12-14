@@ -70,6 +70,7 @@ impl Management {
             io_errors: counts.io_errors,
             process_session: operations::PROCESS_SESSION.clone(),
             sampled_at_ms: self.store.now_ms(),
+            host_run_id: self.logging.run_id().to_string(),
             ..Default::default()
         }
     }

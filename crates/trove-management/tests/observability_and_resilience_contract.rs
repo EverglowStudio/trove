@@ -2431,46 +2431,64 @@ async fn real_weft_active_targets_cache_stats_and_ingest_stage_logs() {
     let _ = exec.wait().await;
     h.logging.close().await.unwrap();
 
-    let all_logs = client
-        .query_logs(QueryLogsRequest {
-            limit: 128,
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .into_owned();
-    assert!(
-        all_logs.entries.iter().any(|entry| {
-            entry.component == "ingest"
-                && entry.target_key.as_deref().is_some_and(|k| k.len() == 64)
-                && entry.stage_state.as_deref() == Some("reused")
-                && entry.duration_ms.is_some()
-        }),
-        "real weft.ingest ingest.stage Reused event must project with target_key, stage_state, duration_ms"
-    );
-
-    let job_logs = client
-        .query_logs(QueryLogsRequest {
-            filter: Some(HostLogFilter {
-                job_id: Some(cached_cmd),
-                ..Default::default()
+    // Both the full scan and indexed query must expose the same gated target.
+    // The producer emits one event per boundary, so a single page need not reach it.
+    let mut producer_id = None;
+    for job_id in [None, Some(cached_cmd.clone())] {
+        let mut after = String::new();
+        let mut entries = Vec::new();
+        loop {
+            let page = client
+                .query_logs(QueryLogsRequest {
+                    filter: Some(HostLogFilter {
+                        job_id: job_id.clone(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    after: after.clone(),
+                    limit: 32,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_owned();
+            if job_id.is_some() {
+                assert!(page.entries.iter().all(|e| e.job_id == job_id));
+            }
+            entries.extend(page.entries);
+            if page.next.is_empty() {
+                break;
+            }
+            assert_ne!(after, page.next);
+            after = page.next;
+        }
+        let reused = |component: &str| {
+            entries.iter().find(|e| {
+                e.component == component
+                    && e.job_id.as_ref() == Some(&cached_cmd)
+                    && e.target_key.as_ref() == Some(&remux_target_key)
+                    && e.phase == Some(TaskPhase::SourceDownload.into())
+                    && e.stage_state.as_deref() == Some("reused")
+                    && e.duration_ms.is_some()
             })
-            .into(),
-            limit: 128,
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .into_owned();
-    assert!(
-        job_logs.entries.iter().any(|entry| {
-            entry.component == "management"
-                && entry.target_key.as_deref().is_some_and(|k| k.len() == 64)
-                && entry.stage_state.as_deref() == Some("reused")
-                && entry.duration_ms.is_some()
-        }),
-        "correlated management log must project target_key, reused stage_state, and duration_ms"
-    );
+        };
+        let producer = reused("ingest").expect("gated provider reuse in the producer log");
+        assert_eq!(producer.operation.as_deref(), Some("provider"));
+        assert_eq!(producer.source_download_bytes, Some(CONTENT.len() as u64));
+        assert!(producer.run_id.is_some() && producer.sequence.is_some());
+        assert_eq!(producer.host_run_id, Some(h.logging.run_id().to_string()));
+        assert!(producer.host_sequence.is_some() && producer.monotonic_us.is_some());
+        assert!(producer.stage_id.is_some());
+        if job_id.is_none() {
+            producer_id.clone_from(&producer.stage_id);
+        } else {
+            assert_eq!(producer.stage_id, producer_id);
+        }
+        let management = reused("management").expect("gated reuse in the Management observation");
+        assert!(management.observation_id.is_some() && management.stage_id.is_some());
+        assert_ne!(producer.stage_id, management.stage_id);
+        assert_eq!(management.source_download_bytes, None);
+    }
 
     let raw_log = fs::read_to_string(h.root.path().join("logs").join("host.jsonl")).unwrap();
     for private_name in [
