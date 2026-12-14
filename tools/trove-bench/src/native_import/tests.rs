@@ -491,10 +491,15 @@ async fn full_bundle_import_views_cas_ready_resume_and_search_inner() {
     assert!(day_mtimes.contains_key("2026-12-01"));
     assert!(day_mtimes["2026-12-03"] > day_mtimes["2026-12-01"]);
 
-    let dec03_video = descend_saved(&library, dt_id, &["2026-12-03", "video"]).await;
-    let dec03_videos = list_saved_dir(&library, dt_id, &dec03_video).await;
-    assert_eq!(dec03_videos.len(), 1);
-    let w1_entry = &dec03_videos[0];
+    let dec03 = descend_saved(&library, dt_id, &["2026-12-03"]).await;
+    let dec03_entries = list_saved_dir(&library, dt_id, &dec03).await;
+    assert_eq!(dec03_entries.len(), 2);
+    assert_eq!(dec03_entries[0].name, "other");
+    assert!(matches!(
+        dec03_entries[0].target,
+        ViewTarget::Directory { .. }
+    ));
+    let w1_entry = &dec03_entries[1];
     assert!(
         w1_entry
             .name
@@ -531,13 +536,19 @@ async fn full_bundle_import_views_cas_ready_resume_and_search_inner() {
     );
 
     // Local SourceTree file renders `lc.archive` source label in date-type.
-    let dec01_video = descend_saved(&library, dt_id, &["2026-12-01", "video"]).await;
-    let dec01_videos = list_saved_dir(&library, dt_id, &dec01_video).await;
-    assert_eq!(dec01_videos.len(), 1);
+    let dec01 = descend_saved(&library, dt_id, &["2026-12-01"]).await;
+    let dec01_entries = list_saved_dir(&library, dt_id, &dec01).await;
+    assert_eq!(dec01_entries.len(), 2);
+    assert_eq!(dec01_entries[0].name, "other");
+    assert!(matches!(
+        dec01_entries[0].target,
+        ViewTarget::Directory { .. }
+    ));
+    assert!(matches!(dec01_entries[1].target, ViewTarget::File { .. }));
     assert!(
-        dec01_videos[0].name.starts_with("lc.archive "),
+        dec01_entries[1].name.starts_with("lc.archive "),
         "expected lc.<top_dir> source label, got: {}",
-        dec01_videos[0].name
+        dec01_entries[1].name
     );
 
     // 2. Verify `native`: Provider A (CreatorWorks), Provider B (SourceTree), local (SourceTree).
@@ -657,6 +668,22 @@ async fn full_bundle_import_views_cas_ready_resume_and_search_inner() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn flat_target_prefers_the_widest_eligible_directory_across_views() {
+    let date = vec!["2026-12-01".to_owned(), "other".to_owned()];
+    let native = vec!["local".to_owned(), "archive".to_owned()];
+    assert_eq!(
+        bench::select_flat_target(None, Some((date.clone(), 2)), Some((native.clone(), 9))),
+        Some(("native".into(), native, true, Some(9)))
+    );
+    assert_eq!(
+        bench::select_flat_target(None, Some((date.clone(), 2)), None),
+        Some(("date-type".into(), date, true, Some(2)))
+    );
+    assert!(bench::select_flat_target(None, None, None).is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn bench_read_only_and_mutate_live_verify_refresh_hotswap_and_unchanged() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -679,12 +706,42 @@ async fn bench_read_only_and_mutate_live_verify_refresh_hotswap_and_unchanged_in
     // Capture change_head before read-only benchmark.
     let sqlite_url = importer::sqlite_rwc_url(&fx.sqlite_path).unwrap();
     let owner = Owner::open_existing(&sqlite_url).await.unwrap();
-    let head_before = Library::local(owner.clone(), "native-import-test")
-        .state()
+    let library = Library::local(owner.clone(), "native-import-test");
+    let date_plan = bench::load_all_five_views(&library)
         .await
         .unwrap()
-        .change_head;
+        .date_type;
+    let head_before = library.state().await.unwrap().change_head;
     owner.close().await.unwrap();
+
+    // A day mixes videos and other/. Only its files-only child qualifies for flat timing.
+    let day = ["2026-12-01".to_owned()];
+    let mixed = bench::cold_first_page_directory(
+        &sqlite_url,
+        "native-import-test",
+        "flat",
+        "date-type",
+        &date_plan,
+        &day,
+        false,
+        None,
+    )
+    .await
+    .expect_err("a mixed day cannot be timed as a flat directory");
+    assert!(mixed.to_string().contains("--wide-flat-dir"));
+    let other = bench::cold_first_page_directory(
+        &sqlite_url,
+        "native-import-test",
+        "flat",
+        "date-type",
+        &date_plan,
+        &[day[0].clone(), "other".to_owned()],
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(other.directory_entry_count, Some(1));
 
     // 1. Read-only benchmark mode (must NOT mutate target SQLite).
     let ro = bench::run(BenchArgs {
@@ -715,6 +772,13 @@ async fn bench_read_only_and_mutate_live_verify_refresh_hotswap_and_unchanged_in
     assert!(ro.fskit_hot.is_none());
     let flat = ro.cold_flat_dir.as_ref().expect("cold_flat_dir present");
     assert!(!flat.full_path.is_empty());
+    assert!(flat.auto_detected_target);
+    assert!(flat.view != "date-type" || flat.path.len() > 1);
+    assert!(
+        ro.cold_nested_dirs
+            .iter()
+            .all(|d| d.view != "date-type" || d.path.len() > 1)
+    );
     assert!(flat.directory_entry_count.is_some_and(|n| n > 0));
     assert!(flat.first_page_entries > 0 && flat.first_page_entries <= 128);
     assert!(ro.cold_nested_dir.is_some());
@@ -740,8 +804,8 @@ async fn bench_read_only_and_mutate_live_verify_refresh_hotswap_and_unchanged_in
     // 2. Live-mutation benchmark mode: first verify passing an ordinary local directory as
     //    `--mount-path` fails closed (never reporting APFS timings as live FSKit latency).
     let ordinary_dir = fx._dir.path().join("bench-ordinary-local-dir");
-    std::fs::create_dir_all(ordinary_dir.join("date-type/2026-12-03/video")).unwrap();
-    std::fs::write(ordinary_dir.join("date-type/2026-12-03/video/a.mp4"), b"1").unwrap();
+    std::fs::create_dir_all(ordinary_dir.join("date-type/2026-12-03/other")).unwrap();
+    std::fs::write(ordinary_dir.join("date-type/2026-12-03/a.mp4"), b"1").unwrap();
     let bad_mount_err = bench::run(BenchArgs {
         target_sqlite: fx.sqlite_path.clone(),
         cas_root: Some(fx.cas_target_dir.clone()),
@@ -792,6 +856,7 @@ async fn bench_read_only_and_mutate_live_verify_refresh_hotswap_and_unchanged_in
     let lm = live.live_mutations.expect("live_mutations present");
     assert_eq!(lm.live_refresh.batch_items, 8);
     assert!(lm.live_refresh.date_type_is_partial);
+    assert_eq!(lm.live_refresh.date_type_dirty_subtrees, 0);
     assert!(lm.live_refresh.native_is_partial);
     assert_eq!(lm.live_refresh.observed_scopes.len(), 5);
     assert!(lm.live_refresh.new_entry_visible_in_date_type);
@@ -1788,6 +1853,12 @@ fn scale_gate_fast_passes_under_15s_with_sql_explain_and_refresh_decisions() {
                     .iter()
                     .any(|c| c.name == "f6b101c2_native_provider_branches_independent" && c.passed)
             );
+            assert!(report.refresh_decision_checks.iter().any(|c| {
+                c.name == "write1_date_type_partial_new_leaf"
+                    && c.dirty_subtrees == Some(0)
+                    && c.exact_new_leaf_verified == Some(true)
+                    && c.passed
+            }));
             assert!(
                 report
                     .refresh_decision_checks
@@ -1884,8 +1955,8 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
 
             // 2. Passing an ordinary unmounted local directory as `--mount-path` MUST fail closed!
             let ordinary_dir = fx._dir.path().join("ordinary-local-dir");
-            std::fs::create_dir_all(ordinary_dir.join("date-type/2026-12-03/video")).unwrap();
-            std::fs::write(ordinary_dir.join("date-type/2026-12-03/video/a.mp4"), b"1").unwrap();
+            std::fs::create_dir_all(ordinary_dir.join("date-type/2026-12-03/other")).unwrap();
+            std::fs::write(ordinary_dir.join("date-type/2026-12-03/a.mp4"), b"1").unwrap();
             let reject_err = scale_gate::run_full(ScaleGateFullArgs {
                 db: fx.sqlite_path.clone(),
                 output: fx._dir.path().join("gate_verdict_bad_mount.json"),
@@ -1947,12 +2018,11 @@ fn scale_gate_full_covers_five_views_seven_metrics_and_verdict_rules() {
             assert!(verdict.all_required_present);
             assert!(verdict.fskit_p99_ms.is_none());
             assert!(verdict.fskit_hot.is_none());
-            assert!(
-                verdict
-                    .cold_flat_dir
-                    .as_ref()
-                    .is_some_and(|d| !d.full_path.is_empty() && d.directory_entry_count.is_some())
-            );
+            let flat = verdict.cold_flat_dir.as_ref().expect("cold_flat_dir present");
+            assert!(!flat.full_path.is_empty());
+            assert!(flat.auto_detected_target);
+            assert!(flat.view != "date-type" || flat.path.len() > 1);
+            assert!(flat.directory_entry_count.is_some_and(|n| n > 0));
             assert!(verdict.cold_nested_dirs.len() >= 2);
             assert_eq!(verdict.observed_live_refresh_scopes.len(), 5);
             assert_eq!(verdict.observed_ext_enrichment_scopes.len(), 5);
@@ -7515,7 +7585,7 @@ weftfs://127.0.0.1:4321/?mount=mnt-1&token=supersecret on /Volumes/Trove Library
 
     // Subdirectory inside a valid weftfs mount also resolves to the ancestor weftfs mount.
     let subdir = verify_weftfs_mount_entries(
-        Path::new("/Volumes/Trove Library/date-type/2026-11-07/video"),
+        Path::new("/Volumes/Trove Library/date-type/2026-11-07"),
         &clean_entries,
     )
     .expect("subdirectory inside weftfs mount must pass");

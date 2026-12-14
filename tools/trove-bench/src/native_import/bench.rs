@@ -89,12 +89,11 @@ pub struct BenchArgs {
     /// Never substituted by offline `CatalogStore` latency.
     #[arg(long = "mount-path", alias = "mount-point", value_name = "DIR")]
     pub mount_path: Option<PathBuf>,
-    /// Explicit wide flat directory path for cold first-page timing
-    /// (auto-detects `date-type/2026-11-07/video` when present, falling back to widest flat dir).
+    /// Time a nonempty files-only directory. Defaults to the widest one in date-type or native.
     #[arg(long = "wide-flat-dir", alias = "flat-dir", value_name = "PATH")]
     pub wide_flat_dir: Option<String>,
     /// Repeatable explicit nested directory paths for cold first-page (`limit=128`) timing
-    /// (e.g. `date-type/2026-09-01/other` and `native/<provider>/<creator>`).
+    /// (choose non-root directories containing subdirectories).
     #[arg(long = "nested-dir", value_name = "PATH", action = ArgAction::Append)]
     pub nested_dirs: Vec<String>,
     /// Search query string for `trove_search` verification (auto-selected if omitted).
@@ -803,8 +802,6 @@ pub(super) struct WalkedTree {
     pub widest_flat_dir: Option<(Vec<String>, usize)>,
     pub widest_nested_dir: Option<(Vec<String>, usize)>,
     pub second_widest_nested_dir: Option<(Vec<String>, usize)>,
-    pub nov07_video_entries: Option<usize>,
-    pub sep01_other_entries: Option<usize>,
 }
 
 pub(super) async fn list_all_children(
@@ -840,8 +837,6 @@ pub(super) async fn walk_materialized_tree(
     let mut widest_flat_files = 0usize;
     let mut widest_nested_dir: Option<(Vec<String>, usize)> = None;
     let mut second_widest_nested_dir: Option<(Vec<String>, usize)> = None;
-    let mut nov07_video_entries: Option<usize> = None;
-    let mut sep01_other_entries: Option<usize> = None;
     let mut date_mtimes = Vec::new();
 
     let top = list_all_children(catalog, mount_id, root.occurrence_id).await?;
@@ -873,11 +868,6 @@ pub(super) async fn walk_materialized_tree(
     while let Some((path, parent_id)) = stack.pop() {
         let children = list_all_children(catalog, mount_id, parent_id).await?;
         let total_entries = children.len();
-        if path.len() == 2 && path[0] == "2026-11-07" && path[1] == "video" {
-            nov07_video_entries = Some(total_entries);
-        } else if path.len() == 2 && path[0] == "2026-09-01" && path[1] == "other" {
-            sep01_other_entries = Some(total_entries);
-        }
         let mut direct_files = 0usize;
         let mut direct_dirs = 0usize;
         for child in &children {
@@ -902,11 +892,12 @@ pub(super) async fn walk_materialized_tree(
                 }
             }
         }
-        if direct_files > widest_flat_files {
+        // Import days contain a fixed other/ directory alongside any direct videos.
+        if direct_dirs == 0 && direct_files > widest_flat_files {
             widest_flat_files = direct_files;
             widest_flat_dir = Some((path.clone(), total_entries));
         }
-        if direct_dirs > 0 && !path.is_empty() {
+        if direct_files == 0 && direct_dirs > 0 && !path.is_empty() {
             if widest_nested_dir
                 .as_ref()
                 .is_none_or(|(_, best)| direct_dirs > *best)
@@ -942,8 +933,6 @@ pub(super) async fn walk_materialized_tree(
         widest_flat_dir,
         widest_nested_dir,
         second_widest_nested_dir,
-        nov07_video_entries,
-        sep01_other_entries,
     })
 }
 
@@ -1067,6 +1056,22 @@ pub(super) fn parse_view_path(raw: &str, default_view: &str) -> (String, Vec<Str
     (default_view.to_owned(), parts)
 }
 
+pub(super) fn select_flat_target(
+    explicit: Option<&str>,
+    date: Option<(Vec<String>, usize)>,
+    native: Option<(Vec<String>, usize)>,
+) -> Option<(String, Vec<String>, bool, Option<usize>)> {
+    if let Some(raw) = explicit {
+        let (view, path) = parse_view_path(raw, "date-type");
+        return Some((view, path, false, None));
+    }
+    [("native", native), ("date-type", date)]
+        .into_iter()
+        .filter_map(|(view, candidate)| candidate.map(|(path, count)| (view, path, count)))
+        .max_by_key(|(_, _, count)| *count)
+        .map(|(view, path, count)| (view.to_owned(), path, true, Some(count)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn cold_first_page_directory(
     sqlite_url: &str,
@@ -1121,7 +1126,7 @@ pub(super) async fn cold_first_page_directory(
         dir = key;
     }
     let start = Instant::now();
-    let page = views
+    let mut page = views
         .page(ViewPageRequest {
             view: plan.definition.identity.clone(),
             directory: dir.clone(),
@@ -1133,35 +1138,40 @@ pub(super) async fn cold_first_page_directory(
     let cold_first_page_ms = elapsed_ms(start);
     let first_page_entries = page.entries.len();
     let has_more = page.has_more;
-
-    // Count total entries strictly AFTER stopping the cold first-page timer when not already
-    // known from Phase 1 tree walk.
-    let directory_entry_count = if let Some(known) = known_entry_count {
-        Some(known)
-    } else if !has_more {
-        Some(first_page_entries)
-    } else {
-        let mut total = first_page_entries;
-        let mut after = page.through;
-        while total < 200_000 {
-            let next = views
-                .page(ViewPageRequest {
-                    view: plan.definition.identity.clone(),
-                    directory: dir.clone(),
-                    generation: Some(plan.generation.clone()),
-                    after: after.clone(),
-                    limit: 128,
-                })
-                .await?;
-            total = total.saturating_add(next.entries.len());
-            if !next.has_more {
-                break;
-            }
-            after = next.through;
+    // The tree walk already checked every child of an automatic target. Validate
+    // explicit flat targets across all pages outside the first-page timer.
+    let mut total = 0usize;
+    loop {
+        if label == "flat"
+            && (first_page_entries == 0
+                || page
+                    .entries
+                    .iter()
+                    .any(|entry| matches!(entry.target, ViewTarget::Directory { .. })))
+        {
+            owner.close().await?;
+            return Err("--wide-flat-dir must contain files and no subdirectories".into());
         }
-        Some(total)
-    };
-
+        total = total.saturating_add(page.entries.len());
+        if known_entry_count.is_some() || !page.has_more || (label != "flat" && total >= 200_000) {
+            break;
+        }
+        let after = page.through;
+        page = views
+            .page(ViewPageRequest {
+                view: plan.definition.identity.clone(),
+                directory: dir.clone(),
+                generation: Some(plan.generation.clone()),
+                after: after.clone(),
+                limit: 128,
+            })
+            .await?;
+        if page.has_more && page.through == after {
+            owner.close().await?;
+            return Err("cold listing cursor did not advance".into());
+        }
+    }
+    let directory_entry_count = Some(known_entry_count.unwrap_or(total));
     owner.close().await?;
     let full_path = if components.is_empty() {
         view_name.to_owned()
@@ -2251,18 +2261,9 @@ async fn phase_live_refresh(
         .lookup(mount_id, date_root.occurrence_id, live_day)
         .await
     {
-        Ok(live_day_entry) => match catalog
-            .lookup(mount_id, live_day_entry.occurrence_id, "video")
-            .await
-        {
-            Ok(live_video_dir) => {
-                list_all_children(catalog, mount_id, live_video_dir.occurrence_id)
-                    .await?
-                    .into_iter()
-                    .find(|e| e.kind == EntryKind::File && e.canonical_item_id == live_file_id)
-            }
-            Err(_) => None,
-        },
+        Ok(day) => {
+            find_file_in_subtree(catalog, mount_id, day.occurrence_id, &live_file_id, 0).await?
+        }
         Err(_) => None,
     };
     let new_entry_visible_in_date_type = first_live_date_entry.is_some();
@@ -2729,21 +2730,21 @@ pub(super) async fn run_rule_hot_switch_suite(
     let swapped_day = catalog
         .lookup(mount_id, new_dt_root.occurrence_id, live_day)
         .await?;
-    let swapped_video = catalog
-        .lookup(mount_id, swapped_day.occurrence_id, "video")
-        .await?;
-    let swapped_children =
-        list_all_children(catalog, mount_id, swapped_video.occurrence_id).await?;
-    let new_name = swapped_children
-        .iter()
-        .find(|e| e.kind == EntryKind::File && e.canonical_item_id == live_file_id)
-        .map(|e| e.name.clone())
-        .unwrap_or_default();
+    let new_name = find_file_in_subtree(
+        catalog,
+        mount_id,
+        swapped_day.occurrence_id,
+        live_file_id,
+        0,
+    )
+    .await?
+    .map(|entry| entry.name)
+    .unwrap_or_default();
     let new_name_visible =
         !new_name.is_empty() && new_name != old_name && new_name.starts_with("hotswap.");
     let old_name_absent = matches!(
         catalog
-            .lookup(mount_id, swapped_video.occurrence_id, &old_name)
+            .lookup(mount_id, swapped_day.occurrence_id, &old_name)
             .await,
         Err(CatalogError::NotFound)
     );
@@ -3340,35 +3341,11 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
     owner.close().await?;
 
     // Metric 2: Specified wide flat directory cold first-page (`limit=128`) on fresh baseline copy.
-    // Auto-detects `date-type/2026-11-07/video` when present, falling back to widest flat dir.
-    let flat_target: Option<(String, Vec<String>, bool, Option<usize>)> =
-        if let Some(explicit) = args.wide_flat_dir.as_deref() {
-            let (view, path) = parse_view_path(explicit, "date-type");
-            let known = if view == "date-type"
-                && path.len() == 2
-                && path[0] == "2026-11-07"
-                && path[1] == "video"
-            {
-                date_walk.nov07_video_entries
-            } else {
-                None
-            };
-            Some((view, path, false, known))
-        } else if let Some(count) = date_walk.nov07_video_entries {
-            Some((
-                "date-type".to_owned(),
-                vec!["2026-11-07".into(), "video".into()],
-                true,
-                Some(count),
-            ))
-        } else if let Some((path, count)) = date_walk.widest_flat_dir.as_ref() {
-            Some(("date-type".to_owned(), path.clone(), true, Some(*count)))
-        } else {
-            native_walk
-                .widest_flat_dir
-                .as_ref()
-                .map(|(path, count)| ("native".to_owned(), path.clone(), true, Some(*count)))
-        };
+    let flat_target = select_flat_target(
+        args.wide_flat_dir.as_deref(),
+        date_walk.widest_flat_dir,
+        native_walk.widest_flat_dir,
+    );
 
     let cold_flat_dir = if let Some((view, path, auto_detected, known_count)) = flat_target {
         let selected_plan = views.plan_for_view(&view)?;
@@ -3412,14 +3389,7 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
             }
         }
     } else {
-        if let Some(count) = date_walk.sep01_other_entries {
-            nested_targets.push((
-                "date-type".to_owned(),
-                vec!["2026-09-01".into(), "other".into()],
-                true,
-                Some(count),
-            ));
-        } else if let Some((path, count)) = date_walk.widest_nested_dir.as_ref() {
+        if let Some((path, count)) = date_walk.widest_nested_dir.as_ref() {
             nested_targets.push(("date-type".to_owned(), path.clone(), true, Some(*count)));
         }
         if let Some((path, count)) = native_walk.widest_nested_dir.as_ref()

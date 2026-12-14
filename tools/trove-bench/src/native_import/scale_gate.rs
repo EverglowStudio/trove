@@ -14,7 +14,7 @@ use super::{
         find_file_in_subtree, find_live_entry_in_native, install_generation, list_all_children,
         load_all_five_views, measure_fskit_hot_stats, parse_ext_batch_size, parse_view_path,
         plan_refresh_only, run_pure_metadata_slow_batch, run_rule_hot_switch_suite, scope_label,
-        summarize_latencies, validate_fskit_mount_path, walk_materialized_tree,
+        select_flat_target, summarize_latencies, validate_fskit_mount_path, walk_materialized_tree,
     },
     bundle::BoxError,
     importer::{sample_rss_kib, sqlite_rwc_url},
@@ -235,12 +235,11 @@ pub struct ScaleGateFullArgs {
     /// while offline `CatalogStore` diagnostics are recorded separately.
     #[arg(long = "mount-path", alias = "mount-point", value_name = "DIR")]
     pub mount_path: Option<PathBuf>,
-    /// Explicit wide flat directory path for cold first-page timing (auto-detects
-    /// `date-type/2026-11-07/video` when present, falling back to widest flat dir).
+    /// Time a nonempty files-only directory. Defaults to the widest one in date-type or native.
     #[arg(long = "wide-flat-dir", alias = "flat-dir", value_name = "PATH")]
     pub wide_flat_dir: Option<String>,
     /// Repeatable explicit nested directory paths for cold first-page (`limit=128`) timing
-    /// (at least 2 required for §6.6 compliance, e.g. `date-type/2026-09-01/other` and `native/<provider>/<creator>`).
+    /// (choose at least two distinct non-root directories containing subdirectories).
     #[arg(long = "nested-dir", value_name = "PATH", action = ArgAction::Append)]
     pub nested_dirs: Vec<String>,
     /// Synthetic batch size for live incremental refresh (1..=180).
@@ -1942,7 +1941,7 @@ pub async fn run_fast(args: ScaleGateFastArgs) -> Result<ScaleGateFastReport, Bo
     let new_work_id = write1_receipt.created_items[&first_work_temp].clone();
     let new_file_id = write1_receipt.created_items[&first_file_temp].clone();
 
-    // 1a. `date-type`: must be Partial with exact 1 dirty subtree, ordinal advanced, exact new leaf visible.
+    // Direct videos refresh the day listing without rebuilding the other/ subtree.
     let dt_ord_before = current_gen_ordinal(&db_path, &mount_id, &date_boundary)?;
     let (dt_scope, dt_dirty, date_root) = Box::pin(apply_any_refresh(
         &library,
@@ -1983,16 +1982,10 @@ pub async fn run_fast(args: ScaleGateFastArgs) -> Result<ScaleGateFastReport, Bo
                 ),
                 Err(_) => None,
             };
-            let leaf_ok = match catalog
-                .lookup(&mount_id, day_dir.occurrence_id, "video")
-                .await
-            {
-                Ok(vid_dir) => list_all_children(&catalog, &mount_id, vid_dir.occurrence_id)
+            let leaf_ok =
+                find_file_in_subtree(&catalog, &mount_id, day_dir.occurrence_id, &new_file_id, 0)
                     .await?
-                    .iter()
-                    .any(|e| e.kind == EntryKind::File && e.canonical_item_id == new_file_id),
-                Err(_) => false,
-            };
+                    .is_some();
             (
                 leaf_ok,
                 older_day_mtime.is_some_and(|old| new_day_mtime > old),
@@ -2011,7 +2004,7 @@ pub async fn run_fast(args: ScaleGateFastArgs) -> Result<ScaleGateFastReport, Bo
         exact_new_leaf_verified: Some(dt_leaf_ok),
         enforced: true,
         passed: dt_scope == "Partial"
-            && dt_dirty == Some(1)
+            && dt_dirty == Some(0)
             && dt_ord_after > dt_ord_before
             && dt_leaf_ok,
         detail: format!("dirty_subtrees={dt_dirty:?}, new_day={new_day}"),
@@ -2639,8 +2632,6 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
     let mut date_widest_nested: Option<(Vec<String>, usize)> = None;
     let mut date_second_nested: Option<(Vec<String>, usize)> = None;
     let mut imported_widest_nested: Option<(Vec<String>, usize)> = None;
-    let mut date_nov07_video_entries: Option<usize> = None;
-    let mut date_sep01_other_entries: Option<usize> = None;
     let mut date_walk_file_hashes: Vec<String> = Vec::new();
 
     for (view_name, plan, check_date_mtimes) in view_defs {
@@ -2671,8 +2662,6 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
         progress.sample_resources();
 
         if view_name == "date-type" {
-            date_nov07_video_entries = walked.nov07_video_entries;
-            date_sep01_other_entries = walked.sep01_other_entries;
             date_widest_flat = walked.widest_flat_dir;
             date_widest_nested = walked.widest_nested_dir;
             date_second_nested = walked.second_widest_nested_dir;
@@ -2817,33 +2806,11 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
     let _ = remove_sqlite_and_sidecars(&catalog_db);
 
     // Metric 2: Specified wide flat directory cold first-page (`limit=128`) on a fresh baseline copy.
-    // Auto-detects `date-type/2026-11-07/video` when present, falling back to widest flat dir while
-    // recording the exact directory path and entry count in the verdict.
-    let flat_target: Option<(String, Vec<String>, bool, Option<usize>)> =
-        if let Some(explicit) = args.wide_flat_dir.as_deref() {
-            let (view, path) = parse_view_path(explicit, "date-type");
-            let known = if view == "date-type"
-                && path.len() == 2
-                && path[0] == "2026-11-07"
-                && path[1] == "video"
-            {
-                date_nov07_video_entries
-            } else {
-                None
-            };
-            Some((view, path, false, known))
-        } else if let Some(count) = date_nov07_video_entries {
-            Some((
-                "date-type".to_owned(),
-                vec!["2026-11-07".into(), "video".into()],
-                true,
-                Some(count),
-            ))
-        } else if let Some((path, count)) = date_widest_flat {
-            Some(("date-type".to_owned(), path, true, Some(count)))
-        } else {
-            native_widest_flat.map(|(path, count)| ("native".to_owned(), path, true, Some(count)))
-        };
+    let flat_target = select_flat_target(
+        args.wide_flat_dir.as_deref(),
+        date_widest_flat,
+        native_widest_flat,
+    );
 
     let (cold_flat_report, cold_flat_ms, cold_flat_desc) = if let Some((
         view,
@@ -2908,14 +2875,7 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
             }
         }
     } else {
-        if let Some(count) = date_sep01_other_entries {
-            nested_targets.push((
-                "date-type".to_owned(),
-                vec!["2026-09-01".into(), "other".into()],
-                true,
-                Some(count),
-            ));
-        } else if let Some((path, count)) = date_widest_nested
+        if let Some((path, count)) = date_widest_nested
             && !path.is_empty()
         {
             nested_targets.push(("date-type".to_owned(), path, true, Some(count)));
@@ -3320,16 +3280,16 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
         .lookup(&live_mount_id, dt_root.occurrence_id, live_day)
         .await
     {
-        Ok(day_entry) => match live_catalog
-            .lookup(&live_mount_id, day_entry.occurrence_id, "video")
-            .await
-        {
-            Ok(vid_dir) => list_all_children(&live_catalog, &live_mount_id, vid_dir.occurrence_id)
-                .await?
-                .into_iter()
-                .find(|e| e.kind == EntryKind::File && e.canonical_item_id == live_file_id),
-            Err(_) => None,
-        },
+        Ok(day) => {
+            find_file_in_subtree(
+                &live_catalog,
+                &live_mount_id,
+                day.occurrence_id,
+                &live_file_id,
+                0,
+            )
+            .await?
+        }
         Err(_) => None,
     };
     let new_in_dt = first_live_date_entry.is_some();

@@ -188,6 +188,16 @@ When `--save-views` or `--views-only` is passed, `native_import` initializes `Sa
 - `rated`: works carrying `trove:rating100 >= 0`
 - `recently-deleted`: host-managed mount directory (not a `trove:saved_view` item; reported as managed by `trove-host`).
 
+Each `date-type/YYYY-MM-DD/` directory uses the original import day. It lists
+`other/` first, even when empty, followed by videos directly in the day directory.
+Non-video files retain their grouping under `other/`.
+
+For cold first-page timing, `bench` and `scale-gate full` automatically select the
+widest nonempty files-only directory in `date-type` or `native`. Use
+`--wide-flat-dir date-type/YYYY-MM-DD/other` only when that directory contains
+files and no subdirectories. A day containing both videos and `other/` is mixed
+and cannot serve as a flat benchmark.
+
 ## Usage
 
 ```bash
@@ -243,7 +253,6 @@ native_import bench \
   --target-sqlite ./library.sqlite \
   --mutate-live \
   --mount-path /Volumes/Trove \
-  --wide-flat-dir date-type/2026-11-07/video \
   --ext-batch-size 100 \
   --json-report ./bench-report.json \
   --progress-file ./bench-progress.json
@@ -262,7 +271,6 @@ native_import scale-gate full \
   --output ./gate_verdict.json \
   --cas-root ./cas \
   --mount-path /Volumes/Trove \
-  --wide-flat-dir date-type/2026-11-07/video \
   --progress-file ./scale-gate-full-progress.json
 
 # Strictly read-only preflight accounting (source objects, existing manifests, bytes to generate, Ready denominator, search budget)
