@@ -123,13 +123,21 @@ impl ManagementStore {
                 return Err(Error::Conflict);
             }
             super::super::codec::validate_publication(plan, &row)?;
+            if let Some(bytes) = &command.result {
+                return receipt_decode(bytes);
+            }
+            // Both rows received the same plan bytes, including the command key.
+            // A superseded command still owns its receipt, but no longer the operation.
+            let current = row.publication == command.publication;
             let bytes = encode(plan)?;
             let mut updated = command.into_active_model();
             updated.publication = Set(Some(bytes.clone()));
             command::Entity::update(updated).exec(&tx).await?;
             row.publication = Some(bytes);
-            bump(&mut row)?;
-            let row = save(&tx, row).await?;
+            if current {
+                bump(&mut row)?;
+                row = save(&tx, row).await?;
+            }
             if finished {
                 finish_command(&tx, id, &row).await
             } else {
