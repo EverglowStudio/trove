@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import test from "node:test";
+import { CaptureReceipts } from "../capture-receipts.js";
 
 // Reuse the coordinator's existing Playwright dependency; never install a runner
 // or browser. This drives the real popup HTML/module, with synthetic platform I/O.
@@ -13,8 +14,13 @@ const endpoint = "http://127.0.0.1:19281/v1/browser/captures";
 
 async function popupServer() {
   const assets = new Map();
-  for (const name of ["popup.html", "popup.js", "popup.css", "capture-queue.js", "page-capture.js", "native-status.js", "credential-observation-diagnostics.js", "site-permissions.js", "protocol.js", "credentials.js", "credential-rules.js", "credential-values.js", "credential-cookies.js", "credential-collection.js", "credential-flow.js", "credential-permissions.js", "credential-requests.js", "capture.js"]) {
-    assets.set(`/${name}`, await readFile(new URL(`../${name}`, import.meta.url)));
+  // Serve the public module tree without exposing tests, fixtures or arbitrary paths.
+  for (const directory of ["", "adapters/"]) {
+    const root = new URL(`../${directory}`, import.meta.url);
+    for (const entry of await readdir(root, { withFileTypes: true })) {
+      if (!entry.isFile() || !(entry.name.endsWith(".js") || ["popup.html", "popup.css"].includes(entry.name))) continue;
+      assets.set(`/${directory}${entry.name}`, await readFile(new URL(entry.name, root)));
+    }
   }
   const server = createServer((request, response) => {
     const asset = assets.get(request.url);
@@ -29,7 +35,10 @@ async function popupServer() {
   return { server, origin: `http://127.0.0.1:${server.address().port}` };
 }
 
-async function syntheticPlatform(page, origin) {
+async function syntheticPlatform(page, origin, sendMessage = async () => ({ connected: false })) {
+  await page.exposeFunction("fixtureMessage", sendMessage);
+  await page.route("**/*", (route) => new URL(route.request().url()).origin === origin
+    ? route.continue() : route.abort());
   await page.addInitScript(({ origin }) => {
     const storage = { pairing: { token: "synthetic-helper-connection-token-no-private-data", expires_at_ms: Date.now() + 3_600_000 } };
     const tab = { id: 7, url: `${origin}/captured-page` };
@@ -47,6 +56,7 @@ async function syntheticPlatform(page, origin) {
       }
     } });
     Object.defineProperty(globalThis, "chrome", { configurable: true, value: {
+      runtime: { sendMessage: (message) => globalThis.fixtureMessage(message) },
       storage: { session: {
         async setAccessLevel() {}, async get(key) { return { [key]: structuredClone(storage[key]) }; },
         async set(value) { Object.assign(storage, structuredClone(value)); }, async remove(key) { delete storage[key]; }
@@ -64,6 +74,29 @@ async function syntheticPlatform(page, origin) {
       }
     } });
   }, { origin });
+}
+
+async function openPopup(page, origin) {
+  const failures = [];
+  function recordFailure(request) {
+    if (["script", "stylesheet"].includes(request.resourceType())) failures.push(new URL(request.url()).pathname);
+  }
+  page.on("requestfailed", recordFailure);
+  page.on("response", (response) => {
+    if (!response.ok()) recordFailure(response.request());
+  });
+  await page.goto(`${origin}/popup.html`);
+  assert.deepEqual(failures, [], "popup modules and styles must load");
+  assert.equal(await page.locator("#panel-capture").isVisible(), true);
+}
+
+async function openManualTools(page, origin) {
+  await openPopup(page, origin);
+  assert.equal(await page.locator("#panel-nodes").isVisible(), false);
+  await page.locator("#tab-btn-nodes").click();
+  assert.equal(await page.locator("#tab-btn-nodes").getAttribute("aria-selected"), "true");
+  await page.locator("#manual-tools > summary").click();
+  await page.waitForFunction(() => document.getElementById("status").textContent.startsWith("Connected for this browser session."));
 }
 
 for (const failure of ["network", "stop"]) {
@@ -108,9 +141,7 @@ for (const failure of ["network", "stop"]) {
           body: JSON.stringify({ version: 1, capture_id: capture.capture_id, page_id: `page:${"a".repeat(64)}`,
             media_ids: capture.media.map(() => `media:${"b".repeat(64)}`), expires_at_ms: capture.expires_at_ms, state: "accepted" }) });
       });
-      await page.goto(`${origin}/popup.html`);
-      await page.locator("#manual-tools > summary").click();
-      await page.waitForFunction(() => document.getElementById("status").textContent.startsWith("Connected for this browser session."));
+      await openManualTools(page, origin);
       assert.equal(await page.locator("#receipt").isVisible(), false);
       assert.equal(await page.locator("#copy-receipt").isDisabled(), true);
       await page.locator("#scan").click();
@@ -268,9 +299,7 @@ test("popup clears stale acceptance and only exposes complete typed receipts", {
       await route.fulfill({ status: 202, contentType: "application/json", headers: { "access-control-allow-origin": origin },
         body: JSON.stringify(receipt) });
     });
-    await page.goto(`${origin}/popup.html`);
-      await page.locator("#manual-tools > summary").click();
-    await page.waitForFunction(() => document.getElementById("status").textContent.startsWith("Connected for this browser session."));
+    await openManualTools(page, origin);
     await page.locator("#scan").click();
     await page.locator('#media input[value="0"]').check();
     await page.locator("#send").click();
@@ -299,6 +328,122 @@ test("popup clears stale acceptance and only exposes complete typed receipts", {
     assert.equal(JSON.parse(await page.locator("#receipt-details").inputValue()).capture_id, second.capture_id);
     assert.equal(requests.length, 7);
     assert.equal(requests[6], requests[1]);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser?.close();
+    await new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); });
+  }
+});
+
+test("popup import preserves selected ordinals and queries original commands after reopening", { timeout: 30_000 }, async () => {
+  const { server, origin } = await popupServer();
+  let browser;
+  try {
+    browser = await chromium.launch({ channel: "chrome", headless: true });
+    const context = await browser.newContext();
+    const errors = [];
+    async function openDocument() {
+      const page = await context.newPage();
+      page.setDefaultTimeout(10_000);
+      page.on("pageerror", (error) => errors.push(error.message));
+      await syntheticPlatform(page, origin, sendMessage);
+      await openPopup(page, origin);
+      return page;
+    }
+
+    // Keep the real receipt journal across documents. Only the platform and native host are synthetic.
+    const session = {};
+    const storage = {
+      async get(key) { return { [key]: structuredClone(session[key]) }; },
+      async set(value) { Object.assign(session, structuredClone(value)); }
+    };
+    let receipts = new CaptureReceipts(storage, () => {});
+    const node = { node_id: "fixture", label: "Fixture", kind: "local", online: true };
+    const state = { nodes: [node], jobs: [] };
+    const submitted = [], queried = [];
+    async function sendMessage(message) {
+      if (message.type === "tab_sniff_state") {
+        return { observations: [], media: [1, 2, 3].map((n) => ({
+          id: `audio-${n}`, kind: "audio", displayName: `Audio ${n}`, url: `${origin}/audio-${n}.mp3`
+        })) };
+      }
+      if (message.type === "bridge_snapshot") {
+        await receipts.restore();
+        return { connected: true, state, capture_batches: receipts.batches, unconfirmed: receipts.uncertain };
+      }
+      if (message.type !== "bridge_rpc") return { connected: false };
+      const action = message.action;
+      if (action.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+      if (action.kind === "submit_capture") {
+        return receipts.submit(message, async ({ capture, command_ids, target_node_id }, request_id) => {
+          submitted.push({ captureId: capture.capture_id, selected: capture.selected_asset_ids, command_ids, request_id });
+          return { request_id, result: {
+            type: "capture_report", target_node_id, capture_id: capture.capture_id, plan_ms: 2, elapsed_ms: 9,
+            commands: command_ids.map((command_id) => ({
+              command_id, admission: "admitted", source_ms: 1, submit_ms: 3, start_ms: 4
+            }))
+          } };
+        });
+      }
+      if (action.kind === "get_job") {
+        queried.push(action);
+        return { result: { type: "job_updated", job: {
+          node_id: action.node_id, command_id: action.command_id, title: "Fixture job", state: "running",
+          provider: "trove.browser", phase: "download", bytes_done: 512, bytes_total: 1024, speed_bps: 256
+        } } };
+      }
+      return {};
+    }
+
+    const page = await openDocument();
+    const choices = page.locator("#capture-items-list input[type=checkbox]");
+    await choices.nth(1).uncheck();
+    assert.equal(await page.locator("#ui-import-selected").innerText(), "导入选中 (2)");
+    await page.locator("#ui-import-selected").click();
+    await page.getByText("已提交 2 项到 Fixture。", { exact: true }).waitFor();
+    assert.equal(submitted.length, 1);
+    const [{ captureId, selected, command_ids, request_id }] = submitted;
+    assert.deepEqual(selected, ["#ordinal=1", "#ordinal=3"]);
+    assert.equal(command_ids.length, 2);
+    assert.notEqual(command_ids[0], command_ids[1]);
+    const [batch] = receipts.batches;
+    const [entry] = batch.entries;
+    assert.equal(batch.target_node_id, node.node_id);
+    assert.equal(entry.request_id, request_id);
+    assert.deepEqual(entry.commands.map((command) => command.ordinals), [[1], [3]]);
+    assert.match(entry.capture_key, /^[a-f0-9]{64}$/);
+    assert.equal(JSON.stringify(session).includes(captureId), false);
+    assert.equal(JSON.stringify(session).includes(origin), false);
+
+    await page.locator("#tab-btn-tasks").click();
+    const card = page.locator("#tasks-list .task-card").first();
+    await card.waitFor();
+    const displayed = await card.innerText();
+    for (const value of [batch.id, entry.capture_key, request_id, "规划 2 ms", "宿主 9 ms"]) {
+      assert.ok(displayed.includes(value), value);
+    }
+    for (const [index, ordinal] of [1, 3].entries()) {
+      assert.ok(displayed.includes(`第 ${ordinal} 项 · 已准入 · ${command_ids[index]}`));
+    }
+    assert.equal(displayed.includes(captureId), false);
+    assert.equal(displayed.includes(origin), false);
+
+    await page.close();
+    receipts = new CaptureReceipts(storage, () => {});
+    const reopened = await openDocument();
+    await reopened.locator("#tab-btn-tasks").click();
+    const restored = reopened.locator("#tasks-list .task-card").first();
+    await restored.waitFor();
+    assert.equal(await restored.innerText(), displayed);
+    const lookup = restored.getByRole("button", { name: "查询原命令" });
+    for (const index of [1, 0]) {
+      await lookup.nth(index).click();
+      await restored.getByText(`已准入 · 进行中 · ${command_ids[index]}`).waitFor();
+      assert.deepEqual(queried.at(-1), { kind: "get_job", node_id: node.node_id, command_id: command_ids[index] });
+    }
+    assert.match(await reopened.locator("#tasks-list").innerText(), /trove\.browser · download · 512 B \/ 1\.0 KB · 256 B\/s/);
+    assert.equal(queried.length, 2);
+    assert.equal(submitted.length, 1, "reopening and querying must not resubmit");
     assert.deepEqual(errors, []);
   } finally {
     await browser?.close();
