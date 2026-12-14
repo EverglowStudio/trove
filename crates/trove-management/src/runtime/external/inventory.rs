@@ -54,7 +54,7 @@ impl Management {
             },
             "account_inventory_schedule",
             &self.logging,
-            self.first_failure.clone(),
+            self.failures.clone(),
         );
         let _ = self.account_inventory_task.set(task);
     }

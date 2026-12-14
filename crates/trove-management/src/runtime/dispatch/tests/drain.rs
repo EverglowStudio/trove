@@ -245,3 +245,90 @@ async fn new_billing_and_previews_are_fenced_but_read_and_withdrawal_remain_live
     m.seal_drain(status.token).await.unwrap();
     f.close().await;
 }
+
+#[tokio::test]
+async fn shutdown_requires_a_new_failed_attempt_and_keeps_later_sql_failure() {
+    use sea_orm::{ConnectionTrait, sea_query::Query};
+    use weft_ingest::{FailureKind, JobFailure};
+
+    let f = Fixture::local().await;
+    let m = &f.manager;
+    let source = f.source("file-0").await;
+    let command = m.submit(submit(&source, false)).await.unwrap().command_id;
+    let key = store::job_key(&command).unwrap();
+    let mut job = JobCompletion {
+        log: operations::JobLog {
+            job_id: command.clone(),
+            provider_id: "fixture".into(),
+            subscription_id: None,
+            diagnostics: None,
+        },
+        store: m.store.clone(),
+        previous_attempt: 0,
+    };
+    let provider = || {
+        Error::Ingest(weft_ingest::Error::Provider(weft_plugin_host::Error::Rpc(
+            Arc::new(weft_core::ConnectError::unauthenticated("fixture")),
+        )))
+    };
+    let failure = Failure::record(provider(), "test_provider");
+    let label = "plugin.rpc/unauthenticated";
+    // A persisted error ID on an unclaimed job is insufficient.
+    assert!(!job.persist(label, &failure).await.unwrap());
+    let claim = m
+        .ingest
+        .jobs()
+        .claim(&key, &m.store.node_id, "worker", 30_000)
+        .await
+        .unwrap();
+    let failed = m
+        .ingest
+        .jobs()
+        .fail(
+            &claim,
+            JobFailure {
+                kind: FailureKind::Authentication,
+                operation: "discover".into(),
+                detail: "fixture".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(job.persist(label, &failure).await.unwrap());
+    job.previous_attempt = failed.attempt;
+    assert!(!job.persist(label, &failure).await.unwrap());
+    job.previous_attempt = 0;
+
+    let first = owned_with_job(
+        std::future::ready(Err::<(), _>(provider())),
+        "test_provider",
+        &m.logging,
+        m.failures.clone(),
+        Some(job),
+    )
+    .await
+    .unwrap_err();
+    let db = m.store.connection.clone();
+    let sql = owned(
+        async move {
+            let query = Query::select()
+                .column("value")
+                .from("absent_shutdown_fixture")
+                .to_owned();
+            db.query_one(&query).await?;
+            Ok(())
+        },
+        "test_database",
+        &m.logging,
+        m.failures.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(sql.cause, Error::Database(_)));
+    assert_eq!(m.close_for_shutdown().await.unwrap_err().id, sql.id);
+    assert_eq!(m.close().await.unwrap_err().id, first.id);
+    f.host.close().await.unwrap();
+    f.owner.close().await.unwrap();
+    f.files.close().await.unwrap();
+    m.logging.close().await.unwrap();
+}

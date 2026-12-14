@@ -773,6 +773,8 @@ async fn failed_credentials_pause_and_refresh_resumes_incremental_head() {
         .unwrap();
     assert!(!rows[0].paused_for_credentials);
     // Host close retains the original observed business failure through recovery.
+    seal_idle(&h).await;
+    h.management.close_for_shutdown().await.unwrap();
     let failure = h.management.close().await.unwrap_err();
     assert_eq!(
         failure.connect_error().code,

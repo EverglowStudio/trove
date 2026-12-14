@@ -223,6 +223,15 @@ impl Management {
                     .map(|_| binding.source_id.clone()),
                 diagnostics: Some(self.diagnostics.clone()),
             };
+            let completion = JobCompletion {
+                log,
+                store: self.store.clone(),
+                previous_attempt: match &previous {
+                    Some((JobRecord::Full(job), _)) => job.attempt,
+                    _ => 0,
+                },
+            };
+            let failures = self.failures.clone();
             let execution = Execution {
                 recovered_placement: (!explicit_start && processor.is_some() && published)
                     .then(|| request.clone()),
@@ -311,7 +320,11 @@ impl Management {
                                 .await
                         {
                             // An observation failure cannot undo a committed publication.
-                            Failure::record(error, "index_job_results");
+                            let failure = Failure::record(error, "index_job_results");
+                            failures
+                                .lock()
+                                .expect("management failure")
+                                .retain(failure, None);
                         }
                         if (job.state == "completed"
                             || recover_cancelled_original
@@ -350,8 +363,8 @@ impl Management {
                     },
                     "run_job",
                     &self.logging,
-                    self.first_failure.clone(),
-                    Some((log, self.store.clone())),
+                    self.failures.clone(),
+                    Some(completion),
                 ),
                 cancel,
                 pause,
@@ -413,7 +426,7 @@ impl Management {
                 },
                 "cancel_job",
                 &self.logging,
-                self.first_failure.clone(),
+                self.failures.clone(),
             ),
             cancel,
             pause: CancellationToken::new(),
@@ -540,14 +553,14 @@ async fn run(
             JobRecord::Full(snapshot) => snapshot.attempt,
             JobRecord::Compacting(_) | JobRecord::Compacted(_) => i64::MAX as u64,
         };
-        if attempt > 0
-            && let Ok(request_id) = binding.request.key.request_id()
-            && let Err(error) = routes
-                .retire_attempt(binding.request.plugin_id.clone(), request_id, attempt)
-                .await
-            && !control.shutdown.is_cancelled()
-        {
-            Failure::record(error.into(), "retire_route_attempt");
+        if attempt > 0 {
+            routes
+                .retire_attempt(
+                    binding.request.plugin_id.clone(),
+                    binding.request.key.request_id()?,
+                    attempt,
+                )
+                .await?;
         }
     }
     Error::combine(result, release)

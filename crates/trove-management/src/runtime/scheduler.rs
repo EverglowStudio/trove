@@ -266,6 +266,31 @@ impl Management {
             let workspace = workspace.clone();
             let store = store.clone();
             let stop = stop.clone();
+            let failures = self.failures.clone();
+            let record_check = move |error: Error, operation| {
+                // A failed settlement can be retried later. A successful retry
+                // must not erase a previous infrastructure or drain fault.
+                let fault = matches!(
+                    &error,
+                    Error::Database(_)
+                        | Error::Store(_)
+                        | Error::Job(_)
+                        | Error::Ingest(_)
+                        | Error::Worker(_)
+                        | Error::WorkerLost
+                        | Error::Cleanup { .. }
+                        | Error::PrivateWake(_)
+                        | Error::Route(_)
+                        | Error::Io(_)
+                );
+                let failure = Failure::record(error, operation);
+                if fault {
+                    failures
+                        .lock()
+                        .expect("management failure")
+                        .retain(failure, None);
+                }
+            };
             async move {
                 let mut pending = JoinSet::new();
                 let mut active = BTreeMap::new();
@@ -281,7 +306,7 @@ impl Management {
                                 Ok(None) => { active.remove(&id); }
                                 Err(error) => {
                                     active.remove(&id);
-                                    Failure::record(error, "check_subscription");
+                                    record_check(error, "check_subscription");
                                 }
                             }
                             continue;
@@ -302,7 +327,7 @@ impl Management {
                             }
                             Err(error) => {
                                 active.remove(&id);
-                                Failure::record(error, "check_subscription");
+                                record_check(error, "check_subscription");
                             }
                         }
                     }
@@ -311,14 +336,14 @@ impl Management {
                     };
                     // Work outside completion observers: a compactor waits for the complete worker.
                     if let Err(error) = manager.compact_subscriptions().await {
-                        Failure::record(error, "compact_subscription");
+                        record_check(error, "compact_subscription");
                     }
                     let Ok(library) = store.library(&workspace) else {
                         continue;
                     };
                     let library = Arc::new(library);
                     if let Err(error) = manager.resume_manual_checks(&workspace).await {
-                        Failure::record(error, "resume_manual_checks");
+                        record_check(error, "resume_manual_checks");
                     }
                     let mut due_commands = BTreeMap::new();
                     let mut due_rows = Vec::new();
@@ -366,7 +391,7 @@ impl Management {
                     .await;
                     release_replaced_commands(&mut active, &due_commands, refreshed.is_ok());
                     if let Err(error) = refreshed {
-                        Failure::record(error, "load_subscription_schedule");
+                        record_check(error, "load_subscription_schedule");
                     }
                     due_rows.sort_by(|a, b| schedule_order_key(a).cmp(&schedule_order_key(b)));
                     for row in due_rows {
@@ -402,7 +427,7 @@ impl Management {
                                     }
                                     Ok(None) => {}
                                     Err(error) => {
-                                        Failure::record(error, "check_subscription");
+                                        record_check(error, "check_subscription");
                                     }
                                 }
                             }
@@ -414,7 +439,7 @@ impl Management {
                     if let Err(error) = result
                         && !matches!(error, Error::Closed)
                     {
-                        Failure::record(error, "drain_subscription");
+                        record_check(error, "drain_subscription");
                     }
                 }
                 Ok::<_, Error>(())
@@ -430,7 +455,7 @@ impl Management {
             },
             "subscription_scheduler",
             &self.logging,
-            self.first_failure.clone(),
+            self.failures.clone(),
         );
         *slot = Some((workspace_id.to_owned(), task));
     }
@@ -521,34 +546,26 @@ impl Management {
     }
 
     pub(super) async fn reclaim_settled_subscription_stages(&self, command_id: &str) {
-        match store::job_key(command_id) {
-            Ok(key) => match self.ingest.reclaim_settled_stages(&key).await {
-                Ok(reclaimed) => {
-                    if reclaimed
-                        && let Some(routes) = &self.routes
-                        && let Ok(JobRecord::Full(snapshot)) = self.ingest.jobs().query(&key).await
-                        && let Ok(request_id) = key.request_id()
-                        && snapshot.attempt > 0
-                        && let Err(error) = routes
-                            .retire_attempt(
-                                snapshot.request.plugin_id,
-                                request_id,
-                                snapshot.attempt,
-                            )
-                            .await
-                        && !self.stop.is_cancelled()
-                    {
-                        Failure::record(error.into(), "retire_route_attempt");
-                    }
-                }
-                Err(error) if !self.stop.is_cancelled() => {
-                    Failure::record(error.into(), "reclaim_settled_stages");
-                }
-                Err(_) => {}
-            },
-            Err(error) => {
-                Failure::record(error, "reclaim_settled_stages");
+        let result: Result<()> = async {
+            let key = store::job_key(command_id)?;
+            if self.ingest.reclaim_settled_stages(&key).await?
+                && let Some(routes) = &self.routes
+                && let JobRecord::Full(snapshot) = self.ingest.jobs().query(&key).await?
+                && snapshot.attempt > 0
+            {
+                routes
+                    .retire_attempt(
+                        snapshot.request.plugin_id,
+                        key.request_id()?,
+                        snapshot.attempt,
+                    )
+                    .await?;
             }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            self.retain_fault(error, "reclaim_settled_stages");
         }
     }
 
@@ -1300,6 +1317,13 @@ impl Management {
             self.reclaim_settled_subscription_stages(&run.command_id)
                 .await;
         }
+        // Only a committed settlement (including a durable credential pause)
+        // clears this attempt. Reclamation errors have their own retained fault.
+        self.failures
+            .lock()
+            .expect("management failure")
+            .pending_subscriptions
+            .remove(&run.command_id);
         self.admission
             .lock()
             .expect("management admission")

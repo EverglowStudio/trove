@@ -69,51 +69,103 @@ pub(crate) struct Admission {
 }
 pub(crate) type Completion<T> = Owned<std::result::Result<T, Failure>>;
 
+/// Strict observers keep the original failure. Shutdown additionally needs the
+/// first independent fault, even after a later run replaces an execution.
+#[derive(Default)]
+pub(crate) struct Failures {
+    first: Option<Failure>,
+    shutdown: Option<Failure>,
+    pending_subscriptions: BTreeMap<String, Failure>,
+}
+
+impl Failures {
+    pub(crate) fn retain(&mut self, failure: Failure, persisted: Option<&operations::JobLog>) {
+        self.first.get_or_insert_with(|| failure.clone());
+        match persisted {
+            Some(job) if job.subscription_id.is_some() => {
+                self.pending_subscriptions
+                    .insert(job.job_id.clone(), failure);
+            }
+            Some(_) => {}
+            None => {
+                self.shutdown.get_or_insert(failure);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct JobCompletion {
+    log: operations::JobLog,
+    store: ManagementStore,
+    previous_attempt: u64,
+}
+
+impl JobCompletion {
+    async fn persist(&self, label: &str, failure: &Failure) -> Result<bool> {
+        let provider =
+            matches!(&failure.cause, Error::Ingest(error) if error.is_provider_failure());
+        self.store
+            .persist_job_failure(
+                &self.log.job_id,
+                Some(label),
+                Some(&failure.id),
+                provider.then_some(self.previous_attempt),
+            )
+            .await
+    }
+}
+
 /// Both the task and its shared join retain failures even without an observer.
 pub(crate) fn owned<T: Clone + Send + Sync + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
     operation: &'static str,
     logging: &Logging,
-    first_failure: Arc<Mutex<Option<Failure>>>,
+    failures: Arc<Mutex<Failures>>,
 ) -> Completion<T> {
-    owned_with_job(work, operation, logging, first_failure, None)
+    owned_with_job(work, operation, logging, failures, None)
 }
 
 fn owned_with_job<T: Clone + Send + Sync + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
     operation: &'static str,
     logging: &Logging,
-    first_failure: Arc<Mutex<Option<Failure>>>,
-    job: Option<(operations::JobLog, ManagementStore)>,
+    failures: Arc<Mutex<Failures>>,
+    job: Option<JobCompletion>,
 ) -> Completion<T> {
     use tracing::instrument::WithSubscriber;
-    let scope = job.as_ref().map(|(job, _)| job.clone());
+    let scope = job.as_ref().map(|job| job.log.clone());
     let inherited_diagnostics = scope
         .as_ref()
         .and_then(|job| job.diagnostics.clone())
         .or_else(operations::current_diagnostics);
     let retain = move |error: Error| {
         let job = job.clone();
-        let first_failure = first_failure.clone();
+        let failures = failures.clone();
         async move {
             let (mut failure, label) =
-                Failure::record_for(error, operation, job.as_ref().map(|(job, _)| job));
-            if let Some((job, store)) = &job
-                && let Err(cleanup) = store
-                    .persist_job_failure(&job.job_id, Some(&label), Some(&failure.id))
-                    .await
-            {
-                failure = Failure::record(
-                    Error::Cleanup {
-                        cause: Arc::new(failure.cause),
-                        cleanup: Arc::new(cleanup),
-                    },
-                    "persist_job_diagnostic",
-                );
+                Failure::record_for(error, operation, job.as_ref().map(|job| &job.log));
+            let mut persisted = None;
+            if let Some(job) = &job {
+                match job.persist(&label, &failure).await {
+                    Ok(true) => persisted = Some(&job.log),
+                    Ok(false) => {}
+                    Err(cleanup) => {
+                        failure = Failure::record(
+                            Error::Cleanup {
+                                cause: Arc::new(failure.cause),
+                                cleanup: Arc::new(cleanup),
+                            },
+                            "persist_job_diagnostic",
+                        );
+                    }
+                }
             }
-            let mut first = first_failure.lock().expect("management failure");
-            if first.is_none() && !storage_exhausted(&failure.cause) {
-                *first = Some(failure.clone());
+            if !storage_exhausted(&failure.cause) {
+                failures
+                    .lock()
+                    .expect("management failure")
+                    .retain(failure.clone(), persisted);
             }
             failure
         }
@@ -222,7 +274,7 @@ pub struct Management {
     pub(crate) diagnostics: crate::error::ProviderDiagnostics,
     pub(crate) admission: Mutex<Admission>,
     pub(crate) stop: CancellationToken,
-    pub(crate) first_failure: Arc<Mutex<Option<Failure>>>,
+    pub(crate) failures: Arc<Mutex<Failures>>,
     pub(crate) browser_credential_states:
         Mutex<Option<tokio::sync::watch::Receiver<crate::browser_credentials::AutomaticSnapshot>>>,
     pub(crate) enrichment: enrichment::EnrichmentRuntime,
@@ -407,7 +459,7 @@ impl Management {
                 executions: BTreeMap::new(),
             }),
             stop,
-            first_failure: Default::default(),
+            failures: Default::default(),
             browser_credential_states: Mutex::new(None),
             enrichment: Default::default(),
         });
@@ -415,7 +467,7 @@ impl Management {
             dispatch::run(Arc::downgrade(&this), this.stop.clone(), receiver),
             "dispatch_jobs",
             &this.logging,
-            this.first_failure.clone(),
+            this.failures.clone(),
         ));
         this.start_account_inventory_schedule();
         this.start_maintenance();
@@ -1217,6 +1269,40 @@ impl Management {
         execution.wait().await
     }
     pub async fn close(&self) -> std::result::Result<(), Failure> {
+        self.close_inner(false).await
+    }
+
+    /// Drain the same owned work as close, excluding only proven, settled
+    /// provider failures. Strict execution and close observers keep their IDs.
+    pub async fn close_for_shutdown(&self) -> std::result::Result<(), Failure> {
+        self.close_inner(true).await
+    }
+
+    fn retain_fault(&self, error: Error, operation: &'static str) {
+        let failure = Failure::record(error, operation);
+        self.failures
+            .lock()
+            .expect("management failure")
+            .retain(failure, None);
+    }
+
+    async fn join_owned<T: Clone + Send + Sync + 'static>(&self, done: Completion<T>) {
+        // Normal errors were classified before completion. Only the observer's
+        // lost-completion fallback can bypass that path.
+        let outcome = done.wait_outcome().await;
+        if outcome.business.is_err() || outcome.cleanup.is_err() {
+            let failure = match done.wait().await {
+                Err(failure) if matches!(failure.cause, Error::WorkerLost) => failure,
+                _ => Failure::record(Error::WorkerLost, "management_completion"),
+            };
+            self.failures
+                .lock()
+                .expect("management failure")
+                .retain(failure, None);
+        }
+    }
+
+    async fn close_inner(&self, shutdown: bool) -> std::result::Result<(), Failure> {
         let executions = {
             let mut admission = self.admission.lock().expect("management admission");
             admission.closed = true;
@@ -1231,13 +1317,13 @@ impl Management {
         // Accepted integration workers first drain their original Action/weft-ingest
         // work and routes. Product ownership closes shared services afterwards.
         if let Some(dispatcher) = self.dispatcher_task.get() {
-            let _ = dispatcher.clone().await;
+            self.join_owned(dispatcher.clone()).await;
         }
         if let Some(inventory) = self.account_inventory_task.get() {
-            let _ = inventory.clone().await;
+            self.join_owned(inventory.clone()).await;
         }
         if let Some(maintenance) = self.maintenance_task.get() {
-            let _ = maintenance.clone().await;
+            self.join_owned(maintenance.clone()).await;
         }
         let scheduler = self
             .scheduler
@@ -1245,13 +1331,15 @@ impl Management {
             .expect("subscription scheduler")
             .clone();
         if let Some((_, scheduler)) = scheduler {
-            let _ = scheduler.await;
+            self.join_owned(scheduler).await;
         }
         self.close_external().await;
         self.close_retentions().await;
         self.close_enrichment().await;
         let _registration = self.registration_lock.lock().await;
-        self.registry.drain_respawns().await;
+        if let Err(error) = self.registry.drain_respawns().await {
+            self.retain_fault(error, "drain_respawns");
+        }
         let groups: Vec<_> = self
             .plugins
             .lock()
@@ -1261,30 +1349,35 @@ impl Management {
             .cloned()
             .collect();
         for group in groups {
-            group.drain_respawns().await;
-        }
-        self.ingest.begin_close();
-        let result = self.ingest.close().await;
-        for execution in executions {
-            if let Err(error) = execution.wait().await
-                && !storage_exhausted(&error.cause)
-            {
-                let mut failure = self.first_failure.lock().expect("management failure");
-                if failure.is_none() {
-                    *failure = Some(error);
-                }
+            if let Err(error) = group.drain_respawns().await {
+                self.retain_fault(error, "drain_respawns");
             }
         }
-        let mut failure = self.first_failure.lock().expect("management failure");
-        if failure.is_none()
-            && let Err(error) = result
-        {
-            *failure = Some(Failure::record(error.into(), "close"));
+        self.ingest.begin_close();
+        let result = if shutdown {
+            self.ingest.close_for_shutdown().await
+        } else {
+            self.ingest.close().await
+        };
+        for execution in executions {
+            self.join_owned(execution.done).await;
         }
-        match failure.clone() {
-            Some(error) => Err(error),
-            None => Ok(()),
+        let mut failures = self.failures.lock().expect("management failure");
+        let slot = if shutdown {
+            &mut failures.shutdown
+        } else {
+            &mut failures.first
+        };
+        if let Err(error) = result {
+            slot.get_or_insert_with(|| Failure::record(error.into(), "close"));
         }
+        if let Some(failure) = slot {
+            return Err(failure.clone());
+        }
+        if shutdown && let Some(failure) = failures.pending_subscriptions.values().next() {
+            return Err(failure.clone());
+        }
+        Ok(())
     }
 }
 impl Drop for Management {

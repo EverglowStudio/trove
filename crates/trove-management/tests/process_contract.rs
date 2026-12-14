@@ -660,6 +660,89 @@ async fn connect_and_cli_import_real_plugin_bytes_and_reopen_mapping() {
     drop(root);
 }
 
+async fn seal_idle(h: &Harness) {
+    let status = h.management.begin_drain(30_000).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !h
+            .management
+            .drain_status(status.token.clone())
+            .await
+            .unwrap()
+            .ready
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let sealed = h.management.seal_drain(status.token).await.unwrap();
+    assert!(sealed.ready);
+    assert_eq!((sealed.active, sealed.queued, sealed.routes), (0, 0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_keeps_later_notification_fault_after_settled_provider_failure() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let fail = Arc::new(AtomicBool::new(false));
+    let notify = fail.clone();
+    let h = Harness::database_with_completion(
+        None,
+        Some(Arc::new(move || {
+            let reject = notify.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if reject {
+                    Err(weft_core::ConnectError::unauthenticated(
+                        "private notification detail",
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+        })),
+    )
+    .await;
+    let source = source("auth-failure", h.platform.identity().await.unwrap());
+    h.management
+        .store
+        .mutate(mutation(source.clone()))
+        .await
+        .unwrap();
+    let run = async || {
+        let job = submit(&source);
+        h.management.submit(job.clone()).await.unwrap();
+        let execution = h.management.start(start(&job.command_id)).await.unwrap();
+        let failure = execution.wait().await.unwrap_err();
+        assert_eq!(
+            h.management.job(&job.command_id).await.unwrap().state,
+            "failed"
+        );
+        failure
+    };
+    let first = run().await;
+    fail.store(true, Ordering::SeqCst);
+    let second = run().await;
+    assert_ne!(first.id, second.id);
+    assert_eq!(first.cause.code(), second.cause.code());
+    assert!(matches!(&second.cause,
+        trove_management::Error::Ingest(weft_ingest::Error::Cleanup { cleanup, .. })
+            if matches!(cleanup.as_ref(), weft_ingest::Error::Completion(_))));
+    seal_idle(&h).await;
+    assert_eq!(h.management.close().await.unwrap_err().id, first.id);
+    assert_eq!(
+        h.management.close_for_shutdown().await.unwrap_err().id,
+        second.id
+    );
+    assert_eq!(
+        h.management.close_for_shutdown().await.unwrap_err().id,
+        second.id
+    );
+    assert!(h.ingest.close_for_shutdown().await.is_err());
+    assert_eq!(h.finish().await, Some(first.id));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failures_reuse_one_error_id_and_cli_never_echoes_provider_text() {
     let h = Harness::open().await;
@@ -681,7 +764,19 @@ async fn failures_reuse_one_error_id_and_cli_never_echoes_provider_text() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains(&first.id));
     assert!(!stderr.contains("fixture authentication rejected"));
+    let job = h.management.job(&submit.command_id).await.unwrap();
+    assert_eq!(job.state, "failed");
+    assert_eq!(job.error_id.as_deref(), Some(first.id.as_str()));
+    seal_idle(&h).await;
+    h.management.close_for_shutdown().await.unwrap();
+    h.ingest.close_for_shutdown().await.unwrap();
+    assert_eq!(
+        h.management.wait(&submit.command_id).await.unwrap_err().id,
+        first.id
+    );
     assert_eq!(h.management.close().await.unwrap_err().id, first.id);
+    assert!(h.ingest.close().await.unwrap_err().is_provider_failure());
+    h.management.close_for_shutdown().await.unwrap();
     h.transport_stop.cancel();
     h.server.abort();
     let _ = h.server.await;

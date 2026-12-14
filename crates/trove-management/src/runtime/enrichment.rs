@@ -303,8 +303,10 @@ impl Management {
             }
         }
         let opened = self.enrichment.store_slot.lock().await.take();
-        if let Some(store) = opened {
-            let _ = store.close().await;
+        if let Some(store) = opened
+            && let Err(error) = store.close().await
+        {
+            self.retain_fault(error, "close_enrichment");
         }
     }
 

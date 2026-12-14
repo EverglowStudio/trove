@@ -305,7 +305,9 @@ impl ManagementStore {
     }
 
     pub(crate) async fn set_job_diagnostic(&self, id: &str, label: Option<&str>) -> Result<()> {
-        self.persist_job_failure(id, label, None).await
+        self.persist_job_failure(id, label, None, None)
+            .await
+            .map(|_| ())
     }
 
     pub(crate) async fn persist_job_failure(
@@ -313,12 +315,13 @@ impl ManagementStore {
         id: &str,
         label: Option<&str>,
         error_id: Option<&str>,
-    ) -> Result<()> {
+        previous_provider_attempt: Option<u64>,
+    ) -> Result<bool> {
         let tx = self.begin().await?;
         let result = async {
             use super::entities::subscription_run;
             records::record_job_error(&tx, id, error_id).await?;
-            binding::Entity::update_many()
+            let binding = binding::Entity::update_many()
                 .col_expr(binding::Column::DiagnosticLabel, Expr::val(label))
                 .filter(binding::Column::CommandId.eq(id))
                 .exec(&tx)
@@ -328,14 +331,23 @@ impl ManagementStore {
                 .filter(subscription_run::Column::CommandId.eq(id))
                 .exec(&tx)
                 .await?;
-            Ok(())
+            // Confirm the attempt under the same transaction as its diagnostic.
+            // A stale failure or a persisted label alone cannot settle this run.
+            let Some(previous) = previous_provider_attempt else {
+                return Ok(false);
+            };
+            let record = weft_ingest::JobStore::query_connection(&tx, &job_key(id)?).await?;
+            Ok(binding.rows_affected == 1
+                && matches!(record, JobRecord::Full(job)
+                if job.state == weft_ingest::JobState::Failed && job.failure.is_some()
+                    && job.attempt > previous && job.lease_until_ms.is_none()))
         }
         .await;
-        finish(tx, result).await?;
+        let confirmed = finish(tx, result).await?;
         if let Some(label) = label {
             crate::error::remember_stored_label(label.to_owned())?;
         }
-        Ok(())
+        Ok(confirmed)
     }
 
     /// Page this product's file intents; external jobs share the weft-ingest

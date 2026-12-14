@@ -23,6 +23,57 @@ mod execution_tests;
 
 pub type Completion = weft_core::task::Owned<Result<()>>;
 
+/// Only the host's fixed categories and bounded diagnostic projection cross
+/// the process boundary. Preserve both branches and the original Management ID.
+pub(super) fn failure_summary(error: &Error) -> String {
+    use std::sync::LazyLock;
+    use weft_host_logging::ErrorId;
+    static EXIT_ID: LazyLock<ErrorId> = LazyLock::new(ErrorId::new);
+
+    let diagnostic = match error {
+        Error::Cleanup { cause, cleanup } => {
+            return format!(
+                "{} cleanup=[{}]",
+                failure_summary(cause),
+                failure_summary(cleanup)
+            );
+        }
+        Error::ManagementClose(failure) => {
+            let diagnostic = failure.cause.diagnostic();
+            return format!(
+                "management error_id={} kind={} cleanup=[{}]",
+                failure.id, diagnostic.primary, diagnostic.cleanup
+            );
+        }
+        Error::Ingest(error) => {
+            trove_management::Error::Ingest(error.as_ref().clone()).diagnostic()
+        }
+        Error::Management(error) => error.diagnostic(),
+        Error::Route(error) => trove_management::Error::Route(error.as_ref().clone()).diagnostic(),
+        Error::Plugin(error) => {
+            trove_management::Error::Plugin(error.as_ref().clone()).diagnostic()
+        }
+        Error::Database(error) => trove_management::Error::Database(error.clone()).diagnostic(),
+        Error::Store(error) => trove_management::Error::Store(error.as_ref().clone()).diagnostic(),
+        Error::Io { kind, .. } => return format!("error_id={} kind=io/{kind:?}", *EXIT_ID),
+        Error::Connect(error) => {
+            return format!("error_id={} kind=connect/{}", *EXIT_ID, error.code.as_str());
+        }
+        Error::Invalid(_) => return format!("error_id={} kind=invalid", *EXIT_ID),
+        Error::Files(_) => return format!("error_id={} kind=files", *EXIT_ID),
+        Error::ManagedFiles(_) => return format!("error_id={} kind=managed_files", *EXIT_ID),
+        Error::LoggingInit(_) => return format!("error_id={} kind=logging_init", *EXIT_ID),
+        Error::Logging(_) => return format!("error_id={} kind=logging", *EXIT_ID),
+        Error::Host(_) => return format!("error_id={} kind=host", *EXIT_ID),
+        Error::FileHost(_) => return format!("error_id={} kind=file_host", *EXIT_ID),
+        Error::Task(_) => return format!("error_id={} kind=task", *EXIT_ID),
+    };
+    format!(
+        "error_id={} kind={} cleanup=[{}]",
+        *EXIT_ID, diagnostic.primary, diagnostic.cleanup
+    )
+}
+
 /// One PG Owner, platform pool and CAS feed ingest, Management and authenticated bytes.
 pub struct NasHost {
     services: Arc<Services>,
@@ -629,7 +680,7 @@ impl Services {
             },
             async {
                 match &self.management {
-                    Some(m) => m.close().await.map_err(Error::from),
+                    Some(m) => m.close_for_shutdown().await.map_err(Error::from),
                     None => Ok(()),
                 }
             },
@@ -650,7 +701,10 @@ impl Services {
             pair.close().await;
         }
         if let Some(ingest) = &self.ingest {
-            result = Error::combine(result, ingest.close().await.map_err(Error::from));
+            result = Error::combine(
+                result,
+                ingest.close_for_shutdown().await.map_err(Error::from),
+            );
         }
         if let Some(plugins) = &self.plugins {
             result = Error::combine(result, plugins.close().await.map_err(Error::from));
@@ -678,7 +732,7 @@ impl Services {
             );
             if let Err(error) = &result {
                 tracing::dispatcher::with_default(&logging.dispatch(), || {
-                    tracing::error!(target: "trove::nas", operation = "close", error = %error, "NAS cleanup failed");
+                    tracing::error!(target: "trove::nas", operation = "close", error = %failure_summary(error), "NAS cleanup failed");
                 });
             }
             result = Error::combine(

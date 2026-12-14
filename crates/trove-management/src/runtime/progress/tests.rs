@@ -75,7 +75,7 @@ fn binding_attempt_sequence_and_target_are_isolated_without_history() {
 async fn ingest_success_waits_for_original_owned_completion_and_retains_outer_failure() {
     let root = tempfile::tempdir().unwrap();
     let logging = Logging::open(root.path(), "info").unwrap();
-    let first_failure = Arc::new(Mutex::new(None));
+    let failures = Arc::new(Mutex::new(super::super::Failures::default()));
     let input = input(1, 1, "target");
     let progress = ProgressState::new(&input.job, "node");
     let (release, route_finished) = tokio::sync::oneshot::channel::<()>();
@@ -88,7 +88,7 @@ async fn ingest_success_waits_for_original_owned_completion_and_retains_outer_fa
             },
             "progress_outer_completion_contract",
             &logging,
-            first_failure.clone(),
+            failures.clone(),
         ),
         cancel: CancellationToken::new(),
         pause: CancellationToken::new(),
@@ -132,7 +132,7 @@ async fn ingest_success_waits_for_original_owned_completion_and_retains_outer_fa
     );
     assert_eq!(execution.wait().await.unwrap_err().id, failure.id);
     assert_eq!(
-        first_failure.lock().unwrap().as_ref().unwrap().id,
+        failures.lock().unwrap().first.as_ref().unwrap().id,
         failure.id
     );
     assert!(stream.message().await.is_none());

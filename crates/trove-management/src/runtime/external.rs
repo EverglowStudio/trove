@@ -186,13 +186,13 @@ impl Management {
                 },
                 "external_operation",
                 &self.logging,
-                self.first_failure.clone(),
+                self.failures.clone(),
             ),
             command => owned(
                 worker.run(command, id, digest),
                 "external_operation",
                 &self.logging,
-                self.first_failure.clone(),
+                self.failures.clone(),
             ),
         };
         active.insert(
@@ -402,10 +402,10 @@ impl Management {
             if let Err(error) = done.await
                 && !storage_exhausted(&error.cause)
             {
-                let mut first = self.first_failure.lock().expect("management failure");
-                if first.is_none() {
-                    *first = Some(error);
-                }
+                self.failures
+                    .lock()
+                    .expect("management failure")
+                    .retain(error, None);
             }
         }
     }

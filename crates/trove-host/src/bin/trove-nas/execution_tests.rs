@@ -759,3 +759,26 @@ async fn original_management_join_keeps_execution_pairs_live_and_retains_typed_f
     assert!(pair.lifetime().is_cancelled());
     assert!(owner.lifetime().is_cancelled());
 }
+
+#[test]
+fn shutdown_diagnostic_keeps_correlation_and_redacts_both_failure_branches() {
+    let id = uuid::Uuid::now_v7().to_string();
+    let error = Error::from(trove_management::Failure {
+        id: id.clone(),
+        cause: trove_management::Error::Ingest(weft_ingest::Error::Cleanup {
+            cause: Arc::new(weft_ingest::Error::Provider(weft_plugin_host::Error::Rpc(
+                Arc::new(weft_core::ConnectError::unauthenticated(
+                    "private provider detail",
+                )),
+            ))),
+            cleanup: Arc::new(weft_ingest::Error::Completion(Arc::new(
+                weft_core::ConnectError::internal("private notification detail"),
+            ))),
+        }),
+    });
+    let text = super::failure_summary(&error);
+    assert!(text.contains(&id));
+    assert!(text.contains("plugin.rpc/unauthenticated"));
+    assert!(text.contains("ingest.completion"));
+    assert!(!text.contains("private"));
+}

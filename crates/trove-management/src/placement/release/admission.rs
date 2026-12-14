@@ -55,7 +55,7 @@ impl Management {
                 },
                 "release_placement",
                 &self.logging,
-                self.first_failure.clone(),
+                self.failures.clone(),
             ),
             cancel,
             pause: CancellationToken::new(),

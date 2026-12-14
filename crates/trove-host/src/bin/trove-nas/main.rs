@@ -78,7 +78,7 @@ async fn main() -> std::process::ExitCode {
     match execute(Args::parse()).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Trove NAS failed: {error}");
+            eprintln!("Trove NAS failed: {}", runtime::failure_summary(&error));
             std::process::ExitCode::FAILURE
         }
     }
@@ -136,7 +136,7 @@ async fn execute(args: Args) -> Result<()> {
             }
         }
     };
-    let result = async {
+    let result: Result<()> = async {
         host.logging().install_global()?;
         if initialize {
             println!(
@@ -162,10 +162,17 @@ async fn execute(args: Args) -> Result<()> {
                     "remote_remux_enabled": host.remote_remux_enabled(),
                 })
             );
-            tokio::select! { result = host.wait_stopped() => result, _ = signals.wait() => Ok(()) }
+            Ok(())
         }
     }
     .await;
+    if result.is_ok() && !initialize {
+        tokio::select! {
+            // Both methods observe the same owned shutdown, including cleanup.
+            stopped = host.wait_stopped() => return stopped,
+            _ = signals.wait() => {}
+        }
+    }
     Error::combine(result, host.close().await)
 }
 

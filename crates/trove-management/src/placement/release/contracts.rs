@@ -298,7 +298,7 @@ async fn original_owned_join_retains_actual_temp_cas_guard_after_observer_drop()
         },
         "release_guard_contract",
         &logs,
-        Arc::new(std::sync::Mutex::new(None)),
+        Default::default(),
     );
     let observer = retained.clone();
     drop(observer);

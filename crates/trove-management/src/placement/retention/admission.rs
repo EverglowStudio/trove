@@ -139,7 +139,7 @@ impl Management {
                 ),
                 "ensure_retention",
                 &self.logging,
-                self.first_failure.clone(),
+                self.failures.clone(),
             ),
             cancel,
             request_digest: digest,
@@ -162,10 +162,10 @@ impl Management {
         for run in runs {
             // Management::close already signalled the common shutdown token.
             if let Err(error) = run.wait().await {
-                let mut failure = self.first_failure.lock().expect("management failure");
-                if failure.is_none() {
-                    *failure = Some(error);
-                }
+                self.failures
+                    .lock()
+                    .expect("management failure")
+                    .retain(error, None);
             }
         }
     }

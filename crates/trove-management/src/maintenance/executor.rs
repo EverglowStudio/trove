@@ -55,7 +55,7 @@ impl Management {
             },
             "maintenance",
             &self.logging,
-            self.first_failure.clone(),
+            self.failures.clone(),
         );
         let _ = self.maintenance_task.set(task);
     }

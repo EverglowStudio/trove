@@ -133,8 +133,13 @@ impl From<tokio::task::JoinError> for Error {
     }
 }
 impl Error {
+    /// Bounded diagnostic categories without provider messages or source payloads.
+    pub fn diagnostic(&self) -> weft_host_logging::diagnostic::Diagnostic {
+        diagnostic::project(self)
+    }
+
     pub(crate) fn primary_diagnostic(&self) -> String {
-        diagnostic::project(self).primary
+        self.diagnostic().primary
     }
 
     /// Read the validated driver code from the primary safe source chain.

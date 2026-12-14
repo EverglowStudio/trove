@@ -451,7 +451,7 @@ impl PluginRegistry {
 
     /// Wait for any in-flight owned respawn transitions during Management close so
     /// `Host::close` never races a background respawn registration.
-    pub(crate) async fn drain_respawns(&self) {
+    pub(crate) async fn drain_respawns(&self) -> Result<()> {
         let active: Vec<Owned<RespawnResult>> = {
             let plugins = self.plugins.lock().await;
             plugins
@@ -461,9 +461,15 @@ impl PluginRegistry {
                 .filter_map(|p| p.active_respawn.clone())
                 .collect()
         };
+        let mut result = Ok(());
         for respawn in active {
-            let _ = respawn.wait().await;
+            if let Err(error) = respawn.wait().await
+                && !matches!(error, Error::Closed)
+            {
+                result = Error::combine(result, Err(error));
+            }
         }
+        result
     }
 
     /// Remove a plugin safely without racing an in-flight per-plugin respawn.
