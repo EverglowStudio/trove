@@ -466,11 +466,11 @@ impl Management {
             .all(&self.store.connection)
             .await?;
         for id in pending {
-            if let Err(error) = self.ingest.compact_completed(&store::job_key(&id)?).await {
+            if let Err(error) = self.compact_job_with_results(&store::job_key(&id)?).await {
                 if self.stop.is_cancelled() {
                     return Ok(());
                 }
-                Failure::record(error.into(), "compact_subscription");
+                Failure::record(error, "compact_subscription");
                 continue;
             }
             runs::Entity::update_many()
