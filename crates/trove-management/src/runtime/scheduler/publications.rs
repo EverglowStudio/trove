@@ -235,7 +235,6 @@ impl Publications {
                 job_id = %request.key.command_id,
                 provider_id = %request.plugin_id,
                 target_key = %target.key,
-                source_id = %target.source.id,
                 error_id = %event.id,
                 error_code = error.code().grpc_code(),
                 diagnostic_label = %label,
@@ -493,6 +492,29 @@ impl Publications {
     }
 }
 
+impl crate::ManagementStore {
+    // These are immutable outcomes of this command, independent of the subscription's
+    // current exclusion set, which can be cleared by a later run.
+    pub(in crate::runtime) async fn projection_quarantines_for_job(
+        &self,
+        request: &SubmitJob,
+    ) -> Result<BTreeMap<String, SubscriptionProjectionQuarantine>> {
+        if request.incremental.is_none() {
+            return Ok(BTreeMap::new());
+        }
+        Ok(self
+            .list_projection_quarantines_for_command(
+                &request.space.workspace_id,
+                &request.plugin_id,
+                &request.key.command_id,
+            )
+            .await?
+            .into_iter()
+            .map(|entry| (entry.target_key.clone(), entry))
+            .collect())
+    }
+}
+
 pub(super) async fn settle(
     management: &crate::ManagementStore,
     jobs: &JobStore,
@@ -506,16 +528,9 @@ pub(super) async fn settle(
         result.checkpoint = job.candidate_checkpoint.clone();
     }
     let key = &job.request.key;
-    let quarantines: BTreeMap<String, SubscriptionProjectionQuarantine> = management
-        .list_projection_quarantines_for_command(
-            &job.request.space.workspace_id,
-            &job.request.plugin_id,
-            &key.command_id,
-        )
-        .await?
-        .into_iter()
-        .map(|entry| (entry.target_key.clone(), entry))
-        .collect();
+    let quarantines = management
+        .projection_quarantines_for_job(&job.request)
+        .await?;
     let pending_empty = completed && jobs.pending_projections(key, "", 1).await?.is_empty();
     let mut all_expected_published_and_projected = pending_empty && quarantines.is_empty();
     // A cursor only resumes discovery. Only the provider's root boundary can cover a hole.
@@ -3174,6 +3189,11 @@ mod tests {
         .unwrap();
         let (req1, file1, file1_id) =
             publish_page("page-1", "page1.mp4", b"page1-bytes", page1_meta).await;
+        // A completed ingest can still have outstanding catalog projections.
+        assert!(matches!(
+            store.index_job_results(&jobs, &req1.key).await,
+            Err(crate::Error::Conflict)
+        ));
         Publications::new(&store, &platform, None)
             .drain(&library, &jobs, &req1)
             .await

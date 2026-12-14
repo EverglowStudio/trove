@@ -30,9 +30,32 @@ fn expiry(ms: i64) -> String {
     format!("{ms:019}")
 }
 
-fn project(target: TargetSnapshot) -> Result<JobResult> {
+fn quarantine_failure(code: i32) -> Result<PublicationFailure> {
+    use buffa::Enumeration;
+    let error_code = TaskErrorCode::from_i32(code).ok_or(Error::Schema)?;
+    let code = connectrpc::ErrorCode::from_grpc_code(code as u32).ok_or(Error::Schema)?;
+    // Derive the public label from the typed code. Never copy arbitrary stored text.
+    Ok(PublicationFailure {
+        kind: PublicationFailureKind::Item.into(),
+        operation: "subscription_projection".into(),
+        diagnostic_label: Some(format!("connect/{}", code.as_str())),
+        error_code: Some(error_code.into()),
+        ..Default::default()
+    })
+}
+
+fn project(
+    target: TargetSnapshot,
+    quarantines: &BTreeMap<String, records::SubscriptionProjectionQuarantine>,
+) -> Result<JobResult> {
     let receipt = target.publication.as_ref();
-    let outcome = if target.failure.is_some() {
+    // mark_projected acknowledges the queue even for a terminally rejected target.
+    let quarantine = quarantines.get(&target.key).filter(|entry| {
+        entry.source_id == target.source.id && entry.source_version == target.source.version
+    });
+    let outcome = if quarantine.is_some() {
+        "quarantined"
+    } else if target.failure.is_some() {
         "failed"
     } else if target.excluded {
         "excluded"
@@ -60,11 +83,15 @@ fn project(target: TargetSnapshot) -> Result<JobResult> {
         directory: target.source.directory,
         outcome: outcome.into(),
         bytes: receipt.and_then(|r| r.object.file.as_ref()).map(|f| f.size),
-        failure: target.failure.map(public_failure).into(),
+        failure: match quarantine {
+            Some(entry) => Some(quarantine_failure(entry.error_code)?),
+            None => target.failure.map(public_failure),
+        }
+        .into(),
         object_revision: receipt.map(|r| r.object.revision),
         first_published_at_ms: receipt.and_then(|r| r.first_published_at_ms),
         replaced_at_ms: receipt.and_then(|r| r.replaced_at_ms),
-        projected: target.projected,
+        projected: target.projected && quarantine.is_none(),
         high_water_bytes: target.high_water_bytes,
         ..Default::default()
     };
@@ -113,12 +140,14 @@ pub(crate) fn public_failure(failure: weft_ingest::JobFailure) -> PublicationFai
 }
 
 fn validate_result(value: &JobResult) -> Result<()> {
-    if !super::super::valid_target_key(&value.target_key)
+    if value.quarantine_active.is_some()
+        || !super::super::valid_target_key(&value.target_key)
         || !super::super::valid_target_key(&value.version_digest)
         || !matches!(
             value.outcome.as_str(),
             "failed"
                 | "excluded"
+                | "quarantined"
                 | "created"
                 | "updated"
                 | "unchanged"
@@ -130,18 +159,26 @@ fn validate_result(value: &JobResult) -> Result<()> {
             .into_iter()
             .flatten()
             .any(|id| store::uuid(id).is_err())
-        || value.failure.as_option().is_some_and(|f| {
-            !f.detail.is_empty()
-                || !matches!(
-                    f.operation.as_str(),
-                    "" | "ingest" | "weft:bind-paired-publication" | "subscription_pull"
-                )
-                || f.diagnostic_label.as_deref().is_some_and(|label| {
-                    !label.starts_with("publication/")
-                        || crate::error::validate_diagnostic_label(label, None).is_none()
-                })
-        })
     {
+        return Err(Error::Schema);
+    }
+    if value.outcome == "quarantined" {
+        let failure = value.failure.as_option().ok_or(Error::Schema)?;
+        let code = failure.error_code.ok_or(Error::Schema)?.to_i32();
+        if value.projected || *failure != quarantine_failure(code)? {
+            return Err(Error::Schema);
+        }
+    } else if value.failure.as_option().is_some_and(|f| {
+        !f.detail.is_empty()
+            || !matches!(
+                f.operation.as_str(),
+                "" | "ingest" | "weft:bind-paired-publication" | "subscription_pull"
+            )
+            || f.diagnostic_label.as_deref().is_some_and(|label| {
+                !label.starts_with("publication/")
+                    || crate::error::validate_diagnostic_label(label, None).is_none()
+            })
+    }) {
         return Err(Error::Schema);
     }
     Ok(())
@@ -286,6 +323,12 @@ impl ManagementStore {
         if header(&self.connection, &key.command_id).await?.is_some() {
             return Ok(());
         }
+        if job.request.incremental.is_some()
+            && !jobs.pending_projections(key, "", 1).await?.is_empty()
+        {
+            return Err(Error::Conflict);
+        }
+        let quarantines = self.projection_quarantines_for_job(&job.request).await?;
         let now = self.now_ms();
         let until = expiry(now.saturating_add(TTL_MS));
         let retained = job.targets.min(MAX_RESULTS);
@@ -298,7 +341,7 @@ impl ManagementStore {
                 .targets(key, &after, limit)
                 .await?
                 .into_iter()
-                .map(project)
+                .map(|target| project(target, &quarantines))
                 .collect::<Result<Vec<_>>>()?;
             if page.len() != limit as usize {
                 return Err(Error::Conflict);
@@ -324,6 +367,57 @@ impl ManagementStore {
             pages,
         )
         .await
+    }
+
+    // Never freeze the current exclusion state in an immutable command receipt.
+    async fn with_quarantine_status(
+        &self,
+        binding: &Binding,
+        mut page: JobResults,
+    ) -> Result<JobResults> {
+        use crate::store::entities::subscription_run as runs;
+        if !page.results.iter().any(|r| r.outcome == "quarantined") {
+            return Ok(page);
+        }
+        let request = &binding.request;
+        let command = &request.key.command_id;
+        let settled = runs::Entity::find_by_id(command.clone())
+            .filter(runs::Column::SubscriptionItemId.eq(&binding.source_id))
+            .filter(runs::Column::FinishedAtMs.is_not_null())
+            .filter(runs::Column::WindowId.is_null())
+            .one(&self.connection)
+            .await?;
+        if settled.is_none() {
+            return Ok(page);
+        }
+        let Some(ext) = self
+            .read_subscription_ext(
+                &request.space.workspace_id,
+                &request.plugin_id,
+                &binding.source_id,
+            )
+            .await?
+        else {
+            return Ok(page);
+        };
+        let active = ext
+            .quarantined_targets
+            .iter()
+            .filter(|(_, entry)| entry.command_id == *command)
+            .map(|(id, entry)| {
+                (
+                    blake3::hash(id.as_bytes()).to_hex().to_string(),
+                    blake3::hash(entry.version.as_bytes()).to_hex().to_string(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        for result in &mut page.results {
+            if result.outcome == "quarantined" {
+                result.quarantine_active =
+                    Some(active.get(&result.target_key) == Some(&result.version_digest));
+            }
+        }
+        Ok(page)
     }
 
     async fn retained_results(
@@ -418,10 +512,11 @@ impl Management {
         if snapshot.state() == JobState::Completed
             && let Some(head) = header(&self.store.connection, &request.command_id).await?
         {
-            return self
+            let page = self
                 .store
                 .retained_results(&request.command_id, &request.after, limit as usize, head)
-                .await;
+                .await?;
+            return self.store.with_quarantine_status(&binding, page).await;
         }
         let JobRecord::Full(job) = snapshot else {
             return Ok(JobResults {
@@ -431,11 +526,15 @@ impl Management {
                 ..Default::default()
             });
         };
-        let results = jobs
-            .targets(key, &request.after, limit)
-            .await?
+        let targets = jobs.targets(key, &request.after, limit).await?;
+        // Read after the targets: every acknowledged quarantine was committed first.
+        let quarantines = self
+            .store
+            .projection_quarantines_for_job(&job.request)
+            .await?;
+        let results = targets
             .into_iter()
-            .map(project)
+            .map(|target| project(target, &quarantines))
             .collect::<Result<Vec<_>>>()?;
         let mut next = String::new();
         if results.len() == limit as usize
@@ -445,7 +544,7 @@ impl Management {
             next.clone_from(&last.target_key);
         }
         let changed = !matches!(jobs.query(key).await?, JobRecord::Full(current) if current.revision == job.revision);
-        Ok(JobResults {
+        let page = JobResults {
             results,
             next,
             coverage: "live".into(),
@@ -453,7 +552,8 @@ impl Management {
             attempt: Some(job.attempt),
             gap: changed,
             ..Default::default()
-        })
+        };
+        self.store.with_quarantine_status(&binding, page).await
     }
 }
 
@@ -488,6 +588,30 @@ mod tests {
         assert!(!serde_json::to_string(&failure).unwrap().contains("private"));
         let failure = project("ingest", "provider Connect code: Unavailable");
         assert_eq!(failure.error_code, Some(TaskErrorCode::Unavailable.into()));
+    }
+
+    #[test]
+    fn quarantined_results_require_a_canonical_failure_and_unsuccessful_projection() {
+        let mut result = JobResult {
+            target_key: "a".repeat(64),
+            version_digest: "b".repeat(64),
+            outcome: "quarantined".into(),
+            ..Default::default()
+        };
+        assert!(validate_result(&result).is_err());
+        assert!(quarantine_failure(999).is_err());
+        let mut failure = quarantine_failure(TaskErrorCode::InvalidArgument as i32).unwrap();
+        result.failure = Some(failure.clone()).into();
+        validate_result(&result).unwrap();
+        result.quarantine_active = Some(true);
+        assert!(validate_result(&result).is_err());
+        result.quarantine_active = None;
+        result.projected = true;
+        assert!(validate_result(&result).is_err());
+        result.projected = false;
+        failure.diagnostic_label = Some("connect/invalid_argument/private".into());
+        result.failure = Some(failure).into();
+        assert!(validate_result(&result).is_err());
     }
 
     #[tokio::test]

@@ -715,6 +715,9 @@ message JobResult {
   optional int64 replaced_at_ms = 12;
   bool projected = 13;
   uint64 high_water_bytes = 14;
+  // Whether this command's quarantine still excludes this version. Absent before
+  // ordinary settlement or when the current subscription state is unavailable.
+  optional bool quarantine_active = 15;
 }
 message JobResults {
   repeated JobResult results = 1;

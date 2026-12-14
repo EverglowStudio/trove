@@ -19,8 +19,8 @@ use trove_core::library::{
     },
 };
 use trove_management::api::{
-    EnsureSubscriptionRequest, SeedSubscriptionRuntimeRequest, SubscriptionHistoryRequest,
-    SubscriptionKey, UpdateSubscriptionRequest,
+    EnsureSubscriptionRequest, JobResults, MappingPage, SeedSubscriptionRuntimeRequest,
+    SubscriptionHistoryRequest, SubscriptionKey, UpdateSubscriptionRequest,
 };
 use trove_management::subscription_pull::PullUpdate;
 use weft_core::items::{ItemFile, ItemMutation, ItemRef};
@@ -68,6 +68,33 @@ async fn until<T>(mut read: impl AsyncFnMut() -> Option<T>) -> T {
     })
     .await
     .expect("scheduler observation timed out")
+}
+
+async fn command_results(h: &Harness, key: &JobKey) -> JobResults {
+    h.management
+        .job_results(MappingPage {
+            command_id: key.command_id.clone(),
+            limit: 128,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+}
+
+async fn compacted_results(h: &Harness, key: &JobKey) -> JobResults {
+    until(async || {
+        matches!(
+            h.ingest.jobs().query(key).await.unwrap(),
+            JobRecord::Compacted(_)
+        )
+        .then_some(())
+    })
+    .await;
+    let page = command_results(h, key).await;
+    assert_eq!(page.coverage, "complete");
+    assert!(!page.gap && page.next.is_empty());
+    assert_eq!(page.results.len() as u64, page.total);
+    page
 }
 
 async fn subscribe(h: &Harness, source: &str) -> SubscriptionKey {
@@ -398,6 +425,15 @@ async fn restart_host() {
         .await
         .unwrap();
     assert_eq!(files.len(), 1);
+    let pending = command_results(&h, &live).await;
+    assert_eq!(pending.coverage, "live");
+    assert!(pending.indexed_at_ms.is_none());
+    let file = pending
+        .results
+        .iter()
+        .find(|r| r.target_key == files[0].key)
+        .unwrap();
+    assert!(!file.projected && file.failure.as_option().is_none());
     let file_id = files[0]
         .publication
         .as_ref()
@@ -420,14 +456,18 @@ async fn restart_host() {
         .await
         .unwrap();
     h.management.wake_subscription_scheduler();
-    until(async || {
-        matches!(
-            h.ingest.jobs().query(&live).await.unwrap(),
-            JobRecord::Compacted(_)
-        )
-        .then_some(())
-    })
-    .await;
+    let settled = compacted_results(&h, &live).await;
+    let repaired = settled
+        .results
+        .iter()
+        .find(|r| r.target_key == file.target_key)
+        .unwrap();
+    assert!(repaired.projected && repaired.failure.as_option().is_none());
+    assert_eq!(repaired.item_id, file.item_id);
+    let rejected = compacted_results(&h, &bad).await;
+    let quarantined = rejected.results.iter().find(|r| !r.directory).unwrap();
+    assert_eq!(quarantined.outcome, "quarantined");
+    assert!(!quarantined.projected && quarantined.failure.as_option().is_some());
     assert_eq!(reads(&h, &bad), 0);
     assert!(h.finish().await.is_none());
 }
@@ -1120,7 +1160,7 @@ async fn terminal_projection_failure_quarantines_broken_target_settles_healthy_s
         .await
         .unwrap();
     let r_good1 = publish_file(&h, &claim1, &targets1[0]).await;
-    let _r_bad1 = publish_file(&h, &claim1, &targets1[1]).await;
+    let r_bad1 = publish_file(&h, &claim1, &targets1[1]).await;
     let r_good2 = publish_file(&h, &claim1, &targets1[2]).await;
     // Acknowledged projections can include a durable quarantine before settlement.
     h.management.wake_subscription_scheduler();
@@ -1137,6 +1177,29 @@ async fn terminal_projection_failure_quarantines_broken_target_settles_healthy_s
     assert_eq!(active["last_failed"], 0);
     assert_eq!(active["last_projection_quarantined"], 1);
     assert_eq!(active["settled_quarantine_count"], 0);
+    let live = command_results(&h, &key1).await;
+    assert_eq!(live.coverage, "live");
+    let bad = live
+        .results
+        .iter()
+        .find(|r| r.target_key == targets1[1].key)
+        .unwrap();
+    assert_eq!(bad.outcome, "quarantined");
+    assert!(!bad.projected);
+    assert_eq!(bad.quarantine_active, None);
+    assert_eq!(bad.item_id.as_ref(), Some(&r_bad1.object.item_id));
+    let failure = bad.failure.as_option().unwrap();
+    assert_eq!(failure.operation, "subscription_projection");
+    assert!(failure.detail.is_empty());
+    assert!(!serde_json::to_string(&live).unwrap().contains(r#""bad-1""#));
+    for target in [&targets1[0], &targets1[2]] {
+        let good = live
+            .results
+            .iter()
+            .find(|r| r.target_key == target.key)
+            .unwrap();
+        assert!(good.projected && good.failure.as_option().is_none());
+    }
     jobs.complete(&claim1).await.unwrap();
     h.management.wake_subscription_scheduler();
 
@@ -1196,6 +1259,23 @@ async fn terminal_projection_failure_quarantines_broken_target_settles_healthy_s
     assert_eq!(quarantines.len(), 1);
     assert_eq!(quarantines[0].source_id, "bad-1");
     assert_eq!(quarantines[0].source_version, "1");
+    assert_eq!(
+        failure.error_code.unwrap().to_i32(),
+        quarantines[0].error_code
+    );
+    let code = connectrpc::ErrorCode::from_grpc_code(quarantines[0].error_code as u32).unwrap();
+    assert_eq!(
+        failure.diagnostic_label,
+        Some(format!("connect/{}", code.as_str()))
+    );
+    let mut retained = compacted_results(&h, &key1).await;
+    let rejected = retained
+        .results
+        .iter_mut()
+        .find(|r| r.target_key == bad.target_key)
+        .unwrap();
+    assert_eq!(rejected.quarantine_active.take(), Some(true));
+    assert_eq!(retained.results, live.results);
 
     let ext1 = h
         .management
@@ -1321,6 +1401,22 @@ async fn terminal_projection_failure_quarantines_broken_target_settles_healthy_s
     assert_eq!(second["last_failed"], 0);
     assert_eq!(second["last_projection_quarantined"], 0);
     assert_eq!(second["settled_quarantine_count"], 1);
+    let recheck = compacted_results(&h, &proof2.key).await;
+    let skipped = recheck
+        .results
+        .iter()
+        .find(|r| r.target_key == bad.target_key)
+        .unwrap();
+    assert_eq!(skipped.outcome, "excluded");
+    assert!(skipped.failure.as_option().is_none());
+    assert_eq!(skipped.quarantine_active, None);
+    let original = command_results(&h, &key1).await;
+    let still_active = original
+        .results
+        .iter()
+        .find(|r| r.target_key == bad.target_key)
+        .unwrap();
+    assert_eq!(still_active.quarantine_active, Some(true));
 
     // Run 3: If the provider fixes `bad-1` with a NEW version "2" and valid metadata,
     // it passes through exclusion, projects cleanly, and clears `bad-1` from `quarantined_targets`!
@@ -1410,6 +1506,30 @@ async fn terminal_projection_failure_quarantines_broken_target_settles_healthy_s
     assert_eq!(third["last_failed"], 1);
     assert_eq!(third["last_projection_quarantined"], 0);
     assert_eq!(third["settled_quarantine_count"], 0);
+    let newer = command_results(&h, &proof3.key).await;
+    let retry = newer
+        .results
+        .iter()
+        .find(|r| r.target_key == bad.target_key)
+        .unwrap();
+    assert_ne!(retry.version_digest, bad.version_digest);
+    assert_eq!(retry.outcome, "failed");
+    assert_eq!(retry.quarantine_active, None);
+    let retry_failure = retry.failure.as_option().unwrap();
+    assert_eq!(retry_failure.operation, "subscription_pull");
+    assert_eq!(
+        retry_failure.error_code.unwrap().to_i32(),
+        connectrpc::ErrorCode::Unavailable.grpc_code() as i32
+    );
+    // Clearing the subscription's current exclusion must not rewrite the old command.
+    let mut history = command_results(&h, &key1).await;
+    let released = history
+        .results
+        .iter_mut()
+        .find(|r| r.target_key == bad.target_key)
+        .unwrap();
+    assert_eq!(released.quarantine_active.take(), Some(false));
+    assert_eq!(history.results, retained.results);
     let ext3 = h
         .management
         .store

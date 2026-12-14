@@ -460,6 +460,7 @@ impl Management {
             .select_only()
             .column(runs::Column::CommandId)
             .filter(runs::Column::CompactPending.eq(true))
+            .filter(runs::Column::FinishedAtMs.is_not_null())
             .order_by_asc(runs::Column::CommandId)
             .limit(u64::from(store::MAX_PAGE))
             .into_tuple::<String>()

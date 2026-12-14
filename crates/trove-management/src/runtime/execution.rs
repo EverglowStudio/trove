@@ -302,7 +302,10 @@ impl Management {
                                 jobs.query_with_transfer(&submission.key).await?;
                             job_wire(&binding, &record, Some(&transfer))?
                         };
+                        // Subscription projections can outlive execution. Their durable settlement
+                        // schedules indexing and compaction together, including after a restart.
                         if job.state == "completed"
+                            && submission.incremental.is_none()
                             && let Err(error) = processing_store
                                 .index_job_results(jobs, &submission.key)
                                 .await
