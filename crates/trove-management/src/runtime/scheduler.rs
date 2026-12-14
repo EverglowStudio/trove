@@ -283,12 +283,10 @@ impl Management {
                         | Error::Route(_)
                         | Error::Io(_)
                 );
-                let failure = Failure::record(error, operation);
                 if fault {
-                    failures
-                        .lock()
-                        .expect("management failure")
-                        .retain(failure, None);
+                    retain_shutdown_failure(&failures, error, operation);
+                } else {
+                    Failure::record(error, operation);
                 }
             };
             async move {
@@ -493,10 +491,29 @@ impl Management {
             .await?;
         for id in pending {
             if let Err(error) = self.compact_job_with_results(&store::job_key(&id)?).await {
+                // A failed index transaction leaves compact_pending set. Retain
+                // its fault across retries, even when shutdown raced the write.
+                use weft_ingest::jobs::JobError;
+                if matches!(
+                    &error,
+                    Error::Database(_)
+                        | Error::Cleanup { .. }
+                        | Error::Store(_)
+                        | Error::Job(JobError::Database(_) | JobError::Cleanup { .. })
+                        | Error::Ingest(
+                            weft_ingest::Error::Storage(_)
+                                | weft_ingest::Error::Job(
+                                    JobError::Database(_) | JobError::Cleanup { .. }
+                                )
+                        )
+                ) {
+                    self.retain_fault(error, "compact_subscription");
+                } else if !self.stop.is_cancelled() {
+                    Failure::record(error, "compact_subscription");
+                }
                 if self.stop.is_cancelled() {
                     return Ok(());
                 }
-                Failure::record(error, "compact_subscription");
                 continue;
             }
             runs::Entity::update_many()

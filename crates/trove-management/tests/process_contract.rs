@@ -660,6 +660,114 @@ async fn connect_and_cli_import_real_plugin_bytes_and_reopen_mapping() {
     drop(root);
 }
 
+async fn start_fixture_job(h: &Harness, remote: &str) -> (String, trove_management::Execution) {
+    let source = source(remote, h.platform.identity().await.unwrap());
+    h.management
+        .store
+        .mutate(mutation(source.clone()))
+        .await
+        .unwrap();
+    let job = submit(&source);
+    h.management.submit(job.clone()).await.unwrap();
+    let execution = h.management.start(start(&job.command_id)).await.unwrap();
+    (job.command_id, execution)
+}
+
+async fn reject_route_retirement(h: &Harness) {
+    use sea_orm::ConnectionTrait;
+    h.platform
+        .connection()
+        .execute_unprepared(
+            "CREATE TRIGGER reject_retirement BEFORE DELETE ON weft_route_attempt
+         BEGIN SELECT RAISE(ABORT, 'fixture retirement unavailable'); END",
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_withdrawal_replays_only_the_settled_failure() {
+    use std::sync::Arc;
+    for reject_notification in [false, true] {
+        let fault = CancellationToken::new();
+        let observer = fault.clone();
+        let h = Harness::database_with_completion(
+            None,
+            Some(Arc::new(move || {
+                let reject = observer.is_cancelled();
+                Box::pin(async move {
+                    if reject {
+                        Err(weft_core::ConnectError::internal(
+                            "fixture withdrawal notification",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                })
+            })),
+        )
+        .await;
+        let (command, execution) = start_fixture_job(&h, "auth-failure").await;
+        let first = execution.wait().await.unwrap_err();
+        assert_eq!(first.cause.code(), connectrpc::ErrorCode::Unauthenticated);
+        if reject_notification {
+            fault.cancel();
+        }
+        let withdrawn = h.management.cancel(&command).await.unwrap_err();
+        assert_eq!(withdrawn.cause.code(), first.cause.code());
+        assert_eq!(
+            h.management.wait(&command).await.unwrap_err().id,
+            withdrawn.id
+        );
+        assert_eq!(h.management.job(&command).await.unwrap().state, "cancelled");
+        assert_eq!(execution.wait().await.unwrap_err().id, first.id);
+        seal_idle(&h).await;
+        let shutdown = h.management.close_for_shutdown().await;
+        if reject_notification {
+            let failure = shutdown.unwrap_err();
+            assert_eq!(failure.id, withdrawn.id);
+            assert!(matches!(&failure.cause,
+                trove_management::Error::Ingest(weft_ingest::Error::Cleanup { cleanup, .. })
+                    if matches!(cleanup.as_ref(), weft_ingest::Error::Completion(_))));
+        } else {
+            shutdown.unwrap();
+        }
+        assert_eq!(h.finish().await, Some(first.id));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_route_retirement_preserves_publication_index_and_strict_first_failure() {
+    let h = Harness::open().await;
+    reject_route_retirement(&h).await;
+    let (command, execution) = start_fixture_job(&h, "file").await;
+    let job = execution.wait().await.unwrap();
+    assert_eq!(job.state, "completed");
+    assert_eq!(job.published_files, 1);
+    let index = h
+        .management
+        .job_results(MappingPage {
+            command_id: command,
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(index.coverage, "complete");
+    assert!(index.indexed_at_ms.is_some());
+    assert_eq!(index.results.len(), 1);
+    let (_, failed) = start_fixture_job(&h, "auth-failure").await;
+    let first = failed.wait().await.unwrap_err();
+    seal_idle(&h).await;
+    assert_eq!(h.management.close().await.unwrap_err().id, first.id);
+    let shutdown = h.management.close_for_shutdown().await.unwrap_err();
+    assert!(matches!(
+        shutdown.cause,
+        trove_management::Error::Route(weft_route::RouteError::Storage)
+    ));
+    assert_eq!(h.finish().await, Some(first.id));
+}
+
 async fn seal_idle(h: &Harness) {
     let status = h.management.begin_drain(30_000).await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {

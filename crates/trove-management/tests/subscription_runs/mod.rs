@@ -784,6 +784,136 @@ async fn failed_credentials_pause_and_refresh_resumes_incremental_head() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn shutdown_preview_keeps_route_cleanup_separate_from_history() {
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let (account, _) = fixture_account(&h, "expired").await;
+    let key = auth_subscription(&h, &client, &account, false, 3600).await;
+    reject_route_retirement(&h).await;
+    client
+        .put_subscription_backfill(PutSubscriptionBackfillRequest {
+            key: Some(key.clone()).into(),
+            window_id: id(),
+            after: vec![1],
+            through: vec![2],
+            dry_run: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.management.start_scheduler(SPACE);
+    let run = until(async || {
+        h.management
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(key.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|r| r.finished_at_ms.is_some())
+    })
+    .await;
+    assert_eq!(run.state, "failed");
+    assert_eq!(
+        run.error.unwrap().as_known(),
+        Some(TaskErrorCode::Unauthenticated)
+    );
+    drop(client);
+    seal_idle(&h).await;
+    h.management.close().await.unwrap();
+    let shutdown = h.management.close_for_shutdown().await.unwrap_err();
+    assert!(matches!(
+        shutdown.cause,
+        trove_management::Error::Route(weft_route::RouteError::Storage)
+    ));
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn shutdown_keeps_failed_result_index_after_successful_compaction_retry() {
+    use sea_orm::ConnectionTrait;
+    let h = Harness::open().await;
+    let (_, failed) = start_fixture_job(&h, "auth-failure").await;
+    let first = failed.wait().await.unwrap_err();
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let (account, _) = fixture_account(&h, "ready").await;
+    let key = auth_subscription(&h, &client, &account, true, 3600).await;
+    h.platform
+        .connection()
+        .execute_unprepared(
+            "CREATE TRIGGER reject_result_index BEFORE INSERT ON trove_management_record
+         WHEN NEW.kind = 'job-results' BEGIN SELECT RAISE(ABORT, 'fixture index unavailable'); END",
+        )
+        .await
+        .unwrap();
+    h.management.start_scheduler(SPACE);
+    let completed = async |count: usize| {
+        until(async || {
+            let runs = h
+                .management
+                .list_subscription_runs(SubscriptionHistoryRequest {
+                    key: Some(key.clone()).into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .runs;
+            (runs.iter().filter(|run| run.state == "completed").count() >= count).then_some(runs)
+        })
+        .await
+    };
+    let command = completed(1).await.remove(0).command_id;
+    let entry = h.management.get_subscription(key.clone()).await.unwrap();
+    // The scheduler processes the compact queue before dispatching a second
+    // run. Its settlement proves an indexing pass occurred with the trigger set.
+    let next = h
+        .management
+        .run_subscription_now(RunSubscriptionNowRequest {
+            command_id: id(),
+            key: Some(key.clone()).into(),
+            expected_revision: entry.revision,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(next.status, "accepted");
+    completed(2).await;
+    let job = weft_ingest::JobKey {
+        namespace: "trove".into(),
+        command_id: command,
+    };
+    assert!(matches!(
+        h.ingest.jobs().query(&job).await.unwrap(),
+        JobRecord::Full(_)
+    ));
+    h.platform
+        .connection()
+        .execute_unprepared("DROP TRIGGER reject_result_index")
+        .await
+        .unwrap();
+    h.management.wake_subscription_scheduler();
+    until(async || {
+        matches!(
+            h.ingest.jobs().query(&job).await.unwrap(),
+            JobRecord::Compacted(_)
+        )
+        .then_some(())
+    })
+    .await;
+    drop(client);
+    seal_idle(&h).await;
+    assert_eq!(h.management.close().await.unwrap_err().id, first.id);
+    let shutdown = h.management.close_for_shutdown().await.unwrap_err();
+    assert!(matches!(
+        shutdown.cause,
+        trove_management::Error::Database(_)
+    ));
+    assert_eq!(h.finish().await, Some(first.id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn disabled_preview_resumes_after_credential_refresh() {
     let h = Harness::open().await;
     let client = rpc::connect(&h.socket).await.unwrap();

@@ -299,12 +299,12 @@ async fn shutdown_requires_a_new_failed_attempt_and_keeps_later_sql_failure() {
     assert!(!job.persist(label, &failure).await.unwrap());
     job.previous_attempt = 0;
 
-    let first = owned_with_job(
+    let first = owned_with_origin(
         std::future::ready(Err::<(), _>(provider())),
         "test_provider",
         &m.logging,
         m.failures.clone(),
-        Some(job),
+        CompletionOrigin::Job(Arc::new(job)),
     )
     .await
     .unwrap_err();

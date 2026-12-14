@@ -94,7 +94,6 @@ impl Failures {
     }
 }
 
-#[derive(Clone)]
 struct JobCompletion {
     log: operations::JobLog,
     store: ManagementStore,
@@ -116,6 +115,21 @@ impl JobCompletion {
     }
 }
 
+enum CompletionOrigin {
+    Worker,
+    Job(Arc<JobCompletion>),
+    Withdrawal,
+}
+
+fn retain_shutdown_failure(failures: &Mutex<Failures>, error: Error, operation: &'static str) {
+    let failure = Failure::record(error, operation);
+    failures
+        .lock()
+        .expect("management failure")
+        .shutdown
+        .get_or_insert(failure);
+}
+
 /// Both the task and its shared join retain failures even without an observer.
 pub(crate) fn owned<T: Clone + Send + Sync + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
@@ -123,17 +137,22 @@ pub(crate) fn owned<T: Clone + Send + Sync + 'static>(
     logging: &Logging,
     failures: Arc<Mutex<Failures>>,
 ) -> Completion<T> {
-    owned_with_job(work, operation, logging, failures, None)
+    owned_with_origin(work, operation, logging, failures, CompletionOrigin::Worker)
 }
 
-fn owned_with_job<T: Clone + Send + Sync + 'static>(
+fn owned_with_origin<T: Clone + Send + Sync + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
     operation: &'static str,
     logging: &Logging,
     failures: Arc<Mutex<Failures>>,
-    job: Option<JobCompletion>,
+    origin: CompletionOrigin,
 ) -> Completion<T> {
     use tracing::instrument::WithSubscriber;
+    let (job, withdrawal) = match origin {
+        CompletionOrigin::Worker => (None, false),
+        CompletionOrigin::Job(job) => (Some(job), false),
+        CompletionOrigin::Withdrawal => (None, true),
+    };
     let scope = job.as_ref().map(|job| job.log.clone());
     let inherited_diagnostics = scope
         .as_ref()
@@ -162,10 +181,17 @@ fn owned_with_job<T: Clone + Send + Sync + 'static>(
                 }
             }
             if !storage_exhausted(&failure.cause) {
-                failures
-                    .lock()
-                    .expect("management failure")
-                    .retain(failure.clone(), persisted);
+                let mut failures = failures.lock().expect("management failure");
+                if withdrawal
+                    && matches!(&failure.cause, Error::Ingest(error) if error.is_provider_failure())
+                {
+                    // Withdrawal never invokes the provider. Only ingest retains
+                    // the original claim's settlement proof across this replay.
+                    // Its shutdown join still reports unconfirmed work and cleanup.
+                    failures.first.get_or_insert_with(|| failure.clone());
+                } else {
+                    failures.retain(failure.clone(), persisted);
+                }
             }
             failure
         }
@@ -1279,11 +1305,7 @@ impl Management {
     }
 
     fn retain_fault(&self, error: Error, operation: &'static str) {
-        let failure = Failure::record(error, operation);
-        self.failures
-            .lock()
-            .expect("management failure")
-            .retain(failure, None);
+        retain_shutdown_failure(&self.failures, error, operation);
     }
 
     async fn join_owned<T: Clone + Send + Sync + 'static>(&self, done: Completion<T>) {

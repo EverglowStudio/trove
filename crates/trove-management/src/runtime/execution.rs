@@ -235,7 +235,7 @@ impl Management {
             let execution = Execution {
                 recovered_placement: (!explicit_start && processor.is_some() && published)
                     .then(|| request.clone()),
-                done: owned_with_job(
+                done: owned_with_origin(
                     async move {
                         let started_at = std::time::Instant::now();
                         super::operations::JobLog::target_phase(
@@ -288,6 +288,7 @@ impl Management {
                                 captured,
                             },
                             control,
+                            &failures,
                         );
                         let jobs = ingestion.jobs();
                         let job = if let Some(mut publications) = publications {
@@ -320,11 +321,7 @@ impl Management {
                                 .await
                         {
                             // An observation failure cannot undo a committed publication.
-                            let failure = Failure::record(error, "index_job_results");
-                            failures
-                                .lock()
-                                .expect("management failure")
-                                .retain(failure, None);
+                            retain_shutdown_failure(&failures, error, "index_job_results");
                         }
                         if (job.state == "completed"
                             || recover_cancelled_original
@@ -364,7 +361,7 @@ impl Management {
                     "run_job",
                     &self.logging,
                     self.failures.clone(),
-                    Some(completion),
+                    CompletionOrigin::Job(Arc::new(completion)),
                 ),
                 cancel,
                 pause,
@@ -409,7 +406,7 @@ impl Management {
         let retained_progress = progress.clone();
         let execution = Execution {
             recovered_placement: None,
-            done: owned(
+            done: owned_with_origin(
                 async move {
                     let binding = store.binding(&command_id).await?;
                     // A file binding may have only a product intent. Persist its
@@ -427,6 +424,7 @@ impl Management {
                 "cancel_job",
                 &self.logging,
                 self.failures.clone(),
+                CompletionOrigin::Withdrawal,
             ),
             cancel,
             pause: CancellationToken::new(),
@@ -445,6 +443,7 @@ async fn run(
     binding: &Binding,
     input: Input,
     control: Control,
+    failures: &Mutex<Failures>,
 ) -> Result<JobRecord> {
     if control.shutdown.is_cancelled() {
         return Err(Error::Closed);
@@ -554,13 +553,21 @@ async fn run(
             JobRecord::Compacting(_) | JobRecord::Compacted(_) => i64::MAX as u64,
         };
         if attempt > 0 {
-            routes
-                .retire_attempt(
-                    binding.request.plugin_id.clone(),
-                    binding.request.key.request_id()?,
-                    attempt,
-                )
-                .await?;
+            let retirement: Result<()> = async {
+                routes
+                    .retire_attempt(
+                        binding.request.plugin_id.clone(),
+                        binding.request.key.request_id()?,
+                        attempt,
+                    )
+                    .await?;
+                Ok(())
+            }
+            .await;
+            if let Err(error) = retirement {
+                // Publication is durable. Keep indexing and placement running.
+                retain_shutdown_failure(failures, error, "retire_route_attempt");
+            }
         }
     }
     Error::combine(result, release)
@@ -873,7 +880,12 @@ impl Management {
             ))
         }
         .await;
-        Error::combine(result, prepared.release_and_retire().await)
+        let cleanup = prepared.release_and_retire().await;
+        if let Err(error) = &cleanup {
+            // The scheduler converts the combined preview result to run history.
+            self.retain_fault(error.clone(), "release_preview_route");
+        }
+        Error::combine(result, cleanup)
     }
 }
 
