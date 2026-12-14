@@ -37,7 +37,7 @@ async function bootBackground(t, { sessionStorage = {}, permittedOrigins = null 
   globalThis.chrome = {
     runtime: {
       id: extId,
-      getManifest: () => ({ manifest_version: 3, name: "Trove", version: "0.6.19" }),
+      getManifest: () => ({ manifest_version: 3, name: "Trove", version: "0.6.20" }),
       getURL: (p) => `chrome-extension://${extId}/${p}`,
       reload: () => {},
       connectNative: () => port,
@@ -538,7 +538,7 @@ test("background installs extension-only declarative Referer preview rules, gate
   globalThis.chrome = {
     runtime: {
       id: extId,
-      getManifest: () => ({ manifest_version: 3, name: "Trove", version: "0.6.19" }),
+      getManifest: () => ({ manifest_version: 3, name: "Trove", version: "0.6.20" }),
       getURL: (p) => `chrome-extension://${extId}/${p}`,
       reload: () => {},
       connectNative: () => {
@@ -748,7 +748,7 @@ test("background discards stale query_passive_observation replies after navigati
   globalThis.chrome = {
     runtime: {
       id: extId,
-      getManifest: () => ({ manifest_version: 3, name: "Trove", version: "0.6.19" }),
+      getManifest: () => ({ manifest_version: 3, name: "Trove", version: "0.6.20" }),
       getURL: (p) => `chrome-extension://${extId}/${p}`,
       reload: () => {},
       connectNative: () => {

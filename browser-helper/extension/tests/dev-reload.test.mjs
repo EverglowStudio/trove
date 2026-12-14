@@ -52,7 +52,7 @@ test("registerDevReload stays inactive for packaged extensions with update_url o
     manifest: {
       manifest_version: 3,
       name: "Trove Browser Helper",
-      version: "0.6.19",
+      version: "0.6.20",
       update_url: "https://clients2.google.com/service/update2/crx",
       background: { service_worker: "background.js" },
     },
@@ -64,7 +64,7 @@ test("registerDevReload stays inactive for packaged extensions with update_url o
     manifest: {
       manifest_version: 3,
       name: "Trove Browser Helper",
-      version: "0.6.19",
+      version: "0.6.20",
       background: { service_worker: "background.js" },
     },
     withManagement: false,
@@ -80,7 +80,7 @@ test("registerDevReload fails closed when chrome.management.getSelf installType 
       manifest: {
         manifest_version: 3,
         name: "Trove Browser Helper",
-        version: "0.6.19",
+        version: "0.6.20",
         background: { service_worker: "background.js" },
       },
       reloadCalls,
@@ -121,7 +121,7 @@ test("registerDevReload rejects foreign senders, unknown fields, and path traver
     manifest: {
       manifest_version: 3,
       name: "Trove Browser Helper",
-      version: "0.6.19",
+      version: "0.6.20",
       background: { service_worker: "background.js" },
     },
     reloadCalls,
@@ -161,7 +161,7 @@ test("dev_probe hashes requested extension files and dev_reload schedules chrome
   const manifest = {
     manifest_version: 3,
     name: "Trove Browser Helper",
-    version: "0.6.19",
+    version: "0.6.20",
     background: { service_worker: "background.js" },
   };
   const files = new Map([
@@ -197,7 +197,7 @@ test("dev_probe hashes requested extension files and dev_reload schedules chrome
   assert.equal(probeReply.boot_id, "boot-fixed");
   assert.deepEqual(probeReply.manifest, {
     name: "Trove Browser Helper",
-    version: "0.6.19",
+    version: "0.6.20",
     manifest_version: 3,
     service_worker: "background.js",
   });
@@ -214,7 +214,7 @@ test("dev_probe hashes requested extension files and dev_reload schedules chrome
       true,
     );
   });
-  assert.deepEqual(reloadReply, { ok: true, id: api.runtime.id, boot_id: "boot-fixed", version: "0.6.19" });
+  assert.deepEqual(reloadReply, { ok: true, id: api.runtime.id, boot_id: "boot-fixed", version: "0.6.20" });
   assert.equal(reloadCalls.length, 0);
   assert.equal(scheduled.length, 1);
   scheduled[0]();
