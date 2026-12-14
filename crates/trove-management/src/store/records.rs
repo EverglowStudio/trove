@@ -1003,6 +1003,8 @@ pub(crate) fn is_internal_kind(kind: &str) -> bool {
         KIND_JOB_ERROR
             | KIND_JOB_RESULTS
             | KIND_JOB_RESULT_PAGE
+            | super::subscriptions::manual::RECEIPT
+            | super::subscriptions::manual::PENDING
             | KIND_SUBSCRIPTION_RUNTIME_EXT
             | KIND_INVENTORY_ASSOCIATION_META
             | KIND_INVENTORY_AUTO_CANCEL
@@ -2362,6 +2364,9 @@ pub(super) async fn validate_offline_row(
         }
         KIND_JOB_RESULTS | KIND_JOB_RESULT_PAGE => {
             crate::runtime::operations::results::validate_row(row)
+        }
+        super::subscriptions::manual::RECEIPT | super::subscriptions::manual::PENDING => {
+            super::subscriptions::manual::validate_row(row)
         }
         KIND_SUBSCRIPTION_RUNTIME_EXT => {
             let ext: SubscriptionRuntimeExt = decode_ext(&row.payload)?;
