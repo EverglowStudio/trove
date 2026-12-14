@@ -2,6 +2,9 @@
 //! and paired remote `ManagementServiceClient`s) to `trove_browser_helper::native::Client`
 //! (`run_bridge_session` = atomic `publish_bridge_state` + `serve_bridge_requests`).
 
+mod admission;
+mod live_jobs;
+
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -247,6 +250,7 @@ impl TroveHost {
             .clamp(MIN_DISCOVERY_POLL_INTERVAL, MAX_DISCOVERY_POLL_INTERVAL);
 
         let runtime = Arc::new(BridgeRuntime {
+            observations: Default::default(),
             local_node_id,
             local_label: config.local_label,
             local_destination: config.local_destination,
@@ -368,8 +372,9 @@ impl TroveHost {
                                                 let tx = refresh_tx.clone();
                                                 let stop = cb_stop.clone();
                                                 async move {
+                                                    let refresh = !matches!(&request.action, BridgeAction::GetJob { .. } | BridgeAction::SubmitCapture { .. });
                                                     let response = rt.handle_request(request).await;
-                                                    if !stop.is_cancelled() {
+                                                    if refresh && !stop.is_cancelled() {
                                                         let snap = tokio::select! {
                                                             biased;
                                                             _ = stop.cancelled() => None,
@@ -407,6 +412,7 @@ impl TroveHost {
 }
 
 struct BridgeRuntime {
+    observations: live_jobs::JobObservations,
     local_node_id: String,
     local_label: String,
     local_destination: Destination,
@@ -418,7 +424,6 @@ impl BridgeRuntime {
     async fn collect_snapshot(&self) -> BridgeStateSnapshot {
         let mut nodes = Vec::with_capacity(1 + self.remotes.len());
         let mut jobs = Vec::new();
-        let now_ms = unix_ms().unwrap_or(0);
 
         // Local node projection from real Management state.
         let local_plugins = self.management.plugins().await;
@@ -446,7 +451,7 @@ impl BridgeRuntime {
             .await
         {
             for job in local_jobs.jobs {
-                jobs.push(project_job(&self.local_node_id, &job, now_ms));
+                jobs.push((self.local_node_id.clone(), job));
             }
         }
 
@@ -492,17 +497,26 @@ impl BridgeRuntime {
                 ready_accounts: projected_accounts,
             });
             for job in polled.jobs {
-                jobs.push(project_job(&remote.node_id, &job, now_ms));
+                jobs.push((remote.node_id.clone(), job));
             }
         }
 
+        jobs.sort_by_key(|(_, j)| !matches!(j.state.as_str(), "running" | "pending"));
         jobs.truncate(native::MAX_BRIDGE_JOBS);
-        BridgeStateSnapshot {
+        let mut snapshot = BridgeStateSnapshot {
             host_connected: true,
             nodes,
             preferences: Default::default(),
-            jobs,
+            jobs: self.project_jobs(jobs).await,
+        };
+        let mut size = serde_json::to_vec(&snapshot).map_or(usize::MAX, |bytes| bytes.len());
+        while size > native::MAX_CONTROL_BYTES - 1024 {
+            let Some(job) = snapshot.jobs.pop() else {
+                break;
+            };
+            size = size.saturating_sub(serde_json::to_vec(&job).map_or(0, |v| v.len()));
         }
+        snapshot
     }
 
     async fn collect_local_accounts(&self) -> Vec<BridgeReadyAccount> {
@@ -637,13 +651,23 @@ impl BridgeRuntime {
     async fn handle_request(&self, request: BridgeRequestFrame) -> BridgeResponseFrame {
         let req_id = request.request_id.clone();
         let result = match request.action {
+            BridgeAction::GetJob {
+                node_id,
+                command_id,
+            } => self.get_job(&node_id, &command_id).await,
             BridgeAction::SubmitCapture {
+                command_ids,
                 target_node_id,
                 route_mode,
                 capture,
             } => {
-                self.handle_submit_capture(&target_node_id, route_mode.as_deref(), *capture)
-                    .await
+                self.handle_submit_capture(
+                    &target_node_id,
+                    route_mode.as_deref(),
+                    *capture,
+                    command_ids,
+                )
+                .await
             }
             BridgeAction::CheckCatalogDedup {
                 target_node_id,
@@ -742,227 +766,6 @@ impl BridgeRuntime {
             kind: BridgeResponseKind::BridgeResponse,
             request_id: req_id,
             result,
-        }
-    }
-
-    async fn handle_submit_capture(
-        &self,
-        target_node_id: &str,
-        route_mode: Option<&str>,
-        capture: trove_browser_contract::Capture,
-    ) -> BridgeResult {
-        let now = match unix_ms() {
-            Ok(now) => now,
-            Err(_) => {
-                return BridgeResult::Error {
-                    code: BridgeErrorCode::Failed,
-                    block_reason: None,
-                };
-            }
-        };
-        let capture_id = capture.capture_id.clone();
-
-        if target_node_id == self.local_node_id {
-            let plugins = plugin_map(&self.management.plugins().await.plugins);
-            let planned = match dispatch::plan_capture(&capture, &plugins, now) {
-                Ok(items) => items,
-                Err(_) => {
-                    return BridgeResult::Error {
-                        code: BridgeErrorCode::InvalidRequest,
-                        block_reason: None,
-                    };
-                }
-            };
-            let route = route_choice_from_mode(route_mode, &self.local_destination.route);
-            let mut primary_command = None;
-            let mut dispatched_commands: Vec<String> = Vec::new();
-            let mut executions: Vec<trove_management::Execution> = Vec::new();
-            for item in planned {
-                let command_id = uuid::Uuid::now_v7().to_string();
-                let Ok(source) = self
-                    .ensure_local_source(&item.plugin_id, &item.remote_id, &item.display_name)
-                    .await
-                else {
-                    for cmd in &dispatched_commands {
-                        let _ = self.management.cancel(cmd).await;
-                    }
-                    for exec in executions {
-                        let _ = exec.wait().await;
-                    }
-                    return BridgeResult::Error {
-                        code: BridgeErrorCode::Failed,
-                        block_reason: None,
-                    };
-                };
-                if self
-                    .management
-                    .submit(Submit {
-                        start: Some(false),
-                        command_id: command_id.clone(),
-                        source_id: source.id,
-                        artifact: item.artifact,
-                        max_file_bytes: self.local_destination.max_file_bytes,
-                        ..Default::default()
-                    })
-                    .await
-                    .is_err()
-                {
-                    for cmd in &dispatched_commands {
-                        let _ = self.management.cancel(cmd).await;
-                    }
-                    for exec in executions {
-                        let _ = exec.wait().await;
-                    }
-                    return BridgeResult::Error {
-                        code: BridgeErrorCode::Failed,
-                        block_reason: None,
-                    };
-                }
-                dispatched_commands.push(command_id.clone());
-                match self
-                    .management
-                    .start(Start {
-                        command_id: command_id.clone(),
-                        anonymous: true,
-                        route: Some(route.clone()).into(),
-                        captured_file: Some(CapturedFileInput {
-                            capture_v1_json: item.capture_bytes,
-                            media_id: item.remote_id,
-                            ..Default::default()
-                        })
-                        .into(),
-                        ..Default::default()
-                    })
-                    .await
-                {
-                    Ok(exec) => {
-                        primary_command.get_or_insert(command_id);
-                        executions.push(exec);
-                    }
-                    Err(_) => {
-                        for cmd in &dispatched_commands {
-                            let _ = self.management.cancel(cmd).await;
-                        }
-                        for exec in executions {
-                            let _ = exec.wait().await;
-                        }
-                        return BridgeResult::Error {
-                            code: BridgeErrorCode::Failed,
-                            block_reason: None,
-                        };
-                    }
-                }
-            }
-            tokio::spawn(async move {
-                for exec in executions {
-                    let _ = exec.wait().await;
-                }
-            });
-            return BridgeResult::CaptureSubmitted {
-                target_node_id: target_node_id.to_owned(),
-                command_id: primary_command.unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
-                capture_id,
-            };
-        }
-
-        let Some(remote) = self.remotes.iter().find(|r| r.node_id == target_node_id) else {
-            return BridgeResult::Error {
-                code: BridgeErrorCode::NotFound,
-                block_reason: None,
-            };
-        };
-        let Ok(Ok(plugins_msg)) =
-            tokio::time::timeout(RPC_TIMEOUT, remote.rpc.list_plugins(Empty::default())).await
-        else {
-            return BridgeResult::Error {
-                code: BridgeErrorCode::NodeOffline,
-                block_reason: None,
-            };
-        };
-        let plugins = plugin_map(&plugins_msg.into_owned().plugins);
-        let planned = match dispatch::plan_capture(&capture, &plugins, now) {
-            Ok(items) => items,
-            Err(_) => {
-                return BridgeResult::Error {
-                    code: BridgeErrorCode::InvalidRequest,
-                    block_reason: None,
-                };
-            }
-        };
-        let route = route_choice_from_mode(
-            route_mode.or(remote.default_route_mode.as_deref()),
-            &RouteChoice {
-                selection: Some(route_choice::Selection::Direct(true)),
-                ..Default::default()
-            },
-        );
-        let mut primary_command = None;
-        for item in planned {
-            let command_id = uuid::Uuid::now_v7().to_string();
-            let Ok(source) = self
-                .ensure_remote_source(remote, &item.plugin_id, &item.remote_id, &item.display_name)
-                .await
-            else {
-                return BridgeResult::Error {
-                    code: BridgeErrorCode::Failed,
-                    block_reason: None,
-                };
-            };
-            let submitted = tokio::time::timeout(
-                RPC_TIMEOUT,
-                remote.rpc.submit_job(Submit {
-                    start: Some(false),
-                    command_id: command_id.clone(),
-                    source_id: source.id,
-                    artifact: item.artifact,
-                    max_file_bytes: remote.max_file_bytes,
-                    ..Default::default()
-                }),
-            )
-            .await;
-            if !matches!(submitted, Ok(Ok(_))) {
-                return BridgeResult::Error {
-                    code: BridgeErrorCode::Failed,
-                    block_reason: None,
-                };
-            }
-            let started = tokio::time::timeout(
-                RPC_TIMEOUT,
-                remote.rpc.start_job(Start {
-                    command_id: command_id.clone(),
-                    anonymous: true,
-                    return_on_admission: true,
-                    route: Some(route.clone()).into(),
-                    captured_file: Some(CapturedFileInput {
-                        capture_v1_json: item.capture_bytes,
-                        media_id: item.remote_id,
-                        ..Default::default()
-                    })
-                    .into(),
-                    ..Default::default()
-                }),
-            )
-            .await;
-            if !matches!(started, Ok(Ok(_))) {
-                let _ = tokio::time::timeout(
-                    RPC_TIMEOUT,
-                    remote.rpc.cancel_job(JobKey {
-                        command_id,
-                        ..Default::default()
-                    }),
-                )
-                .await;
-                return BridgeResult::Error {
-                    code: BridgeErrorCode::Failed,
-                    block_reason: None,
-                };
-            }
-            primary_command.get_or_insert(command_id);
-        }
-        BridgeResult::CaptureSubmitted {
-            target_node_id: target_node_id.to_owned(),
-            command_id: primary_command.unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
-            capture_id,
         }
     }
 
@@ -1212,11 +1015,13 @@ impl BridgeRuntime {
                 block_reason: None,
             };
         }
-        let now = unix_ms().unwrap_or(0);
         if node_id == self.local_node_id {
             match self.management.cancel(command_id).await {
                 Ok(job) => BridgeResult::JobUpdated {
-                    job: project_job(node_id, &job, now),
+                    job: self.observations.observe(
+                        live_jobs::project_job(node_id, &job, None),
+                        unix_ms().unwrap_or(0),
+                    ),
                 },
                 Err(_) => BridgeResult::Error {
                     code: BridgeErrorCode::Failed,
@@ -1234,10 +1039,17 @@ impl BridgeRuntime {
             .await
             {
                 Ok(Ok(job)) => BridgeResult::JobUpdated {
-                    job: project_job(node_id, &job.into_owned(), now),
+                    job: self.observations.observe(
+                        live_jobs::project_job(node_id, &job.into_owned(), None),
+                        unix_ms().unwrap_or(0),
+                    ),
+                },
+                Ok(Err(e)) if !is_uncertain_connect_error(&e) => BridgeResult::Error {
+                    code: map_connect_error(e),
+                    block_reason: None,
                 },
                 _ => BridgeResult::Error {
-                    code: BridgeErrorCode::Failed,
+                    code: BridgeErrorCode::Unconfirmed,
                     block_reason: None,
                 },
             }
@@ -2838,7 +2650,9 @@ impl BridgeRuntime {
                     _ => Err(trove_management::Error::Schema.into()),
                 }
             }
-            _ => {
+            Err(_) => Err(Error::Invalid("remote source lookup timed out")),
+            Ok(Err(error)) if error.code != connectrpc::ErrorCode::NotFound => Err(error.into()),
+            Ok(Err(_)) => {
                 let source = Source {
                     id: uuid::Uuid::now_v7().to_string(),
                     workspace_id: remote.workspace_id.clone(),
@@ -3795,45 +3609,6 @@ fn route_choice_from_mode(mode: Option<&str>, fallback: &RouteChoice) -> RouteCh
             ..Default::default()
         },
         _ => fallback.clone(),
-    }
-}
-
-fn project_job(node_id: &str, job: &Job, now_ms: u64) -> BridgeJobStatus {
-    let state = match job.state.as_str() {
-        "pending" => BridgeJobState::Pending,
-        "running" => BridgeJobState::Running,
-        "completed" => BridgeJobState::Completed,
-        "cancelled" => BridgeJobState::Cancelled,
-        "paused" => BridgeJobState::Paused,
-        _ => BridgeJobState::Failed,
-    };
-    let active = matches!(state, BridgeJobState::Pending | BridgeJobState::Running);
-    let percent = if state == BridgeJobState::Completed {
-        Some(100)
-    } else {
-        job.published_files
-            .saturating_mul(100)
-            .checked_div(job.targets)
-            .map(|p| p.min(100) as u8)
-    };
-    BridgeJobStatus {
-        command_id: job.command_id.clone(),
-        node_id: node_id.to_owned(),
-        provider: "trove.browser".into(),
-        title: job.source_id.clone(),
-        state,
-        phase: job.state.clone(),
-        percent,
-        bytes_done: job.published_bytes,
-        bytes_total: None,
-        speed_bps: None,
-        items_done: job.published_files.min(u32::MAX as u64) as u32,
-        items_total: job.targets.min(u32::MAX as u64) as u32,
-        error_code: job.failure_kind.clone(),
-        can_retry: false,
-        can_cancel: active,
-        local_date_type_path: None,
-        updated_at_ms: now_ms,
     }
 }
 
@@ -5428,6 +5203,7 @@ mod tests {
 
         let local_node_id = host.files.owner().identity().to_owned();
         let runtime = BridgeRuntime {
+            observations: Default::default(),
             local_node_id: local_node_id.clone(),
             local_label: "Local Mac".into(),
             local_destination: Destination {

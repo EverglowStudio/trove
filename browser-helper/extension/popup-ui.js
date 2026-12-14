@@ -1,3 +1,4 @@
+import { captureBatch } from "./capture-receipts.js";
 import { uuidv7 } from "./uuidv7.js";
 import { canRetryPublication, hasPaidPreview, relayPublicationName } from "./relay-import.js";
 import { networkUrl, prepareCapture } from "./protocol.js";
@@ -252,6 +253,7 @@ export function initUnifiedUi({
   let bridgeConnected = false;
   let bridgeState = { host_connected: false, nodes: [], preferences: {}, jobs: [] };
   let unconfirmedOps = [];
+  let captureBatches = [];
   let uiPrefs = { minImageDimension: DEFAULT_MIN_IMAGE_DIMENSION, autoCollapseOnSubmit: false, viewModeBySite: {} };
 
   let currentDescriptor = null;
@@ -902,6 +904,7 @@ export function initUnifiedUi({
 
   async function importReusableRelayLink(link) {
     if (relayBusy || !link) return;
+    const click = { at: Date.now(), start: performance.now(), selection: 0 };
     const feedback = el("relay-feedback");
     // Enforce the same unconfirmed submit_capture guard as `#ui-import-selected`.
     const pendingUnconfirmed = unconfirmedOps.find((op) => op.action_kind === "submit_capture");
@@ -985,6 +988,8 @@ export function initUnifiedUi({
       }
       const resp = await api.runtime.sendMessage({
         type: "bridge_rpc",
+        batch: captureBatch([{ capture, chosen: [link] }], [link], click),
+        index: 0,
         action: {
           kind: "submit_capture",
           target_node_id: targetNodeId,
@@ -2529,6 +2534,70 @@ export function initUnifiedUi({
     }
   }
 
+  function renderReceipts(list, jobs) {
+    const labels = { unsent: "未发送", rejected: "提交被拒", submitted: "已建单", admitted: "已准入", unknown: "结果未知" };
+    const cancelled = { cancelled: "已撤销", already_settled: "撤销前已结束", failed: "撤销失败", unknown: "撤销结果未知" };
+    const timing = (label, value) => value == null ? null : `${label} ${value} ms`;
+    for (const batch of [...captureBatches].reverse()) {
+      const card = doc.createElement("li");
+      card.className = "task-card";
+      const heading = doc.createElement("strong");
+      heading.textContent = `采集批次 · ${new Date(batch.clicked_at_ms).toLocaleString()} · ${batch.target_node_id}`;
+      card.append(heading);
+      const line = (...parts) => {
+        const text = doc.createElement("p");
+        text.className = "detail";
+        text.textContent = parts.filter(Boolean).join(" · ");
+        card.append(text);
+      };
+      line(batch.id, timing("选定", batch.selection_ms), timing("准备", batch.prepare_ms), timing("编码", batch.encode_ms));
+      for (const entry of batch.entries) {
+        line(`采集 ${entry.capture_id}`, `请求 ${entry.request_id}`, timing("后台", entry.worker_ms),
+          timing("桥接往返", entry.roundtrip_ms), timing("规划", entry.plan_ms), timing("宿主", entry.elapsed_ms));
+        for (const command of entry.commands) {
+          const job = jobs.find((j) => j.node_id === batch.target_node_id && j.command_id === command.command_id);
+          line(`第 ${command.ordinals.join("、")} 项`, labels[command.admission], cancelled[command.cancellation],
+            job && JOB_STATE_LABELS[job.state]?.[0], command.error, command.error_id, command.command_id,
+            timing("来源", command.source_ms), timing("提交", command.submit_ms),
+            timing("启动", command.start_ms), timing("撤销", command.cancel_ms));
+          if (command.admission === "unsent" || command.admission === "rejected") continue;
+          const check = doc.createElement("button");
+          check.type = "button";
+          check.className = "small-btn";
+          check.textContent = "查询原命令";
+          check.addEventListener("click", async () => {
+            check.disabled = true;
+            const result = await api.runtime.sendMessage({ type: "bridge_rpc", action: {
+              kind: "get_job", node_id: batch.target_node_id, command_id: command.command_id
+            } }).catch(() => null);
+            const found = result?.result?.job;
+            if (found?.node_id === batch.target_node_id && found.command_id === command.command_id) {
+              bridgeState.jobs = [found, ...(bridgeState.jobs ?? []).filter((j) =>
+                j.node_id !== found.node_id || j.command_id !== found.command_id)];
+              renderTasks();
+            } else {
+              check.disabled = false;
+              check.textContent = "查询未确认，重新核对";
+            }
+          });
+          card.append(check);
+        }
+        if (entry.checked && !entry.acknowledged && entry.commands.some((c) =>
+          c.admission === "unknown" || c.cancellation === "unknown")) {
+          const acknowledge = doc.createElement("button");
+          acknowledge.type = "button";
+          acknowledge.className = "small-btn";
+          acknowledge.textContent = "保留未知记录，解除新提交限制";
+          acknowledge.addEventListener("click", async () => {
+            await api.runtime.sendMessage({ type: "capture_acknowledge_unknown", requestId: entry.request_id });
+          });
+          card.append(acknowledge);
+        }
+      }
+      list.append(card);
+    }
+  }
+
   function renderTasks() {
     const jobs = bridgeState.jobs ?? [];
     const activeJobs = jobs.filter((j) => j.state === "pending" || j.state === "running");
@@ -2546,9 +2615,9 @@ export function initUnifiedUi({
         miniBar.hidden = true;
       } else {
         miniBar.hidden = false;
-        const pct = latest.percent ?? (latest.state === "completed" ? 100 : 0);
+        const pct = latest.percent;
         const speed = latest.speed_bps ? ` · ${formatBytes(latest.speed_bps)}/s` : "";
-        el("mini-job-text").textContent = `${latest.title} · ${latest.phase} (${pct}%)${speed}`;
+        el("mini-job-text").textContent = `${latest.title} · ${latest.phase}${pct == null ? "" : ` (${pct}%)`}${speed}`;
         const fill = el("mini-job-fill");
         if (fill?.style) fill.style.width = `${Math.min(100, Math.max(0, pct))}%`;
       }
@@ -2558,7 +2627,8 @@ export function initUnifiedUi({
     const list = el("tasks-list");
     if (!list) return;
     list.replaceChildren();
-    if (!jobs.length) {
+    renderReceipts(list, jobs);
+    if (!jobs.length && !captureBatches.length) {
       if (empty) empty.hidden = false;
       return;
     }
@@ -2580,9 +2650,18 @@ export function initUnifiedUi({
       const meta = doc.createElement("p");
       meta.className = "detail";
       const pctText = job.percent != null ? `${job.percent}%` : "";
-      const speedText = job.speed_bps ? `${formatBytes(job.speed_bps)}/s` : "";
-      const itemsText = job.items_total > 1 ? `${job.items_done}/${job.items_total} 项` : "";
-      meta.textContent = [job.node_id, job.provider, job.phase, pctText, speedText, itemsText]
+      const speedText = job.speed_bps == null ? "" : job.speed_bps === 0 ? "0 B/s" : `${formatBytes(job.speed_bps)}/s`;
+      const progress = job.progress;
+      const itemsText = job.items_total > 0 ? `${job.items_done}/${job.items_total} 项${progress?.targets_final ? "" : "（已知）"}` : "";
+      const bytes = (n) => n === 0 ? "0 B" : formatBytes(n);
+      const size = (done, total, estimated) => done == null ? "" :
+        `${bytes(done)} / ${total == null ? "总量未知" : (estimated ? "约 " : "") + bytes(total)}`;
+      const observed = job.updated_at_ms ? `观测变化 ${new Date(job.updated_at_ms).toLocaleString()}` : "";
+      const source = progress?.source_bytes != null ? `源下载 ${size(progress.source_bytes, progress.source_total, progress.source_estimated)}` : "";
+      const written = job.state === "completed" ? `已发布 ${bytes(job.bytes_done)}` :
+        size(job.bytes_done, job.bytes_total, progress?.estimated);
+      meta.textContent = [job.node_id, job.provider, job.phase, pctText, written, source, speedText, itemsText,
+        observed, job.error_code, progress?.error_id, progress?.attempt != null ? `尝试 ${progress.attempt}` : ""]
         .filter(Boolean).join(" · ");
 
       const actions = doc.createElement("div");
@@ -2657,6 +2736,7 @@ export function initUnifiedUi({
       let bridgeConnecting = Boolean(snap?.connecting);
       if (snap?.state) bridgeState = snap.state;
       if (Array.isArray(snap?.unconfirmed)) unconfirmedOps = snap.unconfirmed;
+      if (Array.isArray(snap?.capture_batches)) captureBatches = snap.capture_batches;
       if (snap?.prefs) {
         uiPrefs = {
           minImageDimension: DEFAULT_MIN_IMAGE_DIMENSION,
@@ -3278,6 +3358,7 @@ export function initUnifiedUi({
 
   el("ui-import-selected")?.addEventListener("click", async () => {
     if (submitting) return;
+    const click = { at: Date.now(), start: performance.now() };
     const feedback = el("capture-feedback");
     // If a prior capture write timed out unconfirmed, reconcile state first instead
     // of silently minting a brand-new capture_id!
@@ -3305,7 +3386,9 @@ export function initUnifiedUi({
     }
 
     if (!currentDescriptor || !currentTab?.url || !scannedContext) return;
-    const chosen = selectableItems().filter((item) => selectedIds.has(item.id));
+    const allSelectable = selectableItems();
+    const chosen = allSelectable.filter((item) => selectedIds.has(item.id));
+    click.selection = Math.round(performance.now() - click.start);
     const targetNodeId = effectiveCaptureNodeId();
     if (!chosen.length || !targetNodeId) return;
     submitting = true;
@@ -3383,7 +3466,7 @@ export function initUnifiedUi({
               selected_asset_ids: selectedAssetIds,
               observed_snapshot: currentDescriptor.observedSnapshot
             });
-          submissions.push({ capture, count: snapshotChosen.length });
+          submissions.push({ capture, chosen: snapshotChosen });
         }
         if (deepChosen.length) {
           const allDeep = selectableItems().filter((item) => Boolean(item.deepSearch));
@@ -3411,7 +3494,7 @@ export function initUnifiedUi({
               selected_asset_ids: deepOrdinals
             }
           );
-          submissions.push({ capture: deepCapture, count: deepChosen.length });
+          submissions.push({ capture: deepCapture, chosen: deepChosen });
         }
       } else {
         const { mediaPayload, headers } = await buildHeadersFor(snapshot, chosen);
@@ -3435,16 +3518,17 @@ export function initUnifiedUi({
             page_metadata: currentDescriptor.pageMetadata,
             selected_asset_ids: selectedAssetIds
           });
-        submissions.push({ capture, count: chosen.length });
+        submissions.push({ capture, chosen });
       }
 
       const node = (bridgeState.nodes ?? []).find((n) => n.node_id === targetNodeId);
+      const batch = captureBatch(submissions, allSelectable, click);
       let submittedCount = 0;
       let lastErrorCode = null;
       let hitUnconfirmed = false;
-      for (const entry of submissions) {
+      for (const [index, entry] of submissions.entries()) {
         const resp = await api.runtime.sendMessage({
-          type: "bridge_rpc",
+          type: "bridge_rpc", batch, index,
           action: {
             kind: "submit_capture",
             target_node_id: targetNodeId,
@@ -3453,7 +3537,7 @@ export function initUnifiedUi({
           }
         });
         if (resp?.result?.type === "capture_submitted") {
-          submittedCount += entry.count;
+          submittedCount += entry.chosen.length;
         } else if (resp?.result?.type === "unconfirmed") {
           hitUnconfirmed = true;
           unconfirmedOps = [
@@ -3470,7 +3554,7 @@ export function initUnifiedUi({
           }
           break;
         } else {
-          lastErrorCode = resp?.result?.code ?? "host_unavailable";
+          lastErrorCode = resp?.result?.code ?? "unconfirmed";
           break;
         }
       }
@@ -3481,10 +3565,12 @@ export function initUnifiedUi({
           win.close();
         }
       } else if (!hitUnconfirmed && lastErrorCode && feedback) {
-        feedback.textContent = `提交失败 (${lastErrorCode})`;
+        feedback.textContent = `批次未全部准入 (${lastErrorCode})，请在任务页核对各项。`;
+        await refreshBridgeState();
+        setActiveTab("tasks");
       }
     } catch (error) {
-      if (feedback) feedback.textContent = error?.message || "提交失败。";
+      if (feedback) feedback.textContent = "未取得完整回执，请在任务页核对各项。";
     } finally {
       submitting = false;
       renderFooter();
@@ -3514,6 +3600,7 @@ export function initUnifiedUi({
   // Live Service Worker bridge_state push & SidePanel tab/navigation binding.
   const onRuntimePush = (message) => {
     if (message?.type === "bridge_state_push") {
+      if (Array.isArray(message.capture_batches)) captureBatches = message.capture_batches;
       applyBridgePush(message.connected, message.state, message.unconfirmed);
     }
   };

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { uuidv7 } from "../uuidv7.js";
 import { registerSiteAdapter, resetSiteAdapters } from "../adapters/registry.js";
 
 let seq = 0;
@@ -16,6 +17,7 @@ async function bootBackground(t, { sessionStorage = {}, permittedOrigins = null 
     portDisconnect: []
   };
   const postedToNative = [];
+  const hello = Promise.withResolvers();
   const pushedToUi = [];
   const storage = { nativeBrowserId: "01941234-5678-7abc-8def-0123456789ab" };
   const extId = "a".repeat(32);
@@ -23,7 +25,7 @@ async function bootBackground(t, { sessionStorage = {}, permittedOrigins = null 
   const port = {
     onMessage: { addListener: (fn) => listeners.portMessage.push(fn) },
     onDisconnect: { addListener: (fn) => listeners.portDisconnect.push(fn) },
-    postMessage: (msg) => postedToNative.push(msg),
+    postMessage: (msg) => { postedToNative.push(msg); if (msg.type === "hello") hello.resolve(); },
     disconnect: () => {}
   };
 
@@ -72,8 +74,7 @@ async function bootBackground(t, { sessionStorage = {}, permittedOrigins = null 
   });
 
   const mod = await import(`../background.js?sec=${++seq}`);
-  // Let open() complete asynchronously.
-  await new Promise((r) => setTimeout(r, 15));
+  await hello.promise;
   return { mod, listeners, postedToNative, pushedToUi, extId, sessionStorage };
 }
 
@@ -155,6 +156,8 @@ test("background marks disconnected in-flight mutating bridge write as unconfirm
   const pendingReply = new Promise((resolve) => {
     const isAsync = listeners.onMessage[0]({
       type: "bridge_rpc",
+      batch: { id: uuidv7(), clicked_at_ms: Date.now(), entries: [{ capture_id: captureId, groups: [[1]] }] },
+      index: 0,
       action: {
         kind: "submit_capture",
         target_node_id: "mac-local",
@@ -164,6 +167,7 @@ test("background marks disconnected in-flight mutating bridge write as unconfirm
     assert.equal(isAsync, true);
   });
 
+  await new Promise(setImmediate);
   const sentFrame = postedToNative.find((m) => m.type === "bridge_request");
   assert.ok(sentFrame);
 
@@ -860,4 +864,38 @@ test("background discards stale query_passive_observation replies after navigati
   assert.equal(reconnectReply.ok, true);
   assert.equal(connectCount, 2, "must immediately open a fresh native port after closing finishes");
   assert.equal(reconnectReply.connecting, true);
+});
+
+test("native multi-command receipt survives a worker restart without replaying the capture", async (t) => {
+  const storage = {};
+  const worker = await bootBackground(t, { sessionStorage: storage });
+  const sender = { id: worker.extId, url: `chrome-extension://${worker.extId}/popup.html` };
+  const send = (w, msg) => new Promise((resolve) => w.listeners.onMessage[0](msg, sender, resolve));
+  const capture_id = uuidv7();
+  const batch = { id: uuidv7(), clicked_at_ms: Date.now(), entries: [{ capture_id, groups: [[2], [4], [5]] }] };
+  const pending = send(worker, { type: "bridge_rpc", batch, index: 0, action: {
+    kind: "submit_capture", target_node_id: "node", capture: { capture_id, page: { title: "private title" } }
+  } });
+  await new Promise(setImmediate);
+  const frame = worker.postedToNative.find((f) => f.type === "bridge_request");
+  assert.equal(frame.action.command_ids.length, 3);
+  assert.doesNotMatch(JSON.stringify(storage), /private title/);
+  worker.listeners.portMessage[0]({
+    type: "bridge_response", version: 1, request_id: frame.request_id, result: {
+      type: "capture_report", target_node_id: "node", capture_id, commands: [
+        { command_id: frame.action.command_ids[0], admission: "admitted", source_ms: 1, submit_ms: 2, start_ms: 3 },
+        { command_id: frame.action.command_ids[1], admission: "unknown", error: "unconfirmed", source_ms: 5, submit_ms: 6 },
+        { command_id: frame.action.command_ids[2], admission: "unsent" }
+      ]
+    }
+  });
+  assert.equal((await pending).result.type, "unconfirmed");
+  const rebooted = await bootBackground(t, { sessionStorage: storage });
+  const snapshot = await send(rebooted, { type: "bridge_snapshot" });
+  const receipt = snapshot.capture_batches[0].entries[0];
+  assert.equal(receipt.request_id, frame.request_id);
+  assert.deepEqual(receipt.commands.map((c) => c.admission), ["admitted", "unknown", "unsent"]);
+  assert.deepEqual(receipt.commands.map((c) => c.command_id), frame.action.command_ids);
+  assert.equal(snapshot.unconfirmed[0].capture_id, capture_id);
+  assert.equal(rebooted.postedToNative.some((m) => m.type === "bridge_request"), false);
 });

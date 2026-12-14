@@ -133,12 +133,60 @@ pub struct BridgeTargetPreferences {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BridgeJobState {
+    Unknown,
     Pending,
     Running,
     Completed,
     Failed,
     Cancelled,
     Paused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureAdmission {
+    Unsent,
+    Rejected,
+    Submitted,
+    Admitted,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureCancellation {
+    Cancelled,
+    AlreadySettled,
+    Unknown,
+    Failed,
+}
+
+/// Only identifiers, bounded classifications and monotonic durations cross this boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureCommand {
+    pub command_id: String,
+    pub admission: CaptureAdmission,
+    pub source_ms: Option<u64>,
+    pub submit_ms: Option<u64>,
+    pub start_ms: Option<u64>,
+    pub cancel_ms: Option<u64>,
+    pub cancellation: Option<CaptureCancellation>,
+    pub error: Option<BridgeErrorCode>,
+    pub error_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeProgress {
+    pub attempt: Option<u64>,
+    pub sequence: Option<u64>,
+    pub targets_final: bool,
+    pub estimated: bool,
+    pub source_bytes: Option<u64>,
+    pub source_total: Option<u64>,
+    pub source_estimated: bool,
+    pub error_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,7 +219,9 @@ pub struct BridgeJobStatus {
     /// Optional local `date-type` filesystem path for completed local items.
     #[serde(default)]
     pub local_date_type_path: Option<String>,
+    /// When the bridge first observed this revision, not a server write timestamp.
     pub updated_at_ms: u64,
+    pub progress: BridgeProgress,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -492,6 +542,7 @@ impl ExternalOperationAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BridgeErrorCode {
+    Expired,
     InvalidRequest,
     HostUnavailable,
     NodeOffline,
@@ -518,7 +569,12 @@ pub enum BridgeAction {
         #[serde(default)]
         subscription_target_node_id: Option<String>,
     },
+    GetJob {
+        node_id: String,
+        command_id: String,
+    },
     SubmitCapture {
+        command_ids: Vec<String>,
         target_node_id: String,
         #[serde(default)]
         route_mode: Option<String>,
@@ -610,10 +666,14 @@ pub enum BridgeResult {
     Preferences {
         preferences: BridgeTargetPreferences,
     },
-    CaptureSubmitted {
+    CaptureReport {
         target_node_id: String,
-        command_id: String,
         capture_id: String,
+        received_at_ms: u64,
+        plan_ms: u64,
+        elapsed_ms: u64,
+        artifact_digest: Option<String>,
+        commands: Vec<CaptureCommand>,
     },
     CatalogDedup {
         dedup: CatalogDedupResult,
@@ -1004,12 +1064,30 @@ impl BridgeRequestFrame {
                 }
                 Ok(())
             }
+            BridgeAction::GetJob {
+                node_id,
+                command_id,
+            } => {
+                validate_id(node_id)?;
+                wire::uuid(command_id)
+            }
             BridgeAction::SubmitCapture {
                 target_node_id,
                 route_mode,
                 capture,
+                command_ids,
             } => {
                 validate_id(target_node_id)?;
+                let mut ids = HashSet::new();
+                if command_ids.is_empty() || command_ids.len() > trove_browser_contract::MAX_MEDIA {
+                    return Err(Error::InvalidRequest);
+                }
+                for id in command_ids {
+                    wire::uuid(id)?;
+                    if id.as_bytes().get(14) != Some(&b'7') || !ids.insert(id) {
+                        return Err(Error::InvalidRequest);
+                    }
+                }
                 if let Some(mode) = route_mode {
                     text(mode, 128).map_err(|_| Error::InvalidRequest)?;
                 }

@@ -335,6 +335,7 @@ async fn native_bridge_publishes_multi_node_state_persists_separate_targets_and_
         nodes: vec![local_node(), remote_node(true, true, 1)],
         preferences: BridgeTargetPreferences::default(),
         jobs: vec![BridgeJobStatus {
+            progress: Default::default(),
             command_id: "job-1".into(),
             node_id: "nas-remote-1".into(),
             provider: "trove.browser".into(),
@@ -514,6 +515,7 @@ async fn native_bridge_publishes_multi_node_state_persists_separate_targets_and_
                             job_action: BridgeJobAction::Cancel,
                         } => BridgeResult::JobUpdated {
                             job: BridgeJobStatus {
+                                progress: Default::default(),
                                 command_id,
                                 node_id,
                                 provider: "trove.browser".into(),
@@ -737,6 +739,7 @@ async fn bridge_rejects_competing_controller_unknown_nodes_unverified_locate_and
         preferences: BridgeTargetPreferences::default(),
         jobs: vec![
             BridgeJobStatus {
+                progress: Default::default(),
                 command_id: "job-local-done".into(),
                 node_id: "mac-local".into(),
                 provider: "trove.browser".into(),
@@ -756,6 +759,7 @@ async fn bridge_rejects_competing_controller_unknown_nodes_unverified_locate_and
                 updated_at_ms: wire::now().unwrap(),
             },
             BridgeJobStatus {
+                progress: Default::default(),
                 command_id: "job-remote-done".into(),
                 node_id: "nas-remote-1".into(),
                 provider: "trove.browser".into(),
@@ -1714,4 +1718,43 @@ async fn native_bridge_routes_external_operation_lifecycle_and_rejects_unknown_o
     drop(browser_write);
     drop(browser_read);
     host.await.unwrap().unwrap();
+}
+
+#[test]
+fn capture_commands_require_distinct_v7_ids_and_allow_exact_readback() {
+    let id = Uuid::now_v7().to_string();
+    let request = |command_ids| BridgeRequestFrame {
+        version: 1,
+        kind: BridgeRequestKind::BridgeRequest,
+        request_id: Uuid::now_v7().to_string(),
+        action: BridgeAction::SubmitCapture {
+            target_node_id: "node".into(),
+            route_mode: None,
+            capture: Box::new(capture(&capture_request())),
+            command_ids,
+        },
+    };
+    let now = wire::now().unwrap();
+    request(vec![id.clone()]).validate(now).unwrap();
+    for ids in [
+        vec![],
+        vec![id.clone(), id.clone()],
+        vec![Uuid::nil().to_string()],
+        vec!["not-an-id".to_owned()],
+    ] {
+        assert_eq!(request(ids).validate(now), Err(Error::InvalidRequest));
+    }
+    let readback = BridgeRequestFrame {
+        version: 1,
+        kind: BridgeRequestKind::BridgeRequest,
+        request_id: Uuid::now_v7().to_string(),
+        action: BridgeAction::GetJob {
+            node_id: "node".into(),
+            command_id: id.clone(),
+        },
+    };
+    let bytes = serde_json::to_vec(&readback).unwrap();
+    let decoded: BridgeRequestFrame = serde_json::from_slice(&bytes).unwrap();
+    decoded.validate(now).unwrap();
+    assert!(matches!(decoded.action, BridgeAction::GetJob { command_id, .. } if command_id == id));
 }

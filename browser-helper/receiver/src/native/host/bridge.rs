@@ -156,7 +156,7 @@ pub(super) struct BridgeHub {
     configured_nodes: Vec<crate::native::BridgeNode>,
     active_state: Option<(Uuid, BridgeStateFrame)>,
     controller: Option<(Uuid, Option<String>, mpsc::Sender<BridgeRequestFrame>)>,
-    inflight_requests: HashMap<String, Uuid>,
+    inflight_requests: HashMap<String, (Uuid, BridgeErrorCode)>,
 }
 
 impl BridgeHub {
@@ -312,15 +312,17 @@ impl BridgeHub {
             let orphaned: Vec<String> = self
                 .inflight_requests
                 .iter()
-                .filter_map(|(req_id, req_owner)| (*req_owner == owner).then_some(req_id.clone()))
+                .filter_map(|(req_id, (req_owner, _))| {
+                    (*req_owner == owner).then_some(req_id.clone())
+                })
                 .collect();
             for req_id in orphaned {
-                self.inflight_requests.remove(&req_id);
+                let Some((_, code)) = self.inflight_requests.remove(&req_id) else {
+                    continue;
+                };
                 let _ = outgoing.try_send(Outgoing {
                     message: NativeMessage::BridgeResponse(Box::new(BridgeResponseFrame::error(
-                        &req_id,
-                        BridgeErrorCode::HostUnavailable,
-                        None,
+                        &req_id, code, None,
                     ))),
                     delivered: None,
                     limit: MAX_FRAME_BYTES,
@@ -336,7 +338,12 @@ impl BridgeHub {
         response: BridgeResponseFrame,
         outgoing: &mpsc::Sender<Outgoing>,
     ) -> Result<(), Error> {
-        if self.inflight_requests.get(&response.request_id) != Some(&owner) {
+        if self
+            .inflight_requests
+            .get(&response.request_id)
+            .map(|entry| entry.0)
+            != Some(owner)
+        {
             return Ok(());
         }
         self.inflight_requests.remove(&response.request_id);
@@ -361,7 +368,11 @@ impl BridgeHub {
                     outgoing,
                     BridgeResponseFrame::error(
                         &request.request_id,
-                        BridgeErrorCode::InvalidRequest,
+                        if matches!(&request.action, BridgeAction::SubmitCapture { capture, .. } if capture.expires_at_ms <= now) {
+                            BridgeErrorCode::Expired
+                        } else {
+                            BridgeErrorCode::InvalidRequest
+                        },
                         None,
                     ),
                 )?;
@@ -637,6 +648,10 @@ impl BridgeHub {
             BridgeAction::SubmitCapture { target_node_id, .. }
             | BridgeAction::CheckCatalogDedup { target_node_id, .. }
             | BridgeAction::ExternalOperation { target_node_id, .. }
+            | BridgeAction::GetJob {
+                node_id: target_node_id,
+                ..
+            }
             | BridgeAction::JobAction {
                 node_id: target_node_id,
                 ..
@@ -687,13 +702,19 @@ impl BridgeHub {
             );
         };
         let req_id = request.request_id.clone();
+        let disconnected = if matches!(&request.action, BridgeAction::SubmitCapture { .. }) {
+            BridgeErrorCode::Unconfirmed
+        } else {
+            BridgeErrorCode::HostUnavailable
+        };
         if forward.try_send(request).is_err() {
             return self.send_response(
                 outgoing,
                 BridgeResponseFrame::error(&req_id, BridgeErrorCode::HostUnavailable, None),
             );
         }
-        self.inflight_requests.insert(req_id, *owner);
+        self.inflight_requests
+            .insert(req_id, (*owner, disconnected));
         Ok(())
     }
 
