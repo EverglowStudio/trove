@@ -516,7 +516,11 @@ impl Management {
         &self,
         request: RunSubscriptionNowRequest,
     ) -> Result<RunSubscriptionNowReceipt> {
-        let _work = self.admit_work()?;
+        let _work = if request.query || request.cancel {
+            self.continue_work()?
+        } else {
+            self.admit_work()?
+        };
         store::known_fields(&request)?;
         store::uuid(&request.command_id)?;
         let key = request
@@ -528,78 +532,112 @@ impl Management {
         if request.expected_revision == 0 {
             return Err(Error::Invalid("subscription revision required"));
         }
+        if [request.query, request.cancel, request.defer]
+            .into_iter()
+            .filter(|v| *v)
+            .count()
+            > 1
+        {
+            return Err(Error::Invalid("conflicting manual check options"));
+        }
         let _gate = self.store.subscription_gate.lock().await;
         if self.scheduled_workspace().as_deref() != Some(&key.workspace_id) {
             return Err(Error::Conflict);
         }
-        let receipt = |run_command_id, duplicate| RunSubscriptionNowReceipt {
-            command_id: request.command_id.clone(),
-            key: request.key.clone(),
-            revision: request.expected_revision,
-            run_command_id,
-            duplicate,
-            ..Default::default()
-        };
-        if let Some(id) = self.store.manual_run_receipt(&request).await? {
-            return Ok(receipt(id, true));
+        if request.query || request.cancel {
+            return self.store.manual_check(&request, None, None, false).await;
         }
-        let item = self
+        if let Some(receipt) = self.store.existing_manual(&request).await? {
+            return Ok(receipt);
+        }
+        let receipt = self.try_manual_check(&request, false).await?;
+        if receipt.pending || receipt.status == "accepted" {
+            self.wake_subscription_scheduler();
+        }
+        Ok(receipt)
+    }
+
+    // Both callers hold subscription_gate and a live admission token. Never
+    // recover with frozen plugin metadata or the previous credential selection.
+    pub(super) async fn try_manual_check(
+        &self,
+        request: &RunSubscriptionNowRequest,
+        retry: bool,
+    ) -> Result<RunSubscriptionNowReceipt> {
+        use crate::store::subscriptions::manual::ManualProvider;
+        let key = &*request.key;
+        let item = match self
             .store
             .library(&key.workspace_id)?
             .catalog()
             .subscription(key.item_id.clone())
             .await
-            .map_err(catalog_error)?;
-        let config = &item.subscription.config;
-        if item.revision != request.expected_revision {
-            return Err(Error::Conflict);
-        }
-        if !config.enabled {
-            return Err(Error::Disabled);
-        }
-        if let Some(account) = &config.account_ref
-            && self
-                .store
-                .has_active_account_run(&config.execution_node_id, account, &key.item_id)
-                .await?
         {
-            return Err(Error::Conflict);
-        }
+            Ok(item) => item,
+            Err(err) if err.code == connectrpc::ErrorCode::NotFound => {
+                return self.store.manual_check(request, None, None, retry).await;
+            }
+            Err(err) => return Err(catalog_error(err)),
+        };
         let provider = &item.subscription.source_provider;
-        let plugin = self
-            .plugins
-            .lock()
-            .await
-            .current
-            .get(provider)
-            .cloned()
-            .ok_or(Error::NotFound)?;
-        let caps = plugin.metadata.subscription_capabilities(
-            item.subscription.kind,
-            &item.subscription.external_id.value,
-        );
-        let scan = if caps.is_some_and(|c| c.retry_scan) {
+        let plugin = self.plugins.lock().await.current.get(provider).cloned();
+        let caps = plugin.as_ref().and_then(|plugin| {
+            plugin.metadata.subscription_capabilities(
+                item.subscription.kind,
+                &item.subscription.external_id.value,
+            )
+        });
+        let scan = if caps.is_some_and(|c| c.retry_scan)
+            && item.subscription.config.enabled
+            && item.revision == request.expected_revision
+        {
             let state = state_in(&self.store.connection, key).await?;
-            self.verified_retry_scan(&item, &state).await?
+            if state.active_command_id.is_none() && state.paused_reason.is_none() {
+                self.verified_retry_scan(&item, &state).await?
+            } else {
+                None
+            }
         } else {
             None
         };
-        let id = self
+        let config = &item.subscription.config;
+        let route_ready = if config.execution_node_id == self.store.node_id
+            && config.route_policy != trove_core::library::catalog::SubscriptionRoute::Local
+        {
+            let route = self
+                .store
+                .subscription_route_in(&self.store.connection, &key.workspace_id, &item)
+                .await?;
+            let status = self
+                .routes
+                .as_ref()
+                .map(|runtime| runtime.status().borrow().clone());
+            let catalog = self
+                .platform
+                .route_catalog()
+                .await
+                .map_err(weft_route::RouteError::from)?;
+            evaluate_provider_route(provider, route.as_ref(), &catalog.active, status.as_ref()).1
+        } else {
+            true
+        };
+        let provider_info = plugin.as_ref().map(|plugin| ManualProvider {
+            artifact: &plugin.handle.manifest().artifact,
+            view: plugin.metadata.view.as_ref(),
+            caps,
+            scan: scan.as_ref(),
+            route_ready,
+        });
+        let receipt = self
             .store
-            .admit_manual_run(
-                &request,
-                &item,
-                &plugin.handle.manifest().artifact,
-                plugin.metadata.view.as_ref(),
-                caps,
-                scan.as_ref(),
-            )
+            .manual_check(request, Some(&item), provider_info, retry)
             .await?;
-        tracing::info!(target: "trove::management", event="subscription.admit", subscription_id=%key.item_id,
-            provider_id=%provider, job_id=%id, command_id=%request.command_id,
-            phase=TaskPhase::Queued as i32, "manual subscription check admitted");
-        self.wake_subscription_scheduler();
-        Ok(receipt(id, false))
+        if receipt.status == "accepted" && !receipt.duplicate {
+            tracing::info!(target: "trove::management", event="subscription.admit", subscription_id=%key.item_id,
+                provider_id=%provider, job_id=%receipt.run_command_id, command_id=%request.command_id,
+                phase=TaskPhase::Queued as i32, "manual subscription check admitted");
+        }
+        Ok(receipt)
     }
 
     pub async fn get_subscription(&self, key: SubscriptionKey) -> Result<SubscriptionEntry> {

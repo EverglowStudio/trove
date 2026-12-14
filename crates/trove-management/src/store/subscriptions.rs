@@ -1,6 +1,7 @@
 //! Node-local progress and immutable command assignments. Catalog owns configuration.
+pub(crate) mod manual;
 use super::{
-    entities::{binding, named_uuid, subscription_run as runs, subscription_runtime as states},
+    entities::{binding, subscription_run as runs, subscription_runtime as states},
     records::{self, PendingFilterRebind, SubscriptionRuntimeExt},
     *,
 };
@@ -76,7 +77,12 @@ struct ManualCheck<'a> {
 }
 
 impl ManualCheck<'_> {
-    async fn artifact_changed(&self, tx: &DatabaseTransaction, command: &str) -> Result<bool> {
+    async fn matches_binding(
+        &self,
+        tx: &DatabaseTransaction,
+        command: &str,
+        replacement: bool,
+    ) -> Result<bool> {
         let Some(row) = binding::Entity::find_by_id(command).one(tx).await? else {
             return Ok(false);
         };
@@ -92,7 +98,7 @@ impl ManualCheck<'_> {
                 request.incremental,
                 Some(IncrementalDiscovery::Initial | IncrementalDiscovery::Checkpoint(_))
             )
-            && request.artifact != self.artifact)
+            && (!replacement || request.artifact != self.artifact))
     }
 }
 
@@ -105,57 +111,110 @@ async fn earliest_check(
     now: i64,
     manual: Option<ManualCheck<'_>>,
 ) -> Result<i64> {
-    let Some((Some(error), label, Some(finished), command, ordinary_failure)) =
-        runs::Entity::find()
-            .select_only()
-            .columns([
-                runs::Column::Error,
-                runs::Column::DiagnosticLabel,
-                runs::Column::FinishedAtMs,
-                runs::Column::CommandId,
-            ])
-            .expr_as(
-                runs::Column::State
-                    .eq("failed")
-                    .and(runs::Column::WindowId.is_null())
-                    .and(runs::Column::DryRequest.is_null()),
-                "ordinary_failure",
-            )
-            .filter(runs::Column::SubscriptionItemId.eq(id))
-            .filter(runs::Column::FinishedAtMs.is_not_null())
-            .order_by_desc(runs::Column::CommandId)
-            .limit(1)
-            .into_tuple::<(Option<i32>, Option<String>, Option<i64>, String, bool)>()
-            .one(tx)
-            .await?
-    else {
-        return Ok(now);
+    Ok(check_time(tx, id, now, manual).await?.at)
+}
+
+struct CheckTime {
+    at: i64,
+    reason: &'static str,
+    basis: &'static str,
+    command: Option<String>,
+}
+
+async fn check_time(
+    tx: &DatabaseTransaction,
+    id: &str,
+    now: i64,
+    manual: Option<ManualCheck<'_>>,
+) -> Result<CheckTime> {
+    use connectrpc::ErrorCode;
+    let mut check = CheckTime {
+        at: now,
+        reason: "local_interval",
+        basis: "schedule",
+        command: None,
     };
-    let mut earliest = now;
-    if let Some(wait) = label.as_deref().and_then(retry::provider_wait_ms) {
-        earliest = std::cmp::max(earliest, finished.saturating_add(wait));
+    let Some((error, label, Some(finished), command, ordinary_failure)) = runs::Entity::find()
+        .select_only()
+        .columns([
+            runs::Column::Error,
+            runs::Column::DiagnosticLabel,
+            runs::Column::FinishedAtMs,
+            runs::Column::CommandId,
+        ])
+        .expr_as(
+            runs::Column::State
+                .eq("failed")
+                .and(runs::Column::WindowId.is_null())
+                .and(runs::Column::DryRequest.is_null()),
+            "ordinary_failure",
+        )
+        .filter(runs::Column::SubscriptionItemId.eq(id))
+        .filter(runs::Column::FinishedAtMs.is_not_null())
+        .order_by_desc(runs::Column::CommandId)
+        .limit(1)
+        .into_tuple::<(Option<i32>, Option<String>, Option<i64>, String, bool)>()
+        .one(tx)
+        .await?
+    else {
+        return Ok(check);
+    };
+    check.command = Some(command.clone());
+    let Some(error) = error else {
+        return Ok(check);
+    };
+    let code = ErrorCode::from_grpc_code(error as u32).ok_or(Error::Schema)?;
+    let fault = retry::Fault::classify(code, label.as_deref());
+    let floor = label
+        .as_deref()
+        .and_then(retry::provider_wait_ms)
+        .map(|wait| finished.saturating_add(wait))
+        .unwrap_or(now);
+    if floor > now {
+        check.at = floor;
+        check.reason = if matches!(fault, retry::Fault::Limited(_)) {
+            "rate_limited"
+        } else {
+            "retry_after"
+        };
+        check.basis = "provider";
     }
     if let Some(manual) = manual
-        && manual.due > earliest
+        && manual.due > now
     {
-        let code = connectrpc::ErrorCode::from_grpc_code(error as u32).ok_or(Error::Schema)?;
-        if retry::allows_manual(code, label.as_deref(), finished, now) {
-            return Ok(earliest);
-        }
-        // Only the latest settled occurrence can prove a replacement. Never
-        // skip a newer preview, backfill or provider hold to find a match.
-        if earliest == now
-            && code == connectrpc::ErrorCode::Unimplemented
-            && retry::Fault::classify(code, label.as_deref()) == retry::Fault::Other
-            && ordinary_failure
+        let safe = if retry::allows_manual(code, label.as_deref()) {
+            Some(if fault == retry::Fault::Capacity {
+                "capacity_recheck"
+            } else {
+                "integrity_recheck"
+            })
+        } else if ordinary_failure
             && manual.item.item_id == id
-            && manual.artifact_changed(tx, &command).await?
+            && retry::allows_replacement(code, label.as_deref())
+            && manual.matches_binding(tx, &command, true).await?
         {
-            return Ok(now);
+            Some("artifact_replaced")
+        } else {
+            None
+        };
+        if let Some(reason) = safe {
+            if check.at == now {
+                check.reason = reason;
+                check.basis = "settled_failure";
+            }
+        } else if manual.due > check.at {
+            check.at = manual.due;
+            if check.basis != "provider" {
+                check.reason = if fault == retry::Fault::Network {
+                    "network_backoff"
+                } else {
+                    "failure_cooldown"
+                };
+                check.basis = "settled_failure";
+            }
         }
-        earliest = manual.due;
     }
-    Ok(earliest)
+    Ok(check)
 }
 
 pub(crate) fn runtime_wire(state: &states::Model) -> Result<SubscriptionRuntimeState> {
@@ -1355,89 +1414,8 @@ pub(crate) enum Admission {
     AutoCancelPull,
 }
 
-// A command identifies the server-issued, time-ordered run UUID. Its immutable
-// request also has a reservation so a different revision cannot replay that command.
-fn manual_keys(request: &RunSubscriptionNowRequest) -> Result<[[u8; 32]; 2]> {
-    Ok([
-        *blake3::hash(&encode(&("trove.run-now", &request.command_id))?).as_bytes(),
-        *blake3::hash(&encode(&("trove.run-now.intent", request))?).as_bytes(),
-    ])
-}
-
 /// Freeze an occurrence, its source of authority, selectors and platform quota together.
 impl ManagementStore {
-    pub(crate) async fn manual_run_receipt(
-        &self,
-        request: &RunSubscriptionNowRequest,
-    ) -> Result<Option<String>> {
-        let [command, intent] = manual_keys(request)?;
-        match self.lookup_named_uuid(command).await {
-            Err(Error::NotFound) => Ok(None),
-            Err(error) => Err(error),
-            Ok(id) => match self.lookup_named_uuid(intent).await {
-                Ok(_) => Ok(Some(id)),
-                Err(Error::NotFound) => Err(Error::Conflict),
-                Err(error) => Err(error),
-            },
-        }
-    }
-
-    pub(crate) async fn admit_manual_run(
-        &self,
-        request: &RunSubscriptionNowRequest,
-        item: &SubscriptionItem,
-        artifact: &str,
-        view: Option<&trove_core::library::views::ProviderViewSpec>,
-        target_caps: Option<&SubscriptionTargetCapabilities>,
-        scan: Option<&RetryScan>,
-    ) -> Result<String> {
-        let key = &*request.key;
-        let tx = self.begin().await?;
-        let result = async {
-            Self::lock(&tx).await?;
-            let now = self.now_ms();
-            let state = state_in(&tx, key).await?;
-            if item.revision != request.expected_revision
-                || state.provider_id != item.subscription.source_provider
-                || state.active_command_id.is_some()
-                || state.paused_reason.is_some()
-            {
-                return Err(Error::Conflict);
-            }
-            if !item.subscription.config.enabled {
-                return Err(Error::Disabled);
-            }
-            let run = self
-                .admit_subscription_in(
-                    &tx,
-                    key,
-                    &key.workspace_id,
-                    item,
-                    artifact,
-                    view,
-                    target_caps,
-                    now,
-                    Admission::Manual,
-                    scan,
-                )
-                .await?
-                .ok_or(Error::Conflict)?;
-            let [command, intent] = manual_keys(request)?;
-            let id = ::uuid::Uuid::parse_str(&run.command_id).map_err(|_| Error::Schema)?;
-            named_uuid::Entity::insert_many([(command, id), (intent, ::uuid::Uuid::now_v7())].map(
-                |(key, id)| named_uuid::ActiveModel {
-                    key: Set(key.to_vec()),
-                    id: Set(id.as_bytes().to_vec()),
-                },
-            ))
-            .exec_without_returning(&tx)
-            .await?;
-            Ok(run.command_id)
-        }
-        .await;
-        finish(tx, result).await
-    }
-
     #[cfg(test)]
     pub(crate) async fn admit_subscription(
         &self,
@@ -1527,6 +1505,58 @@ impl ManagementStore {
         finish(tx, result).await
     }
 
+    pub(crate) async fn subscription_route_in(
+        &self,
+        db: &impl ConnectionTrait,
+        workspace: &str,
+        item: &SubscriptionItem,
+    ) -> Result<Option<RouteChoice>> {
+        let draft = &item.subscription;
+        let config = &draft.config;
+        // Resolve network routes at admission on the node owning the route
+        // catalog. Recovering an existing command reuses its frozen selectors.
+        let provider_route = if config.execution_node_id == self.node_id
+            && config.route_policy != SubscriptionRoute::Local
+        {
+            read_remote(
+                db,
+                "subscription-provider-route",
+                workspace,
+                &draft.source_provider,
+                &draft.source_provider,
+            )
+            .await?
+            .map(|record| match record.value {
+                Some(record::Value::SubscriptionProviderRoute(value)) => {
+                    Ok(value.route.into_option())
+                }
+                _ => Err(Error::Schema),
+            })
+            .transpose()?
+            .flatten()
+        } else {
+            None
+        };
+        let route = if let Some(route) = provider_route {
+            route
+        } else {
+            let selection = match &config.route_policy {
+                // A draft may be created before its execution node is configured.
+                // Wait without opening a job or changing its checkpoint.
+                SubscriptionRoute::Inherit => return Ok(None),
+                SubscriptionRoute::Local => route_choice::Selection::Local(true),
+                SubscriptionRoute::Direct => route_choice::Selection::Direct(true),
+                SubscriptionRoute::Node(id) => route_choice::Selection::Node(id.clone()),
+                SubscriptionRoute::Pool(id) => route_choice::Selection::Pool(id.clone()),
+            };
+            RouteChoice {
+                selection: Some(selection),
+                ..Default::default()
+            }
+        };
+        Ok(Some(route))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn admit_subscription_in(
         &self,
@@ -1600,46 +1630,8 @@ impl ManagementStore {
             }
             return Ok(None);
         }
-        // Resolve network routes at admission on the node owning the route
-        // catalog. Recovering an existing command reuses its frozen selectors.
-        let provider_route = if config.execution_node_id == self.node_id
-            && config.route_policy != SubscriptionRoute::Local
-        {
-            read_remote(
-                tx,
-                "subscription-provider-route",
-                workspace,
-                &draft.source_provider,
-                &draft.source_provider,
-            )
-            .await?
-            .map(|record| match record.value {
-                Some(record::Value::SubscriptionProviderRoute(value)) => {
-                    Ok(value.route.into_option())
-                }
-                _ => Err(Error::Schema),
-            })
-            .transpose()?
-            .flatten()
-        } else {
-            None
-        };
-        let route = if let Some(route) = provider_route {
-            route
-        } else {
-            let selection = match &config.route_policy {
-                // A draft may be created before its execution node is configured.
-                // Wait without opening a job or changing its checkpoint.
-                SubscriptionRoute::Inherit => return Ok(None),
-                SubscriptionRoute::Local => route_choice::Selection::Local(true),
-                SubscriptionRoute::Direct => route_choice::Selection::Direct(true),
-                SubscriptionRoute::Node(id) => route_choice::Selection::Node(id.clone()),
-                SubscriptionRoute::Pool(id) => route_choice::Selection::Pool(id.clone()),
-            };
-            RouteChoice {
-                selection: Some(selection),
-                ..Default::default()
-            }
+        let Some(route) = self.subscription_route_in(tx, workspace, item).await? else {
+            return Ok(None);
         };
         let queue = windows(&state)?;
         let window = if ordinary_only {
@@ -1939,6 +1931,9 @@ impl ManagementStore {
         }
         runtime.active_command_id = Set(Some(command));
         runtime.update(tx).await?;
+        if row.window_id.is_none() && !matches!(admission, Admission::Manual) {
+            manual::merge_pending(tx, key, item, &row.command_id, now).await?;
+        }
         if verified_siblings > 0 {
             tracing::info!(target: "trove::management", event="subscription.admit", job_id=%row.command_id,
                 subscription_id=%item.item_id, provider_id=%draft.source_provider, verified_siblings,
@@ -1955,6 +1950,22 @@ impl ManagementStore {
         account_id: &str,
         exclude_subscription_id: &str,
     ) -> Result<bool> {
+        Ok(Self::account_blocker(
+            &self.connection,
+            execution_node_id,
+            account_id,
+            exclude_subscription_id,
+        )
+        .await?
+        .is_some())
+    }
+
+    async fn account_blocker(
+        db: &impl ConnectionTrait,
+        execution_node_id: &str,
+        account_id: &str,
+        exclude_subscription_id: &str,
+    ) -> Result<Option<String>> {
         let active_commands: Vec<String> = states::Entity::find()
             .select_only()
             .column(states::Column::ActiveCommandId)
@@ -1962,13 +1973,13 @@ impl ManagementStore {
             .filter(states::Column::PausedReason.is_null())
             .filter(states::Column::SubscriptionItemId.ne(exclude_subscription_id))
             .into_tuple::<Option<String>>()
-            .all(&self.connection)
+            .all(db)
             .await?
             .into_iter()
             .flatten()
             .collect();
         if active_commands.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         for chunk in active_commands.chunks(128) {
             let active_runs = runs::Entity::find()
@@ -1976,15 +1987,15 @@ impl ManagementStore {
                 .filter(runs::Column::ExecutionNodeId.eq(execution_node_id))
                 .filter(runs::Column::FinishedAtMs.is_null())
                 .filter(runs::Column::State.ne("projecting"))
-                .all(&self.connection)
+                .all(db)
                 .await?;
             for run in active_runs {
                 if selectors(&run)?.account_id.as_deref() == Some(account_id) {
-                    return Ok(true);
+                    return Ok(Some(run.command_id));
                 }
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     pub(crate) async fn resume_credential_run(

@@ -65,16 +65,29 @@ pub(crate) fn history_label(
     Ok(label)
 }
 
-pub(crate) fn allows_manual(
-    code: ErrorCode,
-    label: Option<&str>,
-    finished_at_ms: i64,
-    now: i64,
-) -> bool {
-    Fault::classify(code, label).can_verify(code)
-        && split_after(label.unwrap_or_default())
-            .1
-            .is_none_or(|delay| finished_at_ms.saturating_add(delay) <= now)
+// Only implementation and input-contract failures are candidates for a
+// replacement check. Never treat remote access failures as local repairs.
+pub(crate) fn allows_replacement(code: ErrorCode, label: Option<&str>) -> bool {
+    matches!(
+        code,
+        ErrorCode::Unimplemented | ErrorCode::InvalidArgument | ErrorCode::Internal
+    ) && !access_failure(code, label)
+        && Fault::classify(code, label) == Fault::Other
+}
+
+fn access_failure(code: ErrorCode, label: Option<&str>) -> bool {
+    let (base, _) = split_after(label.unwrap_or_default());
+    matches!(
+        code,
+        ErrorCode::PermissionDenied | ErrorCode::Unauthenticated
+    ) || base.ends_with(".http_403")
+        || base.ends_with(".http_401")
+}
+
+// This exemption shortens only the local interval. The caller must still
+// apply provider_wait_ms independently, even on a new artifact.
+pub(crate) fn allows_manual(code: ErrorCode, label: Option<&str>) -> bool {
+    !access_failure(code, label) && Fault::classify(code, label).can_verify(code)
 }
 
 impl Fault {
@@ -245,22 +258,28 @@ mod tests {
 
     #[test]
     fn schedule_retry_manual_verification_preserves_throttling() {
+        for code in [ErrorCode::PermissionDenied, ErrorCode::Unauthenticated] {
+            assert!(!allows_manual(code, Some("publication/capacity")));
+            assert!(!allows_replacement(code, None));
+        }
+        for label in ["fixture.http_401", "fixture.http_403", "fixture.http_429"] {
+            assert!(!allows_manual(ErrorCode::DataLoss, Some(label)));
+            assert!(!allows_replacement(ErrorCode::InvalidArgument, Some(label)));
+        }
+        assert!(!allows_replacement(ErrorCode::Unavailable, None));
         let capacity = ErrorCode::ResourceExhausted;
         let data_loss = ErrorCode::DataLoss;
         for code in [capacity, data_loss] {
-            assert!(allows_manual(code, None, 100, 101));
-            assert!(!allows_manual(code, Some("provider.http_429"), 100, 101));
+            assert!(allows_manual(code, None));
+            assert!(!allows_manual(code, Some("provider.http_429")));
             assert!(!allows_manual(
                 code,
-                Some("provider.http_429/retry_after_0"),
-                100,
-                101
+                Some("provider.http_429/retry_after_0")
             ));
             let label = history_label(code, "publication/capacity".into(), 60_000).unwrap();
-            assert!(!allows_manual(code, Some(&label), 100, 60_099));
-            assert!(allows_manual(code, Some(&label), 100, 60_100));
+            assert_eq!(provider_wait_ms(&label), Some(60_000));
         }
-        assert!(!allows_manual(ErrorCode::Unavailable, None, 100, 101));
+        assert!(!allows_manual(ErrorCode::Unavailable, None));
     }
 
     #[test]

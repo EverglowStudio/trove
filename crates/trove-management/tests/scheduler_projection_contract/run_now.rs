@@ -30,10 +30,14 @@ async fn run_now_cli_admits_one_ordinary_check_and_replays_after_restart() {
         Err(trove_management::Error::Conflict)
     ));
     h.management.start_scheduler(SPACE);
-    assert!(matches!(
-        h.management.run_subscription_now(request.clone()).await,
-        Err(trove_management::Error::Disabled)
-    ));
+    let disabled = h
+        .management
+        .run_subscription_now(request.clone())
+        .await
+        .unwrap();
+    assert_eq!(disabled.status, "rejected");
+    assert_eq!(disabled.reason, "disabled");
+    request.command_id = id();
     config.enabled = true;
     let enabled = h
         .management
@@ -68,10 +72,14 @@ async fn run_now_cli_admits_one_ordinary_check_and_replays_after_restart() {
     until(async || (run_state(&h, &key).await.0 == "completed").then_some(())).await;
     let before = h.management.get_subscription(key.clone()).await.unwrap();
     assert_eq!(before.runtime.checkpoint, b"current");
-    assert!(matches!(
-        h.management.run_subscription_now(request.clone()).await,
-        Err(trove_management::Error::Conflict)
-    ));
+    let stale = h
+        .management
+        .run_subscription_now(request.clone())
+        .await
+        .unwrap();
+    assert_eq!(stale.reason, "revision_changed");
+    let command = id();
+    request.command_id = command.clone();
     request.expected_revision = enabled.revision;
     let rev = enabled.revision.to_string();
     let args = [
@@ -106,10 +114,14 @@ async fn run_now_cli_admits_one_ordinary_check_and_replays_after_restart() {
     );
     let mut conflicting = request.clone();
     conflicting.command_id = id();
-    assert!(matches!(
-        h.management.run_subscription_now(conflicting).await,
-        Err(trove_management::Error::Conflict)
-    ));
+    let reused = h
+        .management
+        .run_subscription_now(conflicting.clone())
+        .await
+        .unwrap();
+    assert_eq!(reused.status, "reused");
+    assert_eq!(reused.run_command_id, one.run_command_id);
+    assert_eq!(one.status, "accepted");
     let (claim, _) = claim_root(&h, &key).await;
     assert_eq!(claim.snapshot().request.key.command_id, one.run_command_id);
     h.management
@@ -157,6 +169,14 @@ async fn run_now_cli_admits_one_ordinary_check_and_replays_after_restart() {
     let replay = parse(reopened.cli(&args, &[]).await);
     assert!(replay.duplicate);
     assert_eq!(replay.run_command_id, one.run_command_id);
+    conflicting.query = true;
+    let queried = reopened
+        .management
+        .run_subscription_now(conflicting)
+        .await
+        .unwrap();
+    assert_eq!(queried.run_command_id, one.run_command_id);
+    assert_eq!(queried.status, "reused");
     request.expected_revision = disabled.revision;
     assert!(matches!(
         reopened.management.run_subscription_now(request).await,

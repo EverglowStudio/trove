@@ -706,13 +706,22 @@ async fn schedule_retry_provider_hold_survives_backfill_resume_and_early_admissi
         ..Default::default()
     };
     let before = store.clone().with_clock(Arc::new(move || deadline - 1));
-    assert!(matches!(
+    assert_eq!(
         before
-            .admit_manual_run(&manual, &item, "v1", None, None, None)
-            .await,
-        Err(Error::Conflict)
-    ));
-    assert!(store.manual_run_receipt(&manual).await.unwrap().is_none());
+            .manual_attempt(&manual, &item, "v1", false)
+            .await
+            .unwrap()
+            .status,
+        "deferred"
+    );
+    assert!(
+        !store
+            .existing_manual(&manual)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending
+    );
     drop(before);
     assert!(
         store
@@ -812,13 +821,26 @@ async fn schedule_retry_subscription_uses_history_and_the_persisted_diagnostic()
         assert!((min..=max).contains(&(next - due)));
         assert!(runtime.checkpoint.is_empty() && runtime.active_command_id.is_none());
         if min < 14_400_000 {
-            assert!(matches!(
+            let manual = RunSubscriptionNowRequest {
+                command_id: id(),
+                ..manual.clone()
+            };
+            assert_eq!(
                 store
-                    .admit_manual_run(&manual, &item, "v1", None, None, None)
-                    .await,
-                Err(Error::Conflict)
-            ));
-            assert!(store.manual_run_receipt(&manual).await.unwrap().is_none());
+                    .manual_attempt(&manual, &item, "v1", false)
+                    .await
+                    .unwrap()
+                    .status,
+                "deferred"
+            );
+            assert!(
+                !store
+                    .existing_manual(&manual)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .pending
+            );
         }
         due = next;
     }
@@ -854,10 +876,17 @@ async fn schedule_retry_subscription_uses_history_and_the_persisted_diagnostic()
             .await
             .unwrap();
     }
-    assert!(matches!(
-        host.management.run_subscription_now(manual).await,
-        Err(Error::Conflict)
-    ));
+    let result = host
+        .management
+        .run_subscription_now(RunSubscriptionNowRequest {
+            command_id: id(),
+            ..manual
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.status, "deferred");
+    assert_eq!(result.reason, "retry_after");
+    assert!(!result.pending);
     host.close().await;
 }
 
@@ -898,12 +927,255 @@ async fn manual_retry_fixture(
 }
 
 #[tokio::test]
+async fn run_now_scheduler_restores_pending_request_without_a_second_submission() {
+    let host = TestHost::open().await;
+    let (item, mut request, now) = manual_retry_fixture(&host).await;
+    let store = &host.management.store;
+    let first = store
+        .admit_subscription(SPACE, &item, "v1", None, None, now)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .finish_subscription(
+            Some(&item),
+            &first,
+            empty_outcome("failed", Some(connectrpc::ErrorCode::Unimplemented), None),
+            now,
+        )
+        .await
+        .unwrap();
+    request.defer = true;
+    host.management.start_scheduler(SPACE);
+    let waiting = host
+        .management
+        .run_subscription_now(request.clone())
+        .await
+        .unwrap();
+    assert_eq!(waiting.reason, "provider_missing");
+    assert!(waiting.pending && waiting.earliest_at_ms.is_none());
+    let mut host = TestHost::open_in(host.close().await).await;
+    host.attach_stub(CAPABLE_PROVIDER, "v2", None).await;
+    host.management.start_scheduler(SPACE);
+    let query = RunSubscriptionNowRequest {
+        defer: false,
+        query: true,
+        ..request.clone()
+    };
+    let accepted = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let receipt = host
+                .management
+                .run_subscription_now(query.clone())
+                .await
+                .unwrap();
+            if !receipt.pending {
+                break receipt;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(accepted.status, "accepted");
+    assert_eq!(
+        accepted.deferred_reason.as_deref(),
+        Some("provider_missing")
+    );
+    let replay = host
+        .management
+        .run_subscription_now(request.clone())
+        .await
+        .unwrap();
+    assert!(replay.duplicate);
+    assert_eq!(replay.run_command_id, accepted.run_command_id);
+    let runs = host
+        .management
+        .list_subscription_runs(SubscriptionHistoryRequest {
+            key: request.key,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(runs.runs.len(), 2);
+    assert_eq!(runs.runs[1].command_id, accepted.run_command_id);
+    host.close().await;
+}
+
+#[tokio::test]
+async fn run_now_wait_survives_restart_and_coalesces_with_the_due_occurrence() {
+    let host = TestHost::open().await;
+    let (item, mut request, now) = manual_retry_fixture(&host).await;
+    request.defer = true;
+    let store = &host.management.store;
+    let run = store
+        .admit_subscription(SPACE, &item, "v1", None, None, now)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut failure = empty_outcome("failed", Some(connectrpc::ErrorCode::InvalidArgument), None);
+    failure.diagnostic_label = Some("fixture.http_429/retry_after_900".into());
+    store
+        .finish_subscription(Some(&item), &run, failure, now)
+        .await
+        .unwrap();
+    let deadline = now + 900_000;
+    let early = store.clone().with_clock(Arc::new(move || deadline - 1));
+    let held = early
+        .manual_attempt(&request, &item, "v2", false)
+        .await
+        .unwrap();
+    assert!(held.pending && held.run_command_id.is_empty());
+    assert_eq!(held.status, "deferred");
+    assert_eq!(held.basis, "provider");
+    assert_eq!(held.reason, "rate_limited");
+    assert_eq!(held.earliest_at_ms, Some(deadline));
+    assert_eq!(held.original_next_check_at_ms, Some(deadline));
+    assert_eq!(held.blocking_run_command_id, Some(run.command_id));
+    let second = RunSubscriptionNowRequest {
+        command_id: id(),
+        ..request.clone()
+    };
+    let other = early
+        .manual_attempt(&second, &item, "v2", false)
+        .await
+        .unwrap();
+    assert_eq!(other.pending_command_id.as_ref(), Some(&request.command_id));
+    assert!(!other.pending);
+    drop(early);
+    let host = TestHost::open_in(host.close().await).await;
+    let store = &host.management.store;
+    let page = store.manual_page(SPACE, "").await.unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].1, request);
+    let replay = store
+        .manual_attempt(&request, &item, "v2", false)
+        .await
+        .unwrap();
+    assert!(replay.duplicate && replay.pending);
+    let run = store
+        .admit_subscription(SPACE, &item, "v2", None, None, deadline)
+        .await
+        .unwrap()
+        .unwrap();
+    let receipt = store
+        .manual_attempt(&request, &item, "v2", true)
+        .await
+        .unwrap();
+    assert_eq!(receipt.run_command_id, run.command_id);
+    assert_eq!(receipt.status, "reused");
+    assert_eq!(receipt.deferred_reason.as_deref(), Some("rate_limited"));
+    assert_eq!(receipt.deferred_until_ms, Some(deadline));
+    assert!(!receipt.pending);
+    assert!(store.manual_page(SPACE, "").await.unwrap().is_empty());
+    let cancel = RunSubscriptionNowRequest {
+        cancel: true,
+        defer: false,
+        ..request
+    };
+    let raced = store
+        .manual_check(&cancel, None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(raced.run_command_id, run.command_id);
+    assert_eq!(raced.status, "reused");
+    host.close().await;
+}
+
+#[tokio::test]
+async fn run_now_cancel_fences_a_stale_scheduler_page_and_rechecks_revisions() {
+    let host = TestHost::open().await;
+    let (item, mut request, now) = manual_retry_fixture(&host).await;
+    request.defer = true;
+    let store = &host.management.store;
+    let run = store
+        .admit_subscription(SPACE, &item, "v1", None, None, now)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut failure = empty_outcome("failed", Some(connectrpc::ErrorCode::InvalidArgument), None);
+    failure.retry_after_ms = 600_000;
+    store
+        .finish_subscription(Some(&item), &run, failure, now)
+        .await
+        .unwrap();
+    let early = store.clone().with_clock(Arc::new(move || now + 1));
+    let due = store.clone().with_clock(Arc::new(move || now + 600_000));
+    let held = early
+        .manual_attempt(&request, &item, "v2", false)
+        .await
+        .unwrap();
+    assert_eq!(held.reason, "retry_after");
+    assert_eq!(held.earliest_at_ms, Some(now + 600_000));
+    assert_eq!(held.original_next_check_at_ms, Some(now + 3_600_000));
+    let cancel = RunSubscriptionNowRequest {
+        cancel: true,
+        defer: false,
+        ..request.clone()
+    };
+    let cancelled = early
+        .manual_check(&cancel, None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status, "cancelled");
+    assert!(
+        early
+            .manual_check(&cancel, None, None, false)
+            .await
+            .unwrap()
+            .duplicate
+    );
+    let stale = due
+        .manual_attempt(&request, &item, "v2", true)
+        .await
+        .unwrap();
+    assert_eq!(stale.status, "cancelled");
+    assert!(stale.run_command_id.is_empty());
+    request.command_id = id();
+    assert!(
+        early
+            .manual_attempt(&request, &item, "v2", false)
+            .await
+            .unwrap()
+            .pending
+    );
+    let mut changed = item.clone();
+    changed.revision = changed.revision.wrapping_add(1);
+    let rejected = due
+        .manual_attempt(&request, &changed, "v2", true)
+        .await
+        .unwrap();
+    assert_eq!(rejected.reason, "revision_changed");
+    assert!(store.manual_page(SPACE, "").await.unwrap().is_empty());
+    request.command_id = id();
+    let held = early
+        .manual_attempt(&request, &item, "v2", false)
+        .await
+        .unwrap();
+    assert!(held.pending);
+    let accepted = due
+        .manual_attempt(&request, &item, "v2", true)
+        .await
+        .unwrap();
+    assert_eq!(accepted.status, "accepted");
+    assert_eq!(accepted.reason, "artifact_replaced");
+    let replay = due
+        .manual_attempt(&request, &item, "v2", true)
+        .await
+        .unwrap();
+    assert_eq!(replay.run_command_id, accepted.run_command_id);
+    assert!(replay.duplicate && !replay.pending);
+    drop((due, early));
+    host.close().await;
+}
+
+#[tokio::test]
 async fn schedule_retry_changed_artifact_preserves_holds_and_requires_valid_binding() {
     use crate::store::entities::binding;
     use connectrpc::ErrorCode;
     use sea_orm::sea_query::Expr;
     let host = TestHost::open().await;
-    let (item, manual, mut now) = manual_retry_fixture(&host).await;
+    let (item, mut manual, mut now) = manual_retry_fixture(&host).await;
     let store = &host.management.store;
     for (code, label, after) in [
         (ErrorCode::Unimplemented, Some("fixture.http_429"), 0),
@@ -923,13 +1195,23 @@ async fn schedule_retry_changed_artifact_preserves_holds_and_requires_valid_bind
             .await
             .unwrap();
         let early = store.clone().with_clock(Arc::new(move || now + 1));
-        assert!(matches!(
+        manual.command_id = id();
+        assert_eq!(
             early
-                .admit_manual_run(&manual, &item, "v2", None, None, None)
-                .await,
-            Err(Error::Conflict)
-        ));
-        assert!(store.manual_run_receipt(&manual).await.unwrap().is_none());
+                .manual_attempt(&manual, &item, "v2", false)
+                .await
+                .unwrap()
+                .status,
+            "deferred"
+        );
+        assert!(
+            !store
+                .existing_manual(&manual)
+                .await
+                .unwrap()
+                .unwrap()
+                .pending
+        );
         now = host
             .management
             .get_subscription((*manual.key).clone())
@@ -952,35 +1234,51 @@ async fn schedule_retry_changed_artifact_preserves_holds_and_requires_valid_bind
     let early = store.clone().with_clock(Arc::new(move || now + 1));
     let mut other = item.clone();
     other.subscription.external_id.value = "creator/other".into();
-    assert!(matches!(
+    manual.command_id = id();
+    assert_eq!(
         early
-            .admit_manual_run(&manual, &other, "v2", None, None, None)
-            .await,
-        Err(Error::Conflict)
-    ));
+            .manual_attempt(&manual, &other, "v2", false)
+            .await
+            .unwrap()
+            .status,
+        "deferred"
+    );
     binding::Entity::update_many()
         .col_expr(binding::Column::Digest, Expr::val("invalid"))
         .filter(binding::Column::CommandId.eq(&run.command_id))
         .exec(&store.connection)
         .await
         .unwrap();
-    assert!(matches!(
+    manual.command_id = id();
+    assert_eq!(
         early
-            .admit_manual_run(&manual, &item, "v2", None, None, None)
-            .await,
-        Err(Error::Conflict)
-    ));
+            .manual_attempt(&manual, &item, "v2", false)
+            .await
+            .unwrap()
+            .status,
+        "deferred"
+    );
     binding::Entity::delete_by_id(&run.command_id)
         .exec(&store.connection)
         .await
         .unwrap();
-    assert!(matches!(
+    manual.command_id = id();
+    assert_eq!(
         early
-            .admit_manual_run(&manual, &item, "v2", None, None, None)
-            .await,
-        Err(Error::Conflict)
-    ));
-    assert!(store.manual_run_receipt(&manual).await.unwrap().is_none());
+            .manual_attempt(&manual, &item, "v2", false)
+            .await
+            .unwrap()
+            .status,
+        "deferred"
+    );
+    assert!(
+        !store
+            .existing_manual(&manual)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending
+    );
     drop(early);
     host.close().await;
 }
@@ -1015,13 +1313,22 @@ async fn schedule_retry_manual_rechecks_changed_artifact_after_unimplemented() {
         .finish_subscription(Some(&item), &run, failure, now)
         .await
         .unwrap();
-    assert!(matches!(
+    assert_eq!(
         store
-            .admit_manual_run(&manual, &item, "v1", None, None, None)
-            .await,
-        Err(Error::Conflict)
-    ));
-    assert!(store.manual_run_receipt(&manual).await.unwrap().is_none());
+            .manual_attempt(&manual, &item, "v1", false)
+            .await
+            .unwrap()
+            .status,
+        "deferred"
+    );
+    assert!(
+        !store
+            .existing_manual(&manual)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending
+    );
     assert!(
         store
             .admit_subscription(SPACE, &item, "v2", None, None, now + 3_600_000 - 1)
@@ -1030,6 +1337,10 @@ async fn schedule_retry_manual_rechecks_changed_artifact_after_unimplemented() {
             .is_none()
     );
 
+    let manual = RunSubscriptionNowRequest {
+        command_id: id(),
+        ..manual.clone()
+    };
     let mut host = TestHost::open_in(host.close().await).await;
     host.attach_stub(CAPABLE_PROVIDER, "v2", None).await;
     host.management.start_scheduler(SPACE);

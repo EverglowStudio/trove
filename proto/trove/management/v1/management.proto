@@ -28,10 +28,24 @@ message UpdateSubscriptionRequest { string command_id = 1; SubscriptionKey key =
 message SetSubscriptionEnabledRequest { string command_id = 1; SubscriptionKey key = 2; bool enabled = 3; bool clear_credential_pause = 4; }
 // Admit exactly one ordinary check on the workspace scheduler. Repeat the same
 // command and revision to recover the original admission, including after settlement.
-message RunSubscriptionNowRequest { string command_id = 1; SubscriptionKey key = 2; uint64 expected_revision = 3; }
+message RunSubscriptionNowRequest {
+  string command_id = 1; SubscriptionKey key = 2; uint64 expected_revision = 3;
+  // At most one option. Query and cancel address the original request, never its job.
+  bool defer = 4; bool query = 5; bool cancel = 6;
+}
 message RunSubscriptionNowReceipt {
   string command_id = 1; SubscriptionKey key = 2; uint64 revision = 3;
   string run_command_id = 4; bool duplicate = 5;
+  // accepted, reused, deferred, rejected or cancelled. Only pending retains a wakeup.
+  string status = 6; string reason = 7; string basis = 8;
+  optional string blocking_run_command_id = 9;
+  optional int64 original_next_check_at_ms = 10;
+  optional int64 earliest_at_ms = 11; // Absent when the release time is unknown.
+  bool pending = 12;
+  int64 requested_at_ms = 13; int64 updated_at_ms = 14;
+  optional string deferred_reason = 15;
+  optional int64 deferred_until_ms = 16;
+  optional string pending_command_id = 17;
 }
 // ItemService scopes edge reads by relation. Discover live outgoing names for a bounded page of sources.
 message CatalogRelationsRequest { string workspace = 1; string after = 2; repeated string source_item_ids = 3; }

@@ -83,6 +83,16 @@ pub(super) enum SubscriptionCommand {
         command_id: uuid::Uuid,
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         expected_revision: u64,
+        #[arg(long, conflicts_with_all = ["query", "cancel"], help = "受临时阻塞时保留一次复测意图")]
+        defer: bool,
+        #[arg(
+            long,
+            conflicts_with = "cancel",
+            help = "按原命令 ID 和修订查询复测回执"
+        )]
+        query: bool,
+        #[arg(long, help = "仅撤销尚未派发的复测意图")]
+        cancel: bool,
     },
     Summary {
         #[arg(long)]
@@ -206,12 +216,18 @@ where
             item,
             command_id,
             expected_revision,
+            defer,
+            query,
+            cancel,
         } => output(
             &client
                 .run_subscription_now(RunSubscriptionNowRequest {
                     command_id: command_id.to_string(),
                     key: Some(item.key(default_workspace)?).into(),
                     expected_revision,
+                    defer,
+                    query,
+                    cancel,
                     ..Default::default()
                 })
                 .await?
@@ -525,7 +541,7 @@ mod tests {
         ];
         let parsed = TestCli::try_parse_from(args).unwrap();
         assert!(
-            matches!(parsed.command, SubscriptionCommand::RunNow { item, command_id, expected_revision: 42 }
+            matches!(parsed.command, SubscriptionCommand::RunNow { item, command_id, expected_revision: 42, defer:false, query:false, cancel:false }
             if item.item == "item" && item.workspace.as_deref() == Some("workspace") && command_id.to_string() == id)
         );
         assert!(TestCli::try_parse_from(&args[..7]).is_err());
@@ -533,6 +549,16 @@ mod tests {
             TestCli::try_parse_from(["test", "run-now", "item", "--expected-revision", "42"])
                 .is_err()
         );
+        for flag in ["--defer", "--query", "--cancel"] {
+            assert!(TestCli::try_parse_from(args.into_iter().chain([flag])).is_ok());
+        }
+        for flags in [
+            ["--query", "--cancel"],
+            ["--defer", "--query"],
+            ["--defer", "--cancel"],
+        ] {
+            assert!(TestCli::try_parse_from(args.into_iter().chain(flags)).is_err());
+        }
         let mut invalid = args;
         invalid[8] = "0";
         assert!(TestCli::try_parse_from(invalid).is_err());

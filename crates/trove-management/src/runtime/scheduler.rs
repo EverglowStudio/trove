@@ -317,6 +317,9 @@ impl Management {
                         continue;
                     };
                     let library = Arc::new(library);
+                    if let Err(error) = manager.resume_manual_checks(&workspace).await {
+                        Failure::record(error, "resume_manual_checks");
+                    }
                     let mut due_commands = BTreeMap::new();
                     let mut due_rows = Vec::new();
                     let refreshed = async {
@@ -430,6 +433,26 @@ impl Management {
             self.first_failure.clone(),
         );
         *slot = Some((workspace_id.to_owned(), task));
+    }
+
+    async fn resume_manual_checks(&self, workspace: &str) -> Result<()> {
+        let mut after = String::new();
+        loop {
+            let page = self.store.manual_page(workspace, &after).await?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            for (cursor, request) in page {
+                after = cursor;
+                let _gate = self.store.subscription_gate.lock().await;
+                let Ok(_work) = self.admit_work() else {
+                    return Ok(());
+                };
+                if let Err(error) = self.try_manual_check(&request, true).await {
+                    Failure::record(error, "resume_manual_check");
+                }
+            }
+        }
     }
 
     async fn compact_subscriptions(&self) -> Result<()> {

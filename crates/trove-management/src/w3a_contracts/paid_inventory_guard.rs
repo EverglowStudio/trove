@@ -130,13 +130,22 @@ async fn blocks_unlinked_targets_until_a_complete_paid_snapshot() {
             key: Some(key).into(),
             ..Default::default()
         };
-        assert!(matches!(
+        assert_eq!(
             store
-                .admit_manual_run(&manual, item, ARTIFACT, None, None, None)
-                .await,
-            Err(crate::Error::Conflict | crate::Error::Disabled)
-        ));
-        assert!(store.manual_run_receipt(&manual).await.unwrap().is_none());
+                .manual_attempt(&manual, item, ARTIFACT, false)
+                .await
+                .unwrap()
+                .status,
+            "rejected"
+        );
+        assert!(
+            !store
+                .existing_manual(&manual)
+                .await
+                .unwrap()
+                .unwrap()
+                .pending
+        );
     }
     assert!(
         store
@@ -162,21 +171,29 @@ async fn blocks_unlinked_targets_until_a_complete_paid_snapshot() {
         expected_revision: live.revision,
         ..Default::default()
     };
-    assert!(matches!(
+    assert_eq!(
         store
-            .admit_manual_run(&manual, live, ARTIFACT, None, None, None)
-            .await,
-        Err(crate::Error::Conflict)
-    ));
+            .manual_attempt(&manual, live, ARTIFACT, false)
+            .await
+            .unwrap()
+            .status,
+        "rejected"
+    );
     set_paid_rule(&host, account, 2, rule).await;
     check("live").await.unwrap();
     clock.advance_ms(1000).await;
-    assert!(matches!(
+    let manual = RunSubscriptionNowRequest {
+        command_id: id(),
+        ..manual
+    };
+    assert_eq!(
         store
-            .admit_manual_run(&manual, live, ARTIFACT, None, None, None)
-            .await,
-        Err(crate::Error::Conflict)
-    ));
+            .manual_attempt(&manual, live, ARTIFACT, false)
+            .await
+            .unwrap()
+            .status,
+        "rejected"
+    );
     let restored = plan("creator/free", "paid", Some(true), None);
     for complete in [false, true] {
         state.lock().await.set_page(
@@ -422,9 +439,10 @@ async fn unclaimed_manual_run_is_settled_when_paid_access_lapses() {
         ..Default::default()
     };
     let command = store
-        .admit_manual_run(&request, &item, ARTIFACT, None, None, None)
+        .manual_attempt(&request, &item, ARTIFACT, false)
         .await
-        .unwrap();
+        .unwrap()
+        .run_command_id;
     assert_eq!(management.job(&command).await.unwrap().state, "pending");
     apply(false).await;
     management
@@ -444,8 +462,13 @@ async fn unclaimed_manual_run_is_settled_when_paid_access_lapses() {
     assert!(after.active_command_id.is_none() && after.paused_reason.is_none());
     assert_eq!(after.next_check_at_ms, Some(clock.now_ms() + 86_400_000));
     assert_eq!(
-        store.manual_run_receipt(&request).await.unwrap(),
-        Some(command)
+        store
+            .existing_manual(&request)
+            .await
+            .unwrap()
+            .unwrap()
+            .run_command_id,
+        command
     );
     assert!(
         store
@@ -589,13 +612,15 @@ async fn partial_inventory_keeps_the_separately_authorized_settlement_pull() {
         .into(),
         ..Default::default()
     };
-    assert!(matches!(
+    assert_eq!(
         management
             .store
-            .admit_manual_run(&manual, &item, ARTIFACT, None, None, None)
-            .await,
-        Err(crate::Error::Conflict)
-    ));
+            .manual_attempt(&manual, &item, ARTIFACT, false)
+            .await
+            .unwrap()
+            .status,
+        "rejected"
+    );
     let report = management
         .run_auto_cancel_tick(Some(account))
         .await
