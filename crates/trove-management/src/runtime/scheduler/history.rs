@@ -89,7 +89,7 @@ impl Probes {
         self.tasks.push(async move {
             let bytes = request.bytes;
             let result = tokio::task::spawn_blocking(move || {
-                admission.try_acquire_with_tokens(bytes, None, None, Some(&stop))
+                admission.try_acquire_history(bytes, &stop)
             }).await;
             let guard = match result {
                 Ok(Ok(guard)) => guard,

@@ -17,6 +17,7 @@ const SINCE: &str = "2026-01-01T00:00:00Z";
 
 #[derive(Clone)]
 struct HistoryPlugin {
+    provider: &'static str,
     listings: std::sync::mpsc::Sender<DiscoverRequest>,
     read_barrier: Option<Arc<tokio::sync::Barrier>>,
 }
@@ -44,7 +45,7 @@ impl Plugin for HistoryPlugin {
         target.continuous_history = true;
         target.history_target = true;
         StubPlugin {
-            plugin_id: CAPABLE_PROVIDER.into(),
+            plugin_id: self.provider.into(),
             artifact: "v1".into(),
             metadata: serde_json::to_vec(&meta).unwrap(),
         }
@@ -219,6 +220,7 @@ async fn history_subscription(
 async fn automatic_history_publishes_over_uds_and_preserves_the_next_incremental_request() {
     let (tx, listings) = std::sync::mpsc::channel();
     let plugin = HistoryPlugin {
+        provider: CAPABLE_PROVIDER,
         listings: tx,
         read_barrier: None,
     };
@@ -329,6 +331,14 @@ struct HistoryProbe {
     fail: std::sync::atomic::AtomicBool,
 }
 
+impl HistoryProbe {
+    fn stall_next(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (release, stalled) = tokio::sync::oneshot::channel();
+        *self.stall.lock().unwrap() = Some(stalled);
+        release
+    }
+}
+
 impl ScratchVolumeProbe for HistoryProbe {
     fn probe(&self) -> std::io::Result<VolumeSpace> {
         let stall = self.stall.lock().unwrap().take();
@@ -365,6 +375,7 @@ async fn scratch_pressure_leaves_history_idle_and_the_account_free_for_increment
     let (tx, listings) = std::sync::mpsc::channel();
     let read = Arc::new(tokio::sync::Barrier::new(2));
     host.attach_plugin(HistoryPlugin {
+        provider: CAPABLE_PROVIDER,
         listings: tx,
         read_barrier: Some(read.clone()),
     })
@@ -506,6 +517,7 @@ async fn non_scratch_history_publishes_with_the_entire_budget_reserved() {
     let (tx, listings) = std::sync::mpsc::channel();
     // A development socket registered directly does not declare scratch usage.
     let registration = host.serve_plugin(HistoryPlugin {
+        provider: CAPABLE_PROVIDER,
         listings: tx,
         read_barrier: None,
     });
@@ -540,6 +552,7 @@ async fn stalled_history_probe_allows_manual_and_due_checks_to_settle_and_close(
     .await;
     let (tx, listings) = std::sync::mpsc::channel();
     host.attach_plugin(HistoryPlugin {
+        provider: CAPABLE_PROVIDER,
         listings: tx,
         read_barrier: None,
     })
@@ -556,8 +569,7 @@ async fn stalled_history_probe_allows_manual_and_due_checks_to_settle_and_close(
         .unwrap();
     assert_eq!(listings.try_recv().unwrap().target, SOURCE);
     let _ = probe.sampled.notified().now_or_never();
-    let (release, stalled) = tokio::sync::oneshot::channel();
-    *probe.stall.lock().unwrap() = Some(stalled);
+    let release = probe.stall_next();
     // Only the fixture's CAS free-space floor is overridden. The real scheduler
     // owns the probe and must continue serving the same subscription ID.
     m.start_history_scheduler_for_test(SPACE);
@@ -600,6 +612,101 @@ async fn stalled_history_probe_allows_manual_and_due_checks_to_settle_and_close(
     assert_eq!(scratch.active_reservations(), 0);
 }
 
+async fn head_only_subscription(m: &Management, provider: &str) -> SubscriptionKey {
+    let mut draft = base_draft(&m.store.node_id, provider, PEER, None);
+    draft.config.initial_window = Some(SubscriptionInitialWindow::HeadOnly);
+    m.ensure_subscription(EnsureSubscriptionRequest {
+        workspace_id: SPACE.into(),
+        command_id: id(),
+        draft_json: serde_json::to_vec(&draft).unwrap(),
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .key
+    .into_option()
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_probe_yields_to_pending_acquire_from_another_provider() {
+    use crate::store::subscriptions::state_in;
+    use futures::FutureExt;
+
+    let probe = Arc::new(HistoryProbe::default());
+    let scratch = ScratchAdmission::with_probe(probe.clone(), ScratchPolicy::default());
+    let mut host = TestHost::open_with_scratch(
+        tempfile::tempdir_in("/tmp").unwrap(),
+        Some(utc_ms("2026-12-15T00:00:00Z")),
+        Some(scratch.clone()),
+    )
+    .await;
+    let (tx, listings) = std::sync::mpsc::channel();
+    for provider in [CAPABLE_PROVIDER, LEGACY_PROVIDER] {
+        host.attach_plugin(HistoryPlugin {
+            provider,
+            listings: tx.clone(),
+            read_barrier: None,
+        })
+        .await;
+    }
+    let m = &host.management;
+    let key = history_subscription(&host, SOURCE, None, &[]).await;
+    m.check_subscription_for_test(SPACE, &key.item_id)
+        .await
+        .unwrap();
+    assert_eq!(listings.try_recv().unwrap().target, SOURCE);
+    let before = state_in(&m.store.connection, &key).await.unwrap();
+    let peer = head_only_subscription(m, LEGACY_PROVIDER).await;
+    let history = || m.check_subscription_mode_for_test(SPACE, &key.item_id, true);
+    let _ = probe.sampled.notified().now_or_never();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // Start the history sample before the peer registers, then finish it while
+        // the peer is still probing. No reservation has changed the generation.
+        let release_history = probe.stall_next();
+        let early = history();
+        tokio::pin!(early);
+        tokio::select! {
+            _ = probe.sampled.notified() => {}
+            result = &mut early => panic!("history did not probe: {result:?}"),
+        }
+        let release_peer = probe.stall_next();
+        let ordinary = m.check_subscription_for_test(SPACE, &peer.item_id);
+        tokio::pin!(ordinary);
+        tokio::select! {
+            _ = probe.sampled.notified() => {}
+            result = &mut ordinary => panic!("peer did not reach scratch: {result:?}"),
+        }
+        let jobs = m.store.binding_ids("", 8).await.unwrap();
+        assert_eq!(scratch.reserved_bytes(), 0);
+        release_history.send(()).unwrap();
+        early.await.unwrap();
+        history().await.unwrap();
+        assert_eq!(state_in(&m.store.connection, &key).await.unwrap(), before);
+        assert_eq!(m.store.binding_ids("", 8).await.unwrap(), jobs);
+        assert!(listings.try_recv().is_err());
+        assert_eq!(scratch.active_reservations(), 0);
+
+        release_peer.send(()).unwrap();
+        ordinary.await.unwrap();
+        assert_eq!(listings.try_recv().unwrap().target, PEER);
+        assert_eq!(
+            state_in(&m.store.connection, &peer)
+                .await
+                .unwrap()
+                .checkpoint_bytes,
+            HEAD
+        );
+        history().await.unwrap();
+        assert_eq!(listings.try_recv().unwrap().target, SOURCE);
+    })
+    .await
+    .unwrap();
+    assert_eq!(scratch.active_reservations(), 0);
+    assert_persisted_file(&host).await;
+    host.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn head_only_skips_the_probe_and_probe_errors_only_defer_history() {
     use futures::FutureExt;
@@ -614,25 +721,13 @@ async fn head_only_skips_the_probe_and_probe_errors_only_defer_history() {
     .await;
     let (tx, listings) = std::sync::mpsc::channel();
     host.attach_plugin(HistoryPlugin {
+        provider: CAPABLE_PROVIDER,
         listings: tx,
         read_barrier: None,
     })
     .await;
     let m = &host.management;
-    let mut draft = base_draft(&m.store.node_id, CAPABLE_PROVIDER, PEER, None);
-    draft.config.initial_window = Some(SubscriptionInitialWindow::HeadOnly);
-    let head = m
-        .ensure_subscription(EnsureSubscriptionRequest {
-            workspace_id: SPACE.into(),
-            command_id: id(),
-            draft_json: serde_json::to_vec(&draft).unwrap(),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .key
-        .into_option()
-        .unwrap();
+    let head = head_only_subscription(m, CAPABLE_PROVIDER).await;
     let key = history_subscription(&host, SOURCE, None, &[]).await;
     for k in [&head, &key] {
         m.check_subscription_for_test(SPACE, &k.item_id)
@@ -705,6 +800,7 @@ async fn joined_history_yields_to_incremental_before_projection_and_recovers() {
     let (tx, listings) = std::sync::mpsc::channel();
     let read = Arc::new(tokio::sync::Barrier::new(2));
     host.attach_plugin(HistoryPlugin {
+        provider: CAPABLE_PROVIDER,
         listings: tx,
         read_barrier: Some(read.clone()),
     })

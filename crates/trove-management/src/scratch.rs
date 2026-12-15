@@ -212,10 +212,33 @@ pub enum ScratchWaitError {
 struct State {
     reserved_bytes: u64,
     active_reservations: usize,
+    waiting_acquires: usize,
     /// Monotonically bumped on every reservation commit or release so a disk
     /// probe taken before a concurrent reservation change is never combined
     /// with the post-change ledger total.
     generation: u64,
+}
+
+#[derive(PartialEq)]
+enum Priority {
+    Normal,
+    History,
+}
+
+// The future owns the registration across retries, even if a blocking probe outlives it.
+struct PendingAcquire<'a>(&'a Mutex<State>);
+
+impl<'a> PendingAcquire<'a> {
+    fn register(state: &'a Mutex<State>) -> Self {
+        state.lock().expect("scratch admission").waiting_acquires += 1;
+        Self(state)
+    }
+}
+
+impl Drop for PendingAcquire<'_> {
+    fn drop(&mut self) {
+        self.0.lock().expect("scratch admission").waiting_acquires -= 1;
+    }
 }
 
 /// Host-wide shared scratch admission controller with RAII reservations and
@@ -329,12 +352,27 @@ impl ScratchAdmission {
         self: &Arc<Self>,
         requested_bytes: u64,
     ) -> Result<Option<ScratchReservation>, ScratchWaitError> {
-        self.try_acquire_with_tokens(requested_bytes, None, None, None)
+        self.try_acquire_with_tokens(requested_bytes, Priority::Normal, None, None, None)
     }
 
-    pub(crate) fn try_acquire_with_tokens(
+    pub(crate) fn try_acquire_history(
         self: &Arc<Self>,
         requested_bytes: u64,
+        shutdown: &CancellationToken,
+    ) -> Result<Option<ScratchReservation>, ScratchWaitError> {
+        self.try_acquire_with_tokens(
+            requested_bytes,
+            Priority::History,
+            None,
+            None,
+            Some(shutdown),
+        )
+    }
+
+    fn try_acquire_with_tokens(
+        self: &Arc<Self>,
+        requested_bytes: u64,
+        priority: Priority,
         cancel: Option<&CancellationToken>,
         pause: Option<&CancellationToken>,
         shutdown: Option<&CancellationToken>,
@@ -352,11 +390,21 @@ impl ScratchAdmission {
         }
         for _ in 0..MAX_STALE_SAMPLE_RETRIES {
             check_wait_tokens(cancel, pause, shutdown)?;
-            let sampled_generation = self.state.lock().expect("scratch admission").generation;
+            let sampled_generation = {
+                let state = self.state.lock().expect("scratch admission");
+                if priority == Priority::History && state.waiting_acquires != 0 {
+                    return Ok(None);
+                }
+                state.generation
+            };
             let space = self.probe.probe().map_err(ScratchWaitError::Io)?;
             check_wait_tokens(cancel, pause, shutdown)?;
             let mut state = self.state.lock().expect("scratch admission");
             check_wait_tokens(cancel, pause, shutdown)?;
+            // A waiter can arrive during the probe without changing the reservation ledger.
+            if priority == Priority::History && state.waiting_acquires != 0 {
+                return Ok(None);
+            }
             if state.generation != sampled_generation {
                 // Reservation ledger changed while disk probe ran; re-probe so we
                 // never combine a stale disk sample with post-release reservations.
@@ -402,6 +450,7 @@ impl ScratchAdmission {
         if requested_bytes > self.policy.max_shared_usage_bytes {
             return Err(ScratchWaitError::ExceedsBudget);
         }
+        let _pending = PendingAcquire::register(&self.state);
         let mut logged_wait = false;
         loop {
             check_wait_tokens(Some(cancel), Some(pause), Some(shutdown))?;
@@ -417,6 +466,7 @@ impl ScratchAdmission {
             let probe_task = tokio::task::spawn_blocking(move || {
                 this.try_acquire_with_tokens(
                     requested_bytes,
+                    Priority::Normal,
                     Some(&cancel_c),
                     Some(&pause_c),
                     Some(&shutdown_c),
@@ -812,8 +862,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wait_gate_exits_cleanly_on_cancel_pause_and_shutdown_tokens() {
-        let probe = FakeProbe::new(10 * GIB, 100 * GIB, Some(0));
+    async fn only_new_nonzero_history_yields_across_a_reservation_release() {
+        let probe = FakeProbe::new(100 * GIB, 200 * GIB, Some(0));
+        let admission = ScratchAdmission::with_probe(probe.clone(), ScratchPolicy::default());
+        let stop = CancellationToken::new();
+        let history = |bytes| admission.try_acquire_history(bytes, &stop).unwrap();
+        let acquire = |bytes| admission.acquire(bytes, &stop, &stop, &stop);
+        let existing = history(8 * GIB).unwrap();
+        let mut large = Box::pin(acquire(12 * GIB));
+        assert!(futures::poll!(&mut large).is_pending());
+        probe.wait_probes(2).await;
+        assert_eq!(admission.reserved_bytes(), existing.bytes());
+        assert!(history(1).is_none());
+        assert_eq!(history(0).unwrap().bytes(), 0);
+        assert_eq!(acquire(0).await.unwrap().bytes(), 0);
+        assert_eq!(admission.active_reservations(), 1);
+        let small = admission.try_acquire(1).unwrap().unwrap();
+        let other = tokio::time::timeout(Duration::from_secs(2), acquire(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admission.reserved_bytes(), existing.bytes() + 2);
+
+        // Do not poll the woken future until a smaller history probe has competed.
+        drop(existing);
+        assert!(history(1).is_none());
+        let large = tokio::time::timeout(Duration::from_secs(2), large)
+            .await
+            .unwrap()
+            .unwrap();
+        let resumed = history(1).unwrap();
+        assert_eq!(admission.reserved_bytes(), 12 * GIB + 3);
+        drop((small, other, large, resumed));
+        assert_eq!(admission.active_reservations(), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_and_over_budget_acquires_do_not_block_history() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("scratch");
+        let admission = ScratchAdmission::new(
+            ScratchLocation::explicit(path.clone()),
+            ScratchPolicy {
+                min_headroom_bytes: 0,
+                safety_margin_bytes: 0,
+                ..Default::default()
+            },
+        );
+        let stop = CancellationToken::new();
+        let acquire = |bytes| admission.acquire(bytes, &stop, &stop, &stop);
+        assert!(matches!(
+            acquire(u64::MAX).await,
+            Err(ScratchWaitError::ExceedsBudget)
+        ));
+        assert!(matches!(acquire(1).await, Err(ScratchWaitError::Io(_))));
+        fs::create_dir(path).unwrap();
+        assert!(admission.try_acquire_history(1, &stop).unwrap().is_some());
+        assert_eq!(admission.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn wait_gate_exits_cleanly_on_cancel_pause_shutdown_and_abort() {
+        let probe = FakeProbe::new(33 * GIB - 1, 100 * GIB, Some(0));
         let policy = ScratchPolicy {
             min_headroom_bytes: 32 * GIB,
             max_shared_usage_bytes: 16 * GIB,
@@ -823,7 +933,8 @@ mod tests {
         };
         let admission = ScratchAdmission::with_probe(probe.clone(), policy);
 
-        for kind in ["cancel", "pause", "shutdown"] {
+        let stop = CancellationToken::new();
+        for kind in ["cancel", "pause", "shutdown", "abort"] {
             let cancel = CancellationToken::new();
             let pause = CancellationToken::new();
             let shutdown = CancellationToken::new();
@@ -838,22 +949,26 @@ mod tests {
                 )
             };
             probe.wait_probes(before + 1).await;
+            assert!(admission.try_acquire_history(1, &stop).unwrap().is_none());
             match kind {
                 "cancel" => cancel.cancel(),
                 "pause" => pause.cancel(),
                 "shutdown" => shutdown.cancel(),
+                "abort" => handle.abort(),
                 _ => unreachable!(),
             }
             let outcome = tokio::time::timeout(Duration::from_secs(2), handle)
                 .await
-                .unwrap()
                 .unwrap();
             match kind {
-                "cancel" => assert!(matches!(outcome, Err(ScratchWaitError::Cancelled))),
-                "pause" => assert!(matches!(outcome, Err(ScratchWaitError::Paused))),
-                "shutdown" => assert!(matches!(outcome, Err(ScratchWaitError::Closed))),
+                "cancel" => assert!(matches!(outcome, Ok(Err(ScratchWaitError::Cancelled)))),
+                "pause" => assert!(matches!(outcome, Ok(Err(ScratchWaitError::Paused)))),
+                "shutdown" => assert!(matches!(outcome, Ok(Err(ScratchWaitError::Closed)))),
+                "abort" => assert!(matches!(outcome, Err(e) if e.is_cancelled())),
                 _ => unreachable!(),
             }
+            assert!(admission.try_acquire_history(1, &stop).unwrap().is_some());
+            assert_eq!(admission.active_reservations(), 0);
         }
     }
 
