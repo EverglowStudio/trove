@@ -171,3 +171,52 @@ fn selecting_an_original_requires_the_live_row_and_the_previous_drain() {
     });
     s.finish();
 }
+
+#[test]
+fn replaying_an_interrupted_window_proof_never_fabricates_a_reply() {
+    use rust_state::{Effect, Mismatch, Recorder};
+
+    let initial = page("anchor");
+    let mut recording = Recorder::new(
+        Directory {
+            page: Page {
+                revision: 7,
+                entries: initial.entries.clone(),
+                through: initial.through,
+                has_more: true,
+                ..Page::default()
+            },
+            observed: Some(initial.stamp.clone()),
+            stamp: Some(initial.stamp.clone()),
+            ..Directory::default()
+        },
+        NonZeroUsize::new(4).unwrap(),
+    );
+    let mut next = initial.stamp;
+    next.change_head += 1;
+    let pending = recording.send(Intent::Changed(next.clone()));
+    assert_eq!(pending.step.facts, [Fact::SourceChanged]);
+    let proof = recording.send(Intent::Validate);
+    assert!(matches!(
+        proof.step.effects.as_slice(),
+        [Effect::Run { id: 1, .. }]
+    ));
+    next.change_head += 1;
+    let invalidated = recording.send(Intent::Changed(next));
+    assert_eq!(invalidated.step.effects, [Effect::Cancel { id: 1 }]);
+    let replacement = recording.send(Intent::Validate);
+    assert!(matches!(
+        replacement.step.effects.as_slice(),
+        [Effect::Run { id: 2, .. }]
+    ));
+
+    let tape = recording.finish();
+    assert_eq!(tape.verify().unwrap_err().mismatch, Mismatch::Unfinished(4));
+    let state = tape.replay_prefix().unwrap();
+    assert_eq!(state.page.entries, initial.entries);
+    assert_eq!(state.generation, 2);
+    assert!(state.page.loading && state.pending && !state.page.has_more);
+    assert!(state.page.through.is_empty());
+    assert_eq!(state.read, Some((2, Kind::Proof)));
+    assert_eq!(tape.metrics().count(), 0);
+}

@@ -407,6 +407,62 @@ async fn auth_rejection_retries_once_and_failed_renewal_never_reconnects() {
 }
 
 #[tokio::test]
+async fn cancelling_playback_drains_its_range_and_keeps_the_sibling_readable() {
+    use futures::StreamExt;
+    use trove_ffi::{BackendEvent, BackendReport, MediaCloseResult, MediaCommand, PlaybackIntent};
+
+    let h = Harness::open().await;
+    let file = h.import(1024, 9).await;
+    let item = h.add(file.clone()).await;
+    let product = h.product().await;
+    let playing = selected(&product, &item, &file).await;
+    let sibling = selected(&product, &item, &file).await;
+    let session = playing.media();
+    // Exercise the typed playback protocol with a real authenticated Range read.
+    let mut requests = session.attach_backend().unwrap();
+    session.command(MediaCommand::Play).unwrap();
+    let play = requests.next().await.unwrap().unwrap();
+    assert_eq!(play.target.intent, PlaybackIntent::Playing);
+    let gate = h.io.pause();
+    let pending = session
+        .read_at(play.generation, 0, 101, WorkPriority::Visible)
+        .unwrap();
+    gate.entered().await;
+    playing.begin_close();
+    gate.cancelled().await;
+    let close = requests.next().await.unwrap().unwrap();
+    assert_eq!(close.target.intent, PlaybackIntent::Closed);
+    session
+        .report_backend(BackendReport {
+            sequence: close.sequence,
+            generation: close.generation,
+            event: BackendEvent::Closed {
+                result: MediaCloseResult::default(),
+            },
+        })
+        .unwrap();
+    let mut closing = Box::pin(playing.close());
+    assert!(poll!(closing.as_mut()).is_pending());
+    assert!(session.snapshot().budget.in_flight > 0);
+    assert_eq!(h.io.joined.load(Ordering::Acquire), 1);
+    // The active callback owns its gate. Let only future requests through.
+    h.io.gate.lock().unwrap().take();
+    assert_eq!(read(&sibling, 64, 8).await.unwrap(), pattern(64, 8, 9));
+    assert!(poll!(closing.as_mut()).is_pending());
+    gate.release.cancel();
+    tokio::time::timeout(WAIT, closing).await.unwrap().unwrap();
+    assert!(gate.settled.is_cancelled());
+    assert_eq!(pending.wait().await.err(), Some(MediaError::Cancelled));
+    assert_eq!(session.snapshot().budget.resources, 0);
+    assert_eq!(session.snapshot().budget.compressed_bytes, 0);
+    assert_eq!(h.io.close_calls.load(Ordering::Acquire), 0);
+    assert_eq!(read(&sibling, 0, 64).await.unwrap(), pattern(0, 64, 9));
+    drained(&product.close().await);
+    assert_eq!(h.io.close_calls.load(Ordering::Acquire), 1);
+    h.close().await;
+}
+
+#[tokio::test]
 async fn detached_read_and_close_observers_keep_real_body_drain_and_budget_owned() {
     let h = Harness::open().await;
     let file = h.import(1024, 4).await;

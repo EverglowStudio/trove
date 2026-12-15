@@ -224,20 +224,26 @@ impl Directory {
         }
     }
 
-    fn navigate(&mut self, navigation: &Navigation, cx: &mut Decisions<'_>) -> Result<()> {
-        self.ensure_open()?;
-        let next = navigation == &Navigation::Next;
+    pub fn admit(&self, navigation: &Navigation) -> Result<()> {
         if let Navigation::Show(Some(id)) = navigation
             && (id.is_empty() || id.len() > 128)
         {
             return Err(LibraryError::InvalidInput);
         }
-        if next {
+        if navigation == &Navigation::Next {
             self.ready()?;
             if !self.page.has_more {
                 return Err(LibraryError::Busy);
             }
+            Ok(())
+        } else {
+            self.ensure_open()
         }
+    }
+
+    fn navigate(&mut self, navigation: &Navigation, cx: &mut Decisions<'_>) -> Result<()> {
+        self.admit(navigation)?;
+        let next = navigation == &Navigation::Next;
         let revision = self
             .page
             .revision

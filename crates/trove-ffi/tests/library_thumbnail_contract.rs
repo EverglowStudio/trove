@@ -96,6 +96,10 @@ async fn complete_row_admission_is_atomic_and_local_unsupported_is_explicit() {
         Err(LibraryError::InvalidInput)
     );
     assert_eq!(
+        product.set_visible_thumbnails(page.revision + 1, vec![original.clone(); 2]),
+        Err(LibraryError::InvalidInput)
+    );
+    assert_eq!(
         product.set_visible_thumbnails(page.revision + 1, vec![original.clone()]),
         Err(LibraryError::VersionChanged)
     );
@@ -142,6 +146,10 @@ async fn empty_window_before_accepted_is_owned_even_when_close_observer_detaches
     assert_eq!(control.cancel_calls.load(Ordering::Acquire), 0);
     close.abort();
     assert!(close.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        product.set_visible_thumbnails(page.revision + 1, page.entries.clone()),
+        Err(LibraryError::Busy)
+    );
     assert_eq!(
         product.set_visible_thumbnails(page.revision, page.entries),
         Err(LibraryError::Busy)

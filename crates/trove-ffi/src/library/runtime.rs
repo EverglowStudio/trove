@@ -372,9 +372,14 @@ impl Runtime {
         let (reply, receive) = oneshot::channel();
         {
             let mut state = self.shared.lock();
-            state.ensure_open()?;
-            // A full queue must leave the current page and outstanding read intact.
-            let permit = self.tx.try_reserve().map_err(queue_error)?;
+            // A full queue cannot change the page or mask a rejected navigation.
+            let permit = match self.tx.try_reserve() {
+                Ok(permit) => permit,
+                Err(error) => {
+                    state.directory().admit(&navigation)?;
+                    return Err(queue_error(error));
+                }
+            };
             let (id, query) = self
                 .shared
                 .dispatch(&mut state, Input::Send(Intent::Navigate(navigation)))?
@@ -398,58 +403,58 @@ impl Runtime {
         .await
     }
 
-    pub(super) async fn open_matching(&self, target: Target) -> Result<Arc<TroveLibraryMedia>> {
+    async fn submit<T>(
+        &self,
+        command: impl FnOnce(&Directory, oneshot::Sender<Result<T>>) -> Result<Command>,
+    ) -> Result<T> {
         let (reply, receive) = oneshot::channel();
         {
             let state = self.shared.lock();
-            let entry = state.directory().resolve(&target)?;
-            self.tx
-                .try_send(Command::Open {
-                    revision: state.directory().page.revision,
-                    entry,
-                    reply,
-                })
-                .map_err(queue_error)?;
+            state.ensure_open()?;
+            let command = command(state.directory(), reply)?;
+            self.tx.try_send(command).map_err(queue_error)?;
         }
         receive.await.map_err(|_| LibraryError::Worker)?
+    }
+
+    pub(super) async fn open_matching(&self, target: Target) -> Result<Arc<TroveLibraryMedia>> {
+        self.submit(|directory, reply| {
+            Ok(Command::Open {
+                revision: directory.page.revision,
+                entry: directory.resolve(&target)?,
+                reply,
+            })
+        })
+        .await
     }
 
     pub async fn preview_image(
         &self,
         original: Arc<TroveLibraryMedia>,
     ) -> Result<Arc<TroveLibraryMedia>> {
-        let (reply, receive) = oneshot::channel();
-        {
-            let state = self.shared.lock();
-            state.ensure_open()?;
-            self.tx
-                .try_send(Command::Preview {
-                    revision: state.directory().page.revision,
-                    original,
-                    reply,
-                })
-                .map_err(queue_error)?;
-        }
-        receive.await.map_err(|_| LibraryError::Worker)?
+        self.submit(|directory, reply| {
+            Ok(Command::Preview {
+                revision: directory.page.revision,
+                original,
+                reply,
+            })
+        })
+        .await
     }
 
     pub async fn probe_video(
         &self,
         original: Arc<TroveLibraryMedia>,
     ) -> Result<Arc<TroveLibraryVideoProbe>> {
-        let (reply, receive) = oneshot::channel();
-        {
-            let state = self.shared.lock();
-            state.directory().ready()?;
-            self.tx
-                .try_send(Command::ProbeVideo {
-                    revision: state.directory().page.revision,
-                    original,
-                    reply,
-                })
-                .map_err(queue_error)?;
-        }
-        receive.await.map_err(|_| LibraryError::Worker)?
+        self.submit(|directory, reply| {
+            directory.ready()?;
+            Ok(Command::ProbeVideo {
+                revision: directory.page.revision,
+                original,
+                reply,
+            })
+        })
+        .await
     }
 
     pub async fn remote_remux(
@@ -458,19 +463,15 @@ impl Runtime {
         streams: Vec<u32>,
     ) -> Result<Arc<TroveLibraryMedia>> {
         let work = Box::new(super::remux::RemuxWork::new(probe, streams)?);
-        let (reply, receive) = oneshot::channel();
-        {
-            let state = self.shared.lock();
-            state.directory().ready()?;
-            self.tx
-                .try_send(Command::RemoteRemux {
-                    revision: state.directory().page.revision,
-                    work,
-                    reply,
-                })
-                .map_err(queue_error)?;
-        }
-        receive.await.map_err(|_| LibraryError::Worker)?
+        self.submit(|directory, reply| {
+            directory.ready()?;
+            Ok(Command::RemoteRemux {
+                revision: directory.page.revision,
+                work,
+                reply,
+            })
+        })
+        .await
     }
 
     pub fn select_image(&self, original: Arc<TroveLibraryMedia>) -> Result<Arc<TroveLibraryImage>> {
@@ -532,20 +533,15 @@ impl Runtime {
         original: Arc<TroveLibraryMedia>,
         ready: weft_media_derive::ReadyDerivation,
     ) -> Result<Arc<TroveLibraryMedia>> {
-        let (reply, receive) = oneshot::channel();
-        {
-            let state = self.shared.lock();
-            state.ensure_open()?;
-            self.tx
-                .try_send(Command::Ready {
-                    revision: state.directory().page.revision,
-                    original,
-                    ready: Box::new(ready),
-                    reply,
-                })
-                .map_err(queue_error)?;
-        }
-        receive.await.map_err(|_| LibraryError::Worker)?
+        self.submit(|directory, reply| {
+            Ok(Command::Ready {
+                revision: directory.page.revision,
+                original,
+                ready: Box::new(ready),
+                reply,
+            })
+        })
+        .await
     }
 
     #[cfg(unix)]
@@ -553,19 +549,14 @@ impl Runtime {
         &self,
         work: super::ready::ImageWork,
     ) -> Result<Arc<TroveLibraryMedia>> {
-        let (reply, receive) = oneshot::channel();
-        {
-            let state = self.shared.lock();
-            state.ensure_open()?;
-            self.tx
-                .try_send(Command::Derive {
-                    revision: state.directory().page.revision,
-                    work,
-                    reply,
-                })
-                .map_err(queue_error)?;
-        }
-        receive.await.map_err(|_| LibraryError::Worker)?
+        self.submit(|directory, reply| {
+            Ok(Command::Derive {
+                revision: directory.page.revision,
+                work,
+                reply,
+            })
+        })
+        .await
     }
 
     pub fn begin_close(&self) {

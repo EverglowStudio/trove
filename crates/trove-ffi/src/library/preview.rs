@@ -11,7 +11,9 @@ use super::{
 use futures::StreamExt;
 use std::{future::Future, sync::Arc};
 use tokio::sync::oneshot;
-use trove_core::library::preview::{PreviewFailure, PreviewFailureCode, ThumbnailRequest};
+#[cfg(unix)]
+use trove_core::library::preview::PreviewFailure;
+use trove_core::library::preview::{PreviewFailureCode, ThumbnailRequest};
 use weft_core::{
     CancellationToken,
     client::Client,
@@ -200,6 +202,7 @@ async fn retired(original: &TroveLibraryMedia) {
     }
 }
 
+#[cfg(unix)]
 fn remember_failure(shared: &Shared, failure: PreviewFailure) -> LibraryError {
     let primary = classify(failure.primary);
     if primary != LibraryError::Cancelled || !failure.cleanup.is_empty() {

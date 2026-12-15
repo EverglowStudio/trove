@@ -289,7 +289,7 @@ async fn prepare(
 async fn derive(
     selection: &Selection,
     client: &Client,
-    backing: &Backing,
+    _backing: &Backing,
     request: PreviewRequest,
     cancel: &CancellationToken,
 ) -> std::result::Result<Publication, Failure> {
@@ -298,7 +298,7 @@ async fn derive(
         return Err(Failure::new(LibraryError::Cancelled));
     }
     #[cfg(unix)]
-    if let Backing::Native(native) = backing
+    if let Backing::Native(native) = _backing
         && native.location == super::super::LibraryLocation::Local
     {
         // iOS rejects before any external tool inspection or worker launch.

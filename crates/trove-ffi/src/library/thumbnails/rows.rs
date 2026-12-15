@@ -51,11 +51,16 @@ pub(super) enum Fact {
 type Decisions<'a> = Context<'a, Prepare, Fact>;
 
 impl Window {
-    fn install(&mut self, entries: &[LibraryEntry], cx: &mut Decisions<'_>) -> Result<()> {
+    pub(super) fn admit(&self, entries: &[LibraryEntry]) -> Result<()> {
         validate_entries(entries)?;
         if self.closing {
             return Err(LibraryError::Busy);
         }
+        Ok(())
+    }
+
+    fn install(&mut self, entries: &[LibraryEntry], cx: &mut Decisions<'_>) -> Result<()> {
+        self.admit(entries)?;
         let same = self.rows.len() == entries.len()
             && self
                 .rows

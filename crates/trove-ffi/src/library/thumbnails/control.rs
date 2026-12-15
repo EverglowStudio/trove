@@ -33,6 +33,8 @@ impl Runtime {
             self.shared.publish(&state);
             return Ok(state.thumbnails.state().epoch);
         }
+        // Reject invalid or closing windows before scanning the page or reaping any output.
+        state.thumbnails.state().admit(&entries)?;
         state.directory().visible(revision, &entries)?;
         if state.control_uncertain {
             return Err(LibraryError::Unavailable);

@@ -265,6 +265,11 @@ async fn revision_invalidation_cancels_active_preview_and_preserves_the_sixteen_
         refreshes.push(refresh);
     }
     assert_eq!(product.refresh().await, Err(LibraryError::Busy));
+    assert_eq!(product.next_page().await, Err(LibraryError::NotReady));
+    assert_eq!(
+        product.show_directory(Some(String::new())).await,
+        Err(LibraryError::InvalidInput)
+    );
     control.accept.cancel();
     reached(&control.cancelled).await;
     assert!(!preview.is_finished());

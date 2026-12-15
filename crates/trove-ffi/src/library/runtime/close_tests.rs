@@ -152,3 +152,21 @@ async fn omitted_only_projection_is_failure_and_wait_failure_leaves_report_uncla
     expected.extend(cleanup());
     fixture.assert_parent_errors(LibraryError::Worker, &expected, true);
 }
+
+#[tokio::test]
+async fn a_second_source_change_wakes_active_consumers_even_when_the_view_stays_pending() {
+    let shared = Shared::new(ItemSpaceKey {
+        app_id: "trove".into(),
+        workspace_id: "source-changes".into(),
+    });
+    let mut changes = shared.views.subscribe();
+    for generation in 1..=2 {
+        shared
+            .dispatch(&mut shared.lock(), Input::Send(Intent::Conflict(0)))
+            .unwrap();
+        assert!(changes.has_changed().unwrap());
+        assert!(changes.borrow_and_update().thumbnails.validation_pending);
+        assert_eq!(shared.lock().directory().generation, generation);
+    }
+    shared.jobs.owner.close().await.unwrap();
+}
