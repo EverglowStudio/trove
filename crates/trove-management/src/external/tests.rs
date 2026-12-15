@@ -1,6 +1,7 @@
 //! Real storage contracts, prepared for central execution only.
 mod diagnostic;
 mod need_confirm_cancel;
+mod publication_reopen;
 
 use super::{codec::*, *};
 use crate::{ManagementStore, api, store};
