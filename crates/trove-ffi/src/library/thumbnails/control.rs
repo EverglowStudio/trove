@@ -36,13 +36,13 @@ impl Runtime {
         if state.thumbnails.closing {
             return Err(LibraryError::Busy);
         }
-        if state.view.loading || state.thumbnails.pending {
+        if state.directory().page.loading || state.thumbnails.pending {
             return Err(LibraryError::NotReady);
         }
-        if state.view.revision != revision
+        if state.directory().page.revision != revision
             || entries
                 .iter()
-                .any(|entry| !state.view.entries.contains(entry))
+                .any(|entry| !state.directory().page.entries.contains(entry))
         {
             return Err(LibraryError::VersionChanged);
         }
@@ -61,7 +61,7 @@ impl Runtime {
             if epoch != state.thumbnails.epoch {
                 return Err(LibraryError::Cancelled);
             }
-            if state.thumbnails.pending || state.view.loading {
+            if state.thumbnails.pending || state.directory().page.loading {
                 return Err(LibraryError::NotReady);
             }
             let row = state
@@ -208,8 +208,8 @@ pub(in crate::library) fn start(
 ) -> Option<BoxFuture<'static, ()>> {
     let (key, cancel, reservation) = {
         let mut state = shared.lock();
-        if state.view.closing
-            || state.view.loading
+        if state.directory().page.closing
+            || state.directory().page.loading
             || state.thumbnails.pending
             || state.thumbnails.closing
             || state.foreground
@@ -233,7 +233,7 @@ pub(in crate::library) fn start(
             }
             return None;
         }
-        let navigation = state.navigation_epoch;
+        let navigation = state.directory().navigation_epoch;
         let row = state
             .thumbnails
             .rows
@@ -329,7 +329,10 @@ fn expected(source: &LibraryEntry) -> Result<ItemFile> {
 
 fn current(shared: &Shared, key: &Key, cancel: &CancellationToken) -> Result<Option<u64>> {
     let state = shared.lock();
-    if state.view.closing || cancel.is_cancelled() || state.navigation_epoch != key.navigation {
+    if state.directory().page.closing
+        || cancel.is_cancelled()
+        || state.directory().navigation_epoch != key.navigation
+    {
         return Err(LibraryError::Cancelled);
     }
     if !state
@@ -340,7 +343,10 @@ fn current(shared: &Shared, key: &Key, cancel: &CancellationToken) -> Result<Opt
     {
         return Err(LibraryError::Cancelled);
     }
-    Ok((!state.thumbnails.pending && !state.view.loading).then_some(state.window.generation))
+    Ok(
+        (!state.thumbnails.pending && !state.directory().page.loading)
+            .then_some(state.directory().generation),
+    )
 }
 
 async fn verified(
@@ -420,7 +426,7 @@ async fn prepare(
         .open_media(client, backing, space, key.source.clone())
         .await
         .map_err(Failure::new)?;
-    let revision = shared.lock().view.revision;
+    let revision = shared.lock().directory().page.revision;
     let output = Arc::new(Output {
         media: reservation.register(media, revision, None),
         parent: Arc::downgrade(shared),
@@ -472,11 +478,14 @@ async fn prepare(
             }
         };
         let mut state = shared.lock();
-        if state.view.closing || cancel.is_cancelled() || state.navigation_epoch != key.navigation {
+        if state.directory().page.closing
+            || cancel.is_cancelled()
+            || state.directory().navigation_epoch != key.navigation
+        {
             drop(state);
             continue;
         }
-        if state.thumbnails.pending || state.window.generation != generation {
+        if state.thumbnails.pending || state.directory().generation != generation {
             continue;
         }
         if let Some(row) = state

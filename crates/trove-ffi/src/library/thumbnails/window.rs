@@ -4,8 +4,8 @@ use super::{
 };
 use crate::library::{LibraryEntry, LibraryError, LibraryItemKind};
 use std::sync::Arc;
+use weft_core::CancellationToken;
 use weft_core::task::{Completion, Owned};
-use weft_core::{CancellationToken, items::ItemSpaceState};
 
 pub(in crate::library) type Result<T> = std::result::Result<T, LibraryError>;
 
@@ -20,15 +20,6 @@ pub(in crate::library) struct Row {
 pub(in crate::library) struct Active {
     pub row: u64,
     pub cancel: CancellationToken,
-}
-
-/// The namespace proof and first-row anchor belong to the current Rust window.
-#[derive(Default)]
-pub(in crate::library) struct Window {
-    pub generation: u64,
-    pub needed: bool,
-    pub stamp: Option<ItemSpaceState>,
-    pub anchor: Option<LibraryEntry>,
 }
 
 pub(in crate::library) struct Thumbnails {
@@ -67,6 +58,29 @@ impl Default for Thumbnails {
 }
 
 impl Thumbnails {
+    pub fn validated(&mut self, proof: Result<crate::library::directory::Rows>) {
+        match proof {
+            Ok(rows) => {
+                for (id, result) in rows {
+                    match result {
+                        Ok(source) => {
+                            if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
+                                row.source = source;
+                            }
+                        }
+                        Err(error) => self.fail_row(id, error),
+                    }
+                }
+            }
+            Err(error) => {
+                let ids: Vec<_> = self.rows.iter().map(|row| row.id).collect();
+                for id in ids {
+                    self.fail_row(id, error);
+                }
+            }
+        }
+    }
+
     pub fn view(&self) -> LibraryThumbnailsView {
         LibraryThumbnailsView {
             visible_epoch: self.epoch,

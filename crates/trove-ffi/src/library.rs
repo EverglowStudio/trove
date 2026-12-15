@@ -1,10 +1,12 @@
 //! Bounded product Library state and fixed-version media selection.
 
 pub mod capture;
+mod directory;
 pub mod error;
 pub mod image;
 #[cfg(unix)]
 mod job_progress;
+mod metrics;
 #[cfg(unix)]
 mod native;
 mod preview;
@@ -19,6 +21,7 @@ pub mod web;
 pub use capture::*;
 pub use error::LibraryError;
 pub use image::*;
+pub use metrics::LibraryMetric;
 pub use remux::{LibraryVideoStream, LibraryVideoStreamKind, TroveLibraryVideoProbe};
 pub use thumbnails::*;
 pub use types::*;

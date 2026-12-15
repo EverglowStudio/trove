@@ -95,7 +95,7 @@ async fn source_changed(
     source: &VideoSourceRequest,
 ) -> LibraryError {
     let mut views = shared.views.subscribe();
-    let mut generation = shared.lock().window.generation;
+    let mut generation = shared.lock().directory().generation;
     let space = trove_core::library::Library::new(client.clone(), &source.workspace_id).space();
     loop {
         // Watch uses the existing Library owner. A publication of a different Item does not
@@ -120,7 +120,7 @@ async fn source_changed(
             if views.changed().await.is_err() {
                 return LibraryError::Unavailable;
             }
-            let next = shared.lock().window.generation;
+            let next = shared.lock().directory().generation;
             if next != generation {
                 generation = next;
                 break;

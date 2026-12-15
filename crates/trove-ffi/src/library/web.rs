@@ -69,7 +69,9 @@ impl TroveLibrary {
         &self,
         entry: LibraryEntry,
     ) -> Result<Arc<TroveLibraryMedia>, LibraryError> {
-        self.inner.open_matching(|row| row == &entry).await
+        self.inner
+            .open_matching(super::directory::Target::Entry(entry))
+            .await
     }
 }
 

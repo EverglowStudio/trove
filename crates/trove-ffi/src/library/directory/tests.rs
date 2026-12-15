@@ -1,0 +1,173 @@
+use super::*;
+use crate::library::LibraryItemKind;
+use rust_state::TestStore;
+use std::num::NonZeroUsize;
+use weft_core::items::ItemSpaceKey;
+
+fn page(name: &str) -> Loaded {
+    Loaded {
+        entries: vec![LibraryEntry {
+            item_id: name.to_owned(),
+            entry_id: None,
+            display_name: format!("synthetic/{name}"),
+            kind: LibraryItemKind::File,
+            file: Some(LibraryFile {
+                hash: "hash".into(),
+                size: 10,
+                media_type: "image/png".into(),
+            }),
+        }],
+        through: "cursor".into(),
+        has_more: true,
+        stamp: ItemSpaceState {
+            key: ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: "test".into(),
+            },
+            epoch: "epoch".into(),
+            peer_id: 1,
+            head: 1,
+            change_head: 1,
+            applied_version: vec![],
+            pending: 0,
+            item_count: 1,
+            edge_count: 0,
+        },
+        rows: vec![],
+    }
+}
+
+#[test]
+fn switching_folders_retires_old_reads_before_next_and_replays_without_a_client() {
+    let tape = TestStore::record(
+        Directory::default(),
+        Page::default(),
+        NonZeroUsize::new(12).unwrap(),
+        |s| {
+            let show = |s: &mut TestStore<Directory>, parent: &str, previous: Option<TaskId>| {
+                let parent = Some(parent.to_owned());
+                s.send(Intent::Navigate(Navigation::Show(parent.clone())), |e| {
+                    if let Some(id) = previous {
+                        e.cancel(id);
+                    }
+                    let id = e.run(Query::Children {
+                        parent: parent.clone(),
+                        after: String::new(),
+                        expected: None,
+                    });
+                    e.state.navigation_epoch += 1;
+                    e.state.generation += 1;
+                    e.state.pending = true;
+                    e.state.read = Some((id, Kind::First));
+                    e.view.parent_item_id = parent;
+                    e.view.loading = true;
+                    e.view.revision += 1;
+                    e.state.page = e.view.clone();
+                    e.fact(Fact::Invalidate(Some(LibraryError::Cancelled)));
+                    id
+                })
+            };
+            let a = show(s, "a", None);
+            let b = show(s, "b", Some(a));
+            s.late(a, Ok(page("stale")));
+            s.send(Intent::Navigate(Navigation::Next), |e| {
+                e.fact(Fact::Rejected(LibraryError::NotReady))
+            });
+            let loaded = page("current");
+            s.receive(b, Ok(loaded.clone()), |e| {
+                e.state.read = None;
+                e.state.pending = false;
+                e.state.stamp = Some(loaded.stamp.clone());
+                e.view.entries = loaded.entries.clone();
+                e.view.through = loaded.through.clone();
+                e.view.has_more = true;
+                e.view.loading = false;
+                e.state.page = e.view.clone();
+                e.fact(Fact::Loaded);
+                e.metric(LibraryMetric::PageLoaded);
+            });
+            let next = s.send(Intent::Navigate(Navigation::Next), |e| {
+                let id = e.run(Query::Children {
+                    parent: Some("b".into()),
+                    after: "cursor".into(),
+                    expected: Some(loaded.stamp.clone()),
+                });
+                e.state.pending = true;
+                e.state.read = Some((id, Kind::Next));
+                e.state.page.loading = true;
+                e.view.loading = true;
+                id
+            });
+            s.send(Intent::Close(None), |e| {
+                e.cancel(next);
+                e.state.read = None;
+                e.state.navigation_epoch += 1;
+                e.view.closing = true;
+                e.view.loading = false;
+                e.state.page = e.view.clone();
+                e.fact(Fact::Invalidate(None));
+            });
+            s.late(next, Err(LibraryError::Storage));
+            s.send(Intent::Navigate(Navigation::Refresh), |e| {
+                e.fact(Fact::Rejected(LibraryError::Closed))
+            });
+            s.send(Intent::Closed(None), |e| {
+                e.state.page.closed = true;
+                e.view.closed = true;
+            });
+        },
+    );
+    tape.verify().unwrap();
+    let replayed = tape.replay().unwrap();
+    assert_eq!(replayed.page.entries, page("current").entries);
+    assert!(replayed.page.closed);
+    assert_eq!(
+        tape.metrics().collect::<Vec<_>>(),
+        [(5, &LibraryMetric::PageLoaded)]
+    );
+    assert!(!format!("{:?}", tape.trace().collect::<Vec<_>>()).contains("synthetic"));
+}
+
+#[test]
+fn selecting_an_original_requires_the_live_row_and_the_previous_drain() {
+    let page = Page {
+        revision: 3,
+        entries: page("current").entries,
+        ..Page::default()
+    };
+    let mut original = Original {
+        revision: 1,
+        item: "current".into(),
+        entry: None,
+        file: page.entries[0].file.clone().unwrap(),
+        owned_original: true,
+        closed: false,
+        registered: true,
+        previous_drained: false,
+    };
+    let mut s = TestStore::new(
+        Directory {
+            page: page.clone(),
+            ..Directory::default()
+        },
+        page,
+    );
+    s.send(Intent::Select(original.clone()), |e| {
+        e.fact(Fact::Rejected(LibraryError::Cancelled))
+    });
+    original.revision = 3;
+    s.send(Intent::Select(original.clone()), |e| {
+        e.fact(Fact::Rejected(LibraryError::Busy))
+    });
+    original.previous_drained = true;
+    s.send(Intent::Select(original.clone()), |e| {
+        e.state.selection_id = 1;
+        e.fact(Fact::Selected);
+        e.metric(LibraryMetric::ImageSelected);
+    });
+    original.file.media_type = "image/gif".into();
+    s.send(Intent::Select(original), |e| {
+        e.fact(Fact::Rejected(LibraryError::VersionChanged))
+    });
+    s.finish();
+}

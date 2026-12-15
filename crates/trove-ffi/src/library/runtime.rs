@@ -1,7 +1,10 @@
 #[cfg(all(test, unix))]
 pub(super) mod close_tests;
 
-use super::thumbnails::window::{Thumbnails, Window};
+use super::directory::{
+    self, Directory, Fact, Intent, Loaded, Navigation, Original, Query, Target,
+};
+use super::thumbnails::window::Thumbnails;
 use super::thumbnails::{control as thumbnail_control, reconcile};
 use super::{
     LIBRARY_COMMAND_CAPACITY, LIBRARY_MAX_MEDIA, LIBRARY_PAGE_SIZE, LibraryCloseReport,
@@ -12,6 +15,7 @@ use super::{
 use futures::{StreamExt, future::join_all};
 use rust_runtime::BoxFuture;
 use rust_runtime::BoxStream;
+use rust_state::{Admission, Effect, Input, Store, TaskId};
 use std::future::{Future, pending};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -94,22 +98,20 @@ pub(super) struct Runtime {
 
 pub(super) struct Shared {
     state: Mutex<State>,
+    pub(super) metrics: super::metrics::Sink,
     pub(super) views: watch::Sender<LibraryView>,
     pub(super) wake: Notify,
     pub(super) stop: CancellationToken,
 }
 pub(super) struct State {
-    pub(super) view: LibraryView,
+    directory: Store<Directory>,
     pub(super) media: Vec<MediaSlot>,
     pub(super) reserved: usize,
-    pub(super) navigation_epoch: u64,
-    selection_id: u64,
     selection: Option<Arc<Selection>>,
     failure: Option<LibraryError>,
     cleanup_failures: Vec<LibraryError>,
     media_close_failed: bool,
     pub(super) thumbnails: Thumbnails,
-    pub(super) window: Window,
     pub(super) foreground: bool,
     pub(super) control_uncertain: bool,
 }
@@ -145,7 +147,7 @@ impl Reservation {
             selection_id,
             reported: false,
         });
-        if state.view.closing {
+        if state.directory().page.closing {
             media.begin_close();
         }
         self.shared.wake.notify_one();
@@ -171,9 +173,8 @@ enum Command {
         >,
     },
     Page {
-        revision: u64,
-        after: String,
-        next: bool,
+        id: TaskId,
+        query: Query,
         reply: oneshot::Sender<Result<()>>,
     },
     Open {
@@ -254,39 +255,7 @@ impl Runtime {
     }
 
     pub fn new(client: Client, workspace: String, backing: Backing) -> Arc<Self> {
-        let view = LibraryView {
-            revision: 0,
-            parent_item_id: None,
-            entries: Vec::new(),
-            through: String::new(),
-            has_more: false,
-            loading: false,
-            closing: false,
-            closed: false,
-            error: None,
-            thumbnails: Thumbnails::default().view(),
-        };
-        let (views, _) = watch::channel(view.clone());
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                view,
-                media: Vec::new(),
-                reserved: 0,
-                navigation_epoch: 0,
-                selection_id: 0,
-                selection: None,
-                failure: None,
-                cleanup_failures: Vec::new(),
-                media_close_failed: false,
-                thumbnails: Thumbnails::default(),
-                window: Window::default(),
-                foreground: false,
-                control_uncertain: false,
-            }),
-            views,
-            wake: Notify::new(),
-            stop: CancellationToken::new(),
-        });
+        let shared = Arc::new(Shared::new());
         let (tx, rx) = mpsc::channel(LIBRARY_COMMAND_CAPACITY);
         let (complete, done) = Owned::channel(shared.stop.clone(), failed_close);
         let library = Library::new(client.clone(), workspace);
@@ -330,11 +299,8 @@ impl Runtime {
                 state.thumbnails.report.media_drained = false;
                 state.thumbnails.publish_close();
             }
-            state.view.loading = false;
-            state.view.closing = true;
-            state.view.closed = true;
-            state.view.error = report.first_error;
-            final_state.publish(&state);
+            let _ =
+                final_state.dispatch(&mut state, Input::Send(Intent::Closed(report.first_error)));
             complete.finish(report);
         }));
         runtime
@@ -363,7 +329,7 @@ impl Runtime {
             let (reply, receive) = oneshot::channel();
             {
                 let state = self.shared.lock();
-                if state.view.closing {
+                if state.directory().page.closing {
                     return Err(CaptureError::kind(CaptureErrorKind::Closed));
                 }
                 let mut capture = self.capture.lock();
@@ -410,78 +376,27 @@ impl Runtime {
     }
 
     pub async fn show_directory(&self, parent: Option<String>) -> Result<()> {
-        if parent
-            .as_ref()
-            .is_some_and(|value| value.is_empty() || value.len() > 128)
-        {
-            return Err(LibraryError::InvalidInput);
-        }
-        self.page(Some(parent), false).await
+        self.page(Navigation::Show(parent)).await
     }
     pub async fn refresh(&self) -> Result<()> {
-        self.page(None, false).await
+        self.page(Navigation::Refresh).await
     }
     pub async fn next_page(&self) -> Result<()> {
-        self.page(None, true).await
+        self.page(Navigation::Next).await
     }
 
-    async fn page(&self, parent: Option<Option<String>>, next: bool) -> Result<()> {
+    async fn page(&self, navigation: Navigation) -> Result<()> {
         let (reply, receive) = oneshot::channel();
         {
             let mut state = self.shared.lock();
             state.ensure_open()?;
-            if next && (state.view.loading || state.thumbnails.pending) {
-                return Err(LibraryError::NotReady);
-            }
-            if next && !state.view.has_more {
-                return Err(LibraryError::Busy);
-            }
-            let revision = if next {
-                state.view.revision
-            } else {
-                state
-                    .view
-                    .revision
-                    .checked_add(1)
-                    .ok_or(LibraryError::Worker)?
-            };
-            let navigation_epoch = state
-                .navigation_epoch
-                .checked_add(1)
+            // A full queue must leave the current page and outstanding read intact.
+            let permit = self.tx.try_reserve().map_err(queue_error)?;
+            let (id, query) = self
+                .shared
+                .dispatch(&mut state, Input::Send(Intent::Navigate(navigation)))?
                 .ok_or(LibraryError::Worker)?;
-            let after = if next {
-                state.view.through.clone()
-            } else {
-                String::new()
-            };
-            self.tx
-                .try_send(Command::Page {
-                    revision,
-                    after,
-                    next,
-                    reply,
-                })
-                .map_err(queue_error)?;
-            if next {
-                // Keep the current anchor until a fresh namespace proof admits Next.
-                state.view.loading = true;
-                state.thumbnails.pending = true;
-            } else {
-                state.navigation_epoch = navigation_epoch;
-                if let Some(selection) = &state.selection {
-                    selection.invalidate(LibraryError::Cancelled);
-                }
-                state.thumbnails.withdraw();
-                if let Some(parent) = parent {
-                    state.view.parent_item_id = parent;
-                }
-                state.window.anchor = None;
-                state.window.needed = false;
-                state.window.generation = state.window.generation.saturating_add(1);
-                state.thumbnails.pending = true;
-                state.invalidate(revision);
-            }
-            self.shared.publish(&state);
+            permit.send(Command::Page { id, query, reply });
         }
         receive.await.map_err(|_| LibraryError::Worker)?
     }
@@ -492,40 +407,23 @@ impl Runtime {
         hash: String,
         size: u64,
     ) -> Result<Arc<TroveLibraryMedia>> {
-        self.open_matching(|entry| {
-            entry.item_id == item_id
-                && entry
-                    .file
-                    .as_ref()
-                    .is_some_and(|file| file.hash == hash && file.size == size)
+        self.open_matching(Target::Item {
+            id: item_id,
+            hash,
+            size,
         })
         .await
     }
 
-    pub(super) async fn open_matching(
-        &self,
-        matches: impl Fn(&LibraryEntry) -> bool,
-    ) -> Result<Arc<TroveLibraryMedia>> {
+    pub(super) async fn open_matching(&self, target: Target) -> Result<Arc<TroveLibraryMedia>> {
         let (reply, receive) = oneshot::channel();
         {
             let state = self.shared.lock();
-            state.ensure_open()?;
-            if state.thumbnails.pending {
-                return Err(LibraryError::NotReady);
-            }
-            if state.view.loading {
-                return Err(LibraryError::Busy);
-            }
-            let mut rows = state.view.entries.iter().filter(|row| matches(row));
-            let entry = rows.next().ok_or(LibraryError::VersionChanged)?;
-            // A canonical Item alone cannot choose between two directory aliases.
-            if rows.next().is_some() || entry.file.is_none() {
-                return Err(LibraryError::InvalidInput);
-            }
+            let entry = state.directory().resolve(&target)?;
             self.tx
                 .try_send(Command::Open {
-                    revision: state.view.revision,
-                    entry: entry.clone(),
+                    revision: state.directory().page.revision,
+                    entry,
                     reply,
                 })
                 .map_err(queue_error)?;
@@ -543,7 +441,7 @@ impl Runtime {
             state.ensure_open()?;
             self.tx
                 .try_send(Command::Preview {
-                    revision: state.view.revision,
+                    revision: state.directory().page.revision,
                     original,
                     reply,
                 })
@@ -559,13 +457,10 @@ impl Runtime {
         let (reply, receive) = oneshot::channel();
         {
             let state = self.shared.lock();
-            state.ensure_open()?;
-            if state.thumbnails.pending || state.view.loading {
-                return Err(LibraryError::NotReady);
-            }
+            state.directory().ready()?;
             self.tx
                 .try_send(Command::ProbeVideo {
-                    revision: state.view.revision,
+                    revision: state.directory().page.revision,
                     original,
                     reply,
                 })
@@ -583,13 +478,10 @@ impl Runtime {
         let (reply, receive) = oneshot::channel();
         {
             let state = self.shared.lock();
-            state.ensure_open()?;
-            if state.thumbnails.pending || state.view.loading {
-                return Err(LibraryError::NotReady);
-            }
+            state.directory().ready()?;
             self.tx
                 .try_send(Command::RemoteRemux {
-                    revision: state.view.revision,
+                    revision: state.directory().page.revision,
                     work,
                     reply,
                 })
@@ -600,54 +492,34 @@ impl Runtime {
 
     pub fn select_image(&self, original: Arc<TroveLibraryMedia>) -> Result<Arc<TroveLibraryImage>> {
         let mut state = self.shared.lock();
-        state.ensure_open()?;
-        if state.thumbnails.pending || state.view.loading {
-            return Err(LibraryError::NotReady);
-        }
-        if !original.inner.owner.ptr_eq(&Arc::downgrade(&self.shared))
-            || original.info().representation != crate::Representation::Original
-        {
-            return Err(LibraryError::InvalidInput);
-        }
-        // Completed media may already have released its slot. Its retained phase
-        // still distinguishes closure from a stale live Original.
-        if matches!(
-            original.inner.session.inner.snapshot().phase,
-            weft_media::MediaPhase::Closing | weft_media::MediaPhase::Closed
-        ) {
-            return Err(LibraryError::Closed);
-        }
-        if state.view.revision != original.inner.revision
-            || !state
+        let info = original.info();
+        let captured = Original {
+            revision: original.inner.revision,
+            item: info.item_id.clone(),
+            entry: info.entry_id.clone(),
+            file: info.file.clone(),
+            owned_original: original.inner.owner.ptr_eq(&Arc::downgrade(&self.shared))
+                && info.representation == crate::Representation::Original,
+            closed: matches!(
+                original.inner.session.inner.snapshot().phase,
+                weft_media::MediaPhase::Closing | weft_media::MediaPhase::Closed
+            ),
+            registered: state
                 .media
                 .iter()
-                .any(|slot| Arc::ptr_eq(&slot.media, &original.inner))
-        {
-            return Err(LibraryError::Cancelled);
-        }
-        let info = original.info();
-        if !state.view.entries.iter().any(|entry| {
-            entry.item_id == info.item_id
-                && entry.entry_id == info.entry_id
-                && entry.file.as_ref() == Some(&info.file)
-        }) {
-            return Err(LibraryError::VersionChanged);
-        }
-        if state
-            .selection
-            .as_ref()
-            .is_some_and(|value| !value.is_drained())
-        {
-            return Err(LibraryError::Busy);
-        }
-        let selection_id = state
-            .selection_id
-            .checked_add(1)
-            .ok_or(LibraryError::Worker)?;
+                .any(|slot| Arc::ptr_eq(&slot.media, &original.inner)),
+            previous_drained: state
+                .selection
+                .as_ref()
+                .is_none_or(|value| value.is_drained()),
+        };
+        self.shared
+            .dispatch(&mut state, Input::Send(Intent::Select(captured)))?;
+        let selection_id = state.directory().selection_id;
         let key = ImageSelectionKey {
             selection_id,
-            selected_page_revision: state.view.revision,
-            navigation_epoch: state.navigation_epoch,
+            selected_page_revision: state.directory().page.revision,
+            navigation_epoch: state.directory().navigation_epoch,
             space: self.space.clone(),
             item_id: info.item_id,
             entry_id: info.entry_id,
@@ -665,7 +537,6 @@ impl Runtime {
                 slot.selection_id = Some(selection_id);
             }
         }
-        state.selection_id = selection_id;
         state.selection = Some(selection.clone());
         // Only the control owner starts here. Pixel/tool work needs explicit demand.
         selection.start(self.client.clone(), self.backing.clone(), complete);
@@ -684,7 +555,7 @@ impl Runtime {
             state.ensure_open()?;
             self.tx
                 .try_send(Command::Ready {
-                    revision: state.view.revision,
+                    revision: state.directory().page.revision,
                     original,
                     ready: Box::new(ready),
                     reply,
@@ -705,7 +576,7 @@ impl Runtime {
             state.ensure_open()?;
             self.tx
                 .try_send(Command::Derive {
-                    revision: state.view.revision,
+                    revision: state.directory().page.revision,
                     work,
                     reply,
                 })
@@ -716,21 +587,16 @@ impl Runtime {
 
     pub fn begin_close(&self) {
         let mut state = self.shared.lock();
-        if state.view.closing {
+        if state.directory().page.closing {
             return;
         }
-        state.view.closing = true;
-        state.view.loading = false;
-        state.thumbnails.withdraw();
-        state.navigation_epoch = state.navigation_epoch.saturating_add(1);
-        if let Some(selection) = &state.selection {
-            selection.begin_close();
-        }
+        let _ = self
+            .shared
+            .dispatch(&mut state, Input::Send(Intent::Close(None)));
         self.shared.stop.cancel();
         for media in &state.media {
             media.media.begin_close();
         }
-        self.shared.publish(&state);
         drop(state);
         let capture = self
             .capture
@@ -753,28 +619,104 @@ impl Drop for Runtime {
 }
 
 impl Shared {
+    fn new() -> Self {
+        let state = State {
+            directory: Store::new(Directory::default()),
+            media: Vec::new(),
+            reserved: 0,
+            selection: None,
+            failure: None,
+            cleanup_failures: Vec::new(),
+            media_close_failed: false,
+            thumbnails: Thumbnails::default(),
+            foreground: false,
+            control_uncertain: false,
+        };
+        let views = watch::channel(state.view()).0;
+        Self {
+            state: Mutex::new(state),
+            metrics: Default::default(),
+            views,
+            wake: Notify::new(),
+            stop: CancellationToken::new(),
+        }
+    }
+
+    pub(super) fn dispatch(
+        &self,
+        state: &mut State,
+        input: Input<Intent, Result<Loaded>>,
+    ) -> Result<Option<(TaskId, Query)>> {
+        let transition = state.directory.dispatch(input);
+        if transition.step.admission != Admission::Applied {
+            state.ensure_open()?;
+            return Err(LibraryError::Cancelled);
+        }
+        self.metrics.record(transition.metrics);
+        let mut query = None;
+        for effect in transition.step.effects {
+            match effect {
+                Effect::Run { id, work } => query = Some((id, work)),
+                // Already-issued Client reads finish on their original owner. Queued
+                // reads check the same Store task set before touching storage.
+                Effect::Cancel { .. } => {}
+            }
+        }
+        let mut error = None;
+        for fact in transition.step.facts {
+            match fact {
+                Fact::Invalidate(reason) => {
+                    state.thumbnails.withdraw();
+                    if let Some(selection) = &state.selection {
+                        if let Some(error) = reason {
+                            selection.invalidate(error);
+                        } else {
+                            selection.begin_close();
+                        }
+                    }
+                }
+                Fact::SourceChanged => {
+                    if let Some(selection) = &state.selection {
+                        selection.source_changed();
+                    }
+                }
+                Fact::Rows(results) => state.thumbnails.validated(results),
+                Fact::Rejected(reason) => error = Some(reason),
+                Fact::Loaded | Fact::Selected => {}
+            }
+        }
+        state.thumbnails.pending = state.directory().pending;
+        if !state.thumbnails.pending {
+            state.thumbnails.revision = transition.view.revision;
+        }
+        let view = transition.view.with_thumbnails(state.thumbnails.view());
+        self.views.send_if_modified(|old| {
+            if *old == view {
+                false
+            } else {
+                *old = view;
+                true
+            }
+        });
+        self.wake.notify_one();
+        match error {
+            Some(error) => Err(error),
+            None => Ok(query),
+        }
+    }
+
     pub(super) fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
     pub(super) fn publish(&self, state: &State) {
-        let mut view = state.view.clone();
-        view.thumbnails = state.thumbnails.view();
-        self.views.send_replace(view);
+        self.views.send_replace(state.view());
         self.wake.notify_one();
     }
     fn snapshot(&self) -> LibraryView {
-        let state = self.lock();
-        let mut view = state.view.clone();
-        view.thumbnails = state.thumbnails.view();
-        view
+        self.lock().view()
     }
     pub(super) fn current(&self, revision: u64) -> Result<()> {
-        let state = self.lock();
-        state.ensure_open()?;
-        if state.view.revision != revision {
-            return Err(LibraryError::Cancelled);
-        }
-        Ok(())
+        self.lock().directory().current(revision)
     }
     #[cfg(unix)]
     pub fn cancellation(&self) -> CancellationToken {
@@ -797,7 +739,7 @@ impl Shared {
         ) {
             return Err(LibraryError::Closed);
         }
-        if state.view.revision != revision
+        if state.directory().page.revision != revision
             || original.inner.revision != revision
             || !state
                 .media
@@ -849,18 +791,11 @@ impl Shared {
     fn fail(&self, error: LibraryError) {
         let mut state = self.lock();
         state.failure.get_or_insert(error);
-        state.view.error = Some(error);
-        state.view.closing = true;
-        state.thumbnails.withdraw();
-        state.navigation_epoch = state.navigation_epoch.saturating_add(1);
-        if let Some(selection) = &state.selection {
-            selection.invalidate(error);
-        }
+        let _ = self.dispatch(&mut state, Input::Send(Intent::Close(Some(error))));
         self.stop.cancel();
         for media in &state.media {
             media.media.begin_close();
         }
-        self.publish(&state);
     }
     pub(super) fn reserve(self: &Arc<Self>) -> Result<Reservation> {
         let mut state = self.lock();
@@ -879,7 +814,8 @@ impl Shared {
     pub(super) fn image_current(&self, key: &ImageSelectionKey) -> Result<()> {
         let state = self.lock();
         state.ensure_open()?;
-        if state.navigation_epoch != key.navigation_epoch || state.selection_id != key.selection_id
+        if state.directory().navigation_epoch != key.navigation_epoch
+            || state.directory().selection_id != key.selection_id
         {
             return Err(LibraryError::Cancelled);
         }
@@ -938,19 +874,16 @@ impl State {
         }
     }
     pub(super) fn ensure_open(&self) -> Result<()> {
-        if self.view.closing {
-            Err(LibraryError::Closed)
-        } else {
-            Ok(())
-        }
+        self.directory().ensure_open()
     }
-    fn invalidate(&mut self, revision: u64) {
-        self.view.revision = revision;
-        self.view.entries.clear();
-        self.view.through.clear();
-        self.view.has_more = false;
-        self.view.loading = true;
-        self.view.error = None;
+    pub(super) fn directory(&self) -> &Directory {
+        self.directory.state()
+    }
+    fn view(&self) -> LibraryView {
+        self.directory()
+            .page
+            .clone()
+            .with_thumbnails(self.thumbnails.view())
     }
 }
 fn queue_error<T>(error: mpsc::error::TrySendError<T>) -> LibraryError {
@@ -970,7 +903,6 @@ async fn run(
 ) -> LibraryCloseReport {
     let library = Arc::new(library);
     let mut changes = library.watch();
-    let mut last = None;
     let mut command: Option<BoxFuture<'static, ()>> = None;
     let mut thumbnail: Option<BoxFuture<'static, ()>> = None;
     let mut validation = None;
@@ -1005,22 +937,9 @@ async fn run(
             },
             event = changes.next(), if !stopping => {
                 match event {
-                    Some(Ok(value)) if last.as_ref() == Some(&value) => {},
                     Some(Ok(value)) => {
-                        let refresh = last.is_some();
-                        last = Some(value.clone());
-                        let needs_validation = {
-                            let state = shared.lock();
-                            refresh && state.window.stamp.as_ref().is_none_or(|stamp|
-                                stamp.epoch != value.epoch || stamp.change_head < value.change_head
-                                || stamp.change_head == value.change_head && !reconcile::same_stamp(stamp, &value))
-                        };
-                        if needs_validation {
-                            let selection = shared.lock().selection.clone();
-                            reconcile::mark_pending(&shared);
-                            if let Some(selection) = selection { selection.source_changed(); }
-                        }
-                    },
+                        let _ = shared.dispatch(&mut shared.lock(), Input::Send(Intent::Changed(value)));
+                    }
                     Some(Err(error)) => { shared.fail(error.into()); },
                     None => { shared.fail(LibraryError::Unavailable); },
                 }
@@ -1160,7 +1079,7 @@ async fn dispatch(
                     let closing = {
                         let state = shared.lock();
                         *registry.lock() = Some(super::capture::Slot::Active(session.clone()));
-                        state.view.closing
+                        state.directory().page.closing
                     };
                     if closing || reply.is_closed() {
                         let report = session.close().await;
@@ -1198,13 +1117,8 @@ async fn dispatch(
                 }
             }
         }
-        Command::Page {
-            revision,
-            after,
-            next,
-            reply,
-        } => {
-            let result = load_page(&shared, &library, revision, after, next).await;
+        Command::Page { id, query, reply } => {
+            let result = load_page(&shared, &library, id, query).await;
             let _ = reply.send(result);
         }
         Command::Open {
@@ -1337,90 +1251,47 @@ async fn dispatch(
     }
 }
 
-async fn load_page(
-    shared: &Shared,
-    library: &Library,
-    revision: u64,
-    after: String,
-    next: bool,
-) -> Result<()> {
-    shared.current(revision)?;
-    let (parent, expected_stamp, generation) = {
+async fn load_page(shared: &Shared, library: &Library, id: TaskId, query: Query) -> Result<()> {
+    {
         let state = shared.lock();
-        (
-            state.view.parent_item_id.clone(),
-            state.window.stamp.clone(),
-            state.window.generation,
-        )
+        state.ensure_open()?;
+        if !state.directory.pending().contains(&id) {
+            return Err(LibraryError::Cancelled);
+        }
+    }
+    let Query::Children {
+        parent,
+        after,
+        expected,
+    } = query
+    else {
+        return Err(LibraryError::Worker);
     };
     let result = async {
         let before = library.state().await?;
-        if next
-            && expected_stamp
-                .as_ref()
-                .is_none_or(|stamp| !reconcile::same_stamp(stamp, &before))
+        if expected
+            .as_ref()
+            .is_some_and(|stamp| !directory::same_stamp(stamp, &before))
         {
             return Err(LibraryError::NotReady);
         }
         let page = library.children(parent, after, LIBRARY_PAGE_SIZE).await?;
-        let after = library.state().await?;
-        if !reconcile::same_stamp(&before, &after) {
+        let stamp = library.state().await?;
+        if !directory::same_stamp(&before, &stamp) {
             return Err(LibraryError::NotReady);
         }
-        Ok((page, after))
+        Ok(Loaded {
+            entries: page.entries.into_iter().map(entry).collect(),
+            through: page.through,
+            has_more: page.has_more,
+            stamp,
+            rows: Vec::new(),
+        })
     }
     .await;
-    let mut state = shared.lock();
-    state.ensure_open()?;
-    if state.view.revision != revision {
-        return Err(LibraryError::Cancelled);
-    }
-    let result = match result {
-        Ok((page, stamp)) if page.entries.len() <= LIBRARY_PAGE_SIZE as usize => {
-            if state.window.generation != generation {
-                Err(LibraryError::NotReady)
-            } else {
-                if next {
-                    state.navigation_epoch = state
-                        .navigation_epoch
-                        .checked_add(1)
-                        .ok_or(LibraryError::Worker)?;
-                    state.view.revision = state
-                        .view
-                        .revision
-                        .checked_add(1)
-                        .ok_or(LibraryError::Worker)?;
-                    if let Some(selection) = &state.selection {
-                        selection.invalidate(LibraryError::Cancelled);
-                    }
-                    state.thumbnails.withdraw();
-                }
-                state.view.entries = page.entries.into_iter().map(entry).collect();
-                state.view.through = page.through;
-                state.view.has_more = page.has_more;
-                state.view.error = None;
-                state.view.loading = false;
-                state.window.stamp = Some(stamp);
-                state.window.anchor = state.view.entries.first().cloned();
-                state.window.needed = false;
-                state.thumbnails.pending = false;
-                state.thumbnails.revision = state.view.revision;
-                Ok(())
-            }
-        }
-        Ok(_) => Err(LibraryError::Integrity),
-        Err(error) => Err(error),
-    };
-    if let Err(error) = result {
-        state.view.error = Some(error);
-        state.view.through.clear();
-        state.view.has_more = false;
-        state.view.loading = error == LibraryError::NotReady;
-        state.thumbnails.pending = true;
-        state.window.needed = error == LibraryError::NotReady;
-    }
-    shared.publish(&state);
-    result
+    shared
+        .dispatch(&mut shared.lock(), Input::Receive { id, reply: result })
+        .map(|_| ())
 }
 
 async fn deliver(
@@ -1438,9 +1309,9 @@ async fn deliver(
     };
     let admission = {
         let state = shared.lock();
-        if state.view.closing {
+        if state.directory().page.closing {
             Err(LibraryError::Closed)
-        } else if state.view.revision != revision || reply.is_closed() {
+        } else if state.directory().page.revision != revision || reply.is_closed() {
             Err(LibraryError::Cancelled)
         } else {
             Ok(())
@@ -1460,9 +1331,7 @@ async fn deliver(
 }
 
 fn refresh_after_conflict(shared: &Shared, previous: u64) {
-    if shared.current(previous).is_ok() {
-        reconcile::mark_pending(shared);
-    }
+    let _ = shared.dispatch(&mut shared.lock(), Input::Send(Intent::Conflict(previous)));
 }
 
 pub(super) fn entry(value: ItemEntry) -> LibraryEntry {

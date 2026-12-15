@@ -17,39 +17,7 @@ impl Fixture {
         let session = TroveMediaSession::open_file(path.to_str().unwrap().into())
             .await
             .unwrap();
-        let view = LibraryView {
-            revision: 1,
-            parent_item_id: None,
-            entries: Vec::new(),
-            through: String::new(),
-            has_more: false,
-            loading: false,
-            closing: false,
-            closed: false,
-            error: None,
-            thumbnails: Thumbnails::default().view(),
-        };
-        let (views, _) = watch::channel(view.clone());
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                view,
-                media: Vec::new(),
-                reserved: 0,
-                navigation_epoch: 0,
-                selection_id: selection_id.unwrap_or(0),
-                selection: None,
-                failure: None,
-                cleanup_failures: Vec::new(),
-                media_close_failed: false,
-                thumbnails: Thumbnails::default(),
-                window: Window::default(),
-                foreground: false,
-                control_uncertain: false,
-            }),
-            views,
-            wake: Notify::new(),
-            stop: CancellationToken::new(),
-        });
+        let shared = Arc::new(Shared::new());
         let media = shared.reserve().unwrap().register(
             Media {
                 session,

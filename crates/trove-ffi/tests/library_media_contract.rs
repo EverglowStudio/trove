@@ -799,3 +799,42 @@ async fn repeated_media_and_library_close_merge_all_errors_once_through_pruning(
         h.close().await;
     }
 }
+
+#[tokio::test]
+async fn metrics_follow_accepted_pages_once_and_ignore_subscriber_count() {
+    let h = Harness::open().await;
+    let file = h.import(b"synthetic/private contents").await;
+    let item = h.add_file("synthetic/private name", file, true).await;
+    let library = h.product().await;
+    assert!(library.drain_metrics().events.is_empty());
+    library.set_metrics_enabled(true);
+    library.refresh().await.unwrap();
+    assert_eq!(library.drain_metrics().events, [LibraryMetric::PageLoaded]);
+    let (mut first, mut slow) = (library.states(), library.states());
+    assert_eq!(
+        first.next().await.unwrap().unwrap(),
+        slow.next().await.unwrap().unwrap()
+    );
+    for _ in 0..67 {
+        library.refresh().await.unwrap();
+        assert_eq!(
+            first.next().await.unwrap().unwrap().entries[0].item_id,
+            item
+        );
+    }
+    let last = slow.next().await.unwrap().unwrap();
+    assert_eq!(last, library.snapshot());
+    assert_eq!(library.next_page().await, Err(LibraryError::Busy));
+    let metrics = library.drain_metrics();
+    assert_eq!(metrics.events, vec![LibraryMetric::PageLoaded; 64]);
+    assert_eq!(metrics.dropped, 3);
+    assert!(library.drain_metrics().events.is_empty());
+    library.refresh().await.unwrap();
+    library.set_metrics_enabled(false);
+    library.set_metrics_enabled(true);
+    assert!(library.drain_metrics().events.is_empty());
+    assert!(library.close().await.client_local_drained);
+    assert!(slow.next().await.unwrap().unwrap().closed);
+    assert!(slow.next().await.is_none());
+    h.close().await;
+}

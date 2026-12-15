@@ -243,7 +243,7 @@ fn current(shared: &Arc<Shared>, revision: u64, original: &TroveLibraryMedia) ->
     }
     shared.original(revision, original)?;
     let info = original.info();
-    if !shared.lock().view.entries.iter().any(|entry| {
+    if !shared.lock().directory().page.entries.iter().any(|entry| {
         entry.item_id == info.item_id
             && entry.entry_id == info.entry_id
             && entry.file.as_ref() == Some(&info.file)
@@ -295,11 +295,13 @@ pub(super) async fn check_page(
     let (parent, anchor) = {
         let state = shared.lock();
         (
-            state.view.parent_item_id.clone(),
+            state.directory().page.parent_item_id.clone(),
             state
-                .window
-                .anchor
-                .clone()
+                .directory()
+                .page
+                .entries
+                .first()
+                .cloned()
                 .ok_or(LibraryError::VersionChanged)?,
         )
     };

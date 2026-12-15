@@ -40,7 +40,8 @@ impl Output {
         if let Some(error) = *self.sealed.lock().unwrap_or_else(|e| e.into_inner()) {
             return Err(error);
         }
-        if state.navigation_epoch != self.navigation || state.thumbnails.epoch != epoch {
+        if state.directory().navigation_epoch != self.navigation || state.thumbnails.epoch != epoch
+        {
             return Err(LibraryError::Cancelled);
         }
         let row = state
@@ -52,7 +53,7 @@ impl Output {
         if !same_source(&row.source, &self.source) {
             return Err(LibraryError::VersionChanged);
         }
-        if state.thumbnails.pending || state.view.loading {
+        if state.thumbnails.pending || state.directory().page.loading {
             return Err(LibraryError::NotReady);
         }
         if row.phase != LibraryThumbnailPhase::Ready

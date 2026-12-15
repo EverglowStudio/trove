@@ -5,11 +5,13 @@ use super::{
 };
 use crate::library::{
     LIBRARY_PAGE_SIZE, LibraryEntry, LibraryError,
+    directory::{Intent, Loaded, Query, same_stamp},
     runtime::{Shared, entry},
 };
 use rust_runtime::BoxFuture;
+use rust_state::{Input, TaskId};
 use std::sync::Arc;
-use trove_core::library::{ItemChildrenAnchor, ItemSpaceState, Library};
+use trove_core::library::{ItemChildrenAnchor, Library};
 use weft_core::{
     ErrorCode,
     client::Client,
@@ -22,35 +24,8 @@ struct RowProof {
     output: Option<(String, ItemFile)>,
 }
 pub(in crate::library) struct Validated {
-    pub generation: u64,
-    pub navigation: u64,
-    result: Result<Page>,
-}
-struct Page {
-    entries: Vec<LibraryEntry>,
-    through: String,
-    has_more: bool,
-    stamp: ItemSpaceState,
-    rows: Vec<(u64, Result<LibraryEntry>)>,
-}
-
-pub(in crate::library) fn same_stamp(a: &ItemSpaceState, b: &ItemSpaceState) -> bool {
-    a.epoch == b.epoch && a.change_head == b.change_head && a.applied_version == b.applied_version
-}
-
-pub(in crate::library) fn mark_pending(shared: &Shared) {
-    let mut state = shared.lock();
-    if state.view.closing {
-        return;
-    }
-    state.window.generation = state.window.generation.saturating_add(1);
-    state.window.needed = true;
-    state.thumbnails.pending = true;
-    state.view.loading = true;
-    state.view.through.clear();
-    state.view.has_more = false;
-    state.view.error = None;
-    shared.publish(&state);
+    id: TaskId,
+    result: Result<Loaded>,
 }
 
 pub(in crate::library) fn start(
@@ -58,12 +33,17 @@ pub(in crate::library) fn start(
     library: &Arc<Library>,
     client: &Client,
 ) -> Option<BoxFuture<'static, Validated>> {
-    let (generation, navigation, parent, anchor, rows) = {
+    let (id, parent, anchor, rows) = {
         let mut state = shared.lock();
-        if state.view.closing || !state.window.needed {
+        if !state.directory().validate {
             return None;
         }
-        state.window.needed = false;
+        let (id, Query::Window { parent, anchor }) = shared
+            .dispatch(&mut state, Input::Send(Intent::Validate))
+            .ok()??
+        else {
+            return None;
+        };
         let rows = state
             .thumbnails
             .rows
@@ -79,19 +59,12 @@ pub(in crate::library) fn start(
                 }),
             })
             .collect();
-        (
-            state.window.generation,
-            state.navigation_epoch,
-            state.view.parent_item_id.clone(),
-            state.window.anchor.clone(),
-            rows,
-        )
+        (id, parent, anchor, rows)
     };
     let (library, client) = (library.clone(), client.clone());
     Some(Box::pin(async move {
         Validated {
-            generation,
-            navigation,
+            id,
             result: read(&library, &client, parent, anchor, rows).await,
         }
     }))
@@ -103,7 +76,7 @@ async fn read(
     parent: Option<String>,
     anchor: Option<LibraryEntry>,
     rows: Vec<RowProof>,
-) -> Result<Page> {
+) -> Result<Loaded> {
     let before = library.state().await?;
     let page = query(library, parent, anchor).await?;
     if page.entries.len() > LIBRARY_PAGE_SIZE as usize {
@@ -148,7 +121,7 @@ async fn read(
     if !same_stamp(&before, &after) {
         return Err(LibraryError::NotReady);
     }
-    Ok(Page {
+    Ok(Loaded {
         entries,
         through: page.through,
         has_more: page.has_more,
@@ -193,56 +166,11 @@ async fn query(
 }
 
 pub(in crate::library) fn commit(shared: &Shared, proof: Validated) {
-    let mut state = shared.lock();
-    if state.view.closing
-        || state.navigation_epoch != proof.navigation
-        || state.window.generation != proof.generation
-    {
-        return;
-    }
-    match proof.result {
-        Ok(page) => {
-            let Some(revision) = state.view.revision.checked_add(1) else {
-                state.view.error = Some(LibraryError::Worker);
-                shared.publish(&state);
-                return;
-            };
-            state.view.revision = revision;
-            state.view.entries = page.entries;
-            state.view.through = page.through;
-            state.view.has_more = page.has_more;
-            state.view.loading = false;
-            state.view.error = None;
-            state.window.stamp = Some(page.stamp);
-            state.window.anchor = state.view.entries.first().cloned();
-            state.thumbnails.revision = revision;
-            state.thumbnails.pending = false;
-            for (id, result) in page.rows {
-                match result {
-                    Ok(source) => {
-                        if let Some(row) = state.thumbnails.rows.iter_mut().find(|row| row.id == id)
-                        {
-                            row.source = source;
-                        }
-                    }
-                    Err(error) => state.thumbnails.fail_row(id, error),
-                }
-            }
-        }
-        Err(LibraryError::NotReady) => {
-            // A concrete namespace mutation invalidated this proof. Coalesce one
-            // fresh request; never restart a cursor or spin within the read future.
-            state.window.needed = true;
-        }
-        Err(error) => {
-            state.view.loading = false;
-            state.view.error = Some(error);
-            state.thumbnails.pending = true;
-            let ids: Vec<_> = state.thumbnails.rows.iter().map(|row| row.id).collect();
-            for id in ids {
-                state.thumbnails.fail_row(id, error);
-            }
-        }
-    }
-    shared.publish(&state);
+    let _ = shared.dispatch(
+        &mut shared.lock(),
+        Input::Receive {
+            id: proof.id,
+            reply: proof.result,
+        },
+    );
 }

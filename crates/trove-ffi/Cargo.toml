@@ -19,6 +19,7 @@ weft-host-logging.workspace = true
 weft-media.workspace = true
 weft-archive.workspace = true
 rust-runtime.workspace = true
+rust-state.workspace = true
 uniffi.workspace = true
 futures.workspace = true
 thiserror.workspace = true
