@@ -639,7 +639,7 @@ impl Shared {
             state.ensure_open()?;
             return Err(LibraryError::Cancelled);
         }
-        self.metrics.record(transition.metrics);
+        self.metrics.record_all(transition.metrics);
         let mut query = None;
         for effect in transition.step.effects {
             match effect {

@@ -225,7 +225,7 @@ impl Selection {
             return Err(LibraryError::Cancelled);
         }
         if let Some(parent) = self.parent.upgrade() {
-            parent.metrics.record(transition.metrics);
+            parent.metrics.record_all(transition.metrics);
         }
         let mut reason = LibraryError::Cancelled;
         for fact in transition.step.facts {

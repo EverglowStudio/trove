@@ -142,7 +142,7 @@ impl Thumbnails {
             };
             self.outputs.insert(*row, output);
         }
-        self.metrics.record(transition.metrics);
+        self.metrics.record_all(transition.metrics);
         true
     }
 

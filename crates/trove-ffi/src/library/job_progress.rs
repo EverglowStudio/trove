@@ -158,7 +158,7 @@ impl Handler<Subscribe> for Jobs {
                     Err(error) => Intent::Failed(*error),
                 };
                 let transition = state.send(intent);
-                metrics.record(transition.metrics);
+                metrics.record_all(transition.metrics);
                 if !transition.step.facts.is_empty() {
                     updates.send_replace(transition.view);
                 }
