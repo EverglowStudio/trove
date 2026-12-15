@@ -116,12 +116,37 @@ message SubscriptionEntry {
   // Bounded, settled target exclusions retained across ordinary runs.
   optional uint64 settled_quarantine_count = 6;
 }
+enum SkipUnit {
+  SKIP_UNIT_UNKNOWN = 0;
+  SKIP_UNIT_RECORD = 1;
+  SKIP_UNIT_ATTACHMENT = 2;
+}
+enum SkipReason {
+  SKIP_REASON_UNKNOWN = 0;
+  SKIP_REASON_PERMISSION_DENIED = 1;
+  SKIP_REASON_PREVIEW_ONLY = 2;
+  SKIP_REASON_ALREADY_DOWNLOADED = 3;
+  SKIP_REASON_FILTERED_OUT = 4;
+  SKIP_REASON_NO_MEDIA = 5;
+  SKIP_REASON_ALREADY_PROCESSED = 6;
+  SKIP_REASON_SUPPRESSED = 7;
+  SKIP_REASON_QUARANTINED = 8;
+}
+message DiscoverySkip {
+  // Explicit presence keeps UNKNOWN visible in JSON summaries.
+  optional SkipUnit unit = 1;
+  optional SkipReason reason = 2;
+  uint64 count = 3;
+}
 message SubscriptionLastRun {
   string command_id = 1; int64 started_at_ms = 2; string state = 3;
   optional TaskErrorCode error = 4; optional string diagnostic_label = 5;
   uint64 published = 6; uint64 failed = 7;
   // Durable Catalog projection quarantines for this command, including while active.
   uint64 projection_quarantined = 8;
+  uint64 skipped = 9;
+  repeated DiscoverySkip skip_counts = 10;
+  optional uint64 preview_candidates = 11;
 }
 message SubscriptionEntries { repeated SubscriptionEntry entries = 1; string next = 2; }
 message SubscriptionCapabilitiesRequest {
@@ -183,6 +208,7 @@ message SubscriptionHistoryProgress {
   uint64 failures = 8;
   string scope = 9;
   uint64 gaps = 10;
+  repeated DiscoverySkip skip_counts = 11;
 }
 message PutSubscriptionBackfillRequest {
   SubscriptionKey key = 1; string window_id = 2; bytes after = 3; bytes through = 4;
@@ -202,6 +228,8 @@ message SubscriptionRun {
   uint64 discovered = 6; uint64 skipped = 7; uint64 published = 8; uint64 failed = 9;
   optional TaskErrorCode error = 10; bytes previous_checkpoint = 11; bytes committed_checkpoint = 12;
   optional string diagnostic_label = 13;
+  repeated DiscoverySkip skip_counts = 14;
+  optional uint64 preview_candidates = 15;
 }
 message SubscriptionHistory { repeated SubscriptionRun runs = 1; string next = 2; }
 
@@ -500,6 +528,7 @@ message Job {
   uint64 directories_pending = 20;
   uint64 confirmed_skips = 21;
   string provider_id = 22;
+  repeated DiscoverySkip skip_counts = 23;
 }
 // Latest observation of one admitted file execution. No durable progress history.
 enum TaskState {
@@ -743,6 +772,9 @@ message JobResults {
   optional uint64 attempt = 7;
   bool gap = 8;
   optional uint64 retained = 9;
+  // Whole-command counts, independent of result page boundaries or retention.
+  uint64 confirmed_skips = 10;
+  repeated DiscoverySkip skip_counts = 11;
 }
 enum JobTargetFilter {
   JOB_TARGET_FILTER_UNSPECIFIED = 0;
@@ -1374,13 +1406,13 @@ message PublicationSnapshot {
   PublicationSubmitJob request = 1; string request_digest = 2; PublicationJobState state = 3; uint64 attempt = 4;
   optional string worker_id = 5; optional int64 lease_until_ms = 6; uint64 revision = 7; optional string root_target = 8;
   uint64 targets = 9; uint64 placements = 10; uint64 published_files = 11; uint64 published_bytes = 12; PublicationFailure failure = 13;
-  optional bytes candidate_checkpoint = 14; uint64 confirmed_skips = 15;
+  optional bytes candidate_checkpoint = 14; uint64 confirmed_skips = 15; repeated DiscoverySkip skip_counts = 16;
 }
 message PublicationReference { string namespace = 1; string publication_scope = 2; string target_key = 3; }
 message PublicationCompleted {
   PublicationJobKey key = 1; string request_digest = 2; PublicationReference root = 3; string root_item_id = 4; uint64 root_object_revision = 5;
   uint64 targets = 6; uint64 placements = 7; uint64 published_files = 8; uint64 published_bytes = 9;
-  optional bytes candidate_checkpoint = 10; uint64 confirmed_skips = 11;
+  optional bytes candidate_checkpoint = 10; uint64 confirmed_skips = 11; repeated DiscoverySkip skip_counts = 12;
 }
 message PublicationJobRecord { oneof record { PublicationSnapshot full = 1; PublicationCompleted compacting = 2; PublicationCompleted compacted = 3; } }
 enum PublicationContentKind { PUBLICATION_CONTENT_KIND_UNSPECIFIED = 0; PUBLICATION_CONTENT_KIND_METADATA = 1; PUBLICATION_CONTENT_KIND_TEXT = 2; PUBLICATION_CONTENT_KIND_STRUCTURED = 3; PUBLICATION_CONTENT_KIND_FILE = 4; }

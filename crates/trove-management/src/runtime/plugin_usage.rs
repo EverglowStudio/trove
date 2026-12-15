@@ -815,6 +815,7 @@ mod tests {
         RunOutcome {
             state,
             discovered: 0,
+            skip_counts: Default::default(),
             skipped: 0,
             published: 0,
             files: Default::default(),

@@ -86,6 +86,7 @@ async fn cancellation_checks_every_target_page_before_committing_a_prefix() {
                         targets: chunk.to_vec(),
                         checkpoints,
                         confirmed_skips: 1,
+                        skip_counts: Default::default(),
                     },
                 )
                 .await

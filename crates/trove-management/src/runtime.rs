@@ -1498,6 +1498,7 @@ fn job_wire(
             value.published_files = snapshot.published_files;
             value.published_bytes = snapshot.published_bytes;
             value.confirmed_skips = snapshot.confirmed_skips;
+            value.skip_counts = crate::skips::wire(&snapshot.skip_counts);
             value.failure_kind = snapshot.failure.as_ref().map(|f| format!("{:?}", f.kind));
             value.failure = snapshot
                 .failure
@@ -1510,6 +1511,7 @@ fn job_wire(
             value.published_files = receipt.published_files;
             value.published_bytes = receipt.published_bytes;
             value.confirmed_skips = receipt.confirmed_skips;
+            value.skip_counts = crate::skips::wire(&receipt.skip_counts);
             let receipt = PublicationCompleted::from(receipt.clone());
             value.compacted_result = Some(match record {
                 JobRecord::Compacting(_) => job::CompactedResult::Compacting(receipt.into()),

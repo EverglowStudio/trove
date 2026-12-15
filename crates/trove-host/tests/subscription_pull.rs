@@ -334,6 +334,7 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
                 checkpoints: vec![],
                 candidate_checkpoint: b"manual-finished".to_vec(),
                 confirmed_skips: 0,
+                skip_counts: Default::default(),
             },
         )
         .await

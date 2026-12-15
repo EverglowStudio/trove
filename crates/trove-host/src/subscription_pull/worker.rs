@@ -398,6 +398,7 @@ impl Execution<'_> {
                             checkpoints: frame.checkpoints,
                             candidate_checkpoint: frame.candidate_checkpoint,
                             confirmed_skips: frame.confirmed_skips,
+                            skip_counts: frame.skip_counts,
                         },
                     )
                     .await?;

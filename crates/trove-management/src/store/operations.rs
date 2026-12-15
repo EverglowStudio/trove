@@ -452,6 +452,7 @@ impl ManagementStore {
                     "published_files",
                     "published_bytes",
                     "confirmed_skips",
+                    "result",
                     "bytes_done_total",
                     "bytes_retried",
                     "known_bytes",
@@ -495,6 +496,10 @@ impl ManagementStore {
                     published_files: count("published_files")?,
                     published_bytes: count("published_bytes")?,
                     confirmed_skips: count("confirmed_skips")?,
+                    skip_counts: crate::skips::wire(&weft_ingest::jobs::pending_skip_counts(
+                        count("confirmed_skips")?,
+                        row.try_get::<Option<Vec<u8>>>("", "result")?.as_deref(),
+                    )?),
                     bytes_done_total: count("bytes_done_total")?,
                     bytes_retried: count("bytes_retried")?,
                     known_bytes: count("known_bytes")?,

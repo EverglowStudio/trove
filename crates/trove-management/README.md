@@ -671,7 +671,19 @@ before observing runtime state. A page remains a live read and the storage
 actor still serializes its work. A background scan can delay a read window.
 
 `subscription summary` reports the active command when present, otherwise
-the newest command. Before the first run all three command counts are `null`.
+the newest command. Before the first run the command counts are `null`.
+
+- `last_skipped` and `last_skip_counts` report skipped source records and
+  attachments for that command. Each omission contributes one primary reason.
+  An aggregate without evidence retains its full count under unknown unit
+  and reason. Reasons contain no source identifiers or diagnostic text.
+  A completed target requires a matching version and local Ready bytes to
+  count as already downloaded. Filters, deletion and quarantine are separate.
+- `last_preview_candidates` counts proposed targets received during a dry
+  run, including pages received before an error. Preview leaves publication
+  and the subscription checkpoint untouched. The run history retains the
+  breakdown for each attempt. Job and result pages report whole-command counts
+  independent of target pagination and compaction.
 
 - `last_published` and `last_failed` are the stored run counters. Published
   files can still fail Catalog projection. Failed includes quarantined targets
@@ -692,7 +704,8 @@ The summary reads the most recently started unarchived history window from
 Use `history_window_id` to match runs across batches. `history_completed`,
 `history_started_at_ms`, `history_last_finished_at_ms` and `history_next_at_ms`
 describe that window. `history_batches`, `history_scanned`, `history_published`,
-`history_skipped`, `history_failures` and `history_gaps` are cumulative.
+`history_skipped`, `history_skip_counts`, `history_failures` and `history_gaps`
+are cumulative. Only committed batches advance the skip breakdown.
 These fields are `null` without such a window. Unset times are also `null`.
 The summary omits window bounds, cursors and the internal scope.
 

@@ -543,6 +543,7 @@ async fn unified_three_class_member_identity_suppression_restore_and_cross_accou
         (SUBSCRIBED_MEMBER_EXCLUSION.excluded)(tx, req, &key)
             .await
             .unwrap()
+            .is_some()
     }
     assert!(
         check_excluded(&tx, &sub_req, &target_a).await,

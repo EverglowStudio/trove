@@ -835,13 +835,21 @@ pub(super) fn interrupted(error: &Error) -> bool {
         if matches!(error.as_ref(), weft_core::managed_files::ManagedFileError::File(weft_core::files::FileError::Cancelled)))
 }
 
+#[derive(Default)]
+pub(super) struct PreviewCounts {
+    pub discovered: u64,
+    pub skipped: u64,
+    pub skip_counts: weft_plugin_sdk::SkipCounts,
+}
+
 impl Management {
     /// Enumerate and acknowledge only control frames. No Job, CAS writer or publication is created.
     pub(super) async fn preview_subscription(
         &self,
         request: &weft_ingest::jobs::SubmitJob,
         start: Start,
-    ) -> Result<(u64, u64)> {
+        counts: &mut PreviewCounts,
+    ) -> Result<()> {
         let plugin = self
             .registry
             .pinned(&request.plugin_id, &request.artifact)
@@ -867,8 +875,6 @@ impl Management {
                 },
                 Duration::from_secs(30),
             )?;
-            let mut targets = 0u64;
-            let mut skipped = 0u64;
             loop {
                 let frame = tokio::select! {
                     _ = self.stop.cancelled() => {
@@ -884,17 +890,25 @@ impl Management {
                     frame = stream.message() => frame?,
                 };
                 let Some(frame) = frame else { break };
-                targets = targets
+                let discovered = counts
+                    .discovered
                     .checked_add(frame.targets.len() as u64)
+                    .and_then(|n| n.checked_add(frame.confirmed_skips))
+                    .filter(|n| *n <= i64::MAX as u64)
                     .ok_or(Error::Capacity)?;
-                skipped = skipped
-                    .checked_add(frame.confirmed_skips)
-                    .ok_or(Error::Capacity)?;
+                let page = weft_plugin_sdk::SkipCounts::from_page(
+                    frame.confirmed_skips,
+                    &frame.skip_counts,
+                )
+                .map_err(|_| Error::Schema)?;
+                counts
+                    .skip_counts
+                    .merge(&page)
+                    .map_err(|_| Error::Capacity)?;
+                counts.discovered = discovered;
+                counts.skipped += frame.confirmed_skips;
             }
-            Ok((
-                targets.checked_add(skipped).ok_or(Error::Capacity)?,
-                skipped,
-            ))
+            Ok(())
         }
         .await;
         let cleanup = prepared.release_and_retire().await;

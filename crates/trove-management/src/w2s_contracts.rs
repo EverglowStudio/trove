@@ -446,6 +446,7 @@ fn empty_outcome(
     RunOutcome {
         state,
         discovered: 0,
+        skip_counts: Default::default(),
         skipped: 0,
         published: 0,
         error,
@@ -5533,6 +5534,7 @@ async fn finish_empty_pull(manager: &Management, claim: &weft_ingest::jobs::JobC
                 targets: Vec::new(),
                 candidate_checkpoint: b"pull-head".to_vec(),
                 confirmed_skips: 0,
+                skip_counts: Default::default(),
                 checkpoints: Vec::new(),
             },
         )
@@ -6107,6 +6109,7 @@ async fn clear_credential_pause_command_id_replay_and_conflict_safety() {
                         next_cursor: &[],
                         candidate_checkpoint: b"cp-1",
                         confirmed_skips: 0,
+                        skip_counts: Default::default(),
                         checkpoints: &[],
                     },
                 )

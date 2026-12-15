@@ -156,6 +156,20 @@ async fn contract(database: Option<String>) {
             .jobs
             .is_empty()
     );
+    let summary = h
+        .cli(&["subscription", "summary", "--workspace", SPACE], &[])
+        .await;
+    assert!(summary.status.success());
+    let summary: serde_json::Value = serde_json::from_slice(&summary.stdout).unwrap();
+    let last = &summary["subscriptions"][0];
+    assert_eq!(last["last_preview_candidates"], 1);
+    assert_eq!(last["last_skipped"], 1);
+    assert_eq!(
+        last["last_skip_counts"],
+        serde_json::json!([{
+            "unit": "SKIP_UNIT_UNKNOWN", "reason": "SKIP_REASON_UNKNOWN", "count": "1"
+        }])
+    );
     let mut live = window;
     live.expected_revision = 1;
     live.dry_run = false;
@@ -268,6 +282,10 @@ async fn contract(database: Option<String>) {
     let run = history.runs.last().unwrap();
     assert_eq!(run.published, 1);
     assert_eq!(run.skipped, 1);
+    assert_eq!(history.runs[0].preview_candidates, Some(1));
+    assert_eq!(run.preview_candidates, None);
+    assert_eq!(history.runs[0].skip_counts, run.skip_counts);
+    assert_eq!(run.skip_counts[0].reason, Some(SkipReason::Unknown.into()));
     assert_eq!(run.previous_checkpoint, b"head-1");
     assert_eq!(run.committed_checkpoint, b"head-1");
     assert_eq!(run.command_id, local_command);
@@ -1810,6 +1828,7 @@ async fn scheduler_serializes_remote_pull_admissions_per_account_on_same_node() 
                     targets: Vec::new(),
                     candidate_checkpoint: b"pull-head".to_vec(),
                     confirmed_skips: 0,
+                    skip_counts: Default::default(),
                     checkpoints: Vec::new(),
                 },
             )
@@ -1919,6 +1938,81 @@ async fn active_digest_shows_due_peer_and_the_account_holding_its_slot() {
         (entry.runtime.checkpoint == b"gated-head").then_some(())
     })
     .await;
+    drop(client);
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn preview_failure_preserves_received_counts_without_committing_a_head() {
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let mut draft = draft(&h.platform.identity().await.unwrap());
+    draft.external_id.value = "subscription-partial-preview".into();
+    let key = client
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned()
+        .key
+        .into_option()
+        .unwrap();
+    client
+        .put_subscription_backfill(PutSubscriptionBackfillRequest {
+            key: Some(key.clone()).into(),
+            window_id: id(),
+            after: vec![1],
+            through: vec![2],
+            dry_run: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.management.start_scheduler(SPACE);
+    let run = until(async || {
+        client
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(key.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned()
+            .runs
+            .into_iter()
+            .find(|r| r.finished_at_ms.is_some())
+    })
+    .await;
+    assert_eq!(run.state, "failed");
+    assert_eq!((run.discovered, run.skipped, run.published), (3, 2, 0));
+    assert_eq!(run.preview_candidates, Some(1));
+    assert_eq!(run.skip_counts.len(), 2);
+    assert_eq!(
+        run.skip_counts[0].reason,
+        Some(SkipReason::PermissionDenied.into())
+    );
+    assert_eq!(
+        run.skip_counts[1].reason,
+        Some(SkipReason::PreviewOnly.into())
+    );
+    let state = client.get_subscription(key).await.unwrap().into_owned();
+    assert!(state.runtime.checkpoint.is_empty());
+    assert!(!state.runtime.backfills[0].previewed);
+    assert!(
+        h.management
+            .jobs(JobPage {
+                limit: 2,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .jobs
+            .is_empty()
+    );
     drop(client);
     assert!(h.finish().await.is_none());
 }

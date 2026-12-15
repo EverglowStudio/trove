@@ -1067,6 +1067,7 @@ async fn continuous_history_keeps_head_due_time_and_cursor_across_restart() {
     );
     batch.files.all_expected_published_and_projected = true;
     batch.skipped = 24;
+    batch.skip_counts = weft_plugin_sdk::SkipCounts::unknown(24);
     batch.discovered = 24;
     store
         .finish_subscription(Some(&item), &first, batch, now + 3)

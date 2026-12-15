@@ -557,6 +557,7 @@ pub(super) async fn settle(
         let full = page.len() == store::MAX_PAGE as usize;
         for target in page {
             after = target.key;
+            result.excluded_targets += u64::from(target.excluded);
             if let Some(quarantine) = quarantines.get(&after) {
                 all_expected_published_and_projected = false;
                 result.quarantined.insert(

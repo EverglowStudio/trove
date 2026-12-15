@@ -253,6 +253,42 @@ impl Plugin for Fixture {
                 ..Default::default()
             })])));
         }
+        if request.target == "subscription-partial-preview" {
+            let mut first = DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                entry: Some(Target {
+                    id: request.target.clone(),
+                    display_name: "preview".into(),
+                    directory: true,
+                    version: "1".into(),
+                    ..Default::default()
+                })
+                .into(),
+                sequence: 1,
+                ..Default::default()
+            };
+            if request.describe_only {
+                first.r#final = true;
+                return Ok(Box::pin(futures::stream::iter([Ok(first)])));
+            }
+            first.targets.push(subscription_file());
+            first.cursor = b"second".to_vec();
+            first.confirmed_skips = 2;
+            for reason in [SkipReason::PreviewOnly, SkipReason::PermissionDenied] {
+                first.skip_counts.push(DiscoverySkip {
+                    unit: SkipUnit::Attachment.into(),
+                    reason: reason.into(),
+                    count: 1,
+                    ..Default::default()
+                });
+            }
+            return Ok(Box::pin(futures::stream::iter([
+                Ok(first),
+                Err(ConnectError::failed_precondition(
+                    "fixture second page unavailable",
+                )),
+            ])));
+        }
         if request.target == "subscription-auth" {
             if context["credentials"]["status"] == "expired-gated" {
                 progress_gate(&call, b'a').await?;

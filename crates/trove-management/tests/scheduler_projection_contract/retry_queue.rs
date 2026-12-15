@@ -97,6 +97,7 @@ async fn settle(
                     targets: &targets,
                     checkpoints: &checkpoints,
                     confirmed_skips: 0,
+                    skip_counts: Default::default(),
                 },
             )
             .await

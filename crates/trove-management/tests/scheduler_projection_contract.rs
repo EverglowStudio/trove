@@ -289,6 +289,7 @@ async fn publish(
                 next_cursor: &[],
                 candidate_checkpoint: b"next",
                 confirmed_skips: 0,
+                skip_counts: Default::default(),
                 targets: &children,
                 checkpoints: &[],
             },
@@ -739,6 +740,7 @@ async fn partial_success_with_terminal_item_failure_skips_completed_targets_with
                 targets: vec![good1_v1.clone(), bad_v1.clone(), good2_v1.clone()],
                 checkpoints: vec![],
                 confirmed_skips: 0,
+                skip_counts: Default::default(),
             },
         )
         .await
@@ -842,6 +844,7 @@ async fn partial_success_with_terminal_item_failure_skips_completed_targets_with
                 targets: vec![good1_v1.clone(), bad_v1.clone(), good2_v1.clone()],
                 checkpoints: vec![],
                 confirmed_skips: 0,
+                skip_counts: Default::default(),
             },
         )
         .await
@@ -924,6 +927,7 @@ async fn partial_success_with_terminal_item_failure_skips_completed_targets_with
                 targets: vec![good1_v2.clone(), good2_v1.clone()],
                 checkpoints: vec![],
                 confirmed_skips: 0,
+                skip_counts: Default::default(),
             },
         )
         .await
@@ -980,6 +984,17 @@ async fn partial_success_with_terminal_item_failure_skips_completed_targets_with
     })
     .await;
     assert_eq!(run2b.state, "failed");
+    assert_eq!(run2b.discovered, 2);
+    assert_eq!(run2b.skipped, 1);
+    assert_eq!(run2b.skip_counts.len(), 1);
+    assert_eq!(
+        run2b.skip_counts[0].reason,
+        Some(trove_management::api::SkipReason::AlreadyDownloaded.into())
+    );
+    assert_eq!(
+        command_results(&h, &proof2b.key).await.skip_counts,
+        run2b.skip_counts
+    );
     // Because `good-1` failed on v2, `good-1` was evicted from `completed_targets` while `good-2` stayed.
     let ext2b = h
         .management
@@ -1012,6 +1027,7 @@ async fn partial_success_with_terminal_item_failure_skips_completed_targets_with
                 targets: vec![bad_v1.clone(), good2_v1.clone(), good3_v1.clone()],
                 checkpoints: vec![],
                 confirmed_skips: 0,
+                skip_counts: Default::default(),
             },
         )
         .await
@@ -1128,6 +1144,7 @@ async fn terminal_projection_failure_quarantines_broken_target_settles_healthy_s
                 next_cursor: &[],
                 candidate_checkpoint: b"after-quarantine-batch",
                 confirmed_skips: 0,
+                skip_counts: Default::default(),
                 targets: &[
                     SourceTarget {
                         id: "good-1".into(),
@@ -1329,6 +1346,7 @@ async fn terminal_projection_failure_quarantines_broken_target_settles_healthy_s
                 next_cursor: Vec::new(),
                 candidate_checkpoint: b"after-run-2".to_vec(),
                 confirmed_skips: 0,
+                skip_counts: Default::default(),
                 targets: vec![
                     SourceTarget {
                         id: "bad-1".into(),
@@ -1437,6 +1455,7 @@ async fn terminal_projection_failure_quarantines_broken_target_settles_healthy_s
                 next_cursor: Vec::new(),
                 candidate_checkpoint: b"after-run-3".to_vec(),
                 confirmed_skips: 0,
+                skip_counts: Default::default(),
                 targets: vec![SourceTarget {
                     id: "bad-1".into(),
                     name: "bad1-fixed.bin".into(),

@@ -310,7 +310,17 @@ async fn deleted_member_batch(database: Option<String>) {
     })
     .await;
     assert_eq!(run.published, 1);
+    assert_eq!(run.discovered, 4);
     assert_eq!(run.skipped, 3); // Two library decisions and one provider-confirmed skip.
+    assert_eq!(run.skip_counts.len(), 2);
+    assert_eq!(run.skip_counts[0].reason, Some(SkipReason::NoMedia.into()));
+    assert_eq!(run.skip_counts[0].unit, Some(SkipUnit::Record.into()));
+    assert_eq!(
+        run.skip_counts[1].reason,
+        Some(SkipReason::Suppressed.into())
+    );
+    assert_eq!(run.skip_counts[1].unit, Some(SkipUnit::Attachment.into()));
+    assert_eq!(run.skip_counts[1].count, 2);
     assert_eq!(run.committed_checkpoint, HEAD);
     let receipt = until(async || match jobs.query(&job_key).await.unwrap() {
         JobRecord::Compacted(receipt) => Some(receipt),
@@ -319,6 +329,17 @@ async fn deleted_member_batch(database: Option<String>) {
     .await;
     assert_eq!((receipt.published_files, receipt.confirmed_skips), (1, 3));
     assert_eq!(receipt.candidate_checkpoint.as_deref(), Some(HEAD));
+    let results = h
+        .management
+        .job_results(MappingPage {
+            command_id: run.command_id.clone(),
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(results.confirmed_skips, 3);
+    assert_eq!(results.skip_counts, run.skip_counts);
     let fresh_file = &target(FIRST).publication.as_ref().unwrap().object.item_id;
     let (_, fresh_work, fresh_artifact, _, _) = graph(&h, fresh_file).await;
     assert_eq!(
@@ -505,6 +526,9 @@ async fn ordinary_batch(url: String, middle_reply: u8) {
     );
     assert_eq!(run.previous_checkpoint, b"previous");
     assert_eq!(run.committed_checkpoint, PREFIX);
+    assert_eq!(run.skip_counts.len(), 1);
+    assert_eq!(run.skip_counts[0].reason, Some(SkipReason::NoMedia.into()));
+    assert_eq!(run.skip_counts[0].count, 1);
     let targets = jobs.targets(&job, "", 8).await.unwrap();
     let middle = targets.iter().find(|t| t.source.id == MIDDLE).unwrap();
     assert_eq!(
@@ -577,6 +601,14 @@ async fn ordinary_batch(url: String, middle_reply: u8) {
             .find(|r| r.state == "completed")
     })
     .await;
+    let runs = h
+        .management
+        .list_subscription_runs(history())
+        .await
+        .unwrap()
+        .runs;
+    assert_eq!(runs[0].skip_counts, run.skip_counts);
+    assert_eq!(completed.skip_counts[0], run.skip_counts[0]);
     assert_eq!(completed.previous_checkpoint, PREFIX);
     assert_eq!(completed.committed_checkpoint, HEAD);
     let recovered = DurableKey {

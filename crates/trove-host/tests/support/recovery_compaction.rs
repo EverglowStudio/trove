@@ -184,6 +184,7 @@ async fn interrupted_compacting_recovers_original_receipt_then_check_and_run() {
     let receipt = CompletedJobReceipt {
         candidate_checkpoint: original.candidate_checkpoint.clone(),
         confirmed_skips: original.confirmed_skips,
+        skip_counts: original.skip_counts.clone(),
         key: request.key.clone(),
         request_digest: original.request_digest.clone(),
         root: proof.object.reference.clone(),

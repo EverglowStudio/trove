@@ -101,6 +101,7 @@ async fn assign(client: &PullClient, root: &str, targets: &[SourceTarget]) -> As
                 targets: targets.to_vec(),
                 checkpoints: vec![],
                 confirmed_skips: 0,
+                skip_counts: Default::default(),
                 candidate_checkpoint: b"end".to_vec(),
             },
         )

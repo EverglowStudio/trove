@@ -85,7 +85,18 @@ pub(super) fn settle(
         progress.batches = progress.batches.saturating_add(1);
         progress.scanned = progress.scanned.saturating_add(scanned);
         progress.published = progress.published.saturating_add(outcome.published);
-        progress.skipped = progress.skipped.saturating_add(outcome.skipped);
+        let mut counts = crate::skips::from_wire(progress.skipped, &progress.skip_counts)?;
+        counts
+            .merge(&outcome.skip_counts)
+            .map_err(|_| Error::Capacity)?;
+        progress.skipped = progress
+            .skipped
+            .checked_add(outcome.skipped)
+            .ok_or(Error::Capacity)?;
+        counts
+            .validate(progress.skipped)
+            .map_err(|_| Error::Schema)?;
+        progress.skip_counts = crate::skips::wire(&counts);
         progress.gaps = progress
             .gaps
             .saturating_add(outcome.files.quarantined.len() as u64);
@@ -144,6 +155,7 @@ mod tests {
             discovered: 3,
             published: 1,
             skipped: 2,
+            skip_counts: weft_plugin_sdk::SkipCounts::unknown(2),
             files: FileSettlement {
                 checkpoint: Some(checkpoint.to_vec()),
                 all_expected_published_and_projected: true,
@@ -171,6 +183,14 @@ mod tests {
             json!({"cursor":cursor,"since":SINCE})
         );
         let mut last = page(br#"{"cursor":null,"scanned":4}"#);
+        last.skip_counts = Default::default();
+        last.skip_counts
+            .add(
+                weft_plugin_sdk::SkipUnit::Attachment,
+                weft_plugin_sdk::SkipReason::PreviewOnly,
+                2,
+            )
+            .unwrap();
         settle(&mut window, &mut last, NOW + 50).unwrap();
         assert!(window.completed);
         assert_eq!(window.window_id, id);
@@ -182,6 +202,15 @@ mod tests {
         assert_eq!(window.history.scanned, 12);
         assert_eq!(window.history.published, 2);
         assert_eq!(window.history.skipped, 4);
+        assert_eq!(window.history.skip_counts.len(), 2);
+        assert_eq!(
+            window.history.skip_counts[0].reason,
+            Some(crate::api::SkipReason::Unknown.into())
+        );
+        assert_eq!(
+            window.history.skip_counts[1].reason,
+            Some(crate::api::SkipReason::PreviewOnly.into())
+        );
         assert_eq!(window.history.failures, 0);
         assert_eq!(
             unpack::<serde_json::Value>(&window.through).unwrap(),
@@ -197,6 +226,7 @@ mod tests {
         empty.published = 0;
         empty.discovered = 0;
         empty.skipped = 0;
+        empty.skip_counts = Default::default();
         settle(&mut window, &mut empty, NOW).unwrap();
         assert!(window.completed);
         assert_eq!(window.history.batches, 1);

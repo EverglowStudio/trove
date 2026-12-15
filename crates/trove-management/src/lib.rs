@@ -56,6 +56,8 @@ pub mod session;
 #[cfg(unix)]
 pub mod similar_media;
 #[cfg(unix)]
+mod skips;
+#[cfg(unix)]
 mod store;
 #[cfg(unix)]
 pub use error::{Error, Failure, Result};

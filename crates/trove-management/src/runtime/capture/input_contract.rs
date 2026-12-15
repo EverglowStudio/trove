@@ -820,6 +820,7 @@ async fn directory_capture_writeback_settles_without_conflict_and_allows_compact
                 checkpoints: &[],
                 candidate_checkpoint: &[],
                 confirmed_skips: 0,
+                skip_counts: Default::default(),
             },
         )
         .await

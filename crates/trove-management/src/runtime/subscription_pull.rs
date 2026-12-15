@@ -84,6 +84,7 @@ pub enum PullUpdate {
         targets: Vec<SourceTarget>,
         candidate_checkpoint: Vec<u8>,
         confirmed_skips: u64,
+        skip_counts: Vec<weft_plugin_sdk::DiscoverySkip>,
         checkpoints: Vec<weft_plugin_sdk::TargetCheckpoint>,
     },
     Resolved(SourceTarget),
@@ -451,6 +452,7 @@ impl Management {
                 targets,
                 candidate_checkpoint,
                 confirmed_skips,
+                skip_counts,
                 checkpoints,
             } => {
                 jobs.record_page(
@@ -462,6 +464,7 @@ impl Management {
                         next_cursor: &next_cursor,
                         candidate_checkpoint: &candidate_checkpoint,
                         confirmed_skips,
+                        skip_counts: &skip_counts,
                         checkpoints: &checkpoints,
                     },
                 )

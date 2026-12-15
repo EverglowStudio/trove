@@ -61,6 +61,7 @@ async fn run_now_cli_admits_one_ordinary_check_and_replays_after_restart() {
                 next_cursor: &[],
                 candidate_checkpoint: b"current",
                 confirmed_skips: 0,
+                skip_counts: Default::default(),
                 targets: &[],
                 checkpoints: &[],
             },

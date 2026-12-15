@@ -15,6 +15,7 @@ use trove_core::library::catalog::{
     projection::LocalTargetMetadata,
 };
 
+pub(super) const KIND_RUN_SKIPS: &str = "subscription-run-skips";
 pub const KIND_SUBSCRIPTION_RUNTIME_EXT: &str = "subscription-runtime-ext";
 pub const KIND_INVENTORY_ASSOCIATION_META: &str = "inventory-association-meta";
 pub const KIND_INVENTORY_AUTO_CANCEL: &str = "inventory-auto-cancel";
@@ -1005,6 +1006,7 @@ pub(crate) fn is_internal_kind(kind: &str) -> bool {
             | KIND_JOB_RESULT_PAGE
             | super::subscriptions::manual::RECEIPT
             | super::subscriptions::manual::PENDING
+            | KIND_RUN_SKIPS
             | KIND_SUBSCRIPTION_RUNTIME_EXT
             | KIND_INVENTORY_ASSOCIATION_META
             | KIND_INVENTORY_AUTO_CANCEL
@@ -1126,6 +1128,30 @@ async fn delete_ext_in(
     let id = row_id(kind, workspace, provider, remote_key);
     rows::Entity::delete_by_id(id).exec(tx).await?;
     Ok(())
+}
+
+pub(super) async fn save_run_skips(
+    tx: &DatabaseTransaction,
+    workspace: &str,
+    provider: &str,
+    command_id: &str,
+    total: u64,
+    counts: &weft_plugin_sdk::SkipCounts,
+) -> Result<()> {
+    counts.validate(total).map_err(|_| Error::Schema)?;
+    if total == 0 {
+        return Ok(());
+    }
+    upsert_ext_in(tx, KIND_RUN_SKIPS, workspace, provider, command_id, counts).await
+}
+
+pub(super) fn run_skips(total: u64, payload: Option<&[u8]>) -> Result<Vec<DiscoverySkip>> {
+    let counts = match payload {
+        Some(bytes) => decode_ext(bytes)?,
+        None => weft_plugin_sdk::SkipCounts::unknown(total),
+    };
+    counts.validate(total).map_err(|_| Error::Schema)?;
+    Ok(crate::skips::wire(&counts))
 }
 
 pub(super) fn settled_quarantine_count(payload: &[u8]) -> Result<u64> {
@@ -2367,6 +2393,23 @@ pub(super) async fn validate_offline_row(
         }
         super::subscriptions::manual::RECEIPT | super::subscriptions::manual::PENDING => {
             super::subscriptions::manual::validate_row(row)
+        }
+        KIND_RUN_SKIPS => {
+            let run = entities::subscription_run::Entity::find_by_id(&row.remote_key)
+                .one(connection)
+                .await?
+                .ok_or(Error::Schema)?;
+            let state = states::Entity::find_by_id(&run.subscription_item_id)
+                .one(connection)
+                .await?
+                .ok_or(Error::Schema)?;
+            if state.workspace_id != row.workspace
+                || state.provider_id != row.provider
+                || run.skipped <= 0
+            {
+                return Err(Error::Schema);
+            }
+            run_skips(run.skipped as u64, Some(&row.payload)).map(|_| ())
         }
         KIND_SUBSCRIPTION_RUNTIME_EXT => {
             let ext: SubscriptionRuntimeExt = decode_ext(&row.payload)?;

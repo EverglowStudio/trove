@@ -509,20 +509,25 @@ impl Management {
         if snapshot.request_digest() != binding.request.digest()? {
             return Err(Error::Conflict);
         }
+        let job_summary = super::super::job_wire(&binding, &snapshot, None)?;
         if snapshot.state() == JobState::Completed
             && let Some(head) = header(&self.store.connection, &request.command_id).await?
         {
-            let page = self
+            let mut page = self
                 .store
                 .retained_results(&request.command_id, &request.after, limit as usize, head)
                 .await?;
+            page.confirmed_skips = job_summary.confirmed_skips;
+            page.skip_counts = job_summary.skip_counts;
             return self.store.with_quarantine_status(&binding, page).await;
         }
         let JobRecord::Full(job) = snapshot else {
             return Ok(JobResults {
                 coverage: "unavailable".into(),
                 gap: true,
-                total: super::super::job_wire(&binding, &snapshot, None)?.targets,
+                total: job_summary.targets,
+                confirmed_skips: job_summary.confirmed_skips,
+                skip_counts: job_summary.skip_counts,
                 ..Default::default()
             });
         };
@@ -549,6 +554,8 @@ impl Management {
             next,
             coverage: "live".into(),
             total: job.targets,
+            confirmed_skips: job_summary.confirmed_skips,
+            skip_counts: job_summary.skip_counts,
             attempt: Some(job.attempt),
             gap: changed,
             ..Default::default()

@@ -1143,11 +1143,16 @@ impl Management {
                 "subscription_deleted".into(),
             )
         } else if let Some(request) = storage::preview_request(&run)? {
-            match self.preview_subscription(&request, start).await {
-                Ok((discovered, skipped)) => RunOutcome {
+            let mut counts = execution::PreviewCounts::default();
+            match self
+                .preview_subscription(&request, start, &mut counts)
+                .await
+            {
+                Ok(()) => RunOutcome {
                     state: "previewed",
-                    discovered,
-                    skipped,
+                    discovered: counts.discovered,
+                    skipped: counts.skipped,
+                    skip_counts: counts.skip_counts,
                     published: 0,
                     files: Default::default(),
                     diagnostic_label: None,
@@ -1172,6 +1177,9 @@ impl Management {
                     let retry_after_ms = store::retry::server_wait_ms(&e, self.store.now_ms());
                     let (_, label) = Failure::record_for(e, "subscription_preview", Some(&job));
                     RunOutcome {
+                        discovered: counts.discovered,
+                        skipped: counts.skipped,
+                        skip_counts: counts.skip_counts,
                         retry_after_ms,
                         ..failure_outcome(code, label)
                     }
@@ -1384,7 +1392,6 @@ impl Management {
                 return Err(Error::Schema);
             };
             let skipped = job.confirmed_skips;
-            let discovered = job.targets.saturating_sub(1).saturating_add(skipped);
             let published = job.published_files;
             let failure = match job.state {
                 JobState::Failed => Some(failed_run_code(&job, &run, failure)),
@@ -1473,10 +1480,20 @@ impl Management {
                 run.window_id.is_none(),
             )
             .await?;
+            // A local exclusion already has a target row. Provider omissions do not.
+            let provider_skips = skipped
+                .checked_sub(files.excluded_targets)
+                .ok_or(Error::Schema)?;
+            let discovered = job
+                .targets
+                .saturating_sub(1)
+                .checked_add(provider_skips)
+                .ok_or(Error::Capacity)?;
             RunOutcome {
                 state,
                 discovered,
                 skipped,
+                skip_counts: job.skip_counts.clone(),
                 published,
                 files,
                 diagnostic_label: job
@@ -1626,6 +1643,7 @@ fn failure_outcome(code: connectrpc::ErrorCode, label: String) -> RunOutcome {
         },
         discovered: 0,
         skipped: 0,
+        skip_counts: Default::default(),
         published: 0,
         files: Default::default(),
         error: Some(code),
@@ -1794,6 +1812,7 @@ mod tests {
             root_target: None,
             candidate_checkpoint: None,
             confirmed_skips: 0,
+            skip_counts: Default::default(),
             targets: 0,
             placements: 0,
             published_files: 0,

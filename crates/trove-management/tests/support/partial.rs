@@ -90,6 +90,12 @@ pub(super) fn discover(
         });
         final_page.candidate_checkpoint = HEAD.to_vec();
         final_page.confirmed_skips = 1;
+        final_page.skip_counts.push(DiscoverySkip {
+            unit: SkipUnit::Record.into(),
+            reason: SkipReason::NoMedia.into(),
+            count: 1,
+            ..Default::default()
+        });
     }
     frames.push(final_page);
     Ok(Box::pin(futures::stream::iter(frames.into_iter().map(Ok))))

@@ -33,6 +33,7 @@ use sea_orm::{
     QuerySelect, Set, sea_query::Expr,
 };
 use trove_core::library::{ItemFile, ItemSpaceKey, views::DirectoryKey};
+use weft_ingest::jobs::SkipReason;
 use weft_storage::items::{ItemError, publication::validate_publication_file};
 
 use schema::{command, entry};
@@ -462,7 +463,7 @@ fn subscription_member_excluded<'a>(
     tx: &'a DatabaseTransaction,
     request: &'a weft_ingest::jobs::SubmitJob,
     key: &'a str,
-) -> futures::future::BoxFuture<'a, weft_ingest::jobs::JobResult<bool>> {
+) -> futures::future::BoxFuture<'a, weft_ingest::jobs::JobResult<Option<SkipReason>>> {
     Box::pin(async move {
         match ownership::parse_target_identity(key) {
             ownership::ParsedTargetIdentity::LocalSlot {
@@ -498,7 +499,7 @@ fn subscription_member_excluded<'a>(
                     .await
                     .map_err(map_exclusion_error)?
                     {
-                        return Ok(true);
+                        return Ok(Some(SkipReason::Suppressed));
                     }
                     let owner = ownership::LogicalFileOwner {
                         source_provider: request.plugin_id.clone(),
@@ -520,12 +521,13 @@ fn subscription_member_excluded<'a>(
                         .map_err(map_exclusion_error)?;
                 }
                 if request.incremental.is_some()
-                    && subscription_completed_target_in_transaction(tx, request, &target_key)
-                        .await?
+                    && let Some(reason) =
+                        subscription_completed_target_in_transaction(tx, request, &target_key)
+                            .await?
                 {
-                    return Ok(true);
+                    return Ok(Some(reason));
                 }
-                Ok(false)
+                Ok(None)
             }
             ownership::ParsedTargetIdentity::Unparsed { target_key } => {
                 let reference = weft_ingest::jobs::PublicationRef {
@@ -537,12 +539,13 @@ fn subscription_member_excluded<'a>(
                     .await
                     .map_err(map_exclusion_error)?;
                 if request.incremental.is_some()
-                    && subscription_completed_target_in_transaction(tx, request, &target_key)
-                        .await?
+                    && let Some(reason) =
+                        subscription_completed_target_in_transaction(tx, request, &target_key)
+                            .await?
                 {
-                    return Ok(true);
+                    return Ok(Some(reason));
                 }
-                Ok(false)
+                Ok(None)
             }
             ownership::ParsedTargetIdentity::Owned {
                 work_key,
@@ -559,7 +562,7 @@ fn subscription_member_excluded<'a>(
                 .await
                 .map_err(map_exclusion_error)?
                 {
-                    return Ok(true);
+                    return Ok(Some(SkipReason::Suppressed));
                 }
                 let reference = weft_ingest::jobs::PublicationRef {
                     namespace: request.key.namespace.clone(),
@@ -581,12 +584,13 @@ fn subscription_member_excluded<'a>(
                 .await
                 .map_err(map_exclusion_error)?;
                 if request.incremental.is_some()
-                    && subscription_completed_target_in_transaction(tx, request, &target_key)
-                        .await?
+                    && let Some(reason) =
+                        subscription_completed_target_in_transaction(tx, request, &target_key)
+                            .await?
                 {
-                    return Ok(true);
+                    return Ok(Some(reason));
                 }
-                Ok(false)
+                Ok(None)
             }
             ownership::ParsedTargetIdentity::LegacyMember {
                 member_key,
@@ -598,6 +602,7 @@ fn subscription_member_excluded<'a>(
                 &variant_key,
             )
             .await
+            .map(|excluded| excluded.then_some(SkipReason::Suppressed))
             .map_err(map_exclusion_error),
         }
     })
@@ -608,7 +613,7 @@ fn subscription_member_reserve_in_transaction<'a>(
     request: &'a weft_ingest::jobs::SubmitJob,
     source: &'a weft_ingest::jobs::SourceTarget,
     key: &'a str,
-) -> futures::future::BoxFuture<'a, weft_ingest::jobs::JobResult<bool>> {
+) -> futures::future::BoxFuture<'a, weft_ingest::jobs::JobResult<Option<SkipReason>>> {
     Box::pin(async move {
         match ownership::parse_target_identity(key) {
             ownership::ParsedTargetIdentity::LocalSlot {
@@ -616,10 +621,11 @@ fn subscription_member_reserve_in_transaction<'a>(
                 target_key,
             } => {
                 if request.incremental.is_some()
-                    && subscription_completed_target_in_transaction(tx, request, &target_key)
-                        .await?
+                    && let Some(reason) =
+                        subscription_completed_target_in_transaction(tx, request, &target_key)
+                            .await?
                 {
-                    return Ok(true);
+                    return Ok(Some(reason));
                 }
                 let local_target = if let Some(persisted) =
                     crate::store::records::read_local_member_metadata_in(
@@ -674,7 +680,7 @@ fn subscription_member_reserve_in_transaction<'a>(
                     .await
                     .map_err(map_exclusion_error)?
                 {
-                    return Ok(true);
+                    return Ok(Some(SkipReason::Suppressed));
                 }
                 let reference = weft_ingest::jobs::PublicationRef {
                     namespace: request.key.namespace.clone(),
@@ -703,7 +709,7 @@ fn subscription_member_reserve_in_transaction<'a>(
                 )
                 .await
                 .map_err(map_exclusion_error)?;
-                Ok(false)
+                Ok(None)
             }
             ownership::ParsedTargetIdentity::Owned {
                 work_key,
@@ -721,13 +727,14 @@ fn subscription_member_reserve_in_transaction<'a>(
                     .await
                     .map_err(map_exclusion_error)?
                 {
-                    return Ok(true);
+                    return Ok(Some(SkipReason::Suppressed));
                 }
                 if request.incremental.is_some()
-                    && subscription_completed_target_in_transaction(tx, request, &target_key)
-                        .await?
+                    && let Some(reason) =
+                        subscription_completed_target_in_transaction(tx, request, &target_key)
+                            .await?
                 {
-                    return Ok(true);
+                    return Ok(Some(reason));
                 }
                 if trove_core::library::catalog::identity::is_local_provider(&request.plugin_id) {
                     let explicit =
@@ -775,7 +782,7 @@ fn subscription_member_reserve_in_transaction<'a>(
                 )
                 .await
                 .map_err(map_exclusion_error)?;
-                Ok(false)
+                Ok(None)
             }
             ownership::ParsedTargetIdentity::Unparsed { target_key } => {
                 let reference = weft_ingest::jobs::PublicationRef {
@@ -787,12 +794,13 @@ fn subscription_member_reserve_in_transaction<'a>(
                     .await
                     .map_err(map_exclusion_error)?;
                 if request.incremental.is_some()
-                    && subscription_completed_target_in_transaction(tx, request, &target_key)
-                        .await?
+                    && let Some(reason) =
+                        subscription_completed_target_in_transaction(tx, request, &target_key)
+                            .await?
                 {
-                    return Ok(true);
+                    return Ok(Some(reason));
                 }
-                Ok(false)
+                Ok(None)
             }
             ownership::ParsedTargetIdentity::LegacyMember {
                 member_key,
@@ -804,6 +812,7 @@ fn subscription_member_reserve_in_transaction<'a>(
                 &variant_key,
             )
             .await
+            .map(|excluded| excluded.then_some(SkipReason::Suppressed))
             .map_err(map_exclusion_error),
         }
     })
@@ -813,17 +822,17 @@ async fn subscription_completed_target_in_transaction(
     tx: &DatabaseTransaction,
     request: &weft_ingest::jobs::SubmitJob,
     target_key: &str,
-) -> weft_ingest::jobs::JobResult<bool> {
+) -> weft_ingest::jobs::JobResult<Option<SkipReason>> {
     use crate::store::{entities::subscription_run as runs, records};
     let Some(run) = runs::Entity::find_by_id(&request.key.command_id)
         .one(tx)
         .await
         .map_err(|error| map_exclusion_error(error.into()))?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     if run.window_id.is_some() {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(ext) = records::read_subscription_ext_in(
         tx,
@@ -834,15 +843,15 @@ async fn subscription_completed_target_in_transaction(
     .await
     .map_err(map_exclusion_error)?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     if ext.completed_targets.is_empty() && ext.quarantined_targets.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let target =
         match weft_ingest::jobs::JobStore::target_connection(tx, &request.key, target_key).await {
             Ok(target) => target,
-            Err(weft_ingest::jobs::JobError::NotFound) => return Ok(false),
+            Err(weft_ingest::jobs::JobError::NotFound) => return Ok(None),
             Err(error) => return Err(error),
         };
     let completed = ext
@@ -854,7 +863,7 @@ async fn subscription_completed_target_in_transaction(
         .get(&target.source.id)
         .is_some_and(|recorded| recorded.version == target.source.version);
     if quarantined || !completed {
-        return Ok(quarantined);
+        return Ok(quarantined.then_some(SkipReason::Quarantined));
     }
     // The completion map is bounded and can outlive local file availability.
     // Recheck the exact ledger version under the same publication transaction.
@@ -870,7 +879,7 @@ async fn subscription_completed_target_in_transaction(
         .and_where(Expr::col(Alias::new("source_version")).eq(target.source.version.as_str()))
         .and_where(Expr::col(Alias::new("kind")).eq("file"));
     let Some(row) = tx.query_one(&q).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     let bytes: Vec<u8> = row.try_get("", "file")?;
     let file: ItemFile =
@@ -878,9 +887,13 @@ async fn subscription_completed_target_in_transaction(
     if row.try_get::<String>("", "file_hash")? != file.hash
         || target.source.size.is_some_and(|size| size != file.size)
     {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(weft_storage::file_lifecycle::has_ready_file_in(tx, &file.hash, file.size).await?)
+    Ok(
+        weft_storage::file_lifecycle::has_ready_file_in(tx, &file.hash, file.size)
+            .await?
+            .then_some(SkipReason::AlreadyDownloaded),
+    )
 }
 
 impl ManagementStore {

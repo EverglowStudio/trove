@@ -349,6 +349,7 @@ fn completed_source_is_not_a_blanket_exemption_for_other_jobs_or_unresolved_work
     let job = JobSnapshot {
         candidate_checkpoint: None,
         confirmed_skips: 0,
+        skip_counts: Default::default(),
         request: file.publication.clone(),
         request_digest: file.publication.digest().unwrap(),
         state: JobState::Completed,
@@ -367,6 +368,7 @@ fn completed_source_is_not_a_blanket_exemption_for_other_jobs_or_unresolved_work
     let completed = CompletedJobReceipt {
         candidate_checkpoint: None,
         confirmed_skips: 0,
+        skip_counts: Default::default(),
         key: file.publication.key.clone(),
         request_digest: job.request_digest.clone(),
         root: object.reference.clone(),

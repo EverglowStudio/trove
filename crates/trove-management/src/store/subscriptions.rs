@@ -352,6 +352,14 @@ fn latest_run_join() -> Expr {
     ]))
 }
 
+fn skip_join() -> sea_orm::sea_query::Cond {
+    sea_orm::sea_query::Cond::all()
+        .add(Expr::col(("k", "kind")).eq(records::KIND_RUN_SKIPS))
+        .add(Expr::col(("k", "workspace")).equals(("s", "workspace_id")))
+        .add(Expr::col(("k", "provider")).equals(("s", "provider_id")))
+        .add(Expr::col(("k", "remote_key")).equals(("r", "command_id")))
+}
+
 impl ManagementStore {
     pub(crate) fn library(&self, workspace: &str) -> Result<trove_core::library::Library> {
         text(workspace, 256)?;
@@ -902,6 +910,8 @@ impl ManagementStore {
             .column(("s", "subscription_item_id"))
             .column(("s", "provider_id"))
             .column(("e", "payload"))
+            .expr_as(Expr::col(("k", "payload")), "skip_payload")
+            .expr_as(Expr::col(("r", "dry_request")).is_not_null(), "preview")
             .columns(
                 [
                     "command_id",
@@ -909,6 +919,8 @@ impl ManagementStore {
                     "state",
                     "error",
                     "diagnostic_label",
+                    "discovered",
+                    "skipped",
                     "published",
                     "failed",
                 ]
@@ -916,6 +928,7 @@ impl ManagementStore {
             )
             .from_as(states::Entity, "s")
             .join_as(JoinType::InnerJoin, runs::Entity, "r", latest_run_join())
+            .join_as(JoinType::LeftJoin, rows::Entity, "k", skip_join())
             .join_as(
                 JoinType::LeftJoin,
                 rows::Entity,
@@ -937,7 +950,23 @@ impl ManagementStore {
             if let Some(payload) = row.try_get::<Option<Vec<u8>>>("", "payload")? {
                 entry.settled_quarantine_count = Some(records::settled_quarantine_count(&payload)?);
             }
+            let skipped =
+                u64::try_from(row.try_get::<i64>("", "skipped")?).map_err(|_| Error::Schema)?;
+            let preview_candidates = if row.try_get::<bool>("", "preview")? {
+                let discovered = u64::try_from(row.try_get::<i64>("", "discovered")?)
+                    .map_err(|_| Error::Schema)?;
+                Some(discovered.checked_sub(skipped).ok_or(Error::Schema)?)
+            } else {
+                None
+            };
             let last = SubscriptionLastRun {
+                skipped,
+                preview_candidates,
+                skip_counts: records::run_skips(
+                    skipped,
+                    row.try_get::<Option<Vec<u8>>>("", "skip_payload")?
+                        .as_deref(),
+                )?,
                 command_id: row.try_get("", "command_id")?,
                 started_at_ms: row.try_get("", "started_at_ms")?,
                 state: row.try_get("", "state")?,
@@ -1130,32 +1159,61 @@ impl ManagementStore {
         let limit = page_limit(limit)?;
         validate::page(after, limit)?;
         state_in(&self.connection, key).await?;
-        let query = runs::Entity::find().filter(runs::Column::SubscriptionItemId.eq(&key.item_id));
-        let query = if newest_first {
-            let query = if after.is_empty() {
-                query
-            } else {
-                query.filter(runs::Column::CommandId.lt(after))
-            };
-            query.order_by_desc(runs::Column::CommandId)
-        } else {
-            query
-                .filter(runs::Column::CommandId.gt(after))
-                .order_by_asc(runs::Column::CommandId)
+        use sea_orm::{
+            FromQueryResult,
+            sea_query::{Asterisk, JoinType, Order, Query},
         };
-        let mut rows = query
-            .limit(u64::from(limit) + 1)
-            .all(&self.connection)
-            .await?;
+        let mut query = Query::select();
+        query
+            .column(("r", Asterisk))
+            .expr_as(Expr::col(("k", "payload")), "skip_payload")
+            .from_as(runs::Entity, "r")
+            .join_as(
+                JoinType::InnerJoin,
+                states::Entity,
+                "s",
+                Expr::col(("r", "subscription_item_id")).equals(("s", "subscription_item_id")),
+            )
+            .join_as(JoinType::LeftJoin, rows::Entity, "k", skip_join())
+            .and_where(Expr::col(("s", "workspace_id")).eq(&key.workspace_id))
+            .and_where(Expr::col(("r", "subscription_item_id")).eq(&key.item_id));
+        if !after.is_empty() {
+            let id = Expr::col(("r", "command_id"));
+            query.and_where(if newest_first {
+                id.lt(after)
+            } else {
+                id.gt(after)
+            });
+        }
+        query
+            .order_by(
+                ("r", "command_id"),
+                if newest_first {
+                    Order::Desc
+                } else {
+                    Order::Asc
+                },
+            )
+            .limit(u64::from(limit) + 1);
+        let mut rows = self.connection.query_all(&query).await?;
         let more = rows.len() > limit as usize;
         rows.truncate(limit as usize);
         let next = if more {
-            rows.last().unwrap().command_id.clone()
+            rows.last().unwrap().try_get("", "command_id")?
         } else {
             String::new()
         };
         Ok(SubscriptionHistory {
-            runs: rows.into_iter().map(run_wire).collect::<Result<_>>()?,
+            runs: rows
+                .into_iter()
+                .map(|row| {
+                    let payload: Option<Vec<u8>> = row.try_get("", "skip_payload")?;
+                    run_wire(
+                        runs::Model::from_query_result(&row, "")?,
+                        payload.as_deref(),
+                    )
+                })
+                .collect::<Result<_>>()?,
             next,
             ..Default::default()
         })
@@ -1227,16 +1285,24 @@ fn task_code(code: i32) -> Result<TaskErrorCode> {
         .ok_or(Error::Schema)
 }
 
-fn run_wire(row: runs::Model) -> Result<SubscriptionRun> {
+fn run_wire(row: runs::Model, payload: Option<&[u8]>) -> Result<SubscriptionRun> {
+    let skipped = u64::try_from(row.skipped).map_err(|_| Error::Schema)?;
+    let discovered = u64::try_from(row.discovered).map_err(|_| Error::Schema)?;
     Ok(SubscriptionRun {
+        skipped,
+        discovered,
+        skip_counts: records::run_skips(skipped, payload)?,
+        preview_candidates: row
+            .dry_request
+            .is_some()
+            .then(|| discovered.checked_sub(skipped).ok_or(Error::Schema))
+            .transpose()?,
         command_id: row.command_id,
         started_at_ms: row.started_at_ms,
         finished_at_ms: row.finished_at_ms,
         window_id: row.window_id,
         state: row.state,
-        discovered: row.discovered.try_into().map_err(|_| Error::Schema)?,
         published: row.published.try_into().map_err(|_| Error::Schema)?,
-        skipped: row.skipped.try_into().map_err(|_| Error::Schema)?,
         failed: row.failed.try_into().map_err(|_| Error::Schema)?,
         diagnostic_label: row.diagnostic_label,
         error: row.error.map(|v| v.into()),
@@ -2719,6 +2785,15 @@ impl ManagementStore {
                 }
             }
             records::upsert_subscription_ext_in(&tx, &ext).await?;
+            records::save_run_skips(
+                &tx,
+                &workspace_id,
+                &provider_id,
+                &current.command_id,
+                outcome.skipped,
+                &outcome.skip_counts,
+            )
+            .await?;
             let previous_label = current.diagnostic_label.clone();
             let mut history = current.into_active_model();
             history.state = Set(outcome.state.into());
@@ -2767,6 +2842,7 @@ pub(crate) struct RunOutcome {
     pub state: &'static str,
     pub discovered: u64,
     pub skipped: u64,
+    pub skip_counts: weft_plugin_sdk::SkipCounts,
     pub published: u64,
     pub files: FileSettlement,
     pub error: Option<connectrpc::ErrorCode>,
@@ -2777,6 +2853,7 @@ pub(crate) struct RunOutcome {
 
 #[derive(Default)]
 pub(crate) struct FileSettlement {
+    pub excluded_targets: u64,
     pub checkpoint: Option<Vec<u8>>,
     pub failed: BTreeSet<String>,
     pub fulfilled: BTreeSet<String>,

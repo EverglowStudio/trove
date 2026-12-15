@@ -297,6 +297,7 @@ fn format_active_job(job: &Job, progress: Option<&JobProgress>) -> serde_json::V
         "files_without_size": job.files_without_size,
         "directories_pending": job.directories_pending,
         "confirmed_skips": job.confirmed_skips,
+        "skip_counts": job.skip_counts,
         "published_bytes": job.published_bytes,
         "bytes_done_total": job.bytes_done_total,
         "bytes_retried": job.bytes_retried,

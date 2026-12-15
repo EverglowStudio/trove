@@ -514,6 +514,7 @@ mod receipt_contracts {
             job: JobSnapshot {
                 candidate_checkpoint: None,
                 confirmed_skips: 0,
+                skip_counts: Default::default(),
                 paused_by_user: false,
                 request_digest: submitted.digest().unwrap(),
                 request: submitted,

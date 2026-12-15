@@ -1309,6 +1309,7 @@ mod tests {
             root_target: Some("r".repeat(64)),
             candidate_checkpoint: None,
             confirmed_skips: 0,
+            skip_counts: Default::default(),
             targets: 5,
             published_files: 3,
             published_bytes: 100,
