@@ -15,6 +15,7 @@ use weft_core::items::DIRECTORY_RELATION;
 use weft_file_host::mount::MountHost;
 
 mod scale;
+mod stale;
 
 const PROVIDER: &str = "fixture";
 const TAG: &str = "archive-tag";
@@ -1622,12 +1623,66 @@ async fn date_refresh_keeps_title_filters_structural_when_page_order_changes() {
     f.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn date_refresh_publishes_one_multi_page_commit_like_a_full_rebuild() {
+fn flat_members(file: &str, days: impl IntoIterator<Item = i64>) -> Vec<ItemMutation> {
     use trove_core::library::catalog::{
         ARTIFACT_TYPE, CATALOG_TYPE, WORK_TYPE,
         facts::{IS_PREFERRED, MEDIA_KIND, MEDIA_ROLE},
     };
+    let mut changes = vec![ItemMutation::Create {
+        temp_id: "work".into(),
+        kind: ItemContentKind::Metadata,
+        types: vec![CATALOG_TYPE.into(), WORK_TYPE.into()],
+        title: "Publication".into(),
+        properties: [(SOURCE_PROVIDER.into(), PROVIDER.into())].into(),
+        file: None,
+    }];
+    for (i, day) in days.into_iter().enumerate() {
+        let member = format!("member-{i}");
+        changes.push(ItemMutation::Create {
+            temp_id: member.clone(),
+            kind: ItemContentKind::Metadata,
+            types: vec![CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+            title: format!("{member}.mp4"),
+            properties: [
+                (SOURCE_PROVIDER.into(), PROVIDER.into()),
+                (MEDIA_KIND.into(), "video".into()),
+                (MEDIA_ROLE.into(), "primary".into()),
+                (TimeField::FirstImport.property().into(), day.into()),
+                (TimeField::LatestImport.property().into(), day.into()),
+            ]
+            .into(),
+            file: None,
+        });
+        changes.push(ItemMutation::Link {
+            temp_id: format!("work-{i}"),
+            parent: ItemRef::Temp("work".into()),
+            child: ItemRef::Temp(member.clone()),
+            relation: WORK_ARTIFACT_RELATION.into(),
+            types: vec![],
+            name: String::new(),
+            properties: Default::default(),
+            order: ItemOrderTarget::End,
+        });
+        changes.push(ItemMutation::Link {
+            temp_id: format!("file-{i}"),
+            parent: ItemRef::Temp(member),
+            child: ItemRef::Id(file.into()),
+            relation: ARTIFACT_FILE_RELATION.into(),
+            types: vec![],
+            name: format!("member-{i}.mp4"),
+            properties: [
+                (IS_PREFERRED.into(), true.into()),
+                (MEDIA_ROLE.into(), "primary".into()),
+            ]
+            .into(),
+            order: ItemOrderTarget::End,
+        });
+    }
+    changes
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn date_refresh_publishes_one_multi_page_commit_like_a_full_rebuild() {
     use weft_storage::items::MAX_CHANGE_SUMMARY_IDS;
 
     // Repeated IDs in the saved Work predicate consume two raw selection
@@ -1657,61 +1712,8 @@ async fn date_refresh_publishes_one_multi_page_commit_like_a_full_rebuild() {
 
     // More than a page of new members share one Work and one existing File.
     // The last member lands on a different day from every other member.
-    let mut changes = vec![ItemMutation::Create {
-        temp_id: "work".into(),
-        kind: ItemContentKind::Metadata,
-        types: vec![CATALOG_TYPE.into(), WORK_TYPE.into()],
-        title: "Publication".into(),
-        properties: [(SOURCE_PROVIDER.into(), PROVIDER.into())].into(),
-        file: None,
-    }];
-    for i in 0..=MAX_CHANGE_SUMMARY_IDS {
-        let member = format!("member-{i}");
-        let day = if i == MAX_CHANGE_SUMMARY_IDS {
-            JULY_02 + DAY_MS
-        } else {
-            JULY_02
-        };
-        changes.push(ItemMutation::Create {
-            temp_id: member.clone(),
-            kind: ItemContentKind::Metadata,
-            types: vec![CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
-            title: format!("{member}.mp4"),
-            properties: [
-                (SOURCE_PROVIDER.into(), PROVIDER.into()),
-                (MEDIA_KIND.into(), "video".into()),
-                (MEDIA_ROLE.into(), "primary".into()),
-                (TimeField::FirstImport.property().into(), day.into()),
-                (TimeField::LatestImport.property().into(), day.into()),
-            ]
-            .into(),
-            file: None,
-        });
-        changes.push(ItemMutation::Link {
-            temp_id: format!("work-{i}"),
-            parent: ItemRef::Temp("work".into()),
-            child: ItemRef::Temp(member.clone()),
-            relation: WORK_ARTIFACT_RELATION.into(),
-            types: vec![],
-            name: String::new(),
-            properties: Default::default(),
-            order: ItemOrderTarget::End,
-        });
-        changes.push(ItemMutation::Link {
-            temp_id: format!("file-{i}"),
-            parent: ItemRef::Temp(member),
-            child: ItemRef::Id(fixture.old_file.clone()),
-            relation: ARTIFACT_FILE_RELATION.into(),
-            types: vec![],
-            name: format!("member-{i}.mp4"),
-            properties: [
-                (IS_PREFERRED.into(), true.into()),
-                (MEDIA_ROLE.into(), "primary".into()),
-            ]
-            .into(),
-            order: ItemOrderTarget::End,
-        });
-    }
+    let days = std::iter::repeat_n(JULY_02, MAX_CHANGE_SUMMARY_IDS).chain([JULY_02 + DAY_MS]);
+    let changes = flat_members(&fixture.old_file, days);
     fixture.library.apply(id(), None, changes).await.unwrap();
     let snapshot = fixture.pin().await;
     assert_eq!(

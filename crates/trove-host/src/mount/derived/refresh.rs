@@ -48,6 +48,16 @@ enum Paths {
     Full(&'static str),
 }
 
+// Only the installed generation can provide native ownership or report
+// refresh progress. A retry proves a separate interval of Item versions.
+enum PartitionScan<'a, 'b> {
+    Installed(&'a mut ChangeWindow<'b>),
+    Retry {
+        from: &'a ItemReadVersion,
+        target: &'a DerivedInputVersion,
+    },
+}
+
 impl Namespace {
     pub(super) async fn refresh_plan(
         &self,
@@ -108,7 +118,14 @@ impl Namespace {
         let from = current.input.version.clone();
         let footprint = Arc::new(ViewFootprint::of(&plan, &root).map_err(catalog_error)?);
         let paths = if from != expected && plan.is_partitioned(&root) {
-            Box::pin(self.partitioned_changes(&plan, &root, footprint, window, snapshot)).await?
+            Box::pin(self.partitioned_changes(
+                &plan,
+                &root,
+                footprint,
+                PartitionScan::Installed(window),
+                snapshot,
+            ))
+            .await?
         } else if from != expected
             && let Some(tree) = location_tree_spec(&plan, &root, &footprint)
         {
@@ -201,9 +218,14 @@ impl Namespace {
         }
         let footprint = Arc::new(ViewFootprint::of(new_plan, root).map_err(catalog_error)?);
         let mut window = ChangeWindow::new(previous, target);
-        let Paths::Local((dirs, subtrees, _)) =
-            Box::pin(self.partitioned_changes(new_plan, root, footprint, &mut window, None))
-                .await?
+        let Paths::Local((dirs, subtrees, _)) = Box::pin(self.partitioned_changes(
+            new_plan,
+            root,
+            footprint,
+            PartitionScan::Installed(&mut window),
+            None,
+        ))
+        .await?
         else {
             return Ok(None);
         };
@@ -245,20 +267,56 @@ impl Namespace {
         })
     }
 
+    pub(super) async fn retry_day_unchanged(
+        &self,
+        plan: &ViewPlan,
+        day: &DirectoryKey,
+        from: &ItemReadVersion,
+        target: &DerivedInputVersion,
+        snapshot: &ItemReadSnapshot,
+    ) -> CatalogResult<bool> {
+        let footprint = Arc::new(ViewFootprint::of(plan, &plan.root).map_err(catalog_error)?);
+        let Paths::Local((dirs, subtrees, _)) = Box::pin(self.partitioned_changes(
+            plan,
+            &plan.root,
+            footprint,
+            PartitionScan::Retry { from, target },
+            Some(snapshot),
+        ))
+        .await?
+        else {
+            return Ok(false);
+        };
+        // The implicit calendar re-list is not a subtree invalidation.
+        // Explicit changes above, at or below this day invalidate the whole day.
+        Ok(!dirs
+            .iter()
+            .chain(&subtrees)
+            .any(|key| key.groups.starts_with(&day.groups) || day.groups.starts_with(&key.groups)))
+    }
+
     async fn partitioned_changes(
         &self,
         plan: &ViewPlan,
         root: &DirectoryKey,
         footprint: Arc<ViewFootprint>,
-        window: &mut ChangeWindow<'_>,
+        scan: PartitionScan<'_, '_>,
         snapshot: Option<&ItemReadSnapshot>,
     ) -> CatalogResult<Paths> {
-        let target = window.target;
-        let previous = window.current;
-        let mut from = previous.input.version.clone();
         let native = plan.has_partitioned_native(root);
-        let previous = native.then(|| Arc::new(previous.clone()));
         let is_import_days = plan.has_partitioned_import_days(root);
+        let (target, mut from, previous, mut progress) = match scan {
+            PartitionScan::Installed(window) => (
+                window.target,
+                window.current.input.version.clone(),
+                native.then(|| Arc::new(window.current.clone())),
+                Some(window),
+            ),
+            PartitionScan::Retry { from, target } if is_import_days => {
+                (target, from.clone(), None, None)
+            }
+            PartitionScan::Retry { .. } => return Ok(Paths::Full("not_import_days")),
+        };
         let rebound = plan
             .with_input_version(&target.space, &target.version)
             .map_err(catalog_error)?;
@@ -295,14 +353,18 @@ impl Namespace {
                 })
                 .await?
             else {
-                let reason = window.unavailable();
+                let reason = progress
+                    .as_ref()
+                    .map_or("summary_unavailable", |w| w.unavailable());
                 if native {
                     native::record_full(reason, pages);
                 }
                 return Ok(Paths::Full(reason));
             };
             pages += 1;
-            window.advance(&through);
+            if let Some(window) = &mut progress {
+                window.advance(&through);
+            }
             from = through;
             match scope {
                 Scope::Unchanged => continue,
@@ -402,8 +464,10 @@ impl Namespace {
             )));
         }
 
-        let mut days_remain = true;
-        if check_calendar {
+        // Only the installed refresh merges the calendar. Retry proofs need
+        // every affected day and subtree, without looking up the calendar again.
+        let mut days_remain = progress.is_some();
+        if days_remain && check_calendar {
             for day in root_entries.values() {
                 // An emptied day requires enumerating the calendar again.
                 let current = views

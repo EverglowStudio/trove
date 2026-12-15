@@ -34,6 +34,7 @@ pub use observation::{observation_key, view_category};
 pub(super) mod pacing;
 pub(super) mod recent;
 mod refresh;
+mod retry;
 pub(super) mod rule_switch;
 pub(super) mod startup;
 #[cfg(test)]
@@ -70,6 +71,7 @@ struct SpillState {
 /// creation via `tempfile::tempfile()` so disk space is reclaimed on drop or crash.
 struct SpilledDirectory {
     len: usize,
+    stored_bytes: u64,
     /// Byte offset of every `SPILL_BLOCK_ENTRIES`-th record for O(1) block seeks.
     block_offsets: Vec<u64>,
     state: Mutex<SpillState>,
@@ -218,6 +220,7 @@ impl SpillWriter {
             .map_err(|_| CatalogError::Conflict)?;
         Ok(SpilledDirectory {
             len: self.entries_written,
+            stored_bytes: self.bytes_written,
             block_offsets: self.block_offsets,
             state: Mutex::new(SpillState {
                 file,
@@ -454,6 +457,14 @@ impl PendingPages {
         self.ordinary.iter().chain(self.oversized.iter())
     }
 
+    fn take(&mut self, matches: impl Fn(&CachedDirectory) -> bool) -> Option<CachedDirectory> {
+        if self.oversized.as_ref().is_some_and(&matches) {
+            return self.oversized.take();
+        }
+        let index = self.ordinary.iter().position(matches)?;
+        self.ordinary.remove(index)
+    }
+
     fn ordinary_bytes(&self) -> usize {
         self.ordinary
             .iter()
@@ -630,11 +641,14 @@ pub struct Namespace {
     pending_failures: Mutex<VecDeque<DerivedFailureContext>>,
     #[cfg(test)]
     materializations: AtomicUsize,
+    #[cfg(test)]
+    retry_probe: std::sync::OnceLock<retry::Probe>,
 }
 
 struct PinnedViewReader<'a> {
     namespace: &'a Namespace,
     reads: ViewReadSnapshot,
+    retry: Option<retry::Attempt<'a>>,
     native: Mutex<Option<Arc<refresh::native::Ancestors>>>,
     _foreground_guard: Option<pacing::ForegroundRefreshGuard>,
     _activity: Option<crate::search_warmup::OwnedDerivedActivityGuard>,
@@ -674,6 +688,8 @@ impl Namespace {
             pending_failures: Mutex::default(),
             #[cfg(test)]
             materializations: AtomicUsize::new(0),
+            #[cfg(test)]
+            retry_probe: std::sync::OnceLock::new(),
         }
     }
 
@@ -832,6 +848,50 @@ impl Namespace {
         }
     }
 
+    fn pin_view<'a>(
+        &'a self,
+        encoded: &'a DerivedPlan,
+        space: &'a ItemSpaceKey,
+        retry: Option<retry::Attempt<'a>>,
+    ) -> DerivedFuture<'a, Option<DerivedSnapshot<'a>>> {
+        Box::pin(async move {
+            if encoded.format != FORMAT {
+                return Ok(None);
+            }
+            let activity = self.begin_derived_activity_owned();
+            let priority = view_refresh_priority(encoded);
+            if let Some(pacer) = &self.pacer {
+                pacer
+                    .wait_before_pin(&encoded.digest, priority, space)
+                    .await;
+            }
+            if priority != pacing::ViewRefreshPriority::Foreground {
+                return Ok(None);
+            }
+            let foreground_guard = self.pacer.as_ref().map(|pacer| pacer.enter_foreground());
+            let key = space.clone();
+            let reads = self
+                .owner
+                .storage(move |store| Box::pin(async move { Ok(store.pin_item_reads(&key).await) }))
+                .await
+                .map_err(catalog_error)??;
+            Ok(Some(DerivedSnapshot {
+                input: DerivedInputVersion {
+                    space: space.clone(),
+                    version: reads.version().clone(),
+                },
+                reader: Box::new(PinnedViewReader {
+                    namespace: self,
+                    reads: ViewReadSnapshot::new(reads),
+                    retry,
+                    native: Mutex::default(),
+                    _foreground_guard: foreground_guard,
+                    _activity: activity,
+                }),
+            }))
+        })
+    }
+
     async fn prepare_view(
         &self,
         encoded: &DerivedPlan,
@@ -948,10 +1008,14 @@ impl Namespace {
                 && row.directory == *directory
                 && row.version == plan.generation
         };
+        let retry = snapshot
+            .and_then(|pinned| pinned.retry.as_ref())
+            .filter(|attempt| attempt.accepts(binding));
         let cached = cache()?
             .iter()
             .find(|row| matches(row))
             .map(|row| row.entries.clone())
+            .or_else(|| retry?.entries(directory))
             .or_else(|| native.as_ref()?.directories.get(&directory.key).cloned());
         let was_cached = cached.is_some();
         let (page_entries, total, cache_candidate) = match cached {
@@ -985,6 +1049,13 @@ impl Namespace {
                 .await
                 .map_err(catalog_error)?;
                 let total = materialized.len();
+                #[cfg(test)]
+                if key.groups.len() == 1
+                    && total > limit as usize
+                    && let Some(probe) = self.retry_probe.get()
+                {
+                    probe.day_reads.fetch_add(1, Ordering::Relaxed);
+                }
                 if offset > total {
                     return Err(CatalogError::Invalid);
                 }
@@ -1062,13 +1133,23 @@ impl Namespace {
         if !has_more && !was_cached {
             return Ok((result, end, total));
         }
-        let mut cache = cache()?;
         if !has_more {
-            cache.retain(|row| !matches(row));
-        } else if !cache.iter().any(matches)
-            && let Some(cached_dir) = cache_candidate
-        {
-            cache.insert(cached_dir)?;
+            let completed = cache()?.take(matches);
+            if let (Some(attempt), Some(row)) = (retry, completed) {
+                attempt.remember(&key, row);
+            }
+            #[cfg(test)]
+            if offset > 0
+                && let Some(probe) = self.retry_probe.get()
+                && let Some(entries) = retry.and_then(|attempt| attempt.entries(directory))
+            {
+                probe.last_page(entries).await;
+            }
+        } else if let Some(cached_dir) = cache_candidate {
+            let mut cache = cache()?;
+            if !cache.iter().any(matches) {
+                cache.insert(cached_dir)?;
+            }
         }
         Ok((result, end, total))
     }
@@ -1102,6 +1183,7 @@ struct CachedPlanHints {
     #[cfg(test)]
     is_partitioned: bool,
     live_directories: bool,
+    retry_days: bool,
     priority: pacing::ViewRefreshPriority,
 }
 
@@ -1140,8 +1222,8 @@ fn cached_plan_hints(encoded: &DerivedPlan) -> Option<CachedPlanHints> {
     // absorb large analyzer batches; keep CoW tier-scoped partial refreshes
     // and Foreground priority, but use atomic generation switches instead of
     // per-entry live FSKit mutations.
-    let live_directories =
-        plan.has_partitioned_import_days(&root) || plan.has_partitioned_native(&root);
+    let import_days = plan.has_partitioned_import_days(&root);
+    let live_directories = import_days || plan.has_partitioned_native(&root);
     let priority = if is_partitioned || is_rated_view_id(&plan.definition.identity.id) {
         pacing::ViewRefreshPriority::Foreground
     } else {
@@ -1151,6 +1233,7 @@ fn cached_plan_hints(encoded: &DerivedPlan) -> Option<CachedPlanHints> {
         #[cfg(test)]
         is_partitioned,
         live_directories,
+        retry_days: import_days && plan.definition.identity.id == DATE_TYPE_VIEW,
         priority,
     };
     if let Ok(mut guard) = cache.lock()
@@ -1209,6 +1292,10 @@ pub fn saved_plan(plan: &ViewPlan, root: &DirectoryKey) -> CatalogResult<Derived
 
 impl DerivedNamespace for Namespace {
     fn observe_build(&self, observation: weft_mount_catalog::DerivedBuildObservation) {
+        #[cfg(test)]
+        if let Some(probe) = self.retry_probe.get() {
+            probe.builds.lock().unwrap().push(observation.clone());
+        }
         observation::build(observation);
     }
 
@@ -1229,46 +1316,20 @@ impl DerivedNamespace for Namespace {
         view_refresh_priority(encoded) == pacing::ViewRefreshPriority::Foreground
     }
 
+    fn refresh_pins<'a>(
+        &'a self,
+        plan: &'a DerivedPlan,
+        space: &'a ItemSpaceKey,
+    ) -> Option<Box<dyn weft_mount_catalog::DerivedRefreshPins + 'a>> {
+        retry::pins(self, plan, space)
+    }
+
     fn pin<'a>(
         &'a self,
         encoded: &'a DerivedPlan,
         space: &'a ItemSpaceKey,
     ) -> DerivedFuture<'a, Option<DerivedSnapshot<'a>>> {
-        Box::pin(async move {
-            if encoded.format != FORMAT {
-                return Ok(None);
-            }
-            let activity = self.begin_derived_activity_owned();
-            let priority = view_refresh_priority(encoded);
-            if let Some(pacer) = &self.pacer {
-                pacer
-                    .wait_before_pin(&encoded.digest, priority, space)
-                    .await;
-            }
-            if priority != pacing::ViewRefreshPriority::Foreground {
-                return Ok(None);
-            }
-            let foreground_guard = self.pacer.as_ref().map(|pacer| pacer.enter_foreground());
-            let key = space.clone();
-            let reads = self
-                .owner
-                .storage(move |store| Box::pin(async move { Ok(store.pin_item_reads(&key).await) }))
-                .await
-                .map_err(catalog_error)??;
-            Ok(Some(DerivedSnapshot {
-                input: DerivedInputVersion {
-                    space: space.clone(),
-                    version: reads.version().clone(),
-                },
-                reader: Box::new(PinnedViewReader {
-                    namespace: self,
-                    reads: ViewReadSnapshot::new(reads),
-                    native: Mutex::default(),
-                    _foreground_guard: foreground_guard,
-                    _activity: activity,
-                }),
-            }))
-        })
+        self.pin_view(encoded, space, None)
     }
 
     fn root_access_key(&self, plan: &DerivedPlan) -> CatalogResult<Option<Vec<u8>>> {
@@ -1387,7 +1448,16 @@ impl DerivedNamespace for PinnedViewReader<'_> {
         current: &'a DerivedBinding,
         target: &'a DerivedInputVersion,
     ) -> DerivedFuture<'a, DerivedRefresh> {
-        Box::pin(self.namespace.observed_refresh(current, target, Some(self)))
+        Box::pin(async move {
+            let refresh = self
+                .namespace
+                .observed_refresh(current, target, Some(self))
+                .await?;
+            if let Some(attempt) = &self.retry {
+                attempt.prepare(&refresh, target, self.reads.items()).await;
+            }
+            Ok(refresh)
+        })
     }
 
     fn prepare<'a>(
