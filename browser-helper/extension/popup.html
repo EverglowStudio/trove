@@ -25,95 +25,99 @@
 
   <main class="panels">
     <section id="panel-capture" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-capture">
-      <section id="author-sub-bar" class="author-bar" hidden aria-label="作者订阅管理">
-        <div class="author-bar-head">
-          <div class="author-identity">
-            <strong id="author-sub-name"></strong>
-            <span id="author-sub-handle" class="detail"></span>
-          </div>
-          <div class="author-head-actions">
-            <span id="author-sub-status" class="status-badge" data-tone="neutral">未订阅</span>
-            <button id="author-sub-toggle" type="button" class="small-btn author-toggle-btn" aria-expanded="true">收起 ▴</button>
-          </div>
-        </div>
-        <div id="author-sub-body" class="author-bar-body">
-          <p id="author-sub-block" class="detail warn-text" hidden></p>
-          <div id="author-sub-controls" class="author-controls">
-            <label id="author-sub-node-field" class="inline-field">
-              <span>远端节点</span>
-              <select id="author-sub-node"></select>
-            </label>
-            <label class="inline-field">
-              <span>首次窗口</span>
-              <select id="author-sub-window">
-                <option value="current_month" selected>本月 (默认)</option>
-                <option value="current_year">今年</option>
-                <option value="all">全部历史</option>
-                <option value="head_only">仅建头水位</option>
-              </select>
-            </label>
-          </div>
-          <p id="author-sub-node-hint" class="detail author-node-hint" hidden></p>
-          <div id="author-sub-account-row" class="author-controls is-single-control" hidden>
-            <label class="inline-field">
-              <span>绑定账号</span>
-              <select id="author-sub-account"></select>
-            </label>
-          </div>
-          <div id="author-sub-tags-section" class="tags-section" hidden>
-            <div id="author-sub-tags" class="tag-chips"></div>
-            <div id="author-sub-candidate-tags" class="candidate-tags" hidden></div>
-            <div class="tag-input-row">
-              <input id="author-sub-tag-input" type="text" placeholder="添加标签后回车" autocomplete="off">
-              <select id="author-sub-tag-mode" aria-label="标签匹配模式">
-                <option value="all">全部匹配</option>
-                <option value="any">任一匹配</option>
-              </select>
-              <button id="author-sub-tag-add" type="button" class="small-btn">添加</button>
+      <div class="capture-content">
+        <div id="capture-meta-bar" class="meta-bar">
+          <div class="meta-text">
+            <div class="meta-title-row">
+              <strong id="capture-meta-title" class="meta-title">正在检测当前页面…</strong>
+              <span id="capture-work-dedup-badge" class="mini-tag mini-tag-dedup" hidden>✓ 已在库</span>
             </div>
+            <span id="capture-meta-sub" class="detail"></span>
           </div>
-          <div class="author-bar-foot">
-            <button id="author-sub-submit" type="button" class="primary-btn small-btn">添加订阅</button>
-            <span id="author-sub-feedback" class="detail" role="status" aria-live="polite"></span>
+          <div class="meta-actions">
+            <div class="view-toggle" role="group" aria-label="视图切换">
+              <button id="ui-view-list" type="button" class="view-toggle-btn is-active" data-view-mode="list" aria-pressed="true" title="列表视图">列表</button>
+              <button id="ui-view-grid" type="button" class="view-toggle-btn" data-view-mode="grid" aria-pressed="false" title="网格视图">网格</button>
+            </div>
+            <button id="ui-deep-search" type="button" class="small-btn">深度搜索</button>
+            <button id="ui-rescan-page" type="button" class="small-btn">刷新扫描</button>
           </div>
         </div>
-      </section>
 
-      <div id="capture-refresh-hint" class="hint-banner" hidden></div>
+        <div class="capture-scroll">
+          <section id="author-sub-bar" class="author-bar" hidden aria-label="作者订阅管理">
+            <div class="author-bar-head">
+              <div class="author-identity">
+                <strong id="author-sub-name"></strong>
+                <span id="author-sub-handle" class="detail"></span>
+              </div>
+              <div class="author-head-actions">
+                <span id="author-sub-status" class="status-badge" data-tone="neutral">未订阅</span>
+                <button id="author-sub-toggle" type="button" class="small-btn author-toggle-btn" aria-expanded="true">收起 ▴</button>
+              </div>
+            </div>
+            <div id="author-sub-body" class="author-bar-body">
+              <p id="author-sub-block" class="detail warn-text" hidden></p>
+              <div id="author-sub-controls" class="author-controls">
+                <label id="author-sub-node-field" class="inline-field">
+                  <span>远端节点</span>
+                  <select id="author-sub-node"></select>
+                </label>
+                <label class="inline-field">
+                  <span>首次窗口</span>
+                  <select id="author-sub-window">
+                    <option value="current_month" selected>本月 (默认)</option>
+                    <option value="current_year">今年</option>
+                    <option value="all">全部历史</option>
+                    <option value="head_only">仅建头水位</option>
+                  </select>
+                </label>
+              </div>
+              <p id="author-sub-node-hint" class="detail author-node-hint" hidden></p>
+              <div id="author-sub-account-row" class="author-controls is-single-control" hidden>
+                <label class="inline-field">
+                  <span>绑定账号</span>
+                  <select id="author-sub-account"></select>
+                </label>
+              </div>
+              <div id="author-sub-tags-section" class="tags-section" hidden>
+                <div id="author-sub-tags" class="tag-chips"></div>
+                <div id="author-sub-candidate-tags" class="candidate-tags" hidden></div>
+                <div class="tag-input-row">
+                  <input id="author-sub-tag-input" type="text" placeholder="添加标签后回车" autocomplete="off">
+                  <select id="author-sub-tag-mode" aria-label="标签匹配模式">
+                    <option value="all">全部匹配</option>
+                    <option value="any">任一匹配</option>
+                  </select>
+                  <button id="author-sub-tag-add" type="button" class="small-btn">添加</button>
+                </div>
+              </div>
+              <div class="author-bar-foot">
+                <button id="author-sub-submit" type="button" class="primary-btn small-btn">添加订阅</button>
+                <span id="author-sub-feedback" class="detail" role="status" aria-live="polite"></span>
+              </div>
+            </div>
+          </section>
 
-      <div id="capture-meta-bar" class="meta-bar">
-        <div class="meta-text">
-          <div class="meta-title-row">
-            <strong id="capture-meta-title" class="meta-title">正在检测当前页面…</strong>
-            <span id="capture-work-dedup-badge" class="mini-tag mini-tag-dedup" hidden>✓ 已在库</span>
-          </div>
-          <span id="capture-meta-sub" class="detail"></span>
-        </div>
-        <div class="meta-actions">
-          <div class="view-toggle" role="group" aria-label="视图切换">
-            <button id="ui-view-list" type="button" class="view-toggle-btn is-active" data-view-mode="list" aria-pressed="true" title="列表视图">列表</button>
-            <button id="ui-view-grid" type="button" class="view-toggle-btn" data-view-mode="grid" aria-pressed="false" title="网格视图">网格</button>
-          </div>
-          <button id="ui-deep-search" type="button" class="small-btn">深度搜索</button>
-          <button id="ui-rescan-page" type="button" class="small-btn">刷新扫描</button>
+          <div id="capture-refresh-hint" class="hint-banner" hidden></div>
+
+          <section id="relay-card" class="relay-card" hidden aria-label="外部中转导入">
+            <div class="relay-card-head">
+              <strong id="relay-card-title"></strong>
+              <span id="relay-card-provider" class="pill pill-neutral"></span>
+            </div>
+            <div id="relay-reusable-section" class="relay-section" hidden></div>
+            <div id="relay-requests-section" class="relay-section" hidden></div>
+            <p id="relay-feedback" class="detail" role="status" aria-live="polite"></p>
+          </section>
+
+          <strong id="capture-direct-heading" hidden></strong>
+          <p id="capture-empty" class="detail empty-state" hidden>当前页面暂未发现可直接采集的媒体资源。</p>
+          <ul id="capture-items-list" class="media-list" aria-label="可采集媒体列表"></ul>
         </div>
       </div>
 
-      <section id="relay-card" class="relay-card" hidden aria-label="外部中转导入">
-        <div class="relay-card-head">
-          <strong id="relay-card-title"></strong>
-          <span id="relay-card-provider" class="pill pill-neutral"></span>
-        </div>
-        <div id="relay-reusable-section" class="relay-section" hidden></div>
-        <div id="relay-requests-section" class="relay-section" hidden></div>
-        <p id="relay-feedback" class="detail" role="status" aria-live="polite"></p>
-      </section>
-
-      <p id="capture-empty" class="detail empty-state" hidden>当前页面暂未发现可直接采集的媒体资源。</p>
-      <ul id="capture-items-list" class="media-list" aria-label="可采集媒体列表"></ul>
-      <section id="capture-grid-detail" class="grid-detail-panel" hidden aria-label="媒体详情预览"></section>
-
-      <footer id="capture-footer" class="sticky-footer">
+      <footer id="capture-footer" class="capture-footer">
         <div class="footer-meta-row">
           <p id="capture-selection-summary" class="detail selection-summary"></p>
           <div class="footer-quick-actions">

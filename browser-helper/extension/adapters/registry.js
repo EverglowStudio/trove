@@ -486,8 +486,10 @@ function sanitizeCaptureItem(raw, index) {
     ? (raw.sourceKind ?? raw.source_kind)
     : (new URL(url).pathname.toLowerCase().endsWith(".m3u8") ? "hls_manifest" : "direct_file");
   const displayName = cleanSingleLine(raw.displayName ?? raw.display_name, 256) ?? id;
+  // An API image can identify a page or collection, with a separate thumbnail.
+  const canPreviewSource = sourceKind !== "hls_manifest" && !(sourceKind === "api_spec" && kind === "image");
   const previewUrl = safeHttpUrl(raw.previewUrl ?? raw.preview_url)
-    ?? (sourceKind === "hls_manifest" ? undefined : url);
+    ?? (canPreviewSource ? url : undefined);
   // Preserve item's own base source key independently of the default quality variant's source_key.
   const baseSourceKey = cleanSingleLine(raw.base_source_key ?? raw.baseSourceKey ?? raw.sourceKey ?? raw.source_key, 512) ?? null;
   const sourceKey = cleanSingleLine(defaultVariant?.source_key, 512) ?? baseSourceKey;

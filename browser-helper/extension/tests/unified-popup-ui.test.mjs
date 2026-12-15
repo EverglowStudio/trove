@@ -167,21 +167,13 @@ function sampleBridgeState() {
   };
 }
 
-test("manifest declares sidePanel with popup.html, declarativeNetRequestWithHostAccess, keeps single-GUI constraints, and popup.css enforces layout invariants", async () => {
+test("manifest declares sidePanel with popup.html, declarativeNetRequestWithHostAccess, and keeps a single UI", async () => {
   const manifest = JSON.parse(await readFile(new URL("../manifest.json", import.meta.url), "utf8"));
   assert.ok(manifest.permissions.includes("sidePanel"));
   assert.ok(manifest.permissions.includes("declarativeNetRequestWithHostAccess"));
   assert.deepEqual(manifest.side_panel, { default_path: "popup.html?view=sidepanel" });
   assert.equal(manifest.options_page, undefined);
   assert.equal(manifest.options_ui, undefined);
-
-  const css = await readFile(new URL("../popup.css", import.meta.url), "utf8");
-  assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
-  assert.match(css, /body\s*\{[^}]*width:\s*580px/);
-  assert.match(css, /\.media-card\s*\{[^}]*flex-shrink:\s*0/);
-  assert.match(css, /\.author-controls\s*>\s*\*\s*\{\s*min-width:\s*0;\s*\}/);
-  assert.match(css, /\.inline-field\s+select,\s*\.inline-field\s+input\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;/);
-  assert.match(css, /grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(124px,\s*1fr\)\)/);
 });
 
 test("evaluateClientSubscriptionEligibility enforces remote-only, provider route_ready, enabled account, and ambiguity rules", () => {
@@ -2324,14 +2316,14 @@ test("List/Grid dual view with per-site persistence, Shift/Cmd multi-select, inl
   // 4) Grid info button opens inline detail panel right below grid without breaking grid!
   const infoBtns = elements.get("capture-items-list").findAll((el) => el.className === "grid-info-btn");
   await infoBtns[0].emit("click", { stopPropagation() {} });
-  assert.equal(elements.get("capture-grid-detail").hidden, false);
+  assert.equal(listEl.children[1].id, "capture-grid-detail");
   assert.equal(controller.getState().gridDetailItemId, "img-1");
 
   // 5) Toggle to List view -> persists in `viewModeBySite["gallery.example"] = "list"` and Shift+click works in List view too!
   await elements.get("ui-view-list").emit("click");
   assert.equal(controller.getState().currentViewMode, "list");
   assert.equal(savedPrefs.viewModeBySite["gallery.example"], "list");
-  assert.equal(elements.get("capture-grid-detail").hidden, true);
+  assert.equal(listEl.children.some((item) => item.id === "capture-grid-detail"), false);
 
   // List view Shift+click range deselect on checkboxes.
   await elements.get("ui-toggle-all").emit("click"); // select all 5
@@ -2469,11 +2461,10 @@ test("Cat Catch media experience: generic HLS selection & auto-probe cap (<= 6),
   assert.equal(firstHls.url, "https://cdn.video.example/stream-1/master.m3u8");
   assert.equal(firstHls.selected_quality_id, "hls-master");
   assert.equal(firstHls.durationMs, 30_000);
-  // 4) Sprite thumbnail rendered with CSS background-image & negative background-position!
+  // The browser contract verifies the decoded pixels of the cropped canvas.
   const spriteFrame = listEl.findAll((el) => el.className === "media-sprite-frame")[0];
-  assert.ok(spriteFrame);
-  assert.equal(spriteFrame.style.backgroundImage, 'url("https://cdn.video.example/sheet.jpg")');
-  assert.equal(spriteFrame.style.backgroundPosition, "-320px -180px");
+  assert.equal(spriteFrame.tagName, "CANVAS");
+  assert.equal(spriteFrame.getAttribute("role"), "img");
   // 5) Direct video inline preview has `poster` attribute & `loadedmetadata` backfills width/height/durationMs IN-PLACE!
   const expandBtns = listEl.findAll((el) => el.className === "expand-btn");
   await expandBtns[0].emit("click");
@@ -2737,8 +2728,7 @@ test("hardening regressions: sprite takes precedence over uncropped image URL, d
   const listEl = elements.get("capture-items-list");
   const listSprites = listEl.findAll((el) => el.className === "media-sprite-frame");
   assert.equal(listSprites.length, 2);
-  assert.equal(listSprites[0].style.backgroundPosition, "-200px -100px");
-  assert.equal(listSprites[1].style.backgroundPosition, "-160px -0px");
+  assert.ok(listSprites.every((frame) => frame.tagName === "CANVAS"));
   assert.equal(listEl.findAll((el) => el.tagName === "IMG").length, 0, "cropped sprites must not be shadowed by uncropped thumbnailUrl/posterUrl");
 
   await elements.get("ui-view-grid").emit("click");

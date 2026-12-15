@@ -19,6 +19,18 @@ import {
 import { hasPageAdapter } from "../page-capture.js";
 import { applyQualitySelection } from "../popup-ui.js";
 
+test("page-backed images only use explicit previews while direct images can display their source", () => {
+  const url = "https://gallery.example/page/1";
+  const previewUrl = "https://cdn.example/thumb.jpg";
+  const page = { kind: "image", sourceKind: "api_spec", url };
+  const { items } = sanitizeCaptureDescriptor({ items: [
+    page, { ...page, previewUrl }, { ...page, previewUrl: "javascript:invalid" },
+    { ...page, sourceKind: "direct_file", url: previewUrl }
+  ] });
+  assert.deepEqual(items.map((item) => item.previewUrl), [undefined, previewUrl, undefined, previewUrl]);
+  assert.equal(items[0].url, url);
+});
+
 test("registerSiteAdapter validates inputs, matches URLs, resolves author metadata, and collects observers", (t) => {
   t.after(() => resetSiteAdapters());
   resetSiteAdapters();

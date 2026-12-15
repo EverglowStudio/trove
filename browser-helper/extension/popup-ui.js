@@ -638,6 +638,7 @@ export function initUnifiedUi({
           chip.className = "tag-chip";
           const label = doc.createElement("span");
           label.textContent = tag;
+          label.title = tag;
           const removeBtn = doc.createElement("button");
           removeBtn.type = "button";
           removeBtn.textContent = "×";
@@ -667,6 +668,7 @@ export function initUnifiedUi({
               const isSelected = authorTags.includes(tag);
               btn.className = isSelected ? "candidate-tag-btn is-selected" : "candidate-tag-btn";
               btn.dataset.candidateTag = tag;
+              btn.title = tag;
               btn.setAttribute?.("aria-pressed", isSelected ? "true" : "false");
               btn.textContent = isSelected ? `✓ ${tag}` : `+ ${tag}`;
               btn.addEventListener("click", () => {
@@ -1883,41 +1885,49 @@ export function initUnifiedUi({
     return "▶";
   }
 
-  function renderMediaThumbnail(container, item, mode = "list") {
+  // Crop in source pixels. The same bounded bitmap scales with the card,
+  // independent of its current width, without exposing adjacent sprite cells.
+  function createImage(item, src, sprite, className) {
+    const image = doc.createElement("img");
+    const output = sprite ? doc.createElement("canvas") : image;
+    output.className = className;
+    const unavailable = () => {
+      const label = doc.createElement("span");
+      label.textContent = "无预览";
+      output.replaceWith(label);
+    };
+    image.addEventListener("error", unavailable);
+    if (sprite) {
+      output.setAttribute?.("role", "img");
+      output.setAttribute?.("aria-label", item.displayName);
+      image.addEventListener("load", () => {
+        if (!output.isConnected) return;
+        const { x, y, width, height } = sprite;
+        if (x >= image.naturalWidth || y >= image.naturalHeight) return unavailable();
+        const scale = Math.min(1, 512 / Math.max(width, height));
+        output.width = Math.max(1, Math.round(width * scale));
+        output.height = Math.max(1, Math.round(height * scale));
+        const context = output.getContext("2d");
+        if (!context) return unavailable();
+        context.drawImage(image, x, y, width, height, 0, 0, output.width, output.height);
+      });
+    } else {
+      image.alt = item.displayName;
+      image.loading = "lazy";
+    }
+    image.src = sprite?.url ?? src;
+    return output;
+  }
+
+  function renderMediaThumbnail(container, item) {
     container.replaceChildren();
     const sprite = sanitizeThumbnailSprite(item.thumbnailSprite);
     const imgSrc = item.kind === "image"
       ? (item.thumbnailUrl || item.previewUrl || item.posterUrl || null)
       : (item.posterUrl || item.thumbnailUrl || null);
 
-    // Always prefer an explicit cropped CSS sprite over an uncropped image/sheet URL.
-    if (sprite) {
-      const frame = doc.createElement("div");
-      frame.className = "media-sprite-frame";
-      frame.dataset.spriteUrl = sprite.url;
-      frame.dataset.spriteX = String(sprite.x);
-      frame.dataset.spriteY = String(sprite.y);
-      frame.dataset.spriteWidth = String(sprite.width);
-      frame.dataset.spriteHeight = String(sprite.height);
-      const targetW = mode === "grid" ? 144 : 56;
-      const targetH = mode === "grid" ? 108 : 44;
-      const scale = Math.max(targetW / sprite.width, targetH / sprite.height);
-      if (frame.style) {
-        const escapedUrl = sprite.url.replace(/[\\"\n\r()]/g, encodeURIComponent);
-        frame.style.width = `${sprite.width}px`;
-        frame.style.height = `${sprite.height}px`;
-        frame.style.backgroundImage = `url("${escapedUrl}")`;
-        frame.style.backgroundPosition = `-${sprite.x}px -${sprite.y}px`;
-        frame.style.backgroundRepeat = "no-repeat";
-        frame.style.transform = `scale(${scale.toFixed(4)})`;
-      }
-      container.append(frame);
-    } else if (imgSrc) {
-      const img = doc.createElement("img");
-      img.src = imgSrc;
-      img.alt = item.displayName;
-      img.setAttribute?.("loading", "lazy");
-      container.append(img);
+    if (sprite || imgSrc) {
+      container.append(createImage(item, imgSrc, sprite, sprite ? "media-sprite-frame" : ""));
     } else {
       const label = doc.createElement("span");
       label.textContent = isHlsItem(item)
@@ -2114,18 +2124,16 @@ export function initUnifiedUi({
     urlRow.append(code, copyBtn);
     detail.append(urlRow);
 
+    const sprite = sanitizeThumbnailSprite(item.thumbnailSprite);
+    const posterSrc = [item.posterUrl, item.thumbnailUrl].find((url) => url && url !== sprite?.url);
     const imagePreviewSrc = item.previewUrl || item.thumbnailUrl || item.posterUrl || null;
-    if (item.kind === "image" && imagePreviewSrc) {
-      const previewImg = doc.createElement("img");
-      previewImg.className = "inline-preview";
-      previewImg.src = imagePreviewSrc;
-      previewImg.alt = item.displayName;
-      detail.append(previewImg);
+    if (item.kind === "image" && (imagePreviewSrc || sprite)) {
+      const useSprite = sprite && (!item.previewUrl || item.previewUrl === sprite.url);
+      detail.append(createImage(item, imagePreviewSrc, useSprite ? sprite : null, "inline-preview"));
     } else if (item.kind === "video" && item.previewUrl && !isHlsItem(item)) {
       const video = doc.createElement("video");
       video.className = "inline-preview";
       video.src = item.previewUrl;
-      const posterSrc = item.posterUrl || item.thumbnailUrl || null;
       if (posterSrc) video.poster = posterSrc;
       video.controls = true;
       video.muted = true;
@@ -2151,13 +2159,8 @@ export function initUnifiedUi({
       });
       detail.append(video);
     } else if (item.kind === "video" && isHlsItem(item)) {
-      const posterSrc = item.posterUrl || item.thumbnailUrl || null;
-      if (posterSrc) {
-        const posterImg = doc.createElement("img");
-        posterImg.className = "inline-preview";
-        posterImg.src = posterSrc;
-        posterImg.alt = item.displayName;
-        detail.append(posterImg);
+      if (sprite || posterSrc) {
+        detail.append(createImage(item, posterSrc, sprite, "inline-preview"));
       }
     } else if (item.kind === "audio" && item.previewUrl) {
       const audio = doc.createElement("audio");
@@ -2217,13 +2220,8 @@ export function initUnifiedUi({
   function renderCaptureList() {
     const list = el("capture-items-list");
     const empty = el("capture-empty");
-    const gridDetail = el("capture-grid-detail");
     if (!list) return;
     list.replaceChildren();
-    if (gridDetail) {
-      gridDetail.replaceChildren();
-      gridDetail.hidden = true;
-    }
 
     syncViewToggleButtons();
 
@@ -2252,6 +2250,7 @@ export function initUnifiedUi({
     const workRegisteredOnly = Boolean(workId && !workInCatalog && dedupRegisteredWorkIds.has(workId));
     if (el("capture-meta-title")) {
       el("capture-meta-title").textContent = meta.title || currentTab?.title || "当前页面";
+      el("capture-meta-title").title = el("capture-meta-title").textContent;
     }
     const workBadge = el("capture-work-dedup-badge");
     if (workBadge) {
@@ -2266,6 +2265,7 @@ export function initUnifiedUi({
       if (workInCatalog) parts.push("✓ 已在库");
       else if (workRegisteredOnly) parts.push("已登记");
       el("capture-meta-sub").textContent = parts.join(" · ") || (currentTab?.url ? desensitizeUrl(currentTab.url) : "");
+      el("capture-meta-sub").title = el("capture-meta-sub").textContent;
     }
 
     const deepBtn = el("ui-deep-search");
@@ -2282,31 +2282,28 @@ export function initUnifiedUi({
       if (empty) empty.hidden = false;
     } else if (currentViewMode === "grid") {
       if (empty) empty.hidden = true;
-      let inspectedItem = null;
-      let inspectedBadgesEl = null;
-
       currentItems.forEach((item, index) => {
-        const isSelected = selectedIds.has(item.id);
         const isInspected = gridDetailItemId === item.id;
-        if (isInspected) inspectedItem = item;
 
         const tile = doc.createElement("li");
-        tile.className = [
-          "media-tile",
-          isSelected ? "is-selected" : "",
-          isInspected ? "is-inspected" : ""
-        ].filter(Boolean).join(" ");
         tile.dataset.itemId = item.id;
         tile.dataset.itemIndex = String(index);
-        tile.setAttribute?.("aria-selected", isSelected ? "true" : "false");
 
         const thumb = doc.createElement("div");
         thumb.className = "grid-thumb";
-        renderMediaThumbnail(thumb, item, "grid");
+        renderMediaThumbnail(thumb, item);
 
-        const checkBadge = doc.createElement("span");
+        const checkBadge = doc.createElement("button");
+        checkBadge.type = "button";
         checkBadge.className = "grid-check-badge";
-        checkBadge.textContent = isSelected ? "✓" : "";
+        checkBadge.setAttribute?.("aria-label", `选择 ${item.displayName}`);
+        const updateSelection = () => {
+          const selected = selectedIds.has(item.id);
+          tile.className = `media-tile${selected ? " is-selected" : ""}${isInspected ? " is-inspected" : ""}`;
+          checkBadge.setAttribute?.("aria-pressed", String(selected));
+          checkBadge.textContent = selected ? "✓" : "";
+        };
+        updateSelection();
         thumb.append(checkBadge);
 
         const infoBtn = doc.createElement("button");
@@ -2314,12 +2311,19 @@ export function initUnifiedUi({
         infoBtn.className = "grid-info-btn";
         infoBtn.dataset.itemId = item.id;
         infoBtn.textContent = isInspected ? "收起" : "详情";
+        infoBtn.setAttribute?.("aria-label", `${infoBtn.textContent} ${item.displayName}`);
         infoBtn.setAttribute?.("aria-expanded", isInspected ? "true" : "false");
+        const focusTile = (control) => list.querySelector?.(`[data-item-index="${index}"] .${control}`)?.focus();
         infoBtn.addEventListener("click", (event) => {
           event?.stopPropagation?.();
           const willInspect = gridDetailItemId !== item.id;
           gridDetailItemId = willInspect ? item.id : null;
           renderCaptureList();
+          if (willInspect) {
+            const detail = el("capture-grid-detail");
+            detail?.querySelector?.("button")?.focus();
+            detail?.scrollIntoView?.({ block: "nearest" });
+          } else focusTile("grid-info-btn");
           if (willInspect && isHlsItem(item) && !hlsProbeStates.has(item.id)) {
             void probeHlsItem(item);
           }
@@ -2331,27 +2335,33 @@ export function initUnifiedUi({
         const name = doc.createElement("span");
         name.className = "grid-tile-name";
         name.textContent = item.displayName;
+        name.title = item.displayName;
         const badges = doc.createElement("div");
         badges.className = "grid-tile-badges";
         populateGridBadges(badges, item);
-        if (isInspected) inspectedBadgesEl = badges;
         metaBox.append(name, badges);
 
         tile.addEventListener("click", (event) => {
-          applySelectionClick(index, event, { rerender: true });
+          // Preserve loaded thumbnails and the focused control for a single toggle.
+          applySelectionClick(index, event, { rerender: Boolean(event.shiftKey) });
+          if (!event.shiftKey) updateSelection();
+          else if (event.target === checkBadge) focusTile("grid-check-badge");
         });
 
         tile.append(thumb, metaBox);
         list.append(tile);
-      });
 
-      if (gridDetail && inspectedItem) {
-        gridDetail.hidden = false;
+        if (!isInspected) return;
+        const gridDetail = doc.createElement("li");
+        gridDetail.id = "capture-grid-detail";
+        gridDetail.className = "grid-detail-panel";
+        gridDetail.setAttribute?.("aria-label", "媒体详情预览");
         const head = doc.createElement("div");
         head.className = "grid-detail-head";
         const title = doc.createElement("strong");
         title.className = "grid-detail-title";
-        title.textContent = inspectedItem.displayName;
+        title.textContent = item.displayName;
+        title.title = item.displayName;
         const closeBtn = doc.createElement("button");
         closeBtn.type = "button";
         closeBtn.className = "small-btn";
@@ -2359,16 +2369,16 @@ export function initUnifiedUi({
         closeBtn.addEventListener("click", () => {
           gridDetailItemId = null;
           renderCaptureList();
+          focusTile("grid-info-btn");
         });
         head.append(title, closeBtn);
         gridDetail.append(head);
-        renderMediaDetailContent(gridDetail, inspectedItem, {
+        renderMediaDetailContent(gridDetail, item, {
           includeQualityPills: true,
-          onMetadataUpdated: () => {
-            if (inspectedBadgesEl) populateGridBadges(inspectedBadgesEl, inspectedItem);
-          }
+          onMetadataUpdated: () => populateGridBadges(badges, item)
         });
-      }
+        list.append(gridDetail);
+      });
     } else {
       if (empty) empty.hidden = true;
       currentItems.forEach((item, index) => {
@@ -2382,6 +2392,7 @@ export function initUnifiedUi({
 
         const checkbox = doc.createElement("input");
         checkbox.type = "checkbox";
+        checkbox.setAttribute?.("aria-label", `选择 ${item.displayName}`);
         checkbox.checked = isSelected;
         checkbox.dataset.itemId = item.id;
         checkbox.dataset.itemIndex = String(index);
@@ -2407,13 +2418,14 @@ export function initUnifiedUi({
 
         const thumb = doc.createElement("div");
         thumb.className = "media-thumb";
-        renderMediaThumbnail(thumb, item, "list");
+        renderMediaThumbnail(thumb, item);
 
         const info = doc.createElement("div");
         info.className = "media-info";
         const name = doc.createElement("span");
         name.className = "media-name";
         name.textContent = item.displayName;
+        name.title = item.displayName;
         const badges = doc.createElement("div");
         badges.className = "media-badges";
         populateListBadges(badges, item);
@@ -2427,12 +2439,16 @@ export function initUnifiedUi({
         expandBtn.type = "button";
         expandBtn.className = "expand-btn";
         expandBtn.textContent = isExpanded ? "▾" : "▸";
+        expandBtn.setAttribute?.("aria-label", `${isExpanded ? "收起" : "展开"} ${item.displayName}`);
         expandBtn.setAttribute?.("aria-expanded", isExpanded ? "true" : "false");
         const toggleExpand = () => {
           const willExpand = !expandedIds.has(item.id);
           if (willExpand) expandedIds.add(item.id);
           else expandedIds.delete(item.id);
           renderCaptureList();
+          const card = list.children[index];
+          card.querySelector?.(".expand-btn")?.focus();
+          if (willExpand) card.scrollIntoView?.({ block: "nearest" });
           if (willExpand && isHlsItem(item) && !hlsProbeStates.has(item.id)) {
             void probeHlsItem(item);
           }
@@ -2459,7 +2475,7 @@ export function initUnifiedUi({
             includeQualityPills: false,
             onMetadataUpdated: () => {
               populateListBadges(badges, item);
-              if (item.kind === "video") renderMediaThumbnail(thumb, item, "list");
+              if (item.kind === "video") renderMediaThumbnail(thumb, item);
             }
           });
         }
@@ -2479,6 +2495,13 @@ export function initUnifiedUi({
     const chosenCount = selectable.filter((item) => selectedIds.has(item.id)).length;
     const totalCount = currentItems.length;
     const inCatalogCount = currentItems.filter((item) => isItemInCatalog(item)).length;
+    const directKind = currentDescriptor?.relay && totalCount
+      ? (currentItems.every((item) => item.kind === "image") ? "图片" : "媒体") : "";
+    const directHeading = el("capture-direct-heading");
+    if (directHeading) {
+      directHeading.hidden = !directKind;
+      directHeading.textContent = directKind ? `直接导入${directKind} · 中转项目请在上方单独操作` : "";
+    }
     const summaryEl = el("capture-selection-summary");
     if (summaryEl) {
       if (totalCount === 0) {
@@ -2508,7 +2531,7 @@ export function initUnifiedUi({
       const hasUnconfirmedCapture = unconfirmedOps.some((op) => op.action_kind === "submit_capture");
       importBtn.textContent = hasUnconfirmedCapture
         ? "核对未确认提交"
-        : `导入选中 (${chosenCount})`;
+        : `导入选中${directKind} (${chosenCount})`;
       importBtn.disabled = submitting
         || (!hasUnconfirmedCapture && (chosenCount === 0 || !effectiveCaptureNodeId()));
     }

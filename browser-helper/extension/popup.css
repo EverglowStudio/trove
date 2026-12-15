@@ -60,29 +60,37 @@ html, body {
   color: var(--text);
 }
 
-body {
+/* Chrome measures the root to size the action popup. Keep the requested size
+   independent of the first (often tiny) viewport, then fit the actual space. */
+html {
   width: 580px;
-  max-width: 100vw;
-  min-height: 480px;
+  height: 600px;
+  overflow: hidden;
+}
+html:has(body.is-sidepanel) { width: 100%; height: 100%; }
+
+body {
+  width: min(100vw, 100%);
+  height: min(100vh, 100%);
   display: flex;
   flex-direction: column;
+  overflow-wrap: anywhere;
 }
 
 .top-bar {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 8px;
   padding: 9px 12px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
-  position: sticky;
-  top: 0;
-  z-index: 20;
 }
 
 .pill {
-  display: inline-flex;
-  align-items: center;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 2px 9px;
   border-radius: 999px;
   font-size: 11px;
@@ -120,6 +128,7 @@ body {
 
 .tab-bar {
   display: grid;
+  flex: none;
   grid-template-columns: repeat(3, 1fr);
   border-bottom: 1px solid var(--border);
   background: var(--bg);
@@ -174,10 +183,29 @@ body {
 .tab-panel {
   flex: 1;
   min-height: 0;
+  overflow-y: auto;
   padding: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 9px;
+}
+
+.tab-panel > * { flex: none; }
+.capture-content, .capture-scroll {
+  flex: 1;
+  min-height: 0;
+  container-type: size;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.capture-content > .meta-bar, .capture-scroll > * { flex: none; }
+/* When feedback or a small window leaves little room for results, scroll the
+   toolbar with them. The tab strip and import controls remain accessible. */
+@container (max-height: 250px) {
+  .capture-scroll { display: contents; }
 }
 
 /* Author subscription bar */
@@ -275,6 +303,7 @@ body {
 .tag-chips { display: flex; flex-wrap: wrap; gap: 4px; }
 .tag-chip {
   display: inline-flex;
+  max-width: 100%;
   align-items: center;
   gap: 4px;
   padding: 2px 8px;
@@ -291,6 +320,12 @@ body {
   padding: 0 2px;
   font-size: 12px;
   line-height: 1;
+}
+.tag-chip > span, .candidate-tag-btn {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .candidate-tags {
   display: flex;
@@ -361,14 +396,13 @@ body {
 }
 .meta-text { display: flex; flex-direction: column; min-width: 0; flex: 1; gap: 1px; }
 .meta-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.meta-title {
-  font-size: 13.5px;
-  font-weight: 600;
+.meta-title { font-size: 13.5px; font-weight: 600; }
+.meta-title, #capture-meta-sub {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.meta-actions { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+.meta-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; flex-shrink: 0; }
 
 .view-toggle {
   display: inline-flex;
@@ -470,9 +504,6 @@ body {
   display: flex;
   flex-direction: column;
   gap: 7px;
-  max-height: 390px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
 }
 
 .media-card {
@@ -521,17 +552,12 @@ body {
   overflow: hidden;
 }
 .media-thumb img,
-.grid-thumb img {
+.grid-thumb img,
+.media-sprite-frame {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
-}
-
-.media-sprite-frame {
-  flex-shrink: 0;
-  background-repeat: no-repeat;
-  transform-origin: center center;
 }
 
 .video-overlay-badge {
@@ -573,6 +599,9 @@ body {
   color: var(--muted);
 }
 .mini-tag {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 1px 6px;
   border-radius: 4px;
   background: var(--surface);
@@ -601,6 +630,7 @@ body {
 .media-list.is-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(124px, 1fr));
+  grid-auto-flow: row dense;
   gap: 8px;
   align-content: start;
 }
@@ -632,6 +662,8 @@ body {
   position: relative;
   width: 100%;
   aspect-ratio: 4 / 3;
+  /* Reserve space for the caption and two lines of badges in the last row. */
+  max-height: max(40px, 100cqh - 5.5rem);
   background: var(--surface);
   display: flex;
   align-items: center;
@@ -646,8 +678,9 @@ body {
   position: absolute;
   top: 6px;
   left: 6px;
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
   border-radius: 50%;
   border: 2px solid rgba(255, 255, 255, 0.92);
   background: rgba(15, 23, 42, 0.45);
@@ -658,8 +691,8 @@ body {
   font-size: 11px;
   font-weight: 700;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
-  pointer-events: none;
 }
+.grid-check-badge:hover:not(:disabled) { background: rgba(15, 23, 42, 0.78); }
 .media-tile.is-selected .grid-check-badge {
   background: var(--accent);
   border-color: #ffffff;
@@ -670,7 +703,8 @@ body {
   position: absolute;
   top: 5px;
   right: 5px;
-  padding: 2px 6px;
+  min-height: 24px;
+  padding: 2px 7px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.45);
   background: rgba(15, 23, 42, 0.68);
@@ -680,7 +714,7 @@ body {
   line-height: 1.3;
   cursor: pointer;
 }
-.grid-info-btn:hover { background: rgba(15, 23, 42, 0.9); }
+.grid-info-btn:hover:not(:disabled) { background: rgba(15, 23, 42, 0.9); }
 
 .grid-tile-meta {
   display: flex;
@@ -706,6 +740,8 @@ body {
 .grid-tile-badges .mini-tag { padding: 0 4px; }
 
 .grid-detail-panel {
+  grid-column: 1 / -1;
+  min-width: 0;
   border: 1px solid var(--border);
   border-radius: 9px;
   background: var(--surface);
@@ -729,6 +765,7 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.grid-detail-head button { flex: none; }
 
 /* Inline detail & preview */
 .media-detail {
@@ -771,12 +808,8 @@ body {
   margin: 0 auto;
 }
 
-/* Sticky footer */
-.sticky-footer {
-  position: sticky;
-  bottom: 0;
-  z-index: 15;
-  margin-top: auto;
+/* The action bar owns its space outside the scrolling results. */
+.capture-footer {
   padding-top: 8px;
   border-top: 1px solid var(--border);
   background: var(--bg);
@@ -784,6 +817,8 @@ body {
   flex-direction: column;
   gap: 7px;
 }
+#capture-feedback { margin: 0; max-height: 3lh; overflow: auto; }
+#capture-feedback:empty, #relay-feedback:empty { display: none; }
 .footer-meta-row {
   display: flex;
   align-items: center;
@@ -858,22 +893,22 @@ button:disabled { opacity: 0.55; cursor: default; }
   .top-bar { padding: 8px 9px; gap: 6px; }
   .tab-panel { padding: 8px 9px; }
   .author-controls { grid-template-columns: minmax(0, 1fr); }
-  .meta-bar { flex-wrap: wrap; }
+  .meta-bar { flex-direction: column; align-items: stretch; gap: 5px; }
+  .meta-actions { justify-content: space-between; }
   .media-list.is-grid { grid-template-columns: repeat(auto-fill, minmax(108px, 1fr)); }
 }
 
-body.is-sidepanel {
-  width: 100%;
-  min-height: 100vh;
-}
-body.is-sidepanel .media-list {
-  max-height: none;
-  flex: 1;
+@media (max-height: 460px) {
+  .top-bar, .tab-btn { padding-block: 5px; }
+  .tab-panel, .capture-footer { padding-block: 4px; gap: 4px; }
+  .footer-meta-row { gap: 4px; }
+  #capture-feedback { max-height: 2lh; }
 }
 
-@media (min-height: 640px) {
-  body { min-height: 100vh; }
-  .media-list { max-height: none; flex: 1; }
+@media (max-height: 340px) {
+  .mini-job-bar { flex-direction: row; align-items: center; padding-block: 2px; }
+  .mini-progress-track { width: 25%; flex: none; }
+  #capture-feedback { max-height: 1lh; }
 }
 
 /* Preserved legacy helper & account-status styles */
@@ -881,7 +916,7 @@ h2 { font-size: 15px; margin: 6px 0; }
 p { margin: 6px 0; }
 label { display: block; }
 input[type=password] { display: block; width: 100%; margin: 6px 0 10px; padding: 7px; border-radius: 6px; border: 1px solid var(--border); }
-.row { display: flex; gap: 8px; margin: 10px 0; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
 .detail { opacity: 0.78; font-size: 11.5px; }
 .consent { margin-top: 10px; }
 #media { max-height: 220px; overflow: auto; border-block: 1px solid var(--border); }
