@@ -4,7 +4,7 @@
 use super::*;
 use trove_core::library::{
     catalog::{ARTIFACT_FILE_RELATION, WORK_ARTIFACT_RELATION, WORK_TYPE},
-    views::NativeWorkOwnership,
+    views::{NativeViewLayout, NativeWorkOwnership},
 };
 use weft_storage::sea_orm::{
     ConnectionTrait, DatabaseTransaction, QueryResult,
@@ -253,4 +253,300 @@ pub(super) async fn previous_ownership(
     .await;
     tx.rollback().await?;
     result
+}
+
+// Bound optional reuse across the whole refresh, independent of library size.
+// A directory exceeding either limit is compiled by the regular page reader.
+const MAX_ANCESTOR_ROWS: usize = 1024;
+const MAX_NEW_DAYS: usize = 16;
+
+// The pinned reader owns these proofs for exactly one input and saved plan.
+// Cache complete listings only when their order and names cannot change.
+pub(in crate::mount::derived) struct Ancestors {
+    pub(in crate::mount::derived) plan: DerivedPlan,
+    pub(in crate::mount::derived) directories: BTreeMap<Vec<u8>, CachedEntries>,
+    pub(in crate::mount::derived) mtimes: BTreeMap<Vec<u8>, i64>,
+}
+
+struct Child {
+    key: Vec<u8>,
+    name: String,
+    mtime: Option<i64>,
+    backing: (i64, i64),
+}
+
+// Follow the exact backing pointers even when a previous partial refresh
+// shared a provider or channel from an older generation. Never use a prefix
+// of an oversized directory as evidence of complete membership.
+async fn children(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    (generation, inode): (i64, i64),
+    remaining: &mut usize,
+) -> ItemResult<Option<Vec<Child>>> {
+    use weft_storage::sea_orm::sea_query::Order;
+    let query = Query::select()
+        .columns(
+            [
+                "product_key",
+                "name",
+                "mtime_ns",
+                "semantic_mtime",
+                "children_gen",
+                "children_parent_inode",
+            ]
+            .map(Alias::new),
+        )
+        .from(Alias::new("weft_mount_vfs_entry"))
+        .and_where(Expr::col(Alias::new("mount_id")).eq(mount))
+        .and_where(Expr::col(Alias::new("gen")).eq(generation))
+        .and_where(Expr::col(Alias::new("parent_inode")).eq(inode))
+        .and_where(Expr::col(Alias::new("kind")).eq(1))
+        .order_by(Alias::new("sort_order"), Order::Asc)
+        .limit(*remaining as u64 + 1)
+        .to_owned();
+    let rows = tx.query_all(&query).await?;
+    if rows.len() > *remaining {
+        *remaining = 0;
+        return Ok(None);
+    }
+    *remaining -= rows.len();
+    let mut result = Vec::with_capacity(rows.len());
+    for row in rows {
+        result.push(Child {
+            key: row.try_get("", "product_key")?,
+            name: row.try_get("", "name")?,
+            mtime: row
+                .try_get::<bool>("", "semantic_mtime")?
+                .then_some(row.try_get("", "mtime_ns")?),
+            backing: (
+                row.try_get("", "children_gen")?,
+                row.try_get("", "children_parent_inode")?,
+            ),
+        });
+    }
+    Ok(Some(result))
+}
+
+impl Child {
+    fn into_entry(self) -> CatalogResult<DerivedEntry> {
+        let key = decode(&self.key, MAX_DERIVED_KEY_BYTES)?;
+        Ok(DerivedEntry {
+            identity: encode(&EntryIdentity::Directory { key }, MAX_DERIVED_KEY_BYTES)?,
+            name: self.name,
+            target: DerivedTarget::Directory(DerivedDirectory { key: self.key }),
+            mtime_ns: self.mtime,
+        })
+    }
+}
+
+pub(in crate::mount::derived) async fn ancestors(
+    snapshot: &ViewReadSnapshot,
+    previous: &DerivedBinding,
+    target: &DerivedInputVersion,
+    refresh: &DerivedRefresh,
+) -> CatalogResult<Option<Ancestors>> {
+    let DerivedRefresh::Partial {
+        plan: encoded,
+        dirty_directories,
+        dirty_subtrees,
+        ..
+    } = refresh
+    else {
+        return Ok(None);
+    };
+    if dirty_directories.len() > MAX_CHANGE_SUMMARY_IDS
+        || previous.input.space != target.space
+        || previous.input.version.epoch != target.version.epoch
+        || target.version != *snapshot.items().version()
+        || previous.plan.digest != encoded.digest
+    {
+        return Ok(None);
+    }
+    let plan = decode_plan(encoded)?;
+    let root: DirectoryKey = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES)?;
+    if !plan.has_partitioned_native(&root) {
+        return Ok(None);
+    }
+
+    // Registered branches are fixed, including empty providers. An affected
+    // unregistered provider can create, remove or rename a root sibling.
+    let mut grouped_providers = BTreeSet::new();
+    let mut additions = BTreeMap::<Vec<u8>, Vec<DirectoryKey>>::new();
+    for raw in dirty_directories {
+        if raw == &encoded.root.key {
+            continue;
+        }
+        let key: DirectoryKey = decode(raw, MAX_DERIVED_KEY_BYTES)?;
+        if !matches!(key.groups.first().map(|g| &g.value), Some(GroupValue::Branch { id }) if id == "registered")
+        {
+            return Ok(None);
+        }
+        if let [_, provider] = key.groups.as_slice()
+            && let GroupValue::Branch { id } = &provider.value
+            && plan.definition.providers.iter().any(|spec| {
+                &spec.id == id
+                    && matches!(
+                        spec.layout,
+                        NativeViewLayout::CreatorFlat
+                            | NativeViewLayout::CreatorMediaHybrid
+                            | NativeViewLayout::CreatorWorks
+                            | NativeViewLayout::ChannelDateFlat
+                    )
+            })
+            && !dirty_subtrees.contains(raw)
+        {
+            grouped_providers.insert(raw);
+        }
+        // Only the native localizer can emit a day as a dirty subtree. It
+        // requires a created Work and a decisive unit date. A broader dirty
+        // scope from ANY summary page overrides that proof below.
+        if dirty_subtrees.contains(raw)
+            && let [_, provider, _, channel, day] = key.groups.as_slice()
+            && let GroupValue::Branch { id } = &provider.value
+            && plan
+                .definition
+                .providers
+                .iter()
+                .any(|spec| &spec.id == id && spec.layout == NativeViewLayout::ChannelDateFlat)
+            && matches!(channel.value, GroupValue::Item { .. })
+            && matches!(
+                day.value,
+                GroupValue::Date {
+                    key: DateGroupKey::Day { .. }
+                }
+            )
+        {
+            let mut parent = key.clone();
+            parent.node = day.node.clone();
+            parent.groups.pop();
+            let parent = encode(&parent, MAX_DERIVED_KEY_BYTES)?;
+            if dirty_directories.contains(&parent) && !dirty_subtrees.contains(&parent) {
+                additions.entry(parent).or_default().push(key);
+            }
+        }
+    }
+    let Some((roots, mut mtimes, histories)) = snapshot
+        .items()
+        .read(async |store| -> ItemResult<_> {
+            let tx = store.item_query_snapshot().await?;
+            let result = async {
+                let Some(current) = installed(&tx, previous).await? else {
+                    return Ok(None);
+                };
+                let mut remaining = MAX_ANCESTOR_ROWS;
+                let Some(roots) = children(
+                    &tx,
+                    &current.mount,
+                    (current.generation, current.root),
+                    &mut remaining,
+                )
+                .await?
+                else {
+                    return Ok(None);
+                };
+                let mut mtimes = BTreeMap::new();
+                let mut histories = BTreeMap::new();
+                for provider in &roots {
+                    if remaining == 0 || !grouped_providers.contains(&provider.key) {
+                        continue;
+                    }
+                    let Some(groups) =
+                        children(&tx, &current.mount, provider.backing, &mut remaining).await?
+                    else {
+                        break;
+                    };
+                    for group in groups {
+                        if !dirty_directories.contains(&group.key) {
+                            if let Some(time) = group.mtime {
+                                mtimes.insert(group.key, time);
+                            }
+                        } else if !dirty_subtrees.contains(&group.key)
+                            && additions.contains_key(&group.key)
+                            && histories.len() < MAX_CACHED_DIRECTORIES
+                            && remaining > 0
+                            && let Some(days) =
+                                children(&tx, &current.mount, group.backing, &mut remaining).await?
+                        {
+                            histories.insert(group.key, days);
+                        }
+                    }
+                }
+                Ok(Some((roots, mtimes, histories)))
+            }
+            .await;
+            tx.rollback().await?;
+            result
+        })
+        .await?
+    else {
+        return Ok(None);
+    };
+    let roots = roots
+        .into_iter()
+        .map(Child::into_entry)
+        .collect::<CatalogResult<Vec<_>>>()?;
+    let mut directories = BTreeMap::from([(
+        encoded.root.key.clone(),
+        CachedEntries::Memory(Arc::new(roots)),
+    )]);
+    let compiler = ViewCompiler::pinned_for_compilation(snapshot, target.space.clone());
+    let views = compiler.views(&plan).map_err(catalog_error)?;
+    for (channel, days) in histories {
+        if additions[&channel].len() > MAX_NEW_DAYS {
+            continue;
+        }
+        // Only created Works with proven unit dates produce day-only dirty
+        // subtrees. Confirm absent days against the exact saved query before
+        // inserting them (filtered Works need not produce a visible day).
+        let key: DirectoryKey = decode(&channel, MAX_DERIVED_KEY_BYTES)?;
+        let mut ordered = BTreeMap::new();
+        for day in days {
+            let date: DirectoryKey = decode(&day.key, MAX_DERIVED_KEY_BYTES)?;
+            ordered.insert(day_order(&date)?, day.into_entry()?);
+        }
+        for day in &additions[&channel] {
+            let Some((year, month, day_of_month)) = day_order(day)? else {
+                continue;
+            };
+            let sort = Some((year, month, day_of_month));
+            if ordered.contains_key(&sort) {
+                continue;
+            }
+            let found = views
+                .lookup(ViewLookupRequest {
+                    view: plan.definition.identity.clone(),
+                    directory: key.clone(),
+                    generation: plan.generation.clone(),
+                    name: format!("{year:04}-{month:02}-{day_of_month:02}"),
+                })
+                .await
+                .map_err(catalog_error)?;
+            if let Some(value) = found.entry {
+                ordered.insert(sort, entry(value, &key)?);
+            }
+        }
+        let entries: Vec<_> = ordered.into_values().rev().collect();
+        if let Some(time) = entries.first().and_then(|item| item.mtime_ns) {
+            mtimes.insert(channel.clone(), time);
+        }
+        directories.insert(channel, CachedEntries::Memory(Arc::new(entries)));
+    }
+    Ok(Some(Ancestors {
+        plan: encoded.clone(),
+        directories,
+        mtimes,
+    }))
+}
+
+fn day_order(key: &DirectoryKey) -> CatalogResult<Option<(i16, u8, u8)>> {
+    match key.groups.last().map(|group| &group.value) {
+        Some(GroupValue::Date {
+            key: DateGroupKey::Day { year, month, day },
+        }) => Ok(Some((*year, *month, *day))),
+        Some(GroupValue::Date {
+            key: DateGroupKey::Unknown,
+        }) => Ok(None),
+        _ => Err(CatalogError::Invalid),
+    }
 }

@@ -828,6 +828,7 @@ async fn native_channel_same_day_additions_share_history_and_match_full() {
             .await
             .unwrap()
             .unwrap();
+        let before = h.namespace.materialization_count();
         h.root = Box::pin(complete_partial_native(
             &h.catalog,
             &h.mount_id,
@@ -837,6 +838,9 @@ async fn native_channel_same_day_additions_share_history_and_match_full() {
             &["beta"],
         ))
         .await;
+        // Re-render provider siblings and the dirty leaf. The fixed root
+        // and the additive channel calendar use their installed listings.
+        assert_eq!(h.namespace.materialization_count() - before, 2);
         let history = lookup_path(
             &h.catalog,
             &h.mount_id,
@@ -2565,5 +2569,352 @@ async fn exercise_shared_provider_move() {
     ))
     .await;
     drop(snapshot);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "large native directory work regression"]
+async fn native_channel_partial_with_paged_history_matches_full() {
+    use trove_core::library::catalog::{AUTHORED_RELATION, ROLE_PROPERTY};
+    let mut providers = native_providers();
+    providers[1].layout = NativeViewLayout::ChannelDateFlat;
+    let mut h = Box::pin(NativeHarness::with_providers(providers)).await;
+    let owner = h.host.files().owner();
+    let channel = h
+        .library
+        .catalog()
+        .lookup(
+            Some(AUTHOR_TYPE.into()),
+            ExternalId {
+                namespace: "beta".into(),
+                value: "creator-b".into(),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    let authors = h
+        .library
+        .apply(
+            id(),
+            None,
+            (0..15)
+                .map(|i| ItemMutation::Create {
+                    temp_id: format!("author-{i}"),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![AUTHOR_TYPE.into()],
+                    title: "Sibling".into(),
+                    properties: Default::default(),
+                    file: None,
+                })
+                .collect(),
+        )
+        .await
+        .unwrap()
+        .created_items;
+    // Cross both the aggregate assertion probe budget and the 128-day page boundary.
+    for batch in 0..25 {
+        let mut mutations = Vec::new();
+        for n in batch * 32..(batch + 1) * 32 {
+            let work = format!("work-{n}");
+            let (author, days) = if n < 130 {
+                (&channel, n + 1)
+            } else {
+                (&authors[&format!("author-{}", n % 15)], 0)
+            };
+            mutations.push(ItemMutation::Create {
+                temp_id: work.clone(),
+                kind: ItemContentKind::Metadata,
+                types: vec![WORK_TYPE.into()],
+                title: work.clone(),
+                properties: [
+                    (SOURCE_PROVIDER.into(), "beta".into()),
+                    (
+                        TimeField::Published.property().into(),
+                        (JULY_01 - days * DAY_MS).into(),
+                    ),
+                ]
+                .into(),
+                file: None,
+            });
+            mutations.push(ItemMutation::Link {
+                temp_id: id(),
+                parent: ItemRef::Id(author.clone()),
+                child: ItemRef::Temp(work),
+                relation: AUTHORED_RELATION.into(),
+                types: Vec::new(),
+                name: String::new(),
+                properties: [(ROLE_PROPERTY.into(), "creator".into())].into(),
+                order: ItemOrderTarget::End,
+            });
+        }
+        h.library.apply(id(), None, mutations).await.unwrap();
+    }
+    {
+        let snapshot = h
+            .namespace
+            .pin(&h.request.plan, &h.space)
+            .await
+            .unwrap()
+            .unwrap();
+        let next = Box::pin(complete_full_native(
+            &h.catalog,
+            &h.mount_id,
+            &h.request,
+            &snapshot,
+        ))
+        .await;
+        h.root = Box::pin(generation::install_generation(
+            &h.catalog,
+            next,
+            Some(h.root.stamp()),
+        ))
+        .await;
+    }
+    Box::pin(publish_work_media(
+        &h.library,
+        &owner,
+        &h.scratch,
+        "beta",
+        "creator-b",
+        "Creator B",
+        "new-work",
+        "New",
+        "new-clip",
+        "new.mp4",
+        "video",
+        b"new",
+        JULY_02,
+    ))
+    .await;
+    let snapshot = h
+        .namespace
+        .pin(&h.request.plan, &h.space)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = h.namespace.materialization_count();
+    let start = std::time::Instant::now();
+    h.root = Box::pin(complete_partial_native(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        &["beta"],
+    ))
+    .await;
+    let materializations = h.namespace.materialization_count() - before;
+    eprintln!(
+        "native partial 800 historical Works, 16 channels, 1 new day: {:?}, {materializations} materializations",
+        start.elapsed()
+    );
+    assert_eq!(materializations, 2);
+    let channel = lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
+    let page = h
+        .catalog
+        .page(&h.mount_id, channel.occurrence_id, "", 128)
+        .await
+        .unwrap();
+    assert_eq!(page.entries[0].name, "2026-07-02");
+    assert!(page.has_more);
+    let tail = h
+        .catalog
+        .page(&h.mount_id, channel.occurrence_id, &page.through, 128)
+        .await
+        .unwrap();
+    assert_eq!(page.entries.len() + tail.entries.len(), 132);
+    assert!(!tail.has_more);
+    h.root = Box::pin(assert_matches_full(
+        &h.catalog,
+        &h.mount_id,
+        &h.request,
+        &snapshot,
+        h.root,
+        h.compile_floor_ns,
+    ))
+    .await;
+    drop(snapshot);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_channel_refresh_keeps_unknown_last_and_drops_vacated_days() {
+    use trove_core::library::catalog::{AUTHORED_RELATION, ROLE_PROPERTY};
+    let mut providers = native_providers();
+    providers[1].layout = NativeViewLayout::ChannelDateFlat;
+    let mut h = Box::pin(NativeHarness::with_providers(providers)).await;
+    let owner = h.host.files().owner();
+    let author = h
+        .library
+        .catalog()
+        .lookup(
+            Some(AUTHOR_TYPE.into()),
+            ExternalId {
+                namespace: "beta".into(),
+                value: "creator-b".into(),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    h.library
+        .apply(
+            id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "undated".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into()],
+                    title: "Undated".into(),
+                    properties: [(SOURCE_PROVIDER.into(), "beta".into())].into(),
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: id(),
+                    parent: ItemRef::Id(author),
+                    child: ItemRef::Temp("undated".into()),
+                    relation: AUTHORED_RELATION.into(),
+                    types: vec![],
+                    name: String::new(),
+                    properties: [(ROLE_PROPERTY.into(), "creator".into())].into(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let channel = lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta/Creator B").await;
+    let mut moved = String::new();
+    for round in 0..3 {
+        if round == 1 {
+            // Add days on both sides of the current one, plus a same-name sibling.
+            for (label, author, day) in [
+                ("future", "creator-b", 2),
+                ("past", "creator-b", -1),
+                ("sibling", "creator-b2", 1),
+            ] {
+                let (work, _) = Box::pin(publish_work_media(
+                    &h.library,
+                    &owner,
+                    &h.scratch,
+                    "beta",
+                    author,
+                    "Creator B",
+                    label,
+                    label,
+                    label,
+                    "episode.mp4",
+                    "video",
+                    label.as_bytes(),
+                    JULY_01 + day * DAY_MS,
+                ))
+                .await;
+                if label == "future" {
+                    moved = work;
+                }
+            }
+        } else if round == 2 {
+            // One new day must not retain a vacated date from the same change window.
+            h.library
+                .apply(
+                    id(),
+                    None,
+                    vec![ItemMutation::SetProperty {
+                        item: ItemRef::Id(moved.clone()),
+                        key: TimeField::Published.property().into(),
+                        value: Some(JULY_02.into()),
+                    }],
+                )
+                .await
+                .unwrap();
+            Box::pin(publish_work_media(
+                &h.library,
+                &owner,
+                &h.scratch,
+                "beta",
+                "creator-b",
+                "Creator B",
+                "older",
+                "Older",
+                "older",
+                "episode.mp4",
+                "video",
+                b"older",
+                JULY_01 - 2 * DAY_MS,
+            ))
+            .await;
+        }
+        let snapshot = h
+            .namespace
+            .pin(&h.request.plan, &h.space)
+            .await
+            .unwrap()
+            .unwrap();
+        h.root = Box::pin(complete_partial_native(
+            &h.catalog,
+            &h.mount_id,
+            &h.request,
+            &snapshot,
+            h.root,
+            &["beta"],
+        ))
+        .await;
+        let provider = lookup_path(&h.catalog, &h.mount_id, &h.root, "Beta").await;
+        let groups = h
+            .catalog
+            .page(&h.mount_id, provider.occurrence_id, "", 16)
+            .await
+            .unwrap()
+            .entries;
+        assert_eq!(groups.len(), if round == 0 { 1 } else { 2 });
+        let current = groups
+            .iter()
+            .find(|group| group.file_id == channel.file_id)
+            .unwrap();
+        let days = h
+            .catalog
+            .page(&h.mount_id, current.occurrence_id, "", 16)
+            .await
+            .unwrap();
+        let expected: &[&str] = match round {
+            0 => &["2026-07-01", "unknown-date"],
+            1 => &["2026-07-03", "2026-07-01", "2026-06-30", "unknown-date"],
+            _ => &[
+                "2026-07-02",
+                "2026-07-01",
+                "2026-06-30",
+                "2026-06-29",
+                "unknown-date",
+            ],
+        };
+        assert_eq!(
+            days.entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        h.root = Box::pin(assert_matches_full(
+            &h.catalog,
+            &h.mount_id,
+            &h.request,
+            &snapshot,
+            h.root,
+            h.compile_floor_ns,
+        ))
+        .await;
+    }
     h.close().await;
 }

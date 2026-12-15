@@ -52,7 +52,7 @@ impl Namespace {
         &self,
         current: &DerivedBinding,
         target: &DerivedInputVersion,
-        snapshot: Option<&ItemReadSnapshot>,
+        snapshot: Option<&PinnedViewReader<'_>>,
     ) -> CatalogResult<DerivedRefresh> {
         let start = Instant::now();
         let result = self.refresh_plan(current, target, snapshot).await;

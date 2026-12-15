@@ -27,7 +27,7 @@ use weft_storage::{
     },
 };
 
-mod native;
+pub(super) mod native;
 mod retained;
 
 const MAX_LOCATION_PROBES: usize = 2048;
@@ -48,7 +48,7 @@ impl Namespace {
         &self,
         current: &DerivedBinding,
         target: &DerivedInputVersion,
-        snapshot: Option<&ItemReadSnapshot>,
+        snapshot: Option<&PinnedViewReader<'_>>,
     ) -> CatalogResult<DerivedRefresh> {
         let _activity = self.begin_derived_activity();
         let _fg_guard = if snapshot.is_none()
@@ -58,7 +58,22 @@ impl Namespace {
         } else {
             None
         };
-        let result = Box::pin(self.refresh_plan_inner(current, target, snapshot)).await;
+        let result = async {
+            let refresh = Box::pin(self.refresh_plan_inner(
+                current,
+                target,
+                snapshot.map(|pinned| pinned.reads.items()),
+            ))
+            .await?;
+            if let Some(pinned) = snapshot {
+                let ancestors =
+                    Box::pin(native::ancestors(&pinned.reads, current, target, &refresh)).await?;
+                *pinned.native.lock().map_err(|_| CatalogError::Conflict)? =
+                    ancestors.map(Arc::new);
+            }
+            Ok(refresh)
+        }
+        .await;
         if let Err(error) = &result {
             self.record_failure(
                 "plan_refresh",

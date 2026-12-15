@@ -633,6 +633,7 @@ pub struct Namespace {
 struct PinnedViewReader<'a> {
     namespace: &'a Namespace,
     reads: ViewReadSnapshot,
+    native: Mutex<Option<Arc<refresh::native::Ancestors>>>,
     _foreground_guard: Option<pacing::ForegroundRefreshGuard>,
     _activity: Option<crate::search_warmup::OwnedDerivedActivityGuard>,
 }
@@ -865,7 +866,7 @@ impl Namespace {
         directory: &DerivedDirectory,
         after: &str,
         limit: u32,
-        snapshot: Option<&ViewReadSnapshot>,
+        snapshot: Option<&PinnedViewReader<'_>>,
     ) -> CatalogResult<DerivedPage> {
         let _activity = self.begin_derived_activity();
         let _active = self.track_active_generation(binding.generation_id.clone());
@@ -889,7 +890,7 @@ impl Namespace {
         directory: &DerivedDirectory,
         after: &str,
         limit: u32,
-        snapshot: Option<&ViewReadSnapshot>,
+        snapshot: Option<&PinnedViewReader<'_>>,
     ) -> CatalogResult<DerivedPage> {
         if !(1..=128).contains(&limit) || after.len() > MAX_CURSOR_BYTES {
             return Err(CatalogError::Invalid);
@@ -901,7 +902,7 @@ impl Namespace {
         let unpinned = snapshot.is_none().then(|| self.unpinned_cache_for(binding));
         let compiler = match (snapshot, unpinned.as_deref()) {
             (Some(reads), _) => {
-                ViewCompiler::pinned_for_compilation(reads, binding.input.space.clone())
+                ViewCompiler::pinned_for_compilation(&reads.reads, binding.input.space.clone())
             }
             (None, Some(cache)) => ViewCompiler::with_cache(
                 self.owner.clone(),
@@ -911,7 +912,22 @@ impl Namespace {
             ),
             (None, None) => self.compiler(&binding.input, None),
         };
-        let views = compiler.views(&plan).map_err(catalog_error)?;
+        let mut views = compiler.views(&plan).map_err(catalog_error)?;
+        let native = snapshot.and_then(|pinned| {
+            pinned
+                .native
+                .lock()
+                .ok()?
+                .as_ref()
+                .filter(|cache| {
+                    cache.plan == binding.plan
+                        && binding.input.version == *pinned.reads.items().version()
+                })
+                .cloned()
+        });
+        if let Some(ancestors) = &native {
+            views = views.with_retained_group_mtimes(&ancestors.mtimes);
+        }
         let cache = || {
             self.pending_pages
                 .lock()
@@ -925,7 +941,8 @@ impl Namespace {
         let cached = cache()?
             .iter()
             .find(|row| matches(row))
-            .map(|row| row.entries.clone());
+            .map(|row| row.entries.clone())
+            .or_else(|| native.as_ref()?.directories.get(&directory.key).cloned());
         let was_cached = cached.is_some();
         let (page_entries, total, cache_candidate) = match cached {
             Some(cached_entries) => {
@@ -1236,6 +1253,7 @@ impl DerivedNamespace for Namespace {
                 reader: Box::new(PinnedViewReader {
                     namespace: self,
                     reads: ViewReadSnapshot::new(reads),
+                    native: Mutex::default(),
                     _foreground_guard: foreground_guard,
                     _activity: activity,
                 }),
@@ -1359,10 +1377,7 @@ impl DerivedNamespace for PinnedViewReader<'_> {
         current: &'a DerivedBinding,
         target: &'a DerivedInputVersion,
     ) -> DerivedFuture<'a, DerivedRefresh> {
-        Box::pin(
-            self.namespace
-                .observed_refresh(current, target, Some(self.reads.items())),
-        )
+        Box::pin(self.namespace.observed_refresh(current, target, Some(self)))
     }
 
     fn prepare<'a>(
@@ -1370,10 +1385,12 @@ impl DerivedNamespace for PinnedViewReader<'_> {
         encoded: &'a DerivedPlan,
         input: &'a DerivedInputVersion,
     ) -> DerivedFuture<'a, DerivedPlan> {
-        Box::pin(
+        Box::pin(async move {
+            *self.native.lock().map_err(|_| CatalogError::Conflict)? = None;
             self.namespace
-                .prepare_view(encoded, input, Some(self.reads.items())),
-        )
+                .prepare_view(encoded, input, Some(self.reads.items()))
+                .await
+        })
     }
 
     fn page<'a>(
@@ -1385,7 +1402,7 @@ impl DerivedNamespace for PinnedViewReader<'_> {
     ) -> DerivedFuture<'a, DerivedPage> {
         Box::pin(
             self.namespace
-                .directory_page(binding, directory, after, limit, Some(&self.reads)),
+                .directory_page(binding, directory, after, limit, Some(self)),
         )
     }
 }

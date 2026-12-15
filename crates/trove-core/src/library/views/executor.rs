@@ -266,6 +266,7 @@ pub struct Views<'a, R: ViewRead> {
     registry: QueryRegistry,
     definitions: Vec<ViewDefinition>,
     saved: Option<ViewPlan>,
+    retained_group_mtimes: Option<&'a BTreeMap<Vec<u8>, i64>>,
 }
 
 impl<'a, R: ViewRead> Views<'a, R> {
@@ -288,6 +289,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
             registry,
             definitions,
             saved: None,
+            retained_group_mtimes: None,
         })
     }
 
@@ -298,7 +300,16 @@ impl<'a, R: ViewRead> Views<'a, R> {
             registry: QueryRegistry::default(),
             definitions: vec![plan.definition.clone()],
             saved: Some(plan),
+            retained_group_mtimes: None,
         })
+    }
+
+    /// Reuse proven semantic times from an installed native directory. Keys are
+    /// complete serialized child paths, including provider and transparent arms.
+    /// Membership, titles and collision ordinals still come from the current read.
+    pub fn with_retained_group_mtimes(mut self, times: &'a BTreeMap<Vec<u8>, i64>) -> Self {
+        self.retained_group_mtimes = Some(times);
+        self
     }
 
     pub fn definitions(&self) -> &[ViewDefinition] {
@@ -1692,10 +1703,37 @@ impl<'a, R: ViewRead> Views<'a, R> {
             && matches!(key, Grouping::Relation { .. } | Grouping::Property { .. })
             && !rows.is_empty()
         {
-            let values: Vec<GroupValue> = rows.iter().map(|row| row.key.clone()).collect();
-            self.reader
-                .group_latest_mtimes(selection, key, &values)
-                .await?
+            let mut times = BTreeMap::new();
+            let mut values = Vec::new();
+            for row in &rows {
+                if let Some(retained) = self.retained_group_mtimes
+                    && let Some(time) = retained.get(
+                        &serde_json::to_vec(&plan::child_key(
+                            directory,
+                            node,
+                            row.key.clone(),
+                            next,
+                        ))
+                        .map_err(|_| plan::invalid("directory key encoding"))?,
+                    )
+                {
+                    times.insert(
+                        serde_json::to_string(&row.key)
+                            .map_err(|_| plan::invalid("group key encoding"))?,
+                        *time,
+                    );
+                } else {
+                    values.push(row.key.clone());
+                }
+            }
+            if !values.is_empty() {
+                times.extend(
+                    self.reader
+                        .group_latest_mtimes(selection, key, &values)
+                        .await?,
+                );
+            }
+            times
         } else {
             BTreeMap::new()
         };
