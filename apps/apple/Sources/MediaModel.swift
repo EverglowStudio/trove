@@ -119,7 +119,8 @@ final class MediaModel: ObservableObject {
     @Published private var remuxRequest: LibraryRemuxRequest?
     @Published private var explicitVideoIntent: ExplicitVideoIntent?
     @Published private(set) var remuxStreams: [LibraryVideoStream] = []
-    @Published private(set) var remuxSelection: [UInt32] = []
+    @Published private(set) var remuxDraft: LibraryRemuxDraft?
+    var remuxSelection: [UInt32] { remuxDraft?.selected ?? [] }
     @Published private(set) var remuxPending = false
     @Published private(set) var remuxOutputReceived = false
     @Published private(set) var remuxError: Error?
@@ -382,11 +383,8 @@ final class MediaModel: ObservableObject {
     var canSubmitLibraryRemux: Bool {
         guard !transitioning, !quitting, library?.canBrowse == true,
               let request = remuxRequest, request.probe != nil, !request.cancelled,
-              library === request.library, !remuxSelection.isEmpty, remuxSelection.count <= 8 else { return false }
-        return zip(remuxSelection, remuxSelection.dropFirst()).allSatisfy { pair in pair.0 < pair.1 }
-            && remuxSelection.allSatisfy { index in
-                remuxStreams.contains { $0.index == index && $0.index <= 127 && $0.kind != .other }
-            }
+              library === request.library else { return false }
+        return remuxDraft?.canSubmit == true
     }
 
     var canOpenRemuxOriginal: Bool {
@@ -394,16 +392,11 @@ final class MediaModel: ObservableObject {
     }
 
     func selectRemuxStream(_ index: UInt32, selected: Bool) {
-        guard !transitioning, !quitting, remuxRequest?.probe != nil,
-              let stream = remuxStreams.first(where: { $0.index == index }),
-              stream.index <= 127, stream.kind != .other else { return }
+        guard !transitioning, !quitting, let probe = remuxRequest?.probe,
+              remuxDraft?.selectable.contains(index) == true else { return }
         var draft = Set(remuxSelection)
-        if selected {
-            guard draft.count < 8 || draft.contains(index) else { return }
-            draft.insert(index)
-        } else { draft.remove(index) }
-        // Checkbox order is canonical; no inferred tracks or repaired server requests.
-        remuxSelection = draft.sorted()
+        if selected { draft.insert(index) } else { draft.remove(index) }
+        remuxDraft = probe.remuxDraft(streams: Array(draft))
     }
 
     func probeLibraryVideo(_ entry: LibraryEntry) {
@@ -445,7 +438,7 @@ final class MediaModel: ObservableObject {
             try self.requireRemuxCurrent(request)
             request.probe = probe
             self.remuxStreams = probe.streams()
-            self.remuxSelection = []
+            self.remuxDraft = probe.remuxDraft(streams: [])
             self.lifecycle = "Choose tracks for MP4"
         }
     }
@@ -480,7 +473,7 @@ final class MediaModel: ObservableObject {
                     videoContentType: route.videoContentType)
                 try self.requireRemuxCurrent(request)
                 self.remuxStreams = []
-                self.remuxSelection = []
+                self.remuxDraft = nil
                 self.remuxRequest = nil
                 self.lifecycle = "Remux source open"
             } catch {
@@ -856,7 +849,7 @@ final class MediaModel: ObservableObject {
         }
         if remuxRequest !== request { remuxRequest = nil }
         remuxStreams = []
-        remuxSelection = []
+        remuxDraft = nil
         lifecycle = failure == nil ? "Closed" : "Close failed"
         if let failure { throw failure }
     }

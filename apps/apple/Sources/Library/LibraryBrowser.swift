@@ -132,12 +132,11 @@ private struct LibraryRemuxActions: View {
                         Text(facts(stream)).font(.caption).foregroundStyle(.secondary)
                     }
                     .disabled(model.transitioning || model.quitting || !presentation.canBrowse
-                        || stream.kind == .other || stream.index > 127
-                        || (model.remuxSelection.count >= 8 && !model.remuxSelection.contains(stream.index)))
+                        || model.remuxDraft?.selectable.contains(stream.index) != true)
                     .accessibilityIdentifier("trove.library-remux-track.\(stream.index)")
                 }
-                if !model.remuxStreams.isEmpty {
-                    Text("Choose 1–8 tracks. MP4 copies only the selected tracks; no tracks are selected automatically.")
+                if let draft = model.remuxDraft {
+                    Text("Choose 1–\(draft.maxStreams) tracks. MP4 copies only the selected tracks; no tracks are selected automatically.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Create and play MP4") { model.submitLibraryRemux() }
                         .disabled(!model.canSubmitLibraryRemux)

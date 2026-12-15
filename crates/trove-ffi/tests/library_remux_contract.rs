@@ -97,6 +97,17 @@ async fn actual_indices_opaque_probe_five_slots_original_identity_and_output_ran
         assert_eq!(actual.codec, expected.codec);
         assert_eq!(actual.time_base, expected.time_base);
     }
+    let initial = probe.remux_draft(vec![]);
+    assert!(!initial.can_submit);
+    assert_eq!(initial.max_streams, 8);
+    assert_eq!(initial.selectable, [2, 7, 11]);
+    let checked = probe.remux_draft(vec![7, 2]);
+    assert_eq!(checked.selected, [2, 7]);
+    assert!(checked.can_submit);
+    assert_eq!(checked.selectable, [2, 7, 11]);
+    for invalid in [vec![2, 2], vec![19], vec![129], (0..9).collect()] {
+        assert!(!probe.remux_draft(invalid).can_submit);
+    }
     let mut draft = probe.streams();
     draft[0].index = 0;
     assert_eq!(probe.streams()[0].index, 2);
@@ -242,6 +253,44 @@ async fn actual_indices_opaque_probe_five_slots_original_identity_and_output_ran
     );
     assert_eq!(product.close().await.first_error, None);
     assert_eq!(io.close_pending.load(Ordering::Acquire), 0);
+    server.close().await;
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_full_remux_draft_accepts_only_removal_and_never_starts_an_operation() {
+    let h = Harness::open().await;
+    let (item, file) = h.original().await;
+    let control = Control::new(Step::open(), Step::open());
+    let audio = streams()[1].clone();
+    let receipt = remux::VideoProbeReceipt {
+        source: remux::VideoSourceRequest {
+            workspace_id: h.library.space().workspace_id,
+            source_item_id: item.clone(),
+            expected: file.clone(),
+        },
+        producer: producer(),
+        streams: (0..9)
+            .map(|index| remux::VideoStreamInfo {
+                index,
+                ..audio.clone()
+            })
+            .collect(),
+    };
+    *control.probe.outcome.lock().unwrap() = Some(Ok(remux::RemoteRemuxResult::Probed(receipt)));
+    let (server, _, product) = controlled(&h, control.clone()).await;
+    let original = selected(&product, &item, &file).await;
+    let probe = product.probe_video(original).await.unwrap();
+    let mut full = probe.remux_draft((1..9).rev().collect());
+    assert!(full.can_submit);
+    assert_eq!(full.selected, (1..9).collect::<Vec<_>>());
+    assert_eq!(full.selectable, full.selected);
+    full.selected.pop();
+    let revised = probe.remux_draft(full.selected);
+    assert!(revised.can_submit);
+    assert_eq!(revised.selectable, (0..9).collect::<Vec<_>>());
+    assert!(!control.remux.started.is_cancelled());
+    assert_eq!(product.close().await.first_error, None);
     server.close().await;
     h.close().await;
 }

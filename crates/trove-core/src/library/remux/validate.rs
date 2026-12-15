@@ -92,6 +92,11 @@ impl VideoProducer {
 }
 
 impl VideoStreamInfo {
+    /// A valid probe may also describe tracks outside the fixed MP4 recipe.
+    pub fn selectable(&self) -> bool {
+        self.index <= MAX_STREAM_INDEX && self.kind != VideoStreamKind::Other
+    }
+
     pub fn validate(&self) -> Result<(), ConnectError> {
         if !text(&self.codec, MAX_CODEC_BYTES)
             || !text(&self.time_base, MAX_TIME_BASE_BYTES)
@@ -147,7 +152,7 @@ impl RemuxRequest {
                 !probe
                     .streams
                     .iter()
-                    .any(|stream| stream.index == *index && stream.kind != VideoStreamKind::Other)
+                    .any(|stream| stream.index == *index && stream.selectable())
             })
         {
             return Err(invalid());

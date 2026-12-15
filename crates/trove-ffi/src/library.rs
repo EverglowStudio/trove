@@ -22,7 +22,9 @@ pub use capture::*;
 pub use error::LibraryError;
 pub use image::*;
 pub use metrics::LibraryMetric;
-pub use remux::{LibraryVideoStream, LibraryVideoStreamKind, TroveLibraryVideoProbe};
+pub use remux::{
+    LibraryRemuxDraft, LibraryVideoStream, LibraryVideoStreamKind, TroveLibraryVideoProbe,
+};
 pub use thumbnails::*;
 pub use types::*;
 pub use web::{LibraryRangeIo, LibraryRangeIoError, LibraryRangeRequest, LibraryRangeResponse};

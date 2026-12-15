@@ -6,7 +6,7 @@ mod remote;
 use super::{LibraryError, TroveLibrary, TroveLibraryMedia, runtime::Shared};
 use std::sync::{Arc, Weak};
 use trove_core::library::remux::{
-    RemuxRequest, VideoProbeReceipt, VideoStreamInfo, VideoStreamKind,
+    MAX_SELECTED_STREAMS, RemuxRequest, VideoProbeReceipt, VideoStreamInfo, VideoStreamKind,
 };
 
 type Result<T> = std::result::Result<T, LibraryError>;
@@ -62,8 +62,61 @@ pub struct TroveLibraryVideoProbe {
     receipt: VideoProbeReceipt,
 }
 
+/// Checkboxes are a draft. Opening the output still requires a live source proof.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LibraryRemuxDraft {
+    pub selected: Vec<u32>,
+    pub selectable: Vec<u32>,
+    pub can_submit: bool,
+    pub max_streams: u32,
+}
+
+impl TroveLibraryVideoProbe {
+    fn request(&self, streams: Vec<u32>) -> Result<RemuxRequest> {
+        let request = RemuxRequest {
+            source: self.receipt.source.clone(),
+            expected_producer: self.receipt.producer.clone(),
+            streams,
+        };
+        request.validate_for(&self.receipt)?;
+        Ok(request)
+    }
+}
+
 #[uniffi::export]
 impl TroveLibraryVideoProbe {
+    /// Checkbox input is unordered. A submitted command must already be canonical.
+    pub fn remux_draft(&self, mut streams: Vec<u32>) -> LibraryRemuxDraft {
+        let max_streams = MAX_SELECTED_STREAMS as u32;
+        if streams.len() > MAX_SELECTED_STREAMS {
+            return LibraryRemuxDraft {
+                selected: Vec::new(),
+                selectable: Vec::new(),
+                can_submit: false,
+                max_streams,
+            };
+        }
+        streams.sort_unstable();
+        let can_submit = self.request(streams.clone()).is_ok();
+        let selectable = self
+            .receipt
+            .streams
+            .iter()
+            .filter(|stream| {
+                // Selected tracks remain removable when the draft is full.
+                stream.selectable()
+                    && (streams.len() < MAX_SELECTED_STREAMS || streams.contains(&stream.index))
+            })
+            .map(|stream| stream.index)
+            .collect();
+        LibraryRemuxDraft {
+            selected: streams,
+            selectable,
+            can_submit,
+            max_streams,
+        }
+    }
+
     pub fn streams(&self) -> Vec<LibraryVideoStream> {
         self.receipt
             .streams
@@ -102,12 +155,7 @@ pub(super) struct RemuxWork {
 
 impl RemuxWork {
     pub(super) fn new(probe: Arc<TroveLibraryVideoProbe>, streams: Vec<u32>) -> Result<Self> {
-        let request = RemuxRequest {
-            source: probe.receipt.source.clone(),
-            expected_producer: probe.receipt.producer.clone(),
-            streams,
-        };
-        request.validate_for(&probe.receipt)?;
+        let request = probe.request(streams)?;
         Ok(Self { probe, request })
     }
 }

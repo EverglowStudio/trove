@@ -1,5 +1,5 @@
 import { releaseReference } from "@trove/media-ui/bindings";
-import type { LibraryEntry, LibraryVideoStream, MediaState, TroveLibrary, TroveLibraryMedia, TroveLibraryVideoProbe, TroveMediaSession } from "@trove/media-ui/bindings";
+import type { LibraryEntry, LibraryRemuxDraft, LibraryVideoStream, MediaState, TroveLibrary, TroveLibraryMedia, TroveLibraryVideoProbe, TroveMediaSession } from "@trove/media-ui/bindings";
 
 /** Owns the source-only handles and UI draft. Rust owns the command and publication. */
 export class WebLibraryVideo {
@@ -10,7 +10,7 @@ export class WebLibraryVideo {
   private closing: Promise<void> | null = null;
   private phase: "Inspecting" | "Choosing" | "Remuxing" | "Opened" | "Failed" | "Closing" | "Closed" = "Inspecting";
   private tracks: LibraryVideoStream[] = [];
-  private selected = new Set<number>();
+  private draft: LibraryRemuxDraft | null = null;
   private issue: unknown = null;
   private cleanupErrors: unknown[] = [];
   private originalClosed = false;
@@ -31,20 +31,23 @@ export class WebLibraryVideo {
       this.probe = await this.library.probeVideo(this.original);
       if (this.retiring) return;
       this.tracks = this.probe.streams();
+      this.draft = this.probe.remuxDraft([]);
       this.phase = "Choosing";
     });
   }
 
   select(index: number, enabled: boolean): void {
-    if (this.phase !== "Choosing" || this.retiring || !this.tracks.some(track => track.index === index && track.kind !== "Other")) return;
-    if (enabled) this.selected.add(index); else this.selected.delete(index);
+    if (this.phase !== "Choosing" || this.retiring || !this.probe || !this.draft?.selectable.includes(index)) return;
+    const selected = new Set(this.draft.selected);
+    if (enabled) selected.add(index); else selected.delete(index);
+    this.draft = this.probe.remuxDraft([...selected]);
     this.changed();
   }
 
   create(attach: (output: TroveLibraryMedia) => Promise<void>): Promise<void> {
     const probe = this.probe;
-    if (!probe || this.phase !== "Choosing" || this.work || this.retiring || !this.selected.size) return Promise.resolve();
-    const indices = [...this.selected].sort((a, b) => a - b);
+    if (!probe || this.phase !== "Choosing" || this.work || this.retiring || !this.draft?.canSubmit) return Promise.resolve();
+    const indices = this.draft.selected;
     this.phase = "Remuxing";
     return this.launch(async () => {
       if (this.retiring) return;
@@ -113,7 +116,9 @@ export class WebLibraryVideo {
 
   inspect() {
     return { phase: this.phase, itemId: this.entry.itemId, name: this.entry.displayName,
-      tracks: this.tracks, selected: [...this.selected].sort((a, b) => a - b), retiring: this.retiring,
+      tracks: this.tracks, selected: [...(this.draft?.selected ?? [])],
+      selectable: [...(this.draft?.selectable ?? [])],
+      canSubmit: this.draft?.canSubmit ?? false, retiring: this.retiring,
       pending: this.work ? 1 : 0, issue: this.issue, cleanupErrors: [...this.cleanupErrors],
       originalClosed: this.originalClosed, originalState: this.originalState, output: this.output };
   }

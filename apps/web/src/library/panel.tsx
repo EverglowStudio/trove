@@ -90,7 +90,7 @@ function LibraryVideoControls({ library, mount, disabled }: {
         <legend>Tracks to include</legend>
         {video.tracks.map(track => <label key={track.index} className="library-video-track">
           <input type="checkbox" aria-label={`Track ${track.index} ${track.kind}`} checked={video.selected.includes(track.index)}
-            disabled={track.kind === "Other"} onChange={event => library.selectVideoTrack(track.index, event.target.checked)} />
+            disabled={!video.selectable.includes(track.index)} onChange={event => library.selectVideoTrack(track.index, event.target.checked)} />
           <span>Track {track.index} · {track.kind} · {track.codec}
             {track.width !== null && track.height !== null ? ` · ${track.width}×${track.height}` : ""}
             {track.sampleRate !== null ? ` · ${track.sampleRate} Hz` : ""}
@@ -98,7 +98,7 @@ function LibraryVideoControls({ library, mount, disabled }: {
         </label>)}
       </fieldset>}
       {Boolean(video.issue || video.cleanupErrors.length) && <p role="alert">Video work failed. Close it before trying again.</p>}
-      <button className="button" disabled={disabled || video.phase !== "Choosing" || video.pending !== 0 || video.selected.length === 0}
+      <button className="button" disabled={disabled || video.phase !== "Choosing" || video.pending !== 0 || !video.canSubmit}
         onClick={() => { if (mount.current) void library.createMp4(mount.current); }}>Create MP4</button>
       <button className="button" disabled={video.retiring} onClick={() => { void library.closeVideo(); }}>
         {video.pending ? "Cancel video work" : "Close video options"}
