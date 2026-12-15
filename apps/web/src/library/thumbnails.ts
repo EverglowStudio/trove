@@ -1,7 +1,7 @@
 import { releaseReference } from "@trove/media-ui/bindings";
 import type { Api, LibraryEntry, LibraryThumbnailsCloseReport, LibraryView, TroveLibrary } from "@trove/media-ui/bindings";
 import { LibraryThumbnailLayer } from "./thumbnail-layer.ts";
-import { entryKey, isLibraryThumbnailImage } from "./entry.ts";
+import { entryKey, visibleThumbnailEntries } from "./entry.ts";
 
 /** Physical DOM membership and renderer drain. All work/epochs/capacity stay in Rust. */
 export class WebLibraryThumbnails {
@@ -74,10 +74,10 @@ export class WebLibraryThumbnails {
       && Math.max(box.top, port.top, 0) < Math.min(box.bottom, port.bottom, innerHeight));
   }
   private visibleEntries(view: LibraryView): LibraryEntry[] {
-    return view.entries.filter(entry => {
+    return visibleThumbnailEntries(view.entries, view.thumbnails.maxRows, entry => {
       const mount = this.mounts.get(entryKey(entry));
-      return isLibraryThumbnailImage(entry) && mount && this.visible(mount);
-    }).slice(0, view.thumbnails.maxRows);
+      return !!mount && this.visible(mount);
+    });
   }
   private measure(): void {
     if (this.stopped || this.navigating) return;

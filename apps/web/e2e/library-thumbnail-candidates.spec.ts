@@ -1,6 +1,6 @@
 import { expect, test } from "playwright/test";
 import { isImageExtension, isImageFileName } from "../src/images/selection.ts";
-import { isLibraryThumbnailImage } from "../src/library/entry.ts";
+import { isLibraryThumbnailImage, visibleThumbnailEntries } from "../src/library/entry.ts";
 
 type Candidate = Parameters<typeof isLibraryThumbnailImage>[0];
 const entry = (displayName: string, mediaType = "application/octet-stream"): Candidate => ({
@@ -45,4 +45,17 @@ test("unknown generic files and non-file rows are not thumbnail candidates", () 
 test("explicit image MIME remains a thumbnail hint without a known extension", () => {
   expect(isLibraryThumbnailImage(entry("source.bin", "image/png"))).toBe(true);
   expect(isLibraryThumbnailImage(entry("source", "image/tiff"))).toBe(true);
+});
+
+test("scroll and reorder preserve visible aliases within the supplied row limit", () => {
+  const image = (id: string) => ({ ...entry(id + ".png"), itemId: "image", entryId: id });
+  const first = image("a");
+  const second = image("b");
+  const last = image("c");
+  const other = { ...entry("other.bin"), itemId: "other", entryId: null };
+  const page = [first, other, second, last];
+  expect(visibleThumbnailEntries(page, 0, () => true)).toEqual([]);
+  expect(visibleThumbnailEntries(page, 2, () => true)).toEqual([first, second]);
+  expect(visibleThumbnailEntries(page, 2, row => row !== first)).toEqual([second, last]);
+  expect(visibleThumbnailEntries([last, first, second], 1, () => true)).toEqual([last]);
 });

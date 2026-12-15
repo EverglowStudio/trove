@@ -7,3 +7,14 @@ export function isLibraryThumbnailImage(entry: Pick<LibraryEntry, "kind" | "file
   return entry.kind === "File" && entry.file !== null
     && (entry.file.mediaType.startsWith("image/") || isImageFileName(entry.displayName));
 }
+
+/** Visit only image candidates, in the current Rust page order. */
+export function visibleThumbnailEntries(entries: readonly LibraryEntry[], maxRows: number,
+  isVisible: (entry: LibraryEntry) => boolean): LibraryEntry[] {
+  const rows: LibraryEntry[] = [];
+  for (const entry of entries) {
+    if (rows.length >= maxRows) break;
+    if (isLibraryThumbnailImage(entry) && isVisible(entry)) rows.push(entry);
+  }
+  return rows;
+}
