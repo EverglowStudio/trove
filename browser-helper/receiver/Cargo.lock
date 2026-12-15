@@ -718,7 +718,7 @@ dependencies = [
 [[package]]
 name = "rust-state"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/rust-state.git?rev=9583107116c928d88585c59775f2de285f2e8947#9583107116c928d88585c59775f2de285f2e8947"
+source = "git+https://github.com/EverglowStudio/rust-state.git?rev=359b0148436fc6365de3217c5df4a35e6b6ecfa5#359b0148436fc6365de3217c5df4a35e6b6ecfa5"
 dependencies = [
  "serde",
 ]
