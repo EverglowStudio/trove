@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -98,6 +99,21 @@ def checkout(root: Path) -> dict:
                                   if name and (root / name).is_file()}}
 
 
+def runtime_sources(data: dict, platform: Path) -> dict[str, str]:
+    deps = tomllib.loads((platform / "Cargo.toml").read_text())["workspace"]["dependencies"]
+    selected = {}
+    for name in ("rust-runtime", "rust-state"):
+        url = f"https://github.com/EverglowStudio/{name}.git"
+        pin = deps[name]
+        rev = pin.get("rev", "")
+        package = unique(data, name)
+        if (pin.get("git") != url or not re.fullmatch("[0-9a-f]{40}", rev)
+                or package["source"] != f"git+{url}?rev={rev}#{rev}"):
+            raise RuntimeError(f"{name} must match the public Git revision pinned by Weft")
+        selected[name] = package["id"]
+    return selected
+
+
 def sources(offline: bool = False) -> dict:
     data = metadata(ROOT / "Cargo.toml", offline)
     for key in ("target_directory", "build_directory"):
@@ -150,6 +166,6 @@ def sources(offline: bool = False) -> dict:
         inputs.update({f"crates/{name}/{path}": value
                        for path, value in hashes(ROOT / "crates" / name).items()})
     return {"trove": {"root": str(ROOT), "revision": output(["git", "rev-parse", "HEAD"])}, "platform": platform_git, "platform_source": source,
-            "uniffi": fork_git, "uniffi_gitlink": gitlink[2],
+            "uniffi": fork_git, "uniffi_gitlink": gitlink[2], "runtime": runtime_sources(data, root),
             "generator_manifest": str(manifest), "generator_lock": digest(manifest.with_name("Cargo.lock")),
             "cargo_target_directory": data["target_directory"], "trove_inputs": inputs}

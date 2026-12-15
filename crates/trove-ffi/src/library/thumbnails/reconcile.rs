@@ -7,9 +7,9 @@ use crate::library::{
     LIBRARY_PAGE_SIZE, LibraryEntry, LibraryError,
     runtime::{Shared, entry},
 };
+use rust_runtime::BoxFuture;
 use std::sync::Arc;
 use trove_core::library::{ItemChildrenAnchor, ItemSpaceState, Library};
-use uniffi::async_runtime::BoxFuture;
 use weft_core::{
     ErrorCode,
     client::Client,

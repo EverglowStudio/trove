@@ -10,9 +10,9 @@ use crate::library::{
     runtime::{Backing, Media, Reservation, Runtime, Shared},
 };
 use futures::{StreamExt, stream::FuturesUnordered};
+use rust_runtime::BoxFuture;
 use std::sync::{Arc, Mutex};
 use trove_core::library::preview::{PreviewRequest, ThumbnailRequest};
-use uniffi::async_runtime::BoxFuture;
 use weft_core::{
     CancellationToken,
     client::Client,

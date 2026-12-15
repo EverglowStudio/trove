@@ -7,8 +7,8 @@ use super::{
     TroveLibraryMedia,
     runtime::{Backing, Media, Runtime, record},
 };
+use rust_runtime::{BoxFuture, SendOutsideWasm, SyncOutsideWasm};
 use std::sync::{Arc, Mutex, Weak, atomic::Ordering};
-use uniffi::async_runtime::{BoxFuture, SendOutsideWasm, SyncOutsideWasm};
 use weft_core::{
     client::Client,
     items::{GetItem, ItemFile, ItemSpaceKey},

@@ -3,6 +3,7 @@ use bytes::Bytes;
 use http::{Request, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
+use rust_runtime::BoxFuture;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -12,7 +13,6 @@ use trove_ffi::{
     LibraryRangeIo, LibraryRangeIoError as Error, LibraryRangeRequest, LibraryRangeResponse,
     MediaReadCancellation,
 };
-use uniffi::async_runtime::BoxFuture;
 
 #[derive(Default)]
 pub struct RangeIo {

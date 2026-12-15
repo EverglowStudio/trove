@@ -5,8 +5,8 @@ pub use types::*;
 
 use crate::{MediaError, MediaReadCancellation, TroveMediaLease, TroveMediaSession};
 use futures::StreamExt;
+use rust_runtime::BoxStream;
 use std::sync::{Arc, Mutex, MutexGuard};
-use uniffi::async_runtime::BoxStream;
 use weft_media::images as image;
 
 #[uniffi::export]

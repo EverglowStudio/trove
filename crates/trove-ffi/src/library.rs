@@ -24,8 +24,8 @@ pub use thumbnails::*;
 pub use types::*;
 pub use web::{LibraryRangeIo, LibraryRangeIoError, LibraryRangeRequest, LibraryRangeResponse};
 
+use rust_runtime::BoxStream;
 use std::sync::Arc;
-use uniffi::async_runtime::BoxStream;
 
 /// One current directory page, one product Client, and owned media shutdown.
 #[derive(uniffi::Object)]

@@ -1,6 +1,6 @@
 use crate::{MediaError, SourceDescriptor, SourceRead};
+use rust_runtime::{BoxFuture, CancellationToken, SendOutsideWasm, SyncOutsideWasm};
 use std::sync::Arc;
-use uniffi::async_runtime::{BoxFuture, CancellationToken, SendOutsideWasm, SyncOutsideWasm};
 
 /// An observation of the real Rust work cancellation signal. It does not own a second job.
 #[derive(uniffi::Object)]

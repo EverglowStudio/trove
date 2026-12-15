@@ -1,8 +1,8 @@
 //! Typed progress on the existing native Library and its workspace-scoped Management owner.
 use super::{LibraryError, LibraryJobPhase, LibraryJobProgress, LibraryJobTotalKind, TroveLibrary};
 use futures::{TryStreamExt, stream};
+use rust_runtime::BoxStream;
 use trove_management::api::{JobProgress, TaskPhase, TaskTotalKind};
-use uniffi::async_runtime::BoxStream;
 
 impl From<JobProgress> for LibraryJobProgress {
     fn from(job: JobProgress) -> Self {

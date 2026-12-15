@@ -1,9 +1,9 @@
 use super::super::preview::remote::{self, Failure};
 use super::*;
 use output::{Output, Publication};
+use rust_runtime::BoxFuture;
 use std::future::{Future, pending};
 use trove_core::library::preview::{self as wire, PreviewRequest};
-use uniffi::async_runtime::BoxFuture;
 use weft_core::items::GetItem;
 
 type Validation = (u64, Result<()>);

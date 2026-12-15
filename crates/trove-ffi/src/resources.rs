@@ -1,7 +1,7 @@
 use crate::{MediaError, MediaReadCancellation};
 use futures::future::{Either, select};
+use rust_runtime::CancellationToken;
 use std::sync::{Arc, Mutex};
-use uniffi::async_runtime::CancellationToken;
 
 /// Dropping this object cancels unconsumed work. Actual I/O retains its Rust reservation.
 #[derive(uniffi::Object)]

@@ -14,9 +14,9 @@ use super::{
 };
 use crate::ImageViewport;
 use output::Output;
+use rust_runtime::BoxStream;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tokio::sync::{oneshot, watch};
-use uniffi::async_runtime::BoxStream;
 use weft_core::{
     CancellationToken,
     client::Client,
@@ -198,7 +198,8 @@ impl Selection {
         let selection = self.clone();
         let work = weft_core::spawn(control::run(selection, client, backing));
         let selection = self.clone();
-        weft_core::spawn(async move {
+        // The completion channel owns the close result after the initiator leaves.
+        drop(weft_core::spawn(async move {
             if work.wait().await.is_err() {
                 let mut state = selection.lock();
                 state.report.operation_settled = false;
@@ -219,7 +220,7 @@ impl Selection {
                 parent.image_finished(&report);
             }
             complete.finish(report);
-        });
+        }));
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

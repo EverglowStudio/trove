@@ -5,8 +5,8 @@ pub mod types;
 
 pub use types::*;
 
+use rust_runtime::BoxStream;
 use std::sync::Arc;
-use uniffi::async_runtime::BoxStream;
 
 #[derive(uniffi::Object)]
 pub struct TroveCaptureSession {

@@ -42,6 +42,9 @@ def validate_host(origin: dict, graph: dict) -> None:
         if (Path(package["manifest_path"]).resolve() != fork / name / "Cargo.toml"
                 or package["source"] != origin["platform_source"]):
             raise RuntimeError(f"生成宿主 {name} 与实际 Weft runtime/宏/生成器不同源")
+    for name, package_id in origin["runtime"].items():
+        if unique(graph, name)["id"] != package_id:
+            raise RuntimeError(f"Generated Web host uses a different {name}")
     media = unique(graph, "weft-media")
     if (Path(media["manifest_path"]).resolve() != Path(origin["platform"]["root"]) / "crates/weft-media/Cargo.toml"
             or media["source"] != origin["platform_source"]):

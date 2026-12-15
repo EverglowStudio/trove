@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use futures::StreamExt;
+use rust_runtime::BoxFuture;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -8,7 +9,6 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
 use trove_ffi::*;
-use uniffi::async_runtime::BoxFuture;
 
 #[tokio::test]
 async fn real_file_buffers_and_host_copies_keep_close_pending_until_disposed() {

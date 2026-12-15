@@ -16,8 +16,8 @@ pub use source::{MediaByteSource, MediaReadCancellation};
 pub use types::*;
 
 use futures::StreamExt;
+use rust_runtime::BoxStream;
 use std::sync::{Arc, Mutex};
-use uniffi::async_runtime::BoxStream;
 
 uniffi::setup_scaffolding!();
 

@@ -4,8 +4,8 @@ pub use types::*;
 
 use crate::{BudgetUsage, TroveMediaSession};
 use futures::StreamExt;
+use rust_runtime::BoxStream;
 use std::sync::Arc;
-use uniffi::async_runtime::BoxStream;
 use weft_archive as archive;
 
 #[derive(uniffi::Object)]

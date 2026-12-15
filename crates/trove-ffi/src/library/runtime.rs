@@ -10,12 +10,12 @@ use super::{
     image::{ImageSelectionKey, Selection, TroveLibraryImage},
 };
 use futures::{StreamExt, future::join_all};
+use rust_runtime::BoxFuture;
+use rust_runtime::BoxStream;
 use std::future::{Future, pending};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use trove_core::library::Library;
-use uniffi::async_runtime::BoxFuture;
-use uniffi::async_runtime::BoxStream;
 use weft_core::{
     CancellationToken,
     items::{ItemContentKind, ItemEntry, ItemFile, ItemSpaceKey},
@@ -306,7 +306,8 @@ impl Runtime {
         let worker = weft_core::spawn(run(shared, library, client, backing, rx, capture));
         let final_state = runtime.shared.clone();
         let final_capture = runtime.capture.clone();
-        weft_core::spawn(async move {
+        // The completion channel owns the close result after the initiator leaves.
+        drop(weft_core::spawn(async move {
             let report = match worker.wait().await {
                 Ok(report) => report,
                 Err(_) => {
@@ -335,7 +336,7 @@ impl Runtime {
             state.view.error = report.first_error;
             final_state.publish(&state);
             complete.finish(report);
-        });
+        }));
         runtime
     }
 

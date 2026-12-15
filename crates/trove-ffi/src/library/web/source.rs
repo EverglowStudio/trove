@@ -1,10 +1,10 @@
 use super::{LibraryRangeIo, LibraryRangeIoError, LibraryRangeRequest, LibraryRangeResponse};
+use rust_runtime::BoxFuture;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use tokio::sync::Mutex as AsyncMutex;
-use uniffi::async_runtime::BoxFuture;
 use weft_core::{CancellationToken, client::Client, file_reads::ReadTicket};
 use weft_media::{
     MediaError, MediaResult, MediaSource, READ_BLOCK_BYTES, ReadChannel, Representation,
