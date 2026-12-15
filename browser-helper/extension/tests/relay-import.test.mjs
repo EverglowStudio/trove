@@ -226,6 +226,20 @@ test("uncertain writes only Get the original operation, with or without a lost j
   assert.deepEqual(f.ops(), ["list", "get", "confirm", "dispatch", "get"]);
 });
 
+test("inspection errors survive reconciliation until the accepted receipt advances", async () => {
+  const existing = { ...prior, state: "accepted" };
+  for (const patch of [{}, { revision: 6 }, { ready_digest: ready }, { error_message: "inspection_rejected" }]) {
+    const f = fixture({ existing, override(op) {
+      if (op.op === "inspect") return { type: "error", code: "conflict" };
+      if (op.op === "get") return external({ ...existing, ...patch });
+    } });
+    const { result } = await f.run(message);
+    assert.deepEqual(f.ops(), ["list", "inspect", "get"]);
+    assert.deepEqual(result, Object.keys(patch).length ? external({ ...existing, ...patch })
+      : { type: "error", code: "conflict", operation_id: existing.operation_id });
+  }
+});
+
 test("space upstream calls, coalesce duplicate clicks and allow other items to progress while polling", async () => {
   const pause = Promise.withResolvers(), sleeping = Promise.withResolvers();
   let inspections = 0;

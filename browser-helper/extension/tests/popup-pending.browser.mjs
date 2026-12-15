@@ -466,6 +466,60 @@ test("popup import preserves selected ordinals and queries original commands aft
   }
 });
 
+test("passive reads preserve an inspect failure until the accepted operation advances", { timeout: 30_000 }, async (t) => {
+  const { server, origin } = await popupServer();
+  let browser;
+  const state = { nodes: [{ node_id: "fixture", label: "Fixture", kind: "local", online: true }], host_connected: true };
+  const ref = { target_node_id: "fixture", provider: "trove.relay" };
+  const operation_id = uuidv7();
+  let receipt = { ...ref, operation_id, target: "asset", state: "accepted", revision: 4 };
+  const worker = await bootBackground(t, { onBridgeRequest(action) {
+    if (action.kind === "get_bridge_state") return { type: "bridge_state", state };
+    const op = action.operation;
+    if (op.op === "list") return { type: "external_operations", operations: [receipt] };
+    assert.equal(op.operation_id, operation_id);
+    if (op.op === "inspect") return { type: "error", code: "missing_route" };
+    assert.equal(op.op, "get");
+    return { type: "external_operation", result: receipt };
+  } });
+  const push = () => worker.listeners.portMessage[0]({ version: 1, type: "bridge_state", state });
+  const sender = { id: worker.extId, url: "chrome-extension://" + worker.extId + "/popup.html" };
+  const send = (message) => new Promise((resolve) => {
+    if (!worker.listeners.onMessage[0](message, sender, resolve)) resolve({});
+  });
+  try {
+    push();
+    const reply = await send({ type: "relay_import", action: { kind: "external_operation", ...ref, operation: {
+      op: "select", operation_id, command_id: uuidv7(), target: "asset", selected_key: "asset",
+      origin_provider: "source", origin_source_target: "work", work_external_id: "work",
+      action_kind: "download", selection_json: "{}"
+    } } });
+    assert.equal(reply.result.code, "missing_route");
+    receipt = { ...receipt, quote: { display_name: "Checked.zip" } };
+    browser = await chromium.launch({ channel: "chrome", headless: true });
+    const page = await browser.newPage();
+    page.setDefaultTimeout(8000);
+    await syntheticPlatform(page, origin, send);
+    await openPopup(page, origin);
+    await page.locator("#tab-btn-tasks").click();
+    const list = page.locator("#tasks-list");
+    // The title only appears once the passive Get has been rendered.
+    await list.getByText("Checked.zip", { exact: true }).waitFor();
+    assert.match(await list.innerText(), /目标节点缺少可用线路/);
+    assert.equal(await page.locator("#tasks-badge").isVisible(), false);
+    assert.match(await page.locator("#mini-job-text").textContent(), /目标节点缺少可用线路/);
+
+    receipt = { ...receipt, revision: 5 };
+    push();
+    await page.evaluate((frame) => globalThis.fixturePush(frame), worker.pushedToUi.at(-1));
+    await list.getByText("上游已受理", { exact: true }).waitFor();
+    assert.equal(await page.locator("#tasks-badge").innerText(), "1");
+  } finally {
+    await browser?.close();
+    await new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); });
+  }
+});
+
 test("popup relay import follows the same native operation across a closed popup and worker restart", { timeout: 30_000 }, async (t) => {
   const { server, origin } = await popupServer();
   let browser;

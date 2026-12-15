@@ -182,7 +182,10 @@ export function createRelayImport({
         if (!result || ["unconfirmed", "external_operation_uncertain"].includes(result.type)
             || ["unconfirmed", "host_unavailable", "node_offline", "conflict"].includes(result.code)) {
           const checked = await get();
-          if (checked.result.type === "external_operation") frame = checked;
+          const found = checked.result.type === "external_operation" && checked.result.result;
+          // The unchanged dispatch receipt cannot confirm a failed inspection.
+          if (found && (operation.op !== "inspect" || found.revision > receipt.revision
+              || found.ready_digest || stopped(found))) frame = checked;
           else if (["unconfirmed", "external_operation_uncertain"].includes(result?.type)) {
             frame = { ...frame, result: { ...result, operation_id, target_node_id, provider,
               external_op: operation.op, command_id: operation.command_id } };

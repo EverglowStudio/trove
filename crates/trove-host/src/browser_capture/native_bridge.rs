@@ -371,21 +371,7 @@ impl TroveHost {
                                                 let rt = handle_runtime.clone();
                                                 let tx = refresh_tx.clone();
                                                 let stop = cb_stop.clone();
-                                                async move {
-                                                    let refresh = !matches!(&request.action, BridgeAction::GetJob { .. } | BridgeAction::SubmitCapture { .. });
-                                                    let response = rt.handle_request(request).await;
-                                                    if refresh && !stop.is_cancelled() {
-                                                        let snap = tokio::select! {
-                                                            biased;
-                                                            _ = stop.cancelled() => None,
-                                                            snap = rt.collect_snapshot() => Some(snap),
-                                                        };
-                                                        if let Some(snap) = snap {
-                                                            let _ = tx.send_replace(snap);
-                                                        }
-                                                    }
-                                                    response
-                                                }
+                                                async move { rt.handle_request(request, &tx, &stop).await }
                                             },
                                             &session_stop,
                                         )
@@ -640,8 +626,24 @@ impl BridgeRuntime {
         }
     }
 
-    async fn handle_request(&self, request: BridgeRequestFrame) -> BridgeResponseFrame {
-        let req_id = request.request_id.clone();
+    async fn handle_request(
+        &self,
+        request: BridgeRequestFrame,
+        updates: &watch::Sender<BridgeStateSnapshot>,
+        stop: &CancellationToken,
+    ) -> BridgeResponseFrame {
+        // A snapshot prompts the popup to read outstanding receipts. Read-only
+        // requests must never feed another snapshot back into that cycle.
+        let refresh = match &request.action {
+            BridgeAction::JobAction { .. }
+            | BridgeAction::CreateSubscription { .. }
+            | BridgeAction::UpdateSubscription { .. } => true,
+            BridgeAction::ExternalOperation { operation, .. } => !matches!(
+                operation,
+                ExternalOperationAction::Get { .. } | ExternalOperationAction::List { .. }
+            ),
+            _ => false,
+        };
         let result = match request.action {
             BridgeAction::GetJob {
                 node_id,
@@ -753,10 +755,17 @@ impl BridgeRuntime {
                 block_reason: None,
             },
         };
+        if refresh {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => {}
+                snap = self.collect_snapshot() => { updates.send_replace(snap); }
+            }
+        }
         BridgeResponseFrame {
             version: 1,
             kind: BridgeResponseKind::BridgeResponse,
-            request_id: req_id,
+            request_id: request.request_id,
             result,
         }
     }
@@ -4474,6 +4483,12 @@ mod tests {
                                     .unwrap()
                             };
                             let reply_bytes = match path.as_str() {
+                                "/trove.management.v1.ManagementService/ListRoutes" => {
+                                    RouteList::default().encode_to_vec()
+                                }
+                                "/trove.management.v1.ManagementService/GetSubscriptionCapabilities" => {
+                                    SubscriptionCapabilities::default().encode_to_vec()
+                                }
                                 "/trove.management.v1.ManagementService/ListPlugins" => {
                                     api::Plugins {
                                         plugins: vec![
@@ -5218,13 +5233,19 @@ mod tests {
             }],
         };
 
+        let (updates, mut snapshots) = watch::channel(BridgeStateSnapshot::default());
+        let stop = CancellationToken::new();
         let send = |action: BridgeAction| {
-            runtime.handle_request(BridgeRequestFrame {
-                version: 1,
-                kind: trove_browser_helper::native::BridgeRequestKind::BridgeRequest,
-                request_id: uuid::Uuid::now_v7().to_string(),
-                action,
-            })
+            runtime.handle_request(
+                BridgeRequestFrame {
+                    version: 1,
+                    kind: trove_browser_helper::native::BridgeRequestKind::BridgeRequest,
+                    request_id: uuid::Uuid::now_v7().to_string(),
+                    action,
+                },
+                &updates,
+                &stop,
+            )
         };
 
         let base_select = |target: &str| ExternalOperationAction::Select {
@@ -5623,6 +5644,7 @@ mod tests {
         );
 
         // Normal Dispatch succeeds!
+        snapshots.mark_unchanged();
         let dispatch_resp = send(BridgeAction::ExternalOperation {
             target_node_id: "nas-remote-1".into(),
             provider: "trove.relay-provider".into(),
@@ -5643,6 +5665,23 @@ mod tests {
         };
         assert_eq!(dispatched.state, ExternalOperationState::Accepted);
         assert_eq!(dispatched.revision, 5);
+        assert!(snapshots.has_changed().unwrap());
+        assert_eq!(snapshots.borrow_and_update().nodes.len(), 2);
+
+        // A popup follows this push with Get on the still-unpublished import.
+        let lookup = send(BridgeAction::ExternalOperation {
+            target_node_id: "nas-remote-1".into(),
+            provider: "trove.relay-provider".into(),
+            operation: ExternalOperationAction::Get {
+                operation_id: op_id.clone(),
+            },
+        })
+        .await;
+        assert_eq!(
+            lookup.result,
+            BridgeResult::ExternalOperation { result: dispatched }
+        );
+        assert!(!snapshots.has_changed().unwrap());
 
         // The first 16 operations share the target but belong to another work.
         // The requested work must recover its operation from the second page.
@@ -5717,6 +5756,10 @@ mod tests {
             }
         );
 
+        assert!(
+            !snapshots.has_changed().unwrap(),
+            "List must not push state"
+        );
         let inspect_resp = send(BridgeAction::ExternalOperation {
             target_node_id: "nas-remote-1".into(),
             provider: "trove.relay-provider".into(),
@@ -5735,6 +5778,10 @@ mod tests {
             );
         };
         assert_eq!(inspected.ready_digest.as_deref().map(str::len), Some(64));
+        assert!(
+            snapshots.has_changed().unwrap(),
+            "Inspect updates the receipt"
+        );
 
         // Publish automatically resolves ready_digest from GetOperation when omitted!
         let publish_resp = send(BridgeAction::ExternalOperation {
