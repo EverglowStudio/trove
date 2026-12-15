@@ -1,5 +1,304 @@
 use super::*;
 use crate::store::subscriptions::{Admission, history_priority, runtime_wire};
+use serde_json::{Value, json};
+use weft_core::items::{GetItem, ItemQuery, ItemQueryScope};
+use weft_plugin_sdk::{
+    DiscoveryFrame, ReadFrame, Target, incremental_discovery::Start as Boundary,
+};
+
+const SOURCE: &str = "creator/history-file";
+const FILE: &str = "earlier-file";
+const CONTENT: &[u8] = b"history bytes from the synthetic provider";
+const HEAD: &[u8] = b"\0ordinary\xff";
+const CURSOR: &str = "opaque/頁+1";
+const SINCE: &str = "2026-01-01T00:00:00Z";
+
+#[derive(Clone)]
+struct HistoryPlugin(std::sync::mpsc::Sender<DiscoverRequest>);
+
+fn history_file() -> Target {
+    let metadata = json!({
+        "author":{"external_id":{"namespace":CAPABLE_PROVIDER,"value":SOURCE}},
+        "work":{"external_id":{"namespace":CAPABLE_PROVIDER,"value":"earlier-work"},"title":"Earlier work"},
+        "media":{"external_id":{"namespace":CAPABLE_PROVIDER,"value":FILE},"name":"earlier.bin","kind":"file"}
+    });
+    Target {
+        id: FILE.into(),
+        display_name: "earlier.bin".into(),
+        size: Some(CONTENT.len() as u64),
+        version: "v1".into(),
+        public_metadata: serde_json::to_vec(&metadata).unwrap(),
+        ..Default::default()
+    }
+}
+
+impl Plugin for HistoryPlugin {
+    fn manifest(&self) -> Manifest {
+        let mut meta = capable_metadata();
+        meta.subscriptions.as_mut().unwrap().targets[0].continuous_history = true;
+        StubPlugin {
+            plugin_id: CAPABLE_PROVIDER.into(),
+            artifact: "v1".into(),
+            metadata: serde_json::to_vec(&meta).unwrap(),
+        }
+        .manifest()
+    }
+
+    async fn discover_stream(
+        &self,
+        call: Call,
+        request: DiscoverRequest,
+    ) -> std::result::Result<DiscoveryStream, ConnectError> {
+        let entry = match request.target.as_str() {
+            SOURCE => Target {
+                id: SOURCE.into(),
+                display_name: "Creator".into(),
+                directory: true,
+                version: "v1".into(),
+                ..Default::default()
+            },
+            FILE if request.describe_only => history_file(),
+            _ => {
+                return Err(ConnectError::invalid_argument(
+                    "unexpected discovery target",
+                ));
+            }
+        };
+        let mut frame = DiscoveryFrame {
+            invocation: Some(call.invocation).into(),
+            sequence: 1,
+            r#final: true,
+            entry: Some(entry).into(),
+            ..Default::default()
+        };
+        if !request.describe_only {
+            frame.candidate_checkpoint = match &request.incremental.start {
+                None => HEAD.to_vec(),
+                Some(Boundary::Checkpoint(_)) => b"new-head".to_vec(),
+                Some(Boundary::Backfill(range)) => {
+                    let through: Value = serde_json::from_slice(&range.through)
+                        .map_err(|_| ConnectError::invalid_argument("history range"))?;
+                    if through["cursor"].is_null() {
+                        frame.targets.push(history_file());
+                        frame.confirmed_skips = 1;
+                        serde_json::to_vec(&json!({"cursor":CURSOR,"scanned":2})).unwrap()
+                    } else {
+                        br#"{"cursor":null,"scanned":0}"#.to_vec()
+                    }
+                }
+            };
+            self.0.send(request).unwrap();
+        }
+        Ok(Box::pin(futures::stream::iter([Ok(frame)])))
+    }
+
+    async fn read(
+        &self,
+        call: Call,
+        request: ReadRequest,
+    ) -> std::result::Result<PluginStream, ConnectError> {
+        if request.target.id != FILE {
+            return Err(ConnectError::invalid_argument("unexpected read target"));
+        }
+        Ok(Box::pin(futures::stream::iter([
+            Ok(ReadFrame {
+                invocation: Some(call.invocation.clone()).into(),
+                sequence: 1,
+                data: CONTENT.to_vec(),
+                ..Default::default()
+            }),
+            Ok(ReadFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 2,
+                offset: CONTENT.len() as u64,
+                complete: true,
+                ..Default::default()
+            }),
+        ])))
+    }
+}
+
+async fn assert_persisted_file(host: &TestHost) {
+    let library = Library::local(host.owner.clone(), SPACE);
+    let catalog = library.catalog();
+    let works = catalog
+        .works(
+            ItemQuery {
+                scope: ItemQueryScope::All,
+                predicate: Default::default(),
+                order: vec![],
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(works.entries.len(), 1);
+    let work = &works.entries[0].item;
+    assert_eq!(work.title, "Earlier work");
+    let files = catalog.files_for_work(&work.id).await.unwrap();
+    assert_eq!(files.len(), 1);
+    let file = host
+        .owner
+        .item_get_file_meta(GetItem {
+            space: library.space(),
+            item_id: files[0].summary.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(file.hash, blake3::hash(CONTENT).to_hex().as_str());
+    let path = host._files.ready_path(&file.hash).await.unwrap();
+    assert_eq!(tokio::fs::read(path).await.unwrap(), CONTENT);
+}
+
+async fn history_subscription(host: &TestHost) -> SubscriptionKey {
+    let mut draft = base_draft(
+        &host.management.store.node_id,
+        CAPABLE_PROVIDER,
+        SOURCE,
+        None,
+    );
+    draft.config.enabled = false;
+    draft.config.filters.include_attachments = Some(true);
+    draft.config.initial_window = Some(SubscriptionInitialWindow::Since(
+        "2026-01-01 08:00:00+08:00".into(),
+    ));
+    let key = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .key
+        .into_option()
+        .unwrap();
+    // The history file is also an ordinary retry. Its publication must not consume that retry.
+    host.management
+        .seed_subscription_runtime(SeedSubscriptionRuntimeRequest {
+            key: Some(key.clone()).into(),
+            skip_keys: vec!["skip".into()],
+            retry_keys: vec![FILE.into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    host.management
+        .set_subscription_enabled(SetSubscriptionEnabledRequest {
+            command_id: id(),
+            key: Some(key.clone()).into(),
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    key
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_history_publishes_over_uds_and_preserves_the_next_incremental_request() {
+    let (tx, listings) = std::sync::mpsc::channel();
+    let plugin = HistoryPlugin(tx);
+    let now = utc_ms("2026-12-15T00:00:00Z");
+    let mut host = TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
+    host.attach_plugin(plugin.clone()).await;
+    let key = history_subscription(&host).await;
+    let run = async |host: &TestHost, history: bool| {
+        host.management
+            .check_subscription_mode_for_test(SPACE, &key.item_id, history)
+            .await
+            .unwrap();
+        let state = host
+            .management
+            .get_subscription(key.clone())
+            .await
+            .unwrap()
+            .runtime
+            .into_option()
+            .unwrap();
+        assert!(state.active_command_id.is_none(), "{state:?}");
+        let request = listings.try_recv().expect("expected a plugin listing");
+        assert_eq!(request.target, SOURCE);
+        assert!(request.cursor.is_empty());
+        let context: Value = serde_json::from_slice(&request.context).unwrap();
+        assert_eq!(context["filters"]["include_attachments"], true);
+        assert_eq!(context["skip_keys"], json!(["skip"]));
+        if history {
+            assert!(context.get("retry_keys").is_none());
+            assert!(context.get("completed_target_keys").is_none());
+        } else {
+            assert_eq!(context["retry_keys"], json!([FILE]));
+        }
+        (request.incremental.into_option().unwrap().start, state)
+    };
+
+    let (initial, head) = run(&host, false).await;
+    assert!(initial.is_none());
+    assert_eq!(head.checkpoint, HEAD);
+    assert!(head.backfills.is_empty());
+    let due = now + 3_600_000;
+    assert_eq!(head.next_check_at_ms, Some(due));
+
+    let (page, published) = run(&host, true).await;
+    let Some(Boundary::Backfill(first)) = page else {
+        panic!("expected automatic history")
+    };
+    assert_eq!(first.after, b"trove.history.v1");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&first.through).unwrap(),
+        json!({"cursor":null,"since":SINCE})
+    );
+    let root = host.close().await;
+    let mut host = TestHost::open_with_time(root, Some(due)).await;
+    let saved = host
+        .management
+        .get_subscription(key.clone())
+        .await
+        .unwrap()
+        .runtime
+        .into_option()
+        .unwrap();
+    assert_eq!(saved, published);
+    assert_eq!(saved.checkpoint, HEAD);
+    assert_eq!(saved.next_check_at_ms, Some(due));
+    assert_eq!(saved.retry_keys, [FILE]);
+    assert_eq!(saved.backfills.len(), 1);
+    let window = &saved.backfills[0];
+    assert!(!window.completed);
+    assert_eq!(window.after, first.after);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&window.through).unwrap(),
+        json!({"cursor":CURSOR,"since":SINCE})
+    );
+    assert_eq!(window.history.batches, 1);
+    assert_eq!(window.history.scanned, 2);
+    assert_eq!(window.history.published, 1);
+    assert_eq!(window.history.skipped, 1);
+    assert_eq!(window.history.gaps, 0);
+    assert_eq!(window.history.failures, 0);
+    assert_persisted_file(&host).await;
+
+    host.attach_plugin(plugin).await;
+    let (next, fresh) = run(&host, false).await;
+    assert!(matches!(next, Some(Boundary::Checkpoint(bytes)) if bytes == HEAD));
+    assert_eq!(fresh.checkpoint, b"new-head");
+    assert_eq!(fresh.backfills, saved.backfills);
+
+    let (last, end) = run(&host, true).await;
+    let Some(Boundary::Backfill(last)) = last else {
+        panic!("expected resumed history")
+    };
+    assert_eq!(last.after, window.after);
+    assert_eq!(last.through, window.through);
+    assert_eq!(end.checkpoint, b"new-head");
+    assert_eq!(end.next_check_at_ms, fresh.next_check_at_ms);
+    assert!(end.backfills[0].completed);
+    assert_eq!(end.backfills[0].history.batches, 2);
+    host.close().await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn continuous_history_keeps_head_due_time_and_cursor_across_restart() {

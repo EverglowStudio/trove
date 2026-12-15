@@ -210,21 +210,25 @@ impl TestHost {
         artifact: &str,
         metadata: Option<&ProviderManifestMetadata>,
     ) {
+        self.attach_plugin(StubPlugin {
+            plugin_id: plugin_id.into(),
+            artifact: artifact.into(),
+            metadata: metadata
+                .map(|value| serde_json::to_vec(value).unwrap())
+                .unwrap_or_default(),
+        })
+        .await;
+    }
+
+    async fn attach_plugin(&mut self, plugin: impl Plugin) {
+        let manifest = plugin.manifest();
         let socket = self
             ._root
             .path()
             .join(format!("p{}.sock", self.plugin_tasks.len()));
         let _ = std::fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket).unwrap();
-        let bytes = metadata
-            .map(|value| serde_json::to_vec(value).unwrap())
-            .unwrap_or_default();
-        let server = PluginServer::new(StubPlugin {
-            plugin_id: plugin_id.into(),
-            artifact: artifact.into(),
-            metadata: bytes,
-        })
-        .unwrap();
+        let server = PluginServer::new(plugin).unwrap();
         let stop = self.plugin_stop.clone();
         self.plugin_tasks.push(tokio::spawn(
             async move { server.serve(listener, stop).await },
@@ -232,8 +236,8 @@ impl TestHost {
         let handle = self
             .host
             .register(Registration {
-                plugin_id: plugin_id.into(),
-                artifact: artifact.into(),
+                plugin_id: manifest.plugin_id,
+                artifact: manifest.artifact,
                 endpoint: Endpoint::DevelopmentSocket(socket),
                 startup_timeout: Duration::from_secs(5),
                 shutdown_timeout: Duration::from_secs(2),

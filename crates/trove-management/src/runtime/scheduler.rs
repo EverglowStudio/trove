@@ -775,9 +775,20 @@ impl Management {
         workspace: &str,
         id: &str,
     ) -> Result<()> {
+        self.check_subscription_mode_for_test(workspace, id, false)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn check_subscription_mode_for_test(
+        &self,
+        workspace: &str,
+        id: &str,
+        history: bool,
+    ) -> Result<()> {
         let library = self.store.library(workspace)?;
         if let Some(prepared) = self
-            .prepare_subscription_check(workspace, &library, id, false)
+            .prepare_subscription_check(workspace, &library, id, history)
             .await?
         {
             let _ = self.execute_subscription_check(&library, prepared).await?;
