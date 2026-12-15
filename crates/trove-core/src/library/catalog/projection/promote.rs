@@ -1377,7 +1377,17 @@ fn derive_item_promotion_source_class(
     let mut derived_slug: Option<String> = None;
     let mut is_platform_member_key = false;
 
+    // A generic browser publication uses the observed site for display only.
+    // The immutable external namespace and publisher must still agree.
+    let browser = item
+        .properties
+        .get(PUBLICATION_PROVIDER)
+        .and_then(Value::as_str)
+        .is_some_and(identity::is_browser_provider);
     for prop_key in [facts::SOURCE_PROVIDER, PUBLICATION_PROVIDER] {
+        if browser && prop_key == facts::SOURCE_PROVIDER {
+            continue;
+        }
         if let Some(raw) = item.properties.get(prop_key).and_then(Value::as_str) {
             if raw.contains(':') {
                 return Err(ConnectError::failed_precondition(

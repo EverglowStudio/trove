@@ -2089,7 +2089,7 @@ test("generic browser partial selection preserves original 1-based page ordinals
   assert.deepEqual(submitted[1].selected_asset_ids, ["#ordinal=3"]);
 });
 
-test("truthful bridge state shows 桥接未连接 when disconnected (triggering immediate reconnect) vs 等待节点同步… only when confirmed connected", async (t) => {
+test("bridge distinguishes an absent native port, a disconnected host and a failed node RPC", async (t) => {
   t.after(() => resetSiteAdapters());
   resetSiteAdapters();
 
@@ -2120,7 +2120,7 @@ test("truthful bridge state shows 桥接未连接 when disconnected (triggering 
     assert.equal(elements.get("ui-capture-node").children[0].textContent, "桥接未连接");
   }
 
-  // Case 2: Confirmed connected but waiting for host/node sync -> shows "等待节点同步…".
+  // A connected native port alone cannot confirm host availability.
   {
     const { elements, doc } = await createDomFromPopupHtml();
     const fakeApi = {
@@ -2141,7 +2141,22 @@ test("truthful bridge state shows 桥接未连接 when disconnected (triggering 
     };
     const controller = initUnifiedUi({ doc, api: fakeApi, win: { location: { search: "" } } });
     await controller.ready;
-    assert.equal(elements.get("ui-capture-node").children[0].textContent, "等待节点同步…");
+    assert.equal(elements.get("ui-capture-node").children[0].textContent, "本机服务未连接");
+    assert.match(elements.get("nodes-list").children[0].textContent, /原生助手/);
+    let failed = true;
+    const state = { host_connected: true, nodes: [{node_id:"node", kind:"local", label:"Desk", online:true}], preferences:{}, jobs:[] };
+    fakeApi.runtime.sendMessage = async (msg) => {
+      if (msg.type === "bridge_snapshot") return {connected:true, state};
+      if (msg.type === "bridge_rpc") return {result:failed ? {type:"error",code:"host_unavailable"} : {type:"bridge_state", state}};
+      return {};
+    };
+    await controller.refreshBridgeState();
+    assert.match(elements.get("ui-capture-node").children[0].textContent, /连接失败/);
+    assert.equal(elements.get("nodes-error-dot").hidden, false);
+    failed = false;
+    await controller.refreshBridgeState();
+    assert.equal(elements.get("ui-capture-node").value, "node");
+    assert.equal(elements.get("nodes-error-dot").hidden, true);
   }
 });
 

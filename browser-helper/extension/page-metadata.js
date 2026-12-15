@@ -1,176 +1,43 @@
 // Generic page metadata extractor (canonical URL, JSON-LD, OpenGraph, Twitter Card, DOM)
 // and DOM media scanner. Contains zero site-specific logic.
 
-/**
- * Pure, testable page metadata extractor operating on a DOM-like `document` object.
- * Extracts `title`, `author`, `summary`, `published_at`, `tags`, and `canonical_url`.
- */
+// The browser serializes only the injected function. The document entry point
+// uses the same parser so tests and live capture share one set of rules.
 export function extractPageMetadataFromDocument(doc, locationHref) {
-  const cleanSingleLine = (value, max = 512) => {
-    if (typeof value !== "string") return null;
-    const text = value.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/\s+/g, " ").trim();
-    return text ? Array.from(text).slice(0, max).join("") : null;
-  };
-  const cleanMultiline = (value, max = 4096) => {
-    if (typeof value !== "string") return null;
-    const text = value.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "").trim();
-    return text ? Array.from(text).slice(0, max).join("") : null;
-  };
-  const normalizeHttpUrl = (raw) => {
-    if (typeof raw !== "string" || !raw.trim()) return null;
-    try {
-      const url = new URL(raw.trim(), locationHref);
-      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return null;
-      url.hash = "";
-      return url.href;
-    } catch {
-      return null;
-    }
-  };
-  const getMeta = (selectors) => {
-    for (const selector of selectors) {
-      const el = doc.querySelector?.(selector);
-      const content = el?.getAttribute?.("content") ?? el?.getAttribute?.("href") ?? el?.getAttribute?.("datetime");
-      if (typeof content === "string" && content.trim()) return content.trim();
-    }
-    return null;
-  };
-
-  // Parse JSON-LD blocks safely (bounded to avoid large scripts).
-  const ldNodes = [];
-  const scripts = [...(doc.querySelectorAll?.('script[type="application/ld+json"]') ?? [])];
-  for (const script of scripts.slice(0, 16)) {
-    const raw = script.textContent;
-    if (typeof raw !== "string" || raw.length === 0 || raw.length > 256 * 1024) continue;
-    try {
-      const parsed = JSON.parse(raw);
-      const queue = Array.isArray(parsed) ? [...parsed] : [parsed];
-      while (queue.length && ldNodes.length < 32) {
-        const node = queue.shift();
-        if (!node || typeof node !== "object") continue;
-        if (Array.isArray(node["@graph"])) {
-          queue.push(...node["@graph"]);
-        } else {
-          ldNodes.push(node);
-        }
-      }
-    } catch { /* Ignore malformed JSON-LD blocks. */ }
-  }
-
-  const ldFirstString = (keys) => {
-    for (const node of ldNodes) {
-      for (const key of keys) {
-        const val = node[key];
-        if (typeof val === "string" && val.trim()) return val.trim();
-      }
-    }
-    return null;
-  };
-
-  const ldAuthor = () => {
-    for (const node of ldNodes) {
-      const author = node.author ?? node.creator;
-      if (!author) continue;
-      if (typeof author === "string" && author.trim()) return author.trim();
-      if (Array.isArray(author)) {
-        for (const entry of author) {
-          if (typeof entry === "string" && entry.trim()) return entry.trim();
-          if (typeof entry?.name === "string" && entry.name.trim()) return entry.name.trim();
-        }
-      } else if (typeof author?.name === "string" && author.name.trim()) {
-        return author.name.trim();
-      }
-    }
-    return null;
-  };
-
-  const tagSet = new Set();
-  const pushTag = (raw) => {
-    const cleaned = cleanSingleLine(raw, 128);
-    if (!cleaned || tagSet.size >= 64) return;
-    tagSet.add(cleaned);
-  };
-  for (const node of ldNodes) {
-    const kw = node.keywords;
-    if (typeof kw === "string") kw.split(/[,;]/).forEach(pushTag);
-    else if (Array.isArray(kw)) kw.forEach((v) => { if (typeof v === "string") pushTag(v); });
-  }
-  const metaKeywords = getMeta(['meta[name="keywords"]']);
-  if (metaKeywords) metaKeywords.split(/[,;]/).forEach(pushTag);
-  for (const tagMeta of [...(doc.querySelectorAll?.('meta[property="article:tag"], meta[property="og:video:tag"]') ?? [])]) {
-    pushTag(tagMeta.getAttribute?.("content"));
-  }
-
-  const canonicalRaw = getMeta(['link[rel="canonical"]', 'meta[property="og:url"]']) ?? locationHref;
-  const canonicalUrl = normalizeHttpUrl(canonicalRaw);
-
-  const title = cleanSingleLine(
-    ldFirstString(["headline", "name"])
-      ?? getMeta(['meta[property="og:title"]', 'meta[name="twitter:title"]'])
-      ?? doc.title,
-    1024
-  );
-
-  const author = cleanSingleLine(
-    ldAuthor()
-      ?? getMeta(['meta[name="author"]', 'meta[property="article:author"]', 'meta[name="twitter:creator"]']),
-    512
-  );
-
-  const summary = cleanMultiline(
-    ldFirstString(["description", "articleBody"])
-      ?? getMeta(['meta[property="og:description"]', 'meta[name="twitter:description"]', 'meta[name="description"]']),
-    4096
-  );
-
-  const publishedRaw = ldFirstString(["datePublished", "uploadDate", "dateCreated"])
-    ?? getMeta(['meta[property="article:published_time"]', 'meta[property="og:updated_time"]', "time[datetime]"]);
-  const publishedAt = typeof publishedRaw === "string"
-    && /^[\x21-\x7e]{4,64}$/.test(publishedRaw.trim()) ? publishedRaw.trim() : null;
-
-  const metadata = {};
-  if (title) metadata.title = title;
-  if (author) metadata.author = author;
-  if (summary) metadata.summary = summary;
-  if (publishedAt) metadata.published_at = publishedAt;
-  if (tagSet.size > 0) metadata.tags = [...tagSet];
-  if (canonicalUrl) metadata.canonical_url = canonicalUrl;
-  return metadata;
+  return extractGenericPageSnapshot(doc, locationHref, true);
 }
 
-/**
- * Zero-closure page scanner safe for `chrome.scripting.executeScript({ func })`.
- * Collects rich generic page metadata plus DOM images, videos, and audio with
- * dimensions, duration, MIME hints, and playback state.
- */
-export function extractGenericPageSnapshot() {
-  const cleanSingle = (value, limit) => {
-    if (typeof value !== "string") return "";
-    return Array.from(value.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/\s+/g, " ").trim())
-      .slice(0, limit).join("");
+export function extractGenericPageSnapshot(doc = document, locationHref = location.href, metadataOnly = false) {
+  const encoder = new TextEncoder();
+  const bounded = (value, limit) => {
+    const bytes = encoder.encode(value.slice(0, limit));
+    if (bytes.length <= limit) return value.slice(0, limit).trim();
+    return new TextDecoder().decode(bytes.subarray(0, limit), { stream: true }).trim();
   };
-  const cleanMulti = (value, limit) => {
-    if (typeof value !== "string") return "";
-    return Array.from(value.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "").trim())
-      .slice(0, limit).join("");
-  };
+  const cleanSingle = (value, limit) => typeof value === "string"
+    ? bounded(value.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/\s+/g, " ").trim(), limit)
+    : "";
+  const cleanMulti = (value, limit) => typeof value === "string"
+    ? bounded(value.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "").trim(), limit)
+    : "";
   const normalizeUrl = (raw) => {
     if (typeof raw !== "string" || !raw.trim() || raw.length > 16 * 1024) return null;
     try {
-      const url = new URL(raw.trim(), document.baseURI);
+      const url = new URL(raw.trim(), doc.baseURI || locationHref);
       if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return null;
       url.hash = "";
-      return url.href;
+      return url.href.length <= 16 * 1024 ? url.href : null;
     } catch { return null; }
   };
   const getMeta = (selectors) => {
     for (const selector of selectors) {
-      const el = document.querySelector(selector);
-      const val = el?.getAttribute("content") || el?.getAttribute("href") || el?.getAttribute("datetime");
-      if (val && val.trim()) return val.trim();
+      const el = doc.querySelector?.(selector);
+      const val = el?.getAttribute?.("content") || el?.getAttribute?.("href") || el?.getAttribute?.("datetime");
+      if (val?.trim()) return val.trim();
     }
     return null;
   };
+  const textOf = (selector) => doc.querySelector?.(selector)?.textContent?.trim() || null;
   const guessMime = (href, kind) => {
     const path = new URL(href).pathname.toLowerCase();
     if (path.endsWith(".mp4") || path.endsWith(".m4v")) return "video/mp4";
@@ -190,69 +57,95 @@ export function extractGenericPageSnapshot() {
     return kind === "video" ? "video/mp4" : kind === "audio" ? "audio/mpeg" : "image/jpeg";
   };
 
-  // 1. Metadata extraction (JSON-LD + OpenGraph + Twitter Card + DOM)
-  const ldNodes = [];
-  for (const script of [...document.querySelectorAll('script[type="application/ld+json"]')].slice(0, 16)) {
-    const raw = script.textContent || "";
+  // Prefer the main work over navigation, site branding, and author records.
+  const pool = [];
+  const main = new Set();
+  const asList = (value) => Array.isArray(value) ? value.slice(0, 64) : [value];
+  const scripts = doc.querySelectorAll?.('script[type="application/ld+json"]') ?? [];
+  for (let i = 0; i < Math.min(16, scripts.length) && pool.length < 64; i++) {
+    const raw = scripts[i].textContent;
     if (!raw || raw.length > 256 * 1024) continue;
     try {
-      const parsed = JSON.parse(raw);
-      const queue = Array.isArray(parsed) ? [...parsed] : [parsed];
-      while (queue.length && ldNodes.length < 32) {
-        const node = queue.shift();
+      const queue = asList(JSON.parse(raw));
+      for (let j = 0; j < Math.min(128, queue.length) && pool.length < 64; j++) {
+        const node = queue[j];
         if (!node || typeof node !== "object") continue;
-        if (Array.isArray(node["@graph"])) queue.push(...node["@graph"]);
-        else ldNodes.push(node);
+        if (node["@graph"]) queue.push(...asList(node["@graph"]));
+        for (const entity of asList(node.mainEntity)) {
+          if (!entity) continue;
+          main.add(entity["@id"] || entity);
+          if (typeof entity === "object") queue.push(entity);
+        }
+        if (!node["@graph"] || node["@type"]) pool.push(node);
       }
-    } catch { /* ignore invalid JSON-LD */ }
+    } catch { /* Malformed blocks do not invalidate other metadata. */ }
   }
+  const refs = new Map(pool.filter((n) => n["@id"] && (n.name || n.headline)).map((n) => [n["@id"], n]));
+  const rank = (node) => {
+    const types = asList(node["@type"]);
+    if (types.some((t) => /^(WebSite|BreadcrumbList|SiteNavigationElement|Organization|Person|ItemList)$/i.test(t))) return 0;
+    if (main.has(node["@id"] || node)) return 4;
+    if (types.some((t) => /Article|Posting|CreativeWork|VideoObject|ImageObject|AudioObject|Movie|MusicRecording|Photograph|VisualArtwork|Book|Product/i.test(t))) return 3;
+    return types.includes("WebPage") ? 2 : 1;
+  };
+  const nodes = pool.filter(rank).sort((a, b) => rank(b) - rank(a));
+  const work = nodes[0];
+  const ldNodes = [work, ...nodes.slice(1).filter((n) => asList(n["@type"]).includes("WebPage"))].filter(Boolean);
   const ldStr = (keys) => {
     for (const node of ldNodes) {
-      for (const k of keys) {
-        if (typeof node[k] === "string" && node[k].trim()) return node[k].trim();
+      for (const key of keys) {
+        if (typeof node[key] === "string" && node[key].trim()) return node[key].trim();
       }
     }
     return null;
   };
-  let ldAuthor = null;
-  for (const node of ldNodes) {
-    const a = node.author || node.creator;
-    if (!a) continue;
-    if (typeof a === "string" && a.trim()) { ldAuthor = a.trim(); break; }
-    if (Array.isArray(a)) {
-      const first = a.find((e) => (typeof e === "string" && e.trim()) || (typeof e?.name === "string" && e.name.trim()));
-      if (first) { ldAuthor = typeof first === "string" ? first.trim() : first.name.trim(); break; }
-    } else if (typeof a?.name === "string" && a.name.trim()) { ldAuthor = a.name.trim(); break; }
-  }
+  const author = ldNodes.flatMap((n) => asList(n.author ?? n.creator ?? n.artist))
+    .map((a) => refs.get(a?.["@id"] || a)?.name ?? a?.name ?? a)
+    .find((name) => typeof name === "string" && name.trim() && !/^(?:https?:|#|\/)/i.test(name.trim()));
   const tagSet = new Set();
   const addTag = (raw) => {
-    const t = cleanSingle(raw, 128);
-    if (t && tagSet.size < 64) tagSet.add(t);
+    const tag = cleanSingle(raw, 128);
+    if (tag && tagSet.size < 64) tagSet.add(tag);
   };
   for (const node of ldNodes) {
-    if (typeof node.keywords === "string") node.keywords.split(/[,;]/).forEach(addTag);
-    else if (Array.isArray(node.keywords)) node.keywords.forEach((v) => { if (typeof v === "string") addTag(v); });
+    for (const raw of [node.keywords, node.genre, node.articleSection]) {
+      if (typeof raw === "string") raw.split(/[,;，、]/).forEach(addTag);
+      else if (Array.isArray(raw)) raw.slice(0, 64).forEach(addTag);
+    }
   }
-  const kwMeta = getMeta(['meta[name="keywords"]']);
-  if (kwMeta) kwMeta.split(/[,;]/).forEach(addTag);
-  for (const el of document.querySelectorAll('meta[property="article:tag"], meta[property="og:video:tag"]')) {
+  getMeta(['meta[name="keywords"]'])?.split(/[,;，、]/).forEach(addTag);
+  for (const el of doc.querySelectorAll?.('meta[property="article:tag"], meta[property="og:video:tag"]') ?? []) {
     addTag(el.getAttribute("content"));
   }
-
+  for (const el of doc.querySelectorAll?.('meta[property="video:tag"], article a[rel~="tag"], main a[rel~="tag"]') ?? []) {
+    addTag(el.getAttribute("content") || el.textContent);
+    if (tagSet.size >= 64) break;
+  }
   const pageMetadata = {};
-  const metaTitle = cleanSingle(ldStr(["headline", "name"]) || getMeta(['meta[property="og:title"]', 'meta[name="twitter:title"]']) || document.title, 1024);
-  if (metaTitle) pageMetadata.title = metaTitle;
-  const metaAuthor = cleanSingle(ldAuthor || getMeta(['meta[name="author"]', 'meta[property="article:author"]', 'meta[name="twitter:creator"]']), 512);
-  if (metaAuthor) pageMetadata.author = metaAuthor;
-  const metaSummary = cleanMulti(ldStr(["description", "articleBody"]) || getMeta(['meta[property="og:description"]', 'meta[name="twitter:description"]', 'meta[name="description"]']), 4096);
-  if (metaSummary) pageMetadata.summary = metaSummary;
-  const pubRaw = ldStr(["datePublished", "uploadDate", "dateCreated"]) || getMeta(['meta[property="article:published_time"]', "time[datetime]"]);
-  if (pubRaw && /^[\x21-\x7e]{4,64}$/.test(pubRaw.trim())) pageMetadata.published_at = pubRaw.trim();
-  if (tagSet.size > 0) pageMetadata.tags = [...tagSet];
-  const canonicalUrl = normalizeUrl(getMeta(['link[rel="canonical"]', 'meta[property="og:url"]']) || location.href);
-  if (canonicalUrl) pageMetadata.canonical_url = canonicalUrl;
+  const title = cleanSingle(ldStr(["headline", "name"])
+    || getMeta(['meta[property="og:title"]', 'meta[name="twitter:title"]', 'meta[itemprop="name"]'])
+    || textOf("article h1, main h1, h1") || doc.title, 1024);
+  if (title) pageMetadata.title = title;
+  const authorName = cleanSingle(author || textOf('[itemprop="author"] [itemprop="name"], [rel~="author"]')
+    || getMeta(['meta[name="author"]', 'meta[name="twitter:creator"]', 'meta[property="article:author"]']), 512);
+  if (authorName && !/^https?:/i.test(authorName)) pageMetadata.author = authorName;
+  const summary = cleanMulti(ldStr(["description", "articleBody", "abstract"])
+    || getMeta(['meta[property="og:description"]', 'meta[name="twitter:description"]', 'meta[name="description"]'])
+    || textOf('article [itemprop="description"], main [itemprop="description"]'), 4096);
+  if (summary) pageMetadata.summary = summary;
+  const published = ldStr(["datePublished", "uploadDate", "dateCreated"])
+    || getMeta(['meta[property="article:published_time"]', 'meta[property="video:release_date"]',
+      '[itemprop="datePublished"]', '[itemprop="uploadDate"]', "article time[datetime]", "time[datetime]"]);
+  if (published && /^[\x21-\x7e]{4,64}$/.test(published.trim())) pageMetadata.published_at = published.trim();
+  if (tagSet.size) pageMetadata.tags = [...tagSet];
+  const page = normalizeUrl(locationHref);
+  if (page) {
+    const hinted = normalizeUrl(getMeta(['link[rel="canonical"]', 'meta[property="og:url"]']) || ldStr(["url"]));
+    pageMetadata.canonical_url = hinted && new URL(hinted).origin === new URL(page).origin ? hinted : page;
+  }
+  if (metadataOnly) return pageMetadata;
 
-  // 2. DOM media scan (images, videos, audio + <source> children + active <video> metadata)
+  // DOM media scan (images, videos, audio + <source> children + active <video> metadata)
   const items = [];
   const activeVideos = [];
   const seen = new Set();
@@ -269,7 +162,9 @@ export function extractGenericPageSnapshot() {
     seen.add(href);
     const fallbackName = (() => {
       const seg = new URL(href).pathname.split("/").filter(Boolean).pop();
-      return seg ? cleanSingle(decodeURIComponent(seg), 120) : `${info.kind}-${items.length + 1}`;
+      if (!seg) return `${info.kind}-${items.length + 1}`;
+      try { return cleanSingle(decodeURIComponent(seg), 120); }
+      catch { return cleanSingle(seg, 120); }
     })();
     const entry = {
       id: `dom-${items.length + 1}`,
@@ -289,7 +184,7 @@ export function extractGenericPageSnapshot() {
     items.push(entry);
   };
 
-  const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT);
+  const walker = doc.createTreeWalker(doc.documentElement, NodeFilter.SHOW_ELEMENT);
   for (let count = 0; count < 4096 && (items.length < 128 || activeVideos.length < 16); count++) {
     const node = walker.nextNode();
     if (!node) break;
@@ -353,8 +248,8 @@ export function extractGenericPageSnapshot() {
   }
 
   return {
-    url: location.href,
-    title: cleanSingle(document.title, 240) || "Captured page",
+    url: locationHref,
+    title: cleanSingle(doc.title, 240) || "Captured page",
     user_agent: navigator.userAgent,
     page_metadata: pageMetadata,
     media: items.map((item) => ({ url: item.url, display_name: item.displayName })),

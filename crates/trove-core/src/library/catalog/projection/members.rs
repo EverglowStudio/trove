@@ -66,15 +66,14 @@ impl Catalog<'_> {
                 ));
             }
         };
-        let effective_provider = publication
-            .view_source(provider)
-            .map(canonical_provider_slug)
-            .transpose()?
-            .or_else(|| {
+        let effective_provider =
+            if public.work.site_provider.is_some() || publication.view_source(provider).is_some() {
+                source_provider.to_owned()
+            } else {
                 observed_string(&existing, facts::SOURCE_PROVIDER)
                     .and_then(|stored| canonical_provider_slug(stored).ok())
-            })
-            .unwrap_or_else(|| source_provider.to_owned());
+                    .unwrap_or_else(|| source_provider.to_owned())
+            };
         let source = SourceFacts {
             provider: Some(effective_provider.clone()),
             key,

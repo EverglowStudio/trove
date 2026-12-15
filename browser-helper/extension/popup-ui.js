@@ -243,6 +243,7 @@ export function initUnifiedUi({
   let scannedContext = null;
   let scanGeneration = 0;
   let bridgeConnected = false;
+  let nodeQueryFailed = false;
   let bridgeState = { host_connected: false, nodes: [], preferences: {}, jobs: [] };
   let unconfirmedOps = [];
   let captureBatches = [];
@@ -344,6 +345,7 @@ export function initUnifiedUi({
   }
 
   function effectiveCaptureNodeId() {
+    if (!bridgeConnected || nodeQueryFailed || bridgeState.host_connected === false) return "";
     const nodes = bridgeState.nodes ?? [];
     const pref = bridgeState.preferences?.capture_target_node_id;
     if (pref && nodes.some((n) => n.node_id === pref)) return pref;
@@ -352,6 +354,7 @@ export function initUnifiedUi({
   }
 
   function effectiveSubscriptionNodeId() {
+    if (!bridgeConnected || nodeQueryFailed || bridgeState.host_connected === false) return "";
     const nodes = bridgeState.nodes ?? [];
     const pref = bridgeState.preferences?.subscription_target_node_id;
     if (pref && nodes.some((n) => n.node_id === pref && n.kind === "remote")) return pref;
@@ -430,10 +433,11 @@ export function initUnifiedUi({
         opt.value = "";
         opt.textContent = "桥接未连接";
         captureSelect.append(opt);
-      } else if (!nodes.length || bridgeState.host_connected === false) {
+      } else if (nodeQueryFailed || !nodes.length || bridgeState.host_connected === false) {
         const opt = doc.createElement("option");
         opt.value = "";
-        opt.textContent = "等待节点同步…";
+        opt.textContent = nodeQueryFailed ? "节点连接失败，请检查助手版本" :
+          bridgeState.host_connected === false ? "本机服务未连接" : "未检测到节点";
         captureSelect.append(opt);
       } else {
         for (const node of nodes) {
@@ -479,11 +483,15 @@ export function initUnifiedUi({
     const list = el("nodes-list");
     if (!list) return;
     list.replaceChildren();
-    const nodes = bridgeState.nodes ?? [];
+    const nodes = bridgeConnected && !nodeQueryFailed && bridgeState.host_connected !== false
+      ? bridgeState.nodes ?? [] : [];
     if (!nodes.length) {
       const empty = doc.createElement("p");
       empty.className = "detail";
-      empty.textContent = bridgeConnected ? "未检测到已配对节点。" : "本机 Trove Bridge 未连接。";
+      empty.textContent = !bridgeConnected ? "本机 Trove Bridge 未连接。"
+        : nodeQueryFailed || bridgeState.host_connected === false
+          ? "无法读取节点。请确认本机 Trove 正在运行、原生助手与应用版本匹配，再刷新节点。"
+          : "未检测到已配对节点。";
       list.append(empty);
     } else {
       for (const node of nodes) {
@@ -511,7 +519,7 @@ export function initUnifiedUi({
         list.append(card);
       }
     }
-    const hasNodeIssue = !bridgeConnected || nodes.some((n) => !n.online);
+    const hasNodeIssue = !nodes.length || nodes.some((n) => !n.online);
     const dot = el("nodes-error-dot");
     if (dot) dot.hidden = !hasNodeIssue;
   }
@@ -2536,8 +2544,9 @@ export function initUnifiedUi({
   }
 
   function applyBridgePush(connected, nextState, nextUnconfirmed) {
-    const wasConnected = bridgeConnected;
+    const wasConnected = Boolean(effectiveCaptureNodeId());
     bridgeConnected = Boolean(connected);
+    if (nextState?.host_connected || !bridgeConnected) nodeQueryFailed = false;
     if (nextState) bridgeState = nextState;
     if (Array.isArray(nextUnconfirmed)) unconfirmedOps = nextUnconfirmed;
     renderNodeSelectors();
@@ -2546,7 +2555,7 @@ export function initUnifiedUi({
     renderAuthorBar();
     renderRelayCard();
     renderFooter();
-    if (!wasConnected && bridgeConnected && currentDescriptor) {
+    if (!wasConnected && effectiveCaptureNodeId() && currentDescriptor) {
       void Promise.all([queryCatalogDedup(), rehydrateRelayOperations()]).then(renderCaptureList);
     }
   }
@@ -2583,6 +2592,10 @@ export function initUnifiedUi({
         if (rpc?.result?.type === "bridge_state" && rpc.result.state) {
           bridgeState = rpc.result.state;
           bridgeConnected = true;
+          nodeQueryFailed = false;
+        } else if (rpc?.result?.type === "error" || !rpc) {
+          // Native credential sync can be live while the host state RPC fails.
+          nodeQueryFailed = true;
         }
       }
     } catch {
@@ -2942,6 +2955,16 @@ export function initUnifiedUi({
           workExternalId: null,
           items: merged
         };
+      }
+
+      // Site-specific observations are authoritative. Fill missing fields only
+      // from this document, without replacing provider identity or media keys.
+      if (adapter && domSnapshot?.page_metadata && (!domSnapshot.url || domSnapshot.url === tab.url)) {
+        const pageMetadata = { ...domSnapshot.page_metadata };
+        for (const [key, value] of Object.entries(descriptor.pageMetadata ?? {})) {
+          if (value && (!Array.isArray(value) || value.length)) pageMetadata[key] = value;
+        }
+        descriptor = { ...descriptor, pageMetadata, page_metadata: pageMetadata };
       }
 
       const observedAuthor = observedSnapshots.find((snap) => snap?.author)?.author

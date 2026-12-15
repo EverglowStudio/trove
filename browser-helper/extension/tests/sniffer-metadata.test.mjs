@@ -729,3 +729,44 @@ test("MediaSniffer preserves #fragment for hash-routed SPAs and reconciles early
   assert.equal(wakeSniffer.getObservations(3, { url: "https://gallery.example/same", documentId: "doc-same" }).length, 1);
   assert.ok(sessionWrites >= 1, "merged state persists once hydration finishes");
 });
+
+test("primary work metadata survives graph references, unrelated branding and a foreign canonical", () => {
+  const doc = {
+    title: "Brand",
+    querySelector(selector) {
+      if (selector === 'link[rel="canonical"]') return {getAttribute: (k) => k === "href" ? "https://other.example/post" : null};
+    },
+    querySelectorAll(selector) {
+      if (!selector.startsWith("script")) return [];
+      return [{textContent: JSON.stringify({"@graph":[
+        {"@type":"Organization", name:"Brand", keywords:["template"]},
+        {"@type":"WebPage", name:"Page", mainEntity:{"@id":"#main"}},
+        {"@type":"VideoObject", name:"Unrelated", author:"Another"},
+        {"@type":"Person", "@id":"#author",name:"Creator"},
+        {"@type":"VideoObject", "@id":"#main",name:"Featured", creator:{"@id":"#author"},
+          uploadDate:"2026-01-02", genre:"music", keywords:"night，rain", description:"An evening"}
+      ]})}];
+    }
+  };
+  assert.deepEqual(extractPageMetadataFromDocument(doc, "https://gallery.example/p/1#video"), {
+    canonical_url: "https://gallery.example/p/1", title:"Featured", summary:"An evening",
+    author:"Creator", published_at:"2026-01-02", tags:["night","rain","music"]
+  });
+});
+
+test("inline mainEntity and multilingual metadata fit byte limits without splitting code points", () => {
+  const doc = {
+    querySelectorAll(selector) {
+      if (!selector.startsWith("script")) return [];
+      return [{textContent: JSON.stringify({name:"Page", mainEntity:{
+        name:"作品名".repeat(400), author:"作者".repeat(200), keywords:["音".repeat(60)], description:"A\r\nB"
+      }})}];
+    }
+  };
+  const meta = extractPageMetadataFromDocument(doc,"https://gallery.example/1");
+  assert.equal(Buffer.byteLength(meta.title), 1023);
+  assert.equal(Buffer.byteLength(meta.author), 510);
+  assert.equal(Buffer.byteLength(meta.tags[0]), 126);
+  assert.equal(meta.summary, "A\nB");
+  assert.ok(!JSON.stringify(meta).includes("�"));
+});

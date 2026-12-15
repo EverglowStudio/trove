@@ -1,5 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+#[path = "catalog_projection/browser_site.rs"]
+mod browser_site;
 #[path = "catalog_projection/budget.rs"]
 mod budget;
 #[path = "catalog_projection/hardening.rs"]

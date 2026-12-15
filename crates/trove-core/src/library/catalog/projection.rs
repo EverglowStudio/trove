@@ -297,6 +297,9 @@ struct PublicWork {
     source_url: Option<String>,
     #[serde(default, deserialize_with = "present")]
     source_host: Option<String>,
+    /// Display grouping attested by the browser publisher from the observed tab.
+    #[serde(default, deserialize_with = "present")]
+    site_provider: Option<String>,
     #[serde(default, deserialize_with = "present")]
     collection: Option<String>,
     #[serde(default, deserialize_with = "present")]
@@ -577,6 +580,12 @@ impl PublicationMetadata {
         effective_provider: &str,
         account_scope: &AccountScope,
     ) -> Result<(), ConnectError> {
+        if self.0.work.site_provider.is_some() && !identity::is_browser_provider(effective_provider)
+        {
+            return Err(ConnectError::invalid_argument(
+                "site provider requires a browser publisher",
+            ));
+        }
         for author in &self.0.authors {
             identity::validate_authorized_namespace(
                 effective_provider,
@@ -818,6 +827,24 @@ impl PublicationMetadata {
             nonempty(host, 255, "work source host")?;
             facts::validate_public_text(host, "work source host")?;
         }
+        if let Some(site) = &metadata.work.site_provider {
+            nonempty(site, 258, "site provider")?;
+            if site.starts_with("trove.")
+                || site.starts_with("weft.")
+                || identity::is_local_provider(site)
+                || identity::is_browser_provider(site)
+                || site.split('.').any(|label| {
+                    label.is_empty()
+                        || label.starts_with('-')
+                        || label.ends_with('-')
+                        || !label
+                            .bytes()
+                            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'-')
+                })
+            {
+                return Err(ConnectError::invalid_argument("invalid site provider"));
+            }
+        }
         if let Some(collection) = &metadata.work.collection {
             nonempty(collection, MAX_ITEM_TITLE_BYTES, "work collection")?;
             facts::validate_public_text(collection, "work collection")?;
@@ -868,6 +895,7 @@ impl PublicationMetadata {
                 body_format: None,
                 source_url: None,
                 source_host: None,
+                site_provider: None,
                 collection: None,
                 is_paid: None,
                 visibility: None,
@@ -964,6 +992,7 @@ impl PublicationMetadata {
                 body_format: None,
                 source_url: local.promotion_evidence.source_url.clone(),
                 source_host: local.promotion_evidence.origin_host.clone(),
+                site_provider: None,
                 collection: None,
                 is_paid: None,
                 visibility: None,
@@ -1647,7 +1676,12 @@ fn update_properties(
 fn resolve_provider_pair(
     provider: &str,
     view_source: Option<&str>,
+    work: &PublicWork,
 ) -> Result<(String, bool), ConnectError> {
+    // The display site never changes the publisher, account scope or external IDs.
+    if let Some(site) = &work.site_provider {
+        return Ok((site.clone(), true));
+    }
     let source_provider = match view_source {
         Some(view_id) => canonical_provider_slug(view_id)?,
         None => canonical_provider_slug(provider)?,
@@ -2243,7 +2277,8 @@ impl Catalog<'_> {
         let view_source = view.map(|spec| spec.id.as_str()).or_else(|| {
             (provider == LOCAL_IMPORT_PROVIDER).then_some(identity::LOCAL_PROVIDER_SLUG)
         });
-        let (source_provider, record_pub_provider) = resolve_provider_pair(provider, view_source)?;
+        let (source_provider, record_pub_provider) =
+            resolve_provider_pair(provider, view_source, &metadata.0.work)?;
         let mut plan = PublicationPlan::default();
         let work = self
             .plan_work_authors_and_tags(
@@ -2320,7 +2355,7 @@ impl Catalog<'_> {
         }
 
         let (source_provider, record_pub_provider) =
-            resolve_provider_pair(provider, publication.view_source(provider))?;
+            resolve_provider_pair(provider, publication.view_source(provider), &public.work)?;
         let mut plan = PublicationPlan::default();
         let work = self
             .plan_work_authors_and_tags(
@@ -2553,7 +2588,11 @@ impl Catalog<'_> {
                 let start = plan.mutations.len();
                 let external_id = ExternalId {
                     namespace: tag_namespace.clone(),
-                    value: tag.canonical_value(),
+                    // Equal labels on unrelated capture sites must not compete for one binding.
+                    value: match &public.work.site_provider {
+                        Some(site) => format!("{site}:{}", tag.canonical_value()),
+                        None => tag.canonical_value(),
+                    },
                 };
                 let mut tag_props =
                     ItemProperties::from([(facts::SOURCE_PROVIDER.into(), source_provider.into())]);
@@ -2765,12 +2804,13 @@ fn update_publication_record(
             .and_then(Value::as_str);
         if let Some(provider) = registered_provider {
             check_binding(item, PUBLICATION_PROVIDER, provider)?;
-            if item
+            let stored_source = item
                 .properties
                 .get(facts::SOURCE_PROVIDER)
-                .and_then(Value::as_str)
-                != Some(provider)
-            {
+                .and_then(Value::as_str);
+            let first_site = identity::is_browser_provider(provider)
+                && stored_source.is_some_and(identity::is_browser_provider);
+            if stored_source != Some(provider) && !first_site {
                 check_binding(item, facts::SOURCE_PROVIDER, source)?;
             }
         } else if stored_provider == Some(source) {
