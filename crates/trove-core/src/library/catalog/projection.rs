@@ -580,29 +580,28 @@ impl PublicationMetadata {
         effective_provider: &str,
         account_scope: &AccountScope,
     ) -> Result<(), ConnectError> {
-        if self.0.work.site_provider.is_some() && !identity::is_browser_provider(effective_provider)
-        {
+        let has_site = self.0.work.site_provider.is_some();
+        if has_site && !identity::is_browser_provider(effective_provider) {
             return Err(ConnectError::invalid_argument(
                 "site provider requires a browser publisher",
             ));
         }
-        for author in &self.0.authors {
+        for id in std::iter::once(&self.0.work.external_id)
+            .chain(self.0.authors.iter().map(|author| &author.external_id))
+            .chain(self.0.media.iter().map(|media| &media.external_id))
+        {
+            // A display site grants no ownership of that site's catalog identities.
+            if has_site
+                && id.namespace.split(':').next() != Some(identity::BROWSER_PUBLICATION_PROVIDER)
+            {
+                return Err(ConnectError::invalid_argument(
+                    "site publication requires the browser namespace",
+                ));
+            }
             identity::validate_authorized_namespace(
                 effective_provider,
                 account_scope,
-                &author.external_id.namespace,
-            )?;
-        }
-        identity::validate_authorized_namespace(
-            effective_provider,
-            account_scope,
-            &self.0.work.external_id.namespace,
-        )?;
-        if let Some(media) = &self.0.media {
-            identity::validate_authorized_namespace(
-                effective_provider,
-                account_scope,
-                &media.external_id.namespace,
+                &id.namespace,
             )?;
         }
         Ok(())
@@ -1673,6 +1672,14 @@ fn update_properties(
     Ok(())
 }
 
+fn publication_provider(provider: &str) -> &str {
+    if provider == identity::BROWSER_PROVIDER_SLUG {
+        identity::BROWSER_PUBLICATION_PROVIDER
+    } else {
+        provider
+    }
+}
+
 fn resolve_provider_pair(
     provider: &str,
     view_source: Option<&str>,
@@ -2271,6 +2278,7 @@ impl Catalog<'_> {
                 "plan_work_publication does not accept media envelopes",
             ));
         }
+        let provider = publication_provider(provider);
         let explicit_scope = AccountScope::from_optional(account_scope)?;
         let effective_scope = metadata.effective_account_scope(provider, &explicit_scope)?;
         metadata.validate_namespaces(provider, &effective_scope)?;
@@ -2340,6 +2348,7 @@ impl Catalog<'_> {
                 "local import requires a persisted LocalMemberIdentity (local-member:<uuid>), not a path-derived single-file target",
             ));
         }
+        let provider = publication_provider(provider);
         let explicit_scope = AccountScope::from_optional(publication.account_scope)?;
         let effective_scope = metadata.effective_account_scope(provider, &explicit_scope)?;
         metadata.validate_namespaces(provider, &effective_scope)?;
@@ -2574,6 +2583,12 @@ impl Catalog<'_> {
             plan.finish_unit(start);
         }
 
+        // Browser tags are shared across captures, including ones without a display site.
+        let tag_source = if identity::is_browser_provider(provider) {
+            identity::BROWSER_PROVIDER_SLUG
+        } else {
+            source_provider
+        };
         let tag_namespace =
             if provider.starts_with("trove.") || identity::is_local_provider(provider) {
                 identity::canonical_entity_namespace(provider, effective_scope)?
@@ -2588,20 +2603,16 @@ impl Catalog<'_> {
                 let start = plan.mutations.len();
                 let external_id = ExternalId {
                     namespace: tag_namespace.clone(),
-                    // Equal labels on unrelated capture sites must not compete for one binding.
-                    value: match &public.work.site_provider {
-                        Some(site) => format!("{site}:{}", tag.canonical_value()),
-                        None => tag.canonical_value(),
-                    },
+                    value: tag.canonical_value(),
                 };
                 let mut tag_props =
-                    ItemProperties::from([(facts::SOURCE_PROVIDER.into(), source_provider.into())]);
+                    ItemProperties::from([(facts::SOURCE_PROVIDER.into(), tag_source.into())]);
                 if record_pub_provider {
                     tag_props.insert(PUBLICATION_PROVIDER.into(), provider.into());
                 }
                 if tag.structured || tag.namespace.is_some() {
                     let provider_tag = facts::ProviderTagIdentity {
-                        provider: source_provider.to_owned(),
+                        provider: tag_source.to_owned(),
                         namespace: tag.namespace.clone().unwrap_or_default(),
                         normalized_name: tag.name.clone(),
                     };

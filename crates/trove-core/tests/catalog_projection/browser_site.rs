@@ -1,4 +1,6 @@
 use super::*;
+use trove_core::library::Item;
+use weft_core::files::Manifest;
 
 const PUBLISHER: &str = "trove.browser";
 
@@ -27,20 +29,130 @@ fn view(id: &str) -> ProviderViewSpec {
     }
 }
 
+async fn fixture(temp: &Path) -> (Library, Manifest) {
+    let owner = Owner::open(&format!("sqlite:{}", temp.join("library.sqlite").display()))
+        .await
+        .unwrap();
+    let manifest = import(&owner, temp).await;
+    let library = Library::local(owner, SPACE);
+    library.catalog().initialize().await.unwrap();
+    (library, manifest)
+}
+
+async fn projected_item(library: &Library, kind: &str, id: &ExternalId) -> Item {
+    let page = library
+        .catalog()
+        .lookup(Some(kind.into()), id.clone(), String::new(), 2)
+        .await
+        .unwrap();
+    assert_eq!(page.entries.len(), 1);
+    library.get(page.entries[0].item.id.clone()).await.unwrap()
+}
+
+#[tokio::test]
+async fn browser_site_rejects_foreign_entities_before_changing_a_native_work_or_body() {
+    let temp = tempdir().unwrap();
+    let (library, manifest) = fixture(temp.path()).await;
+    let catalog = library.catalog();
+    let file = publish(&library, &manifest, "capture").await;
+    let mut native = json!({"work": {
+        "external_id": {"namespace": "gallery", "value": "original/work"},
+        "title": "Original", "summary": "Teaser", "body": "Original full article"
+    }});
+    let work = catalog
+        .project_work_publication("gallery", &serde_json::to_vec(&native).unwrap())
+        .await
+        .unwrap();
+    native["work"]["site_provider"] = "gallery".into();
+    native["work"]["title"] = "Replacement".into();
+    native["work"].as_object_mut().unwrap().remove("body");
+    let before = library.state().await.unwrap();
+    for publisher in ["browser", PUBLISHER] {
+        let error = catalog
+            .project_work_publication(publisher, &serde_json::to_vec(&native).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        for field in ["work", "author", "media"] {
+            for namespace in ["gallery", "browser", "trove.browser.other"] {
+                let mut payload = capture("gallery", "original");
+                payload[field]["external_id"]["namespace"] = namespace.into();
+                let error = catalog
+                    .project_publication(publisher, &file, &serde_json::to_vec(&payload).unwrap())
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    error.code,
+                    ErrorCode::InvalidArgument,
+                    "{publisher} {field} {namespace}"
+                );
+            }
+        }
+    }
+    assert_eq!(library.state().await.unwrap(), before);
+    assert_eq!(
+        library.get(work.clone()).await.unwrap().summary.title,
+        "Original"
+    );
+    assert_eq!(
+        catalog.read_work_body_text(&work).await.unwrap().as_deref(),
+        Some("Original full article")
+    );
+}
+
+#[tokio::test]
+async fn browser_site_default_location_cannot_displace_the_native_artifact() {
+    let temp = tempdir().unwrap();
+    let (library, manifest) = fixture(temp.path()).await;
+    let catalog = library.catalog();
+    let mut bindings = Vec::new();
+    for (publisher, root) in [("trove.gallery", "gallery"), (PUBLISHER, "browser")] {
+        let mut payload = capture("gallery", root);
+        if publisher != PUBLISHER {
+            payload["work"]
+                .as_object_mut()
+                .unwrap()
+                .remove("site_provider");
+            for field in ["work", "author", "media"] {
+                payload[field]["external_id"]["namespace"] = publisher.into();
+            }
+        }
+        let file = publish(&library, &manifest, root).await;
+        let metadata = PublicationMetadata::parse(&serde_json::to_vec(&payload).unwrap())
+            .unwrap()
+            .with_source_location(None, "clip.mp4")
+            .unwrap();
+        catalog
+            .project_metadata(
+                publisher,
+                PublishedFile {
+                    item_id: &file,
+                    ..Default::default()
+                },
+                &metadata,
+            )
+            .await
+            .unwrap();
+        let id = metadata.member_external_id(publisher).unwrap();
+        let artifact = projected_item(&library, ARTIFACT_TYPE, &id).await;
+        bindings.push((artifact.summary.id, root));
+    }
+    for (artifact, root) in bindings {
+        let locations = edges(&library, &artifact, LOCATED_AT_RELATION).await;
+        assert_eq!(locations.len(), 1, "{root}");
+        let location = library.get(locations[0].child.clone()).await.unwrap();
+        assert_eq!(location.properties[SOURCE_ROOT_ID], root);
+        assert_eq!(location.properties[SOURCE_REL_PATH], "clip.mp4");
+    }
+}
+
 #[tokio::test]
 async fn browser_site_routes_to_registered_and_new_native_directories_without_rebinding() {
     let temp = tempdir().unwrap();
-    let owner = Owner::open(&format!(
-        "sqlite:{}",
-        temp.path().join("library.sqlite").display()
-    ))
-    .await
-    .unwrap();
-    let manifest = import(&owner, temp.path()).await;
-    let library = Library::local(owner.clone(), SPACE);
+    let (library, manifest) = fixture(temp.path()).await;
     let catalog = library.catalog();
-    catalog.initialize().await.unwrap();
     let providers = [view("browser"), view("gallery")];
+    let mut shared_tags = BTreeSet::new();
     for (key, site) in [("first", "gallery"), ("new", "new.example")] {
         let file = publish(&library, &manifest, key).await;
         let publication = PublishedFile {
@@ -49,6 +161,8 @@ async fn browser_site_routes_to_registered_and_new_native_directories_without_re
             ..Default::default()
         };
         let mut payload = capture(site, key);
+        payload["tags"] =
+            json!(["landscape", "gallery:landscape", {"name":"photo", "namespace":"kind"}]);
         let metadata = PublicationMetadata::parse(&serde_json::to_vec(&payload).unwrap()).unwrap();
         if key == "first" {
             let mut generic = payload.clone();
@@ -61,31 +175,57 @@ async fn browser_site_routes_to_registered_and_new_native_directories_without_re
                 .project_metadata(PUBLISHER, publication, &old)
                 .await
                 .unwrap();
+            let work = projected_item(&library, WORK_TYPE, old.work_external_id()).await;
+            shared_tags = edges(&library, &work.summary.id, WORK_TAG_RELATION)
+                .await
+                .into_iter()
+                .map(|edge| edge.child)
+                .collect();
+            assert_eq!(shared_tags.len(), 3);
         }
-        for _ in 0..2 {
+        for publisher in ["browser", PUBLISHER] {
             catalog
-                .project_metadata(PUBLISHER, publication, &metadata)
+                .project_metadata(publisher, publication, &metadata)
                 .await
                 .unwrap();
         }
-        let works = catalog
-            .lookup(
-                Some(WORK_TYPE.into()),
-                metadata.work_external_id().clone(),
-                String::new(),
-                2,
-            )
-            .await
-            .unwrap();
-        assert_eq!(works.entries.len(), 1);
-        let work = library.get(works.entries[0].item.id.clone()).await.unwrap();
+        let work = projected_item(&library, WORK_TYPE, metadata.work_external_id()).await;
         let members = edges(&library, &work.summary.id, WORK_ARTIFACT_RELATION).await;
         assert_eq!(members.len(), 1);
         let artifact = library.get(members[0].child.clone()).await.unwrap();
-        for item in [&work, &artifact] {
+        let author = projected_item(
+            &library,
+            PUBLIC_IDENTITY_TYPE,
+            metadata.author_external_ids()[0],
+        )
+        .await;
+        for item in [&work, &artifact, &author] {
             assert_eq!(item.properties[SOURCE_PROVIDER], site);
             assert_eq!(item.properties[PUBLICATION_PROVIDER], PUBLISHER);
         }
+        let tags = edges(&library, &work.summary.id, WORK_TAG_RELATION).await;
+        assert_eq!(tags.len(), shared_tags.len());
+        let mut titles = BTreeSet::new();
+        for edge in tags {
+            assert!(shared_tags.contains(&edge.child));
+            assert_eq!(edge.properties[SOURCE_PROPERTY], PUBLISHER);
+            let tag = library.get(edge.child).await.unwrap();
+            assert_eq!(tag.properties[SOURCE_PROVIDER], "browser");
+            assert_eq!(tag.properties[PUBLICATION_PROVIDER], PUBLISHER);
+            if tag.summary.title == "photo" {
+                assert_eq!(
+                    tag.properties[PROVIDER_TAG_KEY],
+                    json!(["browser", "kind", "photo"]).to_string()
+                );
+            }
+            titles.insert(tag.summary.title);
+        }
+        assert_eq!(
+            titles,
+            ["landscape", "gallery:landscape", "photo"]
+                .map(String::from)
+                .into()
+        );
         assert_eq!(work.properties[SOURCE_HOST], format!("{key}.example"));
         assert_eq!(
             edges(&library, &artifact.summary.id, ARTIFACT_FILE_RELATION).await[0].child,

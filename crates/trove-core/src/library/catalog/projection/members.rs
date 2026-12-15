@@ -205,7 +205,12 @@ impl Catalog<'_> {
         )
         .await?;
         if let Some(source_path) = source_path.as_ref() {
-            let root_id = explicit_root_id.unwrap_or(effective_provider.as_str());
+            // A browser site's display directory is not the native publisher's location root.
+            let root_id = explicit_root_id.unwrap_or(if identity::is_browser_provider(provider) {
+                identity::BROWSER_PROVIDER_SLUG
+            } else {
+                &effective_provider
+            });
             self.upsert_publication_locations(
                 &artifact,
                 LocationContext {
