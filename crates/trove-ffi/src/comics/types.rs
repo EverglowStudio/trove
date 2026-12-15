@@ -215,16 +215,10 @@ impl From<archive::PageCursor> for ComicCursor {
 
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct ComicIndexPage {
+    pub first: u32,
     pub pages: Vec<ComicPageInfo>,
+    pub previous: Option<ComicCursor>,
     pub next: Option<ComicCursor>,
-}
-impl From<archive::IndexPage> for ComicIndexPage {
-    fn from(value: archive::IndexPage) -> Self {
-        Self {
-            pages: value.pages.into_iter().map(Into::into).collect(),
-            next: value.next.map(Into::into),
-        }
-    }
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -254,13 +248,26 @@ pub struct ComicReaderState {
     pub direction: ComicDirection,
     pub page_count: u32,
     pub first: u32,
+    pub can_turn_forward: bool,
+    pub can_turn_backward: bool,
+    pub left_turn: ComicTurn,
+    pub right_turn: ComicTurn,
     pub visible: Vec<u32>,
     pub prefetch: Vec<u32>,
     pub closed: bool,
 }
 impl From<archive::ReaderState> for ComicReaderState {
     fn from(value: archive::ReaderState) -> Self {
+        use ComicTurn::{Backward, Forward};
+        let (left_turn, right_turn) = match value.direction {
+            archive::ReadingDirection::LeftToRight => (Backward, Forward),
+            archive::ReadingDirection::RightToLeft => (Forward, Backward),
+        };
         Self {
+            can_turn_forward: !value.closed && value.first < value.page_count.saturating_sub(1),
+            can_turn_backward: !value.closed && value.first > 0,
+            left_turn,
+            right_turn,
             generation: value.generation,
             mode: value.mode.into(),
             direction: value.direction.into(),

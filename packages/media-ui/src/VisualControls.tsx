@@ -1,12 +1,11 @@
 import { useState } from "react";
-import type { ImageState, ImageViewport, ComicError, ComicInfo, ComicIndexPage, ComicReaderState, ComicMode, ComicDirection, ComicTurn } from "./bindings.ts";
+import type { ImageState, ImageViewport, ComicCursor, ComicError, ComicInfo, ComicIndexPage, ComicReaderState, ComicMode, ComicDirection, ComicTurn } from "./bindings.ts";
 
 export interface ComicViewState {
   info: ComicInfo | null;
   error: ComicError | null;
   reader: ComicReaderState | null;
   index: ComicIndexPage | null;
-  indexStart: number;
   pages: ReadonlyArray<{ rank: number; name: string; image: ImageState | null; error: string | null }>;
 }
 export interface VisualProps {
@@ -18,13 +17,13 @@ export interface VisualProps {
   onComicLayout(mode: ComicMode, direction: ComicDirection): void;
   onComicTurn(turn: ComicTurn): void;
   onComicPage(rank: number): void;
-  onComicIndex(start: number): void;
+  onComicIndex(cursor: ComicCursor): void;
 }
 
 export function ImageControls({ image, onImageView, onAnimate }: Pick<VisualProps, "image" | "onImageView" | "onAnimate">) {
   if (!image) return null;
   const view = image.viewport;
-  const disabled = ["Closed", "Closing", "Failed", "Unsupported", "DerivativeRequired"].includes(image.phase);
+  const disabled = !image.canAdjustView;
   const move = (patch: Partial<ImageViewport>) => { if (view) onImageView({ ...view, ...patch }); };
   return <section className="image-controls" aria-label="Image controls">
     {view && <>
@@ -37,7 +36,7 @@ export function ImageControls({ image, onImageView, onAnimate }: Pick<VisualProp
         disabled={disabled || view.zoom === 1} onChange={event => move({ centerY: Number(event.target.value) })} /></label>
     </>}
     {image.metadata && <span>{image.metadata.width} × {image.metadata.height}</span>}
-    {(image.metadata?.frameCount ?? 0) > 1 && <button className="button" disabled={disabled} onClick={() => onAnimate(!image.animating)}>
+    {image.canAnimate && <button className="button" disabled={disabled} onClick={() => onAnimate(!image.animating)}>
       {image.animating ? "Pause animation" : "Play animation"}</button>}
     {image.derivative && <p className="capability-note" role="status">This image needs a derived preview ({image.derivative.reason}).
       The original has not been decoded or replaced.</p>}
@@ -49,13 +48,14 @@ export function ComicControls(props: Pick<VisualProps, "comic" | "onComicLayout"
   const [draft, setDraft] = useState("");
   const comic = props.comic;
   const reader = comic?.reader;
+  const index = comic?.index;
   if (!comic || !reader || reader.closed) return null;
   const layout = (mode: ComicMode, direction: ComicDirection) => props.onComicLayout(mode, direction);
   return <section className="comic-controls" aria-label="Comic controls">
     <div className="reader-toolbar">
-      <button className="button" onClick={() => props.onComicTurn("Backward")} disabled={reader.first === 0}>Previous page</button>
+      <button className="button" onClick={() => props.onComicTurn("Backward")} disabled={!reader.canTurnBackward}>Previous page</button>
       <span data-testid="comic-position">{reader.visible.map(rank => rank + 1).join(" · ")} / {reader.pageCount}</span>
-      <button className="button" onClick={() => props.onComicTurn("Forward")} disabled={reader.first >= reader.pageCount - 1}>Next page</button>
+      <button className="button" onClick={() => props.onComicTurn("Forward")} disabled={!reader.canTurnForward}>Next page</button>
       <label>Layout <select aria-label="Reading layout" value={reader.mode} onChange={event => layout(event.target.value as ComicMode, reader.direction)}>
         <option value="Paged">Single page</option><option value="DoublePage">Double page</option><option value="VerticalStrip">Vertical strip</option>
       </select></label>
@@ -69,11 +69,11 @@ export function ComicControls(props: Pick<VisualProps, "comic" | "onComicLayout"
     </div>
     {comic.info?.access === "SequentialReplay" && <p className="capability-note">This archive replays earlier entries on a cache miss. Backward navigation can take longer; decoder memory is unknown.</p>}
     <details><summary>Pages in natural order</summary>
-      <nav className="comic-index" aria-label="Comic page index">{comic.index?.pages.map((page, offset) => <button className="button" key={page.entry}
-        aria-current={reader.visible.includes(comic.indexStart + offset) ? "page" : undefined}
-        onClick={() => props.onComicPage(comic.indexStart + offset)}>{comic.indexStart + offset + 1}. {page.name} {page.availability !== "Readable" ? `(${page.availability})` : ""}</button>)}</nav>
-      <div className="reader-toolbar"><button className="button" disabled={comic.indexStart === 0} onClick={() => props.onComicIndex(Math.max(0, comic.indexStart - 8))}>Earlier entries</button>
-        <button className="button" disabled={!comic.index?.next} onClick={() => { if (comic.index?.next) props.onComicIndex(comic.index.next.next); }}>Later entries</button></div>
+      <nav className="comic-index" aria-label="Comic page index">{index?.pages.map((page, offset) => <button className="button" key={page.entry}
+        aria-current={reader.visible.includes(index.first + offset) ? "page" : undefined}
+        onClick={() => props.onComicPage(index.first + offset)}>{index.first + offset + 1}. {page.name} {page.availability !== "Readable" ? `(${page.availability})` : ""}</button>)}</nav>
+      <div className="reader-toolbar"><button className="button" disabled={!index?.previous} onClick={() => { if (index?.previous) props.onComicIndex(index.previous); }}>Earlier entries</button>
+        <button className="button" disabled={!index?.next} onClick={() => { if (index?.next) props.onComicIndex(index.next); }}>Later entries</button></div>
     </details>
     {comic.pages.filter(page => page.error || page.image?.derivative).map(page => <p key={page.rank} role="status">
       Page {page.rank + 1} ({page.name}): {page.error ?? `Derived preview required: ${page.image!.derivative!.reason}`}</p>)}

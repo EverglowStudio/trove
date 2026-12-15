@@ -1,6 +1,6 @@
 import { releaseReference } from "@trove/media-ui/bindings";
 import { mediaError } from "../errors.ts";
-import type { Api, MediaError, MediaReadCancellation, SourceDescriptor, SourceRead, TroveMediaSession } from "@trove/media-ui/bindings";
+import type { Api, MediaError, MediaReadCancellation, SourceDescriptor, SourceRead } from "@trove/media-ui/bindings";
 import type { PlatformSource } from "../source.ts";
 
 export interface VideoChannelInput {
@@ -38,8 +38,6 @@ export function createVideoChannel(api: Api, input: VideoChannelInput): Platform
   const counters = { reads: 0, maxRead: 0, activeReads: 0, closed: false };
   const pending = new Set<Promise<unknown>>();
   const networks = new Set<AbortController>();
-  let session: TroveMediaSession | null = null;
-  let renewing: Promise<void> | null = null;
   const track = <T>(operation: Promise<T>): Promise<T> => {
     pending.add(operation);
     void operation.finally(() => pending.delete(operation)).catch(() => {});
@@ -102,42 +100,30 @@ export function createVideoChannel(api: Api, input: VideoChannelInput): Platform
     descriptor: () => descriptor,
     readAt(offset: bigint, length: number, cancellation: MediaReadCancellation): Promise<SourceRead> {
       counters.activeReads++;
-      return track(withCancellation(cancellation, async signal => {
+      return track(withCancellation<SourceRead>(cancellation, async signal => {
         if (!Number.isInteger(length) || length < 0 || length > 262_144 || offset < 0n
           || offset + BigInt(length) > descriptor.size) fail("InvalidInput");
         counters.reads++;
         counters.maxRead = Math.max(counters.maxRead, length);
-        if (!length) return { source: descriptor, bytes: new Uint8Array() };
+        if (!length) return { tag: "Data", source: descriptor, bytes: new Uint8Array() };
         const end = offset + BigInt(length) - 1n;
-        for (let attempt = 0; attempt < 2; attempt++) {
-          const response = await fetch(readUrl, { method: "GET", mode: "same-origin", credentials: "same-origin",
-            redirect: "error", cache: "no-store", signal,
-            headers: { Range: `bytes=${offset}-${end}`, "If-Match": input.version } });
-          if (response.status === 401) {
-            await response.body?.cancel();
-            if (attempt || !session) fail("Io");
-            // Expiry is recoverable only through the owning Rust session. A 412
-            // or changed renewal descriptor never enters this path.
-            renewing ??= session!.renewSource().finally(() => { renewing = null; });
-            await renewing;
-            if (signal.aborted) throw signal.reason;
-            continue;
-          }
-          if (response.status === 412) { await response.body?.cancel(); fail("SourceChanged"); }
-          if (response.status !== 206 || response.headers.get("ETag") !== input.version
-            || response.headers.get("Content-Range") !== `bytes ${offset}-${end}/${input.size}`
-            || response.headers.get("Content-Length") !== String(length)
-            || ![null, "identity"].includes(response.headers.get("Content-Encoding"))) {
-            await response.body?.cancel();
-            fail("Integrity");
-          }
-          return { source: descriptor, bytes: await body(response, length, signal) };
+        const response = await fetch(readUrl, { method: "GET", mode: "same-origin", credentials: "same-origin",
+          redirect: "error", cache: "no-store", signal,
+          headers: { Range: `bytes=${offset}-${end}`, "If-Match": input.version } });
+        if (response.status === 401) { await response.body?.cancel(); return { tag: "Expired" }; }
+        if (response.status === 412) { await response.body?.cancel(); fail("SourceChanged"); }
+        if (response.status !== 206 || response.headers.get("ETag") !== input.version
+          || response.headers.get("Content-Range") !== `bytes ${offset}-${end}/${input.size}`
+          || response.headers.get("Content-Length") !== String(length)
+          || ![null, "identity"].includes(response.headers.get("Content-Encoding"))) {
+          await response.body?.cancel();
+          fail("Integrity");
         }
-        return fail("Io");
+        return { tag: "Data", source: descriptor, bytes: await body(response, length, signal) };
       }).finally(() => { counters.activeReads--; }));
     },
     renew(cancellation: MediaReadCancellation): Promise<SourceDescriptor> {
-      return track(withCancellation(cancellation, async signal => {
+      return track(withCancellation<SourceDescriptor>(cancellation, async signal => {
         const response = await fetch(renewUrl, { method: "POST", mode: "same-origin", credentials: "same-origin",
           redirect: "error", cache: "no-store", signal, headers: { "If-Match": input.version } });
         if (response.status === 412) { await response.body?.cancel(); fail("SourceChanged"); }
@@ -156,18 +142,21 @@ export function createVideoChannel(api: Api, input: VideoChannelInput): Platform
         catch { return fail("Integrity"); }
         if (!value || typeof value !== "object" || !("sourceId" in value) || !("channelId" in value)
           || !("version" in value) || !("size" in value)) fail("Integrity");
-        if (value.sourceId !== input.sourceId || value.channelId !== input.channelId
-          || value.version !== input.version || value.size !== input.size) fail("SourceChanged");
-        return descriptor;
+        if (typeof value.sourceId !== "string" || typeof value.channelId !== "string"
+          || typeof value.version !== "string" || typeof value.size !== "number"
+          || !Number.isSafeInteger(value.size) || value.size < 0) fail("Integrity");
+        return {
+          identity: { tag: "Versioned", sourceId: value.sourceId, version: value.version },
+          size: BigInt(value.size), representation: { tag: "Original" },
+          channel: { tag: "Renewable", channelId: value.channelId },
+        };
       }));
     },
     async close() {
       counters.closed = true;
       for (const network of networks) network.abort();
       await Promise.allSettled([...pending]);
-      session = null;
     },
   };
-  return { callback, file: null, name: input.name, size: input.size, counters,
-    bindSession(value) { if (session) fail("Busy"); session = value; } };
+  return { callback, file: null, name: input.name, size: input.size, counters };
 }

@@ -17,8 +17,8 @@ pub mod images;
 pub use images::*;
 ```
 
-This adds `is_image_source`, `TroveImageSession`, `TroveImageWork` and the typed
-`Image*` records/enums. It reuses `TroveMediaSession`, `TroveMediaLease`,
+The module exposes `TroveImageSession`, `TroveImageWork` and the typed
+`Image*` records and enums. It reuses `TroveMediaSession`, `TroveMediaLease`,
 `MediaReadCancellation` and error conversions. The browser imports actual
 generated declarations; the Apple project's `Sources/**` glob includes
 `Sources/Images`. Keep Apple's `native-file-bindings` flag for `openFile`;
@@ -47,75 +47,35 @@ The UI consumes `ImageState` directly and sends viewport/animation intent throug
 the existing `BrowserImagePipeline` / `AppleImagePipeline` methods. Both expose
 `load`, `setView`, `setAnimating`, `tick`, and `close`; their owned `image` exposes
 the state stream. Browser `dispose` follows close and stream cleanup. The backend
-alone calls `configure`, `beginFrame`, `decoded` and `submitted`; UI must not
-invent decoder metadata or submission receipts. `setView` on the pipeline both
-changes the Rust plan and runs the actual decoder, unlike calling the FFI planner
-alone. Existing source routing and close assembly are the remaining host work.
+alone calls `reserveInput`, `configure`, `nextFrame`, `decoded` and `submitted`.
+`reserveInput` and `nextFrame` return null when the source needs a derivative.
+A failed frame is reported through its work handle. Rust decides whether the
+error applies to the current view and preserves genuine errors during drain.
 
 ## Dispatch before attaching a backend
 
-Keep the existing `createSource(api, input)` and its immutable File / bounded
-same-origin strong-ETag Range adapter. Web video also supplies an explicit video
-channel and an optional `bindSession` hook. Open a source-only media session,
-bind it, then use the new Rust byte classifier before constructing `HtmlSurface`
-or calling `attachBackend`:
+The host opens one source-only media session. A local File, a bounded
+same-origin Range source and a video channel all use the same reader decision.
 
 ```ts
 const media = api.TroveMediaSession.openSource(source.callback);
-source.bindSession?.(media);
-if (await api.isImageSource(media)) {
+const route = await media.selectReader({
+  name: source.name, mediaType: source.file?.type ?? null, platformKind: null,
+}, null);
+if (route.tag === "Image") {
   const pipeline = new BrowserImagePipeline(api, media, mount);
-  // Store the pipeline immediately so selection changes can begin its close.
-  const imageStates = pipeline.image.states();
-  // The existing owner mirrors this typed stream into the image UI.
+  // Retain the pipeline and consume image.states() before awaiting decoder work.
   await pipeline.setView({ width, height, zoom: 1, centerX: 0.5, centerY: 0.5 });
-} else {
-  // Return to the host's dispatch. Only its explicit video route attaches a
-  // backend; an ordinary/unknown source remains source-only.
 }
 ```
 
-PNG/JPEG/GIF/TIFF are image pipeline's present classification set. TIFF is recognized even
-when the browser cannot decode it, so giant TIFF reaches an explicit image
-derivative decision. Other containers remain the existing host's responsibility;
-they are not claimed as supported by image pipeline. `ImageSession` requires exclusive
-source ownership; do not call `attachBackend`, synthesize an `Opened` report,
-or issue video commands on its media session. A classifier read error follows
-the normal source failure/close path; it must not fall through to video.
-The image attachment has no backend-request stream. It must not enter the
-video stream-failure path that drains `closeSurface` and reports `Worker Closed`.
-That path remains owned by the video attachment; image cleanup uses the
-pipeline's own close result.
-
-For Apple, reuse Apple video's `MediaSelectionKind(url:)` routing hint: the `.image`
-branch constructs and stores `AppleImagePipeline(media:)`, consumes
-`pipeline.image.states()` and awaits `load()`. Its Rust probe and ImageIO open
-establish actual format support; the URL hint alone makes no capability claim.
-Mount its `imageView`, then call `setView` with measured physical dimensions.
-`ImageIODecoder` is an actor, and the pipeline applies pixels on MainActor without
-a suspension between generation validation and UIImage assignment. The minimal
-owner-merged patch and lifecycle order are in
-[`tools/images/apple-image-route.md`](../../../../tools/images/apple-image-route.md).
-
-## Apple video ownership boundary
-
-The image pipeline owns only `weft-media/src/images/`, its tests, and the required media-crate
-manifest/module additions in the Weft worktree. It adds no shared Apple package
-and has no reverse Weft-to-Trove dependency. Apple video's shared AVFoundation adapter
-can stay independent of Trove; product FFI mapping belongs in its Trove adapter.
-
-In Trove, image pipeline owns the new `crates/trove-ffi/src/images.rs` and `images/types.rs`,
-`apps/apple/Sources/Images/{AppleImagePipeline,ImageIODecoder,AppleImageEvidence}.swift`,
-`apps/web/src/images/`, and `tools/images/`. It leaves existing `MediaModel.swift`,
-`MediaView.swift`, `TroveApp.swift`, web host/page/surface, FFI `lib.rs`/existing
-types/resources, Cargo manifests/lock and generated bindings to their owners.
-The Images files are a product-side decoder/pipeline, not the shared Apple video module.
-
-Both branches start with the existing source-only `TroveMediaSession`. Apple
-uses `if selectionKind == .image` followed by `else if selectionKind == .video`;
-the image branch never attaches a media backend and the video branch attaches
-exactly one. Ordinary sources stay source-only. Image probe/open failures do
-not select another backend. Existing shared media runtime/shared media bindings/Web host signatures remain stable.
+Apple supplies UTType observations through `MediaFileHint` and uses the same
+Rust decision. Only a Video route attaches a backend. An image owns the
+source exclusively and decoder errors stay with that session. The Rust probe
+can request a derivative for a giant TIFF before a platform decoder runs.
+For ordinary images the browser uses its canvas pipeline and Apple mounts
+the existing UIImageView. The host must keep the actual media source alive
+through decoder and renderer drain. See [Apple routing](../../../../tools/images/apple-image-route.md).
 
 ## Image UI and lifecycle
 

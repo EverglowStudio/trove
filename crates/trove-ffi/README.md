@@ -71,8 +71,8 @@ the target details have been compacted. Closing the Library ends observation.
 
 ## Frozen interface
 
-The authoritative declarations are `src/lib.rs`, `src/types.rs`, `src/source.rs`
-and `src/resources.rs`. Names below are Rust names; generated Swift/JS use the
+The media declarations live in `src/lib.rs`, `src/types.rs`, `src/reader.rs`,
+`src/source.rs` and `src/resources.rs`. Names below are Rust names; generated Swift/JS use the
 generator's ordinary camelCase method/field names. Swift package: `TroveFfiApple`;
 Rust namespace: `trove_ffi`. Generate the real target's bindings instead of
 handwriting declarations; the Unix-only `open_file` is absent from WASM.
@@ -85,7 +85,7 @@ handwriting declarations; the Unix-only `open_file` is absent from WASM.
 - `report_backend(BackendReport) -> Result<(), MediaError>`
 - `read_at(generation: u64, offset: u64, length: u32, WorkPriority) -> Result<Arc<TroveMediaReadTask>, MediaError>`
 - `reserve_resource(generation: u64, ResourceKind, bytes: u64, WorkPriority) -> Result<Arc<TroveMediaLease>, MediaError>`
-- `renew_source().await -> Result<(), MediaError>`
+- `select_reader(MediaFileHint, Option<SourceDescriptor>).await -> Result<MediaSelectionKind, MediaError>`
 - `close().await -> Result<MediaCloseResult, MediaError>`
 - `TroveMediaReadTask.cancel()`; one-shot `wait().await -> Result<Arc<TroveMediaBuffer>, MediaError>`
 - `TroveMediaBuffer.generation() -> u64`, `length() -> u32`, `copy_into(destination: &mut [u8]) -> Result<(), MediaError>`
@@ -113,6 +113,22 @@ exceed 16. FFI conversion never truncates or repairs a malformed backend report.
 Repeated session close observes the same report and does not reclose the source.
 Times are unsigned microseconds. JS uses `bigint` for `u64`; lengths use `number`.
 
+## Reader selection
+
+`media_selection_hint` classifies name, MIME and platform observations for
+thumbnail candidates. For an open source, both hosts call `select_reader`.
+It probes image bytes before routing ordinary media and preserves the archive
+format for comic readers. Explicit video requires the reopened Original to
+match the complete descriptor captured before close. Only the backend can
+report actual playback capabilities.
+
+`TroveComicSession` returns previous and next index cursors, physical turn
+directions and the visible window for measured strip geometry. Weft owns
+navigation, page leases and generation changes. `TroveImageSession` returns
+no input or frame for a derivative-only source. `next_frame` admits the
+current Weft pass, and `TroveImageWork::failed` tells the renderer whether
+to surface an error. The host owns pixels, decoder objects and actual drain.
+
 ## Source callback
 
 `MediaByteSource` implements four methods:
@@ -127,8 +143,11 @@ fn close(&self) -> BoxFuture<'_, Result<(), MediaError>>;
 ```
 
 Each callback reads at most **256 KiB**, although a session read may request up to
-**1 MiB**. Return exactly the requested bytes and the original pinned descriptor.
-shared media runtime checks both, including source identity/version/size. A host must finish or
+**1 MiB**. Return `SourceRead::Data` with the exact bytes and pinned descriptor.
+Weft checks their length and identity, version and size. For an expired renewable
+channel return `SourceRead::Expired` after draining the response. Rust coalesces
+expiry for concurrent ranges, validates the renewed descriptor through Weft and
+retries each affected range at most once. A host must finish or
 abort and drain its actual I/O before returning, including after cancellation.
 Dropping a JS promise is not evidence that `File.arrayBuffer()` or fetch stopped.
 An immutable File snapshot gets a unique controlled snapshot identity; a mutable
@@ -298,7 +317,10 @@ The direct Rust contracts in `tests/media.rs` use the generated UniFFI Record/En
 lower/lift path around real session/backend/source cleanup. They cover ordered
 backend and source errors (including equal Io errors), repeated ACK/close,
 malformed report rejection before release, and a full cleanup list with omitted
-detail. Existing resource-held timeouts remain unchanged. The Library contracts
+detail. Local files also exercise explicit video selection, stale backend
+reports and renewal cancellation. `tests/comic_consumption.rs` opens a synthetic
+CBZ by default to cover stale pages and frames, strip geometry, admission and
+resource drain. The two external corpus tests remain opt-in. The Library contracts
 exercise both close observer orders, pruning, terminal aggregation, selection
 ownership and thumbnail reaping without importing one report twice.
 

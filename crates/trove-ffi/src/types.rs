@@ -83,10 +83,14 @@ pub struct SourceDescriptor {
     pub channel: ReadChannel,
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
-pub struct SourceRead {
-    pub source: SourceDescriptor,
-    pub bytes: Vec<u8>,
+/// One physical read. Only explicit expiry can trigger a bounded renewal.
+#[derive(Clone, Debug, uniffi::Enum)]
+pub enum SourceRead {
+    Data {
+        source: SourceDescriptor,
+        bytes: Vec<u8>,
+    },
+    Expired,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -207,6 +211,8 @@ pub struct MediaState {
     pub generation: u64,
     pub source: SourceDescriptor,
     pub phase: MediaPhase,
+    pub can_play_as_video: bool,
+    pub can_control_video: bool,
     pub desired: PlaybackTarget,
     pub observed_position_us: Option<u64>,
     pub observed_rate: Option<f64>,

@@ -1,7 +1,7 @@
 import { releaseReference } from "@trove/media-ui/bindings";
 import { mediaError } from "./errors.ts";
 import { uuidv7 } from "./uuidv7";
-import type { Api, MediaByteSource, MediaError, MediaReadCancellation, SourceDescriptor, SourceRead, TroveMediaSession } from "@trove/media-ui/bindings";
+import type { Api, MediaByteSource, MediaError, MediaReadCancellation, SourceDescriptor, SourceRead } from "@trove/media-ui/bindings";
 import type { RemoteDraft } from "@trove/media-ui";
 import { createVideoChannel } from "./video/channel.ts";
 import type { VideoChannelInput } from "./video/channel.ts";
@@ -24,7 +24,6 @@ export interface SourcePresentation {
 export interface PlatformSource extends SourcePresentation {
   callback: MediaByteSource;
   counters: SourceCounters;
-  bindSession?: (session: TroveMediaSession) => void;
 }
 export type SourceInput = { file: File; videoSubtitles?: readonly VideoSubtitleInput[] }
   | { remote: RemoteDraft } | { videoChannel: VideoChannelInput; videoSubtitles?: readonly VideoSubtitleInput[] };
@@ -82,7 +81,7 @@ export function createSource(api: Api, input: SourceInput): PlatformSource {
       }
       if (bytes.byteLength !== length) fail("Integrity");
       if (cancellation.isCancelled()) fail("Cancelled");
-      return { source: descriptor, bytes };
+      return { tag: "Data", source: descriptor, bytes };
     } catch (error) {
       // A cancelled token cannot erase a real failure from an unabortable File
       // read, or a typed integrity/version failure discovered during drain.

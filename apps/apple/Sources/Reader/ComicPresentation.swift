@@ -27,7 +27,6 @@ final class ComicPresentation: ObservableObject {
     @Published private(set) var state: ComicReaderState?
     @Published private(set) var info: ComicInfo?
     @Published private(set) var index: ComicIndexPage?
-    @Published private(set) var indexStart: UInt32 = 0
     @Published private(set) var pages: [ComicPagePresentation] = []
     @Published private(set) var pageErrors: [UInt32: String] = [:]
     private let media: TroveMediaSession
@@ -51,7 +50,7 @@ final class ComicPresentation: ObservableObject {
                 self.comic = comic
                 if retired { return }
                 info = try comic.info()
-                showIndex(0)
+                showIndex(nil)
                 let updates = comic.states(); stream = updates
                 reader = Task { [weak self] in
                     do { for try await state in updates { self?.accept(state) } }
@@ -140,16 +139,14 @@ final class ComicPresentation: ObservableObject {
         guard !retired, let comic else { return }
         do { accept(try comic.goTo(rank: rank)) } catch { record(error) }
     }
-    func strip(first: UInt32, count: UInt32) {
-        guard !retired, let comic, state?.mode == .verticalStrip else { return }
-        do { accept(try comic.setStripWindow(first: first, count: count)) } catch { record(error) }
+    func strip(offset: CGFloat, height: CGFloat) {
+        guard !retired, let comic, height > 0 else { return }
+        do { accept(try comic.measureStrip(offset: Double(offset), pageHeight: Double(height),
+            viewportHeight: Double(height))) } catch { record(error) }
     }
-    func showIndex(_ first: UInt32) {
-        guard !retired, let comic, let info, first < info.pageCount else { return }
-        do {
-            index = try comic.indexPage(cursor: first == 0 ? nil : ComicCursor(archiveKey: info.archiveKey, next: first), limit: 8)
-            indexStart = first
-        } catch { record(error) }
+    func showIndex(_ cursor: ComicCursor?) {
+        guard !retired, let comic else { return }
+        do { index = try comic.indexPage(cursor: cursor, limit: nil) } catch { record(error) }
     }
     func close() async throws {
         if let closing { return try await closing.value }
@@ -213,12 +210,8 @@ final class ComicStageView: UIScrollView, UIScrollViewDelegate {
         lastFirst = state.first
     }
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard let presentation, let state = presentation.state, state.mode == .verticalStrip, state.pageCount > 0 else { return }
-        let height = max(1, bounds.height)
-        let offset = max(0, contentOffset.y)
-        let first = min(state.pageCount - 1, UInt32(floor(offset / height)))
-        let count = min(3, state.pageCount - first, UInt32(ceil((offset.truncatingRemainder(dividingBy: height) + height) / height)))
-        presentation.strip(first: first, count: count)
+        guard let presentation, presentation.state?.mode == .verticalStrip else { return }
+        presentation.strip(offset: contentOffset.y, height: bounds.height)
     }
 }
 
@@ -238,9 +231,9 @@ struct ComicReaderControls: View {
                 Text("\(state.visible.map { String($0 + 1) }.joined(separator: " · ")) / \(state.pageCount)")
                     .accessibilityIdentifier("trove.comic-position")
                 HStack {
-                    Button("Previous page") { presentation.turn(.backward) }.disabled(state.first == 0).accessibilityIdentifier("trove.comic-previous")
+                    Button("Previous page") { presentation.turn(.backward) }.disabled(!state.canTurnBackward).accessibilityIdentifier("trove.comic-previous")
                     Spacer()
-                    Button("Next page") { presentation.turn(.forward) }.disabled(state.first >= state.pageCount - 1).accessibilityIdentifier("trove.comic-next")
+                    Button("Next page") { presentation.turn(.forward) }.disabled(!state.canTurnForward).accessibilityIdentifier("trove.comic-next")
                 }
                 Picker("Layout", selection: Binding(get: { state.mode }, set: { presentation.layout($0, direction: state.direction) })) {
                     Text("Single page").tag(ComicMode.paged)
@@ -261,12 +254,14 @@ struct ComicReaderControls: View {
                 Text("This archive replays earlier entries on a cache miss. Backward navigation can take longer; decoder memory is unknown.").font(.footnote)
             }
             DisclosureGroup("Pages in natural order") {
-                ForEach(Array((presentation.index?.pages ?? []).enumerated()), id: \.element.entry) { offset, page in
-                    Button("\(presentation.indexStart + UInt32(offset) + 1). \(page.name)") { presentation.goTo(presentation.indexStart + UInt32(offset)) }
-                }
-                HStack {
-                    Button("Earlier entries") { presentation.showIndex(presentation.indexStart > 8 ? presentation.indexStart - 8 : 0) }.disabled(presentation.indexStart == 0)
-                    Button("Later entries") { if let next = presentation.index?.next { presentation.showIndex(next.next) } }.disabled(presentation.index?.next == nil)
+                if let index = presentation.index {
+                    ForEach(Array(index.pages.enumerated()), id: \.element.entry) { offset, page in
+                        Button("\(index.first + UInt32(offset) + 1). \(page.name)") { presentation.goTo(index.first + UInt32(offset)) }
+                    }
+                    HStack {
+                        Button("Earlier entries") { presentation.showIndex(index.previous) }.disabled(index.previous == nil)
+                        Button("Later entries") { presentation.showIndex(index.next) }.disabled(index.next == nil)
+                    }
                 }
             }
             ForEach(presentation.pageErrors.keys.sorted(), id: \.self) { rank in

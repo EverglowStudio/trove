@@ -13,82 +13,36 @@ notes describe the routing and close constraints.
 ## Open and dispatch
 
 After `TroveMediaSession.openFile`, assign `session` and start its existing state
-stream. Reuse Apple video's `MediaSelectionKind(url:)` routing hint **before** any
-`attachBackend`. The image branch runs before the video branch:
+stream. Call `opened.selectReader(hint:explicitVideo:)` before attaching a
+backend. `MediaFileHint` carries the name, optional MIME and UTType evidence.
+The Rust decision identifies an image, comic format, video or ordinary
+source. An image uses `ImagePresentation` and its owned `AppleImagePipeline`.
+The Rust probe and ImageIO metadata open establish actual support, and
+image failures drain through that same owner.
 
-```swift
-if selectionKind == .image {
-    let pipeline = try AppleImagePipeline(media: opened)
-    imagePipeline = pipeline
-    imageState = pipeline.snapshot()
-    // Consume pipeline.image.states() into the published ImageState.
-    try await pipeline.load()
-} else if selectionKind == .video {
-    // The existing video branch and its single attachBackend stay here.
-}
-```
+## Rendering
 
-An ordinary/unknown source does neither. The URL type selects the owner; it is
-not a claim of decoder support. `load()` performs the Rust source probe and
-real ImageIO metadata open. An unsupported/mislabeled image or a thrown read
-error stays on the image failure/close path and must not fall through to video.
-Apple does not need a second classifier read. The additive `isImageSource`
-helper remains available for the browser's source-byte routing.
+`MediaView` mounts `model.image` and reuses its pipeline's UIImageView.
+`ImagePresentation` consumes the image state stream, receives physical layout
+and gesture measurements and supplies CADisplayLink timestamps. The first
+render waits for a measured viewport. Rust plans the passes, admits frame
+work and chooses the animation frame. A derivative request leaves the source
+undecoded. A submitted frame records a UIKit assignment.
 
-The model stores the pipeline before awaiting load so the owning lifecycle can
-close partially opened resources. `load` reads/probes/opens the real decoder;
-it does not fabricate a frame or `Playing`. The first real render waits for the
-mounted surface's measured viewport. Use `imagePipeline != nil` as the product
-route when showing image controls/state; a historical closed ImageState alone
-must not select the image UI for a later ordinary source.
-
-## MediaView / surface insertion points
-
-`MediaView.swift` mounts the image surface before the video surface branch:
-
-- If `model.imagePipeline` exists, mount that pipeline's existing `imageView`
-  through the host's UIViewRepresentable/container. Do not allocate another
-  UIImage decoder or pull pixels through FFI.
-- After layout and on resize/zoom/pan, call `pipeline.setView(ImageViewport)`.
-  Width/height are actual physical pixels, at most 4096 per dimension; zoom is
-  1...64 and centers are 0...1. Use the mounted view's display scale, not a fixed
-  placeholder size. The Rust planner selects fit before visible detail.
-- Feed one host CADisplayLink's actual `timestamp` to
-  `try await pipeline.tick(timestamp:)`. Do not derive a frame index in Swift.
-  `try pipeline.setAnimating(true/false)` changes Rust intent. Stop the clock
-  before close and on host suspension. The pipeline already serializes actual
-  ImageIO work; task cancellation must not be treated as decoder completion.
-- Render `model.imageState` directly. Show its `derivative.reason`/header layout
-  when `DerivativeRequired`. An image `Submitted` receipt is a UIKit assignment,
-  not a video event or proof that the display has painted.
-
-The model stores `imagePipeline`, `imageState`, and an independent
-coalescing image stream consumer, using the existing observation identity.
-It does not add a second Swift image business state machine.
+`ImageIODecoder` reads metadata and decodes on its actor. The MainActor checks
+the work generation immediately before assigning the image. Failed candidates
+are reported through their work handle so superseded errors cannot interrupt
+the next view. Real ImageIO work can continue after task cancellation.
 
 ## Close and source scope
 
-The ordering in `closeRuntime` is deliberate:
+The source owner in `MediaModel.performSourceClose` awaits the active image or
+comic presentation. Image close stops the display link and cancels the Rust
+plan, drains ImageIO, removes pixels and releases data and leases. It then
+awaits the Rust image close and finishes the state stream. The source owner
+retains the media close result and host cleanup errors. An attached video
+backend must acknowledge its own drain before the source can finish closing.
 
-1. Stop the image display clock; `imagePipeline?.image.beginClose()` invalidates
-   image requests immediately. Begin the existing source close command too.
-2. Cancel/await the optional bounded source read and `releaseBytes()`. Otherwise
-   the `HeldBytes` lease owned by MediaModel can deadlock `pipeline.close()`.
-3. Await `pipeline.close()`: real ImageIO work drains, source/UIImage/Data are
-   released, then Rust's image/source close finishes. Drain/close the image
-   state stream and release its pipeline reference. Retain the first error.
-4. Apple video drains its video adapter at this same boundary for the video branch.
-   Then await the existing source close and media stream cleanup.
-5. Only then end the security-scoped URL lifetime.
-
-Apple video already guards the open-error catch with `session == nil`. Preserve that
-guard: decoder open can throw **after** the Rust source exists. The enclosing
-transition calls `closeRuntime`; `releaseSecurityScope()` must not run early in
-that case. A failure before a session was created still releases the scope in
-the open catch.
-
-Apple video's generated Data + Rust buffer/lease retained by a `bytesNoCopy` deallocator
-matches the same ownership contract: `finish()` releases only an in-flight slot;
-resident accounting survives until AVFoundation's actual final ownership is
-released. The image path separately retains its bounded assembled input and
-lease through ImageIO drain. No shared Weft code imports `TroveFfiApple`.
+A failure before opening the Rust source releases the security-scoped URL in
+the open catch. Once the source exists, the enclosing transition keeps that
+scope until source and observer cleanup complete.

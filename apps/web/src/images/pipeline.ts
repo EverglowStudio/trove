@@ -55,13 +55,13 @@ export class BrowserImagePipeline {
   private async loadInput(): Promise<void> {
     try {
       const state = await this.image.probe();
-      if (state.derivative) return; // No full read or decode of giant input.
+      this.inputLease = this.image.reserveInput();
+      if (!this.inputLease) return;
       const header = state.header;
       if (!header) throw this.error("Integrity");
       // Browsers do not promise TIFF decoding. Do not interpret a canvas crop as
       // a tile reader or silently send it to another server/format.
       if (header.format === "Tiff") throw this.error("Unsupported");
-      this.inputLease = this.image.reserveInput();
       this.input = await this.readInput(state.sourceGeneration, Number(state.source.size));
       this.inputLease.finish();
       if (this.closed) throw this.error("Cancelled");
@@ -69,7 +69,8 @@ export class BrowserImagePipeline {
       else await this.openStill(header);
     } catch (error) {
       // Input/probe failure belongs to the unchanged source, not a zoom request.
-      this.image.reportFailure(this.image.snapshot().generation, this.asMediaError(error));
+      if (!this.input && this.inputLease) { releaseReference(this.inputLease); this.inputLease = null; }
+      this.image.reportInputFailure(this.asMediaError(error));
       throw error;
     }
   }
@@ -132,14 +133,14 @@ export class BrowserImagePipeline {
     // Invalidate immediately, even while an old unabortable decode is draining.
     this.image.setView(view);
     await this.load();
-    if (!this.image.snapshot().derivative) await this.render();
+    await this.render();
   }
 
   setAnimating(animating: boolean): void { this.image.setAnimating(animating); }
 
   /** Feed requestAnimationFrame timestamps; Rust controls timing/frame choice. */
   async tick(timestampMs: number): Promise<void> {
-    if (this.closed || this.rendering || this.image.snapshot().derivative) return;
+    if (this.closed || this.rendering) return;
     if (this.image.advance(BigInt(Math.max(0, Math.floor(timestampMs * 1000))))) await this.render();
   }
 
@@ -153,9 +154,8 @@ export class BrowserImagePipeline {
 
   private async renderLatest(): Promise<void> {
     while (!this.closed) {
-      const pass = this.image.nextPass();
-      if (!pass) return;
-      const work = this.image.beginFrame(pass);
+      const work = this.image.nextFrame();
+      if (!work) return;
       const request = work.request();
       let frame: VideoFrame | null = null;
       let candidate: OffscreenCanvas | null = null;
@@ -217,9 +217,8 @@ export class BrowserImagePipeline {
           this.canvas.width = 0; this.canvas.height = 0;
           if (this.displayed) releaseReference(this.displayed); this.displayed = null;
         }
-        work.failed(this.asMediaError(error));
-        if (this.expectedCancellation(error)) this.counters.staleDrops++;
-        else throw error;
+        if (work.failed(this.asMediaError(error))) throw error;
+        this.counters.staleDrops++;
       } finally {
         frame?.close();
         this.decoder?.close(); this.decoder = null;
@@ -262,7 +261,4 @@ export class BrowserImagePipeline {
 
   private error(variant: MediaError["variant"]) { return mediaError("Image backend could not complete the operation", variant); }
   private asMediaError(error: unknown) { return error instanceof this.api.MediaError ? error : this.error("Backend"); }
-  private expectedCancellation(error: unknown): boolean {
-    return error instanceof this.api.MediaError && ["Cancelled", "Stale", "Closed"].includes(error.variant);
-  }
 }

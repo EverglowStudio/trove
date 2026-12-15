@@ -34,7 +34,7 @@ actor ImageIODecoder {
             height.uint32Value == header.storedHeight else { throw MediaError.Integrity }
         let swapsAxes = orientation >= 5
         let count = header.format == .gif ? CGImageSourceGetCount(source) : 1
-        guard count > 0, count <= 10_000 else { throw MediaError.Unsupported }
+        guard let frameCount = UInt32(exactly: count) else { throw MediaError.Unsupported }
         var loops: UInt32? = 1
         if header.format == .gif,
             let container = CGImageSourceCopyProperties(source, nil) as? [CFString: Any],
@@ -45,7 +45,7 @@ actor ImageIODecoder {
         }
         let result = ImageMetadata(width: swapsAxes ? height.uint32Value : width.uint32Value,
             height: swapsAxes ? width.uint32Value : height.uint32Value,
-            frameCount: UInt32(count), loopCount: loops)
+            frameCount: frameCount, loopCount: loops)
         self.source = source
         self.metadata = result
         return result
@@ -93,8 +93,9 @@ actor ImageIODecoder {
                 ?? (gif?[kCGImagePropertyGIFDelayTime] as? NSNumber)
             let seconds = delay?.doubleValue
             let duration = seconds.flatMap { value -> UInt64? in
-                guard value.isFinite, value >= 0, value <= 60 else { return nil }
-                return UInt64(value * 1_000_000)
+                let micros = value * 1_000_000
+                guard micros.isFinite, micros >= 0, micros < Double(UInt64.max) else { return nil }
+                return UInt64(micros)
             }
             // Includes thumbnail and both CGContext/surface ownerships while
             // alive. ImageIO caches and compositor/GPU allocation remain unknown.

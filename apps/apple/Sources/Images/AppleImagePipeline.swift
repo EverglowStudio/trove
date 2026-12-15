@@ -45,9 +45,9 @@ final class AppleImagePipeline {
     private func loadInput() async throws {
         do {
             let state = try await image.probe()
-            if state.derivative != nil { return }
+            guard let lease = try image.reserveInput() else { return }
+            inputLease = lease
             guard let header = state.header else { throw MediaError.Integrity }
-            inputLease = try image.reserveInput()
             var data = Data(capacity: Int(state.source.size))
             var chunk = Data(capacity: Int(min(1024 * 1024, state.source.size)))
             var offset: UInt64 = 0
@@ -65,13 +65,14 @@ final class AppleImagePipeline {
                 offset += UInt64(length)
             }
             input = data
-            try inputLease?.finish()
+            try lease.finish()
             if isClosed { throw MediaError.Cancelled }
             let metadata = try await decoder.open(data, header: header)
             if isClosed { throw MediaError.Cancelled }
             try image.configure(metadata: metadata)
         } catch {
-            image.reportFailure(generation: image.snapshot().generation, error: mediaError(error))
+            if input == nil { inputLease = nil }
+            image.reportInputFailure(error: mediaError(error))
             throw error
         }
     }
@@ -80,14 +81,14 @@ final class AppleImagePipeline {
         // Invalidates before waiting for any previous ImageIO operation to finish.
         _ = try image.setView(view: view)
         try await load()
-        if image.snapshot().derivative == nil { try await render() }
+        try await render()
     }
 
     func setAnimating(_ animating: Bool) throws { try image.setAnimating(animating: animating) }
 
     /// Feed the existing host CADisplayLink. A tick is not evidence of painting.
     func tick(timestamp: CFTimeInterval) async throws {
-        if isClosed || rendering != nil || image.snapshot().derivative != nil { return }
+        if isClosed || rendering != nil { return }
         if try image.advance(nowUs: UInt64(max(0, timestamp) * 1_000_000)) { try await render() }
     }
 
@@ -100,9 +101,9 @@ final class AppleImagePipeline {
     }
 
     private func renderLatest() async throws {
-        while !isClosed, let pass = try image.nextPass() {
-            var work: TroveImageWork? = try image.beginFrame(pass: pass)
-            let request = try work!.request()
+        while !isClosed {
+            var work = try image.nextFrame()
+            guard let request = try work?.request() else { return }
             var candidate: ImageIOFrame?
             var drew = false
             defer { candidate = nil; work = nil }
@@ -126,9 +127,8 @@ final class AppleImagePipeline {
                 work = nil
             } catch {
                 if drew { imageView.image = nil; displayed = nil }
-                try work?.failed(error: mediaError(error))
-                if isCancellation(error) { staleDrops += 1 }
-                else { throw error }
+                if try work?.failed(error: mediaError(error)) == true { throw error }
+                staleDrops += 1
             }
         }
     }
@@ -158,8 +158,4 @@ final class AppleImagePipeline {
     }
 
     private func mediaError(_ error: Error) -> MediaError { (error as? MediaError) ?? .Backend }
-    private func isCancellation(_ error: Error) -> Bool {
-        guard let error = error as? MediaError else { return false }
-        switch error { case .Cancelled, .Stale, .Closed: return true; default: return false }
-    }
 }

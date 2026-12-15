@@ -78,7 +78,7 @@ private final class LibraryRemuxRequest {
 
 /// A renderer choice for one selected source, never persisted file metadata.
 private enum VideoSelection: Equatable {
-    case library(owner: ObjectIdentifier, itemId: String, hash: String, size: UInt64)
+    case library(owner: ObjectIdentifier, itemId: String)
     case file(URL)
 }
 
@@ -155,13 +155,11 @@ final class MediaModel: ObservableObject {
             && (libraryConfiguration == nil || selectedLibraryEntry != nil)
     }
     var canControlVideo: Bool {
-        isOpen && !transitioning && !quitting && video != nil && state?.capabilities != nil
-            && state?.error == nil && state?.phase != .unsupported
+        isOpen && !transitioning && !quitting && video != nil && state?.canControlVideo == true
     }
     private var selectedVideoSelection: VideoSelection? {
-        if let library, let entry = selectedLibraryEntry, let file = entry.file {
-            return .library(owner: ObjectIdentifier(library), itemId: entry.itemId,
-                hash: file.hash, size: file.size)
+        if let library, let entry = selectedLibraryEntry, entry.file != nil {
+            return .library(owner: ObjectIdentifier(library), itemId: entry.itemId)
         }
         guard library == nil, libraryConfiguration == nil, let selectedURL else { return nil }
         return .file(selectedURL)
@@ -172,8 +170,7 @@ final class MediaModel: ObservableObject {
             && selectedVideoSelection != nil && explicitVideoIntent == nil
             && previewRequest == nil && remuxRequest == nil && libraryImage == nil
             && image == nil && comic == nil && video == nil
-            && (library == nil || (library?.canBrowse == true && libraryInfo?.representation == .original))
-            && state?.error == nil && state?.phase != .closing && state?.phase != .closed
+            && (library == nil || library?.canBrowse == true) && state?.canPlayAsVideo == true
     }
     var explicitVideoError: MediaError? { explicitVideoIntent == nil ? nil : state?.error }
     var previewPending: Bool { previewRequest != nil }
@@ -429,7 +426,7 @@ final class MediaModel: ObservableObject {
             self.state = media.snapshot()
             self.libraryInfo = original.info()
             self.sourceName = original.info().displayName
-            self.selectionKind = LibraryMediaRoute(info: original.info()).kind
+            self.selectionKind = mediaSelectionHint(hint: MediaFileHint(info: original.info()))
             self.isOpen = true
             // Source-only: neither the image classifier nor a video backend runs on Original.
             try self.requireRemuxCurrent(request)
@@ -464,13 +461,10 @@ final class MediaModel: ObservableObject {
                 let info = output.info()
                 self.libraryInfo = info
                 self.sourceName = info.displayName
-                let route = LibraryMediaRoute(info: info)
-                self.selectionKind = route.kind
                 let media = output.media()
                 self.holdSource(media)
                 self.lifecycle = "Opening remux renderer"
-                try await self.attachRenderer(media, comicFormat: route.comicFormat,
-                    videoContentType: route.videoContentType)
+                try await self.attachRenderer(media, hint: MediaFileHint(info: info))
                 try self.requireRemuxCurrent(request)
                 self.remuxStreams = []
                 self.remuxDraft = nil
@@ -649,8 +643,7 @@ final class MediaModel: ObservableObject {
         lifecycle = "Opening source"
         do {
             let opened: TroveMediaSession
-            let comicFormat: ComicFormat?
-            let videoContentType: String
+            let hint: MediaFileHint
             if let library {
                 guard let entry = selectedLibraryEntry, entry.file != nil else {
                     throw LibraryError.InvalidInput
@@ -661,10 +654,7 @@ final class MediaModel: ObservableObject {
                 let info = selected.info()
                 libraryInfo = info
                 sourceName = info.displayName
-                let route = LibraryMediaRoute(info: info)
-                selectionKind = route.kind
-                comicFormat = route.comicFormat
-                videoContentType = route.videoContentType
+                hint = MediaFileHint(info: info)
                 opened = selected.media()
             } else {
                 guard libraryConfiguration == nil else { throw LibraryError.Closed }
@@ -677,14 +667,12 @@ final class MediaModel: ObservableObject {
                     url = sample.url
                 }
                 sourceName = url.lastPathComponent
-                selectionKind = MediaSelectionKind(url: url)
-                comicFormat = MediaSelectionKind.comicFormat(url: url)
-                videoContentType = MediaSelectionKind.videoContentType(url: url)
+                hint = MediaFileHint(name: url.lastPathComponent, mediaType: nil)
                 if url.startAccessingSecurityScopedResource() { scopedURL = url }
                 opened = try await TroveMediaSession.openFile(path: url.path)
             }
             holdSource(opened)
-            try await attachRenderer(opened, comicFormat: comicFormat, videoContentType: videoContentType)
+            try await attachRenderer(opened, hint: hint)
         } catch {
             // Once a session exists, the caller drains it through closeRuntime;
             // its source must retain security scope until that cleanup finishes.
@@ -703,8 +691,7 @@ final class MediaModel: ObservableObject {
         }
     }
 
-    private func attachRenderer(_ opened: TroveMediaSession, comicFormat: ComicFormat?,
-                                videoContentType: String) async throws {
+    private func attachRenderer(_ opened: TroveMediaSession, hint: MediaFileHint) async throws {
         let initial = opened.snapshot()
         state = initial
         // A late open remains owned and is drained without attaching a new surface.
@@ -712,12 +699,8 @@ final class MediaModel: ObservableObject {
             isOpen = true
             return
         }
-        let explicitVideo = explicitVideoIntent != nil
-        if let intent = explicitVideoIntent {
-            guard selectedVideoSelection == intent.selection else { throw MediaError.Stale }
-            guard initial.source == intent.source else { throw MediaError.SourceChanged }
-            selectionKind = .video
-        }
+        let intent = explicitVideoIntent
+        if let intent, selectedVideoSelection != intent.selection { throw MediaError.Stale }
         observation = makeUUIDv7()
         let identity = observation
         let updates = opened.states()
@@ -732,24 +715,25 @@ final class MediaModel: ObservableObject {
                 if let self, self.observation == identity { self.recordRendererError(error) }
             }
         }
-        // Automatic classification is unchanged; an explicit video choice has no image fallback.
-        var classifiedImage = false
-        if !explicitVideo && selectionKind != .comic { classifiedImage = try await isImageSource(media: opened) }
+        let route = try await opened.selectReader(hint: hint, explicitVideo: intent?.source)
         if !shouldAttachMedia {
             isOpen = true
             return
         }
-        if selectionKind == .image || classifiedImage {
-            selectionKind = .image
+        selectionKind = route
+        switch route {
+        case .source:
+            break
+        case .image:
             lastImageState = nil
             image = try ImagePresentation(media: opened) { [weak self] error in
                 self?.recordRendererError(error)
             }
-        } else if let format = comicFormat {
+        case let .comic(format):
             comic = ComicPresentation(media: opened, format: format) { [weak self] error in
                 self?.recordRendererError(error)
             }
-        } else if selectionKind == .video {
+        case .video:
             let bridge = TroveVideoBridge(session: opened) { [weak self] error in
                 self?.recordRendererError(error)
             }

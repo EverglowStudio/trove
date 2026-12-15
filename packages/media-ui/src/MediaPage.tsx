@@ -60,11 +60,10 @@ export function MediaPage(props: MediaPageProps) {
     || (props.route === "comic" && !props.comic?.info && !props.issue) || (["source", "video"].includes(props.route) && phase === "Opening" && !props.issue));
   const label = props.presentation?.label ?? (props.image ? props.image.phase : comicFailure ?? (props.comic?.reader ? (props.comic.reader.closed ? "Closed" : "Reading") : phaseLabel(state, props.runtime)));
   useEffect(() => setSeekDraft(null), [props.selectedId, state?.generation]);
-  const terminal = !state || ["Closed", "Closing", "Failed", "Unsupported"].includes(state.phase);
   const video = !props.presentation && state?.capabilities?.kind === "Video";
   const duration = seconds(state?.capabilities?.durationUs);
   const position = seconds(state?.observedPositionUs);
-  const canControl = !terminal && Boolean(state?.capabilities);
+  const canControl = state?.canControlVideo === true;
   const choose = () => picker.current?.click();
   const commitSeek = (value: number) => {
     setSeekDraft(null);
@@ -105,8 +104,7 @@ export function MediaPage(props: MediaPageProps) {
       <div className={`media-stage ${dragging ? "dragging" : ""}`} aria-label="Media viewer" aria-busy={loading || phase === "Closing"} tabIndex={0} onKeyDown={event => {
           if (!props.comic?.reader || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
           event.preventDefault();
-          const forward = (event.key === "ArrowRight") === (props.comic.reader.direction === "LeftToRight");
-          props.onComicTurn(forward ? "Forward" : "Backward");
+          props.onComicTurn(event.key === "ArrowRight" ? props.comic.reader.rightTurn : props.comic.reader.leftTurn);
         }} onWheel={event => {
           if (props.presentation && event.ctrlKey) { event.preventDefault(); props.presentation.onZoom(event.deltaY > 0 ? .8 : 1.25); return; }
           if (!props.image?.viewport || !event.ctrlKey) return;

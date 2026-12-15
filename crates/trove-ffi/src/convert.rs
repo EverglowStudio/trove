@@ -185,7 +185,14 @@ impl From<BackendEvent> for media::BackendEvent {
 
 impl From<media::MediaState> for MediaState {
     fn from(v: media::MediaState) -> Self {
+        use media::MediaPhase::*;
+        let live = v.error.is_none() && !matches!(v.phase, Closing | Closed | Failed | Unsupported);
         Self {
+            can_play_as_video: crate::reader::admit_reader(&v).unwrap_or(false),
+            can_control_video: live
+                && v.capabilities
+                    .as_ref()
+                    .is_some_and(|caps| caps.kind == media::MediaKind::Video),
             sequence: v.sequence,
             generation: v.generation,
             source: v.source.into(),

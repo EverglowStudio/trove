@@ -43,12 +43,26 @@ impl TroveComicSession {
     pub fn index_page(
         &self,
         cursor: Option<ComicCursor>,
-        limit: u32,
+        limit: Option<u32>,
     ) -> Result<ComicIndexPage, ComicError> {
-        Ok(self
+        let limit = limit.unwrap_or(8);
+        let first = cursor.as_ref().map_or(0, |cursor| cursor.next);
+        let previous = cursor
+            .as_ref()
+            .filter(|_| first != 0)
+            .map(|cursor| ComicCursor {
+                archive_key: cursor.archive_key.clone(),
+                next: first.saturating_sub(limit),
+            });
+        let page = self
             .inner
-            .index_page(cursor.map(Into::into), limit as usize)?
-            .into())
+            .index_page(cursor.map(Into::into), limit as usize)?;
+        Ok(ComicIndexPage {
+            first,
+            previous,
+            pages: page.pages.into_iter().map(Into::into).collect(),
+            next: page.next.map(Into::into),
+        })
     }
 
     pub fn page_info(&self, rank: u32) -> Result<ComicPageInfo, ComicError> {
@@ -71,7 +85,27 @@ impl TroveComicSession {
         Ok(self.inner.turn(turn.into())?.into())
     }
 
-    pub fn set_strip_window(&self, first: u32, count: u32) -> Result<ComicReaderState, ComicError> {
+    /// Physical measurements can overscroll. Keep at most three visible page
+    /// surfaces and let the archive reader invalidate old ranges and plan prefetch.
+    pub fn measure_strip(
+        &self,
+        offset: f64,
+        page_height: f64,
+        viewport_height: f64,
+    ) -> Result<ComicReaderState, ComicError> {
+        if !offset.is_finite()
+            || !page_height.is_finite()
+            || page_height <= 0.0
+            || !viewport_height.is_finite()
+            || viewport_height <= 0.0
+        {
+            return Err(ComicError::InvalidInput);
+        }
+        let pages = self.inner.reader_state().page_count;
+        let offset = offset.max(0.0);
+        let first = ((offset / page_height).floor() as u32).min(pages.saturating_sub(1));
+        let count = ((offset % page_height + viewport_height) / page_height).ceil() as u32;
+        let count = count.clamp(1, 3).min(pages - first);
         Ok(self.inner.set_strip_window(first, count as usize)?.into())
     }
 

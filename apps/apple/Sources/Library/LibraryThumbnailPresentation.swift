@@ -3,7 +3,6 @@ import CoreGraphics
 import Foundation
 import TroveFfiApple
 import UIKit
-import UniformTypeIdentifiers
 
 /// Rust states plus finite platform owners. No derivation queue, retries or clock.
 @MainActor
@@ -31,9 +30,7 @@ final class LibraryThumbnailPresentation: ObservableObject {
 
     static func isImage(_ entry: LibraryEntry) -> Bool {
         guard entry.kind == .file, let file = entry.file else { return false }
-        let mime = file.mediaType.lowercased()
-        return mime.hasPrefix("image/") || UTType(mimeType: mime)?.conforms(to: .image) == true
-            || MediaSelectionKind(url: URL(fileURLWithPath: entry.displayName)) == .image
+        return mediaSelectionHint(hint: MediaFileHint(name: entry.displayName, mediaType: file.mediaType)) == .image
     }
 
     func show(pageRevision: UInt64, viewport: CGRect, frames: [String: CGRect]) {

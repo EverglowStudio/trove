@@ -10,7 +10,8 @@ interface RenewalBodyError {
 }
 
 interface RenewalSessionEvent {
-  stage: "renew-start" | "renew-return" | "renew-throw" | "backend-return" | "backend-throw";
+  stage: "backend-return" | "backend-throw";
+  sourceRenewals: string;
   phase: string;
   generation: string;
   sequence: string;
@@ -128,19 +129,14 @@ export async function observeRenewalSession(page: Page) {
     const record = (stage: RenewalSessionEvent["stage"], report: BackendReport | null = null, thrown: string | null = null) => {
       if (evidence.events.length >= 64) { evidence.dropped++; return; }
       const state = session.snapshot();
-      evidence.events.push({ stage, phase: state.phase, generation: state.generation.toString(),
+      evidence.events.push({ stage, sourceRenewals: state.sourceRenewals.toString(),
+        phase: state.phase, generation: state.generation.toString(),
         sequence: state.sequence.toString(), error: state.error?.variant ?? null, thrown,
         report: report ? { generation: report.generation.toString(), sequence: report.sequence.toString(),
           event: report.event.tag, error: report.event.tag === "Failed" ? report.event.error.variant ?? null : null,
           result: report.event.tag === "Closed" ? { firstError: report.event.result.firstError?.variant ?? null,
             cleanupErrors: report.event.result.cleanupErrors.map(error => error.variant ?? null),
             omittedCleanupErrors: report.event.result.omittedCleanupErrors } : null } : null });
-    };
-    const renew = session.renewSource.bind(session);
-    session.renewSource = async options => {
-      record("renew-start");
-      try { await renew(options); record("renew-return"); }
-      catch (error) { record("renew-throw", null, errorName(error)); throw error; }
     };
     const reportBackend = session.reportBackend.bind(session);
     session.reportBackend = report => {

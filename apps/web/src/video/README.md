@@ -71,21 +71,14 @@ audio-quality, synchronization or process-memory evidence.
 
 The same optional `videoSubtitles` is accepted alongside `file`. Files are retained
 immutable snapshots. Channel objects and the subtitle list are copied at creation.
-The existing `remote` branch keeps its original 8 MiB preview policy; large video
-channels use bounded Rust reads and MSE, never the old whole-source Blob path.
-These are backend inputs for the media UI product controls; this change does not add a
-channel/track settings UI to the shared MediaPage.
+The `remote` branch retains its 8 MiB limit. Large video channels use bounded
+Rust reads and MSE. The shared MediaPage accepts the backend inputs above.
 
-`createVideoChannel(api, input)` returns `PlatformSource` with
-`bindSession?(session: TroveMediaSession): void`. Host open calls this immediately
-after `TroveMediaSession.openSource(source.callback)`. It attaches no backend.
-image pipeline can still call `isImageSource` at this point, before constructing HtmlSurface
-or calling attachBackend. ImageSession owns a separate close/drain branch and
-must not enter video's Closed fallback. This seam was coordinated with image pipeline.
-
-`HtmlSurface.closeSurface(): Promise<SurfaceDisposal>` retains the local
-`{ result: MediaCloseResult, drained: boolean }` receipt after video drain;
-`disposeSurface(): void` only immediately disconnects/stops the platform surface.
+`createVideoChannel(api, input)` returns a `PlatformSource`. The host opens its
+callback and calls `session.selectReader` before attaching a backend. Images
+use their own decoder and close path. A video route creates one `HtmlSurface`,
+which waits for `VideoSurface.dispose()` to deliver the local
+`{ result: MediaCloseResult, drained: boolean }` receipt.
 `closeBackend` sends `{ tag: "Closed", result }` only after that drain and retains
 the separate ACK error. The final ACK bypasses ordinary stale-event filtering.
 The host keeps its owner when drain or ACK is incomplete and does not wait on a
@@ -115,9 +108,9 @@ MSE retains one element, MediaSource, SourceBuffer and URL across requests.
 - GET includes exact Range and If-Match. A 206 must carry the same ETag, exact
   Content-Range/size, Content-Length and unencoded bytes. Every callback is at most
   256 KiB. 412 is SourceChanged and never starts renewal.
-- A 401 on a read invokes one coalesced `session.renewSource()`; this calls the
-  actual generated Rust-to-host `renew` callback. The read retries once. Repeated
-  401 fails. This stage's controlled server uses 401 specifically for expiration.
+- The channel drains a 401 response and returns `SourceRead.Expired`. The Rust
+  session coalesces concurrent expirations and invokes the generated `renew`
+  callback. It retries the exact range once. Another 401 fails the read.
 - Renewal POST includes If-Match and returns application/json, with an exact
   Content-Length of 2..4096 bytes and `{sourceId, channelId, version, size}`.
   All four fields must match the original descriptor. Changed fields fail with

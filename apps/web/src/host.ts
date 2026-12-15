@@ -1,14 +1,13 @@
 import { mediaError } from "./errors.ts";
 import { ready, UniffiError, releaseReference } from "@trove/media-ui/bindings";
 import type {
-  Api, ComicDirection, ComicFormat, ComicMode, ComicTurn, ImageState, ImageViewport, MediaCloseResult,
+  Api, ComicCursor, ComicDirection, ComicMode, ComicTurn, ImageState, ImageViewport, MediaCloseResult,
   MediaCommand, MediaState, TroveLibrary, TroveLibraryMedia, TroveMediaSession,
 } from "@trove/media-ui/bindings";
 import { LibrarySelections, type LibrarySelection } from "./library/selection.ts";
 import { createSource } from "./source.ts";
 import type { SourcePresentation, SourceInput } from "./source.ts";
 import { HtmlSurface } from "./surface.ts";
-import { isImageExtension } from "./images/selection.ts";
 import { BrowserImageView } from "./reader/image-view.ts";
 import { BrowserComicReader } from "./reader/comic-reader.ts";
 import type { ComicViewState } from "./reader/comic-reader.ts";
@@ -105,7 +104,6 @@ export class WebMediaHost {
       let session: TroveMediaSession;
       try { session = this.api.TroveMediaSession.openSource(source.callback); }
       catch (error) { await source.callback.close(); throw error; }
-      source.bindSession?.(session);
       this.attach(session, source, id, mount, null, "videoChannel" in input);
     });
   }
@@ -162,27 +160,27 @@ export class WebMediaHost {
   private async dispatch(attachment: Attachment, videoHint: boolean, mount: HTMLElement): Promise<void> {
     const { session } = attachment;
     try {
-      const extension = attachment.source.name.split(".").pop()?.toLowerCase() ?? "";
-      const formats: Record<string, ComicFormat> = { cbz: "Zip", zip: "Zip", cbr: "Rar", rar: "Rar", "7z": "SevenZip", cb7: "SevenZip" };
-      const format = formats[extension];
-      const classifiedImage = format ? false : await this.api!.isImageSource(session);
+      const { source } = attachment;
+      const route = await session.selectReader({
+        name: source.name, mediaType: source.mediaType ?? source.file?.type ?? null,
+        platformKind: videoHint ? "Video" : null,
+      }, null);
       if (attachment.retiring || this.active !== attachment) return;
       if (attachment.library && !this.selections.isCurrent(attachment.library.selection)) {
         void this.enqueue(() => this.closeActive(attachment));
         return;
       }
-      if (format) {
+      if (route.tag === "Comic") {
         this.publish({ route: "comic" });
-        attachment.comic = new BrowserComicReader(this.api!, session, format, mount,
+        attachment.comic = new BrowserComicReader(this.api!, session, route.format, mount,
           comic => { if (this.active === attachment) this.publish({ comic }); },
           error => { if (this.active === attachment) this.publish({ issue: this.describe(error) }); });
-      } else if (classifiedImage || isImageExtension(extension)) {
+      } else if (route.tag === "Image") {
         this.publish({ route: "image" });
         attachment.image = new BrowserImageView(this.api!, session, mount,
           image => { if (this.active === attachment) this.publish({ image }); },
           error => { if (this.active === attachment) this.publish({ issue: this.describe(error) }); }, { evidence: true });
-      } else if (videoHint || ["mp4", "m4v", "mov", "webm", "mkv", "avi", "mpeg", "mpg", "ts", "m2ts", "ogv"].includes(extension)
-        || attachment.source.file?.type.startsWith("video/") || attachment.source.mediaType?.startsWith("video/")) {
+      } else if (route.tag === "Video") {
         this.publish({ route: "video" });
         attachment.surface = new HtmlSurface(this.api!, session, attachment.source, mount);
         attachment.requests = session.attachBackend();
@@ -256,7 +254,7 @@ export class WebMediaHost {
   comicLayout(mode: ComicMode, direction: ComicDirection): void { this.active?.comic?.layout(mode, direction); }
   comicTurn(turn: ComicTurn): void { this.active?.comic?.turn(turn); }
   comicPage(rank: number): void { this.active?.comic?.goTo(rank); }
-  comicIndex(start: number): void { this.active?.comic?.index(start); }
+  comicIndex(cursor: ComicCursor): void { this.active?.comic?.index(cursor); }
 
   close(): Promise<void> {
     this.selections.clear();

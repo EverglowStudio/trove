@@ -4,6 +4,7 @@ pub mod comics;
 mod convert;
 pub mod images;
 pub mod library;
+pub mod reader;
 pub mod resources;
 pub mod source;
 pub mod types;
@@ -11,6 +12,7 @@ pub mod types;
 pub use comics::*;
 pub use images::*;
 pub use library::*;
+pub use reader::*;
 pub use resources::*;
 pub use source::{MediaByteSource, MediaReadCancellation};
 pub use types::*;
@@ -32,7 +34,7 @@ impl TroveMediaSession {
         threading = may_cross_thread, reentrancy = allowed))]
     pub fn open_source(source: Arc<dyn MediaByteSource>) -> Result<Arc<Self>, MediaError> {
         Ok(Arc::new(Self {
-            inner: weft_media::MediaSession::open(Arc::new(source::ForeignSource(source)))?,
+            inner: source::ForeignSource::open(source)?,
         }))
     }
 
@@ -96,10 +98,6 @@ impl TroveMediaSession {
                 priority.into(),
             )?),
         }))
-    }
-
-    pub async fn renew_source(&self) -> Result<(), MediaError> {
-        self.inner.renew_source().await.map_err(Into::into)
     }
 
     /// Returns the retained outcome; Ok only means the report was delivered.

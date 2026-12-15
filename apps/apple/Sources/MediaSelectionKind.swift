@@ -2,31 +2,35 @@ import Foundation
 import TroveFfiApple
 import UniformTypeIdentifiers
 
-/// A host routing hint, never a format/playability assertion. ImageSession needs
-/// exclusive source-only ownership; a video backend must not attach to it.
-enum MediaSelectionKind: String {
-    case source, image, comic, video
+extension MediaFileHint {
+    /// UTType is platform evidence. Rust combines it with the name, MIME and source probe.
+    init(name: String, mediaType: String?) {
+        let types = [mediaType.flatMap { UTType(mimeType: $0) },
+                     UTType(filenameExtension: (name as NSString).pathExtension)]
+        let kind = types.compactMap { type -> MediaKind? in
+            if type?.conforms(to: .image) == true { return .image }
+            if type?.conforms(to: .movie) == true { return .video }
+            return nil
+        }.first
+        self.init(name: name, mediaType: mediaType, platformKind: kind)
+    }
 
+    init(info: LibraryMediaInfo) {
+        self.init(name: info.displayName, mediaType: info.file.mediaType)
+    }
+}
+
+extension MediaSelectionKind {
     init(url: URL) {
-        let type = UTType(filenameExtension: url.pathExtension)
-        if Self.comicFormat(url: url) != nil { self = .comic }
-        else if type?.conforms(to: .image) == true { self = .image }
-        else if type?.conforms(to: .movie) == true
-            || ["mkv", "webm", "avi", "m4v", "mp4", "mov", "mpeg", "mpg", "ts"].contains(url.pathExtension.lowercased()) {
-            self = .video
-        } else { self = .source }
+        self = mediaSelectionHint(hint: MediaFileHint(name: url.lastPathComponent, mediaType: nil))
     }
 
-    static func comicFormat(url: URL) -> ComicFormat? {
-        switch url.pathExtension.lowercased() {
-        case "zip", "cbz": return .zip
-        case "rar", "cbr": return .rar
-        case "7z", "cb7": return .sevenZip
-        default: return nil
+    var rawValue: String {
+        switch self {
+        case .source: "source"
+        case .image: "image"
+        case .comic: "comic"
+        case .video: "video"
         }
-    }
-
-    static func videoContentType(url: URL) -> String {
-        UTType(filenameExtension: url.pathExtension)?.identifier ?? UTType.movie.identifier
     }
 }

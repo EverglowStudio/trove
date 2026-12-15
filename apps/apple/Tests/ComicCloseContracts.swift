@@ -68,7 +68,7 @@ private final class ComicFileSource: MediaByteSource {
             let bytes = try handle.read(upToCount: Int(length)) ?? Data()
             if held { await gate.didDrain() }
             // Rust checks cancellation after this actual, uninterruptible read.
-            return SourceRead(source: descriptorValue, bytes: bytes)
+            return .data(source: descriptorValue, bytes: bytes)
         } catch {
             if held { await gate.didDrain() }
             throw MediaError.Io

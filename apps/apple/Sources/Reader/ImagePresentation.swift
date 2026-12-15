@@ -60,8 +60,7 @@ final class ImagePresentation: ObservableObject {
         do { try pipeline.setAnimating(enabled) } catch { reportOperation(error) }
     }
     fileprivate func tick(_ timestamp: CFTimeInterval) {
-        guard !retired, state.metadata != nil, state.animating,
-            state.phase != .failed, state.phase != .unsupported, state.phase != .closing, state.phase != .closed else { return }
+        guard !retired, state.animating else { return }
         Task { do { try await pipeline.tick(timestamp: timestamp) } catch { reportOperation(error) } }
     }
     private func reportOperation(_ error: Error) {
@@ -155,14 +154,14 @@ struct ImageReaderControls: View {
             Text(String(describing: presentation.state.phase)).accessibilityIdentifier("trove.image-phase")
             if let metadata = presentation.state.metadata {
                 Text("\(metadata.width) × \(metadata.height)").accessibilityIdentifier("trove.image-dimensions")
-                if metadata.frameCount > 1 {
+                if presentation.state.canAnimate {
                     Button(presentation.state.animating ? "Pause animation" : "Play animation") {
                         presentation.animate(!presentation.state.animating)
                     }.accessibilityIdentifier("trove.image-animation")
                     Text("Frame \(presentation.state.frameIndex)").accessibilityIdentifier("trove.image-frame")
                 }
             }
-            if let view = presentation.state.viewport, presentation.state.derivative == nil {
+            if let view = presentation.state.viewport, presentation.state.canAdjustView {
                 Slider(value: Binding(get: { presentation.state.viewport?.zoom ?? 1 }, set: { presentation.zoom($0) }), in: 1...8, step: 0.25)
                     .accessibilityLabel("Image zoom").accessibilityIdentifier("trove.image-zoom")
                 Text("\(view.zoom, specifier: "%.2f")×")

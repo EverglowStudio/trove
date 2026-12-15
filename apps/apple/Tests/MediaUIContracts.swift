@@ -131,7 +131,7 @@ final class MediaUIContracts: XCTestCase {
         XCTAssertEqual(comic.state?.visible, [1, 0])
         XCTAssertEqual(comic.pages.first?.image.state.metadata?.width, 360)
         comic.layout(.verticalStrip, direction: .leftToRight)
-        comic.strip(first: 0, count: 2)
+        comic.strip(offset: 50, height: 100)
         try await eventually { comic.state?.visible == [0, 1] && comic.pages.count == 2 }
         try await comic.close(); try await media.close().requireSuccess()
         XCTAssertEqual(media.snapshot().budget.resources, 0)

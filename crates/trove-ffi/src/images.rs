@@ -1,5 +1,4 @@
-//! Additive image pipeline bindings. Register `mod images; pub use images::*;` in lib.rs.
-//! Existing shared media bindings media bindings remain the byte source and budget owner.
+//! Image sessions own admission and work. Pixels stay with the platform decoder.
 pub mod types;
 pub use types::*;
 
@@ -8,13 +7,6 @@ use futures::StreamExt;
 use rust_runtime::BoxStream;
 use std::sync::{Arc, Mutex, MutexGuard};
 use weft_media::images as image;
-
-#[uniffi::export]
-pub async fn is_image_source(media: Arc<TroveMediaSession>) -> Result<bool, MediaError> {
-    image::is_image_source(&media.inner)
-        .await
-        .map_err(Into::into)
-}
 
 #[derive(uniffi::Object)]
 pub struct TroveImageSession {
@@ -38,10 +30,14 @@ impl TroveImageSession {
     pub async fn probe(&self) -> Result<ImageState, MediaError> {
         Ok(self.inner.probe().await?.into())
     }
-    pub fn reserve_input(&self) -> Result<Arc<TroveMediaLease>, MediaError> {
-        Ok(Arc::new(TroveMediaLease {
+    /// A derivative-only probe has no whole-image decoder work.
+    pub fn reserve_input(&self) -> Result<Option<Arc<TroveMediaLease>>, MediaError> {
+        if self.inner.snapshot().phase == image::ImagePhase::DerivativeRequired {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(TroveMediaLease {
             inner: Mutex::new(self.inner.reserve_input()?),
-        }))
+        })))
     }
     pub fn reserve_probe_surface(&self) -> Result<Arc<TroveMediaLease>, MediaError> {
         Ok(Arc::new(TroveMediaLease {
@@ -54,22 +50,33 @@ impl TroveImageSession {
     pub fn set_view(&self, view: ImageViewport) -> Result<ImageState, MediaError> {
         Ok(self.inner.set_view(view.into())?.into())
     }
-    pub fn next_pass(&self) -> Result<Option<ImagePass>, MediaError> {
-        Ok(self.inner.next_pass()?.map(Into::into))
-    }
-    pub fn begin_frame(&self, pass: ImagePass) -> Result<Arc<TroveImageWork>, MediaError> {
-        Ok(Arc::new(TroveImageWork {
-            inner: Mutex::new(self.inner.begin_frame(pass.into())?),
-        }))
+    /// Only the pass chosen by the current Rust plan can reach a decoder.
+    pub fn next_frame(&self) -> Result<Option<Arc<TroveImageWork>>, MediaError> {
+        if self.inner.snapshot().phase == image::ImagePhase::DerivativeRequired {
+            return Ok(None);
+        }
+        let Some(pass) = self.inner.next_pass()? else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(TroveImageWork {
+            inner: Mutex::new(self.inner.begin_frame(pass)?),
+        })))
     }
     pub fn set_animating(&self, animating: bool) -> Result<(), MediaError> {
         self.inner.set_animating(animating).map_err(Into::into)
     }
     pub fn advance(&self, now_us: u64) -> Result<bool, MediaError> {
+        let state = self.inner.snapshot();
+        if !state.animating || !can_animate(&state) {
+            return Ok(false);
+        }
         self.inner.advance(now_us).map_err(Into::into)
     }
-    pub fn report_failure(&self, generation: u64, error: MediaError) {
-        self.inner.report_failure(generation, error.into());
+    /// Input assembly and decoder setup belong to this source across resizes.
+    /// Frame errors instead go through the generation captured by TroveImageWork.
+    pub fn report_input_failure(&self, error: MediaError) {
+        self.inner
+            .report_failure(self.inner.snapshot().generation, error.into());
     }
     pub fn begin_close(&self) {
         self.inner.begin_close();
@@ -121,8 +128,16 @@ impl TroveImageWork {
     pub fn submitted(&self, now_us: u64) -> Result<ImageReceipt, MediaError> {
         Ok(self.lock()?.submitted(now_us)?.into())
     }
-    pub fn failed(&self, error: MediaError) -> Result<(), MediaError> {
-        self.lock()?.failed(error.into());
-        Ok(())
+    /// A superseded decode must not interrupt rendering its replacement.
+    /// Always record the result in Weft so a real drain failure survives close.
+    pub fn failed(&self, error: MediaError) -> Result<bool, MediaError> {
+        let mut work = self.lock()?;
+        let present = work.ensure_current().is_ok()
+            && !matches!(
+                error,
+                MediaError::Cancelled | MediaError::Stale | MediaError::Closed
+            );
+        work.failed(error.into());
+        Ok(present)
     }
 }

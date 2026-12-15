@@ -58,8 +58,6 @@ export class BrowserImageView {
     if (this.retiring) return;
     this.frame = requestAnimationFrame(this.tick);
     if (document.visibilityState !== "visible") return;
-    const state = this.pipeline.image.snapshot();
-    if (!state.metadata || !state.animating || ["Failed", "Unsupported", "Closing", "Closed"].includes(state.phase)) return;
     void this.pipeline.tick(timestamp).catch(error => this.report(error));
   };
 

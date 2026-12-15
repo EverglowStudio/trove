@@ -43,8 +43,8 @@ in-flight cancellation.
 
 - Local selection retains an immutable `File` snapshot with an opaque unique
   identity. Filename, path and modification time are never used as a content
-  hash. Rust reads the real source prefix before choosing an HTML surface;
-  subsequent platform reads use an object URL for that same retained snapshot.
+  hash. Rust selects the reader using platform hints and a bounded image
+  probe. Native video uses an object URL for the same retained snapshot.
   File contents are not uploaded. Changing the underlying file may make browser
   snapshot reads fail; the host never silently reopens its path.
 - Source callbacks return exactly the original descriptor and at most 256 KiB
@@ -65,32 +65,20 @@ in-flight cancellation.
   Authentication belongs to the same-origin server session; the UI does not
   accept or store credentials. Deployment must explicitly serve/proxy that
   stable channel on the application's origin.
-- Small remote media is materialized through Rust `readAt`, not handed to HTML
-  as a mutable URL. Each synchronous `copyInto` fills an exact subarray of one
-  caller-owned, unshared Uint8Array. The host keeps Rust buffers until the Blob
-  consumes the bytes and reserves compressed leases for the input, FFI copy
-  peaks and the second Blob allocation.
-  The resident Blob lease remains charged after `finish()` until the element is
-  detached, its source cleared, and the object URL revoked. At the 8 MiB limit,
-  eight retained Rust buffers + 8 MiB input + 8 MiB Blob + 2 MiB temporary copy
-  allowance + one source block remain below the 32 MiB compressed admission
-  limit. This is not a browser RSS bound.
-- Native image/video decoding and GPU allocations are browser-owned and opaque.
-  Their memory is **unknown**, not reported as zero, and is not covered by a
-  decoded-memory guarantee. The base host does not predecode large photos or
-  implement image tiling or hardware-decode detection. Video, image and archive
-  support uses the separate backends described below. Local native video is
-  read on demand and is not assembled into a whole-file JS buffer.
-- Format signatures only select a candidate browser surface. `load` or
-  `loadeddata` supplies the actual opened evidence; `playing`, `pause`,
-  `waiting`, `ended`, `ratechange` and `seeked` supply platform observations.
-  `requestVideoFrameCallback` reports presentation callbacks, not measured FPS
-  or proof of physical display. Codec, hardware decoding and decoder memory
-  remain unknown. Capability is not inferred from a filename or a manifest.
-- Each handler echoes its request's sequence **and** generation. A seek replaces
-  the native element, cancels old listeners/frame callbacks and releases old
-  source materialization before opening the requested generation. Rust rejects
-  stale reports. UI controls never write observed playback state.
+- Rust reads remote bytes through `readAt`. Each synchronous `copyInto` fills
+  an exact subarray of a caller-owned Uint8Array. The image pipeline acquires
+  the Rust input lease before assembly, accounts for still-image bitmaps and
+  asks Rust for each candidate frame. A derivative-only source stops before
+  full input assembly. The platform releases each lease after its pixels or
+  buffers are no longer in use.
+- Browser decoder scratch and GPU memory remain unknown. Local native video
+  reads the File on demand. Remote video uses bounded range reads and MSE.
+- The selected backend reports real playback observations. Native media events
+  supply play, pause, buffering, ended, rate and seek evidence. A frame callback
+  reports presentation to the browser. Physical display remains unmeasured.
+- Each handler echoes its request's sequence **and** generation. A seek retains
+  the video element and replaces work scoped to the old generation. Rust rejects
+  stale reports and publishes whether video controls are available.
 - Close keeps the backend stream alive while Rust cancels reads. The backend
   clears the native surface and object URLs before acknowledging `Closed`;
   `session.close()` waits for actual source drain and returns the retained

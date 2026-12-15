@@ -244,15 +244,36 @@ pub struct ImageState {
     pub phase: ImagePhase,
     pub frame_index: u32,
     pub animating: bool,
+    pub can_adjust_view: bool,
+    pub can_animate: bool,
     pub submitted: Option<ImageReceipt>,
     pub derivative: Option<ImageDerivativeRequest>,
     pub error: Option<MediaError>,
     pub close_complete: bool,
     pub close_error: Option<MediaError>,
 }
+fn can_adjust_view(state: &image::ImageState) -> bool {
+    state.derivative.is_none()
+        && state.error.is_none()
+        && !matches!(
+            state.phase,
+            image::ImagePhase::Closing | image::ImagePhase::Closed
+        )
+}
+
+pub(super) fn can_animate(state: &image::ImageState) -> bool {
+    can_adjust_view(state)
+        && state
+            .metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.frame_count > 1)
+}
+
 impl From<image::ImageState> for ImageState {
     fn from(v: image::ImageState) -> Self {
         Self {
+            can_adjust_view: can_adjust_view(&v),
+            can_animate: can_animate(&v),
             sequence: v.sequence,
             generation: v.generation,
             source_generation: v.source_generation,

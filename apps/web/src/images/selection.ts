@@ -1,11 +1,6 @@
-const imageExtensions = new Set(["png", "jpg", "jpeg", "gif", "tif", "tiff"]);
+import type { Api } from "@trove/media-ui/bindings";
 
-/** Host routing hints only; Rust still validates the source bytes and identity. */
-export function isImageExtension(extension: string): boolean {
-  return imageExtensions.has(extension.toLowerCase());
-}
-
-export function isImageFileName(name: string): boolean {
-  const dot = name.lastIndexOf(".");
-  return dot >= 0 && isImageExtension(name.slice(dot + 1));
+/** Thumbnail candidates use the same Rust hints as the full reader. */
+export function isImageFileName(api: Api, name: string, mediaType: string | null = null): boolean {
+  return api.mediaSelectionHint({ name, mediaType, platformKind: null }).tag === "Image";
 }

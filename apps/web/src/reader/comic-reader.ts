@@ -1,7 +1,7 @@
 import { UniffiError, releaseReference } from "@trove/media-ui/bindings";
 import { CloseErrors } from "../close-result.ts";
 import type {
-  Api, ComicDirection, ComicFormat, ComicInfo, ComicIndexPage, ComicMode, ComicReaderState,
+  Api, ComicCursor, ComicDirection, ComicFormat, ComicMode, ComicReaderState,
   ComicTurn, MediaError, TroveComicPage, TroveComicSession, TroveMediaSession,
 } from "@trove/media-ui/bindings";
 import { BrowserImageView } from "./image-view.ts";
@@ -19,7 +19,7 @@ export class BrowserComicReader {
   private rendering: Promise<void> = Promise.resolve();
   private pages: PageSurface[] = [];
   private pending: ComicReaderState | null = null;
-  private current: ComicViewState = { info: null, error: null, reader: null, index: null, indexStart: 0, pages: [] };
+  private current: ComicViewState = { info: null, error: null, reader: null, index: null, pages: [] };
   private closed = false;
   private cancelling = false;
   private closing: Promise<void> | null = null;
@@ -58,7 +58,7 @@ export class BrowserComicReader {
     this.comic = comic;
     if (this.closed) return;
     this.publish({ info: comic.info() });
-    this.index(0);
+    this.index(null);
     this.stream = comic.states();
     this.pump = this.consume();
     this.accept(comic.snapshot());
@@ -196,9 +196,10 @@ export class BrowserComicReader {
       this.viewport.scrollTop = this.stripPosition * slot;
     }
     this.stripPosition = this.viewport.scrollTop / slot;
-    const first = Math.min(state.pageCount - 1, Math.max(0, Math.floor(this.viewport.scrollTop / slot)));
-    const count = Math.min(3, state.pageCount - first, Math.ceil((this.viewport.scrollTop % slot + this.viewport.clientHeight) / slot));
-    try { this.accept(this.comic!.setStripWindow(first, count)); } catch (error) { this.report(error); }
+    if (this.viewport.clientHeight > 0) {
+      try { this.accept(this.comic!.measureStrip(this.viewport.scrollTop, slot, this.viewport.clientHeight)); }
+      catch (error) { this.report(error); }
+    }
   };
   layout(mode: ComicMode, direction: ComicDirection): void {
     if (!this.comic || this.closed) return;
@@ -226,13 +227,10 @@ export class BrowserComicReader {
     this.viewport.scrollTop = state.first * this.stripSlot;
     this.stripAnchorGeneration = null;
   }
-  index(start: number): void {
-    if (!this.comic || this.closed || start < 0 || start >= this.comic.snapshot().pageCount) return;
-    try {
-      const info = this.comic.info();
-      const index = this.comic.indexPage(start === 0 ? null : { archiveKey: info.archiveKey, next: start }, 8);
-      this.publish({ index, indexStart: start });
-    } catch (error) { this.report(error); }
+  index(cursor: ComicCursor | null): void {
+    if (!this.comic || this.closed) return;
+    try { this.publish({ index: this.comic.indexPage(cursor, null) }); }
+    catch (error) { this.report(error); }
   }
   close(): Promise<void> {
     if (this.closing) return this.closing;

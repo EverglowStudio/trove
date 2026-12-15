@@ -191,11 +191,7 @@ async fn cancelled_ffi_waiter_detaches_but_foreign_io_and_close_errors_are_prese
     source.cancelled.notified().await;
     assert_eq!(session.snapshot().budget.compressed_bytes, reservation);
     session.command(MediaCommand::Close).unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), session.close())
-            .await
-            .is_err()
-    );
+    assert!(futures::poll!(Box::pin(session.close())).is_pending());
     assert!(!source.closed.load(Ordering::SeqCst));
     source.gate.add_permits(1);
     let closed = session.close().await.unwrap();
@@ -237,7 +233,7 @@ impl MediaByteSource for FailingCloseSource {
         _: Arc<MediaReadCancellation>,
     ) -> BoxFuture<'_, Result<SourceRead, MediaError>> {
         Box::pin(async move {
-            Ok(SourceRead {
+            Ok(SourceRead::Data {
                 source: self.descriptor(),
                 bytes: vec![0; length as usize],
             })
@@ -291,11 +287,7 @@ async fn ffi_backend_and_source_errors_survive_report_roundtrip_and_repeated_clo
     session.report_backend(ffi_roundtrip(ack.clone())).unwrap();
     // Keep a real resource alive so the duplicate ACK is observed before Closed.
     session.report_backend(ffi_roundtrip(ack)).unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), session.close())
-            .await
-            .is_err()
-    );
+    assert!(futures::poll!(Box::pin(session.close())).is_pending());
     assert_eq!(source.closes.load(Ordering::SeqCst), 0);
     drop(lease);
     let report = tokio::time::timeout(Duration::from_secs(5), session.close())
@@ -358,11 +350,7 @@ async fn ffi_closed_validates_shape_before_ack_and_preserves_bounded_omitted_det
             Err(MediaError::InvalidInput)
         );
     }
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), session.close())
-            .await
-            .is_err()
-    );
+    assert!(futures::poll!(Box::pin(session.close())).is_pending());
     assert!(session.snapshot().close_result.is_none());
     assert_eq!(source.closes.load(Ordering::SeqCst), 0);
     let report = MediaCloseResult {
@@ -392,3 +380,196 @@ async fn ffi_closed_validates_shape_before_ack_and_preserves_bounded_omitted_det
     assert_eq!(session.close().await.unwrap(), closed);
     assert_eq!(source.closes.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn reader_hints_cover_local_and_library_media_without_implying_playability() {
+    use MediaSelectionKind::*;
+    let select = |name: &str, mime: &str, platform_kind| {
+        ffi_roundtrip(media_selection_hint(MediaFileHint {
+            name: name.to_owned(),
+            media_type: Some(mime.into()),
+            platform_kind,
+        }))
+    };
+    for ext in ["PNG", "JPG", "JpEg", "GIF", "TIF", "TiFf"] {
+        assert_eq!(
+            select(&format!("local.{ext}"), "application/octet-stream", None),
+            Image
+        );
+    }
+    for name in [
+        "unknown",
+        "png",
+        "source.bin",
+        "source.webp",
+        "source.png.txt",
+    ] {
+        assert_eq!(select(name, "application/octet-stream", None), Source);
+    }
+    for ext in [
+        "mp4", "m4v", "mov", "webm", "MKV", "avi", "mpeg", "mpg", "ts", "m2ts", "ogv",
+    ] {
+        assert_eq!(select(&format!("local.{ext}"), "", None), Video);
+    }
+    assert_eq!(select("data", "image/tiff", None), Image);
+    assert_eq!(select("title", "VIDEO/MP4; codecs=h264", None), Video);
+    assert_eq!(select("item.cbz", "image/png", None), Image);
+    assert_eq!(select("item.cbz", "video/mp4", None), Video);
+    assert_eq!(select("file", "", Some(MediaKind::Image)), Image);
+    assert_eq!(select("channel", "", Some(MediaKind::Video)), Video);
+    for (ext, mime, format) in [
+        ("CBZ", "application/vnd.comicbook+zip", ComicFormat::Zip),
+        ("cbr", "application/x-rar-compressed", ComicFormat::Rar),
+        ("cb7", "application/x-7z-compressed", ComicFormat::SevenZip),
+    ] {
+        assert_eq!(
+            select(&format!("archive.{ext}"), "", None),
+            Comic { format }
+        );
+        assert_eq!(select("archive", mime, None), Comic { format });
+    }
+}
+
+#[tokio::test]
+async fn explicit_video_binds_the_original_and_only_the_current_backend_can_acknowledge() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("generic");
+    std::fs::write(&path, [0; 32]).unwrap();
+    let path = path.to_str().unwrap().to_owned();
+    let initial = TroveMediaSession::open_file(path.clone()).await.unwrap();
+    let hint = MediaFileHint {
+        name: "generic".into(),
+        media_type: None,
+        platform_kind: None,
+    };
+    assert_eq!(
+        initial.select_reader(hint.clone(), None).await.unwrap(),
+        MediaSelectionKind::Source
+    );
+    let identity = initial.snapshot().source;
+    assert_eq!(initial.close().await.unwrap(), MediaCloseResult::default());
+    let session = TroveMediaSession::open_file(path).await.unwrap();
+    let mut changed = identity.clone();
+    changed.size += 1;
+    assert_eq!(
+        session.select_reader(hint.clone(), Some(changed)).await,
+        Err(MediaError::SourceChanged)
+    );
+    assert_eq!(
+        session
+            .select_reader(hint.clone(), Some(identity))
+            .await
+            .unwrap(),
+        MediaSelectionKind::Video
+    );
+    assert!(!session.snapshot().can_control_video);
+
+    let mut backend = session.attach_backend().unwrap();
+    let open = backend.next().await.unwrap().unwrap();
+    let report = |request: &BackendRequest, event| {
+        session.report_backend(ffi_roundtrip(BackendReport {
+            sequence: request.sequence,
+            generation: request.generation,
+            event,
+        }))
+    };
+    let play = session.command(MediaCommand::Play).unwrap();
+    assert_eq!(session.snapshot().desired.intent, PlaybackIntent::Playing);
+    assert_eq!(session.snapshot().phase, MediaPhase::Opening);
+    assert_eq!(
+        report(&open, BackendEvent::Unsupported),
+        Err(MediaError::Stale)
+    );
+    report(
+        &play,
+        BackendEvent::Opened {
+            capabilities: BackendCapabilities {
+                backend: "synthetic".into(),
+                platform: "contract".into(),
+                kind: MediaKind::Video,
+                container: "fixture".into(),
+                video_codec: None,
+                audio_codec: None,
+                profile: None,
+                output: "test".into(),
+                hardware_decode: Evidence::Pending,
+                seamless_renewal: Evidence::Pending,
+                duration_us: Some(5_000_000),
+                tracks: vec![],
+            },
+        },
+    )
+    .unwrap();
+    let ready = ffi_roundtrip(session.snapshot());
+    assert_eq!(ready.phase, MediaPhase::Ready);
+    assert!(ready.can_control_video && !ready.can_play_as_video);
+    assert_eq!(
+        session.select_reader(hint.clone(), None).await,
+        Err(MediaError::InvalidInput)
+    );
+    let seek = session
+        .command(MediaCommand::Seek {
+            position_us: 2_000_000,
+        })
+        .unwrap();
+    assert_eq!(
+        report(
+            &play,
+            BackendEvent::Presented {
+                position_us: 1_000_000
+            }
+        ),
+        Err(MediaError::Stale)
+    );
+    report(
+        &seek,
+        BackendEvent::Playback {
+            phase: MediaPhase::Playing,
+            position_us: 1_500_000,
+            rate: 1.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(session.snapshot().phase, MediaPhase::Seeking);
+    report(
+        &seek,
+        BackendEvent::Seeked {
+            position_us: 2_000_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(session.snapshot().phase, MediaPhase::Ready);
+    let close = session.command(MediaCommand::Close).unwrap();
+    assert!(!session.snapshot().can_control_video);
+    assert!(futures::poll!(Box::pin(session.close())).is_pending());
+    assert_eq!(
+        report(
+            &seek,
+            BackendEvent::Closed {
+                result: MediaCloseResult::default()
+            }
+        ),
+        Err(MediaError::Stale)
+    );
+    assert!(futures::poll!(Box::pin(session.close())).is_pending());
+    assert_eq!(
+        backend.next().await.unwrap().unwrap().target.intent,
+        PlaybackIntent::Closed
+    );
+    report(
+        &close,
+        BackendEvent::Closed {
+            result: MediaCloseResult::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(session.close().await.unwrap(), MediaCloseResult::default());
+    assert!(backend.next().await.is_none());
+    assert_eq!(
+        session.select_reader(hint, None).await,
+        Err(MediaError::Closed)
+    );
+}
+
+#[path = "media/channel.rs"]
+mod channel;
