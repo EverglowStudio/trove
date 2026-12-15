@@ -158,6 +158,7 @@ impl QueueEvent {
 }
 
 struct PreparedCheck {
+    recovered: bool,
     work: TaskTrackerToken,
     provider_id: String,
     deleted: bool,
@@ -807,6 +808,7 @@ impl Management {
                     return Ok(None);
                 };
                 return Ok(Some(PreparedCheck {
+                    recovered: true,
                     work: self.continue_work()?,
                     provider_id,
                     deleted: true,
@@ -910,7 +912,7 @@ impl Management {
                     } else if let Some(mut guard) = account_guard.take() {
                         guard.suppress_wake();
                     }
-                    return Ok(Some(PreparedCheck {
+                    return Ok(Some(PreparedCheck { recovered: true,
                         work,
                         provider_id: item.subscription.source_provider,
                         deleted: false,
@@ -983,7 +985,7 @@ impl Management {
                     .await?;
                 if let Some(run) = run {
                     tracing::info!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,phase=TaskPhase::Queued as i32,"subscription admitted");
-                    Ok(Some(PreparedCheck {
+                    Ok(Some(PreparedCheck { recovered: false,
                         work,
                         provider_id: item.subscription.source_provider,
                         deleted: false,
@@ -1012,6 +1014,7 @@ impl Management {
         prepared: PreparedCheck,
     ) -> Result<Option<BlockedCommand>> {
         let PreparedCheck {
+            recovered,
             work: _work,
             provider_id,
             deleted,
@@ -1088,7 +1091,19 @@ impl Management {
                 && run.execution_node_id == self.store.node_id
                 && matches!(&record, JobRecord::Full(job)
                     if job.state == JobState::Pending && job.attempt == 0)
-                && !Box::pin(self.store.inventory_allows_local_claim(&binding, &start)).await?
+                && (!Box::pin(self.store.inventory_allows_local_claim(&binding, &start)).await?
+                    || (recovered
+                        && matches!(&binding.request.incremental,
+                            Some(weft_ingest::jobs::IncrementalDiscovery::Backfill {after, ..})
+                            if after == storage::HISTORY_MARKER)
+                        && matches!(&record, JobRecord::Full(job) if never_claimed(job))
+                        && Box::pin(self.due_before_recovery(
+                            library,
+                            &binding.request.space.workspace_id,
+                            id,
+                            start.account_id.as_deref(),
+                        ))
+                        .await?))
             {
                 record = self.ingest.cancel_and_wait(&key).await?;
             }

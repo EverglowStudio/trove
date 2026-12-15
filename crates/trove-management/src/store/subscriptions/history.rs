@@ -2,7 +2,7 @@
 //! Ordinary checks, including operator requests, never consume this window.
 use super::*;
 
-pub(super) const MARKER: &[u8] = b"trove.history.v1";
+pub(crate) const MARKER: &[u8] = b"trove.history.v1";
 
 pub(super) fn select(
     queue: &mut Vec<SubscriptionBackfillWindow>,
@@ -24,7 +24,9 @@ pub(super) fn select(
         .or_else(|| caps.effective_default_initial_window());
     let since = match &window {
         Some(SubscriptionInitialWindow::HeadOnly) => return Ok(None),
-        Some(SubscriptionInitialWindow::Since(date)) => Some(date),
+        Some(SubscriptionInitialWindow::Since(date)) => {
+            Some(canonical_rfc3339_utc(date).map_err(|_| Error::Schema)?)
+        }
         _ => None,
     };
     let selectors = pack(&(
@@ -33,7 +35,7 @@ pub(super) fn select(
         &config.account_ref,
         &config.filters,
         &config.parent_item_id,
-        since,
+        &since,
     ))?;
     let scope = blake3::hash(&selectors).to_hex().to_string();
     let slot = queue.iter().position(|w| w.history.is_set());

@@ -18,7 +18,9 @@ async fn continuous_history_keeps_head_due_time_and_cursor_across_restart() {
         None,
     );
     let cutoff = "2026-01-01T00:00:00Z";
-    draft.config.initial_window = Some(SubscriptionInitialWindow::Since(cutoff.into()));
+    draft.config.initial_window = Some(SubscriptionInitialWindow::Since(
+        "2026-01-01 08:00:00+08:00".into(),
+    ));
     let caps = meta.subscription_capabilities(draft.kind, &draft.external_id.value);
     let entry = host
         .management
@@ -211,5 +213,126 @@ async fn continuous_history_keeps_head_due_time_and_cursor_across_restart() {
     let window = runtime_wire(&state).unwrap().backfills.pop().unwrap();
     assert!(window.completed);
     assert_eq!(window.history.batches, 2);
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovered_pending_history_yields_to_due_account_and_preserves_cursor() {
+    let now = utc_ms("2026-12-01T00:00:00Z");
+    let mut host = TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
+    let mut meta = capable_metadata();
+    meta.subscriptions.as_mut().unwrap().targets[0].continuous_history = true;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    let store = &host.management.store;
+    let account = create_account(store, CAPABLE_PROVIDER, "history")
+        .await
+        .account
+        .id
+        .to_string();
+    let create = |target| {
+        let draft = base_draft(
+            &store.node_id,
+            CAPABLE_PROVIDER,
+            target,
+            Some(account.clone()),
+        );
+        let management = &host.management;
+        let library = Library::local(host.owner.clone(), SPACE);
+        async move {
+            let entry = management
+                .ensure_subscription(EnsureSubscriptionRequest {
+                    workspace_id: SPACE.into(),
+                    command_id: id(),
+                    draft_json: serde_json::to_vec(&draft).unwrap(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            library
+                .catalog()
+                .subscription(entry.key.into_option().unwrap().item_id)
+                .await
+                .unwrap()
+        }
+    };
+    let item = create("creator/background").await;
+    let caps = meta
+        .subscription_capabilities(item.subscription.kind, &item.subscription.external_id.value);
+    let head = store
+        .admit_subscription(SPACE, &item, "v1", None, caps, now)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .finish_subscription(
+            Some(&item),
+            &head,
+            empty_outcome("completed", None, Some(b"head".to_vec())),
+            now,
+        )
+        .await
+        .unwrap();
+    let page = store
+        .admit_with_scan(
+            SPACE,
+            &item,
+            "v1",
+            None,
+            caps,
+            now,
+            Admission::History,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let before = store.observe_subscription(SPACE, &item, now).await.unwrap();
+    assert_eq!(before.active_command_id.as_ref(), Some(&page.command_id));
+    let due = create("creator/foreground").await;
+    assert!(
+        store
+            .has_active_account_run(&store.node_id, &account, &due.item_id)
+            .await
+            .unwrap()
+    );
+    let root = host.close().await;
+    let mut host = TestHost::open_with_time(root, Some(now + 1)).await;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    let store = &host.management.store;
+    host.management
+        .check_subscription_for_test(SPACE, &item.item_id)
+        .await
+        .unwrap();
+    let after = store
+        .observe_subscription(SPACE, &item, now + 1)
+        .await
+        .unwrap();
+    assert_eq!(after.active_command_id, None);
+    assert_eq!(after.checkpoint_bytes, b"head");
+    assert_eq!(after.next_check_at_ms, before.next_check_at_ms);
+    assert_eq!(
+        runtime_wire(&before).unwrap().backfills[0].through,
+        runtime_wire(&after).unwrap().backfills[0].through
+    );
+    let job = host
+        ._ingest
+        .jobs()
+        .query(&crate::store::job_key(&page.command_id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(job.state(), weft_ingest::jobs::JobState::Cancelled);
+    assert!(
+        !store
+            .has_active_account_run(&store.node_id, &account, &due.item_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .admit_subscription(SPACE, &due, "v1", None, caps, now + 1)
+            .await
+            .unwrap()
+            .is_some()
+    );
     host.close().await;
 }

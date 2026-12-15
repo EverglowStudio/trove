@@ -1,5 +1,6 @@
 //! Node-local progress and immutable command assignments. Catalog owns configuration.
 mod history;
+pub(crate) use history::MARKER as HISTORY_MARKER;
 pub(crate) mod manual;
 use super::{
     entities::{binding, subscription_run as runs, subscription_runtime as states},

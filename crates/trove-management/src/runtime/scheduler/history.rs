@@ -3,7 +3,6 @@ use super::*;
 use std::collections::BTreeSet;
 
 const RESERVE_BYTES: u128 = 500 * 1024 * 1024 * 1024;
-const LEAD_MS: i64 = 30_000;
 
 #[derive(Default)]
 struct Candidates {
@@ -21,9 +20,11 @@ impl Candidates {
         active: bool,
         windows: &[u8],
     ) -> Result<()> {
-        if active || due <= now.saturating_add(LEAD_MS) {
+        if active {
             self.busy.insert(provider);
-        } else if let Some(previous) = storage::history_priority(windows, now)? {
+        } else if due > now
+            && let Some(previous) = storage::history_priority(windows, now)?
+        {
             self.ready.push((previous, id, provider));
         }
         Ok(())
@@ -41,6 +42,60 @@ impl Candidates {
 }
 
 impl Management {
+    // A pending history page may have been submitted before shutdown. Its
+    // durable account reservation blocks normal admission until it settles.
+    pub(super) async fn due_before_recovery(
+        &self,
+        library: &Library,
+        workspace: &str,
+        current: &str,
+        account: Option<&str>,
+    ) -> Result<bool> {
+        use states::Column as C;
+        let now = self.store.now_ms();
+        let mut after = String::new();
+        loop {
+            let page = states::Entity::find()
+                .select_only()
+                .column(C::SubscriptionItemId)
+                .filter(C::WorkspaceId.eq(workspace))
+                .filter(C::NextCheckAtMs.lte(now))
+                .filter(C::PausedReason.is_null())
+                .filter(C::SubscriptionItemId.gt(&after))
+                .order_by_asc(C::SubscriptionItemId)
+                .limit(u64::from(store::MAX_PAGE))
+                .into_tuple::<String>()
+                .all(&self.store.connection)
+                .await?;
+            for id in &page {
+                if id == current {
+                    return Ok(true);
+                }
+                if account.is_none() {
+                    continue;
+                }
+                let Some(item) = current_subscription(library, id).await? else {
+                    continue;
+                };
+                let config = &item.subscription.config;
+                if config.execution_node_id == self.store.node_id
+                    && config.account_ref.as_deref() == account
+                    && self
+                        .store
+                        .subscription_route_in(&self.store.connection, workspace, &item)
+                        .await?
+                        .is_some()
+                {
+                    return Ok(true);
+                }
+            }
+            if page.len() < store::MAX_PAGE as usize {
+                return Ok(false);
+            }
+            after = page.into_iter().next_back().ok_or(Error::Schema)?;
+        }
+    }
+
     pub(super) async fn idle_history_candidates(
         &self,
         workspace: &str,
@@ -116,7 +171,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn due_and_active_work_hold_the_provider_slot_across_pages() {
+    fn only_active_work_holds_the_provider_slot_across_pages() {
         let mut list = Candidates::default();
         let now = 75_000;
         for provider in ["due", "ready", "active"] {
@@ -130,15 +185,8 @@ mod tests {
             )
             .unwrap();
         }
-        list.add(
-            now,
-            "second".into(),
-            "due".into(),
-            now + LEAD_MS,
-            false,
-            b"[]",
-        )
-        .unwrap();
+        list.add(now, "second".into(), "due".into(), now - 1, false, b"[]")
+            .unwrap();
         list.add(
             now,
             "third".into(),
@@ -148,6 +196,15 @@ mod tests {
             b"[]",
         )
         .unwrap();
-        assert_eq!(list.available(), vec![("first".into(), "ready".into())]);
+        list.add(now, "short".into(), "due".into(), now + 1_000, false, b"[]")
+            .unwrap();
+        assert_eq!(
+            list.available(),
+            vec![
+                ("first".into(), "due".into()),
+                ("first".into(), "ready".into()),
+                ("short".into(), "due".into()),
+            ]
+        );
     }
 }
