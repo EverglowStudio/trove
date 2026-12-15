@@ -1,8 +1,9 @@
 //! Opportunistic admissions. Do not make a future regular check due to run a history slice.
 use super::*;
+use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use std::collections::BTreeSet;
 
-const RESERVE_BYTES: u128 = 500 * 1024 * 1024 * 1024;
+pub(super) const RESERVE_BYTES: u128 = 500 * 1024 * 1024 * 1024;
 
 #[derive(Default)]
 struct Candidates {
@@ -41,34 +42,70 @@ impl Candidates {
     }
 }
 
-impl Management {
-    pub(super) async fn try_history_scratch(
-        &self,
-        admission: Arc<ScratchAdmission>,
-    ) -> Result<Option<ScratchReservation>> {
-        // A new subscription has no known root or transfer frontier yet.
-        let bytes = admission.reservation_for_directory(
-            storage::MAX_FILE_BYTES,
-            self.host.capacity().per_provider(),
-            None,
-        );
-        let probe = tokio::task::spawn_blocking(move || admission.try_acquire(bytes));
-        tokio::select! {
-            biased;
-            _ = self.stop.cancelled() => Ok(None),
-            result = probe => match result? {
-                Ok(guard) => Ok(guard),
-                Err(ScratchWaitError::Io(error)) => Err(error.into()),
-                Err(ScratchWaitError::Worker(error)) => Err(error.into()),
-                Err(ScratchWaitError::ExceedsBudget) => Err(Error::Capacity),
-                Err(ScratchWaitError::Closed | ScratchWaitError::Cancelled | ScratchWaitError::Paused) => Ok(None),
-            }
-        }
+#[derive(PartialEq)]
+pub(super) struct Request {
+    pub id: String,
+    pub revision: u64,
+    pub provider: String,
+    pub artifact: String,
+    pub executor: String,
+    pub bytes: u64,
+}
+
+pub(super) type Reserved = (Request, ScratchReservation);
+
+// The scheduler owns at most one probe per provider, with a host-wide bound.
+// A blocked filesystem cannot pin a subscription, an account or the dispatch loop.
+#[derive(Default)]
+pub(super) struct Probes {
+    providers: BTreeSet<String>,
+    tasks: FuturesUnordered<BoxFuture<'static, (Request, Option<ScratchReservation>)>>,
+}
+
+impl Probes {
+    pub fn available(&self, provider: &str) -> bool {
+        self.tasks.len() < 4 && !self.providers.contains(provider)
     }
 
-    // A pending history page may have been submitted before shutdown. Its
-    // durable account reservation blocks normal admission until it settles.
-    pub(super) async fn due_before_recovery(
+    pub fn start(
+        &mut self,
+        request: Request,
+        admission: Arc<ScratchAdmission>,
+        stop: CancellationToken,
+    ) {
+        self.providers.insert(request.provider.clone());
+        self.tasks.push(async move {
+            let bytes = request.bytes;
+            let result = tokio::task::spawn_blocking(move || {
+                admission.try_acquire_with_tokens(bytes, None, None, Some(&stop))
+            }).await;
+            let guard = match result {
+                Ok(Ok(guard)) => guard,
+                Ok(Err(ScratchWaitError::Closed)) => None,
+                _ => {
+                    tracing::warn!(target: "trove::management", event="subscription.history",
+                        diagnostic_label="scheduler/scratch_probe_failed", "history scratch probe failed");
+                    None
+                }
+            };
+            (request, guard)
+        }.boxed());
+    }
+
+    pub async fn next(&mut self) -> Option<Reserved> {
+        while let Some((request, guard)) = self.tasks.next().await {
+            self.providers.remove(&request.provider);
+            if let Some(guard) = guard {
+                return Some((request, guard));
+            }
+        }
+        None
+    }
+}
+
+impl Management {
+    // Both a completed probe and a recovered page can predate an ordinary check.
+    pub(super) async fn ordinary_due(
         &self,
         library: &Library,
         workspace: &str,
@@ -123,6 +160,7 @@ impl Management {
     pub(super) async fn idle_history_candidates(
         &self,
         workspace: &str,
+        reserve: u128,
     ) -> Result<Vec<(String, String)>> {
         let Some(paths) = &self.store.operations else {
             return Ok(Vec::new());
@@ -150,7 +188,7 @@ impl Management {
             Ok::<_, Error>(u128::from(fs.fragment_size()) * u128::from(fs.blocks_available()))
         })
         .await??;
-        if space <= RESERVE_BYTES {
+        if space <= reserve {
             return Ok(Vec::new());
         }
         let mut rows = Candidates::default();

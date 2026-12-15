@@ -1442,9 +1442,10 @@ pub(crate) struct RetryScan {
     pub skip: Vec<u8>,
 }
 
-pub(crate) enum Admission {
+pub(crate) enum Admission<'a> {
     Scheduled,
     History,
+    CheckHistory(&'a mut bool),
     #[cfg(test)]
     Ordinary,
     Manual,
@@ -1513,7 +1514,7 @@ impl ManagementStore {
         view: Option<&trove_core::library::views::ProviderViewSpec>,
         target_caps: Option<&SubscriptionTargetCapabilities>,
         now: i64,
-        admission: Admission,
+        admission: Admission<'_>,
         scan: Option<&RetryScan>,
     ) -> Result<Option<runs::Model>> {
         let key = SubscriptionKey {
@@ -1605,11 +1606,11 @@ impl ManagementStore {
         view: Option<&trove_core::library::views::ProviderViewSpec>,
         target_caps: Option<&SubscriptionTargetCapabilities>,
         now: i64,
-        admission: Admission,
+        admission: Admission<'_>,
         scan: Option<&RetryScan>,
     ) -> Result<Option<runs::Model>> {
-        let history = matches!(admission, Admission::History);
-        let ordinary_only = !matches!(admission, Admission::Scheduled | Admission::History);
+        let history = matches!(admission, Admission::History | Admission::CheckHistory(_));
+        let ordinary_only = !history && !matches!(admission, Admission::Scheduled);
         let requires_full_pull = ordinary_only && !matches!(admission, Admission::Manual);
         let state = state_in(tx, key).await?;
         if let Some(command) = &state.active_command_id {
@@ -1737,6 +1738,12 @@ impl ManagementStore {
                 .as_ref()
                 .is_some_and(|ext| ext.pending_filter_rebind.is_some())
         {
+            return Ok(None);
+        }
+        // Probing is optional. Check the same eligibility rules before disk I/O,
+        // then repeat them with the reservation before freezing any state.
+        if let Admission::CheckHistory(eligible) = admission {
+            *eligible = true;
             return Ok(None);
         }
         let mut ext_dirty = false;

@@ -323,11 +323,22 @@ async fn automatic_history_publishes_over_uds_and_preserves_the_next_incremental
 }
 
 #[derive(Default)]
-struct HistoryProbe(tokio::sync::Notify);
+struct HistoryProbe {
+    sampled: tokio::sync::Notify,
+    stall: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    fail: std::sync::atomic::AtomicBool,
+}
 
 impl ScratchVolumeProbe for HistoryProbe {
     fn probe(&self) -> std::io::Result<VolumeSpace> {
-        self.0.notify_one();
+        let stall = self.stall.lock().unwrap().take();
+        self.sampled.notify_one();
+        if let Some(release) = stall {
+            let _ = release.blocking_recv();
+        }
+        if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(std::io::Error::other("fixture volume unavailable"));
+        }
         Ok(VolumeSpace {
             available_bytes: 128 << 30,
             total_bytes: 256 << 30,
@@ -397,12 +408,12 @@ async fn scratch_pressure_leaves_history_idle_and_the_account_free_for_increment
     assert!(listings.try_recv().is_err());
 
     // Ordinary work may claim the same account and wait at the real gate.
-    let _ = probe.0.notified().now_or_never();
+    let _ = probe.sampled.notified().now_or_never();
     tokio::time::timeout(limit, async {
         let ordinary = management.check_subscription_for_test(SPACE, &peer.item_id);
         tokio::pin!(ordinary);
         tokio::select! {
-            _ = probe.0.notified() => {}
+            _ = probe.sampled.notified() => {}
             result = &mut ordinary => panic!("peer did not reach scratch: {result:?}"),
         }
         assert!(
@@ -513,6 +524,173 @@ async fn non_scratch_history_publishes_with_the_entire_budget_reserved() {
     }
     assert_eq!(scratch.reserved_bytes(), blocker.bytes());
     assert_persisted_file(&host).await;
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_history_probe_allows_manual_and_due_checks_to_settle_and_close() {
+    use futures::FutureExt;
+    let probe = Arc::new(HistoryProbe::default());
+    let scratch = ScratchAdmission::with_probe(probe.clone(), ScratchPolicy::default());
+    let mut host = TestHost::open_with_scratch(
+        tempfile::tempdir_in("/tmp").unwrap(),
+        Some(utc_ms("2026-12-15T00:00:00Z")),
+        Some(scratch.clone()),
+    )
+    .await;
+    let (tx, listings) = std::sync::mpsc::channel();
+    host.attach_plugin(HistoryPlugin {
+        listings: tx,
+        read_barrier: None,
+    })
+    .await;
+    let m = &host.management;
+    let account = create_account(&m.store, CAPABLE_PROVIDER, "history")
+        .await
+        .account
+        .id
+        .to_string();
+    let key = history_subscription(&host, SOURCE, Some(account.clone()), &[]).await;
+    m.check_subscription_for_test(SPACE, &key.item_id)
+        .await
+        .unwrap();
+    assert_eq!(listings.try_recv().unwrap().target, SOURCE);
+    let _ = probe.sampled.notified().now_or_never();
+    let (release, stalled) = tokio::sync::oneshot::channel();
+    *probe.stall.lock().unwrap() = Some(stalled);
+    // Only the fixture's CAS free-space floor is overridden. The real scheduler
+    // owns the probe and must continue serving the same subscription ID.
+    m.start_history_scheduler_for_test(SPACE);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        probe.sampled.notified().await;
+        let before = m.get_subscription(key.clone()).await.unwrap();
+        assert!(before.runtime.active_command_id.is_none());
+        assert_eq!(scratch.active_reservations(), 0);
+        let manual = m
+            .run_subscription_now(RunSubscriptionNowRequest {
+                command_id: id(),
+                key: Some(key.clone()).into(),
+                expected_revision: before.revision,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(manual.status, "accepted", "{manual:?}");
+        let settled = async |key: &SubscriptionKey| {
+            loop {
+                let state = m.get_subscription(key.clone()).await.unwrap().runtime;
+                if state.active_command_id.is_none() && state.checkpoint == b"new-head" {
+                    assert!(state.backfills.is_empty());
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        settled(&key).await;
+        assert_eq!(listings.try_recv().unwrap().target, SOURCE);
+        let peer = history_subscription(&host, PEER, Some(account), HEAD).await;
+        settled(&peer).await;
+        assert_eq!(listings.try_recv().unwrap().target, PEER);
+        m.close_for_shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+    release.send(()).unwrap();
+    host.close().await;
+    assert_eq!(scratch.active_reservations(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn head_only_skips_the_probe_and_probe_errors_only_defer_history() {
+    use futures::FutureExt;
+    use std::sync::atomic::Ordering;
+    let probe = Arc::new(HistoryProbe::default());
+    let scratch = ScratchAdmission::with_probe(probe.clone(), ScratchPolicy::default());
+    let mut host = TestHost::open_with_scratch(
+        tempfile::tempdir_in("/tmp").unwrap(),
+        Some(utc_ms("2026-12-15T00:00:00Z")),
+        Some(scratch.clone()),
+    )
+    .await;
+    let (tx, listings) = std::sync::mpsc::channel();
+    host.attach_plugin(HistoryPlugin {
+        listings: tx,
+        read_barrier: None,
+    })
+    .await;
+    let m = &host.management;
+    let mut draft = base_draft(&m.store.node_id, CAPABLE_PROVIDER, PEER, None);
+    draft.config.initial_window = Some(SubscriptionInitialWindow::HeadOnly);
+    let head = m
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .key
+        .into_option()
+        .unwrap();
+    let key = history_subscription(&host, SOURCE, None, &[]).await;
+    for k in [&head, &key] {
+        m.check_subscription_for_test(SPACE, &k.item_id)
+            .await
+            .unwrap();
+        listings.try_recv().unwrap();
+        assert_eq!(
+            m.get_subscription(k.clone())
+                .await
+                .unwrap()
+                .runtime
+                .checkpoint,
+            HEAD
+        );
+    }
+    let before = m
+        .get_subscription(key.clone())
+        .await
+        .unwrap()
+        .runtime
+        .into_option()
+        .unwrap();
+    let _ = probe.sampled.notified().now_or_never();
+    probe.fail.store(true, Ordering::Relaxed);
+    m.check_subscription_mode_for_test(SPACE, &head.item_id, true)
+        .await
+        .unwrap();
+    assert!(probe.sampled.notified().now_or_never().is_none());
+    m.check_subscription_mode_for_test(SPACE, &key.item_id, true)
+        .await
+        .unwrap();
+    assert!(probe.sampled.notified().now_or_never().is_some());
+    assert_eq!(
+        m.get_subscription(key.clone())
+            .await
+            .unwrap()
+            .runtime
+            .into_option()
+            .unwrap(),
+        before
+    );
+    assert_eq!(scratch.active_reservations(), 0);
+    probe.fail.store(false, Ordering::Relaxed);
+    m.start_history_scheduler_for_test(SPACE);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let state = m.get_subscription(key.clone()).await.unwrap().runtime;
+            if state.active_command_id.is_none() && !state.backfills.is_empty() {
+                assert_eq!(state.backfills[0].history.published, 1);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_persisted_file(&host).await;
+    m.close_for_shutdown().await.unwrap();
     host.close().await;
 }
 

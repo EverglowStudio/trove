@@ -332,7 +332,7 @@ impl ScratchAdmission {
         self.try_acquire_with_tokens(requested_bytes, None, None, None)
     }
 
-    fn try_acquire_with_tokens(
+    pub(crate) fn try_acquire_with_tokens(
         self: &Arc<Self>,
         requested_bytes: u64,
         cancel: Option<&CancellationToken>,

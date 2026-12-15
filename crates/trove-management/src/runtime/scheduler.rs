@@ -256,6 +256,15 @@ impl<E: Into<Error>> From<E> for ProjectionFailure {
 
 impl Management {
     pub fn start_scheduler(self: &Arc<Self>, workspace_id: &str) {
+        self.start_scheduler_with_reserve(workspace_id, history::RESERVE_BYTES);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_history_scheduler_for_test(self: &Arc<Self>, workspace_id: &str) {
+        self.start_scheduler_with_reserve(workspace_id, 0);
+    }
+
+    fn start_scheduler_with_reserve(self: &Arc<Self>, workspace_id: &str, reserve: u128) {
         let mut slot = self.scheduler.lock().expect("subscription scheduler");
         if slot.is_some() || self.stop.is_cancelled() {
             return;
@@ -297,9 +306,11 @@ impl Management {
                 let mut pending = JoinSet::new();
                 let mut active = BTreeMap::new();
                 let mut history_due = 0;
+                let mut probes = history::Probes::default();
                 let mut timer = tokio::time::interval(Duration::from_secs(2));
                 timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
+                    let mut reserved = None;
                     tokio::select! { biased;
                         _=stop.cancelled()=>break,
                         Some(joined)=pending.join_next(),if !pending.is_empty()=>{
@@ -314,6 +325,7 @@ impl Management {
                             }
                             continue;
                         }
+                        Some(ready)=probes.next()=> reserved = Some(ready),
                         _=timer.tick()=>{},
                         _=store.schedule_changed.notified()=>{},
                     }
@@ -401,15 +413,17 @@ impl Management {
                     let now = store.now_ms();
                     if now >= history_due && !stop.is_cancelled() {
                         history_due = now.saturating_add(8_000);
-                        match manager.idle_history_candidates(&workspace).await {
+                        match manager.idle_history_candidates(&workspace, reserve).await {
                             Ok(rows) => candidates = rows,
                             Err(error) => record_check(error, "history_candidates"),
                         }
                     }
                     let mut admitted = std::collections::BTreeSet::new();
-                    let regular = due_rows.into_iter().map(|r| (r.item_id, None));
-                    let background = candidates.into_iter().map(|(id, p)| (id, Some(p)));
-                    for (id, provider) in regular.chain(background) {
+                    let regular = due_rows.into_iter().map(|r| (r.item_id, None, None));
+                    let ready =
+                        reserved.map(|r| (r.0.id.clone(), Some(r.0.provider.clone()), Some(r)));
+                    let background = candidates.into_iter().map(|(id, p)| (id, Some(p), None));
+                    for (id, provider, reservation) in regular.chain(ready).chain(background) {
                         if provider.as_ref().is_some_and(|p| admitted.contains(p)) {
                             continue;
                         }
@@ -429,6 +443,8 @@ impl Management {
                                         &library,
                                         &id,
                                         provider.is_some(),
+                                        &mut probes,
+                                        reservation,
                                     )
                                     .await
                                 {
@@ -459,6 +475,7 @@ impl Management {
                         }
                     }
                 }
+                drop(probes);
                 while let Some(joined) = pending.join_next().await {
                     let (_, result) = joined.map_err(Error::from)?;
                     if let Err(error) = result
@@ -789,11 +806,30 @@ impl Management {
         history: bool,
     ) -> Result<()> {
         let library = self.store.library(workspace)?;
-        if let Some(prepared) = self
-            .prepare_subscription_check(workspace, &library, id, history)
-            .await?
-        {
-            let _ = self.execute_subscription_check(&library, prepared).await?;
+        let mut probes = history::Probes::default();
+        let mut reservation = None;
+        loop {
+            if let Some(prepared) = self
+                .prepare_subscription_check(
+                    workspace,
+                    &library,
+                    id,
+                    history,
+                    &mut probes,
+                    reservation,
+                )
+                .await?
+            {
+                let _ = self.execute_subscription_check(&library, prepared).await?;
+                break;
+            }
+            reservation = tokio::select! {
+                _ = self.stop.cancelled() => break,
+                ready = probes.next() => match ready {
+                    Some(ready) => Some(ready),
+                    None => break,
+                },
+            };
         }
         Ok(())
     }
@@ -804,6 +840,8 @@ impl Management {
         library: &trove_core::library::Library,
         id: &str,
         history: bool,
+        probes: &mut history::Probes,
+        reservation: Option<history::Reserved>,
     ) -> Result<Option<PreparedCheck>> {
         let (reclaim_abandoned, prepared_result) = {
             let _gate = self.store.subscription_gate.lock().await;
@@ -958,8 +996,9 @@ impl Management {
                     item.subscription.kind,
                     &item.subscription.external_id.value,
                 );
-                // The subscription gate pins the selected executor and artifact through
-                // admission. Probe before taking an account slot or creating a window.
+                // A probe never owns admission. Re-read the selected generation and
+                // recheck normal demand after returning to the subscription gate.
+                let from_probe = reservation.is_some();
                 let mut scratch = None;
                 if history
                     && is_local
@@ -974,11 +1013,41 @@ impl Management {
                         .plugin_uses_scratch(&manifest.plugin_id, &manifest.artifact)
                         .await
                     {
-                        let Some(guard) = self.try_history_scratch(admission.clone()).await? else {
+                        let request = history::Request {
+                            id: id.into(),
+                            revision: item.revision,
+                            provider: manifest.plugin_id.clone(),
+                            artifact: manifest.artifact.clone(),
+                            executor,
+                            bytes: admission.reservation_for_directory(
+                                storage::MAX_FILE_BYTES, self.host.capacity().per_provider(), None,
+                            ),
+                        };
+                        let Some((original, guard)) = reservation else {
+                            if probes.available(&request.provider) {
+                                let mut eligible = false;
+                                self.store.admit_with_scan(
+                                    workspace, &item, &request.artifact, plugin.metadata.view.as_ref(),
+                                    target_caps, now, storage::Admission::CheckHistory(&mut eligible), None,
+                                ).await?;
+                                if eligible {
+                                    probes.start(request, admission.clone(), self.stop.clone());
+                                }
+                            }
                             return Ok(None);
                         };
+                        if original != request || guard.bytes() != request.bytes
+                            || self.ordinary_due(
+                                library, workspace, id, item.subscription.config.account_ref.as_deref(),
+                            ).await?
+                        {
+                            return Ok(None);
+                        }
                         scratch = Some(guard);
                     }
+                }
+                if from_probe && scratch.is_none() {
+                    return Ok(None);
                 }
                 if let Some(account_id) = item.subscription.config.account_ref.as_deref() {
                     if is_local && account_guard.is_none() {
@@ -1139,7 +1208,7 @@ impl Management {
                     || (recovered
                         && automatic_history
                         && matches!(&record, JobRecord::Full(job) if never_claimed(job))
-                        && Box::pin(self.due_before_recovery(
+                        && Box::pin(self.ordinary_due(
                             library,
                             &binding.request.space.workspace_id,
                             id,
