@@ -57,7 +57,7 @@ def binary_artifact(manifest: Path, name: str, environment: dict, *args: str) ->
     return binaries[0]
 
 
-def build_generator(origin: dict, environment: dict) -> Path:
+def build_generator(origin: dict, environment: dict, *, ohos: bool = False) -> Path:
     env = dict(environment)
     target = owned_target(env["CARGO_TARGET_DIR"])
     for key in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
@@ -69,6 +69,8 @@ def build_generator(origin: dict, environment: dict) -> Path:
         directory = owned_target(target / "binding-cache/generator" / origin["platform"]["revision"])
         args = ["--target-dir", str(directory)]
         env["CARGO_BUILD_BUILD_DIR"] = str(directory)
+    if ohos:
+        args.extend(["--features", "ohos"])
     return binary_artifact(manifest, "weft-bindgen", env, *args)
 
 

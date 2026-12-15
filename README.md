@@ -16,38 +16,50 @@ See [the media binding contract](crates/trove-ffi/README.md), [media UI contract
 
 ## Library SDK example
 
-[This example](apps/library-example/consume.mjs) creates an isolated library, observes its
-typed Rust streams, reads both pages of `Pages` (64 and 1 entries), then switches to
-`Pictures`. It opens two independent handles to `Palette.png`, decodes the first into
-a canvas and verifies all four pixels. It checks that closing this preview leaves the
-second readable. After draining the library it reopens the same store and checks the
-Item, Entry and file hash. The command prints the observed frame, resource count,
-timings and close facts. A failed assertion exits unsuccessfully.
+The [Electron and Web](apps/library-example/consume.mjs), [Android](apps/library-example/Example.kt)
+and [HarmonyOS](apps/library-example/Example.ets) examples exercise the same Rust SDK.
+Each creates an isolated library, observes typed Rust streams, reads both pages of
+`Pages` (64 and 1 entries), then switches to `Pictures`. It opens two independent
+handles to `Palette.png`, draws the first into a canvas and verifies all four pixels.
+It checks that closing this preview leaves the second readable. After draining
+the library it reopens the same store and checks the Item, Entry and file hash.
+The command prints the observed frame, resource count, timings and close facts.
+A failed assertion exits unsuccessfully.
 
 Use the pinned Rust toolchain, Python 3.11+ and the native build dependencies.
 For Electron, put Electron 44 on PATH or set `ELECTRON` to its executable. For Web,
 install Chrome and Node 24+ and run `bun install --frozen-lockfile` for Playwright.
 On macOS, set `AR_wasm32_unknown_unknown` and `RANLIB_wasm32_unknown_unknown`
 to LLVM's `llvm-ar` and `llvm-ranlib` for the Wasm SQLite archive.
-Choose either command from the repository root.
+
+For mobile, follow the [UniFFI simulator setup](https://github.com/EverglowStudio/uniffi-rs/blob/frain/dev/tools/mobile/README.md).
+Use an unlocked ARM64 emulator and replace the device argument with its serial or
+local address. Android requires the `aarch64-linux-android` Rust target and
+`ANDROID_NDK_HOME` pointing to an installed NDK. HarmonyOS requires the
+`aarch64-unknown-linux-ohos` target and `OHOS_NDK_HOME=$DEVECO_SDK_HOME/default/openharmony`.
+Choose a command from the repository root.
 
 ```sh
 python3 tools/library-example.py electron
 python3 tools/library-example.py web
+python3 tools/library-example.py android --device emulator-5554
+python3 tools/library-example.py harmony --device 127.0.0.1:5555
 ```
 
-Each command builds the matching Weft generator and a separate SDK package under
-`target/`. Electron loads the generated N-API addon in an isolated preload with
-Node integration disabled in the renderer. Chrome runs Wasm in a dedicated Worker.
-Both hosts use fresh profiles and local synthetic data. The preview displays the
-original PNG and requires no server or derivation tools.
+Each command resolves the generator and host tools from the pinned Weft source.
+Electron loads the generated N-API addon in an isolated preload with Node integration
+disabled in the renderer. Chrome runs Wasm in a dedicated Worker. Both use fresh
+profiles. Android generates Kotlin bindings from the ARM64 shared library. HarmonyOS
+builds a standalone HAR and packages it in a debug HAP. Each mobile run installs a
+temporary app, verifies its visible report and uninstalls it. Mobile previews use
+offscreen canvases. All hosts use local synthetic data and the original PNG.
 
 Enable `library-example` on `trove-ffi` to export
 `TroveLibrary.openExample(root, create)`. Pass `true` for initial creation and
 `false` after closing the library. Native callers supply an absolute, previously
 absent directory under an existing private parent. Web callers supply a storage
 key of 1–128 ASCII letters, digits, periods, underscores or hyphens. Rust writes
-the same Item graph and PNG to SQLite and native CAS or Worker OPFS. Both example
+the same Item graph and PNG to SQLite and native CAS or Worker OPFS. All four
 commands also enable [owned byte copies](crates/trove-ffi/README.md#resource-lifetime-and-close).
 
 ## Native management
