@@ -156,7 +156,8 @@ def save_session():
 
 
 def docker(*args, stdin=None, timeout=None):
-    return subprocess.run(["docker", *map(str, args)], stdin=stdin or subprocess.DEVNULL,
+    source = {"input": stdin} if isinstance(stdin, bytes) else {"stdin": stdin or subprocess.DEVNULL}
+    return subprocess.run(["docker", *map(str, args)], **source,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=timeout).stdout
 
 
@@ -386,7 +387,7 @@ def pointer(name):
     return release_id(path.read_text().strip()) if path.exists() else None
 
 
-def compose(release, *args, deadline=None):
+def compose(release, *args, deadline=None, replacement=False):
     path = env_path(release)
     values = read_env(path)
     check(values["COMPOSE_PROJECT_NAME"] == project, "wrong_release_project")
@@ -439,8 +440,14 @@ def compose(release, *args, deadline=None):
         check(not override.is_symlink() and override.read_bytes() == history_override(directory),
               "history_compose_changed")
         files.extend(("-f", override))
+    stdin = None
+    if replacement:
+        # An earlier replacement may have the same Compose hash but a restored runtime policy.
+        files.extend(("-f", "-"))
+        stdin = b'services: {nas: {restart: "no"}}\n'
+        args = (*args, "--force-recreate", "nas")
     return docker("compose", "--project-name", project, "--env-file", path, *files, *args,
-                  timeout=time_left(deadline, "startup_timeout"))
+                  stdin=stdin, timeout=time_left(deadline, "startup_timeout"))
 
 
 def rollout_releases():
@@ -1272,7 +1279,7 @@ def startup_ids(release, deadline):
     return ids
 
 
-def startup_health(ids, values, deadline, expected=None):
+def startup_health(ids, values, deadline, expected=None, policy=None):
     items = json.loads(docker("container", "inspect", *ids.values(), timeout=time_left(deadline, "startup_timeout")))
     check(len(items) == 2, "unexpected_service_state")
     instances, health = {}, {}
@@ -1282,6 +1289,8 @@ def startup_health(ids, values, deadline, expected=None):
               and state.get("Running") is True and state.get("Status") == "running" and not state.get("Restarting")
               and isinstance(state.get("StartedAt"), str) and state["StartedAt"], "unexpected_service_state")
         check(item["Image"] == image_id(values[service.upper() + "_IMAGE"]), "service_image_mismatch")
+        if service == "nas" and policy is not None:
+            check(restart_policy(item) == policy, "startup_restart_policy_mismatch")
         instances[service] = (cid, state["StartedAt"])
         health[service] = (state.get("Health") or {}).get("Status")
     check(health["pg"] == "healthy" and health["nas"] in ("healthy", "unhealthy"), "startup_health_unverified")
@@ -1293,9 +1302,13 @@ def startup_health(ids, values, deadline, expected=None):
     return instances, health["nas"]
 
 
-def start_services(release, values, deadline):
+def start_services(release, values, deadline, replacement):
+    args = ("up", "--wait", "--wait-timeout", str(STARTUP_TIMEOUT))
     try:
-        compose(release, "up", "--wait", "--wait-timeout", str(STARTUP_TIMEOUT), deadline=deadline)
+        if replacement:
+            compose(release, *args, deadline=deadline, replacement=True)
+        else:
+            compose(release, *args, deadline=deadline)
         time_left(deadline, "startup_timeout")
     except subprocess.CalledProcessError as error:
         # Compose can fail on the first unhealthy verdict, before its wait timeout.
@@ -1303,17 +1316,19 @@ def start_services(release, values, deadline):
         if error.returncode != 1:
             raise
         ids = startup_ids(release, deadline)
-        instances, health = startup_health(ids, values, deadline)
+        policy = "no" if replacement else None
+        instances, health = startup_health(ids, values, deadline, policy=policy)
         if health != "unhealthy":
             raise
         facts["startup_unhealthy"] = True
         while health != "healthy":
             time.sleep(min(1, time_left(deadline, "startup_timeout")))
-            _, health = startup_health(ids, values, deadline, instances)
+            _, health = startup_health(ids, values, deadline, instances, policy)
         return instances
 
 
-def start(release, check_scratch_space=True, restore_ownership=False, prepared=None, expected_plugins=None):
+def start(release, check_scratch_space=True, restore_ownership=False, prepared=None, expected_plugins=None,
+          replacement=False):
     values, active_companions, owner = prepared or prepare_release(release, read_env(env_path(release)))
     if restore_ownership and session:
         require_host_stopped()
@@ -1327,21 +1342,24 @@ def start(release, check_scratch_space=True, restore_ownership=False, prepared=N
         save_session()
     deadline = time.monotonic() + STARTUP_TIMEOUT
     try:
-        return startup_handshake(release, values, active_companions, expected_plugins, deadline)
+        return startup_handshake(release, values, active_companions, expected_plugins, deadline, replacement)
     except subprocess.TimeoutExpired:
         raise Refused("startup_timeout") from None
 
 
-def startup_handshake(release, values, active_companions, expected_plugins, deadline):
-    recovered = start_services(release, values, deadline)
+def startup_handshake(release, values, active_companions, expected_plugins, deadline, replacement):
+    instances = start_services(release, values, deadline, replacement)
     if session and ("drained_stop" in session or "sealed_host" in session):
         session.pop("drained_stop", None)
         session.pop("sealed_host", None)
         save_session()
     config = json.loads(compose(release, "config", "--format", "json", deadline=deadline))
     ids = startup_ids(release, deadline)
+    if replacement:
+        instances, health = startup_health(ids, values, deadline, instances, "no")
+        check(health == "healthy", "startup_health_unverified")
     for service, container in ids.items():
-        check(not recovered or recovered[service][0] == container, "startup_instance_changed")
+        check(not instances or instances[service][0] == container, "startup_instance_changed")
         actual = docker("inspect", "--type", "container", "--format", "{{.State.Running}} {{.Image}}",
                         container, timeout=time_left(deadline, "startup_timeout")).decode().strip()
         check(actual == "true " + config["services"][service]["image"], "service_image_mismatch")
@@ -1363,9 +1381,14 @@ def startup_handshake(release, values, active_companions, expected_plugins, dead
         found = [(p.get("pluginId", p.get("plugin_id")), p["artifact"])
                  for p in list_cli(release, "plugin", "list", deadline=deadline).get("plugins", [])]
         check(sorted(expect) == sorted(found), "plugin_handshake_mismatch")
-    if recovered:
+    if instances:
         ids = startup_ids(release, deadline)
-        _, health = startup_health(ids, values, deadline, recovered)
+        _, health = startup_health(ids, values, deadline, instances, "no" if replacement else None)
+        check(health == "healthy", "startup_health_unverified")
+    if replacement:
+        policy = config["services"]["nas"]["restart"]
+        update_policy(ids["nas"], policy, time_left(deadline, "startup_timeout"))
+        _, health = startup_health(startup_ids(release, deadline), values, deadline, instances, policy)
         check(health == "healthy", "startup_health_unverified")
     time_left(deadline, "startup_timeout")
     return active_companions
@@ -1395,6 +1418,26 @@ def verify_pending_host(pending, selected):
           and host["Image"] == pending["image"] == image_id(values["NAS_IMAGE"])
           and list(release_owner(values)) == pending["owner"], "pending_host_changed")
     check_release_scratch(values, tuple(pending["owner"]), False)
+
+
+def record_running_candidate(candidate, pending, replacement):
+    # Only a confirmed exit of the same candidate can supersede the running snapshot.
+    # Preserve its original identity even if the second inspection fails.
+    try:
+        if replacement:
+            current = inspect_host(candidate)
+            if current["State"]["Running"] is False:
+                verify_pending_host(pending, [current])
+                check(current["State"]["Status"] == "exited" and restart_policy(current) == "no",
+                      "unexpected_service_state")
+                pending = None
+    finally:
+        if pending:
+            write(root / PENDING_ROLLBACK, json.dumps(pending))
+            with history_dir(root) as fd:
+                os.fsync(fd)
+            facts["pending_rollback"] = pending["candidate"]
+    return pending
 
 
 def restore_release(old, previous, failed, original, changing_owner, expected_plugins):
@@ -1440,6 +1483,7 @@ def activate(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT):
         return
     old = pointer("current")
     previous = pointer("previous")
+    replacement = bool(old and old != release)
     values = read_env(env_path(release))
     base = values.get("BASE_RELEASE")
     if not rollback and old != release and base is not None:
@@ -1447,7 +1491,7 @@ def activate(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT):
     prepared = prepare_release(release, values)
     target_owner = prepared[2]
     # Keep a validated rollback target even if a partial chown leaves mixed owners.
-    original = prepare_release(old, read_env(env_path(old))) if old and old != release else prepared
+    original = prepare_release(old, read_env(env_path(old))) if replacement else prepared
     owner = original[2] if session else target_owner
     check_release_scratch(values, owner, not rollback)
     # Probe the exact image without mounting live state. Every replacement must itself be drainable.
@@ -1479,8 +1523,8 @@ def activate(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT):
             changing_owner = True
             change()
         active_companions = start(release, check_scratch_space=not rollback, prepared=prepared,
-                                  expected_plugins=expected_plugins)
-        if old and old != release:
+                                  expected_plugins=expected_plugins, replacement=replacement)
+        if replacement:
             write(root / "previous", old + "\n", replace=True)
         write(root / "current", release + "\n", replace=True)
     except Exception:
@@ -1497,9 +1541,8 @@ def activate(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT):
                                base_env=sha256_file(env_path(old)), image=values["NAS_IMAGE"],
                                owner=list(target_owner), container=candidate["Id"],
                                started=candidate["State"]["StartedAt"], plugins=expected_plugins)
-                write(root / PENDING_ROLLBACK, json.dumps(pending))
-                with history_dir(root) as fd:
-                    os.fsync(fd)
+                pending = record_running_candidate(candidate, pending, replacement)
+            if pending:
                 resume_rollback(pending, drain_timeout)
             else:
                 restore_release(old, previous, release, original, changing_owner, expected_plugins)
@@ -2415,13 +2458,17 @@ def drain_rpc(cid, command, argument, timeout):
                   command, argument, timeout=timeout)
 
 
+def update_policy(cid, policy, timeout):
+    # An update can take effect even when Docker loses its reply. Always inspect afterwards.
+    try:
+        docker("update", "--restart=" + policy, cid, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def restore_policy(host, policy):
-    # An update can take effect even when Docker loses its reply.
     for _ in range(2):
-        try:
-            docker("update", "--restart=" + policy, host["Id"], timeout=5)
-        except (OSError, subprocess.SubprocessError):
-            pass
+        update_policy(host["Id"], policy, 5)
         if restart_policy(inspect_host(host)) == policy:
             return
     raise Refused("restart_policy_restore_failed")

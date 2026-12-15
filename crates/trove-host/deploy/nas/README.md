@@ -134,6 +134,16 @@ the same container IDs and start times for the remaining budget. It rechecks
 both services after plugin verification without issuing another `up`. Expiry
 reports `startup_timeout` and leaves `current` unchanged.
 
+When switching releases, Compose recreates the drained NAS with automatic
+restart disabled by a temporary stdin override. PostgreSQL, initial startup
+and restoration of the original release keep their configured policies.
+The driver verifies both healthy processes before and after plugin checks,
+restores the configured NAS restart policy, then verifies the policy and
+both process identities and health again before advancing the pointers.
+An exited candidate can be replaced immediately. A running candidate requires
+the usual drain, and an existing pending rollback still requires the recorded
+host identity and proof of drain.
+
 Pass `--volume-root` during `--init` to place `VOLUME_ROOT` on a disjoint data
 volume while keeping PostgreSQL and release state on SSD, and optionally pass
 `--scratch-root` (default `${ROOT}/remux-scratch`) to bind a dedicated `0700`

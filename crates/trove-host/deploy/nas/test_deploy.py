@@ -478,9 +478,10 @@ class Ownership(unittest.TestCase):
         self.active = "r1"
         self.failure = None
         self.up_exit = None
-        self.healthy_at = 72
+        self.healthy_at = 0
         self.clock = 0
         self.policy = "unless-stopped"
+        self.configured_policy = "unless-stopped"
         self.accepting = True
         self.events = []
         self.status = {}
@@ -491,6 +492,8 @@ class Ownership(unittest.TestCase):
         self.owners = {}
         self.host = (os.geteuid(), os.getegid())
         self.next = (self.host[0] + 10000, self.host[1] + 10000)
+        self.real_compose = self.ns["compose"]
+        self.real_docker = self.ns["docker"]
         self.ns.update(root=self.root, volume_root=self.volume, scratch_root=self.scratch, project="test",
                        session=dict(session="test", ephemeral=False, created_dirs={"scratch": self.scratch.stat().st_ino}),
                        object_identity=lambda path: path.stat().st_ino, read_mounts=lambda: [],
@@ -564,7 +567,7 @@ class Ownership(unittest.TestCase):
             return b"true image"
         if args == ("container", "inspect", "pg", "test"):
             self.assertGreater(timeout, 0)
-            self.assertAlmostEqual(self.clock + timeout, 90)
+            self.assertAlmostEqual(self.clock + timeout, self.startup_deadline)
             return json.dumps(self.startup_pair())
         if args == ("container", "inspect", "test"):
             return json.dumps([self.container()])
@@ -616,17 +619,21 @@ class Ownership(unittest.TestCase):
         status.update(self.pending.pop(0) if self.pending else self.status)
         return json.dumps(status)
 
-    def compose(self, release, command, *args, deadline=None):
+    def compose(self, release, command, *args, deadline=None, replacement=False):
+        if replacement:
+            self.assertEqual(command, "up")
         if command == "stop":
             self.assertEqual(args, ("pg",))
             self.assertIsNone(self.active)
         elif command == "up":
             self.assertIsNone(self.active, "compose replaced a running host")
-            self.assertEqual(self.policy, "unless-stopped")
             self.assertEqual(args, ("--wait", "--wait-timeout", "90"))
             self.assertEqual(deadline, self.clock + 90)
+            self.startup_deadline = deadline
             if not self.ns["pointer"]("current"):
+                self.assertFalse(replacement)
                 self.assertTrue(json.loads((self.root / "session-manifest.json").read_bytes())["admission_started"])
+            self.policy = "no" if replacement else self.configured_policy
             self.active = release
             self.accepting = True
             self.events.append((release, "up"))
@@ -636,7 +643,8 @@ class Ownership(unittest.TestCase):
                 self.advance(61.8)
                 raise subprocess.CalledProcessError(self.up_exit, args, stderr=b"private diagnostic")
         elif command == "config":
-            return b'{"services":{"pg":{"image":"image"},"nas":{"image":"image"}}}'
+            return json.dumps({"services": {"pg": {"image": "image"},
+                                            "nas": {"image": "image", "restart": self.configured_policy}}})
         elif command == "ps":
             return b"pg" if args[-1] == "pg" else b"test"
         return b"service"
@@ -659,6 +667,7 @@ class Ownership(unittest.TestCase):
         (self.root / "current").unlink()
         self.active = None
         self.accepting = False
+        self.healthy_at = 72
         self.up_exit = 1
         self.ns["resources"] = lambda deadline=None: ([self.container()] if self.active else [], [])
 
@@ -669,6 +678,147 @@ class Ownership(unittest.TestCase):
         self.assertEqual(self.active, "r1")
         self.assertEqual(self.events, [("r1", "up")])
         self.assertNotIn("private diagnostic", json.dumps(self.ns["facts"]))
+
+    def test_candidate_overlay_follows_validated_files_and_only_targets_nas(self):
+        env = self.root / "releases/r1.env"
+        env.write_text(env.read_text() + f"COMPOSE_PROJECT_NAME=test\nPG_ROOT={self.root}/pg\n"
+                       f"CONFIG_ROOT={self.root}/config\nINPUT_ROOT={self.root}/input\nVOLUME_ROOT={self.volume}\n"
+                       f"SCRATCH_ROOT={self.scratch}\nTROVE_SESSION_ID=test\nTROVE_EPHEMERAL=false\n")
+        compose = self.root / "compose.yaml"
+        self.ns["session"]["compose_sha256"] = hashlib.sha256(compose.read_bytes()).hexdigest()
+        ops = self.root / "ops"
+        ops.mkdir()
+        binding = self.root / "config/history-input.json"
+        binding.write_text(json.dumps(dict(ops=str(ops), ops_identity=ops.stat().st_ino)))
+        binding.chmod(0o600)
+        override = self.root / "config/history.compose.json"
+        override.write_bytes(self.ns["history_override"](ops))
+        docker = self.root / "docker"
+        docker.write_text(f"#!{sys.executable}\nimport json, sys\nprint(json.dumps([sys.argv[1:], sys.stdin.read()]))\n")
+        docker.chmod(0o700)
+        self.ns["docker"] = self.real_docker
+        base = ["compose", "--project-name", "test", "--env-file", str(env), "-f", str(compose), "-f", str(override)]
+        up = ["up", "--wait", "--wait-timeout", "90"]
+        with patch.dict(os.environ, PATH=str(self.root)):
+            self.assertEqual(json.loads(self.real_compose("r1", *up, replacement=True)),
+                             [base + ["-f", "-", *up, "--force-recreate", "nas"], 'services: {nas: {restart: "no"}}\n'])
+            for command in (up, [*up, "pg"], ["config", "--format", "json"]):
+                self.assertEqual(json.loads(self.real_compose("r1", *command)), [base + command, ""])
+            override.write_bytes(b"{}")
+            with self.assertRaisesRegex(self.refused, "history_compose_changed"):
+                self.real_compose("r1", *up, replacement=True)
+
+    def test_candidate_exit_before_handshake_restores_without_draining_a_dead_process(self):
+        self.stage()
+
+        def compose(release, command, *args, **kwargs):
+            result = self.compose(release, command, *args, **kwargs)
+            if release == "r2" and command == "up":
+                self.assertEqual(self.policy, "no")
+                self.exit_code = 1
+                if not during_inventory:
+                    self.active = None
+                raise subprocess.CalledProcessError(1, args)
+            return result
+
+        def resources(deadline=None):
+            host = self.container()
+            if self.active == "r2" and self.exit_code == 1:
+                self.active = None
+            return [host], []
+
+        self.ns.update(compose=compose, resources=resources)
+        for during_inventory in (False, True):
+            self.exit_code = 0
+            with self.subTest(during_inventory=during_inventory), self.assertRaises(
+                    subprocess.CalledProcessError if during_inventory else self.refused):
+                self.ns["activate"]("r2")
+            self.assertTrue(self.ns["facts"]["rolled_back"])
+            self.assertIsNone(self.ns["pending_rollback"]())
+            self.assertNotIn(("r2", "drain-begin"), self.events)
+            self.assertEqual(self.policy, "unless-stopped")
+            self.assert_release("r1", self.host)
+
+    def test_candidate_change_during_exit_check_preserves_original_pending_identity(self):
+        self.stage()
+        self.failure = "r2"
+
+        def resources(deadline=None):
+            host = self.container()
+            if self.active == "r2":
+                self.started = "another-host"
+            return [host], []
+
+        self.ns["resources"] = resources
+        with self.assertRaisesRegex(self.refused, "drain_host_changed"):
+            self.ns["activate"]("r2")
+        self.assertEqual(self.ns["facts"]["pending_rollback"], "r2")
+        self.assertEqual(self.ns["pending_rollback"]()["started"], "before")
+        with self.assertRaisesRegex(self.refused, "pending_host_changed"):
+            self.ns["activate"]("r1", rollback=True)
+        self.assertEqual(self.active, "r2")
+        self.assertEqual(self.ns["pointer"]("current"), "r1")
+        self.assertEqual(self.volume.lstat().st_uid, self.next[0])
+        self.assertNotIn(("r2", "drain-begin"), self.events)
+
+    def test_recovered_candidate_restores_configured_policy_only_after_plugins(self):
+        self.stage()
+        self.up_exit = 1
+        self.healthy_at = 72
+        self.configured_policy = "on-failure:7"
+
+        def plugins(*args, **kwargs):
+            self.assertEqual(self.policy, "no")
+            self.assertEqual(self.ns["pointer"]("current"), "r1")
+            return self.cli(*args, **kwargs)
+
+        def docker(*args, **kwargs):
+            reply = self.docker(*args, **kwargs)
+            if args[0] == "update" and self.active == "r2":
+                self.assertEqual(self.ns["pointer"]("current"), "r1")
+                self.assertEqual(kwargs["timeout"], 90 - self.clock)
+                raise subprocess.CalledProcessError(1, args)
+            return reply
+
+        self.ns.update(list_cli=plugins, docker=docker)
+        self.ns["activate"]("r2")
+        self.assertTrue(self.ns["facts"]["startup_unhealthy"])
+        self.assertEqual(self.policy, "on-failure:7")
+        self.assert_release("r2", self.next)
+
+    def test_candidate_must_survive_plugin_and_policy_checks_with_healthy_pg(self):
+        self.stage()
+
+        def plugins(*args, **kwargs):
+            if self.active == "r2" and fault == "plugin":
+                self.started = "during-plugin"
+            return self.cli(*args, **kwargs)
+
+        def docker(*args, **kwargs):
+            if self.active == "r2" and args[:2] == ("update", "--restart=unless-stopped"):
+                if fault == "update":
+                    raise subprocess.CalledProcessError(1, args)
+                if fault == "restart":
+                    self.started = "during-update"
+            if (self.active == "r2" and fault == "pg" and self.policy == "unless-stopped"
+                    and args == ("container", "inspect", "pg", "test")):
+                pg, nas = self.startup_pair()
+                pg["State"]["Health"]["Status"] = "unhealthy"
+                return json.dumps([pg, nas])
+            return self.docker(*args, **kwargs)
+
+        self.ns.update(list_cli=plugins, docker=docker)
+        for fault, reason in (("plugin", "startup_instance_changed"), ("update", "startup_restart_policy_mismatch"),
+                              ("restart", "startup_instance_changed"), ("pg", "startup_health_unverified")):
+            self.started = "before"
+            self.events.clear()
+            with self.subTest(fault=fault), self.assertRaisesRegex(self.refused, reason):
+                self.ns["activate"]("r2")
+            self.assertIn(("r2", "drain-seal"), self.events)
+            self.assertTrue(self.ns["facts"]["rolled_back"])
+            self.assertIsNone(self.ns["pending_rollback"]())
+            self.assertEqual(self.policy, "unless-stopped")
+            self.assert_release("r1", self.host)
 
     def test_slow_first_start_commits_only_after_health_and_plugin_handshake(self):
         self.first_start()
@@ -906,7 +1056,7 @@ class Ownership(unittest.TestCase):
         self.assertEqual(self.ns["pointer"]("current"), "r1")
         self.assertTrue(self.accepting)
         self.assertEqual(self.volume.lstat().st_uid, self.next[0])
-        self.assertEqual(self.policy, "unless-stopped")
+        self.assertEqual(self.policy, "no")
 
         self.assertEqual(self.ns["facts"]["pending_rollback"], "r2")
         self.ns["session"] = json.loads((self.root / "session-manifest.json").read_bytes())
@@ -918,6 +1068,11 @@ class Ownership(unittest.TestCase):
             self.ns["activate"]("r1", rollback=True)
         self.assertEqual(self.active, "r2")
         self.started = "before"
+        self.active = None
+        with self.assertRaisesRegex(self.refused, "unverified_stopped_drain"):
+            self.ns["activate"]("r1", rollback=True)
+        self.assertEqual(self.ns["pending_rollback"]()["candidate"], "r2")
+        self.active = "r2"
         self.ns["activate"]("r1", rollback=True)
         self.assert_release("r1", self.host)
         self.assertTrue(self.ns["facts"]["rolled_back"])
