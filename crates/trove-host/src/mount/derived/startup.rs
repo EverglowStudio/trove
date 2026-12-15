@@ -159,14 +159,14 @@ pub(in crate::mount) async fn resume(
                         && plan.digest == desired.plan.digest
                 }) => {}
         Ok(_) => return Err(CatalogError::Conflict.into()),
-        Err(weft_file_host::Error::Publisher(weft_mount_publisher::Error::Catalog(
-            CatalogError::Conflict,
-        ))) if matches!(
-            catalog
-                .generation_publication(mount, &switch.operation_id)
-                .await,
-            Err(CatalogError::NotFound)
-        ) =>
+        Err(error)
+            if error.is_publication_catalog_conflict()
+                && matches!(
+                    catalog
+                        .generation_publication(mount, &switch.operation_id)
+                        .await,
+                    Err(CatalogError::NotFound)
+                ) =>
         {
             // A concurrent refresh won the lock before this switch was admitted.
             // Require the same target and at least this candidate's input below.

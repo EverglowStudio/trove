@@ -61,7 +61,7 @@ trove-management = { path = "../trove-management" }
 trove-browser-helper = { path = "../../browser-helper/receiver" }
 weft-file-host.workspace = true
 weft-host-logging.workspace = true
-weft-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "4877816dd09d7b5d98977290494319ae4dc2ec16" }
+weft-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "65415eeccbc723618c01704980305d669beb275d" }
 weft-core.workspace = true
 weft-storage.workspace = true
 weft-ingest.workspace = true
@@ -87,7 +87,6 @@ clap = { version = "4.6", features = ["derive"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 weft-mount-bridge.workspace = true
 weft-mount-catalog.workspace = true
-weft-mount-publisher.workspace = true
 weft-writeback.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
@@ -103,3 +102,6 @@ bytes = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+weft-mount-publisher.workspace = true
