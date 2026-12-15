@@ -170,6 +170,35 @@ async fn partial_publication(
     })
     .await;
     assert_eq!((running.targets, running.confirmed_skips), (3, 1));
+    let summary = client
+        .list_subscriptions(ListSubscriptionsRequest {
+            workspace_id: SPACE.into(),
+            include_summary: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned()
+        .entries
+        .into_iter()
+        .find(|entry| entry.key.item_id == key.item_id)
+        .unwrap()
+        .last_run
+        .into_option()
+        .unwrap();
+    assert_eq!(summary.command_id, command);
+    assert_eq!(summary.preview_candidates, None);
+    assert_eq!(summary.skipped, running.confirmed_skips);
+    assert_eq!(summary.published, running.published_files);
+    assert_eq!(
+        summary.skip_counts,
+        [DiscoverySkip {
+            unit: Some(SkipUnit::Unknown.into()),
+            reason: Some(SkipReason::Unknown.into()),
+            count: 1,
+            ..Default::default()
+        }]
+    );
     assert_eq!(
         running.candidate_checkpoint.as_deref(),
         Some(b"head-2".as_slice())

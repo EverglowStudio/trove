@@ -430,6 +430,10 @@ where
                 .filter(|w| !w.archived && w.history.is_set())
                 .max_by_key(|w| w.history.started_at_ms);
             let history = history_window.map(|w| &w.history);
+            let history_skip_counts = history
+                .map(|h| h.normalized_skip_counts())
+                .transpose()
+                .map_err(|_| Failure::Local("订阅历史跳过分项与总数不一致"))?;
             entries.push(serde_json::json!({
                 "item_id": key.item_id, "revision": entry.revision, "provider_id": draft.source_provider, "account_ref": draft.config.account_ref, "enabled": draft.config.enabled,
                 "paused_reason": runtime.paused_reason, "next_check_at_ms": runtime.next_check_at_ms,
@@ -453,7 +457,7 @@ where
                 "history_scanned": history.map(|h| h.scanned),
                 "history_published": history.map(|h| h.published),
                 "history_skipped": history.map(|h| h.skipped),
-                "history_skip_counts": history.map(|h| &h.skip_counts),
+                "history_skip_counts": history_skip_counts,
                 "history_failures": history.map(|h| h.failures),
                 "history_gaps": history.map(|h| h.gaps),
                 "retry_count": runtime.retry_keys.len(), "skip_count": runtime.skip_keys.len(),

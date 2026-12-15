@@ -194,6 +194,12 @@ async fn subscription_summary_reports_only_the_latest_unarchived_history_progres
         ("history_scanned", json!(45)),
         ("history_published", json!(30)),
         ("history_skipped", json!(12)),
+        (
+            "history_skip_counts",
+            json!([{
+                "unit": "SKIP_UNIT_UNKNOWN", "reason": "SKIP_REASON_UNKNOWN", "count": "12"
+            }]),
+        ),
         ("history_failures", json!(1)),
         ("history_gaps", json!(3)),
     ] {
@@ -205,6 +211,7 @@ async fn subscription_summary_reports_only_the_latest_unarchived_history_progres
     assert_eq!(rows[2]["history_next_at_ms"], Value::Null);
     assert_eq!(rows[3]["history_completed"], false);
     assert_eq!(rows[3]["history_batches"], 0);
+    assert_eq!(rows[3]["history_skip_counts"], json!([]));
     assert_eq!(rows[3]["history_last_finished_at_ms"], Value::Null);
     let summary = result.to_string();
     for private in [

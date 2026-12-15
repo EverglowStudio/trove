@@ -4,6 +4,21 @@ use super::*;
 
 pub(crate) const MARKER: &[u8] = b"trove.history.v1";
 
+// A 4 KiB cursor can take 32 KiB after JSON escaping and base64. The other
+// 4 KiB cover the window, timestamps and every unit/reason with u64 counters.
+const MAX_HISTORY_WINDOW_BYTES: usize = 36 * 1024;
+
+pub(super) fn pack_for_admission(queue: &[SubscriptionBackfillWindow]) -> Result<Vec<u8>> {
+    let bytes = pack(&queue)?;
+    if bytes.len() > MAX_STATE_BYTES - MAX_HISTORY_WINDOW_BYTES
+        && let Some(window) = queue.iter().find(|w| w.history.is_set())
+        && bytes.len() - pack(window)?.len() > MAX_STATE_BYTES - MAX_HISTORY_WINDOW_BYTES
+    {
+        return Err(Error::Capacity);
+    }
+    Ok(bytes)
+}
+
 pub(super) fn select(
     queue: &mut Vec<SubscriptionBackfillWindow>,
     item: &SubscriptionItem,

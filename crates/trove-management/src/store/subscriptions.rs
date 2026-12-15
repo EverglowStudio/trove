@@ -243,9 +243,15 @@ async fn check_time(
 pub(crate) fn runtime_wire(state: &states::Model) -> Result<SubscriptionRuntimeState> {
     let mut retry_keys = retry_queue(state)?;
     retry_keys.sort_unstable();
+    let mut backfills = windows(state)?;
+    for window in &mut backfills {
+        if let Some(history) = window.history.as_option_mut() {
+            history.skip_counts = history.normalized_skip_counts()?;
+        }
+    }
     Ok(SubscriptionRuntimeState {
         checkpoint: state.checkpoint_bytes.clone(),
-        backfills: windows(state)?,
+        backfills,
         retry_keys,
         skip_keys: unpack(&state.skip_keys)?,
         next_check_at_ms: state.next_check_at_ms,
@@ -826,7 +832,7 @@ impl ManagementStore {
             }
             let credential_paused = row.paused_reason.is_some();
             let mut model = row.into_active_model();
-            model.backfill_windows = Set(pack(&queue)?);
+            model.backfill_windows = Set(history::pack_for_admission(&queue)?);
             if !archive
                 && !credential_paused
                 && (is_preview || model.next_check_at_ms.as_ref().is_some())
@@ -911,6 +917,10 @@ impl ManagementStore {
             .column(("s", "provider_id"))
             .column(("e", "payload"))
             .expr_as(Expr::col(("k", "payload")), "skip_payload")
+            .expr_as(
+                Expr::col(("s", "active_command_id")).is_not_null(),
+                "active",
+            )
             .expr_as(Expr::col(("r", "dry_request")).is_not_null(), "preview")
             .columns(
                 [
@@ -950,9 +960,33 @@ impl ManagementStore {
             if let Some(payload) = row.try_get::<Option<Vec<u8>>>("", "payload")? {
                 entry.settled_quarantine_count = Some(records::settled_quarantine_count(&payload)?);
             }
-            let skipped =
-                u64::try_from(row.try_get::<i64>("", "skipped")?).map_err(|_| Error::Schema)?;
-            let preview_candidates = if row.try_get::<bool>("", "preview")? {
+            let command_id: String = row.try_get("", "command_id")?;
+            let preview: bool = row.try_get("", "preview")?;
+            let (skipped, skip_counts, published) =
+                if !preview && row.try_get::<bool>("", "active")? {
+                    // Active runs retain their ingest details until settlement. Read both
+                    // the total and its attribution from one job revision.
+                    let job = JobStore::query_connection(&self.connection, &job_key(&command_id)?)
+                        .await?
+                        .into_full()?;
+                    (
+                        job.confirmed_skips,
+                        crate::skips::wire(&job.skip_counts),
+                        job.published_files,
+                    )
+                } else {
+                    let skipped = u64::try_from(row.try_get::<i64>("", "skipped")?)
+                        .map_err(|_| Error::Schema)?;
+                    let payload: Option<Vec<u8>> = row.try_get("", "skip_payload")?;
+                    let published = u64::try_from(row.try_get::<i64>("", "published")?)
+                        .map_err(|_| Error::Schema)?;
+                    (
+                        skipped,
+                        records::run_skips(skipped, payload.as_deref())?,
+                        published,
+                    )
+                };
+            let preview_candidates = if preview {
                 let discovered = u64::try_from(row.try_get::<i64>("", "discovered")?)
                     .map_err(|_| Error::Schema)?;
                 Some(discovered.checked_sub(skipped).ok_or(Error::Schema)?)
@@ -962,20 +996,13 @@ impl ManagementStore {
             let last = SubscriptionLastRun {
                 skipped,
                 preview_candidates,
-                skip_counts: records::run_skips(
-                    skipped,
-                    row.try_get::<Option<Vec<u8>>>("", "skip_payload")?
-                        .as_deref(),
-                )?,
-                command_id: row.try_get("", "command_id")?,
+                skip_counts,
+                command_id,
                 started_at_ms: row.try_get("", "started_at_ms")?,
                 state: row.try_get("", "state")?,
                 error: row.try_get::<Option<i32>>("", "error")?.map(Into::into),
                 diagnostic_label: row.try_get("", "diagnostic_label")?,
-                published: row
-                    .try_get::<i64>("", "published")?
-                    .try_into()
-                    .map_err(|_| Error::Schema)?,
+                published,
                 failed: row
                     .try_get::<i64>("", "failed")?
                     .try_into()
@@ -1763,9 +1790,15 @@ impl ManagementStore {
             return Ok(None);
         };
         let mut queue = windows(&state)?;
+        let mut history_queue = None;
         let window = if history {
             let Some(next) = history::select(&mut queue, item, target_caps, now)? else {
                 return Ok(None);
+            };
+            history_queue = match history::pack_for_admission(&queue) {
+                Ok(bytes) => Some(bytes),
+                Err(Error::Capacity) => return Ok(None),
+                Err(error) => return Err(error),
             };
             Some(next)
         } else if ordinary_only {
@@ -2087,8 +2120,8 @@ impl ManagementStore {
         .insert(tx)
         .await?;
         let mut runtime = state.into_active_model();
-        if history {
-            runtime.backfill_windows = Set(pack(&queue)?);
+        if let Some(bytes) = history_queue {
+            runtime.backfill_windows = Set(bytes);
         }
         if !dry && !matches!(admission, Admission::Manual) && retry.len() > 1 {
             // An executor's account and route may leave none of the offered retries visible.

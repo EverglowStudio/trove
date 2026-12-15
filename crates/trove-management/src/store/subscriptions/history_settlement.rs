@@ -483,7 +483,9 @@ mod tests {
         assert_eq!(saved.through, window().through);
     }
 
-    async fn history_run(store: &ManagementStore) -> (SubscriptionItem, runs::Model) {
+    async fn checked_head(
+        store: &ManagementStore,
+    ) -> (SubscriptionItem, SubscriptionTargetCapabilities) {
         let item = subscription(store);
         store
             .observe_subscription("space", &item, 10)
@@ -503,6 +505,11 @@ mod tests {
             "continuous_history": true
         }))
         .unwrap();
+        (item, caps)
+    }
+
+    async fn history_run(store: &ManagementStore) -> (SubscriptionItem, runs::Model) {
+        let (item, caps) = checked_head(store).await;
         let history = store
             .admit_with_scan(
                 "space",
@@ -519,6 +526,154 @@ mod tests {
             .unwrap();
         assert!(history.window_id.is_some());
         (item, history)
+    }
+
+    #[tokio::test]
+    async fn history_probe_and_admission_require_room_to_settle_the_page() {
+        let platform = weft_storage::Store::open("sqlite::memory:").await.unwrap();
+        let store = ManagementStore::open(&platform).await.unwrap();
+        let (item, caps) = checked_head(&store).await;
+        let key = request(&item).key.into_option().unwrap();
+        let mut state = state_in(&store.connection, &key)
+            .await
+            .unwrap()
+            .into_active_model();
+        let archived: Vec<_> = (0..11)
+            .map(|_| SubscriptionBackfillWindow {
+                window_id: Uuid::now_v7().to_string(),
+                after: vec![1; 4096],
+                through: vec![2; 4096],
+                revision: 2,
+                archived: true,
+                ..Default::default()
+            })
+            .collect();
+        state.backfill_windows = Set(pack(&archived).unwrap());
+        let before = state.update(&store.connection).await.unwrap();
+        let mut eligible = false;
+        for admission in [Admission::CheckHistory(&mut eligible), Admission::History] {
+            let run = store
+                .admit_with_scan(
+                    "space",
+                    &item,
+                    "fixture",
+                    None,
+                    Some(&caps),
+                    NOW,
+                    admission,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(run.is_none());
+        }
+        assert!(!eligible);
+        assert_eq!(state_in(&store.connection, &key).await.unwrap(), before);
+        drop(store);
+        platform.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn manual_backfills_preserve_space_to_settle_and_reopen_active_history() {
+        use buffa::Enumeration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("db").display());
+        let platform = weft_storage::Store::open(&url).await.unwrap();
+        let store = ManagementStore::open(&platform).await.unwrap();
+        let (item, run) = history_run(&store).await;
+        let key = request(&item).key.into_option().unwrap();
+        let mut appended = 0;
+        loop {
+            let request = PutSubscriptionBackfillRequest {
+                window_id: Uuid::now_v7().to_string(),
+                after: vec![1; 4096],
+                through: vec![2; 4096],
+                ..Default::default()
+            };
+            match store.put_backfill(&key, request, NOW).await {
+                Ok(()) => appended += 1,
+                Err(Error::Capacity) => break,
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+        assert!(appended > 0);
+        let before = state_in(&store.connection, &key).await.unwrap();
+        assert_eq!(
+            before.active_command_id.as_deref(),
+            Some(run.command_id.as_str())
+        );
+        assert_eq!(windows(&before).unwrap().len(), 1 + appended);
+
+        // A control character needs six bytes in JSON before the range is base64 encoded.
+        let cursor = "\0".repeat(4096);
+        let mut outcome = page(&pack(&json!({"cursor":cursor,"scanned":u64::MAX})).unwrap());
+        outcome.skip_counts = Default::default();
+        outcome.skipped = 0;
+        for &unit in weft_plugin_sdk::SkipUnit::values() {
+            for &reason in weft_plugin_sdk::SkipReason::values() {
+                outcome.skip_counts.add(unit, reason, 1).unwrap();
+                outcome.skipped += 1;
+            }
+        }
+        outcome.discovered = outcome.skipped + outcome.published;
+        let counts = crate::skips::wire(&outcome.skip_counts);
+        store
+            .finish_subscription(Some(&item), &run, outcome, NOW)
+            .await
+            .unwrap();
+        drop(store);
+        platform.close().await.unwrap();
+
+        let platform = weft_storage::Store::open(&url).await.unwrap();
+        let store = ManagementStore::open(&platform).await.unwrap();
+        let state = state_in(&store.connection, &key).await.unwrap();
+        assert!(state.active_command_id.is_none());
+        assert!(state.backfill_windows.len() <= MAX_STATE_BYTES);
+        let runtime = runtime_wire(&state).unwrap();
+        assert_eq!(runtime.backfills.len(), 1 + appended);
+        let saved = &runtime.backfills[0];
+        assert_eq!(saved.history.skip_counts, counts);
+        assert_eq!(saved.history.skipped, counts.len() as u64);
+        assert_eq!(
+            object::<Through>(&saved.through).unwrap().cursor,
+            Some(cursor)
+        );
+        let next = store
+            .admit_subscription("space", &item, "fixture", None, None, NOW + 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            next.window_id.as_ref(),
+            Some(&runtime.backfills[1].window_id)
+        );
+        drop(store);
+        platform.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn runtime_reports_unknown_history_skips_and_rejects_inconsistent_groups() {
+        let platform = weft_storage::Store::open("sqlite::memory:").await.unwrap();
+        let store = ManagementStore::open(&platform).await.unwrap();
+        let mut state = store
+            .observe_subscription("space", &subscription(&store), NOW)
+            .await
+            .unwrap();
+        let mut history = window();
+        history.history.as_option_mut().unwrap().skipped = 12;
+        state.backfill_windows = pack(&[&history]).unwrap();
+        let result = runtime_wire(&state).unwrap();
+        assert_eq!(
+            result.backfills[0].history.skip_counts,
+            crate::skips::wire(&weft_plugin_sdk::SkipCounts::unknown(12))
+        );
+        history.history.as_option_mut().unwrap().skip_counts =
+            crate::skips::wire(&weft_plugin_sdk::SkipCounts::unknown(11));
+        state.backfill_windows = pack(&[&history]).unwrap();
+        assert!(matches!(runtime_wire(&state), Err(Error::Schema)));
+        drop(store);
+        platform.close().await.unwrap();
     }
 
     #[tokio::test]

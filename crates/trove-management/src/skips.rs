@@ -29,6 +29,13 @@ pub(crate) fn from_wire(total: u64, counts: &[api::DiscoverySkip]) -> Result<Ski
     SkipCounts::from_page(total, &entries).map_err(|_| Error::Schema)
 }
 
+impl api::SubscriptionHistoryProgress {
+    /// Attribute aggregate-only history to Unknown and reject inconsistent groups.
+    pub fn normalized_skip_counts(&self) -> Result<Vec<api::DiscoverySkip>> {
+        Ok(wire(&from_wire(self.skipped, &self.skip_counts)?))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

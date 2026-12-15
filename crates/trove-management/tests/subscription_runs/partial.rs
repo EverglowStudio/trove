@@ -487,6 +487,21 @@ async fn ordinary_batch(url: String, middle_reply: u8) {
     })
     .await;
     assert_eq!(jobs.query(&job).await.unwrap().state(), JobState::Running);
+    let live = h
+        .management
+        .list_subscriptions(ListSubscriptionsRequest {
+            workspace_id: SPACE.into(),
+            include_summary: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .entries
+        .remove(0)
+        .last_run
+        .into_option()
+        .unwrap();
+    assert_eq!(live.command_id, job.command_id);
     assert_eq!(
         h.management
             .get_subscription(key.clone())
@@ -529,6 +544,8 @@ async fn ordinary_batch(url: String, middle_reply: u8) {
     assert_eq!(run.skip_counts.len(), 1);
     assert_eq!(run.skip_counts[0].reason, Some(SkipReason::NoMedia.into()));
     assert_eq!(run.skip_counts[0].count, 1);
+    assert_eq!(live.skipped, run.skipped);
+    assert_eq!(live.skip_counts, run.skip_counts);
     let targets = jobs.targets(&job, "", 8).await.unwrap();
     let middle = targets.iter().find(|t| t.source.id == MIDDLE).unwrap();
     assert_eq!(
