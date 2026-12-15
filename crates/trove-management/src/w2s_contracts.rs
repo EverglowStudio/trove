@@ -333,6 +333,7 @@ fn capable_metadata() -> ProviderManifestMetadata {
                 author_username: true,
                 retry_scan: false,
                 continuous_history: false,
+                history_target: false,
             }],
         }),
     }
@@ -4379,6 +4380,7 @@ async fn inventory_options_and_defaults_resolve_per_concrete_target_prefix() {
                     author_username: true,
                     retry_scan: false,
                     continuous_history: false,
+                    history_target: false,
                 },
                 SubscriptionTargetCapabilities {
                     kind: SubscriptionKind::PublicIdentity,
@@ -4390,6 +4392,7 @@ async fn inventory_options_and_defaults_resolve_per_concrete_target_prefix() {
                     author_username: false,
                     retry_scan: false,
                     continuous_history: false,
+                    history_target: false,
                 },
             ],
         }),

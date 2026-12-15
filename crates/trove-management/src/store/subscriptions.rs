@@ -1752,7 +1752,11 @@ impl ManagementStore {
                 ext_dirty = true;
             }
         }
-        let mut run_ctx = SubscriptionRunContext::default();
+        let mut run_ctx = SubscriptionRunContext {
+            history_target: (history && target_caps.is_some_and(|caps| caps.history_target))
+                .then(|| draft.external_id.value.clone()),
+            ..Default::default()
+        };
         if matches!(mode, IncrementalDiscovery::Initial) {
             match target_caps.filter(|caps| !caps.initial_windows.is_empty()) {
                 None => {

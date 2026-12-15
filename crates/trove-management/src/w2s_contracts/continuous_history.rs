@@ -35,7 +35,9 @@ fn history_file() -> Target {
 impl Plugin for HistoryPlugin {
     fn manifest(&self) -> Manifest {
         let mut meta = capable_metadata();
-        meta.subscriptions.as_mut().unwrap().targets[0].continuous_history = true;
+        let target = &mut meta.subscriptions.as_mut().unwrap().targets[0];
+        target.continuous_history = true;
+        target.history_target = true;
         StubPlugin {
             plugin_id: CAPABLE_PROVIDER.into(),
             artifact: "v1".into(),
@@ -227,9 +229,11 @@ async fn automatic_history_publishes_over_uds_and_preserves_the_next_incremental
         assert_eq!(context["filters"]["include_attachments"], true);
         assert_eq!(context["skip_keys"], json!(["skip"]));
         if history {
+            assert_eq!(context["subscription_run"]["history_target"], SOURCE);
             assert!(context.get("retry_keys").is_none());
             assert!(context.get("completed_target_keys").is_none());
         } else {
+            assert!(context["subscription_run"].get("history_target").is_none());
             assert_eq!(context["retry_keys"], json!([FILE]));
         }
         (request.incremental.into_option().unwrap().start, state)

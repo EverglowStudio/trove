@@ -207,6 +207,9 @@ fn format_utc(dt: DateTime<Utc>) -> Result<String, ConnectError> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubscriptionRunContext {
+    /// Original subscription target, only on history jobs for providers that require it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_after: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -219,7 +222,8 @@ pub struct SubscriptionRunContext {
 
 impl SubscriptionRunContext {
     pub fn is_empty(&self) -> bool {
-        self.initial_after.is_none()
+        self.history_target.is_none()
+            && self.initial_after.is_none()
             && !self.head_only
             && self.author_username.is_none()
             && self.previous_filters.is_none()

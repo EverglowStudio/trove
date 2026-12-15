@@ -1356,6 +1356,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                     author_username: true,
                     retry_scan: false,
                     continuous_history: true,
+                    history_target: true,
                 },
                 SubscriptionTargetCapabilities {
                     kind: SubscriptionKind::PublicIdentity,
@@ -1367,6 +1368,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                     author_username: false,
                     retry_scan: false,
                     continuous_history: false,
+                    history_target: false,
                 },
             ],
         }),
@@ -1376,6 +1378,11 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
     let targets = &serialized["subscriptions"]["targets"];
     assert_eq!(targets[0]["continuous_history"], true);
     assert!(targets[1].get("continuous_history").is_none());
+    assert_eq!(targets[0]["history_target"], true);
+    assert!(targets[1].get("history_target").is_none());
+    let mut invalid = serialized.clone();
+    invalid["subscriptions"]["targets"][1]["history_target"] = true.into();
+    assert!(ProviderManifestMetadata::parse(&serde_json::to_vec(&invalid).unwrap()).is_err());
     let meta = ProviderManifestMetadata::parse(&serde_json::to_vec(&serialized).unwrap()).unwrap();
     let general = meta
         .subscription_capabilities(SubscriptionKind::PublicIdentity, "creator/42")
@@ -1437,6 +1444,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                 author_username: false,
                 retry_scan: false,
                 continuous_history: false,
+                history_target: false,
             }],
         }),
     };
@@ -1457,6 +1465,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                     author_username: false,
                     retry_scan: false,
                     continuous_history: false,
+                    history_target: false,
                 },
                 SubscriptionTargetCapabilities {
                     kind: SubscriptionKind::Collection,
@@ -1468,6 +1477,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                     author_username: false,
                     retry_scan: false,
                     continuous_history: false,
+                    history_target: false,
                 },
             ],
         }),

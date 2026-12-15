@@ -228,10 +228,16 @@ pub struct SubscriptionTargetCapabilities {
     /// Can scan older history in bounded batches with a resumable cursor.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub continuous_history: bool,
+    /// Needs the trusted subscription root on every call of an automatic history job.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history_target: bool,
 }
 
 impl SubscriptionTargetCapabilities {
     pub fn validate(&self) -> Result<(), weft_core::ConnectError> {
+        if self.history_target && !self.continuous_history {
+            return Err(plan::invalid("history target requires continuous history"));
+        }
         if let Some(prefix) = &self.target_prefix
             && (prefix.is_empty()
                 || prefix.len() > 128
