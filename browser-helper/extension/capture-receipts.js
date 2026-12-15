@@ -316,6 +316,17 @@ export function relayView(ref, receipt) {
   };
 }
 
+// An extension reload can discard session references. A scoped list may
+// supply a read-only card on this article, never a new session import.
+export function articlePublication(node, provider, request, receipt) {
+  if (!request.origin_provider || !request.origin_source_target || !request.selected_key
+      || request.selected_key !== receipt?.target || !UUID.test(receipt.operation_id)) return null;
+  const ref = relayReference({ target_node_id: node, provider, operation_id: receipt.operation_id, clicked_at_ms: 0 });
+  const view = ref && relayView(ref, receipt);
+  if (!view || !(view.job_command_id || (view.published && UUID.test(receipt.published_file_id)))) return null;
+  return { ...ref, receipt: view };
+}
+
 // Only references survive a worker restart. A task read can never resume an
 // operation, supply a confirmation or authorize another publication.
 export class RelayReceipts {

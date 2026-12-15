@@ -1,4 +1,4 @@
-import { captureBatch } from "./capture-receipts.js";
+import { articlePublication, captureBatch } from "./capture-receipts.js";
 import { createImportTasks } from "./popup-tasks.js";
 import { uuidv7 } from "./uuidv7.js";
 import { canRetryPublication, hasPaidPreview, relayPublicationName } from "./relay-import.js";
@@ -1553,9 +1553,11 @@ export function initUnifiedUi({
           hydrated.phase = "unconfirmed";
           hydrated.errorMessage = "上次变更操作结果未确认 (unconfirmed)，请先核对状态。";
         }
+        if (relay.import_on_click) hydrated.articleTask = articlePublication(reqNode, relay.provider, req, latest);
         relayRequestStates.set(req.id, hydrated);
       } catch { /* Best-effort rehydration. */ }
     }
+    renderTasks();
   }
 
   function renderRelayCard() {
@@ -1684,8 +1686,8 @@ export function initUnifiedUi({
             else if (st.quote.size_bytes != null) qParts.push(`大小: ${formatBytes(st.quote.size_bytes)}`);
             if (st.quote.cost) qParts.push(`消耗: ${st.quote.cost}${st.quote.unit ? ` ${st.quote.unit}` : ""}`);
             if (st.quote.rate) qParts.push(`倍率: ${st.quote.rate}`);
-            if (st.quote.expires_at_ms) qParts.push(`有效期: ${formatExpiry(st.quote.expires_at_ms)}`);
-            if (Array.isArray(st.quote.fields)) {
+            if (!st.publishedFileId && st.quote.expires_at_ms) qParts.push(`有效期: ${formatExpiry(st.quote.expires_at_ms)}`);
+            if (!st.publishedFileId && Array.isArray(st.quote.fields)) {
               for (const field of st.quote.fields) {
                 if (field?.label === "additional_confirmation" && field.value === "true") {
                   qParts.unshift(oneClick ? "上游已要求重新报价" : "上游要求追加确认，请重新核对费用");
@@ -1718,13 +1720,13 @@ export function initUnifiedUi({
             box.append(err);
           }
 
-          if (st.jobCommandId && !st.publishedFileId) {
+          if (!oneClick && st.jobCommandId && !st.publishedFileId) {
             const jobNote = doc.createElement("p");
             jobNote.className = "detail";
             jobNote.textContent = `入库任务 ID: ${st.jobCommandId}`;
             box.append(jobNote);
           }
-          if (st.publishedFileId) {
+          if (!oneClick && st.publishedFileId) {
             const pubNote = doc.createElement("p");
             pubNote.className = "detail";
             pubNote.textContent = `已发布文件 Item ID: ${st.publishedFileId}`;
@@ -2540,7 +2542,13 @@ export function initUnifiedUi({
   }
 
   function renderTasks() {
-    importTasks.update({ connected: bridgeConnected, state: bridgeState, captures: captureBatches, relays: relayImports });
+    const relays = [...relayImports];
+    for (const { articleTask: task } of relayRequestStates.values()) {
+      if (!task || task.target_node_id !== effectiveCaptureNodeId()) continue;
+      if (!relays.some((r) => r.target_node_id === task.target_node_id && r.provider === task.provider
+          && r.operation_id === task.operation_id)) relays.push(task);
+    }
+    importTasks.update({ connected: bridgeConnected, state: bridgeState, captures: captureBatches, relays });
   }
 
   function applyBridgePush(connected, nextState, nextUnconfirmed) {

@@ -1,7 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { captureBatch, CaptureReceipts, RelayReceipts } from "../capture-receipts.js";
+import { articlePublication, captureBatch, CaptureReceipts, RelayReceipts } from "../capture-receipts.js";
 import { uuidv7 } from "../uuidv7.js";
+
+test("a scoped list can only project a matching publication, never unrelated or merely quoted operations", () => {
+  const request = { origin_provider: "article", origin_source_target: "private-post", selected_key: "private-file" };
+  const receipt = { target_node_id: "node", provider: "relay", operation_id: uuidv7(), revision: 7,
+    target: request.selected_key, state: "accepted", quote: { display_name: "Clip.mp4", quote_digest: "private-quote" } };
+  const card = (extra, req = request) => articlePublication("node", "relay", req, { ...receipt, ...extra });
+  assert.equal(card({}), null);
+  const published = { published_file_id: uuidv7() };
+  assert.equal(card(published).receipt.published, true);
+  assert.doesNotMatch(JSON.stringify(card(published)), /private-/);
+  assert.equal(card({ job_command_id: uuidv7(), error_message: "publication_failed" }).receipt.error, "publication_failed");
+  for (const mismatch of [{ target_node_id: "elsewhere" }, { provider: "other" }, { target: "other" },
+    { operation_id: "broken" }, { revision: 0 }, { published_file_id: "broken" }]) {
+    assert.equal(card({ ...published, ...mismatch }), null);
+  }
+  assert.equal(card(published, { ...request, origin_source_target: "" }), null);
+});
 
 test("scoped relay adoption follows only the matched receipt and projects no selection or raw diagnostics", async () => {
   const { storage } = fixture();

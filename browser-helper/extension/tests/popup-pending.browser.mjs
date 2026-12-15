@@ -639,6 +639,24 @@ test("popup relay import follows the same native operation across a closed popup
     await list.getByText("已入库", { exact: true }).waitFor();
     assert.deepEqual(operations.map((op) => op.op), ["list", "list", "inspect", "publish", "get", "get"]);
     assert.ok(operations.slice(2).every((op) => op.operation_id === operation_id));
+    // An extension update clears storage.session. The origin-scoped article
+    // still has a Rust publication receipt and must not open an empty tab.
+    await reopened.close();
+    delete sessionStorage.troveRelayImports;
+    worker = await boot();
+    const restored = await openDocument(true);
+    await restored.getByRole("button", { name: "查看任务" }).click();
+    const restoredList = restored.locator("#tasks-list");
+    await restoredList.getByText("已入库", { exact: true }).waitFor();
+    assert.equal(await restoredList.locator(".task-card").count(), 1);
+    assert.match(await restoredList.innerText(), /Sample\.zip/);
+    assert.doesNotMatch(await restoredList.innerText(), /Subscription|private-|digest|[\da-f]{8}-[\da-f]{4}-/);
+    assert.deepEqual(operations.slice(6).map((op) => op.op), ["list"]);
+    assert.equal(sessionStorage.troveRelayImports, undefined);
+    await restored.close();
+    const other = await openDocument();
+    await other.locator("#tab-btn-tasks").click();
+    assert.equal(await other.locator("#tasks-list .task-card").count(), 0);
     assert.deepEqual(errors, []);
   } finally {
     release.resolve();
