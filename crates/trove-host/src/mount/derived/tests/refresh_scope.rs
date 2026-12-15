@@ -999,6 +999,58 @@ async fn source_tree_local_insert_narrows_and_creator_relation_forces_full_refre
     host.close().await.unwrap();
 }
 
+pub(super) async fn imported_file_plan(lib: &Library) -> ViewPlan {
+    // Build exact production `imported-file` (`Operation::LocationTree`) plan.
+    let query = QueryRef {
+        id: "trove:imported_file:works".into(),
+        version: 1,
+    };
+    let registry = QueryRegistry::new(vec![QuerySpec {
+        identity: query.clone(),
+        scope: ItemQueryScope::All,
+        predicate: ItemPredicate::from(ItemFilter {
+            types: vec![WORK_TYPE.into()],
+            properties: Vec::new(),
+        })
+        .into(),
+        result_unit: ResultUnit::Work,
+    }])
+    .unwrap();
+    let def = ViewDefinition {
+        identity: ViewRef {
+            id: "trove:imported_file".into(),
+            version: 1,
+        },
+        query,
+        unit: DateUnitSelector::Identity,
+        dates: DatePolicy {
+            fields: vec![presets::field(
+                trove_core::library::catalog::facts::TimeField::Published,
+                DateSourceSelector::Unit,
+            )],
+            reduce: DateSourceReduce::Earliest,
+            group_tz: DateTimeZone::Named { name: "UTC".into() },
+        },
+        minimum_date: None,
+        order: vec![ItemQueryOrder::Title {
+            direction: ItemSortDirection::Asc,
+        }],
+        providers: Vec::new(),
+        tree: Node {
+            id: "imported-file:locations".into(),
+            operation: Operation::LocationTree {
+                tree: presets::location_tree_spec(),
+                name: name(NameToken::OriginalName),
+            },
+        },
+    };
+    Views::new(lib, registry, vec![def.clone()])
+        .unwrap()
+        .open(&def.identity)
+        .await
+        .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn imported_file_location_tree_skips_non_local_batches_including_multi_commit_bursts_and_recompiles_local_changes()
  {
@@ -1082,56 +1134,8 @@ async fn imported_file_location_tree_skips_non_local_batches_including_multi_com
     )
     .await;
 
-    // Build exact production `imported-file` (`Operation::LocationTree`) plan.
-    let query = QueryRef {
-        id: "trove:imported_file:works".into(),
-        version: 1,
-    };
-    let registry = QueryRegistry::new(vec![QuerySpec {
-        identity: query.clone(),
-        scope: ItemQueryScope::All,
-        predicate: ItemPredicate::from(ItemFilter {
-            types: vec![WORK_TYPE.into()],
-            properties: Vec::new(),
-        })
-        .into(),
-        result_unit: ResultUnit::Work,
-    }])
-    .unwrap();
-    let def = ViewDefinition {
-        identity: ViewRef {
-            id: "trove:imported_file".into(),
-            version: 1,
-        },
-        query,
-        unit: DateUnitSelector::Identity,
-        dates: DatePolicy {
-            fields: vec![presets::field(
-                trove_core::library::catalog::facts::TimeField::Published,
-                DateSourceSelector::Unit,
-            )],
-            reduce: DateSourceReduce::Earliest,
-            group_tz: DateTimeZone::Named { name: "UTC".into() },
-        },
-        minimum_date: None,
-        order: vec![ItemQueryOrder::Title {
-            direction: ItemSortDirection::Asc,
-        }],
-        providers: Vec::new(),
-        tree: Node {
-            id: "imported-file:locations".into(),
-            operation: Operation::LocationTree {
-                tree: presets::location_tree_spec(),
-                name: name(NameToken::OriginalName),
-            },
-        },
-    };
     let ns = Namespace::new(owner.clone());
-    let plan = Views::new(&lib, registry, vec![def.clone()])
-        .unwrap()
-        .open(&def.identity)
-        .await
-        .unwrap();
+    let plan = imported_file_plan(&lib).await;
     let initial_input = input(&lib).await;
     let prepared = ns
         .prepare(&saved_plan(&plan, &plan.root).unwrap(), &initial_input)

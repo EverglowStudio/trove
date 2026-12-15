@@ -680,11 +680,12 @@ async fn location_tree_page_unchanged(
     footprint: &ViewFootprint,
 ) -> ItemResult<Option<ItemReadVersion>> {
     let Some(page) = store
-        .item_change_summary_page_through(
+        .item_change_summary_page_through_filtered(
             &target.space,
             from,
             &target.version,
             target.version.change_head,
+            |commit| footprint.matches_change_summary(commit),
         )
         .await?
     else {
@@ -924,14 +925,28 @@ async fn partitioned_page(
     plan: &ViewPlan,
     root: &DirectoryKey,
     footprint: &ViewFootprint,
-    previous: Option<&DerivedBinding>,
+    previous_native: Option<&DerivedBinding>,
 ) -> ItemResult<Option<(ItemReadVersion, Scope)>> {
     let mut end = target.version.change_head;
     loop {
-        let Some(page) = store
-            .item_change_summary_page_through(&target.space, from, &target.version, end)
-            .await?
-        else {
+        // Only native receives a previous binding. Keep unrelated property
+        // owners out of its ownership probes before coalescing the page.
+        let page = if previous_native.is_some() {
+            store
+                .item_change_summary_page_through_filtered(
+                    &target.space,
+                    from,
+                    &target.version,
+                    end,
+                    |commit| footprint.matches_change_summary(commit),
+                )
+                .await?
+        } else {
+            store
+                .item_change_summary_page_through(&target.space, from, &target.version, end)
+                .await?
+        };
+        let Some(page) = page else {
             return Ok(None);
         };
         if page.through == *from {
@@ -940,7 +955,7 @@ async fn partitioned_page(
         let scope = scope(
             store,
             target,
-            previous,
+            previous_native,
             plan,
             root,
             footprint,

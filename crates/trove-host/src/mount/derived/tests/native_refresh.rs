@@ -214,7 +214,7 @@ async fn publish_local_location_work(
     filename: &str,
     bytes: &[u8],
     timestamp_ms: i64,
-) -> String {
+) -> (String, String) {
     let (file_id, _file) = import_file_item(
         library,
         owner,
@@ -309,7 +309,7 @@ async fn publish_local_location_work(
                 ItemMutation::Link {
                     temp_id: "af".into(),
                     parent: ItemRef::Temp("artifact".into()),
-                    child: ItemRef::Id(file_id),
+                    child: ItemRef::Id(file_id.clone()),
                     relation: ARTIFACT_FILE_RELATION.into(),
                     types: vec![],
                     name: String::new(),
@@ -330,7 +330,7 @@ async fn publish_local_location_work(
         )
         .await
         .unwrap();
-    applied.created_items["work"].clone()
+    (applied.created_items["work"].clone(), file_id)
 }
 
 async fn current_binding(catalog: &CatalogStore, mount_id: &str) -> DerivedBinding {
@@ -363,6 +363,208 @@ fn decode_dirty_providers(dirty_subtrees: &BTreeSet<Vec<u8>>) -> BTreeSet<String
             }
         })
         .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn online_import_scope_is_independent_of_adjacent_media_analysis() {
+    use trove_core::library::catalog::facts::{MEDIA_ANALYSIS_VERSION, MEDIA_FP_DIGEST};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let host = crate::TroveHost::initialize(mount_tests::library(&tmp.path().join("library")))
+        .await
+        .unwrap();
+    let owner = host.files().owner();
+    let library = Library::local(owner.clone(), "mixed-window");
+    library.catalog().initialize().await.unwrap();
+    let scratch = tmp.path().join("scratch.bin");
+    let (work, local) = Box::pin(publish_local_location_work(
+        &library,
+        &owner,
+        &scratch,
+        "Local",
+        "archive/notes",
+        "local.bin",
+        b"local",
+        JULY_01,
+    ))
+    .await;
+    let ns = Namespace::new(owner.clone());
+    let imported = super::refresh_scope::imported_file_plan(&library).await;
+    let def = presets::native_with_providers(&native_providers());
+    let native = Views::new(&library, presets::registry().unwrap(), vec![def.clone()])
+        .unwrap()
+        .open(&def.identity)
+        .await
+        .unwrap();
+    let input = async || DerivedInputVersion {
+        space: library.space(),
+        version: (&library.state().await.unwrap()).into(),
+    };
+    let bindings = |input: DerivedInputVersion| {
+        [&imported, &native].map(|plan| {
+            let bound = plan
+                .with_input_version(&input.space, &input.version)
+                .unwrap();
+            DerivedBinding {
+                generation_id: id(),
+                plan: saved_plan(&bound, &bound.root).unwrap(),
+                input: input.clone(),
+            }
+        })
+    };
+    let analyze = async |version: i32| {
+        library
+            .apply(
+                id(),
+                None,
+                vec![
+                    ItemMutation::SetProperty {
+                        item: ItemRef::Id(local.clone()),
+                        key: MEDIA_ANALYSIS_VERSION.into(),
+                        value: Some(version.into()),
+                    },
+                    ItemMutation::SetProperty {
+                        item: ItemRef::Id(local.clone()),
+                        key: MEDIA_FP_DIGEST.into(),
+                        value: Some(format!("digest-{version}").into()),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+    };
+    let scope = async |start: &[DerivedBinding; 2]| {
+        let target = input().await;
+        let location = ns.plan_refresh(&start[0], &target).await.unwrap();
+        let DerivedRefresh::Partial {
+            dirty_directories,
+            dirty_subtrees,
+            root_append,
+            ..
+        } = ns.plan_refresh(&start[1], &target).await.unwrap()
+        else {
+            panic!("expected partial native refresh");
+        };
+        (
+            matches!(location, DerivedRefresh::Unchanged(_)),
+            dirty_directories,
+            dirty_subtrees,
+            root_append,
+        )
+    };
+
+    // Compare overlapping windows of the same history, with no intermediate publication.
+    let before_analysis = bindings(input().await);
+    analyze(1).await;
+    let before_import = bindings(input().await);
+    Box::pin(publish_work_media(
+        &library,
+        &owner,
+        &scratch,
+        "alpha",
+        "author",
+        "Author",
+        "work",
+        "Work",
+        "media",
+        "online.mp4",
+        "video",
+        b"online",
+        JULY_02,
+    ))
+    .await;
+    let import_only = scope(&before_import).await;
+    assert!(import_only.0);
+    assert_eq!(
+        decode_dirty_providers(&import_only.2),
+        BTreeSet::from(["alpha".into()])
+    );
+    let analysis_first = scope(&before_analysis).await;
+    analyze(2).await;
+    let import_first = scope(&before_import).await;
+    for window in [analysis_first, import_first] {
+        assert_eq!(
+            (window.0, decode_dirty_providers(&window.2)),
+            (true, BTreeSet::from(["alpha".into()])),
+        );
+        assert_eq!(window, import_only);
+    }
+
+    // A second commit on the same File can still change a display-only
+    // hydration property. It must reach both views.
+    let start = bindings(input().await);
+    analyze(3).await;
+    library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::SetProperty {
+                item: ItemRef::Id(local.clone()),
+                key: trove_core::library::catalog::facts::MEDIA_MIME.into(),
+                value: Some("application/octet-stream".into()),
+            }],
+        )
+        .await
+        .unwrap();
+    let change = scope(&start).await;
+    assert!(!change.0);
+    assert_eq!(
+        decode_dirty_providers(&change.2),
+        BTreeSet::from(["local".into()])
+    );
+
+    // The same media key can be a saved view's actual selection predicate.
+    let state = library.state().await.unwrap();
+    let start = [imported.definition.clone(), native.definition.clone()].map(|def| {
+        let registry = QueryRegistry::new(vec![QuerySpec {
+            identity: def.query.clone(),
+            scope: ItemQueryScope::All,
+            predicate: ItemPredicate::And {
+                predicates: vec![
+                    trove_core::library::ItemFilter {
+                        types: vec![WORK_TYPE.into()],
+                        properties: vec![],
+                    }
+                    .into(),
+                    ItemPredicate::PropertyState {
+                        property: MEDIA_FP_DIGEST.into(),
+                        state: trove_core::library::ItemPropertyState::Present,
+                    },
+                ],
+            }
+            .into(),
+            result_unit: ResultUnit::Work,
+        }])
+        .unwrap();
+        let plan = ViewPlan::new(def, &registry, &state).unwrap();
+        DerivedBinding {
+            generation_id: id(),
+            plan: saved_plan(&plan, &plan.root).unwrap(),
+            input: DerivedInputVersion {
+                space: library.space(),
+                version: (&state).into(),
+            },
+        }
+    });
+    library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::SetProperty {
+                item: ItemRef::Id(work),
+                key: MEDIA_FP_DIGEST.into(),
+                value: Some("selected".into()),
+            }],
+        )
+        .await
+        .unwrap();
+    let change = scope(&start).await;
+    assert!(!change.0);
+    assert_eq!(
+        decode_dirty_providers(&change.2),
+        BTreeSet::from(["local".into()])
+    );
+    host.close().await.unwrap();
 }
 
 async fn complete_partial_native(
