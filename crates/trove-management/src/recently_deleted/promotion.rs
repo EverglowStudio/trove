@@ -1577,10 +1577,9 @@ impl ManagementStore {
                 match Box::pin(self.unhide_retained_work_for_promotion(
                     platform,
                     &library,
-                    &prepared_row,
-                    &intent,
+                    (&prepared_row, &intent),
                     retained_work,
-                    &frozen_work_ext,
+                    frozen_work_ext,
                     &expected_version,
                 ))
                 .await
@@ -1738,20 +1737,14 @@ impl ManagementStore {
         &self,
         platform: &weft_storage::Store,
         library: &Library,
-        prepared_row: &promotion_receipt::Model,
-        intent: &FrozenPromotionIntent,
+        (prepared_row, intent): (&promotion_receipt::Model, &FrozenPromotionIntent),
         retained_work: &Item,
-        frozen_work_ext: &trove_core::library::catalog::ExternalId,
+        frozen_work_ext: trove_core::library::catalog::ExternalId,
         expected_version: &weft_core::items::ItemVersion,
     ) -> Result<Option<(weft_core::items::ItemVersion, FrozenPromotionIntent)>> {
         let catalog = library.catalog();
         let live_works = catalog
-            .lookup(
-                Some(WORK_TYPE.into()),
-                frozen_work_ext.clone(),
-                String::new(),
-                2,
-            )
+            .lookup(Some(WORK_TYPE.into()), frozen_work_ext, String::new(), 2)
             .await
             .map_err(catalog_error)?;
         if !live_works.entries.is_empty() {
