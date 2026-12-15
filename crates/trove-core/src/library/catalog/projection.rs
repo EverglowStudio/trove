@@ -2394,7 +2394,11 @@ impl Catalog<'_> {
             &mut plan,
         )
         .await?;
-
+        plan.snapshots.insert(file.summary.id, file.properties);
+        if retained_work.is_none() {
+            plan.snapshot_member_edits(self, provider, &effective_scope, metadata)
+                .await?;
+        }
         Ok(plan)
     }
 
@@ -2481,6 +2485,8 @@ impl Catalog<'_> {
                             .and_then(Value::as_str)
                             != Some(format)
                         {
+                            plan.snapshots
+                                .insert(body.summary.id.clone(), body.properties);
                             plan.mutations.push(ItemMutation::SetProperty {
                                 item: ItemRef::Id(body.summary.id),
                                 key: facts::BODY_FORMAT_PROPERTY.into(),
@@ -2519,7 +2525,11 @@ impl Catalog<'_> {
             });
         }
 
-        let mut author_refs: BTreeMap<String, ItemRef> = BTreeMap::new();
+        // Both the account namespace and the view's default role are known only here.
+        let mut author_refs: BTreeMap<String, (ItemRef, BTreeSet<&str>)> = BTreeMap::new();
+        let default_role = view
+            .map(ProviderViewSpec::effective_creator_role)
+            .unwrap_or("author");
         for (idx, author) in public.authors.iter().enumerate() {
             let start = plan.mutations.len();
             let scoped_author_ext = identity::scoped_author_external_id(
@@ -2527,55 +2537,52 @@ impl Catalog<'_> {
                 effective_scope,
                 &author.external_id,
             )?;
-            let ext_key = scoped_author_ext.key()?;
-            let author_ref = if let Some(existing) = author_refs.get(&ext_key) {
-                existing.clone()
-            } else {
-                let mut author_props =
-                    ItemProperties::from([(facts::SOURCE_PROVIDER.into(), source_provider.into())]);
-                if record_pub_provider {
-                    author_props.insert(PUBLICATION_PROVIDER.into(), provider.into());
+            let entry = author_refs.entry(scoped_author_ext.key()?);
+            let (author_ref, roles) = match entry {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let mut author_props = ItemProperties::from([(
+                        facts::SOURCE_PROVIDER.into(),
+                        source_provider.into(),
+                    )]);
+                    if record_pub_provider {
+                        author_props.insert(PUBLICATION_PROVIDER.into(), provider.into());
+                    }
+                    if !author.aliases.is_empty() {
+                        author_props.insert(
+                            facts::ALIASES_PROPERTY.into(),
+                            serde_json::json!(author.aliases),
+                        );
+                    }
+                    if let Some(url) = &author.source_url {
+                        author_props.insert(facts::SOURCE_URL.into(), url.clone().into());
+                    }
+                    if let Some(ext) = &author.ext
+                        && !ext.is_empty()
+                    {
+                        author_props.insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
+                    }
+                    let item_ref = self
+                        .publication_record(
+                            format!("author-{idx}"),
+                            PUBLIC_IDENTITY_TYPE,
+                            &scoped_author_ext,
+                            author.title.as_deref(),
+                            author_props,
+                            plan,
+                        )
+                        .await?;
+                    entry.insert((item_ref, BTreeSet::new()))
                 }
-                if !author.aliases.is_empty() {
-                    author_props.insert(
-                        facts::ALIASES_PROPERTY.into(),
-                        serde_json::json!(author.aliases),
-                    );
-                }
-                if let Some(url) = &author.source_url {
-                    author_props.insert(facts::SOURCE_URL.into(), url.clone().into());
-                }
-                if let Some(ext) = &author.ext
-                    && !ext.is_empty()
-                {
-                    author_props.insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
-                }
-                let item_ref = self
-                    .publication_record(
-                        format!("author-{idx}"),
-                        PUBLIC_IDENTITY_TYPE,
-                        &scoped_author_ext,
-                        author.title.as_deref(),
-                        author_props,
-                        plan,
-                    )
-                    .await?;
-                author_refs.insert(ext_key, item_ref.clone());
-                item_ref
             };
-            let role = author
-                .role
-                .as_deref()
-                .or_else(|| view.map(ProviderViewSpec::effective_creator_role))
-                .unwrap_or("author")
-                .to_owned();
-            if !authors_locked {
+            let role = author.role.as_deref().unwrap_or(default_role);
+            if !authors_locked && roles.insert(role) {
                 self.publication_edge(
                     AUTHORED_RELATION,
-                    &author_ref,
+                    author_ref,
                     &work,
                     provider,
-                    EdgePresentation::CreatorRole(&role),
+                    EdgePresentation::CreatorRole(role),
                     &mut plan.mutations,
                 )
                 .await?;
