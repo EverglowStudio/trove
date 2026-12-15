@@ -60,7 +60,7 @@ impl ManagementStore {
                 .map(str::to_owned);
             let trash_id = uuid::Uuid::now_v7().to_string();
             let (mut mutations, has_live_sibling_binding) =
-                graph.hide_member(&member, &trash_id).await?;
+                graph.hide_empty_parents(&member).await?;
             let source_variant_key = if has_live_sibling_binding {
                 deleted_variant_key.clone()
             } else {
@@ -79,6 +79,9 @@ impl ManagementStore {
                         .await?,
                 );
             }
+            // The mount follows the final command. Keep the visible binding in
+            // that batch even if every source alias is already hidden.
+            mutations.push(hide_edge(&member.binding_id, &trash_id, true));
             let change_head = graph
                 .apply(platform, &trash_id, "delete", mutations)
                 .await?;
@@ -288,12 +291,8 @@ impl<'a> Graph<'a> {
         Ok((artifact, binding))
     }
 
-    async fn hide_member(
-        &self,
-        member: &TrashMember,
-        trash_id: &str,
-    ) -> Result<(Vec<ItemMutation>, bool)> {
-        let mut mutations = vec![hide_edge(&member.binding_id, trash_id, true)];
+    async fn hide_empty_parents(&self, member: &TrashMember) -> Result<(Vec<ItemMutation>, bool)> {
+        let mut mutations = Vec::new();
         let mut siblings = Siblings::default();
         for edge in self.edges(&member.work_id, WORK_ARTIFACT_RELATION).await? {
             if !edge.visible {
@@ -446,12 +445,18 @@ impl<'a> Graph<'a> {
         }
         let mut version = self.state.applied_version.clone();
         let mut head = self.state.change_head;
-        for (index, batch) in packer.finish().into_iter().enumerate() {
+        let batches = packer.finish();
+        let count = batches.len();
+        for (index, batch) in batches.into_iter().enumerate() {
+            let mut command = format!("trove:trash:{trash_id}:{action}");
+            if index + 1 < count {
+                command.push_str(&format!(":{index}"));
+            }
             let applied = platform
                 .item_mutate_in_transaction(
                     self.tx,
                     self.space,
-                    &format!("trove:trash:{trash_id}:{action}:{index}"),
+                    &command,
                     Some(&version),
                     &batch.flattened_mutations(),
                 )
@@ -459,12 +464,17 @@ impl<'a> Graph<'a> {
                 .map_err(item_error)?;
             if !applied.receipt.applied
                 || !applied.receipt.durable
-                || applied.state.change_head <= head
+                || applied.state.change_head < head
             {
                 return Err(Error::Schema);
             }
             version = applied.state.applied_version;
             head = applied.state.change_head;
+        }
+        // A sibling binding can keep every alias in a restore batch visible.
+        // The member operation as a whole must still change the graph.
+        if head == self.state.change_head {
+            return Err(Error::Schema);
         }
         Ok(head)
     }
@@ -517,7 +527,7 @@ fn hide_edge(edge_id: &str, tag: &str, hidden: bool) -> ItemMutation {
 #[tokio::test]
 async fn managed_alias_visibility_keeps_one_transaction_and_a_summary_per_batch() {
     use trove_core::library::ItemOrderTarget;
-    use weft_storage::items::ItemReadVersion;
+    use weft_storage::items::{ItemReadVersion, item_applied_command_read_version};
 
     let platform = Store::open("sqlite::memory:").await.unwrap();
     let store = ManagementStore::open(&platform).await.unwrap();
@@ -580,6 +590,18 @@ async fn managed_alias_visibility_keeps_one_transaction_and_a_summary_per_batch(
             );
         }
         tx.commit().await.unwrap();
+        let tx = store.begin().await.unwrap();
+        assert_eq!(
+            item_applied_command_read_version(
+                &tx,
+                &space,
+                &format!("trove:trash:{trash}:{action}")
+            )
+            .await
+            .unwrap(),
+            Some(end.clone())
+        );
+        tx.commit().await.unwrap();
         let mut endpoints = std::collections::BTreeSet::new();
         while from.change_head < end.change_head {
             let next = from.change_head + 1;
@@ -595,4 +617,117 @@ async fn managed_alias_visibility_keeps_one_transaction_and_a_summary_per_batch(
         }
         assert_eq!(endpoints.len(), edges.len() * 2);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn only_the_binding_needs_restoring_when_a_sibling_keeps_aliases_visible() {
+    use trove_core::library::ItemOrderTarget;
+    use weft_storage::items::item_applied_command_read_version;
+
+    let platform = Store::open("sqlite::memory:").await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let scope = TrashScope::library_owner("shared-aliases").unwrap();
+    let space = scope.space();
+    let (request, source_key) = super::tests::seed_page(&platform, &scope).await;
+    let member = request.member.as_option().unwrap().clone();
+    let link = |name: String, parent, relation: &str| ItemMutation::Link {
+        temp_id: name,
+        parent,
+        child: ItemRef::Id(member.file_id.clone()),
+        relation: relation.into(),
+        properties: Default::default(),
+        types: Vec::new(),
+        name: String::new(),
+        order: ItemOrderTarget::End,
+    };
+    let mut aliases = Vec::new();
+    for group in 0..7 {
+        let mut mutations = Vec::new();
+        for n in 0..16 {
+            let parent = format!("folder-{n}");
+            mutations.push(ItemMutation::Create {
+                temp_id: parent.clone(),
+                title: parent.clone(),
+                kind: ItemContentKind::Metadata,
+                types: Vec::new(),
+                properties: Default::default(),
+                file: None,
+            });
+            mutations.push(link(
+                format!("alias-{n}"),
+                ItemRef::Temp(parent),
+                "fixture:alias",
+            ));
+        }
+        let result = platform
+            .item_mutate(&space, &format!("seed-{group}"), None, &mutations)
+            .await
+            .unwrap();
+        aliases.extend(result.created_edges.into_values());
+    }
+    let sibling = link(
+        "sibling".into(),
+        ItemRef::Id(member.artifact_id.clone()),
+        ARTIFACT_FILE_RELATION,
+    );
+    let sibling = platform
+        .item_mutate(&space, "sibling", None, &[sibling])
+        .await
+        .unwrap()
+        .created_edges["sibling"]
+        .clone();
+    let deletion = store
+        .delete_member(&platform, &scope, request, || Ok(1))
+        .await
+        .unwrap();
+    let trash = &deletion.key.as_option().unwrap().trash_id;
+    let tx = store.begin().await.unwrap();
+    assert_eq!(
+        item_applied_command_read_version(&tx, &space, &format!("trove:trash:{trash}:delete"))
+            .await
+            .unwrap()
+            .unwrap()
+            .change_head,
+        deletion.change_head
+    );
+    let graph = Graph::lock(&tx, &space).await.unwrap();
+    let variant = trove_core::library::catalog::facts::DEFAULT_VARIANT_KEY;
+    assert!(
+        graph
+            .other_source_binding(&member, &source_key, Some(variant))
+            .await
+            .unwrap()
+    );
+
+    // Exercise the exact managed visibility mutations without a provider job.
+    let mut restore = graph.show_member(&member, trash).await.unwrap();
+    restore.extend(aliases.iter().map(|id| hide_edge(id, id, false)));
+    let restored = graph
+        .apply(&platform, trash, "restore", restore)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let tx = store.begin().await.unwrap();
+    assert_eq!(restored, deletion.change_head + 1);
+    assert_eq!(
+        publication_state(&tx, &space).await.unwrap().change_head,
+        restored
+    );
+    for id in aliases.iter().chain([&member.binding_id, &sibling]) {
+        assert!(
+            publication_edge(&tx, &space, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .visible
+        );
+    }
+    let graph = Graph::lock(&tx, &space).await.unwrap();
+    let noop = graph.show_member(&member, trash).await.unwrap();
+    assert!(matches!(
+        graph.apply(&platform, "noop", "restore", noop).await,
+        Err(Error::Schema)
+    ));
+    tx.rollback().await.unwrap();
 }

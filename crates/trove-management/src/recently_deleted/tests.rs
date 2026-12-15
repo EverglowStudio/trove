@@ -21,13 +21,10 @@ fn restore_request(receipt: &MemberTrashReceipt) -> RestoreMemberRequest {
     }
 }
 
-#[tokio::test]
-async fn deadline_is_inclusive_and_stale_restore_cannot_reactivate_a_member_after_reopen() {
-    let root = tempfile::tempdir().unwrap();
-    let url = format!("sqlite:{}", root.path().join("trash.db").display());
-    let platform = Store::open(&url).await.unwrap();
-    let store = ManagementStore::open(&platform).await.unwrap();
-    let scope = TrashScope::library_owner("cutoff").unwrap();
+pub(super) async fn seed_page(
+    platform: &Store,
+    scope: &TrashScope,
+) -> (TrashMemberRequest, String) {
     let space = scope.space();
     let content = PublicationFile {
         hash: blake3::hash(b"shared file").to_hex().to_string(),
@@ -42,7 +39,6 @@ async fn deadline_is_inclusive_and_stale_restore_cannot_reactivate_a_member_afte
     )
     .key()
     .unwrap();
-    let source_key = source_key.as_str();
     let created = platform
         .item_mutate(
             &space,
@@ -64,7 +60,7 @@ async fn deadline_is_inclusive_and_stale_restore_cannot_reactivate_a_member_afte
                     title: "Page".into(),
                     properties: [
                         (MEDIA_ROLE.into(), "primary".into()),
-                        (EXTERNAL_ID_PROPERTY.into(), source_key.into()),
+                        (EXTERNAL_ID_PROPERTY.into(), source_key.clone().into()),
                     ]
                     .into(),
                     file: None,
@@ -87,7 +83,7 @@ async fn deadline_is_inclusive_and_stale_restore_cannot_reactivate_a_member_afte
         )
         .await
         .unwrap();
-    let mut delete = TrashMemberRequest {
+    let delete = TrashMemberRequest {
         workspace_id: scope.workspace.clone(),
         command_id: id(),
         member: Some(TrashMember {
@@ -114,6 +110,21 @@ async fn deadline_is_inclusive_and_stale_restore_cannot_reactivate_a_member_afte
         .into(),
         ..Default::default()
     };
+    (delete, source_key)
+}
+
+#[tokio::test]
+async fn deadline_is_inclusive_and_stale_restore_cannot_reactivate_a_member_after_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", root.path().join("trash.db").display());
+    let platform = Store::open(&url).await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let scope = TrashScope::library_owner("cutoff").unwrap();
+    let space = scope.space();
+    let (mut delete, source_key) = seed_page(&platform, &scope).await;
+    let source_key = source_key.as_str();
+    let member = delete.member.as_option().unwrap().clone();
+    let content = member.file.as_option().unwrap();
     let first = store
         .delete_member(&platform, &scope, delete.clone(), || Ok(1))
         .await
@@ -212,7 +223,7 @@ async fn deadline_is_inclusive_and_stale_restore_cannot_reactivate_a_member_afte
             .await,
         Err(Error::TrashExpired)
     ));
-    let edge_id = created.created_edges["binding"].clone();
+    let edge_id = member.binding_id;
     platform
         .item_mutate(
             &space,
@@ -220,10 +231,10 @@ async fn deadline_is_inclusive_and_stale_restore_cannot_reactivate_a_member_afte
             None,
             &[
                 ItemMutation::Restore {
-                    item: ItemRef::Id(created.created_items["work"].clone()),
+                    item: ItemRef::Id(member.work_id),
                 },
                 ItemMutation::Restore {
-                    item: ItemRef::Id(created.created_items["artifact"].clone()),
+                    item: ItemRef::Id(member.artifact_id),
                 },
                 ItemMutation::RestoreEdge {
                     edge_id: edge_id.clone(),
@@ -258,7 +269,7 @@ async fn deadline_is_inclusive_and_stale_restore_cannot_reactivate_a_member_afte
     tx.commit().await.unwrap();
     assert!(
         platform
-            .item_get(&space, &created.created_items["file"])
+            .item_get(&space, &member.file_id)
             .await
             .unwrap()
             .unwrap()

@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
     Item, ItemContentKind, ItemEdge, ItemFile, ItemMutation, ItemRef, Library,
     catalog::{
-        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, EXTERNAL_ID_PROPERTY, LOCATED_AT_RELATION,
-        WORK_ARTIFACT_RELATION, WORK_TYPE, facts, identity,
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, ChangeSummaryBatchPacker, EXTERNAL_ID_PROPERTY,
+        LOCATED_AT_RELATION, PUBLIC_IDENTITY_TYPE, TAG_TYPE, WORK_ARTIFACT_RELATION, WORK_TYPE,
+        facts, identity,
         projection::{
             LocalPromotionSource, PromotionOutcome, PromotionRequest, PromotionSourceClass,
             PromotionSourcePolicy, PublicationMetadata, WorkMetadataPatch,
@@ -22,6 +23,7 @@ use trove_core::library::{
 };
 use weft_storage::items::publication::{
     publication_edge, publication_edges_from, publication_edges_to, publication_item,
+    publication_state,
 };
 
 pub(crate) const STATUS_PREPARED: &str = "prepared";
@@ -186,6 +188,53 @@ impl FrozenPromotionIntent {
 
     fn parse_metadata(&self) -> Result<PublicationMetadata> {
         PublicationMetadata::parse(self.canonical_metadata_json.as_bytes()).map_err(catalog_error)
+    }
+
+    // For a new member, every new author or tag and its assertion must fit
+    // the atomic promotion. Existing assertions can be invisible while the
+    // Work is hidden, so leave those to the full post-unhide plan.
+    async fn preflight_new_work_relations(&self, library: &Library, work: &Item) -> Result<()> {
+        let mut envelope: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&self.canonical_metadata_json).map_err(|_| Error::Schema)?;
+        if !["author", "authors", "tags"]
+            .iter()
+            .any(|key| envelope.contains_key(*key))
+        {
+            return Ok(());
+        }
+        envelope.remove("media");
+        let metadata =
+            PublicationMetadata::parse(&serde_json::to_vec(&envelope).map_err(|_| Error::Schema)?)
+                .map_err(catalog_error)?;
+        let (_, plan) = library
+            .catalog()
+            .plan_work_publication(
+                &self.provider,
+                self.view.as_ref(),
+                self.account_scope.as_deref(),
+                &metadata,
+                Some(work),
+            )
+            .await
+            .map_err(catalog_error)?;
+        let required = plan
+            .into_batches(None)
+            .map_err(catalog_error)?
+            .into_iter()
+            .flat_map(|batch| batch.units)
+            .filter(|(_, unit)| {
+                unit.iter().any(|mutation| match mutation {
+                    ItemMutation::Create { types, .. } => types
+                        .iter()
+                        .any(|ty| ty == TAG_TYPE || ty == PUBLIC_IDENTITY_TYPE),
+                    _ => false,
+                })
+            })
+            .flat_map(|(_, unit)| unit)
+            .collect();
+        ChangeSummaryBatchPacker::with_defaults()
+            .push((), required)
+            .map_err(catalog_error)
     }
 
     fn effective_scope(&self, metadata: &PublicationMetadata) -> Result<identity::AccountScope> {
@@ -1292,15 +1341,9 @@ impl ManagementStore {
                 )
                 .await?;
             if target_deleted {
-                if let Some((prepared_row, intent)) = &existing_prepared {
-                    self.abort_prepared_intent(
-                        platform,
-                        &library,
-                        prepared_row,
-                        intent,
-                        &expected_version,
-                    )
-                    .await;
+                if let Some((prepared_row, _)) = &existing_prepared {
+                    self.abort_prepared_intent(platform, &library, prepared_row, &expected_version)
+                        .await?;
                 }
                 return Box::pin(catalog.promote_member(
                     PromotionRequest {
@@ -1372,30 +1415,28 @@ impl ManagementStore {
                     retained_source_bindings,
                 ),
                 SourceInspection::SuppressedByDeletion => {
-                    if let Some((prepared_row, intent)) = &existing_prepared {
+                    if let Some((prepared_row, _)) = &existing_prepared {
                         self.abort_prepared_intent(
                             platform,
                             &library,
                             prepared_row,
-                            intent,
                             &expected_version,
                         )
-                        .await;
+                        .await?;
                     }
                     return Ok(PromotionOutcome::SuppressedByDeletion {
                         member_external_id: member_ext,
                     });
                 }
                 SourceInspection::Conflict(reason) => {
-                    if let Some((prepared_row, intent)) = &existing_prepared {
+                    if let Some((prepared_row, _)) = &existing_prepared {
                         self.abort_prepared_intent(
                             platform,
                             &library,
                             prepared_row,
-                            intent,
                             &expected_version,
                         )
-                        .await;
+                        .await?;
                     }
                     return Ok(PromotionOutcome::Conflict { reason });
                 }
@@ -1405,15 +1446,9 @@ impl ManagementStore {
             // to `Catalog::promote_local_member` without admitting a promotion intent or
             // unhiding any retained work.
             if !retained_source_bindings.is_empty() {
-                if let Some((prepared_row, intent)) = &existing_prepared {
-                    self.abort_prepared_intent(
-                        platform,
-                        &library,
-                        prepared_row,
-                        intent,
-                        &expected_version,
-                    )
-                    .await;
+                if let Some((prepared_row, _)) = &existing_prepared {
+                    self.abort_prepared_intent(platform, &library, prepared_row, &expected_version)
+                        .await?;
                 }
                 return Box::pin(catalog.promote_member(
                     PromotionRequest {
@@ -1457,14 +1492,8 @@ impl ManagementStore {
                         || intent.old_work_id != old_work_id
                         || intent.block_work_retirement != block_work_retirement
                     {
-                        self.abort_prepared_intent(
-                            platform,
-                            &library,
-                            &row,
-                            &intent,
-                            &expected_version,
-                        )
-                        .await;
+                        self.abort_prepared_intent(platform, &library, &row, &expected_version)
+                            .await?;
                         return Ok(PromotionOutcome::Conflict {
                             reason: "promotion source bindings changed after intent admission"
                                 .into(),
@@ -1548,7 +1577,6 @@ impl ManagementStore {
                 match Box::pin(self.unhide_retained_work_for_promotion(
                     platform,
                     &library,
-                    &request,
                     &prepared_row,
                     &intent,
                     retained_work,
@@ -1570,15 +1598,15 @@ impl ManagementStore {
                         continue;
                     }
                     Err(error) => {
-                        self.abort_prepared_intent(
-                            platform,
-                            &library,
-                            &prepared_row,
-                            &intent,
-                            &expected_version,
-                        )
-                        .await;
-                        return Err(error);
+                        let cleanup = self
+                            .abort_prepared_intent(
+                                platform,
+                                &library,
+                                &prepared_row,
+                                &expected_version,
+                            )
+                            .await;
+                        return Error::combine(Err(error), cleanup);
                     }
                 }
             }
@@ -1627,15 +1655,10 @@ impl ManagementStore {
                     if error.code == weft_core::ErrorCode::Aborted && attempt == 0 {
                         continue;
                     }
-                    self.abort_prepared_intent(
-                        platform,
-                        &library,
-                        &prepared_row,
-                        &intent,
-                        &expected_version,
-                    )
-                    .await;
-                    return Err(catalog_error(error));
+                    let cleanup = self
+                        .abort_prepared_intent(platform, &library, &prepared_row, &expected_version)
+                        .await;
+                    return Error::combine(Err(catalog_error(error)), cleanup);
                 }
             };
 
@@ -1674,10 +1697,9 @@ impl ManagementStore {
                         platform,
                         &library,
                         &prepared_row,
-                        &intent,
                         &expected_version,
                     )
-                    .await;
+                    .await?;
                     return Ok(outcome);
                 }
             };
@@ -1712,12 +1734,10 @@ impl ManagementStore {
         Err(Error::Conflict)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn unhide_retained_work_for_promotion(
         &self,
         platform: &weft_storage::Store,
         library: &Library,
-        request: &LocalPromotion<'_>,
         prepared_row: &promotion_receipt::Model,
         intent: &FrozenPromotionIntent,
         retained_work: &Item,
@@ -1735,16 +1755,19 @@ impl ManagementStore {
             .await
             .map_err(catalog_error)?;
         if !live_works.entries.is_empty() {
-            self.abort_prepared_intent(platform, library, prepared_row, intent, expected_version)
-                .await;
+            self.abort_prepared_intent(platform, library, prepared_row, expected_version)
+                .await?;
             return Ok(None);
         }
-        let unhide_cmd = format!(
-            "trove:catalog:promote-unhide-work:{}:{}:{}",
-            retained_work.summary.id,
-            request.source_artifact_id,
-            &prepared_row.command_digest[..16]
-        );
+        if intent.retained_work_id.as_deref() != Some(retained_work.summary.id.as_str()) {
+            return Err(Error::Conflict);
+        }
+        if intent.prior_target_artifact_id.is_none() {
+            Box::pin(intent.preflight_new_work_relations(library, retained_work)).await?;
+        }
+        // The intent and its visibility change commit together. A fresh admission
+        // after compensation needs a new command even for the same payload.
+        let unhide_cmd = format!("trove:catalog:promote-unhide-work:{}", uuid::Uuid::now_v7());
         let space = library.space();
         let changes = vec![ItemMutation::SetManagedItemHidden {
             item: ItemRef::Id(retained_work.summary.id.clone()),
@@ -1754,14 +1777,15 @@ impl ManagementStore {
         let tx = self.begin().await?;
         let unhide_result = async {
             let current_row = promotion_receipt::Entity::find_by_id((
-                request.workspace_id.to_owned(),
-                request.source_artifact_id.to_owned(),
+                prepared_row.workspace.clone(),
+                prepared_row.source_artifact_id.clone(),
             ))
             .one(&tx)
             .await?
             .ok_or(Error::Conflict)?;
             if current_row.status != STATUS_PREPARED
                 || current_row.command_digest != prepared_row.command_digest
+                || current_row.intent_json != prepared_row.intent_json
             {
                 return Err(Error::Conflict);
             }
@@ -1948,8 +1972,8 @@ impl ManagementStore {
                     .await
                     .map_err(catalog_error)?
                     .applied_version;
-                self.abort_prepared_intent(platform, library, prepared_row, intent, &version)
-                    .await;
+                self.abort_prepared_intent(platform, library, prepared_row, &version)
+                    .await?;
                 return Err(Error::Conflict);
             }
         }
@@ -1977,8 +2001,8 @@ impl ManagementStore {
                 .await
                 .map_err(catalog_error)?
                 .applied_version;
-            self.abort_prepared_intent(platform, library, prepared_row, intent, &version)
-                .await;
+            self.abort_prepared_intent(platform, library, prepared_row, &version)
+                .await?;
             return Err(Error::Conflict);
         }
         let live_artifact_id = live_artifacts.entries.first().map(|e| e.item.id.clone());
@@ -2297,8 +2321,8 @@ impl ManagementStore {
                 .await
                 .map_err(catalog_error)?
                 .applied_version;
-            self.abort_prepared_intent(platform, library, prepared_row, intent, &version)
-                .await;
+            self.abort_prepared_intent(platform, library, prepared_row, &version)
+                .await?;
             return Err(Error::Conflict);
         };
 
@@ -2366,73 +2390,68 @@ impl ManagementStore {
         platform: &weft_storage::Store,
         library: &Library,
         prepared_row: &promotion_receipt::Model,
-        intent: &FrozenPromotionIntent,
         expected_version: &weft_core::items::ItemVersion,
-    ) {
-        Box::pin(self.abort_prepared_intent_inner(
-            platform,
-            library,
-            prepared_row,
-            intent,
-            expected_version,
-        ))
-        .await
-    }
-
-    async fn abort_prepared_intent_inner(
-        &self,
-        platform: &weft_storage::Store,
-        library: &Library,
-        prepared_row: &promotion_receipt::Model,
-        intent: &FrozenPromotionIntent,
-        expected_version: &weft_core::items::ItemVersion,
-    ) {
-        if intent.unhid_retained_work
-            && let Some(work_id) = intent.retained_work_id.as_deref()
-        {
-            // Only re-hide the retained work if no live artifact became attached to it.
-            let has_live_artifact = library
-                .query(
-                    trove_core::library::ItemQuery {
-                        scope: trove_core::library::ItemQueryScope::Children {
-                            parent: work_id.to_owned(),
-                            relation: WORK_ARTIFACT_RELATION.into(),
-                        },
-                        predicate: Default::default(),
-                        order: Vec::new(),
-                    },
-                    String::new(),
-                    1,
-                )
-                .await
-                .map(|page| !page.entries.is_empty())
-                .unwrap_or(true);
-            if !has_live_artifact {
-                self.rehide_retained_work_best_effort(
-                    platform,
-                    &library.space(),
-                    work_id,
-                    &prepared_row.source_artifact_id,
-                    expected_version,
-                )
-                .await;
+    ) -> Result<()> {
+        let space = library.space();
+        let tx = self.begin().await?;
+        let result = Box::pin(async {
+            // Read the durable unhide flag under the same fence as compensation.
+            // An error must leave the prepared intent available for recovery.
+            let current = promotion_receipt::Entity::find_by_id((
+                prepared_row.workspace.clone(),
+                prepared_row.source_artifact_id.clone(),
+            ))
+            .one(&tx)
+            .await?
+            .ok_or(Error::Conflict)?;
+            if current.status != STATUS_PREPARED
+                || current.command_digest != prepared_row.command_digest
+            {
+                return Err(Error::Conflict);
             }
-        }
-        let Ok(tx) = self.begin().await else {
-            return;
-        };
-        let delete_res = promotion_receipt::Entity::delete_many()
-            .filter(promotion_receipt::Column::Workspace.eq(&prepared_row.workspace))
-            .filter(
-                promotion_receipt::Column::SourceArtifactId.eq(&prepared_row.source_artifact_id),
-            )
+            let intent = decode_frozen_intent(&current)?;
+            let mut committed = None;
+            if intent.unhid_retained_work {
+                let work_id = intent.retained_work_id.ok_or(Error::Schema)?;
+                publication_state(&tx, &space).await.map_err(item_error)?;
+                let artifacts =
+                    all_edges_from(&tx, &space, &work_id, WORK_ARTIFACT_RELATION).await?;
+                if !artifacts.iter().any(|edge| edge.visible) {
+                    let command =
+                        format!("trove:catalog:promote-rehide-work:{}", uuid::Uuid::now_v7());
+                    let changes = [ItemMutation::SetManagedItemHidden {
+                        item: ItemRef::Id(work_id.clone()),
+                        tag: work_id,
+                        hidden: true,
+                    }];
+                    let (applied, updates) = platform
+                        .item_mutate_for_publish(&tx, &space, &command, expected_version, &changes)
+                        .await
+                        .map_err(item_error)?;
+                    if !applied.receipt.applied || !applied.receipt.durable {
+                        return Err(Error::Schema);
+                    }
+                    committed = Some(updates);
+                }
+            }
+            let deleted = promotion_receipt::Entity::delete_by_id((
+                current.workspace,
+                current.source_artifact_id,
+            ))
             .filter(promotion_receipt::Column::Status.eq(STATUS_PREPARED))
-            .filter(promotion_receipt::Column::CommandDigest.eq(&prepared_row.command_digest))
+            .filter(promotion_receipt::Column::CommandDigest.eq(current.command_digest))
             .exec(&tx)
-            .await
-            .map(|_| ())
-            .map_err(Error::from);
-        let _ = store::finish(tx, delete_res).await;
+            .await?;
+            if deleted.rows_affected != 1 {
+                return Err(Error::Conflict);
+            }
+            Ok(committed)
+        })
+        .await;
+        if let Some(committed) = store::finish(tx, result).await? {
+            platform.publish_committed_items(&space, committed);
+        }
+        Ok(())
     }
 
     async fn inspect_source_for_promotion(
@@ -2687,41 +2706,6 @@ impl ManagementStore {
             .work_id;
         let work = library.get(work_id).await.map_err(catalog_error)?;
         Ok(Some(work))
-    }
-
-    async fn rehide_retained_work_best_effort(
-        &self,
-        platform: &weft_storage::Store,
-        space: &ItemSpaceKey,
-        work_id: &str,
-        source_artifact_id: &str,
-        expected_version: &weft_core::items::ItemVersion,
-    ) {
-        let Ok(tx) = self.begin().await else {
-            return;
-        };
-        let rehide_cmd = format!(
-            "trove:catalog:promote-rehide-work:{work_id}:{source_artifact_id}:{}",
-            uuid::Uuid::now_v7()
-        );
-        let changes = vec![ItemMutation::SetManagedItemHidden {
-            item: ItemRef::Id(work_id.to_owned()),
-            tag: work_id.to_owned(),
-            hidden: true,
-        }];
-        match platform
-            .item_mutate_for_publish(&tx, space, &rehide_cmd, expected_version, &changes)
-            .await
-        {
-            Ok((applied, committed)) if applied.receipt.applied && applied.receipt.durable => {
-                if store::finish(tx, Ok(())).await.is_ok() {
-                    platform.publish_committed_items(space, committed);
-                }
-            }
-            _ => {
-                let _ = store::finish::<()>(tx, Err(Error::Conflict)).await;
-            }
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3507,6 +3491,110 @@ mod tests {
             .unwrap();
     }
 
+    async fn verify_retained_promotion_budget(
+        store: &ManagementStore,
+        platform: &weft_storage::Store,
+        library: &Library,
+        work_id: &str,
+        page: LocalPromotion<'_>,
+    ) {
+        let mut envelope: serde_json::Value = serde_json::from_slice(page.metadata_json).unwrap();
+        envelope["tags"] =
+            serde_json::json!((0..90).map(|i| format!("tag-{i}")).collect::<Vec<_>>());
+        let bytes = serde_json::to_vec(&envelope).unwrap();
+        let large = LocalPromotion {
+            metadata_json: &bytes,
+            ..page
+        };
+
+        // New tags alone exceed the atomic budget. Reject before exposing the Work.
+        let before = library.state().await.unwrap();
+        let err = store
+            .promote_local_member(platform, large)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), weft_core::ErrorCode::InvalidArgument);
+        assert_eq!(library.state().await.unwrap(), before);
+        assert!(
+            store
+                .promotion_receipt_status(page.workspace_id, page.source_artifact_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Existing tags pass preflight. Their missing assertions on this Work
+        // still exceed the complete promotion budget after it becomes visible.
+        envelope.as_object_mut().unwrap().remove("media");
+        envelope["work"]["external_id"]["value"] = "post:tag-seed".into();
+        library
+            .catalog()
+            .project_work_publication(page.provider, &serde_json::to_vec(&envelope).unwrap())
+            .await
+            .unwrap();
+        let stale_version = library.state().await.unwrap().applied_version;
+        let crash = store
+            .promote_local_member_with_crash_for_test(
+                platform,
+                large,
+                PromotionCrashPoint::AfterUnhideRetainedWork,
+            )
+            .await;
+        assert!(matches!(
+            crash,
+            Err(Error::Invalid("injected crash after unhide retained work"))
+        ));
+        assert!(library.get(work_id.to_owned()).await.unwrap().summary.alive);
+        let row = promotion_receipt::Entity::find_by_id((
+            page.workspace_id.to_owned(),
+            page.source_artifact_id.to_owned(),
+        ))
+        .one(&store.connection)
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            store
+                .abort_prepared_intent(platform, library, &row, &stale_version)
+                .await,
+            Err(Error::Conflict)
+        ));
+        assert_eq!(
+            store
+                .promotion_receipt_status(page.workspace_id, page.source_artifact_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(STATUS_PREPARED)
+        );
+
+        // Resume the failed compensation and then repeat the same rejected
+        // command from a fresh admission. Neither may strand a visible Work.
+        for _ in 0..2 {
+            let error = store
+                .promote_local_member(platform, large)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), weft_core::ErrorCode::InvalidArgument);
+            assert!(!library.get(work_id.to_owned()).await.unwrap().summary.alive);
+            assert!(
+                library
+                    .get(page.source_artifact_id.to_owned())
+                    .await
+                    .unwrap()
+                    .summary
+                    .alive
+            );
+            assert!(
+                store
+                    .promotion_receipt_status(page.workspace_id, page.source_artifact_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn two_phase_unhide_crash_recovers_retained_canonical_work_and_competing_target_is_rejected()
      {
@@ -3647,17 +3735,26 @@ mod tests {
         .await;
         let p2_meta =
             canonical_meta_bytes("post:retained", "media:p2", "Retained Work", "page2.mp4");
+        let page = LocalPromotion {
+            workspace_id: workspace,
+            source_artifact_id: &p2_shell.artifact_id,
+            provider: "trove.alpha",
+            metadata_json: &p2_meta,
+            view: None,
+            account_scope: None,
+        };
+        Box::pin(verify_retained_promotion_budget(
+            &store,
+            &platform,
+            &library,
+            &p1_work_id,
+            page,
+        ))
+        .await;
         let crashed = store
             .promote_local_member_with_crash_for_test(
                 &platform,
-                LocalPromotion {
-                    workspace_id: workspace,
-                    source_artifact_id: &p2_shell.artifact_id,
-                    provider: "trove.alpha",
-                    metadata_json: &p2_meta,
-                    view: None,
-                    account_scope: None,
-                },
+                page,
                 PromotionCrashPoint::AfterUnhideRetainedWork,
             )
             .await;
@@ -3679,12 +3776,8 @@ mod tests {
             .promote_local_member(
                 &platform,
                 LocalPromotion {
-                    workspace_id: workspace,
-                    source_artifact_id: &p2_shell.artifact_id,
-                    provider: "trove.alpha",
                     metadata_json: &competing_meta,
-                    view: None,
-                    account_scope: None,
+                    ..page
                 },
             )
             .await
@@ -3701,20 +3794,7 @@ mod tests {
 
         // Retrying the admitted promotion finishes cleanly, reusing the exact retained Work UUID
         // while keeping deleted Page 1 hidden!
-        let finished = store
-            .promote_local_member(
-                &platform,
-                LocalPromotion {
-                    workspace_id: workspace,
-                    source_artifact_id: &p2_shell.artifact_id,
-                    provider: "trove.alpha",
-                    metadata_json: &p2_meta,
-                    view: None,
-                    account_scope: None,
-                },
-            )
-            .await
-            .unwrap();
+        let finished = store.promote_local_member(&platform, page).await.unwrap();
         let PromotionOutcome::CreatedCanonical { work_id, .. } = finished else {
             panic!("expected CreatedCanonical, got {finished:?}");
         };
