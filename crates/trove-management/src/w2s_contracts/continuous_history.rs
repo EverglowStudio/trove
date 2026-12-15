@@ -1,4 +1,5 @@
 use super::*;
+use crate::scratch::{ScratchAdmission, ScratchPolicy, ScratchVolumeProbe, VolumeSpace};
 use crate::store::subscriptions::{Admission, history_priority, runtime_wire};
 use serde_json::{Value, json};
 use weft_core::items::{GetItem, ItemQuery, ItemQueryScope};
@@ -318,6 +319,200 @@ async fn automatic_history_publishes_over_uds_and_preserves_the_next_incremental
     assert_eq!(end.next_check_at_ms, fresh.next_check_at_ms);
     assert!(end.backfills[0].completed);
     assert_eq!(end.backfills[0].history.batches, 2);
+    host.close().await;
+}
+
+#[derive(Default)]
+struct HistoryProbe(tokio::sync::Notify);
+
+impl ScratchVolumeProbe for HistoryProbe {
+    fn probe(&self) -> std::io::Result<VolumeSpace> {
+        self.0.notify_one();
+        Ok(VolumeSpace {
+            available_bytes: 128 << 30,
+            total_bytes: 256 << 30,
+            // Two 8 GiB commitments no longer fit in the shared 16 GiB budget.
+            used_bytes: Some(1),
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scratch_pressure_leaves_history_idle_and_the_account_free_for_incremental() {
+    use crate::store::subscriptions::state_in;
+    use futures::FutureExt;
+
+    let probe = Arc::new(HistoryProbe::default());
+    let scratch = ScratchAdmission::with_probe(probe.clone(), ScratchPolicy::default());
+    let now = utc_ms("2026-12-15T00:00:00Z");
+    let mut host = TestHost::open_with_scratch(
+        tempfile::tempdir_in("/tmp").unwrap(),
+        Some(now),
+        Some(scratch.clone()),
+    )
+    .await;
+    let (tx, listings) = std::sync::mpsc::channel();
+    let read = Arc::new(tokio::sync::Barrier::new(2));
+    host.attach_plugin(HistoryPlugin {
+        listings: tx,
+        read_barrier: Some(read.clone()),
+    })
+    .await;
+    let management = &host.management;
+    let store = &management.store;
+    let account = create_account(store, CAPABLE_PROVIDER, "history")
+        .await
+        .account
+        .id
+        .to_string();
+    let key = history_subscription(&host, SOURCE, Some(account.clone()), &[]).await;
+    management
+        .check_subscription_for_test(SPACE, &key.item_id)
+        .await
+        .unwrap();
+    assert_eq!(listings.try_recv().unwrap().target, SOURCE);
+    let before = state_in(&store.connection, &key).await.unwrap();
+    assert!(before.active_command_id.is_none());
+    assert!(runtime_wire(&before).unwrap().backfills.is_empty());
+    let peer = history_subscription(&host, PEER, Some(account.clone()), HEAD).await;
+    let jobs = store.binding_ids("", 8).await.unwrap();
+    let blocker = scratch.try_acquire(8 << 30).unwrap().unwrap();
+    let _ = store.schedule_changed.notified().now_or_never();
+    let history = || management.check_subscription_mode_for_test(SPACE, &key.item_id, true);
+    let limit = Duration::from_secs(10);
+    tokio::time::timeout(limit, history())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state_in(&store.connection, &key).await.unwrap(), before);
+    assert_eq!(store.binding_ids("", 8).await.unwrap(), jobs);
+    assert!(store.schedule_changed.notified().now_or_never().is_none());
+    assert!(
+        !store
+            .has_active_account_run(&store.node_id, &account, &peer.item_id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(scratch.active_reservations(), 1);
+    assert!(listings.try_recv().is_err());
+
+    // Ordinary work may claim the same account and wait at the real gate.
+    let _ = probe.0.notified().now_or_never();
+    tokio::time::timeout(limit, async {
+        let ordinary = management.check_subscription_for_test(SPACE, &peer.item_id);
+        tokio::pin!(ordinary);
+        tokio::select! {
+            _ = probe.0.notified() => {}
+            result = &mut ordinary => panic!("peer did not reach scratch: {result:?}"),
+        }
+        assert!(
+            state_in(&store.connection, &peer)
+                .await
+                .unwrap()
+                .active_command_id
+                .is_some()
+        );
+        drop(blocker);
+        ordinary.await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(listings.try_recv().unwrap().target, PEER);
+    assert_eq!(
+        state_in(&store.connection, &peer)
+            .await
+            .unwrap()
+            .checkpoint_bytes,
+        b"new-head"
+    );
+
+    // If the account is busy after probing, release the reservation immediately.
+    let busy = management
+        .acquire_account_slot_for_test(&account, &peer.item_id)
+        .unwrap();
+    history().await.unwrap();
+    assert_eq!(scratch.reserved_bytes(), 0);
+    assert_eq!(state_in(&store.connection, &key).await.unwrap(), before);
+    drop(busy);
+
+    // The first byte on disk makes a duplicate acquisition block at the gate.
+    tokio::time::timeout(limit, async {
+        let history = history();
+        tokio::pin!(history);
+        tokio::select! {
+            _ = read.wait() => {}
+            result = &mut history => panic!("history ended before read: {result:?}"),
+        }
+        assert_eq!(listings.try_recv().unwrap().target, SOURCE);
+        assert_eq!(scratch.active_reservations(), 1);
+        assert_eq!(scratch.reserved_bytes(), 8 << 30);
+        read.wait().await;
+        history.await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(scratch.reserved_bytes(), 0);
+    let after = state_in(&store.connection, &key).await.unwrap();
+    assert_eq!(after.next_check_at_ms, before.next_check_at_ms);
+    let window = runtime_wire(&after).unwrap().backfills.remove(0);
+    assert_eq!(window.history.published, 1);
+    assert_persisted_file(&host).await;
+
+    // Pressure between pages leaves the original window and cursor intact.
+    let blocker = scratch.try_acquire(8 << 30).unwrap().unwrap();
+    tokio::time::timeout(limit, history())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state_in(&store.connection, &key).await.unwrap(), after);
+    drop(blocker);
+    tokio::time::timeout(limit, history())
+        .await
+        .unwrap()
+        .unwrap();
+    let end = runtime_wire(&state_in(&store.connection, &key).await.unwrap()).unwrap();
+    assert_eq!(end.backfills[0].window_id, window.window_id);
+    assert!(end.backfills[0].completed);
+    assert_eq!(end.next_check_at_ms, before.next_check_at_ms);
+    assert_eq!(scratch.active_reservations(), 0);
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_scratch_history_publishes_with_the_entire_budget_reserved() {
+    let scratch =
+        ScratchAdmission::with_probe(Arc::new(HistoryProbe::default()), ScratchPolicy::default());
+    let blocker = scratch
+        .try_acquire(scratch.policy().max_shared_usage_bytes)
+        .unwrap()
+        .unwrap();
+    let mut host = TestHost::open_with_scratch(
+        tempfile::tempdir_in("/tmp").unwrap(),
+        Some(utc_ms("2026-12-15T00:00:00Z")),
+        Some(scratch.clone()),
+    )
+    .await;
+    let (tx, listings) = std::sync::mpsc::channel();
+    // A development socket registered directly does not declare scratch usage.
+    let registration = host.serve_plugin(HistoryPlugin {
+        listings: tx,
+        read_barrier: None,
+    });
+    host.management.register(registration, None).await.unwrap();
+    let key = history_subscription(&host, SOURCE, None, &[]).await;
+    for history in [false, true] {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            host.management
+                .check_subscription_mode_for_test(SPACE, &key.item_id, history),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(listings.try_recv().unwrap().target, SOURCE);
+    }
+    assert_eq!(scratch.reserved_bytes(), blocker.bytes());
+    assert_persisted_file(&host).await;
     host.close().await;
 }
 

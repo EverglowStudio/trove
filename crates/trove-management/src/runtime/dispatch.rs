@@ -216,7 +216,10 @@ async fn dispatch(
             start.clone(),
             processor,
             Some(binding.clone()),
-            Some(previous),
+            Some(execution::DispatchedJob {
+                previous,
+                scratch: None,
+            }),
         )
         .await
     {

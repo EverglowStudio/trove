@@ -20,6 +20,7 @@ use trove_core::library::{
 use weft_ingest::jobs::{IncrementalDiscovery, JobState, JobStore, SubmitJob};
 
 const MAX_STATE_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = weft_core::files::MAX_FILE_SIZE;
 
 pub struct SubscriptionDigestRow {
     pub subscription_id: String,
@@ -1884,7 +1885,7 @@ impl ManagementStore {
             } else {
                 draft.title.replace('/', "∕")
             },
-            max_file_bytes: weft_core::files::MAX_FILE_SIZE,
+            max_file_bytes: MAX_FILE_BYTES,
         };
         request.validate()?;
         let mut retry = if history {

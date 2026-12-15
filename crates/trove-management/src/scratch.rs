@@ -263,39 +263,39 @@ impl ScratchAdmission {
         transfer: Option<&weft_ingest::jobs::JobTransfer>,
         per_provider: usize,
     ) -> u64 {
-        let single_cap = self
-            .policy
-            .default_reservation_bytes
-            .min(self.policy.max_shared_usage_bytes);
         if let Some(root) = request.expected_root.as_ref()
             && !root.directory
         {
-            let hint = root.size.unwrap_or(request.max_file_bytes);
-            return if hint == 0 {
-                single_cap
-            } else {
-                hint.min(single_cap)
-            };
+            return self.reservation_for_target(root.size.unwrap_or(request.max_file_bytes));
         }
-        let slots = match (snapshot, transfer) {
+        let remaining = match (snapshot, transfer) {
             (Some(weft_ingest::JobRecord::Full(job)), Some(transfer))
                 if job.root_target.is_some() && transfer.directories_pending == 0 =>
             {
-                let remaining = transfer.files_known.saturating_sub(job.published_files);
-                if remaining == 0 {
-                    return 0;
-                }
-                remaining.min(per_provider.max(1) as u64)
+                Some(transfer.files_known.saturating_sub(job.published_files))
             }
-            _ => per_provider.max(1) as u64,
+            _ => None,
         };
-        let per_target = if request.max_file_bytes == 0 {
-            single_cap
-        } else {
-            request.max_file_bytes.min(single_cap)
-        };
+        self.reservation_for_directory(request.max_file_bytes, per_provider, remaining)
+    }
+
+    fn reservation_for_target(&self, hint: u64) -> u64 {
+        let cap = self
+            .policy
+            .default_reservation_bytes
+            .min(self.policy.max_shared_usage_bytes);
+        if hint == 0 { cap } else { hint.min(cap) }
+    }
+
+    pub(crate) fn reservation_for_directory(
+        &self,
+        max_file_bytes: u64,
+        per_provider: usize,
+        remaining: Option<u64>,
+    ) -> u64 {
+        let slots = (per_provider.max(1) as u64).min(remaining.unwrap_or(u64::MAX));
         slots
-            .saturating_mul(per_target)
+            .saturating_mul(self.reservation_for_target(max_file_bytes))
             .min(self.policy.max_shared_usage_bytes)
     }
 

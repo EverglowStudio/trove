@@ -4,6 +4,7 @@ mod history;
 pub(crate) mod publications;
 mod retry_scan;
 use super::*;
+use crate::scratch::ScratchReservation;
 use crate::store::{
     entities::{subscription_run as runs, subscription_runtime as states},
     subscriptions::{self as storage, RunOutcome},
@@ -164,6 +165,7 @@ struct PreparedCheck {
     deleted: bool,
     run: runs::Model,
     account_guard: Option<AccountRunGuard>,
+    scratch: Option<ScratchReservation>,
 }
 
 async fn current_subscription(library: &Library, id: &str) -> Result<Option<SubscriptionItem>> {
@@ -825,6 +827,7 @@ impl Management {
                     deleted: true,
                     run,
                     account_guard: None,
+                    scratch: None,
                 }));
             };
             let now = self.store.now_ms();
@@ -929,6 +932,7 @@ impl Management {
                         deleted: false,
                         run,
                         account_guard,
+                        scratch: None,
                     }));
                 }
                 if !history && state.next_check_at_ms.is_none_or(|due| due > now) {
@@ -950,6 +954,32 @@ impl Management {
                     return Ok(None);
                 };
                 let is_local = item.subscription.config.execution_node_id == self.store.node_id;
+                let target_caps = plugin.metadata.subscription_capabilities(
+                    item.subscription.kind,
+                    &item.subscription.external_id.value,
+                );
+                // The subscription gate pins the selected executor and artifact through
+                // admission. Probe before taking an account slot or creating a window.
+                let mut scratch = None;
+                if history
+                    && is_local
+                    && target_caps.is_some_and(|caps| caps.continuous_history)
+                    && let Some(admission) = &self.scratch_admission
+                {
+                    let executor = store::executor(self.store.plugin_defaults.read().await.as_ref())?;
+                    let manifest = plugin.handle.manifest();
+                    if self.registry
+                        .for_run(&executor)
+                        .await?
+                        .plugin_uses_scratch(&manifest.plugin_id, &manifest.artifact)
+                        .await
+                    {
+                        let Some(guard) = self.try_history_scratch(admission.clone()).await? else {
+                            return Ok(None);
+                        };
+                        scratch = Some(guard);
+                    }
+                }
                 if let Some(account_id) = item.subscription.config.account_ref.as_deref() {
                     if is_local && account_guard.is_none() {
                         let Some(guard) = self.try_acquire_account_slot(account_id, id) else {
@@ -972,10 +1002,6 @@ impl Management {
                         return Ok(None);
                     }
                 }
-                let target_caps = plugin.metadata.subscription_capabilities(
-                    item.subscription.kind,
-                    &item.subscription.external_id.value,
-                );
                 let scan = if !history && target_caps.is_some_and(|c| c.retry_scan) {
                     self.verified_retry_scan(&item, &state).await?
                 } else {
@@ -989,7 +1015,7 @@ impl Management {
                         &plugin.handle.manifest().artifact,
                         plugin.metadata.view.as_ref(),
                         target_caps,
-                        now,
+                        if scratch.is_some() { self.store.now_ms() } else { now },
                         if history { storage::Admission::History } else { storage::Admission::Scheduled },
                         scan.as_ref(),
                     )
@@ -1002,6 +1028,7 @@ impl Management {
                         deleted: false,
                         run,
                         account_guard,
+                        scratch,
                     }))
                 } else {
                     if let Some(mut guard) = account_guard.take() {
@@ -1031,6 +1058,7 @@ impl Management {
             deleted,
             run,
             mut account_guard,
+            scratch,
         } = prepared;
         let id = run.subscription_item_id.as_str();
         let key = store::job_key(&run.command_id)?;
@@ -1149,7 +1177,12 @@ impl Management {
                 }
                 let previous = self.ingest.jobs().query_with_transfer(&key).await?;
                 let execution = match self
-                    .start_file(start, None, Some(binding), Some(previous))
+                    .start_file(
+                        start,
+                        None,
+                        Some(binding),
+                        Some(execution::DispatchedJob { previous, scratch }),
+                    )
                     .await
                 {
                     Ok(execution) => {

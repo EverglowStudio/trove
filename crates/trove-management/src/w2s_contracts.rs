@@ -144,6 +144,13 @@ impl TestHost {
         Self::open_with_time(root, None).await
     }
     async fn open_with_time(root: tempfile::TempDir, clock: Option<i64>) -> Self {
+        Self::open_with_scratch(root, clock, None).await
+    }
+    async fn open_with_scratch(
+        root: tempfile::TempDir,
+        clock: Option<i64>,
+        scratch: Option<Arc<crate::scratch::ScratchAdmission>>,
+    ) -> Self {
         let url = format!("sqlite:{}", root.path().join("management.db").display());
         let owner = Owner::open(&url).await.unwrap();
         let platform = Arc::new(Store::open(&url).await.unwrap());
@@ -176,13 +183,15 @@ impl TestHost {
             .unwrap(),
         );
         let logging = Arc::new(Logging::open(&logs, "info").unwrap());
-        let management = Management::new(
+        let management = Management::new_with_admissions(
             store,
             platform.clone(),
             ingest.clone(),
             host.clone(),
             Some(routes.clone()),
             logging.clone(),
+            None,
+            scratch,
         );
         Self {
             _root: root,
@@ -220,7 +229,7 @@ impl TestHost {
         .await;
     }
 
-    async fn attach_plugin(&mut self, plugin: impl Plugin) {
+    fn serve_plugin(&mut self, plugin: impl Plugin) -> Registration {
         let manifest = plugin.manifest();
         let socket = self
             ._root
@@ -233,17 +242,18 @@ impl TestHost {
         self.plugin_tasks.push(tokio::spawn(
             async move { server.serve(listener, stop).await },
         ));
-        let handle = self
-            .host
-            .register(Registration {
-                plugin_id: manifest.plugin_id,
-                artifact: manifest.artifact,
-                endpoint: Endpoint::DevelopmentSocket(socket),
-                startup_timeout: Duration::from_secs(5),
-                shutdown_timeout: Duration::from_secs(2),
-            })
-            .await
-            .unwrap();
+        Registration {
+            plugin_id: manifest.plugin_id,
+            artifact: manifest.artifact,
+            endpoint: Endpoint::DevelopmentSocket(socket),
+            startup_timeout: Duration::from_secs(5),
+            shutdown_timeout: Duration::from_secs(2),
+        }
+    }
+
+    async fn attach_plugin(&mut self, plugin: impl Plugin) {
+        let registration = self.serve_plugin(plugin);
+        let handle = self.host.register(registration).await.unwrap();
         assert_eq!(handle.manifest().protocol_version, PROTOCOL_VERSION);
         assert_eq!(PROTOCOL_VERSION, 4);
         self.management.attach_plugin(handle, None).await.unwrap();

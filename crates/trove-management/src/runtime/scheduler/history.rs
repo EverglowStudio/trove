@@ -42,6 +42,30 @@ impl Candidates {
 }
 
 impl Management {
+    pub(super) async fn try_history_scratch(
+        &self,
+        admission: Arc<ScratchAdmission>,
+    ) -> Result<Option<ScratchReservation>> {
+        // A new subscription has no known root or transfer frontier yet.
+        let bytes = admission.reservation_for_directory(
+            storage::MAX_FILE_BYTES,
+            self.host.capacity().per_provider(),
+            None,
+        );
+        let probe = tokio::task::spawn_blocking(move || admission.try_acquire(bytes));
+        tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => Ok(None),
+            result = probe => match result? {
+                Ok(guard) => Ok(guard),
+                Err(ScratchWaitError::Io(error)) => Err(error.into()),
+                Err(ScratchWaitError::Worker(error)) => Err(error.into()),
+                Err(ScratchWaitError::ExceedsBudget) => Err(Error::Capacity),
+                Err(ScratchWaitError::Closed | ScratchWaitError::Cancelled | ScratchWaitError::Paused) => Ok(None),
+            }
+        }
+    }
+
     // A pending history page may have been submitted before shutdown. Its
     // durable account reservation blocks normal admission until it settles.
     pub(super) async fn due_before_recovery(

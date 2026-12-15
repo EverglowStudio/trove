@@ -1,5 +1,6 @@
 use super::scheduler::{ProjectionFailure, publications::Publications};
 use super::*;
+use crate::scratch::ScratchReservation;
 pub(crate) mod context;
 use context::{Preparation, SubscriptionExecution};
 use weft_route::RouteError;
@@ -15,11 +16,17 @@ pub(super) struct Control {
     pub(super) progress: super::progress::ProgressState,
 }
 
+pub(crate) struct DispatchedJob {
+    pub previous: (JobRecord, weft_ingest::jobs::JobTransfer),
+    pub scratch: Option<ScratchReservation>,
+}
+
 struct Input {
     snapshot: Option<JobRecord>,
     transfer: Option<weft_ingest::jobs::JobTransfer>,
     start: Start,
     captured: Option<super::capture::Input>,
+    scratch: Option<ScratchReservation>,
 }
 
 impl Management {
@@ -50,7 +57,7 @@ impl Management {
             weft_core::files::FileUse,
         )>,
         binding: Option<Binding>,
-        dispatched: Option<(JobRecord, weft_ingest::jobs::JobTransfer)>,
+        dispatched: Option<DispatchedJob>,
     ) -> Result<Execution> {
         store::uuid(&request.command_id)?;
         if request.anonymous == request.account_id.is_some() {
@@ -101,16 +108,16 @@ impl Management {
             return Err(Error::Conflict);
         }
         let explicit_start = dispatched.is_none();
-        let previous = match dispatched {
-            Some(job) => Some(job),
+        let (previous, scratch) = match dispatched {
+            Some(job) => (Some(job.previous), job.scratch),
             None => match self
                 .ingest
                 .jobs()
                 .query_with_transfer(&binding.request.key)
                 .await
             {
-                Ok(job) => Some(job),
-                Err(weft_ingest::jobs::JobError::NotFound) => None,
+                Ok(job) => (Some(job), None),
+                Err(weft_ingest::jobs::JobError::NotFound) => (None, None),
                 Err(error) => return Err(error.into()),
             },
         };
@@ -286,6 +293,7 @@ impl Management {
                                 transfer: previous_transfer,
                                 start: request,
                                 captured,
+                                scratch,
                             },
                             control,
                             &failures,
@@ -490,6 +498,7 @@ async fn run(
     let mut remaining = plugins::MAX_RESPAWNS_PER_WINDOW;
     let mut snapshot = snapshot;
     let mut transfer = input.transfer;
+    let mut scratch = input.scratch;
     let (prepared, result, release) = loop {
         let prepared = Arc::new(Preparation::new(
             store.clone(),
@@ -506,8 +515,8 @@ async fn run(
             &ingest,
             binding,
             &registry,
-            &snapshot,
-            transfer.as_ref(),
+            (&snapshot, transfer.as_ref()),
+            scratch.take(),
             &prepared,
             &control,
         )
@@ -576,8 +585,8 @@ async fn execute(
     ingest: &IngestRuntime,
     binding: &Binding,
     registry: &PluginRegistry,
-    snapshot: &JobRecord,
-    transfer: Option<&weft_ingest::jobs::JobTransfer>,
+    (snapshot, transfer): (&JobRecord, Option<&weft_ingest::jobs::JobTransfer>),
+    mut reserved: Option<ScratchReservation>,
     prepared: &Arc<Preparation>,
     control: &Control,
 ) -> Result<JobRecord> {
@@ -610,10 +619,18 @@ async fn execute(
                     transfer,
                     control.per_provider,
                 );
-                match scratch
-                    .acquire(bytes, &control.cancel, &control.pause, &control.shutdown)
-                    .await
-                {
+                // Consume the scheduler's reservation once. Capacity retries and
+                // provider restarts acquire against their own transfer state.
+                let acquired = match reserved.take() {
+                    Some(guard) if guard.bytes() == bytes => Ok(guard),
+                    Some(_) => return Err(Error::Conflict),
+                    None => {
+                        scratch
+                            .acquire(bytes, &control.cancel, &control.pause, &control.shutdown)
+                            .await
+                    }
+                };
+                match acquired {
                     Ok(guard) => Some(guard),
                     Err(ScratchWaitError::Cancelled) => return withdraw(ingest, binding).await,
                     Err(ScratchWaitError::Paused) => {
