@@ -2435,7 +2435,8 @@ impl ManagementStore {
                     .find(|v| &v.window_id == id)
                     .ok_or(Error::Schema)?;
                 if window.history.is_set() {
-                    if state.paused_reason.is_some() && current.state == "failed" {
+                    // A replay cannot charge the same pause twice. Deletion must still drain it.
+                    if item.is_some() && state.paused_reason.is_some() && current.state == "failed" {
                         return Ok(None);
                     }
                     history_settlement::settle(window, &mut outcome, now)?;
