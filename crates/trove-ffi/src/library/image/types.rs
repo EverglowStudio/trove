@@ -55,7 +55,7 @@ pub enum LibraryImageOutputKind {
     Detail,
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct LibraryImageView {
     pub selection_id: u64,
     pub selected_page_revision: u64,

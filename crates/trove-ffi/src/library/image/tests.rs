@@ -185,50 +185,21 @@ async fn capture_requires_live_same_original_but_survives_its_close() {
 }
 
 #[tokio::test]
-async fn viewport_is_synchronous_and_only_one_latest_reply_is_retained() {
+async fn viewport_is_synchronous_and_close_releases_the_queued_preview() {
     let fixture = Fixture::open(None).await;
     let original = fixture.original().await;
     let image = fixture.product.select_image(original).unwrap();
-    // Pure control admission fixture: no fabricated Ready or pixel publication.
-    image.inner.lock().view.original_metadata = Some(metadata());
     let first = image.set_view(view(0.25)).unwrap();
-    let active = CancellationToken::new();
-    image.inner.lock().active = Some(Active {
-        kind: DemandKind::Detail(first.view_epoch),
-        cancel: active.clone(),
-    });
+    let pending = image.inner.request(DemandKind::Preview).unwrap();
     assert_eq!(
-        image
-            .inner
-            .request(DemandKind::Detail(first.view_epoch))
-            .err(),
+        image.inner.request(DemandKind::Preview).err(),
         Some(LibraryError::Busy)
     );
-    let second = image.set_view(view(0.5)).unwrap();
-    assert!(active.is_cancelled());
-    let replaced = image
-        .inner
-        .request(DemandKind::Detail(second.view_epoch))
-        .unwrap();
-    let third = image.set_view(view(0.75)).unwrap();
-    let latest = image
-        .inner
-        .request(DemandKind::Detail(third.view_epoch))
-        .unwrap();
-    assert_eq!(
-        image
-            .inner
-            .request(DemandKind::Detail(third.view_epoch))
-            .err(),
-        Some(LibraryError::Busy)
-    );
-    assert_eq!(
-        image.inner.lock().pending.as_ref().unwrap().kind,
-        DemandKind::Detail(third.view_epoch)
-    );
+    let latest = image.set_view(view(0.75)).unwrap();
+    assert_eq!(latest.view_epoch, first.view_epoch + 1);
     assert_eq!(
         image.set_view(view(0.75)).unwrap().view_epoch,
-        third.view_epoch
+        latest.view_epoch
     );
     let mut invalid = view(0.5);
     invalid.width = 4097;
@@ -236,9 +207,10 @@ async fn viewport_is_synchronous_and_only_one_latest_reply_is_retained() {
         image.set_view(invalid).err(),
         Some(LibraryError::InvalidInput)
     );
-    image.begin_close(); // Close before yielding; this fixture never starts a Tile.
-    assert_eq!(replaced.await.unwrap().err(), Some(LibraryError::Cancelled));
-    assert_eq!(latest.await.unwrap().err(), Some(LibraryError::Closed));
+    // Whole-image work survives viewport changes. Close before the owner
+    // gets its first poll so this exercises the queued receiver.
+    image.begin_close();
+    assert_eq!(pending.await.unwrap().err(), Some(LibraryError::Closed));
     let report = image.owned_cancel_and_wait().await;
     assert!(report.operation_settled && report.media_drained);
     assert_eq!(fixture.close().await.first_error, None);
@@ -253,9 +225,9 @@ async fn only_latest_watch_validation_clears_pending_and_navigation_is_separate(
         .unwrap();
     let captured = image.snapshot().selected_page_revision;
     image.inner.source_changed();
-    let old = image.inner.lock().validation_generation;
+    let old = image.inner.lock().preview().validation_generation;
     image.inner.source_changed();
-    let latest = image.inner.lock().validation_generation;
+    let latest = image.inner.lock().preview().validation_generation;
     control::validated(&image.inner, old, Ok(()));
     assert!(image.snapshot().source_validation_pending);
     assert_eq!(
@@ -472,13 +444,9 @@ async fn stale_business_error_does_not_replace_view_error_and_cleanup_group_is_s
         .product
         .select_image(fixture.original().await)
         .unwrap();
-    let old = image.set_view(view(0.25)).unwrap().view_epoch;
+    image.set_view(view(0.25)).unwrap();
     let latest = image.set_view(view(0.75)).unwrap().view_epoch;
-    control::remember(
-        &image.inner,
-        DemandKind::Detail(old),
-        Failure::new(LibraryError::Derivation),
-    );
+    control::remember(&image.inner, 0, Failure::new(LibraryError::Derivation));
     assert_eq!(image.snapshot().view_epoch, latest);
     assert_eq!(image.snapshot().error, None);
     let operation = PreviewOperation {
@@ -493,7 +461,7 @@ async fn stale_business_error_does_not_replace_view_error_and_cleanup_group_is_s
     for _ in 0..2 {
         control::remember(
             &image.inner,
-            DemandKind::Detail(old),
+            0,
             Failure {
                 primary: LibraryError::Cancelled,
                 cleanup: vec![LibraryError::Storage, LibraryError::Unavailable],

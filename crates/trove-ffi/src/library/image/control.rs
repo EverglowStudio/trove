@@ -18,29 +18,31 @@ pub(super) async fn run(selection: Arc<Selection>, client: Client, backing: Arc<
         selection.prune();
         {
             let mut state = selection.lock();
-            if state.closing && active.is_none() && validation.is_none() {
+            if state.preview().closing() && active.is_none() && validation.is_none() {
                 break;
             }
-            if !state.closing && validation.is_none() && state.view.source_validation_pending {
-                let generation = state.validation_generation;
+            if !state.preview().closing()
+                && validation.is_none()
+                && state.preview().view.source_validation_pending
+            {
+                let generation = state.preview().validation_generation;
                 let selection = selection.clone();
                 let client = client.clone();
                 validation = Some(Box::pin(async move {
                     (generation, source(&selection, &client).await)
                 }));
             }
-            if !state.closing
-                && !state.view.source_validation_pending
+            if !state.preview().closing()
+                && !state.preview().view.source_validation_pending
                 && active.is_none()
                 && let Some(demand) = state.pending.take()
             {
                 let cancel = CancellationToken::new();
                 state.active = Some(Active {
-                    kind: demand.kind,
+                    task: demand.task,
                     cancel: cancel.clone(),
                 });
-                state.view.pending_epoch = None;
-                selection.publish(&state);
+                let _ = selection.dispatch(&mut state, Input::Send(Intent::Started(demand.task)));
                 active = Some(Box::pin(execute(
                     selection.clone(),
                     client.clone(),
@@ -59,12 +61,6 @@ pub(super) async fn run(selection: Arc<Selection>, client: Client, backing: Arc<
                 active = None;
                 let mut state = selection.lock();
                 state.active = None;
-                if !state.closing && state.pending.is_none() {
-                    state.view.phase = if state.view.original_metadata.is_some() {
-                        LibraryImagePhase::PreviewReady
-                    } else { LibraryImagePhase::Selected };
-                }
-                selection.publish(&state);
             },
             changed = changes.changed() => {
                 if changed.is_err() { selection.invalidate(LibraryError::Worker); }
@@ -81,20 +77,10 @@ async fn poll<F: Future + Unpin>(future: &mut Option<F>) -> F::Output {
 }
 
 pub(super) fn validated(selection: &Selection, generation: u64, result: Result<()>) {
-    let mut state = selection.lock();
-    if state.closing || state.validation_generation != generation {
-        return;
-    }
-    match result {
-        Ok(()) => {
-            state.view.source_validation_pending = false;
-            selection.publish(&state);
-        }
-        Err(error) => {
-            state.report.record(error);
-            selection.seal(&mut state, Some(error));
-        }
-    }
+    let _ = selection.dispatch(
+        &mut selection.lock(),
+        Input::Send(Intent::Validated(generation, result)),
+    );
 }
 
 pub(super) async fn source(selection: &Selection, client: &Client) -> Result<()> {
@@ -125,8 +111,9 @@ async fn verified_generation(
         selection.current_parent()?;
         let generation = {
             let state = selection.lock();
-            state.current_demand(kind)?;
-            (!state.view.source_validation_pending).then_some(state.validation_generation)
+            state.preview().current_demand(kind)?;
+            (!state.preview().view.source_validation_pending)
+                .then_some(state.preview().validation_generation)
         };
         let Some(generation) = generation else {
             tokio::select! {
@@ -154,8 +141,10 @@ async fn verified_generation(
             return Err(LibraryError::Cancelled);
         }
         let state = selection.lock();
-        state.current_demand(kind)?;
-        if !state.view.source_validation_pending && state.validation_generation == generation {
+        state.preview().current_demand(kind)?;
+        if !state.preview().view.source_validation_pending
+            && state.preview().validation_generation == generation
+        {
             return Ok(generation);
         }
     }
@@ -164,7 +153,7 @@ async fn verified_generation(
 pub(super) fn request(selection: &Selection, kind: DemandKind) -> Result<PreviewRequest> {
     let key = &selection.key;
     let state = selection.lock();
-    state.current_demand(kind)?;
+    state.preview().current_demand(kind)?;
     Ok(match kind {
         DemandKind::Preview => PreviewRequest::Thumbnail(wire::ThumbnailRequest {
             workspace_id: key.space.workspace_id.clone(),
@@ -173,8 +162,17 @@ pub(super) fn request(selection: &Selection, kind: DemandKind) -> Result<Preview
         }),
         DemandKind::Detail(epoch) => {
             let geometry = output::geometry(
-                state.view.original_metadata.ok_or(LibraryError::NotReady)?,
-                state.view.viewport.clone().ok_or(LibraryError::NotReady)?,
+                state
+                    .preview()
+                    .view
+                    .original_metadata
+                    .ok_or(LibraryError::NotReady)?,
+                state
+                    .preview()
+                    .view
+                    .viewport
+                    .clone()
+                    .ok_or(LibraryError::NotReady)?,
             )?;
             PreviewRequest::Tile(wire::TileRequest {
                 workspace_id: key.space.workspace_id.clone(),
@@ -233,7 +231,7 @@ async fn prepare(
     .map_err(Failure::new)?;
     let metadata_changed = {
         let state = selection.lock();
-        state.current_demand(kind).map_err(Failure::new)?;
+        state.preview().current_demand(kind).map_err(Failure::new)?;
         // One current/draining tile plus one candidate, never a third tile open.
         if matches!(kind, DemandKind::Detail(_))
             && state
@@ -249,6 +247,7 @@ async fn prepare(
             return Err(Failure::new(LibraryError::Busy));
         }
         state
+            .preview()
             .view
             .original_metadata
             .is_some_and(|old| old != publication.metadata)
@@ -338,8 +337,19 @@ async fn execute(
     demand: Demand,
     cancel: CancellationToken,
 ) {
-    let Demand { kind, mut reply } = demand;
+    let Demand {
+        task,
+        kind,
+        mut reply,
+    } = demand;
     if reply.is_closed() {
+        let _ = selection.dispatch(
+            &mut selection.lock(),
+            Input::Receive {
+                id: task,
+                reply: Err(LibraryError::Cancelled),
+            },
+        );
         return;
     }
     let work = prepare(&selection, &client, &backing, kind, &cancel);
@@ -357,11 +367,11 @@ async fn execute(
                 }
                 let admission = {
                     let state = selection.lock();
-                    state.current_demand(kind).and_then(|()| {
+                    state.preview().current_demand(kind).and_then(|()| {
                         if cancel.is_cancelled() {
                             Err(LibraryError::Cancelled)
-                        } else if state.view.source_validation_pending
-                            || state.validation_generation != prepared.generation
+                        } else if state.preview().view.source_validation_pending
+                            || state.preview().validation_generation != prepared.generation
                         {
                             Err(LibraryError::NotReady)
                         } else {
@@ -399,16 +409,24 @@ async fn execute(
                 // Re-lock and atomically guard the send against watch/set_view/close.
                 let delivered = {
                     let mut state = selection.lock();
-                    if state.current_demand(kind).is_err()
+                    if state.preview().current_demand(kind).is_err()
                         || cancel.is_cancelled()
-                        || state.view.source_validation_pending
-                        || state.validation_generation != prepared.generation
+                        || state.preview().view.source_validation_pending
+                        || state.preview().validation_generation != prepared.generation
                     {
                         None
                     } else {
-                        state.view.original_metadata = Some(prepared.metadata);
-                        state.view.error = None;
-                        selection.publish(&state);
+                        let result = selection.dispatch(
+                            &mut state,
+                            Input::Receive {
+                                id: task,
+                                reply: Ok(prepared.metadata),
+                            },
+                        );
+                        if result.is_err() {
+                            cancel.cancel();
+                            continue;
+                        }
                         reply.take().map(|reply| {
                             reply.send(Ok(Arc::new(TroveLibraryImageOutput {
                                 inner: prepared.output.clone(),
@@ -436,7 +454,7 @@ async fn execute(
             parent.control_uncertain();
         }
         let primary = failure.primary;
-        remember(&selection, kind, failure);
+        remember(&selection, task, failure);
         if let Some(reply) = reply {
             let _ = reply.send(Err(primary));
         }
@@ -449,19 +467,22 @@ async fn drain_candidate(selection: &Selection, output: &Output) {
     selection.prune();
 }
 
-pub(super) fn remember(selection: &Selection, kind: DemandKind, failure: Failure) {
+pub(super) fn remember(selection: &Selection, task: TaskId, failure: Failure) {
     let mut state = selection.lock();
     let identity = failure
         .operation
         .map(|value| (value.producer_node_id, value.operation_id));
-    if identity.is_some() && identity == state.last_failure_operation {
-        return;
-    }
+    // One remote receipt may be observed more than once. Deduplicate only
+    // the cleanup report, never the completion of an admitted demand.
+    let repeated = identity.is_some() && identity == state.last_failure_operation;
     if identity.is_some() {
         state.last_failure_operation = identity;
     }
     state.report.operation_settled &= failure.settled;
-    if failure.remember || failure.primary != LibraryError::Cancelled || !failure.cleanup.is_empty()
+    if !repeated
+        && (failure.remember
+            || failure.primary != LibraryError::Cancelled
+            || !failure.cleanup.is_empty())
     {
         if state.report.first_error.is_some() && !failure.cleanup.is_empty() {
             state.report.record(failure.primary);
@@ -475,8 +496,13 @@ pub(super) fn remember(selection: &Selection, kind: DemandKind, failure: Failure
     }
     if !failure.settled || !failure.cleanup.is_empty() {
         selection.seal(&mut state, Some(failure.primary));
-    } else if state.current_demand(kind).is_ok() {
-        state.view.error = Some(failure.primary);
-        selection.publish(&state);
+    } else {
+        let _ = selection.dispatch(
+            &mut state,
+            Input::Receive {
+                id: task,
+                reply: Err(failure.primary),
+            },
+        );
     }
 }

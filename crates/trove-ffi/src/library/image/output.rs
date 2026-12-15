@@ -36,7 +36,7 @@ impl TroveLibraryImageOutput {
         self.begin_close();
         let result = self.inner.media.close().await;
         if let Some(selection) = self.inner.selection.upgrade() {
-            selection.publish(&selection.lock());
+            selection.prune();
         }
         super::super::error::project_media_close(result)
     }
@@ -53,8 +53,8 @@ impl Output {
         let selection = self.selection.upgrade().ok_or(LibraryError::Closed)?;
         selection.current_parent()?;
         let state = selection.lock();
-        state.current_epoch(epoch)?;
-        if state.view.source_validation_pending {
+        state.preview().current_epoch(epoch)?;
+        if state.preview().view.source_validation_pending {
             return Err(LibraryError::NotReady);
         }
         if self.info.detail_epoch.is_some_and(|value| value != epoch) {
@@ -68,8 +68,17 @@ impl Output {
         }
         placement(
             &self.info,
-            state.view.original_metadata.ok_or(LibraryError::NotReady)?,
-            state.view.viewport.clone().ok_or(LibraryError::NotReady)?,
+            state
+                .preview()
+                .view
+                .original_metadata
+                .ok_or(LibraryError::NotReady)?,
+            state
+                .preview()
+                .view
+                .viewport
+                .clone()
+                .ok_or(LibraryError::NotReady)?,
             epoch,
         )
     }
@@ -407,7 +416,7 @@ impl Publication {
         // Register even a now-stale candidate: the owner must retain its real close.
         let mut state = selection.lock();
         state.outputs.push(output.clone());
-        if state.closing {
+        if state.preview().closing() {
             output.media.begin_close();
         }
         Ok(output)

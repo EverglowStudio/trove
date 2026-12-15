@@ -117,7 +117,7 @@ pub struct ImageMetadata {
     pub loop_count: Option<u32>,
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct ImageViewport {
     pub width: u32,
     pub height: u32,

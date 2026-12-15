@@ -1,6 +1,7 @@
 //! One captured original, one owned operation and one replaceable detail demand.
 mod control;
 pub mod output;
+mod session;
 #[cfg(test)]
 mod tests;
 pub mod types;
@@ -15,6 +16,8 @@ use super::{
 use crate::ImageViewport;
 use output::Output;
 use rust_runtime::BoxStream;
+use rust_state::{Admission, Effect, Input, Store, TaskId};
+use session::{Fact, Intent, Preview};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tokio::sync::{oneshot, watch};
 use weft_core::{
@@ -46,7 +49,7 @@ pub struct TroveLibraryImage {
 #[uniffi::export]
 impl TroveLibraryImage {
     pub fn snapshot(&self) -> LibraryImageView {
-        self.inner.lock().view.clone()
+        self.inner.lock().preview().view.clone()
     }
 
     pub fn states(
@@ -107,11 +110,12 @@ enum DemandKind {
 }
 
 struct Demand {
+    task: TaskId,
     kind: DemandKind,
     reply: Reply,
 }
 struct Active {
-    kind: DemandKind,
+    task: TaskId,
     cancel: CancellationToken,
 }
 
@@ -125,9 +129,7 @@ pub(super) struct Selection {
 }
 
 struct State {
-    view: LibraryImageView,
-    closing: bool,
-    validation_generation: u64,
+    store: Store<Preview>,
     active: Option<Active>,
     pending: Option<Demand>,
     outputs: Vec<Arc<Output>>,
@@ -142,18 +144,8 @@ impl Selection {
         parent: Weak<Shared>,
         original: Arc<Media>,
     ) -> (Arc<Self>, Completion<LibraryImageCloseReport>) {
-        let view = LibraryImageView {
-            selection_id: key.selection_id,
-            selected_page_revision: key.selected_page_revision,
-            view_epoch: 0,
-            viewport: None,
-            original_metadata: None,
-            phase: LibraryImagePhase::Selected,
-            pending_epoch: None,
-            source_validation_pending: false,
-            error: None,
-        };
-        let (views, _) = watch::channel(view.clone());
+        let preview = Preview::new(key.selection_id, key.selected_page_revision);
+        let (views, _) = watch::channel(preview.view.clone());
         let (complete, done) =
             Owned::channel(CancellationToken::new(), || LibraryImageCloseReport {
                 first_error: Some(LibraryError::Worker),
@@ -169,9 +161,7 @@ impl Selection {
                 views,
                 done,
                 state: Mutex::new(State {
-                    view,
-                    closing: false,
-                    validation_generation: 0,
+                    store: Store::new(preview),
                     active: None,
                     pending: None,
                     outputs: Vec::new(),
@@ -210,10 +200,8 @@ impl Selection {
             selection.drain().await;
             let report = {
                 let mut state = selection.lock();
-                state.view.phase = LibraryImagePhase::Closed;
-                state.view.pending_epoch = None;
-                state.view.error = state.report.first_error;
-                selection.publish(&state);
+                let error = state.report.first_error;
+                let _ = selection.dispatch(&mut state, Input::Send(Intent::Closed(error)));
                 state.report.clone()
             };
             if let Some(parent) = selection.parent.upgrade() {
@@ -227,8 +215,70 @@ impl Selection {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    fn publish(&self, state: &State) {
-        self.views.send_replace(state.view.clone());
+    fn dispatch(
+        &self,
+        state: &mut State,
+        input: Input<Intent, Result<ImageSourceMetadata>>,
+    ) -> Result<Option<(TaskId, DemandKind)>> {
+        let transition = state.store.dispatch(input);
+        if transition.step.admission != Admission::Applied {
+            return Err(LibraryError::Cancelled);
+        }
+        if let Some(parent) = self.parent.upgrade() {
+            parent.metrics.record(transition.metrics);
+        }
+        let mut reason = LibraryError::Cancelled;
+        for fact in transition.step.facts {
+            match fact {
+                Fact::RetireDetails => {
+                    for output in &state.outputs {
+                        if output.info.kind == LibraryImageOutputKind::Detail {
+                            output.media.begin_close();
+                        }
+                    }
+                }
+                Fact::Seal(error) => {
+                    reason = error.unwrap_or(LibraryError::Closed);
+                    self.original.begin_close();
+                    for output in &state.outputs {
+                        output.media.begin_close();
+                    }
+                }
+                Fact::Invalidated(error) => state.report.record(error),
+                Fact::Rejected(error) => return Err(error),
+                Fact::Ready(_) => {}
+            }
+        }
+        let mut run = None;
+        for effect in transition.step.effects {
+            match effect {
+                Effect::Run { id, work } => run = Some((id, work)),
+                Effect::Cancel { id } => {
+                    if let Some(active) = &state.active
+                        && active.task == id
+                    {
+                        active.cancel.cancel();
+                    }
+                    if state
+                        .pending
+                        .as_ref()
+                        .is_some_and(|demand| demand.task == id)
+                        && let Some(demand) = state.pending.take()
+                    {
+                        let _ = demand.reply.send(Err(reason));
+                    }
+                }
+            }
+        }
+        self.views.send_if_modified(|view| {
+            if *view == transition.view {
+                false
+            } else {
+                *view = transition.view;
+                true
+            }
+        });
+        Ok(run)
     }
 
     fn current_parent(&self) -> Result<Arc<Shared>> {
@@ -238,48 +288,10 @@ impl Selection {
     }
 
     fn set_view(&self, viewport: ImageViewport) -> Result<LibraryImageView> {
-        validate_view(&viewport)?;
         self.current_parent()?;
         let mut state = self.lock();
-        state.ensure_open()?;
-        if state
-            .view
-            .viewport
-            .as_ref()
-            .is_some_and(|old| same_view(old, &viewport))
-        {
-            return Ok(state.view.clone());
-        }
-        let epoch = state
-            .view
-            .view_epoch
-            .checked_add(1)
-            .ok_or(LibraryError::Worker)?;
-        state.view.view_epoch = epoch;
-        state.view.viewport = Some(viewport);
-        state.view.error = None;
-        if let Some(active) = &state.active
-            && matches!(active.kind, DemandKind::Detail(_))
-        {
-            active.cancel.cancel();
-        }
-        if state
-            .pending
-            .as_ref()
-            .is_some_and(|d| matches!(d.kind, DemandKind::Detail(_)))
-        {
-            if let Some(demand) = state.pending.take() {
-                let _ = demand.reply.send(Err(LibraryError::Cancelled));
-            }
-            state.view.pending_epoch = None;
-        }
-        for output in &state.outputs {
-            if output.info.kind == LibraryImageOutputKind::Detail {
-                output.media.begin_close();
-            }
-        }
-        self.publish(&state);
-        Ok(state.view.clone())
+        self.dispatch(&mut state, Input::Send(Intent::View(viewport)))?;
+        Ok(state.preview().view.clone())
     }
 
     fn request(
@@ -288,85 +300,38 @@ impl Selection {
     ) -> Result<oneshot::Receiver<Result<Arc<TroveLibraryImageOutput>>>> {
         self.current_parent()?;
         let mut state = self.lock();
-        state.ensure_open()?;
-        if state.view.source_validation_pending {
-            return Err(LibraryError::NotReady);
-        }
-        match kind {
-            DemandKind::Preview => {
-                if state.active.is_some()
-                    || state.pending.is_some()
-                    || state.outputs.iter().any(|output| {
-                        output.info.kind == LibraryImageOutputKind::Preview
-                            && output.media.session.inner.snapshot().close_result.is_none()
-                    })
-                {
-                    return Err(LibraryError::Busy);
+        let mut preview_live = state.active.is_some();
+        let mut details_live = 0;
+        for output in &state.outputs {
+            if output.media.session.inner.snapshot().close_result.is_none() {
+                match output.info.kind {
+                    LibraryImageOutputKind::Preview => preview_live = true,
+                    LibraryImageOutputKind::Detail => details_live += 1,
                 }
-                state.view.phase = LibraryImagePhase::PreparingPreview;
-            }
-            DemandKind::Detail(epoch) => {
-                state.current_epoch(epoch)?;
-                if state.view.original_metadata.is_none() {
-                    return Err(LibraryError::NotReady);
-                }
-                if state
-                    .outputs
-                    .iter()
-                    .filter(|output| {
-                        output.info.kind == LibraryImageOutputKind::Detail
-                            && output.media.session.inner.snapshot().close_result.is_none()
-                    })
-                    .count()
-                    >= 2
-                {
-                    return Err(LibraryError::Busy);
-                }
-                if state
-                    .active
-                    .as_ref()
-                    .is_some_and(|a| a.kind == DemandKind::Preview || a.kind == kind)
-                    || state
-                        .pending
-                        .as_ref()
-                        .is_some_and(|d| d.kind == DemandKind::Preview || d.kind == kind)
-                {
-                    return Err(LibraryError::Busy);
-                }
-                if let Some(active) = &state.active {
-                    active.cancel.cancel();
-                }
-                state.view.phase = LibraryImagePhase::LoadingDetail;
-                state.view.pending_epoch = Some(epoch);
             }
         }
+        let (task, kind) = self
+            .dispatch(
+                &mut state,
+                Input::Send(Intent::Request {
+                    kind,
+                    preview_live,
+                    details_live,
+                }),
+            )?
+            .ok_or(LibraryError::Worker)?;
         let (reply, receive) = oneshot::channel();
-        if let Some(previous) = state.pending.replace(Demand { kind, reply }) {
-            let _ = previous.reply.send(Err(LibraryError::Cancelled));
-        }
-        state.view.error = None;
-        self.publish(&state);
+        state.pending = Some(Demand { task, kind, reply });
         Ok(receive)
     }
 
     pub(super) fn source_changed(&self) {
-        let mut state = self.lock();
-        if state.closing {
-            return;
-        }
-        if let Some(generation) = state.validation_generation.checked_add(1) {
-            state.validation_generation = generation;
-            state.view.source_validation_pending = true;
-            self.publish(&state);
-        } else {
-            state.report.record(LibraryError::Worker);
-            self.seal(&mut state, Some(LibraryError::Worker));
-        }
+        let _ = self.dispatch(&mut self.lock(), Input::Send(Intent::SourceChanged));
     }
 
     pub(super) fn invalidate(&self, error: LibraryError) {
         let mut state = self.lock();
-        if !state.closing {
+        if !state.preview().closing() {
             if error != LibraryError::Cancelled {
                 state.report.record(error);
             }
@@ -375,37 +340,11 @@ impl Selection {
     }
 
     pub(super) fn begin_close(&self) {
-        let mut state = self.lock();
-        self.seal(&mut state, None);
+        self.seal(&mut self.lock(), None);
     }
 
     fn seal(&self, state: &mut State, error: Option<LibraryError>) {
-        if state.closing {
-            return;
-        }
-        state.closing = true;
-        state.view.phase = if error.is_some_and(|e| e != LibraryError::Cancelled) {
-            LibraryImagePhase::Failed
-        } else {
-            LibraryImagePhase::Closing
-        };
-        if let Some(error) = error {
-            state.view.error = Some(error);
-        }
-        state.view.pending_epoch = None;
-        if let Some(active) = &state.active {
-            active.cancel.cancel();
-        }
-        if let Some(pending) = state.pending.take() {
-            let _ = pending
-                .reply
-                .send(Err(error.unwrap_or(LibraryError::Closed)));
-        }
-        self.original.begin_close();
-        for output in &state.outputs {
-            output.media.begin_close();
-        }
-        self.publish(state);
+        let _ = self.dispatch(state, Input::Send(Intent::Close(error)));
     }
 
     pub(super) fn is_drained(&self) -> bool {
@@ -480,54 +419,7 @@ impl Selection {
 }
 
 impl State {
-    fn ensure_open(&self) -> Result<()> {
-        if self.closing {
-            Err(LibraryError::Closed)
-        } else {
-            Ok(())
-        }
+    fn preview(&self) -> &Preview {
+        self.store.state()
     }
-    fn current_epoch(&self, epoch: u64) -> Result<()> {
-        self.ensure_open()?;
-        if epoch == 0 || epoch != self.view.view_epoch {
-            return Err(LibraryError::Cancelled);
-        }
-        if self.view.viewport.is_none() {
-            return Err(LibraryError::NotReady);
-        }
-        Ok(())
-    }
-    fn current_demand(&self, kind: DemandKind) -> Result<()> {
-        self.ensure_open()?;
-        if let DemandKind::Detail(epoch) = kind {
-            self.current_epoch(epoch)?;
-        }
-        Ok(())
-    }
-}
-
-fn same_view(a: &ImageViewport, b: &ImageViewport) -> bool {
-    a.width == b.width
-        && a.height == b.height
-        && a.zoom == b.zoom
-        && a.center_x == b.center_x
-        && a.center_y == b.center_y
-}
-
-fn validate_view(view: &ImageViewport) -> Result<()> {
-    // The same finite image pipeline admission limits also apply before metadata is known.
-    if view.width == 0
-        || view.height == 0
-        || view.width > 4096
-        || view.height > 4096
-        || !view.zoom.is_finite()
-        || !(1.0..=64.0).contains(&view.zoom)
-        || !view.center_x.is_finite()
-        || !(0.0..=1.0).contains(&view.center_x)
-        || !view.center_y.is_finite()
-        || !(0.0..=1.0).contains(&view.center_y)
-    {
-        return Err(LibraryError::InvalidInput);
-    }
-    Ok(())
 }
