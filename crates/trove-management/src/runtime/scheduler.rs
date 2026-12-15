@@ -1095,6 +1095,11 @@ impl Management {
                     .unwrap_or(0);
             }
             let binding = self.store.binding(&run.command_id).await?;
+            let automatic_history = matches!(
+                &binding.request.incremental,
+                Some(weft_ingest::jobs::IncrementalDiscovery::Backfill { after, .. })
+                    if after == storage::HISTORY_MARKER
+            );
             // Admission may predate today's inventory. A never-claimed local
             // occurrence can be withdrawn and settled through the normal path
             // even if the plugin is unavailable. Running work keeps its lease.
@@ -1104,9 +1109,7 @@ impl Management {
                     if job.state == JobState::Pending && job.attempt == 0)
                 && (!Box::pin(self.store.inventory_allows_local_claim(&binding, &start)).await?
                     || (recovered
-                        && matches!(&binding.request.incremental,
-                            Some(weft_ingest::jobs::IncrementalDiscovery::Backfill {after, ..})
-                            if after == storage::HISTORY_MARKER)
+                        && automatic_history
                         && matches!(&record, JobRecord::Full(job) if never_claimed(job))
                         && Box::pin(self.due_before_recovery(
                             library,
@@ -1205,6 +1208,30 @@ impl Management {
                 // after the join because the worker may have acquired a lease.
                 let started_unclaimed = job.state == JobState::Pending && never_claimed(job);
                 record = self.ingest.jobs().query(&key).await?;
+                if automatic_history
+                    && failure.is_none()
+                    && matches!(&record, JobRecord::Full(current) if current.state == JobState::Completed)
+                    && let Some(mut guard) = account_guard.take()
+                {
+                    // The joined worker has released its route. Keep the command and
+                    // publication receipts for settlement, but let due peers run now.
+                    let saved = runs::Entity::update_many()
+                        .col_expr(runs::Column::State, Expr::val("projecting"))
+                        .filter(runs::Column::CommandId.eq(&run.command_id))
+                        .filter(runs::Column::State.eq(&run.state))
+                        .filter(runs::Column::FinishedAtMs.is_null())
+                        .exec(&self.store.connection)
+                        .await?;
+                    if saved.rows_affected != 1 {
+                        return Err(Error::Conflict);
+                    }
+                    guard.suppress_wake();
+                    guard.release();
+                    self.wake_subscription_scheduler();
+                    // Let the contract stop polling at the wake before the next SQL read.
+                    #[cfg(test)]
+                    tokio::task::yield_now().await;
+                }
                 if started_unclaimed
                     && let Some(code) = failure
                     && code != connectrpc::ErrorCode::Unauthenticated

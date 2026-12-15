@@ -7,6 +7,7 @@ use weft_plugin_sdk::{
 };
 
 const SOURCE: &str = "creator/history-file";
+const PEER: &str = "creator/peer";
 const FILE: &str = "earlier-file";
 const CONTENT: &[u8] = b"history bytes from the synthetic provider";
 const HEAD: &[u8] = b"\0ordinary\xff";
@@ -14,7 +15,10 @@ const CURSOR: &str = "opaque/頁+1";
 const SINCE: &str = "2026-01-01T00:00:00Z";
 
 #[derive(Clone)]
-struct HistoryPlugin(std::sync::mpsc::Sender<DiscoverRequest>);
+struct HistoryPlugin {
+    listings: std::sync::mpsc::Sender<DiscoverRequest>,
+    read_barrier: Option<Arc<tokio::sync::Barrier>>,
+}
 
 fn history_file() -> Target {
     let metadata = json!({
@@ -52,8 +56,8 @@ impl Plugin for HistoryPlugin {
         request: DiscoverRequest,
     ) -> std::result::Result<DiscoveryStream, ConnectError> {
         let entry = match request.target.as_str() {
-            SOURCE => Target {
-                id: SOURCE.into(),
+            SOURCE | PEER => Target {
+                id: request.target.clone(),
                 display_name: "Creator".into(),
                 directory: true,
                 version: "v1".into(),
@@ -89,7 +93,7 @@ impl Plugin for HistoryPlugin {
                     }
                 }
             };
-            self.0.send(request).unwrap();
+            self.listings.send(request).unwrap();
         }
         Ok(Box::pin(futures::stream::iter([Ok(frame)])))
     }
@@ -101,6 +105,10 @@ impl Plugin for HistoryPlugin {
     ) -> std::result::Result<PluginStream, ConnectError> {
         if request.target.id != FILE {
             return Err(ConnectError::invalid_argument("unexpected read target"));
+        }
+        if let Some(barrier) = &self.read_barrier {
+            barrier.wait().await;
+            barrier.wait().await;
         }
         Ok(Box::pin(futures::stream::iter([
             Ok(ReadFrame {
@@ -153,12 +161,17 @@ async fn assert_persisted_file(host: &TestHost) {
     assert_eq!(tokio::fs::read(path).await.unwrap(), CONTENT);
 }
 
-async fn history_subscription(host: &TestHost) -> SubscriptionKey {
+async fn history_subscription(
+    host: &TestHost,
+    target: &str,
+    account: Option<String>,
+    checkpoint: &[u8],
+) -> SubscriptionKey {
     let mut draft = base_draft(
         &host.management.store.node_id,
         CAPABLE_PROVIDER,
-        SOURCE,
-        None,
+        target,
+        account,
     );
     draft.config.enabled = false;
     draft.config.filters.include_attachments = Some(true);
@@ -182,6 +195,7 @@ async fn history_subscription(host: &TestHost) -> SubscriptionKey {
     host.management
         .seed_subscription_runtime(SeedSubscriptionRuntimeRequest {
             key: Some(key.clone()).into(),
+            checkpoint: checkpoint.to_vec(),
             skip_keys: vec!["skip".into()],
             retry_keys: vec![FILE.into()],
             ..Default::default()
@@ -203,11 +217,14 @@ async fn history_subscription(host: &TestHost) -> SubscriptionKey {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn automatic_history_publishes_over_uds_and_preserves_the_next_incremental_request() {
     let (tx, listings) = std::sync::mpsc::channel();
-    let plugin = HistoryPlugin(tx);
+    let plugin = HistoryPlugin {
+        listings: tx,
+        read_barrier: None,
+    };
     let now = utc_ms("2026-12-15T00:00:00Z");
     let mut host = TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
     host.attach_plugin(plugin.clone()).await;
-    let key = history_subscription(&host).await;
+    let key = history_subscription(&host, SOURCE, None, &[]).await;
     let run = async |host: &TestHost, history: bool| {
         host.management
             .check_subscription_mode_for_test(SPACE, &key.item_id, history)
@@ -301,6 +318,165 @@ async fn automatic_history_publishes_over_uds_and_preserves_the_next_incremental
     assert_eq!(end.next_check_at_ms, fresh.next_check_at_ms);
     assert!(end.backfills[0].completed);
     assert_eq!(end.backfills[0].history.batches, 2);
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn joined_history_yields_to_incremental_before_projection_and_recovers() {
+    use crate::store::{entities::subscription_run as runs, subscriptions::state_in};
+    use futures::FutureExt;
+    use weft_ingest::jobs::{JobRecord, JobState};
+
+    let now = utc_ms("2026-12-15T00:00:00Z");
+    let mut host = TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
+    let (tx, listings) = std::sync::mpsc::channel();
+    let read = Arc::new(tokio::sync::Barrier::new(2));
+    host.attach_plugin(HistoryPlugin {
+        listings: tx,
+        read_barrier: Some(read.clone()),
+    })
+    .await;
+    let management = &host.management;
+    let store = &management.store;
+    let account = create_account(store, CAPABLE_PROVIDER, "history")
+        .await
+        .account
+        .id
+        .to_string();
+    let key = history_subscription(&host, SOURCE, Some(account.clone()), &[]).await;
+    management
+        .check_subscription_for_test(SPACE, &key.item_id)
+        .await
+        .unwrap();
+    assert_eq!(listings.try_recv().unwrap().target, SOURCE);
+    let before = {
+        let history = management.check_subscription_mode_for_test(SPACE, &key.item_id, true);
+        tokio::pin!(history);
+        tokio::select! {
+            _ = read.wait() => {}
+            result = &mut history => panic!("history ended before read: {result:?}"),
+        }
+        let request = listings.try_recv().unwrap();
+        assert!(matches!(
+            &request.incremental.start,
+            Some(Boundary::Backfill(_))
+        ));
+        let before = state_in(&store.connection, &key).await.unwrap();
+        let command = before.active_command_id.as_ref().unwrap();
+        let job_key = crate::store::job_key(command).unwrap();
+        let jobs = host._ingest.jobs();
+        assert!(
+            matches!(jobs.query(&job_key).await.unwrap(), JobRecord::Full(job)
+            if job.state == JobState::Running && job.lease_until_ms.is_some())
+        );
+        let peer = history_subscription(&host, PEER, Some(account.clone()), HEAD).await;
+        management
+            .check_subscription_for_test(SPACE, &peer.item_id)
+            .await
+            .unwrap();
+        assert!(management.account_slot_has_waiters_for_test(&account));
+        assert!(
+            store
+                .has_active_account_run(&store.node_id, &account, &peer.item_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            state_in(&store.connection, &peer)
+                .await
+                .unwrap()
+                .active_command_id
+                .is_none()
+        );
+
+        // Join the owned transfer without polling its scheduler observer. This leaves
+        // the file for the authoritative final drain instead of live projection.
+        read.wait().await;
+        assert_eq!(management.wait(command).await.unwrap().state, "completed");
+        assert!(management.account_slot_has_waiters_for_test(&account));
+        // Discard any coalesced setup wake before observing the handoff.
+        let _ = store.schedule_changed.notified().now_or_never();
+        tokio::select! {
+            biased;
+            _ = store.schedule_changed.notified() => {}
+            result = &mut history => panic!("history settled before waking its peer: {result:?}"),
+        }
+        let run = runs::Entity::find_by_id(command)
+            .one(&store.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.state, "projecting");
+        assert!(run.finished_at_ms.is_none() && run.error.is_none());
+        assert!(
+            !store
+                .has_active_account_run(&store.node_id, &account, &peer.item_id)
+                .await
+                .unwrap()
+        );
+        assert_eq!(state_in(&store.connection, &key).await.unwrap(), before);
+        assert_eq!(
+            jobs.pending_projections(&job_key, "", 1)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // A second history admission cannot replace the command. The due peer
+        // can finish a real incremental listing while the old projection is held.
+        management
+            .check_subscription_mode_for_test(SPACE, &key.item_id, true)
+            .await
+            .unwrap();
+        management
+            .check_subscription_for_test(SPACE, &peer.item_id)
+            .await
+            .unwrap();
+        let request = listings.try_recv().unwrap();
+        assert_eq!(request.target, PEER);
+        assert!(
+            matches!(&request.incremental.start, Some(Boundary::Checkpoint(bytes)) if bytes == HEAD)
+        );
+        assert_eq!(
+            state_in(&store.connection, &peer)
+                .await
+                .unwrap()
+                .checkpoint_bytes,
+            b"new-head"
+        );
+        assert_eq!(state_in(&store.connection, &key).await.unwrap(), before);
+        before
+    };
+
+    // Interrupt the observer and reopen without registering the plugin.
+    let root = host.close().await;
+    let host = TestHost::open_with_time(root, Some(now + 1)).await;
+    host.management
+        .check_subscription_for_test(SPACE, &key.item_id)
+        .await
+        .unwrap();
+    let store = &host.management.store;
+    let recovered = runtime_wire(&state_in(&store.connection, &key).await.unwrap()).unwrap();
+    assert!(recovered.active_command_id.is_none());
+    assert_eq!(recovered.checkpoint, HEAD);
+    assert_eq!(recovered.retry_keys, [FILE]);
+    assert_eq!(recovered.next_check_at_ms, before.next_check_at_ms);
+    let window = &recovered.backfills[0];
+    assert_eq!(window.history.batches, 1);
+    assert_eq!(window.history.published, 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&window.through).unwrap(),
+        json!({"cursor": CURSOR, "since": SINCE})
+    );
+    let run = runs::Entity::find_by_id(before.active_command_id.unwrap())
+        .one(&store.connection)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.state, "completed");
+    assert!(run.finished_at_ms.is_some());
+    assert_persisted_file(&host).await;
     host.close().await;
 }
 
