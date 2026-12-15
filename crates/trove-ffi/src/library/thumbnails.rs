@@ -2,6 +2,7 @@
 pub(super) mod control;
 mod output;
 pub(super) mod reconcile;
+mod rows;
 #[cfg(test)]
 mod tests;
 pub(super) mod window;

@@ -159,6 +159,16 @@ impl Directory {
         }
     }
 
+    pub fn visible(&self, revision: u64, entries: &[LibraryEntry]) -> Result<()> {
+        self.ready()?;
+        if self.page.revision != revision
+            || entries.iter().any(|row| !self.page.entries.contains(row))
+        {
+            return Err(LibraryError::VersionChanged);
+        }
+        Ok(())
+    }
+
     pub fn resolve(&self, target: &Target) -> Result<LibraryEntry> {
         self.ready()?;
         let mut rows = self.page.entries.iter().filter(|row| match target {

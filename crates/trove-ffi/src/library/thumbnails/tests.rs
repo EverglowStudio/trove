@@ -1,7 +1,7 @@
-use super::{window::*, *};
+use super::{rows::*, window::Thumbnails, *};
 use crate::library::{LibraryFile, LibraryItemKind};
 
-fn row(item: &str, edge: Option<&str>) -> LibraryEntry {
+pub(super) fn row(item: &str, edge: Option<&str>) -> LibraryEntry {
     LibraryEntry {
         item_id: item.into(),
         entry_id: edge.map(str::to_owned),
@@ -40,32 +40,39 @@ fn admission_keeps_parallel_entries_distinct_and_checks_the_complete_file() {
 fn identity_order_controls_epoch_while_metadata_refresh_keeps_the_owned_rows() {
     let a = row("a", None);
     let b = row("b", None);
-    let mut window = Thumbnails::default();
-    let first = window.install(1, vec![a.clone(), b.clone()]).unwrap();
-    let ids: Vec<_> = window.rows.iter().map(|row| row.id).collect();
+    let mut window = Thumbnails::new(Default::default());
+    let first = window.install(vec![a.clone(), b.clone()]).unwrap();
+    let ids: Vec<_> = window.state().rows.iter().map(|row| row.id).collect();
     let mut renamed = a.clone();
     renamed.display_name = "new title".into();
+    assert_eq!(window.install(vec![renamed.clone(), b.clone()]), Ok(first));
     assert_eq!(
-        window.install(2, vec![renamed.clone(), b.clone()]),
-        Ok(first)
-    );
-    assert_eq!(
-        window.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+        window
+            .state()
+            .rows
+            .iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>(),
         ids
     );
-    let second = window.install(2, vec![b, renamed]).unwrap();
+    let second = window.install(vec![b, renamed]).unwrap();
     assert!(second > first);
     assert_eq!(
-        window.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+        window
+            .state()
+            .rows
+            .iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>(),
         [ids[1], ids[0]]
     );
     window.withdraw();
-    assert_eq!(window.install(3, vec![a.clone()]), Err(LibraryError::Busy));
+    assert_eq!(window.install(vec![a.clone()]), Err(LibraryError::Busy));
     let old_done = window.done.clone();
     window.finish_close();
     let retained = old_done.completed().unwrap();
     assert!(retained.operation_settled && retained.media_drained);
-    window.install(3, vec![a]).unwrap();
+    window.install(vec![a]).unwrap();
     assert_eq!(old_done.completed().as_ref(), Some(&retained));
     assert!(window.done.completed().is_none());
 }
@@ -100,10 +107,13 @@ async fn reap_retains_media_cleanup_once_in_the_window_and_parent() {
         });
         {
             let mut state = fixture.shared.lock();
-            state.thumbnails.install(1, vec![entry]).unwrap();
-            state.thumbnails.rows[0].phase = LibraryThumbnailPhase::Ready;
-            state.thumbnails.rows[0].output =
-                Some(Arc::new(TroveLibraryThumbnail { inner: output }));
+            state.thumbnails.install(vec![entry]).unwrap();
+            let (task, _) = state.thumbnails.prepare().unwrap();
+            assert!(
+                state
+                    .thumbnails
+                    .prepared(task, Ok(Arc::new(TroveLibraryThumbnail { inner: output })))
+            );
             state.thumbnails.withdraw();
         }
         control::reap(&fixture.shared);

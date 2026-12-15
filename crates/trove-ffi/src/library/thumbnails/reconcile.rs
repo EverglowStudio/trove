@@ -1,7 +1,7 @@
 //! A single current-anchor query, followed by full source/publication proofs.
 use super::{
     control::verify_file,
-    window::{Result, same_source},
+    rows::{Result, same_source},
 };
 use crate::library::{
     LIBRARY_PAGE_SIZE, LibraryEntry, LibraryError,
@@ -46,12 +46,13 @@ pub(in crate::library) fn start(
         };
         let rows = state
             .thumbnails
+            .state()
             .rows
             .iter()
             .map(|row| RowProof {
                 id: row.id,
                 source: row.source.clone(),
-                output: row.output.as_ref().map(|output| {
+                output: state.thumbnails.outputs.get(&row.id).map(|output| {
                     (
                         output.inner.published_item.clone(),
                         output.inner.published_file.clone(),

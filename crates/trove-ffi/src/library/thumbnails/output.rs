@@ -1,4 +1,4 @@
-use super::window::{Result, same_source};
+use super::rows::{Result, same_source};
 use crate::library::{
     LibraryEntry, LibraryError, LibraryThumbnailPhase,
     runtime::{Media, Shared},
@@ -40,12 +40,14 @@ impl Output {
         if let Some(error) = *self.sealed.lock().unwrap_or_else(|e| e.into_inner()) {
             return Err(error);
         }
-        if state.directory().navigation_epoch != self.navigation || state.thumbnails.epoch != epoch
+        if state.directory().navigation_epoch != self.navigation
+            || state.thumbnails.state().epoch != epoch
         {
             return Err(LibraryError::Cancelled);
         }
         let row = state
             .thumbnails
+            .state()
             .rows
             .iter()
             .find(|row| row.id == self.row)
@@ -53,13 +55,14 @@ impl Output {
         if !same_source(&row.source, &self.source) {
             return Err(LibraryError::VersionChanged);
         }
-        if state.thumbnails.pending || state.directory().page.loading {
+        if state.directory().pending || state.directory().page.loading {
             return Err(LibraryError::NotReady);
         }
         if row.phase != LibraryThumbnailPhase::Ready
-            || row
-                .output
-                .as_ref()
+            || state
+                .thumbnails
+                .outputs
+                .get(&self.row)
                 .is_none_or(|output| !std::ptr::eq(output.inner.as_ref(), self))
         {
             return Err(row.error.unwrap_or(LibraryError::Cancelled));

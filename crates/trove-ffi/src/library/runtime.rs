@@ -620,6 +620,7 @@ impl Drop for Runtime {
 
 impl Shared {
     fn new() -> Self {
+        let metrics = super::metrics::Sink::default();
         let state = State {
             directory: Store::new(Directory::default()),
             media: Vec::new(),
@@ -628,14 +629,14 @@ impl Shared {
             failure: None,
             cleanup_failures: Vec::new(),
             media_close_failed: false,
-            thumbnails: Thumbnails::default(),
+            thumbnails: Thumbnails::new(metrics.clone()),
             foreground: false,
             control_uncertain: false,
         };
         let views = watch::channel(state.view()).0;
         Self {
             state: Mutex::new(state),
-            metrics: Default::default(),
+            metrics,
             views,
             wake: Notify::new(),
             stop: CancellationToken::new(),
@@ -685,11 +686,9 @@ impl Shared {
                 Fact::Loaded | Fact::Selected => {}
             }
         }
-        state.thumbnails.pending = state.directory().pending;
-        if !state.thumbnails.pending {
-            state.thumbnails.revision = transition.view.revision;
-        }
-        let view = transition.view.with_thumbnails(state.thumbnails.view());
+        let view = transition
+            .view
+            .with_thumbnails(state.thumbnails.view(state.directory()));
         self.views.send_if_modified(|old| {
             if *old == view {
                 false
@@ -883,7 +882,7 @@ impl State {
         self.directory()
             .page
             .clone()
-            .with_thumbnails(self.thumbnails.view())
+            .with_thumbnails(self.thumbnails.view(self.directory()))
     }
 }
 fn queue_error<T>(error: mpsc::error::TrySendError<T>) -> LibraryError {

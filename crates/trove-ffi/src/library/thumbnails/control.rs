@@ -1,7 +1,8 @@
 use super::{
     LibraryThumbnailPhase as Phase, LibraryThumbnailsCloseReport, TroveLibraryThumbnail,
     output::Output,
-    window::{Active, Result, same_source, validate_entries},
+    rows::{Result, same_source},
+    window::Active,
 };
 use crate::library::{
     LIBRARY_MAX_MEDIA, LibraryEntry, LibraryError,
@@ -30,26 +31,13 @@ impl Runtime {
         if entries.is_empty() {
             state.thumbnails.withdraw();
             self.shared.publish(&state);
-            return Ok(state.thumbnails.epoch);
+            return Ok(state.thumbnails.state().epoch);
         }
-        validate_entries(&entries)?;
-        if state.thumbnails.closing {
-            return Err(LibraryError::Busy);
-        }
-        if state.directory().page.loading || state.thumbnails.pending {
-            return Err(LibraryError::NotReady);
-        }
-        if state.directory().page.revision != revision
-            || entries
-                .iter()
-                .any(|entry| !state.directory().page.entries.contains(entry))
-        {
-            return Err(LibraryError::VersionChanged);
-        }
+        state.directory().visible(revision, &entries)?;
         if state.control_uncertain {
             return Err(LibraryError::Unavailable);
         }
-        let epoch = state.thumbnails.install(revision, entries)?;
+        let epoch = state.thumbnails.install(entries)?;
         self.shared.publish(&state);
         Ok(epoch)
     }
@@ -58,21 +46,27 @@ impl Runtime {
         let output = {
             let state = self.shared.lock();
             state.ensure_open()?;
-            if epoch != state.thumbnails.epoch {
+            if epoch != state.thumbnails.state().epoch {
                 return Err(LibraryError::Cancelled);
             }
-            if state.thumbnails.pending || state.directory().page.loading {
+            if state.directory().pending || state.directory().page.loading {
                 return Err(LibraryError::NotReady);
             }
             let row = state
                 .thumbnails
+                .state()
                 .rows
                 .get(index as usize)
                 .ok_or(LibraryError::InvalidInput)?;
             if row.phase != Phase::Ready {
                 return Err(row.error.unwrap_or(LibraryError::NotReady));
             }
-            row.output.clone().ok_or(LibraryError::NotReady)?
+            state
+                .thumbnails
+                .outputs
+                .get(&row.id)
+                .cloned()
+                .ok_or(LibraryError::NotReady)?
         };
         output.ensure_current(epoch)?;
         Ok(output)
@@ -126,14 +120,7 @@ impl Shared {
                 return Err(LibraryError::Busy);
             }
             state.foreground = true;
-            if let Some(active) = &state.thumbnails.active {
-                active.cancel.cancel();
-            }
-            for row in &mut state.thumbnails.rows {
-                if matches!(row.phase, Phase::Pending | Phase::Preparing) {
-                    row.phase = Phase::Yielded;
-                }
-            }
+            state.thumbnails.foreground();
             self.publish(&state);
         }
         let guard = Foreground {
@@ -195,6 +182,7 @@ impl Shared {
 
 #[derive(Clone)]
 struct Key {
+    task: rust_state::TaskId,
     row: u64,
     navigation: u64,
     source: LibraryEntry,
@@ -210,8 +198,8 @@ pub(in crate::library) fn start(
         let mut state = shared.lock();
         if state.directory().page.closing
             || state.directory().page.loading
-            || state.thumbnails.pending
-            || state.thumbnails.closing
+            || state.directory().pending
+            || state.thumbnails.state().closing
             || state.foreground
             || state.control_uncertain
             || state.thumbnails.active.is_some()
@@ -221,34 +209,28 @@ pub(in crate::library) fn start(
         state.prune();
         let available = state.media.len() + state.reserved < LIBRARY_MAX_MEDIA;
         if !available {
-            let mut changed = false;
-            for row in &mut state.thumbnails.rows {
-                if row.phase == Phase::Pending {
-                    row.phase = Phase::Yielded;
-                    changed = true;
-                }
-            }
-            if changed {
+            if state
+                .thumbnails
+                .state()
+                .rows
+                .iter()
+                .any(|row| row.phase == Phase::Pending)
+            {
+                state.thumbnails.foreground();
                 shared.publish(&state);
             }
             return None;
         }
-        let navigation = state.directory().navigation_epoch;
-        let row = state
-            .thumbnails
-            .rows
-            .iter_mut()
-            .find(|row| matches!(row.phase, Phase::Pending | Phase::Yielded))?;
-        row.phase = Phase::Preparing;
-        row.error = None;
+        let (task, work) = state.thumbnails.prepare()?;
         let key = Key {
-            row: row.id,
-            navigation,
-            source: row.source.clone(),
+            task,
+            row: work.row,
+            navigation: state.directory().navigation_epoch,
+            source: work.source,
         };
         let cancel = CancellationToken::new();
         state.thumbnails.active = Some(Active {
-            row: key.row,
+            task,
             cancel: cancel.clone(),
         });
         state.reserved += 1;
@@ -298,21 +280,7 @@ pub(in crate::library) fn start(
                 }
                 state.remember_failure(primary, failure.cleanup);
             }
-            let yielded = state.foreground && primary == LibraryError::Cancelled;
-            if let Some(row) = state
-                .thumbnails
-                .rows
-                .iter_mut()
-                .find(|row| row.id == key.row)
-            {
-                if yielded {
-                    row.phase = Phase::Yielded;
-                    row.error = None;
-                } else if row.error.is_none() {
-                    row.phase = Phase::Failed;
-                    row.error = Some(primary);
-                }
-            }
+            state.thumbnails.prepared(key.task, Err(primary));
         }
         shared.publish(&state);
     }))
@@ -337,6 +305,7 @@ fn current(shared: &Shared, key: &Key, cancel: &CancellationToken) -> Result<Opt
     }
     if !state
         .thumbnails
+        .state()
         .rows
         .iter()
         .any(|row| row.id == key.row && same_source(&row.source, &key.source))
@@ -344,7 +313,7 @@ fn current(shared: &Shared, key: &Key, cancel: &CancellationToken) -> Result<Opt
         return Err(LibraryError::Cancelled);
     }
     Ok(
-        (!state.thumbnails.pending && !state.directory().page.loading)
+        (!state.directory().pending && !state.directory().page.loading)
             .then_some(state.directory().generation),
     )
 }
@@ -485,21 +454,20 @@ async fn prepare(
             drop(state);
             continue;
         }
-        if state.thumbnails.pending || state.directory().generation != generation {
+        if state.directory().pending || state.directory().generation != generation {
             continue;
         }
-        if let Some(row) = state
-            .thumbnails
-            .rows
-            .iter_mut()
-            .find(|row| row.id == key.row && same_source(&row.source, &key.source))
-        {
-            row.output = Some(Arc::new(TroveLibraryThumbnail { inner: output }));
-            row.phase = Phase::Ready;
-            row.error = None;
+        if state.thumbnails.prepared(
+            key.task,
+            Ok(Arc::new(TroveLibraryThumbnail {
+                inner: output.clone(),
+            })),
+        ) {
             shared.publish(&state);
             return Ok(());
         }
+        // A retired task owns its candidate until the cancellation path above drains it.
+        cancel.cancel();
     }
 }
 
@@ -543,23 +511,7 @@ async fn derive(
 /// Observe close_result, not a requested Close or a hidden output, to reclaim slots.
 pub(in crate::library) fn reap(shared: &Shared) {
     let mut state = shared.lock();
-    let mut retired = Vec::new();
-    for row in &mut state.thumbnails.rows {
-        if let Some(output) = &row.output
-            && matches!(
-                output.inner.media.session.inner.snapshot().phase,
-                weft_media::MediaPhase::Closing | weft_media::MediaPhase::Closed
-            )
-        {
-            output.inner.seal(LibraryError::Closed);
-            retired.push(output.inner.clone());
-            row.output = None;
-            row.phase = Phase::Failed;
-            row.error = Some(LibraryError::Closed);
-        }
-    }
-    let changed = !retired.is_empty();
-    state.thumbnails.draining.extend(retired);
+    let changed = state.thumbnails.reap_outputs();
     let mut completed = Vec::new();
     state.thumbnails.draining.retain(|output| {
         if let Some(result) = output.media.session.inner.snapshot().close_result {
@@ -569,7 +521,7 @@ pub(in crate::library) fn reap(shared: &Shared) {
             true
         }
     });
-    let closing = state.thumbnails.closing;
+    let closing = state.thumbnails.state().closing;
     for (_, result) in &completed {
         for error in crate::library::error::media_close_errors(result) {
             state.thumbnails.media_failed = true;
@@ -577,7 +529,7 @@ pub(in crate::library) fn reap(shared: &Shared) {
         }
     }
     state.thumbnails.finish_close();
-    if changed || !completed.is_empty() || closing != state.thumbnails.closing {
+    if changed || !completed.is_empty() || closing != state.thumbnails.state().closing {
         shared.publish(&state);
     }
     drop(state);
