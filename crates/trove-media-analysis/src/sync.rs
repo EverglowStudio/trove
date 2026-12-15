@@ -26,11 +26,12 @@ use tokio::sync::{Mutex, mpsc, watch};
 use trove_core::library::{
     ItemContentKind, ItemEdge, ItemEdgePredicate, ItemFilter, ItemMutation, ItemOrderTarget,
     ItemPredicate, ItemProperties, ItemPropertyFilter, ItemPropertyOperator, ItemQuery,
-    ItemQueryScope, ItemRef, ItemRelationDirection, ItemScalar, Library,
+    ItemQueryPageRequest, ItemQueryScope, ItemReadVersion, ItemRef, ItemRelationDirection,
+    ItemScalar, Library,
     catalog::{
         ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, CATALOG_TYPE, CONFIRMED_PROPERTY,
-        ChangeSummaryBatchPacker, ChangeSummaryBudgetLimits, EXTERNAL_ID_PROPERTY, ExternalId,
-        FILE_TYPE, SOURCE_PROPERTY,
+        ChangeSummaryBatchPacker, ChangeSummaryBudget, ChangeSummaryBudgetLimits,
+        EXTERNAL_ID_PROPERTY, ExternalId, FILE_TYPE, SOURCE_PROPERTY,
         facts::MEDIA_KIND,
         schema::{
             MEDIA_ANALYSIS_VERSION, MEDIA_ANALYZED_HASH, MEDIA_BITRATE_BPS, MEDIA_CLARITY_FLAGS,
@@ -47,10 +48,9 @@ use trove_core::library::{
 };
 use weft_core::{
     ConnectError,
-    items::{ItemPropertyMutation, ItemPropertyValue},
+    items::{ItemPropertyMutation, ItemPropertyValue, MAX_ITEM_MUTATIONS, MAX_ITEM_PAGE},
 };
 
-const MAX_INLINE_CLUSTER_CREATE_MEMBERS: usize = 24;
 const ADAPTIVE_RTT_THRESHOLD_MS: u64 = 500;
 const ADAPTIVE_MAX_BACKOFF_MS: u64 = 10_000;
 
@@ -1205,12 +1205,10 @@ async fn recluster_and_flush(
     Ok(())
 }
 
-/// Build the per-file `EditProperties` mutation setting all 13 `trove:media:*` properties.
-pub fn build_lane1_file_mutation(file: &PendingLane1File) -> Result<ItemMutation, ConnectError> {
+fn lane1_properties(file: &PendingLane1File) -> Result<ItemProperties, ConnectError> {
     let summary_val: Value = serde_json::from_str(&file.vpdq_summary_json)
         .map_err(|e| ConnectError::invalid_argument(format!("invalid vpdq_summary json: {e}")))?;
-    let mut mutations = Vec::with_capacity(13);
-    for (key, val) in [
+    Ok([
         (MEDIA_ANALYZED_HASH, Value::from(file.cas_hash.clone())),
         (MEDIA_ANALYSIS_VERSION, Value::from(file.analysis_version)),
         (MEDIA_FP_ALGO, Value::from(file.fp_algo.clone())),
@@ -1226,27 +1224,38 @@ pub fn build_lane1_file_mutation(file: &PendingLane1File) -> Result<ItemMutation
         (MEDIA_CODEC, Value::from(file.codec.clone())),
         (MEDIA_BITRATE_BPS, Value::from(file.bitrate_bps)),
         (MEDIA_FPS_MILLI, Value::from(file.fps_milli)),
-    ] {
-        mutations.push(ItemPropertyMutation::MapSet {
-            path: Vec::new(),
-            key: key.into(),
-            value: ItemPropertyValue::Json(val),
-        });
-    }
-    // Store `vpdq_summary` as a single atomic register so re-analysis creates zero CRDT list churn.
-    mutations.push(ItemPropertyMutation::MapSet {
-        path: Vec::new(),
-        key: MEDIA_VPDQ_SUMMARY.into(),
-        value: ItemPropertyValue::Atomic(summary_val),
-    });
-
-    Ok(ItemMutation::EditProperties {
-        item: ItemRef::Id(file.file_item_id.clone()),
-        mutations,
-    })
+        (MEDIA_VPDQ_SUMMARY, summary_val),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect())
 }
 
-/// Flush pending Lane 1 per-file `trove:media:*` updates in `ChangeSummaryBatchPacker` batches.
+fn lane1_mutation(file: &PendingLane1File, properties: ItemProperties) -> ItemMutation {
+    let mutations = properties
+        .into_iter()
+        .map(|(key, value)| {
+            // Keep the summary in one register to avoid CRDT list churn.
+            let value = if key == MEDIA_VPDQ_SUMMARY {
+                ItemPropertyValue::Atomic(value)
+            } else {
+                ItemPropertyValue::Json(value)
+            };
+            ItemPropertyMutation::MapSet {
+                path: Vec::new(),
+                key,
+                value,
+            }
+        })
+        .collect();
+    ItemMutation::EditProperties {
+        item: ItemRef::Id(file.file_item_id.clone()),
+        mutations,
+    }
+}
+
+/// Flush Lane 1 in receipt order. An atomic JSON register still contributes
+/// every removed descendant to the change summary when it is overwritten.
 pub async fn flush_lane1_files(
     library: &Library,
     state: &mut StateDb,
@@ -1255,60 +1264,132 @@ pub async fn flush_lane1_files(
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<usize, SyncError> {
     let pending = state.list_pending_lane1_files(media_kind)?;
-    if pending.is_empty() {
-        return Ok(0);
-    }
-
-    let limits = ChangeSummaryBudgetLimits::default();
-    let mut packer: ChangeSummaryBatchPacker<(String, String, i64, String, i64)> =
-        ChangeSummaryBatchPacker::new(limits)?;
-    for file in pending {
-        let mutation = build_lane1_file_mutation(&file)?;
-        packer.push(
-            (
-                file.file_item_id,
-                file.cas_hash,
-                file.analysis_version,
-                file.analysis_digest,
-                file.sync_revision,
-            ),
-            vec![mutation],
-        )?;
-    }
-
-    let batches = packer.finish();
     let mut flushed = 0usize;
-    for batch in batches {
+    for files in pending.chunks(MAX_ITEM_PAGE as usize) {
         if *shutdown.borrow() {
             return Err(SyncError::Cancelled);
         }
-        let mutations = batch.flattened_mutations();
-        let revisions: Vec<(&str, i64)> = batch
-            .units
+        let desired = files
             .iter()
-            .map(|((file_id, _, _, _, rev), _)| (file_id.as_str(), *rev))
-            .collect();
-        let command_id =
-            deterministic_command_id("trove:media-analysis:file-v1", &revisions, &mutations)?;
-        let started = Instant::now();
-        let result = library.apply(command_id, None, mutations).await?;
-        let rtt = started.elapsed();
-        if !result.receipt.applied || !result.receipt.durable {
-            return Err(SyncError::Connect(ConnectError::internal(
-                "Lane 1 Apply was not durably acknowledged",
-            )));
+            .map(lane1_properties)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut expected = library.state().await?;
+        let page = library
+            .query_page(ItemQueryPageRequest {
+                query: ItemQuery {
+                    scope: ItemQueryScope::All,
+                    predicate: ItemPredicate::Ids {
+                        ids: files.iter().map(|file| file.file_item_id.clone()).collect(),
+                    },
+                    order: Vec::new(),
+                },
+                paths: desired[0].keys().map(|key| vec![key.clone()]).collect(),
+                after: String::new(),
+                limit: MAX_ITEM_PAGE,
+            })
+            .await?;
+        if page.version != ItemReadVersion::from(&expected)
+            || page.page.entries.len() != files.len()
+        {
+            return Err(
+                ConnectError::aborted("catalog changed while reading pending media files").into(),
+            );
         }
-        let synced: Vec<(String, String, i64, String)> = batch
-            .units
-            .into_iter()
-            .map(|((id, hash, ver, digest, _), _)| (id, hash, ver, digest))
-            .collect();
-        flushed += synced.len();
-        state.mark_lane1_synced(&synced)?;
-        pacer.pace_after_apply(rtt, shutdown).await?;
-    }
+        let mut snapshots = BTreeMap::new();
+        let mut packer = ChangeSummaryBatchPacker::with_defaults();
+        let mut already_applied = Vec::new();
+        // Both the state query and the explicit-ID graph query order by UUID.
+        for (((file, properties), entry), row) in files
+            .iter()
+            .zip(desired)
+            .zip(page.page.entries)
+            .zip(page.properties)
+        {
+            if entry.item.id != file.file_item_id
+                || entry
+                    .item
+                    .file
+                    .as_ref()
+                    .is_none_or(|f| f.hash != file.cas_hash)
+            {
+                return Err(ConnectError::aborted("pending media file version changed").into());
+            }
+            let previous: ItemProperties = row
+                .values
+                .into_iter()
+                .filter_map(|value| Some((value.path.into_iter().next()?, value.value?)))
+                .collect();
+            if previous == properties {
+                // A previous run may have stopped after Apply but before marking SQLite.
+                already_applied.push(lane1_receipt(file));
+                continue;
+            }
+            snapshots.insert(entry.item.id, previous);
+            packer.push_with_snapshots(file, vec![lane1_mutation(file, properties)], &snapshots)?;
+        }
+        if !already_applied.is_empty() {
+            state.mark_lane1_synced(&already_applied)?;
+            flushed += already_applied.len();
+        }
 
+        for batch in packer.finish() {
+            if *shutdown.borrow() {
+                return Err(SyncError::Cancelled);
+            }
+            let mutations = batch.flattened_mutations();
+            let mut revisions = vec![(expected.epoch.as_str(), expected.change_head as i64)];
+            revisions.extend(
+                batch
+                    .units
+                    .iter()
+                    .map(|(file, _)| (file.file_item_id.as_str(), file.sync_revision)),
+            );
+            let command_id =
+                deterministic_command_id("trove:media-analysis:file-v1", &revisions, &mutations)?;
+            let started = Instant::now();
+            let result = library
+                .apply(command_id, Some(expected.applied_version), mutations)
+                .await?;
+            let rtt = started.elapsed();
+            if !result.receipt.applied || !result.receipt.durable {
+                return Err(
+                    ConnectError::internal("Lane 1 Apply was not durably acknowledged").into(),
+                );
+            }
+            if result.receipt.duplicate {
+                return Err(
+                    ConnectError::aborted("media analysis batch was concurrently applied").into(),
+                );
+            }
+            expected = result.state;
+            let synced: Vec<_> = batch
+                .units
+                .into_iter()
+                .map(|(file, _)| lane1_receipt(file))
+                .collect();
+            state.mark_lane1_synced(&synced)?;
+            flushed += synced.len();
+            pacer.pace_after_apply(rtt, shutdown).await?;
+        }
+    }
     Ok(flushed)
+}
+
+fn lane1_receipt(file: &PendingLane1File) -> (String, String, i64, String) {
+    (
+        file.file_item_id.clone(),
+        file.cas_hash.clone(),
+        file.analysis_version,
+        file.analysis_digest.clone(),
+    )
+}
+
+// Keep a whole cluster in one command whenever its actual changes fit.
+// Adding a member costs a relation record; removing it only touches endpoints.
+fn cluster_fits(mutations: &[ItemMutation]) -> bool {
+    mutations.len() <= MAX_ITEM_MUTATIONS
+        && ChangeSummaryBudget::from_mutations(mutations)
+            .fits_limits(&ChangeSummaryBudgetLimits::default())
 }
 
 /// Flush all dirty Lane 2 clusters (`trove:similarity_cluster` + `trove:similarity_member`)
@@ -1341,85 +1422,75 @@ pub async fn flush_lane2_clusters(
 
     let mut flushed = 0usize;
 
-    // 1. Partition dirty clusters into:
-    //    (a) small brand-new active clusters (`<= 24` members),
-    //    (b) other active clusters (existing updates & large creates — processed BEFORE
-    //        dissolutions so visible savings bands appear immediately),
-    //    (c) dissolved clusters (batch-packed in bounded waves so large cleanups emit
-    //        ~50x fewer CRDT operations instead of one transaction per dissolved cluster).
-    let mut small_new = Vec::new();
+    // 1. New clusters that fit are atomic, including all their member links.
+    let limits = ChangeSummaryBudgetLimits::default();
+    let mut packer = ChangeSummaryBatchPacker::new(limits)?;
     let mut active_other = Vec::new();
     let mut dissolved = Vec::new();
     for cluster in dirty {
         if !cluster.active {
             dissolved.push(cluster);
-        } else if cluster.crdt_item_id.is_none()
-            && cluster.members.len() <= MAX_INLINE_CLUSTER_CREATE_MEMBERS
-        {
-            small_new.push(cluster);
-        } else {
-            active_other.push(cluster);
+            continue;
         }
+        if cluster.crdt_item_id.is_some() || cluster.members.len() >= limits.max_distinct_ids {
+            active_other.push(cluster);
+            continue;
+        }
+        let temp_id = format!("sim-cluster-{}", cluster.cluster_num);
+        let mut muts = Vec::with_capacity(1 + cluster.members.len());
+        muts.push(build_cluster_create_mutation(&temp_id, &cluster)?);
+        for (idx, member) in cluster.members.iter().enumerate() {
+            muts.push(build_member_link_mutation(
+                format!("sim-edge-{}-{idx}", cluster.cluster_num),
+                ItemRef::Temp(temp_id.clone()),
+                &cluster,
+                member,
+            ));
+        }
+        if !cluster_fits(&muts) {
+            active_other.push(cluster);
+            continue;
+        }
+        packer.push(
+            (
+                cluster.cluster_num,
+                cluster.cluster_key,
+                temp_id,
+                cluster.desired_digest,
+                cluster.sync_revision,
+            ),
+            muts,
+        )?;
     }
 
-    if !small_new.is_empty() {
-        let limits = ChangeSummaryBudgetLimits::default();
-        let mut packer: ChangeSummaryBatchPacker<(i64, String, String, String, i64)> =
-            ChangeSummaryBatchPacker::new(limits)?;
-        for cluster in &small_new {
-            let temp_id = format!("sim-cluster-{}", cluster.cluster_num);
-            let mut muts = Vec::with_capacity(1 + cluster.members.len());
-            muts.push(build_cluster_create_mutation(&temp_id, cluster)?);
-            for (idx, m) in cluster.members.iter().enumerate() {
-                muts.push(build_member_link_mutation(
-                    format!("sim-edge-{}-{idx}", cluster.cluster_num),
-                    ItemRef::Temp(temp_id.clone()),
-                    cluster,
-                    m,
-                ));
-            }
-            packer.push(
-                (
-                    cluster.cluster_num,
-                    cluster.cluster_key.clone(),
-                    temp_id,
-                    cluster.desired_digest.clone(),
-                    cluster.sync_revision,
-                ),
-                muts,
-            )?;
+    for batch in packer.finish() {
+        if *shutdown.borrow() {
+            return Err(SyncError::Cancelled);
         }
-
-        for batch in packer.finish() {
-            if *shutdown.borrow() {
-                return Err(SyncError::Cancelled);
-            }
-            let mutations = batch.flattened_mutations();
-            let revisions: Vec<(&str, i64)> = batch
-                .units
-                .iter()
-                .map(|((_, key, _, _, rev), _)| (key.as_str(), *rev))
-                .collect();
-            let command_id = deterministic_command_id(
-                "trove:media-analysis:cluster-v1",
-                &revisions,
-                &mutations,
-            )?;
-            let started = Instant::now();
-            let result = library.apply(command_id, None, mutations).await?;
-            let rtt = started.elapsed();
-            if !result.receipt.applied || !result.receipt.durable {
-                return Err(SyncError::Connect(ConnectError::internal(
-                    "Lane 2 Create Apply was not durably acknowledged",
-                )));
-            }
-            for ((cluster_num, _, temp_id, desired_digest, _), _) in batch.units {
-                let item_id = result.created_items.get(&temp_id).map(String::as_str);
-                state.mark_cluster_synced(cluster_num, item_id, Some(&desired_digest))?;
-                flushed += 1;
-            }
-            pacer.pace_after_apply(rtt, shutdown).await?;
+        let mutations = batch.flattened_mutations();
+        let revisions: Vec<(&str, i64)> = batch
+            .units
+            .iter()
+            .map(|((_, key, _, _, rev), _)| (key.as_str(), *rev))
+            .collect();
+        let command_id =
+            deterministic_command_id("trove:media-analysis:cluster-v1", &revisions, &mutations)?;
+        let started = Instant::now();
+        let result = library.apply(command_id, None, mutations).await?;
+        let rtt = started.elapsed();
+        if !result.receipt.applied || !result.receipt.durable {
+            return Err(SyncError::Connect(ConnectError::internal(
+                "Lane 2 Create Apply was not durably acknowledged",
+            )));
         }
+        for ((cluster_num, _, temp_id, desired_digest, _), _) in batch.units {
+            let item_id = result.created_items.get(&temp_id).ok_or_else(|| {
+                ConnectError::internal("cluster Create receipt missing created_items entry")
+            })?;
+            state.mark_cluster_synced(cluster_num, Some(item_id), Some(&desired_digest))?;
+            flushed += 1;
+        }
+        pacer.pace_after_apply(rtt, shutdown).await?;
     }
 
     // 2. Process updates to existing active clusters (batch-packing small alive updates)
@@ -1534,7 +1605,7 @@ pub async fn flush_lane2_clusters(
                 continue;
             }
             let flat_muts: Vec<ItemMutation> = units.into_iter().flatten().collect();
-            if flat_muts.len() > MAX_INLINE_CLUSTER_CREATE_MEMBERS {
+            if !cluster_fits(&flat_muts) {
                 reconcile_existing_cluster_in_crdt(library, &existing, cluster, pacer, shutdown)
                     .await?;
                 state.mark_cluster_synced(
@@ -1645,7 +1716,16 @@ pub async fn flush_lane2_clusters(
                 flushed_dissolved += 1;
                 continue;
             }
-            if existing_edges.len() > MAX_INLINE_CLUSTER_CREATE_MEMBERS {
+            let mut muts = Vec::with_capacity(existing_edges.len() + 1);
+            for edge in existing_edges {
+                muts.push(ItemMutation::Unlink { edge_id: edge.id });
+            }
+            if item.summary.alive {
+                muts.push(ItemMutation::Delete {
+                    item: ItemRef::Id(item_id.clone()),
+                });
+            }
+            if !cluster_fits(&muts) {
                 delete_cluster_in_crdt(
                     library,
                     item_id,
@@ -1659,15 +1739,6 @@ pub async fn flush_lane2_clusters(
                 flushed += 1;
                 flushed_dissolved += 1;
                 continue;
-            }
-            let mut muts = Vec::with_capacity(existing_edges.len() + 1);
-            for edge in existing_edges {
-                muts.push(ItemMutation::Unlink { edge_id: edge.id });
-            }
-            if item.summary.alive {
-                muts.push(ItemMutation::Delete {
-                    item: ItemRef::Id(item_id.clone()),
-                });
             }
             delete_packer.push(
                 (

@@ -133,6 +133,7 @@ pub struct PlannedWorkMetadataPatch {
     pub verified_body_version: Option<ItemVersion>,
     pinned_body: Option<PinnedBodyState>,
     retiring_body: bool,
+    previous_work_properties: ItemProperties,
     previous_summary: Option<Option<String>>,
     previous_body_format: Option<Option<String>>,
 }
@@ -1016,6 +1017,7 @@ impl Catalog<'_> {
             verified_body_version,
             pinned_body,
             retiring_body,
+            previous_work_properties: work.properties,
             previous_summary,
             previous_body_format,
         })
@@ -1126,6 +1128,10 @@ impl Catalog<'_> {
         };
         let mut newly_created_body = false;
         let (post_graph_version, graph_changed) = if !all_mutations.is_empty() {
+            ChangeSummaryBudget::require_atomic(
+                &all_mutations,
+                &[(work_id.to_owned(), planned.previous_work_properties)].into(),
+            )?;
             before_graph_apply().await;
             let payload = serde_json::to_vec(&(&observed_version, work_id, &all_mutations))
                 .map_err(|_| ConnectError::internal("invalid work patch command"))?;

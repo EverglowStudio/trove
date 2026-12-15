@@ -200,23 +200,13 @@ impl Catalog<'_> {
             }
             to_unlink.push(edge.id);
         }
-        to_unlink.sort();
-        if to_unlink.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mutations: Vec<ItemMutation> = to_unlink
-            .iter()
-            .map(|edge_id| ItemMutation::Unlink {
-                edge_id: edge_id.clone(),
-            })
-            .collect();
-        let payload = serde_json::to_vec(&(&observed_version, &mutations))
-            .map_err(|_| ConnectError::internal("invalid person unlink command"))?;
-        let cmd = format!("trove:catalog:person-unlink:{}", blake3::hash(&payload));
-        self.library
-            .apply(cmd, Some(observed_version), mutations)
-            .await?;
-        Ok(to_unlink)
+        super::batch_budget::unlink_assertions(
+            self.library,
+            "person-unlink",
+            observed_version,
+            to_unlink,
+        )
+        .await
     }
 
     /// Atomically merge `source_person_id` into `target_person_id`:
@@ -672,6 +662,10 @@ impl Catalog<'_> {
             item: ItemRef::Id(source_person_id.to_owned()),
         });
 
+        super::ChangeSummaryBudget::require_atomic(
+            &mutations,
+            &[(target_person_id.to_owned(), target_person.properties)].into(),
+        )?;
         let payload = serde_json::to_vec(&(&observed_version, &mutations))
             .map_err(|_| ConnectError::internal("invalid person merge command"))?;
         let cmd = format!("trove:catalog:person-merge:{}", blake3::hash(&payload));

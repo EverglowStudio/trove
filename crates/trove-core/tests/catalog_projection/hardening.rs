@@ -243,17 +243,24 @@ async fn work_body_aba_restore_fencing_cleanup_short_distinct_and_retained_work(
         ..PublishedFile::default()
     };
     let mutations = catalog
-        .publication_mutations(
+        .plan_publication(
             PROVIDER,
             retained_published,
             &retained_meta,
             Some(&retained_item),
         )
         .await
+        .unwrap()
+        .into_batches(None)
         .unwrap();
+    assert_eq!(mutations.len(), 1);
     let version = library.state().await.unwrap().applied_version;
     let applied = library
-        .apply("retained-body-apply".into(), Some(version), mutations)
+        .apply(
+            "retained-body-apply".into(),
+            Some(version),
+            mutations[0].flattened_mutations(),
+        )
         .await
         .unwrap();
     let created_body_id = applied

@@ -1,5 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+#[path = "catalog_projection/budget.rs"]
+mod budget;
 #[path = "catalog_projection/hardening.rs"]
 mod hardening;
 #[path = "catalog_projection/retry.rs"]
@@ -1284,6 +1286,34 @@ async fn atomic_three_branch_local_to_provider_promotion() {
         suppressed,
         PromotionOutcome::SuppressedByDeletion { .. }
     ));
+    assert_eq!(library.state().await.unwrap().applied_version, version);
+
+    // A promotion must never expose a transferred claim without retiring the old owner.
+    let mut large = payload.clone();
+    large["tags"] = json!((0..90).map(|i| format!("tag-{i}")).collect::<Vec<_>>());
+    let large = PublicationMetadata::parse(&serde_json::to_vec(&large).unwrap()).unwrap();
+    let error = catalog
+        .promote_local_member(PromotionRequest {
+            source_artifact_id: &art_a,
+            provider: PROVIDER,
+            metadata: &large,
+            view: None,
+            account_scope: None,
+            target_deleted: false,
+            retained_work_id: None,
+            block_work_retirement: false,
+            retained_source_bindings: BTreeSet::new(),
+            expected_version: version.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+    assert!(
+        error
+            .message
+            .unwrap()
+            .contains("single atomic mutation unit")
+    );
     assert_eq!(library.state().await.unwrap().applied_version, version);
 
     // Branch 2: create canonical entity, migrate representation + location + user tag, retire local shell.

@@ -931,6 +931,18 @@ impl Catalog<'_> {
                 None
             };
 
+            // Claim transfers and retirement must share the caller's single OCC fence.
+            ChangeSummaryBudget::require_atomic(
+                &mutations,
+                &[
+                    (target_work_id.clone(), target_work.properties),
+                    (
+                        target_artifact.summary.id.clone(),
+                        target_artifact.properties,
+                    ),
+                ]
+                .into(),
+            )?;
             let payload = serde_json::to_vec(&(&request.expected_version, &mutations))
                 .map_err(|_| ConnectError::internal("invalid promotion merge command"))?;
             let command = format!("trove:catalog:promote:{}", blake3::hash(&payload));
@@ -964,7 +976,7 @@ impl Catalog<'_> {
 
         // Branch 2: canonical target Artifact does not exist yet -> each resolved
         // binding maps a distinct physical File to a distinct target variant ONCE
-        // (primary via `publication_mutations_with_file_transfers`, remaining
+        // (primary via `plan_publication_with_file_transfers`, remaining
         // non-primary bindings transferred directly onto the new canonical Artifact).
         let existing_target_work = if let Some(retained) = &retained_work {
             if let Some(found) = target_works.entries.first()
@@ -981,7 +993,7 @@ impl Catalog<'_> {
             None
         };
 
-        let mut mutations = Box::pin(self.publication_mutations_with_file_transfers(
+        let plan = Box::pin(self.plan_publication_with_file_transfers(
             request.provider,
             PublishedFile {
                 item_id: &primary_file_id,
@@ -997,6 +1009,7 @@ impl Catalog<'_> {
             Some(primary_binding.target_variant_key.as_str()),
         ))
         .await?;
+        let mut mutations = plan.mutations;
 
         let mut created_binding_temps: Vec<String> = mutations
             .iter()
@@ -1139,6 +1152,7 @@ impl Catalog<'_> {
             None
         };
 
+        ChangeSummaryBudget::require_atomic(&mutations, &plan.snapshots)?;
         let payload = serde_json::to_vec(&(&request.expected_version, &mutations))
             .map_err(|_| ConnectError::internal("invalid promotion create command"))?;
         let command = format!("trove:catalog:promote:{}", blake3::hash(&payload));

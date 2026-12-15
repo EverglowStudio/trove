@@ -38,7 +38,7 @@ impl Catalog<'_> {
         file: &Item,
         allowed_transfer_file_keys: &BTreeSet<String>,
         variant_key_override: Option<&str>,
-        mutations: &mut Vec<ItemMutation>,
+        plan: &mut PublicationPlan,
     ) -> Result<(), ConnectError> {
         let Some(member_identity) = public.member_identity(provider, effective_scope)? else {
             return Err(ConnectError::invalid_argument(
@@ -161,10 +161,12 @@ impl Catalog<'_> {
                 {
                     properties.insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
                 }
-                update_properties(&existing, properties, mutations)?;
+                update_properties(&existing, properties, &mut plan.mutations)?;
+                plan.snapshots
+                    .insert(existing.summary.id.clone(), existing.properties);
                 let id = ItemRef::Id(existing.summary.id);
                 if existing.summary.title != media_input.name {
-                    mutations.push(ItemMutation::SetTitle {
+                    plan.mutations.push(ItemMutation::SetTitle {
                         item: id.clone(),
                         title: media_input.name.clone(),
                     });
@@ -181,7 +183,7 @@ impl Catalog<'_> {
                 {
                     initial_props.insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
                 }
-                mutations.push(record_with_facts_mutation(
+                plan.mutations.push(record_with_facts_mutation(
                     "artifact".into(),
                     Record {
                         type_id: ARTIFACT_TYPE.into(),
@@ -200,7 +202,7 @@ impl Catalog<'_> {
             &artifact,
             provider,
             EdgePresentation::Plain,
-            mutations,
+            &mut plan.mutations,
         )
         .await?;
         if let Some(source_path) = source_path.as_ref() {
@@ -215,7 +217,7 @@ impl Catalog<'_> {
                     primary_path: source_path,
                     mode: &media_input.location_mode,
                 },
-                mutations,
+                plan,
             )
             .await?;
         }
@@ -254,7 +256,7 @@ impl Catalog<'_> {
                 ext: media_input.ext.as_ref().filter(|ext| !ext.is_empty()),
                 allowed_transfer_file_keys,
             },
-            mutations,
+            plan,
         )
         .await
     }
@@ -263,7 +265,7 @@ impl Catalog<'_> {
         &self,
         artifact: &ItemRef,
         ctx: LocationContext<'_>,
-        mutations: &mut Vec<ItemMutation>,
+        plan: &mut PublicationPlan,
     ) -> Result<(), ConnectError> {
         match ctx.mode {
             SourceLocationMode::Observe => {
@@ -275,7 +277,7 @@ impl Catalog<'_> {
                     ctx.root_id,
                     ctx.primary_path,
                     None,
-                    mutations,
+                    plan,
                 )
                 .await
             }
@@ -343,7 +345,7 @@ impl Catalog<'_> {
                             ctx.root_id,
                             ctx.primary_path,
                             None,
-                            mutations,
+                            plan,
                         )
                         .await;
                 }
@@ -365,17 +367,21 @@ impl Catalog<'_> {
                             ctx.root_id,
                             ctx.primary_path,
                             None,
-                            mutations,
+                            plan,
                         )
                         .await;
                 }
 
                 if let Some((prior_edge_id, prior_loc_id)) = exact_prior_match {
-                    mutations.push(ItemMutation::Unlink {
+                    plan.mutations.push(ItemMutation::Unlink {
                         edge_id: prior_edge_id.clone(),
                     });
-                    self.delete_location_if_orphaned(&prior_loc_id, &prior_edge_id, mutations)
-                        .await?;
+                    self.delete_location_if_orphaned(
+                        &prior_loc_id,
+                        &prior_edge_id,
+                        &mut plan.mutations,
+                    )
+                    .await?;
                     return self
                         .bind_single_location(
                             artifact,
@@ -385,7 +391,7 @@ impl Catalog<'_> {
                             ctx.root_id,
                             ctx.primary_path,
                             Some(prior_binding_edge_id),
-                            mutations,
+                            plan,
                         )
                         .await;
                 }
@@ -437,16 +443,23 @@ impl Catalog<'_> {
                             && loc_root == ctx.root_id
                             && !scanned.contains_key(ext_key)
                         {
-                            mutations.push(ItemMutation::Unlink {
+                            let start = plan.mutations.len();
+                            plan.mutations.push(ItemMutation::Unlink {
                                 edge_id: edge.id.clone(),
                             });
-                            self.delete_location_if_orphaned(&item.summary.id, &edge.id, mutations)
-                                .await?;
+                            self.delete_location_if_orphaned(
+                                &item.summary.id,
+                                &edge.id,
+                                &mut plan.mutations,
+                            )
+                            .await?;
+                            plan.finish_unit(start);
                         }
                     }
                 }
 
                 for path in scanned.values() {
+                    let start = plan.mutations.len();
                     self.bind_single_location(
                         artifact,
                         ctx.provider,
@@ -455,9 +468,10 @@ impl Catalog<'_> {
                         ctx.root_id,
                         path,
                         None,
-                        mutations,
+                        plan,
                     )
                     .await?;
+                    plan.finish_unit(start);
                 }
                 Ok(())
             }
@@ -474,8 +488,9 @@ impl Catalog<'_> {
         root_id: &str,
         source_path: &NormalizedSourcePath,
         moved_from_binding: Option<&str>,
-        mutations: &mut Vec<ItemMutation>,
+        plan: &mut PublicationPlan,
     ) -> Result<(), ConnectError> {
+        let mutations = &mut plan.mutations;
         let location_external_id =
             identity::source_location_external_id(account_scope, root_id, &source_path.rel_path)?;
         let mut properties = ItemProperties::new();
@@ -518,6 +533,8 @@ impl Catalog<'_> {
             [entry] if entry.item.kind == ItemContentKind::Metadata => {
                 let existing = self.library.get(entry.item.id.clone()).await?;
                 update_properties(&existing, properties, mutations)?;
+                plan.snapshots
+                    .insert(existing.summary.id.clone(), existing.properties);
                 let id = ItemRef::Id(existing.summary.id.clone());
                 if existing.summary.title != source_path.leaf {
                     mutations.push(ItemMutation::SetTitle {
@@ -735,8 +752,9 @@ impl Catalog<'_> {
         artifact: ItemRef,
         file: &Item,
         publication: BindingPublication<'_>,
-        mutations: &mut Vec<ItemMutation>,
+        plan: &mut PublicationPlan,
     ) -> Result<(), ConnectError> {
+        let mutations = &mut plan.mutations;
         let BindingPublication {
             name,
             member_external_id,
@@ -969,6 +987,8 @@ impl Catalog<'_> {
             }
         }
         if !changes.is_empty() {
+            plan.snapshots
+                .insert(edge.id.clone(), edge.properties.clone());
             mutations.push(ItemMutation::EditEdgeProperties {
                 edge_id: edge.id.clone(),
                 mutations: changes,

@@ -2,8 +2,8 @@ use super::*;
 use trove_core::library::{
     Item, ItemContentKind, ItemEdge, ItemMutation, ItemRef,
     catalog::{
-        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, EXTERNAL_ID_PROPERTY, WORK_ARTIFACT_RELATION,
-        WORK_TYPE, facts::MEDIA_ROLE, identity,
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, ChangeSummaryBatchPacker, EXTERNAL_ID_PROPERTY,
+        WORK_ARTIFACT_RELATION, WORK_TYPE, facts::MEDIA_ROLE, identity,
     },
 };
 use weft_ingest::jobs::JobStore;
@@ -80,7 +80,7 @@ impl ManagementStore {
                 );
             }
             let change_head = graph
-                .apply(platform, &trash_id, "delete", &mutations)
+                .apply(platform, &trash_id, "delete", mutations)
                 .await?;
             let trashed_at_ms = clock()?;
             // Reclaim names whose restoration period ended while the host was idle.
@@ -189,7 +189,7 @@ impl ManagementStore {
                 );
             }
             let change_head = graph
-                .apply(platform, &row.trash_id, "restore", &mutations)
+                .apply(platform, &row.trash_id, "restore", mutations)
                 .await?;
             set_state(&tx, &row, RESTORED).await?;
             let mut receipt = entry.deletion.into_option().ok_or(Error::Schema)?;
@@ -367,8 +367,7 @@ impl<'a> Graph<'a> {
                 );
             }
         }
-        let mut seen = std::collections::BTreeSet::new();
-        let mut aliases = Vec::new();
+        let mut aliases = std::collections::BTreeSet::new();
         for identity in identities {
             for edge in JobStore::managed_source_edges_in_transaction(
                 self.tx,
@@ -380,9 +379,7 @@ impl<'a> Graph<'a> {
             )
             .await?
             {
-                if seen.insert(edge.id.clone()) {
-                    aliases.push(edge);
-                }
+                aliases.insert(edge.id);
             }
         }
         if hidden
@@ -393,7 +390,7 @@ impl<'a> Graph<'a> {
         }
         Ok(aliases
             .into_iter()
-            .map(|edge| hide_edge(&edge.id, &edge.id, hidden))
+            .map(|id| hide_edge(&id, &id, hidden))
             .collect())
     }
 
@@ -437,28 +434,39 @@ impl<'a> Graph<'a> {
         platform: &Store,
         trash_id: &str,
         action: &str,
-        mutations: &[ItemMutation],
+        mutations: Vec<ItemMutation>,
     ) -> Result<u64> {
-        if mutations.len() > MAX_ITEM_MUTATIONS {
-            return Err(Error::Capacity);
+        // Only managed visibility tags are written here. The member, its source
+        // aliases and the trash receipt still commit or roll back together.
+        let mut packer = ChangeSummaryBatchPacker::with_defaults();
+        for mutation in mutations {
+            packer
+                .push((), vec![mutation])
+                .map_err(|_| Error::Capacity)?;
         }
-        let applied = platform
-            .item_mutate_in_transaction(
-                self.tx,
-                self.space,
-                &format!("trove:trash:{trash_id}:{action}"),
-                Some(&self.state.applied_version),
-                mutations,
-            )
-            .await
-            .map_err(item_error)?;
-        if !applied.receipt.applied
-            || !applied.receipt.durable
-            || applied.state.change_head <= self.state.change_head
-        {
-            return Err(Error::Schema);
+        let mut version = self.state.applied_version.clone();
+        let mut head = self.state.change_head;
+        for (index, batch) in packer.finish().into_iter().enumerate() {
+            let applied = platform
+                .item_mutate_in_transaction(
+                    self.tx,
+                    self.space,
+                    &format!("trove:trash:{trash_id}:{action}:{index}"),
+                    Some(&version),
+                    &batch.flattened_mutations(),
+                )
+                .await
+                .map_err(item_error)?;
+            if !applied.receipt.applied
+                || !applied.receipt.durable
+                || applied.state.change_head <= head
+            {
+                return Err(Error::Schema);
+            }
+            version = applied.state.applied_version;
+            head = applied.state.change_head;
         }
-        Ok(applied.state.change_head)
+        Ok(head)
     }
 }
 
@@ -502,5 +510,89 @@ fn hide_edge(edge_id: &str, tag: &str, hidden: bool) -> ItemMutation {
         edge_id: edge_id.into(),
         tag: tag.into(),
         hidden,
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn managed_alias_visibility_keeps_one_transaction_and_a_summary_per_batch() {
+    use trove_core::library::ItemOrderTarget;
+    use weft_storage::items::ItemReadVersion;
+
+    let platform = Store::open("sqlite::memory:").await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let space = TrashScope::library_owner("alias-budget").unwrap().space();
+    let mut edges = Vec::new();
+    for group in 0..7 {
+        let mut mutations = Vec::new();
+        for n in 0..16 {
+            for temp in [format!("p{n}"), format!("c{n}")] {
+                mutations.push(ItemMutation::Create {
+                    temp_id: temp.clone(),
+                    title: temp,
+                    kind: ItemContentKind::Metadata,
+                    types: Vec::new(),
+                    properties: Default::default(),
+                    file: None,
+                });
+            }
+            mutations.push(ItemMutation::Link {
+                temp_id: format!("e{n}"),
+                parent: ItemRef::Temp(format!("p{n}")),
+                child: ItemRef::Temp(format!("c{n}")),
+                relation: "fixture:alias".into(),
+                properties: Default::default(),
+                types: Vec::new(),
+                name: String::new(),
+                order: ItemOrderTarget::End,
+            });
+        }
+        let result = platform
+            .item_mutate(&space, &format!("seed-{group}"), None, &mutations)
+            .await
+            .unwrap();
+        edges.extend(result.created_edges.into_values());
+    }
+    let trash = uuid::Uuid::now_v7().to_string();
+    for (action, hidden) in [("delete", true), ("restore", false)] {
+        let tx = store.begin().await.unwrap();
+        let graph = Graph::lock(&tx, &space).await.unwrap();
+        let mut from = ItemReadVersion::from(&graph.state);
+        let mutations = edges
+            .iter()
+            .map(|edge| hide_edge(edge, edge, hidden))
+            .collect();
+        let head = graph
+            .apply(&platform, &trash, action, mutations)
+            .await
+            .unwrap();
+        assert!(head > from.change_head + 1);
+        let end = ItemReadVersion::from(&publication_state(&tx, &space).await.unwrap());
+        assert_eq!(head, end.change_head);
+        for id in &edges {
+            assert_eq!(
+                publication_edge(&tx, &space, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .alive,
+                !hidden
+            );
+        }
+        tx.commit().await.unwrap();
+        let mut endpoints = std::collections::BTreeSet::new();
+        while from.change_head < end.change_head {
+            let next = from.change_head + 1;
+            let page = platform
+                .item_change_summary_page_through(&space, &from, &end, next)
+                .await
+                .unwrap()
+                .expect("managed visibility summary");
+            assert_eq!(page.through.change_head, next);
+            assert!(page.summary.existing_edges_changed);
+            endpoints.extend(page.summary.edge_endpoint_ids);
+            from = page.through;
+        }
+        assert_eq!(endpoints.len(), edges.len() * 2);
     }
 }

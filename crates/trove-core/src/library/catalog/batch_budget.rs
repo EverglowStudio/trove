@@ -12,14 +12,16 @@
 //! headroom (`<= 180` distinct IDs, `<= 180` property paths, `<= 10 KiB` estimated
 //! serialized bytes) so every committed batch reliably emits `Some(ItemChangeSummary)`.
 
+use super::{ItemMutationResult, Library};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use weft_core::{
     ConnectError,
     items::{
         AddedItemRelation, Item, ItemChangeSummary, ItemMutation, ItemProperties,
-        ItemPropertyMutation, ItemPropertyPathSegment, ItemPropertyValue, ItemRef,
+        ItemPropertyMutation, ItemPropertyPathSegment, ItemPropertyValue, ItemRef, ItemVersion,
         MAX_CHANGE_SUMMARY_BYTES, MAX_CHANGE_SUMMARY_IDS, MAX_CHANGE_SUMMARY_NAMES,
+        MAX_ITEM_MUTATIONS,
     },
 };
 
@@ -207,6 +209,33 @@ impl ChangeSummaryBudget {
             && self.summary.title_types.len() <= max_names
             && self.summary.relations.len() <= max_names
             && self.estimated_bytes() <= limits.max_estimated_bytes
+    }
+
+    /// Reject an indivisible OCC command before it can drop its change summary.
+    pub(super) fn require_atomic(
+        mutations: &[ItemMutation],
+        snapshots: &BTreeMap<String, ItemProperties>,
+    ) -> Result<(), ConnectError> {
+        Self::from_mutations_with_snapshots(mutations, snapshots)
+            .validate_unit(mutations.len(), &ChangeSummaryBudgetLimits::default())
+    }
+
+    fn validate_unit(
+        &self,
+        mutation_count: usize,
+        limits: &ChangeSummaryBudgetLimits,
+    ) -> Result<(), ConnectError> {
+        if mutation_count > MAX_ITEM_MUTATIONS || !self.fits_limits(limits) {
+            return Err(ConnectError::invalid_argument(format!(
+                "single atomic mutation unit exceeds ChangeSummaryBudget limits (mutations={}, ids={}, paths={}, est_bytes={})",
+                mutation_count,
+                self.distinct_id_count(),
+                self.property_path_count(),
+                self.estimated_bytes(),
+            )));
+        }
+
+        Ok(())
     }
 
     /// Returns `true` when merging `other` into `self` would stay within `limits`.
@@ -453,10 +482,13 @@ impl ChangeSummaryBudget {
                 });
                 self.record_item_properties(properties);
             }
-            ItemMutation::EditEdgeProperties { mutations, .. } => {
+            ItemMutation::EditEdgeProperties { edge_id, mutations } => {
                 self.record_existing_edge_endpoints(unit_scope, 2);
                 for prop_mut in mutations {
-                    self.record_property_mutation(prop_mut, None);
+                    self.record_property_mutation(
+                        prop_mut,
+                        snapshots.and_then(|map| map.get(edge_id)),
+                    );
                 }
             }
             ItemMutation::MoveEdge { parent, .. } => {
@@ -657,6 +689,7 @@ pub struct ChangeSummaryBatchPacker<T> {
     current_units: Vec<(T, Vec<ItemMutation>)>,
     current_budget: ChangeSummaryBudget,
     next_unit_scope: usize,
+    mutation_count: usize,
 }
 
 impl<T> ChangeSummaryBatchPacker<T> {
@@ -668,6 +701,7 @@ impl<T> ChangeSummaryBatchPacker<T> {
             current_units: Vec::new(),
             current_budget: ChangeSummaryBudget::new(),
             next_unit_scope: 1,
+            mutation_count: 0,
         })
     }
 
@@ -678,6 +712,7 @@ impl<T> ChangeSummaryBatchPacker<T> {
             current_units: Vec::new(),
             current_budget: ChangeSummaryBudget::new(),
             next_unit_scope: 1,
+            mutation_count: 0,
         }
     }
 
@@ -717,20 +752,14 @@ impl<T> ChangeSummaryBatchPacker<T> {
         self.next_unit_scope += 1;
         let mut unit_budget = ChangeSummaryBudget::new();
         unit_budget.record_mutations_scoped(scope, &mutations, snapshots);
-        if !unit_budget.fits_limits(&self.limits) {
-            return Err(ConnectError::invalid_argument(format!(
-                "single atomic mutation unit exceeds ChangeSummaryBudget limits (ids={}, paths={}, est_bytes={})",
-                unit_budget.distinct_id_count(),
-                unit_budget.property_path_count(),
-                unit_budget.estimated_bytes(),
-            )));
-        }
-
+        unit_budget.validate_unit(mutations.len(), &self.limits)?;
         if !self.current_units.is_empty()
-            && !self.current_budget.can_fit(&unit_budget, &self.limits)
+            && (self.mutation_count + mutations.len() > MAX_ITEM_MUTATIONS
+                || !self.current_budget.can_fit(&unit_budget, &self.limits))
         {
             self.flush_current();
         }
+        self.mutation_count += mutations.len();
         self.current_budget.merge(&unit_budget);
         self.current_units.push((payload, mutations));
         Ok(())
@@ -740,6 +769,7 @@ impl<T> ChangeSummaryBatchPacker<T> {
         if self.current_units.is_empty() {
             return;
         }
+        self.mutation_count = 0;
         let units = std::mem::take(&mut self.current_units);
         let budget = std::mem::take(&mut self.current_budget);
         self.completed.push(PackedMutationBatch { units, budget });
@@ -777,4 +807,105 @@ pub fn pack_mutation_units_with_snapshots<T>(
         packer.push_with_snapshots(payload, mutations, snapshots)?;
     }
     Ok(packer.finish())
+}
+
+/// Only a durable receipt can resolve a previous batch's temporary references
+/// and advance the version fence for later writes, including body finalization.
+pub struct CatalogBatchProgress {
+    pub version: ItemVersion,
+    pub created_items: BTreeMap<String, String>,
+}
+
+impl CatalogBatchProgress {
+    pub fn new(version: ItemVersion) -> Self {
+        Self {
+            version,
+            created_items: BTreeMap::new(),
+        }
+    }
+
+    pub(super) async fn apply(
+        library: &Library,
+        prefix: &str,
+        version: ItemVersion,
+        batches: Vec<PackedMutationBatch<()>>,
+    ) -> Result<Self, ConnectError> {
+        let mut progress = Self::new(version);
+        if batches.is_empty() && library.state().await?.applied_version != progress.version {
+            return Err(ConnectError::aborted(
+                "catalog changed during batch planning",
+            ));
+        }
+        for batch in batches {
+            let mut mutations = batch.flattened_mutations();
+            let command = progress.command(prefix, &mut mutations)?;
+            let result = library
+                .apply(command, Some(progress.version.clone()), mutations)
+                .await?;
+            progress.advance(result)?;
+        }
+        Ok(progress)
+    }
+
+    pub fn command(
+        &self,
+        prefix: &str,
+        mutations: &mut [ItemMutation],
+    ) -> Result<String, ConnectError> {
+        for mutation in mutations.iter_mut() {
+            // Only links cross publication units. In-batch references stay temporary.
+            if let ItemMutation::Link { parent, child, .. } = mutation {
+                for endpoint in [parent, child] {
+                    if let ItemRef::Temp(temp) = endpoint
+                        && let Some(id) = self.created_items.get(temp)
+                    {
+                        *endpoint = ItemRef::Id(id.clone());
+                    }
+                }
+            }
+        }
+        let payload = serde_json::to_vec(&(&self.version, mutations))
+            .map_err(|_| ConnectError::internal("invalid catalog command"))?;
+        Ok(format!("trove:catalog:{prefix}:{}", blake3::hash(&payload)))
+    }
+
+    pub fn advance(&mut self, result: ItemMutationResult) -> Result<(), ConnectError> {
+        if !result.receipt.applied || !result.receipt.durable {
+            return Err(ConnectError::failed_precondition(
+                "catalog batch was not applied",
+            ));
+        }
+        // A replay receipt carries the current graph version, which may include
+        // unrelated edits. Replan instead of authorizing the suffix with that version.
+        if result.receipt.duplicate && result.state.applied_version != self.version {
+            return Err(ConnectError::aborted("concurrent catalog batch replay"));
+        }
+        self.created_items.extend(result.created_items);
+        self.version = result.state.applied_version;
+        Ok(())
+    }
+}
+
+/// Each source assertion can be retired independently. Replanning after a failed
+/// suffix only sees the remaining live edges, in the same stable UUID order.
+pub(super) async fn unlink_assertions(
+    library: &Library,
+    prefix: &str,
+    version: ItemVersion,
+    mut edge_ids: Vec<String>,
+) -> Result<Vec<String>, ConnectError> {
+    edge_ids.sort();
+    let batches = pack_mutation_units(
+        ChangeSummaryBudgetLimits::default(),
+        edge_ids.iter().map(|id| {
+            (
+                (),
+                vec![ItemMutation::Unlink {
+                    edge_id: id.clone(),
+                }],
+            )
+        }),
+    )?;
+    CatalogBatchProgress::apply(library, prefix, version, batches).await?;
+    Ok(edge_ids)
 }

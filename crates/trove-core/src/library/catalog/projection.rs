@@ -1,4 +1,5 @@
 //! Project a provider's public metadata onto a published File or zero-media Work.
+mod batches;
 mod members;
 mod patch;
 mod promote;
@@ -11,6 +12,7 @@ pub use super::identity::{
     MEMBER_NAMESPACE as PUBLICATION_MEMBER_NAMESPACE, MemberIdentity, NormalizedSourcePath,
     ProviderScopeMode, SOURCE_LOCATION_NAMESPACE as PUBLICATION_LOCATION_NAMESPACE,
 };
+pub use batches::PublicationPlan;
 pub use patch::{
     PlannedWorkMetadataPatch, WorkBodyPatch, WorkBodyVersion, WorkMetadataPatch,
     WorkMetadataPatchResult,
@@ -1729,45 +1731,28 @@ impl Catalog<'_> {
                 "publication with media requires a PublishedFile; use project_metadata",
             ));
         }
-        let (work_ref, mutations) = self
-            .work_publication_mutations(provider, view, account_scope, public, None)
+        let (work_ref, plan) = self
+            .plan_work_publication(provider, view, account_scope, public, None)
             .await?;
-        let mut created_work_body = None;
-        let mut created_work_id = None;
-        let post_apply_version = if mutations.is_empty() {
-            if self.library.state().await?.applied_version != version {
-                return Err(ConnectError::aborted(
-                    "catalog changed while reading the work publication",
-                ));
-            }
-            version
-        } else {
-            let payload = serde_json::to_vec(&(&version, &mutations))
-                .map_err(|_| ConnectError::internal("invalid work publication command"))?;
-            let command = format!("trove:catalog:work-publication:{}", blake3::hash(&payload));
-            let result = self
-                .library
-                .apply(command, Some(version), mutations)
-                .await?;
-            if !result.receipt.applied || !result.receipt.durable {
-                return Err(ConnectError::failed_precondition(
-                    "work publication was not applied",
-                ));
-            }
-            created_work_body = result.created_items.get(WORK_BODY_TEMP_ID).cloned();
-            created_work_id = result.created_items.get("work").cloned();
-            result.state.applied_version
-        };
+        let progress = plan
+            .apply(self.library, "work-publication", version)
+            .await?;
         let work_id = match work_ref {
             ItemRef::Id(id) => id,
-            ItemRef::Temp(_) => created_work_id
+            ItemRef::Temp(temp) => progress
+                .created_items
+                .get(&temp)
+                .cloned()
                 .ok_or_else(|| ConnectError::internal("missing created work item"))?,
         };
         self.finalize_publication_body(
             public,
             Some(&work_id),
-            created_work_body.as_deref(),
-            &post_apply_version,
+            progress
+                .created_items
+                .get(WORK_BODY_TEMP_ID)
+                .map(String::as_str),
+            &progress.version,
         )
         .await?;
         Ok(work_id)
@@ -1806,44 +1791,18 @@ impl Catalog<'_> {
         version: ItemVersion,
     ) -> Result<(), ConnectError> {
         nonempty(provider, 1024, "publication provider")?;
-        let mutations = self
-            .publication_mutations(provider, file, public, None)
-            .await?;
-        let mut created_work_id = None;
-        let mut created_work_body = None;
-        let post_apply_version = if mutations.is_empty() {
-            // Each query has its own snapshot. A no-op requires one consistent version.
-            if self.library.state().await?.applied_version != version {
-                return Err(ConnectError::aborted(
-                    "catalog changed while reading the publication",
-                ));
-            }
-            version
-        } else {
-            // Weft binds command replay to the expected version and mutations.
-            let payload = serde_json::to_vec(&(&version, &mutations))
-                .map_err(|_| ConnectError::internal("invalid publication command"))?;
-            let command = format!("trove:catalog:publication:{}", blake3::hash(&payload));
-            let result = self
-                .library
-                .apply(command, Some(version), mutations)
-                .await?;
-            if !result.receipt.applied || !result.receipt.durable {
-                return Err(ConnectError::failed_precondition(
-                    "publication was not applied",
-                ));
-            }
-            created_work_id = result.created_items.get("work").cloned();
-            created_work_body = result.created_items.get(WORK_BODY_TEMP_ID).cloned();
-            result.state.applied_version
-        };
+        let plan = self.plan_publication(provider, file, public, None).await?;
+        let progress = plan.apply(self.library, "publication", version).await?;
         self.finalize_publication_body_scoped(
             provider,
             file.account_scope,
             public,
-            created_work_id.as_deref(),
-            created_work_body.as_deref(),
-            &post_apply_version,
+            progress.created_items.get("work").map(String::as_str),
+            progress
+                .created_items
+                .get(WORK_BODY_TEMP_ID)
+                .map(String::as_str),
+            &progress.version,
         )
         .await
     }
@@ -2265,17 +2224,17 @@ impl Catalog<'_> {
 
     /// Plan graph mutations for a zero-media work publication (Work + optional
     /// `trove:work_body` + multi-author + structured tags, without any File/Artifact).
-    pub async fn work_publication_mutations(
+    pub async fn plan_work_publication(
         &self,
         provider: &str,
         view: Option<&ProviderViewSpec>,
         account_scope: Option<&str>,
         metadata: &PublicationMetadata,
         retained_work: Option<&Item>,
-    ) -> Result<(ItemRef, Vec<ItemMutation>), ConnectError> {
+    ) -> Result<(ItemRef, PublicationPlan), ConnectError> {
         if metadata.has_media() {
             return Err(ConnectError::invalid_argument(
-                "work_publication_mutations does not accept media envelopes",
+                "plan_work_publication does not accept media envelopes",
             ));
         }
         let explicit_scope = AccountScope::from_optional(account_scope)?;
@@ -2285,7 +2244,7 @@ impl Catalog<'_> {
             (provider == LOCAL_IMPORT_PROVIDER).then_some(identity::LOCAL_PROVIDER_SLUG)
         });
         let (source_provider, record_pub_provider) = resolve_provider_pair(provider, view_source)?;
-        let mut mutations = Vec::new();
+        let mut plan = PublicationPlan::default();
         let work = self
             .plan_work_authors_and_tags(
                 provider,
@@ -2295,22 +2254,22 @@ impl Catalog<'_> {
                 &effective_scope,
                 &metadata.0,
                 retained_work,
-                &mut mutations,
+                &mut plan,
             )
             .await?;
-        Ok((work, mutations))
+        Ok((work, plan))
     }
 
     /// Plan a publication against an observed version. The library authority
     /// can identify a Work retained by one of its own member deletions.
-    pub async fn publication_mutations(
+    pub async fn plan_publication(
         &self,
         provider: &str,
         publication: PublishedFile<'_>,
         metadata: &PublicationMetadata,
         retained_work: Option<&Item>,
-    ) -> Result<Vec<ItemMutation>, ConnectError> {
-        self.publication_mutations_with_file_transfers(
+    ) -> Result<PublicationPlan, ConnectError> {
+        self.plan_publication_with_file_transfers(
             provider,
             publication,
             metadata,
@@ -2321,7 +2280,7 @@ impl Catalog<'_> {
         .await
     }
 
-    pub(super) async fn publication_mutations_with_file_transfers(
+    pub(super) async fn plan_publication_with_file_transfers(
         &self,
         provider: &str,
         publication: PublishedFile<'_>,
@@ -2329,7 +2288,7 @@ impl Catalog<'_> {
         retained_work: Option<&Item>,
         allowed_transfer_file_keys: &BTreeSet<String>,
         variant_key_override: Option<&str>,
-    ) -> Result<Vec<ItemMutation>, ConnectError> {
+    ) -> Result<PublicationPlan, ConnectError> {
         let public = &metadata.0;
         let Some(media) = &public.media else {
             return Err(ConnectError::invalid_argument(
@@ -2362,7 +2321,7 @@ impl Catalog<'_> {
 
         let (source_provider, record_pub_provider) =
             resolve_provider_pair(provider, publication.view_source(provider))?;
-        let mut mutations = Vec::new();
+        let mut plan = PublicationPlan::default();
         let work = self
             .plan_work_authors_and_tags(
                 provider,
@@ -2372,7 +2331,7 @@ impl Catalog<'_> {
                 &effective_scope,
                 public,
                 retained_work,
-                &mut mutations,
+                &mut plan,
             )
             .await?;
 
@@ -2388,11 +2347,11 @@ impl Catalog<'_> {
             &file,
             allowed_transfer_file_keys,
             variant_key_override,
-            &mut mutations,
+            &mut plan,
         )
         .await?;
 
-        Ok(mutations)
+        Ok(plan)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2405,61 +2364,8 @@ impl Catalog<'_> {
         effective_scope: &AccountScope,
         public: &PublicMetadata,
         retained_work: Option<&Item>,
-        mutations: &mut Vec<ItemMutation>,
+        plan: &mut PublicationPlan,
     ) -> Result<ItemRef, ConnectError> {
-        let mut author_refs: BTreeMap<String, ItemRef> = BTreeMap::new();
-        let mut author_edges: Vec<(ItemRef, String)> = Vec::new();
-        for (idx, author) in public.authors.iter().enumerate() {
-            let scoped_author_ext = identity::scoped_author_external_id(
-                provider,
-                effective_scope,
-                &author.external_id,
-            )?;
-            let ext_key = scoped_author_ext.key()?;
-            let author_ref = if let Some(existing) = author_refs.get(&ext_key) {
-                existing.clone()
-            } else {
-                let mut author_props =
-                    ItemProperties::from([(facts::SOURCE_PROVIDER.into(), source_provider.into())]);
-                if record_pub_provider {
-                    author_props.insert(PUBLICATION_PROVIDER.into(), provider.into());
-                }
-                if !author.aliases.is_empty() {
-                    author_props.insert(
-                        facts::ALIASES_PROPERTY.into(),
-                        serde_json::json!(author.aliases),
-                    );
-                }
-                if let Some(url) = &author.source_url {
-                    author_props.insert(facts::SOURCE_URL.into(), url.clone().into());
-                }
-                if let Some(ext) = &author.ext
-                    && !ext.is_empty()
-                {
-                    author_props.insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
-                }
-                let item_ref = self
-                    .publication_record(
-                        format!("author-{idx}"),
-                        PUBLIC_IDENTITY_TYPE,
-                        &scoped_author_ext,
-                        author.title.as_deref(),
-                        author_props,
-                        mutations,
-                    )
-                    .await?;
-                author_refs.insert(ext_key, item_ref.clone());
-                item_ref
-            };
-            let role = author
-                .role
-                .as_deref()
-                .or_else(|| view.map(ProviderViewSpec::effective_creator_role))
-                .unwrap_or("author")
-                .to_owned();
-            author_edges.push((author_ref, role));
-        }
-
         let scoped_work_ext =
             identity::scoped_work_external_id(provider, effective_scope, &public.work.external_id)?;
         let mut work_properties = public.work.properties(source_provider)?;
@@ -2479,12 +2385,14 @@ impl Catalog<'_> {
                     "retained Work identity differs",
                 ));
             }
+            plan.snapshots
+                .insert(item.summary.id.clone(), item.properties.clone());
             update_publication_record(
                 item,
                 WORK_TYPE,
                 Some(&public.work.title),
                 work_properties,
-                mutations,
+                &mut plan.mutations,
             )?
         } else {
             self.publication_record(
@@ -2493,7 +2401,7 @@ impl Catalog<'_> {
                 &scoped_work_ext,
                 Some(&public.work.title),
                 work_properties,
-                mutations,
+                plan,
             )
             .await?
         };
@@ -2529,7 +2437,7 @@ impl Catalog<'_> {
                             .and_then(Value::as_str)
                             != Some(format)
                         {
-                            mutations.push(ItemMutation::SetProperty {
+                            plan.mutations.push(ItemMutation::SetProperty {
                                 item: ItemRef::Id(body.summary.id),
                                 key: facts::BODY_FORMAT_PROPERTY.into(),
                                 value: Some(format.into()),
@@ -2538,7 +2446,7 @@ impl Catalog<'_> {
                     }
                 }
                 None => {
-                    mutations.push(work_body_mutation(
+                    plan.mutations.push(work_body_mutation(
                         WORK_BODY_TEMP_ID.into(),
                         public.work.title.clone(),
                         (!body_format_locked)
@@ -2551,7 +2459,7 @@ impl Catalog<'_> {
                         &ItemRef::Temp(WORK_BODY_TEMP_ID.into()),
                         provider,
                         EdgePresentation::Plain,
-                        mutations,
+                        &mut plan.mutations,
                     )
                     .await?;
                 }
@@ -2561,24 +2469,74 @@ impl Catalog<'_> {
             && let ItemRef::Id(work_id) = &work
             && let Some((edge_id, body)) = self.find_work_body_with_edge(work_id).await?
         {
-            mutations.push(ItemMutation::Unlink { edge_id });
-            mutations.push(ItemMutation::Delete {
+            plan.mutations.push(ItemMutation::Unlink { edge_id });
+            plan.mutations.push(ItemMutation::Delete {
                 item: ItemRef::Id(body.summary.id),
             });
         }
 
-        if !authors_locked {
-            for (author_ref, role) in &author_edges {
+        let mut author_refs: BTreeMap<String, ItemRef> = BTreeMap::new();
+        for (idx, author) in public.authors.iter().enumerate() {
+            let start = plan.mutations.len();
+            let scoped_author_ext = identity::scoped_author_external_id(
+                provider,
+                effective_scope,
+                &author.external_id,
+            )?;
+            let ext_key = scoped_author_ext.key()?;
+            let author_ref = if let Some(existing) = author_refs.get(&ext_key) {
+                existing.clone()
+            } else {
+                let mut author_props =
+                    ItemProperties::from([(facts::SOURCE_PROVIDER.into(), source_provider.into())]);
+                if record_pub_provider {
+                    author_props.insert(PUBLICATION_PROVIDER.into(), provider.into());
+                }
+                if !author.aliases.is_empty() {
+                    author_props.insert(
+                        facts::ALIASES_PROPERTY.into(),
+                        serde_json::json!(author.aliases),
+                    );
+                }
+                if let Some(url) = &author.source_url {
+                    author_props.insert(facts::SOURCE_URL.into(), url.clone().into());
+                }
+                if let Some(ext) = &author.ext
+                    && !ext.is_empty()
+                {
+                    author_props.insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
+                }
+                let item_ref = self
+                    .publication_record(
+                        format!("author-{idx}"),
+                        PUBLIC_IDENTITY_TYPE,
+                        &scoped_author_ext,
+                        author.title.as_deref(),
+                        author_props,
+                        plan,
+                    )
+                    .await?;
+                author_refs.insert(ext_key, item_ref.clone());
+                item_ref
+            };
+            let role = author
+                .role
+                .as_deref()
+                .or_else(|| view.map(ProviderViewSpec::effective_creator_role))
+                .unwrap_or("author")
+                .to_owned();
+            if !authors_locked {
                 self.publication_edge(
                     AUTHORED_RELATION,
-                    author_ref,
+                    &author_ref,
                     &work,
                     provider,
-                    EdgePresentation::CreatorRole(role),
-                    mutations,
+                    EdgePresentation::CreatorRole(&role),
+                    &mut plan.mutations,
                 )
                 .await?;
             }
+            plan.finish_unit(start);
         }
 
         let tag_namespace =
@@ -2592,6 +2550,7 @@ impl Catalog<'_> {
             };
         if !tags_locked {
             for (index, tag) in public.tags.iter().enumerate() {
+                let start = plan.mutations.len();
                 let external_id = ExternalId {
                     namespace: tag_namespace.clone(),
                     value: tag.canonical_value(),
@@ -2625,7 +2584,7 @@ impl Catalog<'_> {
                         &external_id,
                         Some(&tag.name),
                         tag_props,
-                        mutations,
+                        plan,
                     )
                     .await?;
                 self.publication_edge(
@@ -2634,9 +2593,10 @@ impl Catalog<'_> {
                     &target,
                     provider,
                     EdgePresentation::Plain,
-                    mutations,
+                    &mut plan.mutations,
                 )
                 .await?;
+                plan.finish_unit(start);
             }
         }
 
@@ -2650,7 +2610,7 @@ impl Catalog<'_> {
         external_id: &ExternalId,
         title: Option<&str>,
         properties: ItemProperties,
-        mutations: &mut Vec<ItemMutation>,
+        plan: &mut PublicationPlan,
     ) -> Result<ItemRef, ConnectError> {
         if type_id == PUBLIC_IDENTITY_TYPE {
             let subscriptions = self
@@ -2676,7 +2636,7 @@ impl Catalog<'_> {
             .await?;
         match matches.entries.as_slice() {
             [] => {
-                mutations.push(record_mutation(
+                plan.mutations.push(record_mutation(
                     temp.clone(),
                     Record {
                         type_id: type_id.into(),
@@ -2689,7 +2649,15 @@ impl Catalog<'_> {
             }
             [entry] => {
                 let item = self.library.get(entry.item.id.clone()).await?;
-                update_publication_record(&item, type_id, title, properties, mutations)
+                let item_ref = update_publication_record(
+                    &item,
+                    type_id,
+                    title,
+                    properties,
+                    &mut plan.mutations,
+                )?;
+                plan.snapshots.insert(item.summary.id, item.properties);
+                Ok(item_ref)
             }
             _ => Err(ConnectError::failed_precondition(
                 "ambiguous catalog external identity",
@@ -2971,11 +2939,11 @@ mod tests {
         )
         .unwrap();
         let (work_ref, muts) = catalog
-            .work_publication_mutations("trove.alpha", None, None, &initial_meta, None)
+            .plan_work_publication("trove.alpha", None, None, &initial_meta, None)
             .await
             .unwrap();
         let applied = library
-            .apply("seed-work-pub".into(), None, muts)
+            .apply("seed-work-pub".into(), None, muts.mutations)
             .await
             .unwrap();
         let work_id = match work_ref {

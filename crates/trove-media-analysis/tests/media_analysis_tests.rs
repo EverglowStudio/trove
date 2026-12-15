@@ -51,7 +51,10 @@ use trove_media_analysis::{
         update_pair_matches_for_kind, validate_cas_object_path,
     },
 };
-use weft_core::{items::ItemSpaceKey, service::Owner};
+use weft_core::{
+    items::{ItemChangeSummary, ItemReadVersion, ItemSpaceKey, MAX_CHANGE_SUMMARY_BYTES},
+    service::Owner,
+};
 
 // ---------------------------------------------------------------------------
 // Deterministic synthetic image / signal helpers
@@ -3988,34 +3991,7 @@ async fn cluster_num_written_on_create_supports_six_digits_and_numeric_range_que
     // clusters allocate G10005 (5-digit) and G100010 (6-digit)!
     let state_path = tmp.path().join("cluster_num_state.sqlite");
     let mut state = StateDb::open(&state_path).unwrap();
-    let mk_cluster = |ids: &[String]| ComputedCluster {
-        tier: SimilarityTier::Exact,
-        media_kind: MediaKind::Video,
-        signature: trove_media_analysis::cluster::compute_cluster_signature(
-            SimilarityTier::Exact,
-            MediaKind::Video,
-            ids.iter().map(String::as_str),
-        ),
-        reclaimable_bytes: 1_000_000,
-        savings_band: SIM_SAVINGS_UNDER_50MB.into(),
-        ignore_signature: sim_ignore_signature("01-exact", ids.iter().map(String::as_str)),
-        members: ids
-            .iter()
-            .enumerate()
-            .map(|(idx, id)| RankedClusterMember {
-                file_item_id: id.clone(),
-                rank: (idx + 1) as i64,
-                clarity_score: 8000,
-                clarity_grade: "A".into(),
-                effective_resolution: 1080,
-                similarity_bps: 10_000,
-                overlap_ms: None,
-                match_note: Some("BYTE".into()),
-            })
-            .collect(),
-    };
-
-    let c1 = mk_cluster(&[f(0), f(1)]);
+    let c1 = exact_cluster(&[f(0), f(1)]);
     state
         .reconcile_clusters(std::slice::from_ref(&c1), &[MediaKind::Video], false)
         .unwrap();
@@ -4035,7 +4011,7 @@ async fn cluster_num_written_on_create_supports_six_digits_and_numeric_range_que
         advance_cluster_sequence(&conn, 10004);
     }
     let mut state = StateDb::open(&state_path).unwrap();
-    let c2 = mk_cluster(&[f(2), f(3)]);
+    let c2 = exact_cluster(&[f(2), f(3)]);
     state
         .reconcile_clusters(&[c1.clone(), c2.clone()], &[MediaKind::Video], false)
         .unwrap();
@@ -4053,7 +4029,7 @@ async fn cluster_num_written_on_create_supports_six_digits_and_numeric_range_que
         advance_cluster_sequence(&conn, 100009);
     }
     let mut state = StateDb::open(&state_path).unwrap();
-    let c3 = mk_cluster(&[f(4), f(5)]);
+    let c3 = exact_cluster(&[f(4), f(5)]);
     state
         .reconcile_clusters(&[c1, c2, c3], &[MediaKind::Video], false)
         .unwrap();
@@ -5817,5 +5793,298 @@ async fn v3_flush_lane2_batches_dissolutions_and_active_updates() {
 
     drop(state);
     drop(library);
+    owner.close().await.unwrap();
+}
+
+async fn seed_budget_videos(library: &Library, hash: &str, count: usize) -> Vec<String> {
+    let mut files = Vec::new();
+    for start in (0..count).step_by(20) {
+        let seed = (start..(start + 20).min(count))
+            .map(|i| ItemMutation::Create {
+                temp_id: format!("file-{i:03}"),
+                kind: ItemContentKind::File,
+                types: vec![CATALOG_TYPE.into(), FILE_TYPE.into()],
+                title: format!("input-{i}.mp4"),
+                file: Some(ItemFile {
+                    hash: hash.to_owned(),
+                    size: 1234,
+                    media_type: "video/mp4".into(),
+                }),
+                properties: Default::default(),
+            })
+            .collect();
+        let result = library
+            .apply(format!("seed-{start}"), None, seed)
+            .await
+            .unwrap();
+        files.extend(result.created_items.into_values());
+    }
+    files
+}
+
+#[tokio::test]
+async fn lane1_replacements_count_removed_paths_and_resume_after_apply() {
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let library = Library::local(owner.clone(), "lane1-budget");
+    library.catalog().initialize().await.unwrap();
+    let hash = "a".repeat(64);
+    let files: Vec<_> = seed_budget_videos(&library, &hash, 140)
+        .await
+        .into_iter()
+        .enumerate()
+        .map(|(i, file_item_id)| DiscoveredFile {
+            file_item_id,
+            cas_hash: hash.clone(),
+            file_size: 1234,
+            media_kind: MediaKind::Video,
+            title: format!("input-{i}.mp4"),
+            observed_synced_version: 0,
+        })
+        .collect();
+    let mut old_paths = BTreeSet::new();
+    for (i, file) in files.iter().take(8).enumerate() {
+        let fields: serde_json::Map<_, _> = (0..48)
+            .map(|j| {
+                let field = format!("old_{i}_{j}");
+                old_paths.insert(vec![MEDIA_VPDQ_SUMMARY.to_owned(), field.clone()]);
+                (field, serde_json::json!(j))
+            })
+            .collect();
+        library
+            .apply(
+                format!("old-{i}"),
+                None,
+                vec![ItemMutation::SetProperty {
+                    item: ItemRef::Id(file.file_item_id.clone()),
+                    key: MEDIA_VPDQ_SUMMARY.into(),
+                    value: Some(fields.into()),
+                }],
+            )
+            .await
+            .unwrap();
+    }
+    let analysis = make_analyzed_video_stub(1, vec![], 10_000, 8500, 1080, [0; 4]);
+    let pending = || {
+        let mut state = StateDb::open_in_memory().unwrap();
+        state
+            .upsert_discovered_files(&files, &[MediaKind::Video])
+            .unwrap();
+        state.record_cas_success(&hash, &analysis).unwrap();
+        state
+    };
+    let mut state = pending();
+    let mut pacer = AdaptivePacer::new(0);
+    let (_tx, mut rx) = watch::channel(false);
+    let before = library.state().await.unwrap();
+    let expected_ids: Vec<_> = state
+        .list_pending_lane1_files(None)
+        .unwrap()
+        .into_iter()
+        .map(|file| file.file_item_id)
+        .collect();
+    // A closed shutdown channel interrupts the pacer immediately after the first
+    // durable Apply. Resume the suffix, including a second 128-ID read page.
+    let (_, mut disconnected) = watch::channel(false);
+    let interrupted = flush_lane1_files(
+        &library,
+        &mut state,
+        None,
+        &mut AdaptivePacer::new(60_000),
+        &mut disconnected,
+    )
+    .await;
+    assert!(matches!(interrupted, Err(SyncError::Cancelled)));
+    assert_eq!(
+        library.state().await.unwrap().change_head,
+        before.change_head + 1
+    );
+    let remaining = state.list_pending_lane1_files(None).unwrap().len();
+    assert!(remaining > 128 && remaining < files.len());
+    assert_eq!(
+        flush_lane1_files(&library, &mut state, None, &mut pacer, &mut rx)
+            .await
+            .unwrap(),
+        remaining
+    );
+    assert!(state.list_pending_lane1_files(None).unwrap().is_empty());
+    let after = library.state().await.unwrap();
+    assert!(after.change_head > before.change_head + 1);
+    let mut actual = Vec::new();
+    for summary in media_summaries(&owner, &library, (&before).into()).await {
+        assert!(summary.properties.contains(MEDIA_VPDQ_SUMMARY));
+        for path in &summary.property_paths {
+            old_paths.remove(path);
+        }
+        actual.extend(summary.touched_item_ids);
+    }
+    assert!(old_paths.is_empty());
+    assert_eq!(actual, expected_ids);
+    for file in &files {
+        let item = library.get(file.file_item_id.clone()).await.unwrap();
+        assert_eq!(
+            item.properties[MEDIA_VPDQ_SUMMARY],
+            serde_json::from_str::<serde_json::Value>(&analysis.vpdq_summary_json).unwrap()
+        );
+        assert_eq!(item.properties[MEDIA_ANALYZED_HASH], hash);
+    }
+
+    // Simulate losing the local acknowledgement after Weft committed.
+    let mut replay = pending();
+    assert_eq!(
+        flush_lane1_files(&library, &mut replay, None, &mut pacer, &mut rx)
+            .await
+            .unwrap(),
+        files.len()
+    );
+    assert!(replay.list_pending_lane1_files(None).unwrap().is_empty());
+    assert_eq!(library.state().await.unwrap(), after);
+    owner.close().await.unwrap();
+}
+
+fn exact_cluster(ids: &[String]) -> ComputedCluster {
+    ComputedCluster {
+        tier: SimilarityTier::Exact,
+        media_kind: MediaKind::Video,
+        signature: trove_media_analysis::cluster::compute_cluster_signature(
+            SimilarityTier::Exact,
+            MediaKind::Video,
+            ids.iter().map(String::as_str),
+        ),
+        reclaimable_bytes: 1_000_000,
+        savings_band: SIM_SAVINGS_UNDER_50MB.into(),
+        ignore_signature: sim_ignore_signature("01-exact", ids.iter().map(String::as_str)),
+        members: ids
+            .iter()
+            .enumerate()
+            .map(|(idx, id)| RankedClusterMember {
+                file_item_id: id.clone(),
+                rank: (idx + 1) as i64,
+                clarity_score: 8000,
+                clarity_grade: "A".into(),
+                effective_resolution: 1080,
+                similarity_bps: 10_000,
+                overlap_ms: None,
+                match_note: Some("BYTE".into()),
+            })
+            .collect(),
+    }
+}
+
+async fn media_summaries(
+    owner: &std::sync::Arc<Owner>,
+    library: &Library,
+    mut from: ItemReadVersion,
+) -> Vec<ItemChangeSummary> {
+    let space = library.space();
+    let end = ItemReadVersion::from(&library.state().await.unwrap());
+    owner
+        .storage(move |store| {
+            Box::pin(async move {
+                let mut summaries = Vec::new();
+                while from.change_head < end.change_head {
+                    let page = store
+                        .item_change_summary_page_through(&space, &from, &end, from.change_head + 1)
+                        .await
+                        .unwrap()
+                        .expect("each media commit must retain its summary");
+                    assert_eq!(page.through.change_head, from.change_head + 1);
+                    assert!(
+                        serde_json::to_vec(&page.summary).unwrap().len()
+                            <= MAX_CHANGE_SUMMARY_BYTES
+                    );
+                    assert!(
+                        !page.summary.items_overflow
+                            && !page.summary.edges_overflow
+                            && !page.summary.sets_overflow
+                    );
+                    summaries.push(*page.summary);
+                    from = page.through;
+                }
+                Ok(summaries)
+            })
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn lane2_keeps_fitting_clusters_atomic_and_pages_large_memberships() {
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let library = Library::local(owner.clone(), "lane2-budget");
+    library.catalog().initialize().await.unwrap();
+    let mut state = StateDb::open_in_memory().unwrap();
+    let mut pacer = AdaptivePacer::new(0);
+    let (_tx, mut rx) = watch::channel(false);
+    let files = seed_budget_videos(&library, &"a".repeat(64), 95).await;
+    for size in [26, 95] {
+        let ids = &files[..size];
+        state
+            .reconcile_clusters(&[exact_cluster(ids)], &[MediaKind::Video], true)
+            .unwrap();
+        let before = library.state().await.unwrap();
+        assert_eq!(
+            flush_lane2_clusters(&library, &mut state, &mut pacer, &mut rx)
+                .await
+                .unwrap(),
+            1
+        );
+        let cluster = state
+            .list_active_clusters()
+            .unwrap()
+            .remove(0)
+            .crdt_item_id
+            .unwrap();
+        let changes = media_summaries(&owner, &library, (&before).into()).await;
+        assert_eq!(changes.len() == 1, size == 26);
+        assert!(changes[0].created_item_ids.contains(&cluster));
+        let mut members = BTreeSet::new();
+        for edge in changes.iter().flat_map(|s| &s.added_edges) {
+            assert_eq!(edge.parent, cluster);
+            assert_eq!(edge.relation, SIMILARITY_MEMBER_RELATION);
+            assert!(members.insert(edge.child.clone()));
+        }
+        assert_eq!(members, ids.iter().cloned().collect());
+        let edges = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: cluster.clone(),
+                        relation: SIMILARITY_MEMBER_RELATION.into(),
+                    },
+                    predicate: ItemFilter::default().into(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                128,
+            )
+            .await
+            .unwrap();
+        assert_eq!(edges.entries.len(), size);
+        for edge in edges.entries {
+            let rank = edge.edge.unwrap().properties[SIM_RANK].as_u64().unwrap() as usize;
+            assert_eq!(edge.item.id, ids[rank - 1]);
+        }
+        assert_eq!(
+            flush_lane2_clusters(&library, &mut state, &mut pacer, &mut rx)
+                .await
+                .unwrap(),
+            0
+        );
+        state
+            .reconcile_clusters(&[], &[MediaKind::Video], true)
+            .unwrap();
+        let before = library.state().await.unwrap();
+        assert_eq!(
+            flush_lane2_clusters(&library, &mut state, &mut pacer, &mut rx)
+                .await
+                .unwrap(),
+            1
+        );
+        let changes = media_summaries(&owner, &library, (&before).into()).await;
+        assert_eq!(changes.len() == 1, size == 26);
+        assert!(changes.last().unwrap().touched_item_ids.contains(&cluster));
+        assert!(!library.get(cluster).await.unwrap().summary.alive);
+        assert!(state.list_dirty_clusters().unwrap().is_empty());
+    }
     owner.close().await.unwrap();
 }

@@ -540,23 +540,13 @@ impl Catalog<'_> {
             }
             to_unlink.push(edge.id);
         }
-        to_unlink.sort();
-        if to_unlink.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mutations: Vec<ItemMutation> = to_unlink
-            .iter()
-            .map(|edge_id| ItemMutation::Unlink {
-                edge_id: edge_id.clone(),
-            })
-            .collect();
-        let payload = serde_json::to_vec(&(&observed_version, &mutations))
-            .map_err(|_| ConnectError::internal("invalid tag alias removal command"))?;
-        let cmd = format!("trove:catalog:tag-alias-remove:{}", blake3::hash(&payload));
-        self.library
-            .apply(cmd, Some(observed_version), mutations)
-            .await?;
-        Ok(to_unlink)
+        super::batch_budget::unlink_assertions(
+            self.library,
+            "tag-alias-remove",
+            observed_version,
+            to_unlink,
+        )
+        .await
     }
 
     /// Add or update a `trove:tag_parent` edge (`child_tag_id -> parent_tag_id`).
@@ -678,23 +668,13 @@ impl Catalog<'_> {
             }
             to_unlink.push(edge.id);
         }
-        to_unlink.sort();
-        if to_unlink.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mutations: Vec<ItemMutation> = to_unlink
-            .iter()
-            .map(|edge_id| ItemMutation::Unlink {
-                edge_id: edge_id.clone(),
-            })
-            .collect();
-        let payload = serde_json::to_vec(&(&observed_version, &mutations))
-            .map_err(|_| ConnectError::internal("invalid tag parent removal command"))?;
-        let cmd = format!("trove:catalog:tag-parent-remove:{}", blake3::hash(&payload));
-        self.library
-            .apply(cmd, Some(observed_version), mutations)
-            .await?;
-        Ok(to_unlink)
+        super::batch_budget::unlink_assertions(
+            self.library,
+            "tag-parent-remove",
+            observed_version,
+            to_unlink,
+        )
+        .await
     }
 
     /// Load all live `trove:tag_alias` and `trove:tag_parent` edges from the

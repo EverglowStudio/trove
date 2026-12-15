@@ -1,11 +1,12 @@
 //! Publish a new page or zero-media work of a retained Work without restoring its deleted siblings.
 use super::*;
 use trove_core::library::{
-    ItemEdge, ItemMutation, ItemRef, Library,
+    ItemEdge, ItemMutation, ItemRef, ItemVersion, Library,
     catalog::{
         ROLE_PROPERTY, SOURCE_PROPERTY,
+        batch_budget::CatalogBatchProgress,
         identity::AccountScope,
-        projection::{PublicationMetadata, PublishedFile, WORK_BODY_TEMP_ID},
+        projection::{PublicationMetadata, PublicationPlan, PublishedFile, WORK_BODY_TEMP_ID},
     },
     views::ProviderViewSpec,
 };
@@ -95,64 +96,19 @@ impl ManagementStore {
         }
         let planned = library
             .catalog()
-            .publication_mutations(provider, file, public, Some(&work))
+            .plan_publication(provider, file, public, Some(&work))
             .await
             .map_err(catalog)?;
-        let tx = self.begin().await?;
-        let result = async {
-            if publication_state(&tx, &space)
-                .await
-                .map_err(item_error)?
-                .applied_version
-                != version
-            {
-                return Err(Error::Conflict);
-            }
-            let mut changes = Vec::with_capacity(planned.len() + 1);
-            if !work.summary.alive {
-                changes.push(ItemMutation::SetManagedItemHidden {
-                    item: ItemRef::Id(work_id.clone()),
-                    tag: work_id.clone(),
-                    hidden: false,
-                });
-            }
-            for mutation in planned {
-                if retained_assertion(&tx, &space, &work_id, &mutation)
-                    .await?
-                    .is_none()
-                {
-                    changes.push(mutation);
-                }
-            }
-            if changes.is_empty() {
-                return Ok(None);
-            }
-            let payload = serde_json::to_vec(&(&version, &changes)).map_err(|_| Error::Schema)?;
-            let command = format!(
-                "trove:catalog:member-publication:{}",
-                blake3::hash(&payload)
-            );
-            let (applied, committed) = platform
-                .item_mutate_for_publish(&tx, &space, &command, &version, &changes)
-                .await
-                .map_err(item_error)?;
-            if !applied.receipt.applied || !applied.receipt.durable {
-                return Err(Error::Schema);
-            }
-            Ok(Some((applied, committed)))
-        }
-        .await;
-        let (created_work_body, post_apply_version) = match store::finish(tx, result).await? {
-            Some((applied, committed)) => {
-                platform.publish_committed_items(&space, committed);
-                self.notify_storage_changed().await?;
-                (
-                    applied.created_items.get(WORK_BODY_TEMP_ID).cloned(),
-                    applied.state.applied_version,
-                )
-            }
-            None => (None, version),
-        };
+        let progress = self
+            .apply_retained_publication(
+                platform,
+                &space,
+                &work_id,
+                version,
+                planned,
+                "member-publication",
+            )
+            .await?;
         library
             .catalog()
             .finalize_publication_body_scoped(
@@ -160,8 +116,11 @@ impl ManagementStore {
                 file.account_scope,
                 public,
                 Some(&work_id),
-                created_work_body.as_deref(),
-                &post_apply_version,
+                progress
+                    .created_items
+                    .get(WORK_BODY_TEMP_ID)
+                    .map(String::as_str),
+                &progress.version,
             )
             .await
             .map_err(catalog)?;
@@ -219,48 +178,19 @@ impl ManagementStore {
         }
         let (_, planned) = library
             .catalog()
-            .work_publication_mutations(provider, view, account_scope, public, Some(&work))
+            .plan_work_publication(provider, view, account_scope, public, Some(&work))
             .await
             .map_err(catalog)?;
-        let tx = self.begin().await?;
-        let result = async {
-            if publication_state(&tx, &space)
-                .await
-                .map_err(item_error)?
-                .applied_version
-                != version
-            {
-                return Err(Error::Conflict);
-            }
-            let mut changes = Vec::with_capacity(planned.len() + 1);
-            changes.push(ItemMutation::SetManagedItemHidden {
-                item: ItemRef::Id(work_id.clone()),
-                tag: work_id.clone(),
-                hidden: false,
-            });
-            for mutation in planned {
-                if retained_assertion(&tx, &space, &work_id, &mutation)
-                    .await?
-                    .is_none()
-                {
-                    changes.push(mutation);
-                }
-            }
-            let payload = serde_json::to_vec(&(&version, &changes)).map_err(|_| Error::Schema)?;
-            let command = format!("trove:catalog:work-publication:{}", blake3::hash(&payload));
-            let (applied, committed) = platform
-                .item_mutate_for_publish(&tx, &space, &command, &version, &changes)
-                .await
-                .map_err(item_error)?;
-            if !applied.receipt.applied || !applied.receipt.durable {
-                return Err(Error::Schema);
-            }
-            Ok((applied, committed))
-        }
-        .await;
-        let (applied, committed) = store::finish(tx, result).await?;
-        platform.publish_committed_items(&space, committed);
-        self.notify_storage_changed().await?;
+        let progress = self
+            .apply_retained_publication(
+                platform,
+                &space,
+                &work_id,
+                version,
+                planned,
+                "work-publication",
+            )
+            .await?;
         library
             .catalog()
             .finalize_publication_body_scoped(
@@ -268,15 +198,74 @@ impl ManagementStore {
                 account_scope,
                 public,
                 Some(&work_id),
-                applied
+                progress
                     .created_items
                     .get(WORK_BODY_TEMP_ID)
                     .map(String::as_str),
-                &applied.state.applied_version,
+                &progress.version,
             )
             .await
             .map_err(catalog)?;
         Ok(work_id)
+    }
+
+    async fn apply_retained_publication(
+        &self,
+        platform: &weft_storage::Store,
+        space: &ItemSpaceKey,
+        work_id: &str,
+        version: ItemVersion,
+        plan: PublicationPlan,
+        prefix: &str,
+    ) -> Result<CatalogBatchProgress> {
+        let batches = plan.into_batches(Some(work_id)).map_err(catalog)?;
+        let tx = self.begin().await?;
+        let result = async {
+            if publication_state(&tx, space)
+                .await
+                .map_err(item_error)?
+                .applied_version
+                != version
+            {
+                return Err(Error::Conflict);
+            }
+            let mut progress = CatalogBatchProgress::new(version);
+            for batch in batches {
+                let mut changes = Vec::new();
+                for (_, unit) in batch.units {
+                    for mutation in unit {
+                        if retained_assertion(&tx, space, work_id, &mutation)
+                            .await?
+                            .is_none()
+                        {
+                            changes.push(mutation);
+                        }
+                    }
+                }
+                if changes.is_empty() {
+                    continue;
+                }
+                let command = progress.command(prefix, &mut changes).map_err(catalog)?;
+                // Avoid retaining each batch's candidate shards until COMMIT.
+                let applied = platform
+                    .item_mutate_in_transaction(
+                        &tx,
+                        space,
+                        &command,
+                        Some(&progress.version),
+                        &changes,
+                    )
+                    .await
+                    .map_err(item_error)?;
+                progress.advance(applied).map_err(catalog)?;
+            }
+            Ok(progress)
+        }
+        .await;
+        // No restored Work, sibling claims or cache updates escape a failed suffix.
+        let progress = store::finish(tx, result).await?;
+        self.notify_storage_changed().await?;
+        Ok(progress)
     }
 }
 
@@ -330,4 +319,126 @@ async fn retained_assertion(
             return Ok(found);
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn retained_publication_rolls_back_every_batch_before_replaying() {
+    use serde_json::json;
+    use trove_core::library::{ItemQuery, ItemQueryScope, catalog::WORK_TAG_RELATION};
+    use weft_core::{items::ItemReadVersion, service::Owner};
+
+    let root = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", root.path().join("catalog.sqlite").display());
+    let owner = Owner::open(&url).await.unwrap();
+    let platform = weft_storage::Store::open(&url).await.unwrap();
+    let mut store = ManagementStore::open(&platform).await.unwrap();
+    store.attach_owner(&owner);
+    let library = Library::local(owner.clone(), "retained-budget");
+    let catalog = library.catalog();
+    catalog.initialize().await.unwrap();
+    let space = library.space();
+    let mut data = json!({
+        "work": {
+            "external_id": {"namespace": "fixture", "value": "article"},
+            "title": "Retained"
+        },
+        "tags": ["tag-00"]
+    });
+    let work_id = catalog
+        .project_work_publication("fixture", &serde_json::to_vec(&data).unwrap())
+        .await
+        .unwrap();
+    let tx = store.begin().await.unwrap();
+    platform
+        .item_mutate_in_transaction(
+            &tx,
+            &space,
+            "hide",
+            None,
+            &[ItemMutation::SetManagedItemHidden {
+                item: ItemRef::Id(work_id.clone()),
+                tag: work_id.clone(),
+                hidden: true,
+            }],
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let retained = library.get(work_id.clone()).await.unwrap();
+    assert!(!retained.summary.alive);
+    let before = library.state().await.unwrap();
+
+    let mut tags: Vec<_> = (0..70).map(|n| json!(format!("tag-{n:02}"))).collect();
+    // All summary budgets fit, but the final tag exceeds the storage limit
+    // for properties. Earlier graph commands must roll back with it.
+    let aliases: Vec<_> = (0..20)
+        .map(|n| format!("{n}-{}", "a".repeat(940)))
+        .collect();
+    tags.push(json!({"name": "zz", "aliases": aliases}));
+    for invalid in [true, false] {
+        data["tags"] = json!(tags);
+        let metadata = PublicationMetadata::parse(&serde_json::to_vec(&data).unwrap()).unwrap();
+        let (_, plan) = catalog
+            .plan_work_publication("fixture", None, None, &metadata, Some(&retained))
+            .await
+            .unwrap();
+        let result = store
+            .apply_retained_publication(
+                &platform,
+                &space,
+                &work_id,
+                before.applied_version.clone(),
+                plan,
+                "work-publication",
+            )
+            .await;
+        if invalid {
+            assert!(matches!(result, Err(Error::Capacity)));
+            assert_eq!(library.state().await.unwrap(), before);
+            assert!(!library.get(work_id.clone()).await.unwrap().summary.alive);
+            tags.pop();
+        } else {
+            assert_eq!(
+                result.unwrap().version,
+                library.state().await.unwrap().applied_version
+            );
+        }
+    }
+    let after = library.state().await.unwrap();
+    assert!(after.change_head > before.change_head + 1);
+    let mut from = ItemReadVersion::from(&before);
+    let end = ItemReadVersion::from(&after);
+    while from != end {
+        let next = from.change_head + 1;
+        let page = platform
+            .item_change_summary_page_through(&space, &from, &end, next)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.through.change_head, next);
+        from = page.through;
+    }
+    let page = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Children {
+                    parent: work_id.clone(),
+                    relation: WORK_TAG_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            128,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.entries.len(), tags.len());
+    for (entry, expected) in page.entries.iter().zip(tags) {
+        assert_eq!(entry.item.title, expected.as_str().unwrap());
+    }
+    drop(store);
+    owner.close().await.unwrap();
+    platform.close().await.unwrap();
 }
