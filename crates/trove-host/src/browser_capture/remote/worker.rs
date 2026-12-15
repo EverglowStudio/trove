@@ -1,7 +1,6 @@
 use super::*;
-use std::collections::HashSet;
 
-type Running = BoxFuture<'static, (String, bool, Result<()>)>;
+type Running = BoxFuture<'static, Result<()>>;
 
 pub(super) async fn run(
     client: Client,
@@ -70,8 +69,6 @@ async fn serve(
         Error::task_lost,
     );
     let mut running = FuturesUnordered::<Running>::new();
-    let mut automatic = HashSet::new();
-    let mut controls = HashSet::new();
     let mut first_failure = None;
     let lifetime = remote.client.lifetime();
     let mut inbox_open = true;
@@ -82,17 +79,16 @@ async fn serve(
             _ = remote.stop.cancelled() => break Ok(()),
             _ = lifetime.cancelled() => break Ok(()),
             result = server.clone() => break result.and(Err(Error::Invalid("capture listener stopped unexpectedly"))),
-            Some((id, control, result)) = running.next(), if !running.is_empty() => {
-                if control { controls.remove(&id); } else { automatic.remove(&id); }
+            Some(result) = running.next(), if !running.is_empty() => {
                 remember(&remote, &mut first_failure, result);
             },
             request = requests.recv() => {
                 match request {
-                    Some(request) => accept_control(&remote, &automatic, &mut controls, &mut running, request),
+                    Some(request) => accept_control(&remote, &mut running, request),
                     None => break Ok(()),
                 }
             },
-            receipt = receiver.next_pending(&remote.stop), if inbox_open && automatic.len() < MAX_TRANSFERS => {
+            receipt = receiver.next_pending(&remote.stop), if inbox_open => {
                 match receipt {
                     Ok(Some(receipt)) => {
                         let now = match unix_ms().map_err(contract) { Ok(value) => value, Err(error) => break Err(error) };
@@ -105,16 +101,19 @@ async fn serve(
                         // A remote uncertain command is never evicted to make room.
                         insert(&remote.state, receipt, &uuid::Uuid::now_v7().to_string());
                         remote.update(&id, |t| t.remote = Some(RemoteObservation {
+                            dispatch_active: true, control_active: false,
                             stage: RemoteStage::Preparing, node_id: remote.node.clone(),
                             service_generation: remote.generation.clone(), remote_id: None,
                             mapping: None, ready: None, ready_files: Vec::new(), progress: None, failure: None,
                         }));
-                        automatic.insert(id.clone());
                         let task = remote.clone();
                         running.push(async move {
                             let result = task.dispatch(capture, &id).await;
                             if let Err(error) = &result { task.finish_error(&id, error); }
-                            (id, false, result)
+                            task.update(&id, |transfer| {
+                                transfer.remote.as_mut().expect("remote transfer").dispatch_active = false;
+                            });
+                            result
                         }.boxed());
                         if remote.state.borrow().transfers.len() == MAX_TRANSFERS {
                             inbox_open = false;
@@ -145,7 +144,7 @@ async fn serve(
     let drained = drain_pending(&receiver, &remote.state).await;
     // Dropping an outer observer cannot bypass these owned local operations.
     // No CancelJob is manufactured here or by borrowed Client closure.
-    while let Some((_, _, result)) = running.next().await {
+    while let Some(result) = running.next().await {
         remember(&remote, &mut first_failure, result);
     }
     server_stop.cancel();
@@ -186,13 +185,7 @@ fn reject(request: Request, error: Error) {
     }
 }
 
-fn accept_control(
-    remote: &Arc<Remote>,
-    automatic: &HashSet<String>,
-    controls: &mut HashSet<String>,
-    running: &mut FuturesUnordered<Running>,
-    request: Request,
-) {
+fn accept_control(remote: &Arc<Remote>, running: &mut FuturesUnordered<Running>, request: Request) {
     let (id, query) = match &request {
         Request::Query(id, _) => (id.clone(), true),
         Request::Cancel(id, _) => (id.clone(), false),
@@ -204,36 +197,30 @@ fn accept_control(
             return;
         }
     };
-    let has_any_source = transfer_has_admitted_source(&transfer);
-    let has_any_job = transfer_has_admitted_job(&transfer);
-    if !has_any_source
-        || (!has_any_job
-            && !transfer.remote.as_ref().is_some_and(|r| {
-                matches!(r.stage, RemoteStage::Submitting | RemoteStage::Unconfirmed)
-            }))
-    {
-        reject(request, Error::Invalid("capture has no submitted command"));
+    if let Err(error) = transfer.admit_remote_control(query) {
+        reject(request, error);
         return;
     }
-    if !query && automatic.contains(&id) && !has_any_job {
-        reject(
-            request,
-            Error::Invalid("capture submission is not yet observed"),
-        );
-        return;
-    }
-    if controls.contains(&id) || (query && automatic.contains(&id)) {
-        reject(
-            request,
-            Error::Invalid("capture command is already being observed"),
-        );
-        return;
-    }
-    controls.insert(id.clone());
+    remote.update(&id, |transfer| {
+        transfer
+            .remote
+            .as_mut()
+            .expect("remote transfer")
+            .control_active = true;
+    });
     let task = remote.clone();
     running.push(
         async move {
-            let result = match request {
+            let release = || {
+                task.update(&id, |transfer| {
+                    transfer
+                        .remote
+                        .as_mut()
+                        .expect("remote transfer")
+                        .control_active = false;
+                })
+            };
+            match request {
                 Request::Query(_, reply) => {
                     task.stage(&id, RemoteStage::Observing);
                     // Invalidate both aggregate and per-item Ready proofs while preserving
@@ -243,6 +230,7 @@ fn accept_control(
                     if let Err(error) = &result {
                         task.finish_error(&id, error);
                     }
+                    release();
                     let _ = reply.send(result.clone().and_then(|()| task.transfer(&id)));
                     result
                 }
@@ -252,11 +240,11 @@ fn accept_control(
                         task.finish_error(&id, error);
                     }
                     let completed = result.clone().map(|_| ());
+                    release();
                     let _ = reply.send(result);
                     completed
                 }
-            };
-            (id, true, result)
+            }
         }
         .boxed(),
     );

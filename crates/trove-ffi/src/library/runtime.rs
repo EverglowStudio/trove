@@ -293,6 +293,15 @@ impl Runtime {
         self.shared.snapshot()
     }
 
+    pub fn capture_ready(&self, id: &str) -> Option<super::LibraryCaptureReady> {
+        let session = self.capture.lock().as_ref()?.session()?;
+        let file = session.ready_file(id)?;
+        let state = self.shared.lock();
+        state.ensure_open().ok()?;
+        let entry = file.current_entry(state.directory());
+        Some(super::LibraryCaptureReady { file, entry })
+    }
+
     pub async fn enable_capture(
         &self,
         config: super::CaptureConfig,

@@ -191,6 +191,13 @@ pub struct CaptureReadyFile {
     pub media_type: String,
 }
 
+/// The original receipt's current file and, only on a verified page, its matching row.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LibraryCaptureReady {
+    pub file: CaptureReadyFile,
+    pub entry: Option<crate::library::LibraryEntry>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct CaptureRemoteObservation {
     pub stage: CaptureRemoteStage,
@@ -205,6 +212,9 @@ pub struct CaptureRemoteObservation {
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct CaptureTransfer {
+    pub can_query: bool,
+    pub can_cancel: bool,
+    pub control_active: bool,
     pub receipt: CaptureReceipt,
     pub command_id: String,
     pub source_id: Option<String>,

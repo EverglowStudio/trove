@@ -159,7 +159,19 @@ impl From<host::RemoteObservation> for CaptureRemoteObservation {
 
 impl From<host::Transfer> for CaptureTransfer {
     fn from(v: host::Transfer) -> Self {
+        Self::project(v, false)
+    }
+}
+
+impl CaptureTransfer {
+    fn project(v: host::Transfer, closed: bool) -> Self {
         Self {
+            can_query: !closed && v.can_query(),
+            can_cancel: !closed && v.can_cancel(),
+            control_active: !closed
+                && v.remote
+                    .as_ref()
+                    .is_some_and(|remote| remote.control_active),
             receipt: v.receipt.into(),
             command_id: v.command_id,
             source_id: v.source_id,
@@ -175,7 +187,11 @@ impl From<host::Snapshot> for CaptureSnapshot {
         Self {
             accepting: v.accepting,
             closed: v.closed,
-            transfers: v.transfers.into_iter().map(Into::into).collect(),
+            transfers: v
+                .transfers
+                .into_iter()
+                .map(|t| CaptureTransfer::project(t, v.closed))
+                .collect(),
             evicted: v.evicted,
             cancelled_before_dispatch: v.cancelled_before_dispatch,
             failure: v.failure.map(Into::into),

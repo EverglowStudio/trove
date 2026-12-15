@@ -138,11 +138,11 @@ as `application/octet-stream`. The original Item is never overwritten.
 
 The first image pipeline recipe is a whole-image 1024-edge Thumbnail, including a
 `TileReaderRequired` reason. It is a Preview, not an original-resolution tile
-viewer. Local derivation requires a real worker executable and inspected tools;
-the native foreign constructor does not discover or install them. Remote derive
-Connect methods and typed remote Ready consumption remain unimplemented here.
-The portable Web backing only opens originals and rejects native Ready/derive
-commands; original media success does not establish remote media derivation consumption.
+viewer. Local derivation requires a real worker executable and inspected tools.
+The native foreign constructor does not discover or install them. The portable
+Web backing rejects native Ready and derive commands. Remote preview and
+remux use their own typed requests and publication checks on the existing
+authenticated connection.
 
 ## Owned close and host ordering
 
@@ -185,6 +185,18 @@ selection have their own task IDs. A changed viewport retires its old detail
 request while preserving a whole-image preview. The worker retains physical
 slots until media and control cleanup finish. Hosts measure visible rows and
 use `LibraryThumbnailsView.max_rows` for the current limit.
+
+An opaque video probe retains its original source, producer and page revision.
+Apple and Web send unordered checkbox indices to `remux_draft` and display
+the returned eligible tracks. Only the draft orders the indices. The submitted
+`remote_remux` command requires strictly increasing indices, a current source
+and the same library. Reaching the limit leaves checked tracks removable.
+
+A native capture transfer exposes `can_query`, `can_cancel` and `control_active`.
+The remote worker uses the same admission rule, including submitted child jobs.
+`capture_ready` reads the current settled receipt from the library's own capture
+session. It returns the verified file to locate its folder. A matching directory
+entry is available only after validation of the current page, alias and version.
 
 Native progress streams run under a library-owned actor. Dropping one observer
 releases only its stream. Library shutdown joins even an idle subscription

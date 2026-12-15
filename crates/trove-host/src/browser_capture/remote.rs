@@ -102,6 +102,9 @@ pub struct ReadyFile {
 
 #[derive(Clone)]
 pub struct RemoteObservation {
+    /// Automatic dispatch may overlap an explicit cancellation after job admission.
+    pub dispatch_active: bool,
+    pub control_active: bool,
     pub stage: RemoteStage,
     pub node_id: String,
     pub service_generation: String,
@@ -381,6 +384,71 @@ fn space(destination: &Destination) -> weft_core::items::ItemSpaceKey {
     }
 }
 
+impl BrowserCapture {
+    /// Only the owner's current proof can reveal a file. A recheck invalidates the old proof.
+    pub fn ready_file(&self, id: &str) -> Option<ReadyFile> {
+        let snapshot = self.state.borrow();
+        if self.stop.is_cancelled() || snapshot.closed {
+            return None;
+        }
+        snapshot
+            .transfers
+            .iter()
+            .find(|t| t.receipt.capture_id == id)?
+            .remote
+            .as_ref()?
+            .settled_file()
+            .cloned()
+    }
+}
+
+impl RemoteObservation {
+    fn settled_file(&self) -> Option<&ReadyFile> {
+        if self.stage != RemoteStage::Settled || self.control_active || self.dispatch_active {
+            return None;
+        }
+        self.ready.as_ref()
+    }
+}
+
+impl Transfer {
+    fn admit_remote_control(&self, query: bool) -> Result<()> {
+        let remote = self
+            .remote
+            .as_ref()
+            .ok_or(Error::Invalid("query requires a remote capture owner"))?;
+        let has_job = transfer_has_admitted_job(self);
+        if !transfer_has_admitted_source(self)
+            || (!has_job
+                && !matches!(
+                    remote.stage,
+                    RemoteStage::Submitting | RemoteStage::Unconfirmed
+                ))
+        {
+            return Err(Error::Invalid("capture has no submitted command"));
+        }
+        if !query && remote.dispatch_active && !has_job {
+            return Err(Error::Invalid("capture submission is not yet observed"));
+        }
+        if remote.control_active || (query && remote.dispatch_active) {
+            return Err(Error::Invalid("capture command is already being observed"));
+        }
+        Ok(())
+    }
+
+    pub fn can_query(&self) -> bool {
+        self.admit_remote_control(true).is_ok()
+    }
+
+    pub fn can_cancel(&self) -> bool {
+        if self.remote.is_some() {
+            self.admit_remote_control(false).is_ok()
+        } else {
+            transfer_has_admitted_job(self)
+        }
+    }
+}
+
 pub(super) fn transfer_has_admitted_source(transfer: &Transfer) -> bool {
     transfer.source_id.is_some() || transfer.items.iter().any(|item| item.source_id.is_some())
 }
@@ -469,6 +537,8 @@ mod tests {
             job: None,
             outcome: None,
             remote: Some(RemoteObservation {
+                dispatch_active: false,
+                control_active: false,
                 stage: RemoteStage::Submitting,
                 node_id: "nas-1".into(),
                 service_generation: "gen-1".into(),
@@ -516,6 +586,45 @@ mod tests {
         assert!(transfer.job.is_none());
         assert!(transfer_has_admitted_source(&transfer));
         assert!(transfer_has_admitted_job(&transfer));
+    }
+
+    #[test]
+    fn control_eligibility_tracks_child_receipts_and_live_observation() {
+        let mut transfer = sample_transfer();
+        assert!(transfer.can_query() && transfer.can_cancel());
+        transfer.remote.as_mut().unwrap().dispatch_active = true;
+        assert!(!transfer.can_query() && transfer.can_cancel());
+        transfer.remote.as_mut().unwrap().control_active = true;
+        assert!(!transfer.can_query() && !transfer.can_cancel());
+        transfer.remote.as_mut().unwrap().control_active = false;
+        transfer.items[1].job = None;
+        assert!(!transfer.can_query() && !transfer.can_cancel());
+        let remote = transfer.remote.as_mut().unwrap();
+        remote.dispatch_active = false;
+        remote.stage = RemoteStage::Unconfirmed;
+        assert!(transfer.can_query() && transfer.can_cancel());
+        transfer.items[1].source_id = None;
+        assert!(!transfer.can_query() && !transfer.can_cancel());
+        transfer.remote = None;
+        transfer.items[1].job = Some(Job::default());
+        assert!(!transfer.can_query() && transfer.can_cancel());
+    }
+
+    #[test]
+    fn a_live_control_hides_the_old_file_even_before_the_first_recheck_poll() {
+        let mut observation = sample_transfer().remote.unwrap();
+        observation.ready = Some(sample_ready("m0"));
+        assert!(observation.settled_file().is_none());
+        observation.stage = RemoteStage::Settled;
+        assert!(observation.settled_file().is_some());
+        observation.control_active = true;
+        assert!(observation.settled_file().is_none());
+        observation.control_active = false;
+        observation.dispatch_active = true;
+        assert!(observation.settled_file().is_none());
+        observation.dispatch_active = false;
+        observation.ready = None;
+        assert!(observation.settled_file().is_none());
     }
 
     #[test]
@@ -879,6 +988,8 @@ mod tests {
             insert(&state_tx, receipt, &uuid::Uuid::now_v7().to_string());
             remote.update(&id, |t| {
                 t.remote = Some(RemoteObservation {
+                    dispatch_active: false,
+                    control_active: false,
                     stage: RemoteStage::Preparing,
                     node_id: remote.node.clone(),
                     service_generation: remote.generation.clone(),

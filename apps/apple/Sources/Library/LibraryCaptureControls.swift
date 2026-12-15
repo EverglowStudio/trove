@@ -166,22 +166,22 @@ struct LibraryCaptureControls: View {
                 Text("Observation: \(String(describing: remote.stage))").font(.caption)
                 if let failure = remote.failure { LibraryCaptureErrorDetails(error: failure) }
             }
-            if let ready = capture.readyFile(captureID: transfer.receipt.captureId) {
+            if let receipt = capture.ready(captureID: transfer.receipt.captureId) {
+                let ready = receipt.file
                 Text("File Ready · \(ready.size) bytes · \(ready.mediaType)")
                     .accessibilityIdentifier("trove.capture-ready.\(transfer.receipt.captureId)")
                 Text("Item \(ready.mapping.itemId)").font(.caption).textSelection(.enabled)
                 Button("Show containing folder") {
-                    guard let current = capture.readyFile(captureID: transfer.receipt.captureId) else { return }
+                    guard let current = capture.ready(captureID: transfer.receipt.captureId)?.file else { return }
                     presentation.showDirectory(current.mapping.parentItemId)
                     revealDirectory()
                 }
                 .disabled(disabled || !presentation.canBrowse)
                 .accessibilityIdentifier("trove.capture-show-file.\(transfer.receipt.captureId)")
-                if let entry = readyEntry(ready) {
+                if let entry = receipt.entry {
                     Button("Open Ready file") {
-                        guard let current = capture.readyFile(captureID: transfer.receipt.captureId),
-                              let currentEntry = readyEntry(current), currentEntry == entry else { return }
-                        model.chooseLibraryEntry(currentEntry)
+                        guard capture.ready(captureID: transfer.receipt.captureId)?.entry == entry else { return }
+                        model.chooseLibraryEntry(entry)
                     }
                     .disabled(disabled || !presentation.canBrowse)
                     .accessibilityIdentifier("trove.capture-open-file.\(transfer.receipt.captureId)")
@@ -190,28 +190,20 @@ struct LibraryCaptureControls: View {
             HStack {
                 if capture.paired {
                     Button("Query task") { capture.query(captureID: transfer.receipt.captureId) }
-                        .disabled(transfer.sourceId == nil)
+                        .disabled(!transfer.canQuery)
                         .accessibilityIdentifier("trove.capture-query.\(transfer.receipt.captureId)")
                 }
                 Button("Cancel task", role: .destructive) { capture.cancel(captureID: transfer.receipt.captureId) }
-                    .disabled(capture.paired ? transfer.sourceId == nil : transfer.job == nil)
+                    .disabled(!transfer.canCancel)
                     .accessibilityIdentifier("trove.capture-cancel.\(transfer.receipt.captureId)")
             }
             .buttonStyle(.bordered)
             .disabled(disabled || !capture.canOperate)
-            if capture.activeCommand == transfer.commandId { ProgressView("Waiting for this task") }
+            if transfer.controlActive { ProgressView("Waiting for this task") }
         }
         .accessibilityIdentifier("trove.capture-task.\(transfer.receipt.captureId)")
     }
 
-    private func readyEntry(_ ready: CaptureReadyFile) -> LibraryEntry? {
-        guard presentation.state.parentItemId == ready.mapping.parentItemId else { return nil }
-        return presentation.state.entries.first {
-            $0.itemId == ready.mapping.itemId && $0.kind == .file
-                && $0.entryId == ready.mapping.entryId
-                && $0.file?.hash == ready.hash && $0.file?.size == ready.size
-        }
-    }
 }
 
 struct LibraryCaptureErrorDetails: View {

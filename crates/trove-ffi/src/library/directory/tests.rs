@@ -220,3 +220,54 @@ fn replaying_an_interrupted_window_proof_never_fabricates_a_reply() {
     assert_eq!(state.read, Some((2, Kind::Proof)));
     assert_eq!(tape.metrics().count(), 0);
 }
+
+#[test]
+fn ready_capture_only_resolves_the_current_parent_alias_and_complete_version() {
+    use crate::library::{CaptureMapping, CaptureReadyFile};
+
+    let mut directory = Directory::default();
+    directory.page.parent_item_id = Some("folder".into());
+    directory.page.entries = page("captured").entries;
+    directory.page.entries[0].entry_id = Some("alias".into());
+    let row = directory.page.entries[0].clone();
+    let file = row.file.as_ref().unwrap();
+    let mut ready = CaptureReadyFile {
+        mapping: CaptureMapping {
+            provider: "provider".into(),
+            remote_id: "remote".into(),
+            version: "v".into(),
+            item_id: row.item_id.clone(),
+            entry_id: row.entry_id.clone(),
+            parent_item_id: directory.page.parent_item_id.clone(),
+            directory: false,
+            source_id: "source".into(),
+            target_key: "target".into(),
+        },
+        hash: file.hash.clone(),
+        size: file.size,
+        verified_bytes: file.size,
+        media_type: file.media_type.clone(),
+    };
+    assert_eq!(ready.current_entry(&directory), Some(row.clone()));
+    directory.pending = true;
+    assert_eq!(ready.current_entry(&directory), None);
+    directory.pending = false;
+    ready.mapping.parent_item_id = None;
+    assert_eq!(ready.current_entry(&directory), None);
+    ready.mapping.parent_item_id = directory.page.parent_item_id.clone();
+    ready.mapping.entry_id = None;
+    assert_eq!(ready.current_entry(&directory), None);
+    ready.mapping.entry_id = row.entry_id.clone();
+    ready.hash.push('x');
+    assert_eq!(ready.current_entry(&directory), None);
+    ready.hash = file.hash.clone();
+    ready.size += 1;
+    assert_eq!(ready.current_entry(&directory), None);
+    ready.size = file.size;
+    ready.media_type = "image/gif".into();
+    assert_eq!(ready.current_entry(&directory), None);
+    ready.media_type = file.media_type.clone();
+    assert_eq!(ready.current_entry(&directory), Some(row));
+    directory.page.closing = true;
+    assert_eq!(ready.current_entry(&directory), None);
+}

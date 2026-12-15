@@ -49,6 +49,11 @@ impl TroveLibrary {
         self.inner.enable_capture(config, management_token).await
     }
 
+    /// Resolve a receipt against this Library's capture owner and current directory.
+    pub fn capture_ready(&self, capture_id: String) -> Option<LibraryCaptureReady> {
+        self.inner.capture_ready(&capture_id)
+    }
+
     pub fn snapshot(&self) -> LibraryView {
         self.inner.snapshot()
     }

@@ -50,6 +50,8 @@ fn transfer(outcome: host::Outcome) -> host::Transfer {
         job: Some(job()),
         outcome: Some(outcome),
         remote: Some(host::RemoteObservation {
+            dispatch_active: false,
+            control_active: false,
             stage: host::RemoteStage::Settled,
             node_id: "nas-node".into(),
             service_generation: "nas-generation".into(),
@@ -62,6 +64,43 @@ fn transfer(outcome: host::Outcome) -> host::Transfer {
         }),
         items: Vec::new(),
     }
+}
+
+#[test]
+fn command_eligibility_follows_real_child_receipts_and_session_closure() {
+    let mut source = transfer(host::Outcome::Job(Box::new(job())));
+    let projected = |source: &host::Transfer, closed| {
+        let row = CaptureSnapshot::from(host::Snapshot {
+            transfers: vec![source.clone()],
+            closed,
+            ..Default::default()
+        })
+        .transfers
+        .pop()
+        .unwrap();
+        (row.can_query, row.can_cancel, row.control_active)
+    };
+    assert_eq!(projected(&source, false), (true, true, false));
+    source.items.push(host::TransferItem {
+        plugin_id: "trove.browser".into(),
+        media_id: "media".into(),
+        command_id: source.command_id.clone(),
+        source_id: source.source_id.take(),
+        job: source.job.take(),
+        outcome: None,
+        mapping: None,
+        ready: None,
+    });
+    assert_eq!(projected(&source, false), (true, true, false));
+    source.remote.as_mut().unwrap().dispatch_active = true;
+    assert_eq!(projected(&source, false), (false, true, false));
+    source.remote.as_mut().unwrap().control_active = true;
+    assert_eq!(projected(&source, false), (false, false, true));
+    assert_eq!(projected(&source, true), (false, false, false));
+    source.remote = None;
+    assert_eq!(projected(&source, false), (false, true, false));
+    source.items.clear();
+    assert_eq!(projected(&source, false), (false, false, false));
 }
 
 #[test]

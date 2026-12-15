@@ -16,7 +16,6 @@ final class LibraryCapturePresentation: ObservableObject {
     @Published private(set) var closeReport: CaptureCloseReport?
     @Published private(set) var ownedCloseError: Error?
     @Published private(set) var connectionExpiresAt: Date?
-    @Published private(set) var activeCommand: String?
 
     private let library: TroveLibrary
     private var session: TroveCaptureSession?
@@ -24,7 +23,7 @@ final class LibraryCapturePresentation: ObservableObject {
     private var updates: UniFfiStream<CaptureSnapshot>?
     private var reader: Task<Void, Never>?
     private var opening: Task<Void, Never>?
-    private var operation: Task<Void, Never>?
+    private var operations: [String: Task<Void, Never>] = [:]
     private var expiry: Task<Void, Never>?
     private var closing: Task<CaptureCloseReport?, Error>?
     private var clipboardChange: Int?
@@ -41,7 +40,7 @@ final class LibraryCapturePresentation: ObservableObject {
 
     var supportsCapture: Bool { paired }
 
-    var canOperate: Bool { session != nil && !retiring && state?.closed == false && activeCommand == nil }
+    var canOperate: Bool { session != nil && !retiring && state?.closed == false }
     var canCopyConnection: Bool { !retiring && connection != nil && (connectionExpiresAt ?? .distantPast) > Date() }
 
     /// One explicit start per open Library; no retry, replacement ID or alternate Host.
@@ -113,36 +112,35 @@ final class LibraryCapturePresentation: ObservableObject {
     }
 
     func query(captureID: String) {
-        guard paired else { return } // The actual Local owner has no query operation.
-        perform(captureID: captureID) { session in _ = try await session.query(captureId: captureID) }
+        perform(captureID: captureID, allowed: \.canQuery) { session in
+            _ = try await session.query(captureId: captureID)
+        }
     }
 
     func cancel(captureID: String) {
-        perform(captureID: captureID) { session in _ = try await session.cancel(captureId: captureID) }
+        perform(captureID: captureID, allowed: \.canCancel) { session in
+            _ = try await session.cancel(captureId: captureID)
+        }
     }
 
-    private func perform(captureID: String,
+    private func perform(captureID: String, allowed: KeyPath<CaptureTransfer, Bool>,
                          _ call: @escaping @MainActor (TroveCaptureSession) async throws -> Void) {
-        guard canOperate, let session,
-              let transfer = session.snapshot().transfers.first(where: { $0.receipt.captureId == captureID }) else { return }
-        activeCommand = transfer.commandId
+        guard canOperate, let session, operations[captureID] == nil,
+              let transfer = session.snapshot().transfers.first(where: { $0.receipt.captureId == captureID }),
+              transfer[keyPath: allowed] else { return }
         operationError = nil
-        operation = Task { @MainActor in
-            defer { self.activeCommand = nil }
+        // Hold each observer through its join. Rust admits controls per receipt.
+        operations[captureID] = Task { @MainActor in
+            defer { self.operations.removeValue(forKey: captureID) }
             do { try await call(session) }
             catch { self.operationError = error }
-            // Query/cancel update the Rust snapshot. Never merge an independent Swift task cache.
             self.state = session.snapshot()
         }
     }
 
-    func readyFile(captureID: String) -> CaptureReadyFile? {
-        guard !retiring, let snapshot = session?.snapshot(), !snapshot.closed,
-              let remote = snapshot.transfers
-            .first(where: { $0.receipt.captureId == captureID })?.remote,
-              remote.stage == .settled else { return nil }
-        // Rust produces this only after the original command's Wait, Mapping and ItemReady checks.
-        return remote.ready
+    func ready(captureID: String) -> LibraryCaptureReady? {
+        guard !retiring else { return nil }
+        return library.captureReady(captureId: captureID)
     }
 
     func beginClose() {
@@ -163,14 +161,13 @@ final class LibraryCapturePresentation: ObservableObject {
                 do { self.closeReport = try await session.close() }
                 catch { self.ownedCloseError = error }
             }
-            await self.operation?.value
+            for observer in Array(self.operations.values) { await observer.value }
             do { try await self.updates?.close() }
             catch { self.observerErrors.append(error) }
             await self.reader?.value
             self.state = self.session?.snapshot()
             self.reader = nil
             self.updates = nil
-            self.operation = nil
             self.opening = nil
             if let error = self.ownedCloseError { throw error }
             if let report = self.closeReport { try Self.requireDrained(report) }

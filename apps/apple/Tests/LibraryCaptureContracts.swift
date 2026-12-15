@@ -78,7 +78,7 @@ final class LibraryCaptureContracts: XCTestCase {
         let initial = try XCTUnwrap(capture.state)
         XCTAssertTrue(initial.accepting && !initial.closed)
         XCTAssertTrue(initial.transfers.isEmpty)
-        XCTAssertNil(capture.readyFile(captureID: "not-received"))
+        XCTAssertNil(capture.ready(captureID: "not-received"))
         XCTAssertNil(initial.failure)
 
         let observer = Task { try await capture.close() }

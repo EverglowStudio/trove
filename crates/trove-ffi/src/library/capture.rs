@@ -128,6 +128,46 @@ impl TroveCaptureSession {
     }
 }
 
+impl TroveCaptureSession {
+    pub(super) fn ready_file(&self, id: &str) -> Option<CaptureReadyFile> {
+        #[cfg(unix)]
+        {
+            self.inner.ready_file(id).map(Into::into)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = id;
+            None
+        }
+    }
+}
+
+impl CaptureReadyFile {
+    pub(super) fn current_entry(
+        &self,
+        directory: &super::directory::Directory,
+    ) -> Option<super::LibraryEntry> {
+        directory.ready().ok()?;
+        let page = &directory.page;
+        if self.mapping.directory || page.parent_item_id != self.mapping.parent_item_id {
+            return None;
+        }
+        page.entries
+            .iter()
+            .find(|row| {
+                row.kind == super::LibraryItemKind::File
+                    && row.item_id == self.mapping.item_id
+                    && row.entry_id == self.mapping.entry_id
+                    && row.file.as_ref().is_some_and(|file| {
+                        file.hash == self.hash
+                            && file.size == self.size
+                            && file.media_type == self.media_type
+                    })
+            })
+            .cloned()
+    }
+}
+
 #[cfg(unix)]
 impl TroveCaptureSession {
     pub(super) fn new(inner: Arc<trove_host::browser_capture::BrowserCapture>) -> Arc<Self> {
