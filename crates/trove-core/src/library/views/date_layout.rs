@@ -10,16 +10,14 @@ use crate::library::{
     catalog::facts::{TimeFact, TimeField, TimePrecision, TimeValue},
 };
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
-use unicode_normalization::{UnicodeNormalization, is_nfc};
+use unicode_normalization::{UnicodeNormalization, char::decompose_canonical, is_nfc};
 use weft_core::ConnectError;
 
 pub const GROUP_TZ: &str = "Asia/Shanghai";
 pub(crate) const UTC_PLUS_8_SECS: i64 = 8 * 3600;
-/// Maximum UTF-8 byte budget for an NFC base `date-type` leaf or work folder name
-/// before disambiguation suffix allocation.
+/// UTF-8 budget in both NFC and NFD for a clean base name before numbering.
 pub const DATE_LEAF_BUDGET_BYTES: usize = readable_names::BASE_BYTES;
-/// Maximum final UTF-8 NFC byte budget for any `date-type` directory component
-/// after appending a disambiguation suffix (` (2)` .. ` (9999999)`).
+/// UTF-8 budget in both NFC and NFD after appending a collision suffix.
 pub const DATE_FINAL_NAME_BUDGET_BYTES: usize = 255;
 /// Reserved UTF-8 byte headroom for disambiguation suffixes (`255 - 245 = 10` bytes,
 /// fitting ` (2)` at 249B through ` (9999999)` at 255B without truncating a 245B base).
@@ -242,7 +240,7 @@ pub(crate) fn is_date_flat_template(template: &NameTemplate) -> bool {
 
 /// Render a flat `date-type` leaf name:
 /// `{code}.{scope} [yy-mm-dd HH.MM] {body}.{ext}`
-/// strictly within `DATE_LEAF_BUDGET_BYTES` (245) UTF-8 NFC bytes, reserving
+/// strictly within `DATE_LEAF_BUDGET_BYTES` (245) UTF-8 bytes in NFC and NFD, reserving
 /// the file extension FIRST so collision suffixes (` (999)`) never exceed 255B.
 pub fn render_date_flat(
     facts: &NameFacts,
@@ -264,26 +262,12 @@ pub fn render_date_flat(
         deduped
     };
 
-    let available_for_name = DATE_LEAF_BUDGET_BYTES.saturating_sub(ext_suffix.len());
-    let prefix = soft_truncate_utf8(&prefix, available_for_name);
-    let rendered = if let Some(stem_budget) = available_for_name.checked_sub(prefix.len() + 1)
-        && stem_budget >= readable_names::ELLIPSIS.len_utf8()
-    {
-        let body = soft_truncate_utf8(stem, stem_budget);
-        if body.is_empty() {
-            format!("{prefix}{ext_suffix}")
-        } else {
-            format!("{prefix} {body}{ext_suffix}")
-        }
-    } else {
-        format!("{prefix}{ext_suffix}")
-    };
-    finalize_date_component(rendered)
+    finalize_date_component(prefixed_name(&prefix, stem, &ext_suffix))
 }
 
 /// Render a `date-type` work folder name:
 /// `{code}.{scope} [yy-mm-dd HH.MM] {title}`
-/// strictly within `DATE_LEAF_BUDGET_BYTES` (245) UTF-8 NFC bytes.
+/// strictly within `DATE_LEAF_BUDGET_BYTES` (245) UTF-8 bytes in NFC and NFD.
 pub fn render_date_work_folder(
     facts: &NameFacts,
     providers: &[ProviderViewSpec],
@@ -297,20 +281,22 @@ pub fn render_date_work_folder(
         deduped
     };
 
-    let prefix = soft_truncate_utf8(&prefix, DATE_LEAF_BUDGET_BYTES);
-    let rendered = if let Some(title_budget) = DATE_LEAF_BUDGET_BYTES.checked_sub(prefix.len() + 1)
-        && title_budget >= readable_names::ELLIPSIS.len_utf8()
-    {
-        let body = soft_truncate_utf8(title, title_budget);
-        if body.is_empty() {
-            prefix
-        } else {
-            format!("{prefix} {body}")
-        }
+    finalize_date_component(prefixed_name(&prefix, title, ""))
+}
+
+fn prefixed_name(prefix: &str, stem: &str, ext_suffix: &str) -> String {
+    let available = DATE_LEAF_BUDGET_BYTES.saturating_sub(ext_suffix.len());
+    let prefix = soft_truncate_utf8(prefix, available);
+    let budget = available.saturating_sub(component_bytes(&prefix) + 1);
+    if budget < readable_names::ELLIPSIS.len_utf8() {
+        return format!("{prefix}{ext_suffix}");
+    }
+    let body = soft_truncate_utf8(stem, budget);
+    if body.is_empty() {
+        format!("{prefix}{ext_suffix}")
     } else {
-        prefix
-    };
-    finalize_date_component(rendered)
+        format!("{prefix} {body}{ext_suffix}")
+    }
 }
 
 fn date_prefix(facts: &NameFacts, providers: &[ProviderViewSpec]) -> String {
@@ -376,7 +362,10 @@ fn finalize_clean_component(value: String, fallback: &'static str) -> Result<Str
     if name.is_empty() || matches!(name.as_str(), "." | "..") {
         name = fallback.to_owned();
     }
-    if name.len() > DATE_LEAF_BUDGET_BYTES || name.contains(['/', '\0']) || !is_nfc(&name) {
+    if component_bytes(&name) > DATE_LEAF_BUDGET_BYTES
+        || name.contains(['/', '\0'])
+        || !is_nfc(&name)
+    {
         return Err(super::plan::invalid("invalid rendered view component"));
     }
     Ok(name)
@@ -550,21 +539,7 @@ pub fn render_similar_media_name(
         cleaned_stem.as_str()
     };
 
-    let available_for_name = DATE_LEAF_BUDGET_BYTES.saturating_sub(ext_suffix.len());
-    let prefix = soft_truncate_utf8(&prefix, available_for_name);
-    let rendered = if let Some(stem_budget) = available_for_name.checked_sub(prefix.len() + 1)
-        && stem_budget >= readable_names::ELLIPSIS.len_utf8()
-    {
-        let body = soft_truncate_utf8(stem, stem_budget);
-        if body.is_empty() {
-            format!("{prefix}{ext_suffix}")
-        } else {
-            format!("{prefix} {body}{ext_suffix}")
-        }
-    } else {
-        format!("{prefix}{ext_suffix}")
-    };
-    finalize_clean_component(rendered, "unknown-file")
+    finalize_clean_component(prefixed_name(&prefix, stem, &ext_suffix), "unknown-file")
 }
 
 fn similar_media_stem(
@@ -615,7 +590,7 @@ pub(crate) fn clean_file_component(raw: &str) -> Result<String, ConnectError> {
     if cleaned.is_empty() {
         return Ok("unknown-file".into());
     }
-    let rendered = if cleaned.len() <= DATE_LEAF_BUDGET_BYTES {
+    let rendered = if component_bytes(&cleaned) <= DATE_LEAF_BUDGET_BYTES {
         cleaned
     } else if let Some((stem, ext)) = split_ascii_extension(&cleaned) {
         let ext_suffix = format!(".{ext}");
@@ -646,7 +621,7 @@ pub(crate) fn render_clean_directory_template(
     }
     let raw = template.render_with(facts, providers)?;
     let cleaned = sanitize_segment(&raw);
-    if cleaned.len() <= DATE_LEAF_BUDGET_BYTES || template.tokens.len() <= 1 {
+    if template.tokens.len() <= 1 || component_bytes(&cleaned) <= DATE_LEAF_BUDGET_BYTES {
         return clean_directory_component(&raw);
     }
 
@@ -674,7 +649,7 @@ pub(crate) fn render_clean_directory_template(
         title_cleaned.as_str()
     };
     let rendered = if let Some(title_budget) =
-        DATE_LEAF_BUDGET_BYTES.checked_sub(meta.len() + sep.len())
+        DATE_LEAF_BUDGET_BYTES.checked_sub(component_bytes(&meta) + component_bytes(&sep))
         && title_budget >= readable_names::ELLIPSIS.len_utf8()
     {
         let title = soft_truncate_utf8(title_src, title_budget);
@@ -691,7 +666,7 @@ pub(crate) fn render_clean_directory_template(
     } else {
         rendered.nfc().collect()
     };
-    if rendered.len() > DATE_LEAF_BUDGET_BYTES {
+    if component_bytes(&rendered) > DATE_LEAF_BUDGET_BYTES {
         return clean_directory_component(&raw);
     }
     finalize_clean_component(rendered, "untitled")
@@ -710,7 +685,7 @@ pub(crate) fn render_clean_file_template(
     }
     let raw = template.render_with(facts, providers)?;
     let cleaned = sanitize_segment(&raw);
-    if cleaned.len() <= DATE_LEAF_BUDGET_BYTES || template.tokens.len() <= 1 {
+    if template.tokens.len() <= 1 || component_bytes(&cleaned) <= DATE_LEAF_BUDGET_BYTES {
         return clean_file_component(&raw);
     }
 
@@ -730,13 +705,16 @@ pub(crate) fn render_clean_file_template(
         return clean_file_component(&raw);
     }
     let sep = sanitize_separator(&template.separator);
-    let Some(budget) = DATE_LEAF_BUDGET_BYTES.checked_sub(sep.len() * (parts.len() - 1)) else {
+    let Some(budget) =
+        DATE_LEAF_BUDGET_BYTES.checked_sub(component_bytes(&sep) * (parts.len() - 1))
+    else {
         return clean_file_component(&raw);
     };
+    let lengths: Vec<_> = parts.iter().map(|part| component_bytes(part)).collect();
     let mut limits = vec![0usize; parts.len()];
     for _ in 0..budget {
         let Some(index) = (0..parts.len())
-            .filter(|&index| limits[index] < parts[index].len())
+            .filter(|&index| limits[index] < lengths[index])
             .min_by_key(|&index| limits[index])
         else {
             break;
@@ -747,7 +725,7 @@ pub(crate) fn render_clean_file_template(
     let mut rendered_parts = Vec::with_capacity(parts.len());
     for (index, part) in parts.iter().enumerate() {
         let limit = limits[index];
-        if part.len() <= limit {
+        if lengths[index] <= limit {
             rendered_parts.push(part.clone());
             continue;
         }
@@ -777,7 +755,7 @@ pub(crate) fn render_clean_file_template(
     } else {
         combined.nfc().collect()
     };
-    if combined.len() > DATE_LEAF_BUDGET_BYTES {
+    if component_bytes(&combined) > DATE_LEAF_BUDGET_BYTES {
         return clean_file_component(&raw);
     }
     finalize_clean_component(combined, "unknown-file")
@@ -819,28 +797,72 @@ pub(crate) fn sanitize_segment(value: &str) -> String {
     out
 }
 
-/// Soft-truncate an NFC UTF-8 string to at most `max_bytes` bytes on a scalar
-/// boundary, appending `…` when truncated. Never emits hash suffixes.
-pub(crate) fn soft_truncate_utf8(value: &str, max_bytes: usize) -> String {
-    let nfc: std::borrow::Cow<'_, str> = if is_nfc(value) {
+// macOS can pass the decomposed spelling through a 255-byte path component
+// check before lookup reaches FSKit. Canonical reordering preserves byte counts.
+fn decomposed_bytes(ch: char) -> usize {
+    let mut bytes = 0;
+    decompose_canonical(ch, |part| bytes += part.len_utf8());
+    bytes
+}
+
+fn component_bytes(nfc: &str) -> usize {
+    if nfc.is_ascii() {
+        return nfc.len();
+    }
+    nfc.len().max(nfc.chars().map(decomposed_bytes).sum())
+}
+
+/// Longest whole-scalar prefix of an NFC name fitting both UTF-8 spellings.
+pub(super) fn component_prefix(nfc: &str, max_bytes: usize) -> &str {
+    let prefix = &nfc[..nfc.floor_char_boundary(max_bytes)];
+    if !prefix.is_ascii() {
+        let mut remaining = max_bytes;
+        for (offset, ch) in prefix.char_indices() {
+            let Some(rest) = remaining.checked_sub(decomposed_bytes(ch)) else {
+                return &prefix[..offset];
+            };
+            remaining = rest;
+        }
+    }
+    prefix
+}
+
+// Scope is an existing NFC-only presentation limit. The whole component
+// accounts for its NFD cost without altering the scope in short names.
+pub(super) fn truncate_scope(scope: String) -> String {
+    if scope.len() <= DATE_SCOPE_MAX_BYTES {
+        return scope;
+    }
+    let end = scope.floor_char_boundary(DATE_SCOPE_MAX_BYTES - readable_names::ELLIPSIS.len_utf8());
+    with_ellipsis(&scope[..end])
+}
+
+pub(super) fn normalized_component(value: &str) -> std::borrow::Cow<'_, str> {
+    if is_nfc(value) {
         std::borrow::Cow::Borrowed(value)
     } else {
         std::borrow::Cow::Owned(value.nfc().collect())
-    };
-    if nfc.len() <= max_bytes {
+    }
+}
+
+fn soft_truncate_utf8(value: &str, max_bytes: usize) -> String {
+    let nfc = normalized_component(value);
+    if nfc.len() <= max_bytes && component_bytes(&nfc) <= max_bytes {
         return nfc.into_owned();
     }
     let ellipsis_len = readable_names::ELLIPSIS.len_utf8();
     if max_bytes < ellipsis_len {
         return String::new();
     }
-    let prefix_budget = max_bytes - ellipsis_len;
-    let end = nfc.floor_char_boundary(prefix_budget);
-    let trimmed = nfc[..end].trim_end();
+    with_ellipsis(component_prefix(&nfc, max_bytes - ellipsis_len))
+}
+
+fn with_ellipsis(prefix: &str) -> String {
+    let trimmed = prefix.trim_end();
     if trimmed.is_empty() {
         return String::new();
     }
-    let mut result = String::with_capacity(trimmed.len() + ellipsis_len);
+    let mut result = String::with_capacity(trimmed.len() + readable_names::ELLIPSIS.len_utf8());
     result.push_str(trimmed);
     result.push(readable_names::ELLIPSIS);
     result
@@ -1166,6 +1188,85 @@ mod tests {
         assert!(is_nfc(&rendered));
         assert!(rendered.ends_with("….mp4"));
         assert!(!rendered.contains('%'));
+    }
+
+    #[test]
+    fn clean_components_fit_both_spellings_and_leave_short_names_intact() {
+        let kana = "が".repeat(40);
+        let exact = format!("{kana}A.mp4");
+        assert_eq!(exact.nfd().collect::<String>().len(), 245);
+        assert_eq!(clean_file_component(&exact).unwrap(), exact);
+        assert_eq!(
+            clean_file_component(&format!("{kana}AB.mp4")).unwrap(),
+            format!("{}….mp4", "が".repeat(39))
+        );
+        for scalar in ["が", "ぱ", "각", "🎨", "é"] {
+            let raw = scalar.repeat(100);
+            let rendered = clean_directory_component(&raw.nfd().collect::<String>()).unwrap();
+            assert!(is_nfc(&rendered));
+            assert!(rendered.len() <= 245);
+            assert!(rendered.nfd().collect::<String>().len() <= 245);
+            let retained = rendered.strip_suffix('…').unwrap();
+            assert!(raw.starts_with(retained));
+            assert!(
+                format!("{retained}{scalar}…")
+                    .nfd()
+                    .collect::<String>()
+                    .len()
+                    > 245
+            );
+        }
+
+        let scope = "が".repeat(16);
+        let mut facts = NameFacts {
+            provider: Some("local".into()),
+            creator: Some(scope.clone()),
+            title: "旅".into(),
+            mime: Some("video/mp4".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_date_flat(&facts, &[]).unwrap(),
+            format!("lc.{scope} 旅.mp4")
+        );
+        facts.title = "ぱ".repeat(33);
+        for name in [
+            render_date_flat(&facts, &[]).unwrap(),
+            render_date_work_folder(&facts, &[]).unwrap(),
+        ] {
+            assert!(name.starts_with(&format!("lc.{scope} ぱ")));
+            assert!(name.contains('…'));
+            assert!(name.nfd().collect::<String>().len() <= 245);
+        }
+    }
+
+    #[test]
+    fn clean_templates_count_decomposed_metadata_separators_and_titles() {
+        let facts = NameFacts {
+            creator: Some("が".repeat(20)),
+            title: "ぎ".repeat(30),
+            presentation: PresentationFacts {
+                original_name: Some(format!("{}.WEBM", "ぎ".repeat(30))),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let directory = NameTemplate {
+            tokens: vec![NameToken::Creator, NameToken::Title],
+            separator: "ぱ".into(),
+        };
+        let file = NameTemplate {
+            tokens: vec![NameToken::Creator, NameToken::OriginalName],
+            separator: "ぱ".into(),
+        };
+        let folder = render_clean_directory_template(&directory, &facts, &[]).unwrap();
+        let leaf = render_clean_file_template(&file, &facts, &[]).unwrap();
+        for name in [&folder, &leaf] {
+            assert!(name.starts_with('が') && name.contains("ぱぎ"));
+            assert!(name.nfd().collect::<String>().len() <= 245);
+        }
+        assert!(folder.ends_with('…'));
+        assert!(leaf.ends_with("….WEBM"));
     }
 
     #[test]

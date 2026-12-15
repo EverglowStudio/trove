@@ -90,17 +90,7 @@ pub(super) fn is_date_type(plan: &ViewPlan) -> bool {
 /// keeping only pure hex `FileHash` views (such as `_objects`) on the lossless
 /// hash lookup path.
 pub(super) fn clean_nfc_enabled(plan: &ViewPlan) -> bool {
-    !is_pure_file_hash_tree(&plan.definition.tree)
-}
-
-fn is_pure_file_hash_tree(node: &Node) -> bool {
-    matches!(
-        &node.operation,
-        Operation::Members {
-            name,
-            open: MemberOpen::File,
-        } if name.tokens.as_slice() == [names::NameToken::FileHash]
-    )
+    plan.definition.uses_clean_names()
 }
 
 fn node_uses_date_templates(node: &Node) -> bool {
@@ -159,11 +149,7 @@ pub(super) fn normalize_lookup_component<'a>(
         if name.len() > MAX_RAW_LOOKUP_COMPONENT_BYTES {
             return Err(plan::invalid("invalid lookup component"));
         }
-        let normalized = if is_nfc(name) {
-            std::borrow::Cow::Borrowed(name)
-        } else {
-            std::borrow::Cow::Owned(name.nfc().collect::<String>())
-        };
+        let normalized = date_layout::normalized_component(name);
         if normalized.is_empty() || normalized.len() > 255 || normalized.contains(['/', '\0']) {
             return Err(plan::invalid("invalid lookup component"));
         }
@@ -199,7 +185,7 @@ fn unescape_to_literal(key: &str, is_dir: bool) -> String {
 /// Assign clean, deterministic sibling names for a clean-NFC directory:
 /// - Literal sibling names (e.g. a real `clip (2).jpg`) claim their spelling first.
 /// - Colliding siblings are sorted by `(timestamp_ns ASC, artifact_id ASC, variant_key ASC, identity ASC)`.
-/// - Subsequent siblings take ` (2)` / ` (3)` ... strictly within 255 UTF-8 bytes NFC (zero `__8hex` / `~2`).
+/// - Subsequent siblings take ` (2)` / ` (3)` ... within 255 UTF-8 bytes in NFC and NFD.
 pub(super) fn assign_materialized(entries: &mut [ExecutedEntry]) -> Result<(), ConnectError> {
     let mut buckets = BTreeMap::<String, Vec<usize>>::new();
     for (slot, item) in entries.iter_mut().enumerate() {
@@ -260,31 +246,25 @@ pub(super) fn split_date_extension(base: &str, is_dir: bool) -> (&str, &str) {
 }
 
 /// Append a collision disambiguation suffix ` (N)` before the file extension
-/// while keeping the final NFC UTF-8 component strictly within
+/// while keeping both NFC and NFD UTF-8 components strictly within
 /// `DATE_FINAL_NAME_BUDGET_BYTES` (255 bytes). Bases within the 245-byte
 /// `DATE_LEAF_BUDGET_BYTES` preserve their full stem for suffixes up to 10 bytes
 /// (` (2)` -> 249B through ` (9999999)` -> 255B); longer suffixes trim the stem
 /// on a UTF-8 scalar boundary and guarantee a non-empty NFC result <= 255 bytes.
 pub(super) fn numbered(base: &str, number: u32, is_dir: bool) -> Result<String, ConnectError> {
-    let (stem, extension) = split_date_extension(base, is_dir);
-    let suffix = format!(" ({number})");
-    let budget = date_layout::DATE_FINAL_NAME_BUDGET_BYTES
-        .checked_sub(extension.len() + suffix.len())
-        .ok_or_else(name_capacity)?;
-    let prefix_end = stem.floor_char_boundary(budget);
-    if prefix_end == 0 {
+    let base = date_layout::normalized_component(base);
+    let (stem, extension) = split_date_extension(&base, is_dir);
+    let prefix = numbered_stem(stem, extension, number);
+    if prefix.is_empty() {
         return Err(name_capacity());
     }
-    let candidate = format!("{}{suffix}{extension}", &stem[..prefix_end]);
-    let candidate = if is_nfc(&candidate) {
-        candidate
-    } else {
-        candidate.nfc().collect()
-    };
-    if candidate.len() > date_layout::DATE_FINAL_NAME_BUDGET_BYTES {
-        return Err(name_capacity());
-    }
-    Ok(candidate)
+    Ok(format!("{prefix} ({number}){extension}"))
+}
+
+fn numbered_stem<'a>(stem: &'a str, extension: &str, number: u32) -> &'a str {
+    let suffix_bytes = " (0)".len() + number.ilog10() as usize;
+    let budget = date_layout::DATE_FINAL_NAME_BUDGET_BYTES - extension.len() - suffix_bytes;
+    date_layout::component_prefix(stem, budget)
 }
 
 /// Extract `{code}` from `{code}.{scope} ...` when the prefix unambiguously
@@ -358,36 +338,24 @@ pub(super) fn normalized_literal(item: &ExecutedEntry) -> String {
     }
 }
 
-fn candidate_matches_base_prefix(
-    literal: &str,
-    is_dir: bool,
-    target_prefix: &str,
-    target_ext: &str,
-) -> bool {
-    let (stem, ext) = split_date_extension(literal, is_dir);
-    if ext != target_ext {
-        return false;
-    }
-    if stem == target_prefix {
-        return true;
-    }
-    // Bases near the 255-byte limit can have their stem truncated when ` (N)` is appended.
-    target_prefix.len() + target_ext.len() >= 235 && stem.starts_with(target_prefix)
+fn matches_numbered_stem(stem: &str, (prefix, ext, number): (&str, &str, u32)) -> bool {
+    stem == prefix || (stem.starts_with(prefix) && numbered_stem(stem, ext, number) == prefix)
 }
 
-fn ordinal_parts_may_share_base(a_prefix: &str, a_ext: &str, b_prefix: &str, b_ext: &str) -> bool {
-    if a_ext == b_ext {
-        return a_prefix == b_prefix
-            || (a_prefix.len() + a_ext.len() >= 235 && b_prefix.starts_with(a_prefix))
-            || (b_prefix.len() + b_ext.len() >= 235 && a_prefix.starts_with(b_prefix));
+fn candidate_matches_base_prefix(literal: &str, is_dir: bool, target: (&str, &str, u32)) -> bool {
+    let (stem, ext) = split_date_extension(literal, is_dir);
+    ext == target.1 && matches_numbered_stem(stem, target)
+}
+
+fn ordinal_parts_may_share_base(a: (&str, &str, u32), b: (&str, &str, u32)) -> bool {
+    if a.1 == b.1 {
+        return matches_numbered_stem(a.0, b) || matches_numbered_stem(b.0, a);
     }
     // Cross-mode match: a directory and a file sharing `"foo.mp4"` produce
     // `"foo.mp4 (N)"` and `"foo (N).mp4"` from the same base bucket.
-    let a_full = format!("{a_prefix}{a_ext}");
-    let b_full = format!("{b_prefix}{b_ext}");
-    a_full == b_full
-        || (a_prefix.len() + a_ext.len() >= 235 && b_full.starts_with(a_prefix))
-        || (b_prefix.len() + b_ext.len() >= 235 && a_full.starts_with(b_prefix))
+    let a_full = format!("{}{}", a.0, a.1);
+    let b_full = format!("{}{}", b.0, b.1);
+    a_full == b_full || matches_numbered_stem(&b_full, a) || matches_numbered_stem(&a_full, b)
 }
 
 enum ResolveTargets<'a> {
@@ -404,8 +372,8 @@ impl ResolveTargets<'_> {
                     return true;
                 }
                 for mode_dir in [false, true] {
-                    if let Some((prefix, ext, _)) = strip_collision_ordinal(name, mode_dir)
-                        && candidate_matches_base_prefix(literal, mode_dir, prefix, ext)
+                    if let Some(target) = strip_collision_ordinal(name, mode_dir)
+                        && candidate_matches_base_prefix(literal, mode_dir, target)
                     {
                         return true;
                     }
@@ -417,26 +385,18 @@ impl ResolveTargets<'_> {
 
     fn reserves_slot(&self, literal: &str, _is_dir: bool) -> bool {
         for lit_dir in [false, true] {
-            let Some((prefix, ext, _)) = strip_collision_ordinal(literal, lit_dir) else {
+            let Some(target) = strip_collision_ordinal(literal, lit_dir) else {
                 continue;
             };
             let matched = match self {
                 Self::PageBases(bases) => bases
                     .iter()
-                    .any(|base| candidate_matches_base_prefix(base, lit_dir, prefix, ext)),
+                    .any(|base| candidate_matches_base_prefix(base, lit_dir, target)),
                 Self::LookupName(name) => {
-                    candidate_matches_base_prefix(name, lit_dir, prefix, ext)
+                    candidate_matches_base_prefix(name, lit_dir, target)
                         || [false, true].into_iter().any(|name_dir| {
-                            strip_collision_ordinal(name, name_dir).is_some_and(
-                                |(lookup_prefix, lookup_ext, _)| {
-                                    ordinal_parts_may_share_base(
-                                        prefix,
-                                        ext,
-                                        lookup_prefix,
-                                        lookup_ext,
-                                    )
-                                },
-                            )
+                            strip_collision_ordinal(name, name_dir)
+                                .is_some_and(|lookup| ordinal_parts_may_share_base(target, lookup))
                         })
                 }
             };
@@ -1261,7 +1221,7 @@ mod tests {
     }
 
     #[test]
-    fn date_name_budget_locks_245b_nfc_base_and_255b_disambiguated_limit() {
+    fn date_name_budget_locks_245b_base_and_255b_disambiguated_limit() {
         use unicode_normalization::UnicodeNormalization;
 
         assert_eq!(date_layout::DATE_LEAF_BUDGET_BYTES, 245);
@@ -1298,8 +1258,50 @@ mod tests {
         let nfd_base = format!("{}.png", "e\u{0301}".repeat(120));
         let nfd_num = numbered(&nfd_base, 2, false).unwrap();
         assert!(nfd_num.len() <= date_layout::DATE_FINAL_NAME_BUDGET_BYTES);
+        assert!(nfd_num.nfd().collect::<String>().len() <= 255);
         assert_eq!(nfd_num, nfd_num.nfc().collect::<String>());
         assert!(nfd_num.ends_with(" (2).png"));
+    }
+
+    #[test]
+    fn numbering_and_cold_lookup_share_the_decomposed_stem_boundary() {
+        let stem = format!("a{}", "が".repeat(40));
+        let base = format!("{stem}.mov");
+        assert_eq!(base.nfd().collect::<String>().len(), 245);
+        for is_dir in [false, true] {
+            let full = numbered(&base, 9_999_999, is_dir).unwrap();
+            assert_eq!(full.nfd().collect::<String>().len(), 255);
+            assert_eq!(
+                full,
+                if is_dir {
+                    format!("{base} (9999999)")
+                } else {
+                    format!("{stem} (9999999).mov")
+                }
+            );
+            #[cfg(target_os = "macos")]
+            {
+                let temp = tempfile::tempdir().unwrap();
+                let nfc = temp.path().join(&full);
+                let nfd = temp.path().join(full.nfd().collect::<String>());
+                if is_dir {
+                    std::fs::create_dir(nfc).unwrap();
+                    assert!(nfd.is_dir());
+                } else {
+                    std::fs::write(nfc, b"video").unwrap();
+                    assert_eq!(std::fs::read(nfd).unwrap(), b"video");
+                }
+            }
+            for n in [10_000_000, u32::MAX] {
+                let name = numbered(&base, n, is_dir).unwrap();
+                assert!(is_nfc(&name));
+                assert!(name.nfd().collect::<String>().len() <= 255);
+                assert!(ResolveTargets::LookupName(&name).wants_bucket(&base, is_dir));
+                if !is_dir {
+                    assert_eq!(name, format!("a{} ({n}).mov", "が".repeat(39)));
+                }
+            }
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::json;
 use std::collections::BTreeMap;
+use unicode_normalization::UnicodeNormalization;
 
 fn assert_clean_nfc_name(name: &str) {
     assert!(
@@ -20,6 +21,7 @@ fn assert_clean_nfc_name(name: &str) {
         "rendered name exceeds 255 bytes: {name:?} ({})",
         name.len()
     );
+    assert!(name.nfd().collect::<String>().len() <= 255, "{name:?}");
 }
 
 async fn verify_dir_parity(
@@ -35,9 +37,8 @@ async fn verify_dir_parity(
             MaterializeBudget::new(10_000, 64 * 1024),
         )
         .await
-        .unwrap()
-        .into_vec()
         .unwrap();
+    let listed = materialized.read_page(0, materialized.len()).unwrap();
 
     // Parity with page(limit = 1) and page(limit = 128).
     for limit in [1u32, 128u32] {
@@ -53,32 +54,33 @@ async fn verify_dir_parity(
             after = p.through;
         }
         assert_eq!(
-            paged, materialized,
+            paged, listed,
             "page(limit={limit}) must match materialize_directory_bounded for {dir:?}"
         );
     }
 
     // Parity with cold lookup for every entry.
-    for entry in &materialized {
-        let hit = views
-            .lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory: dir.clone(),
-                generation: plan.generation.clone(),
-                name: entry.name.clone(),
-            })
-            .await
-            .unwrap()
-            .entry;
-        assert_eq!(
-            hit.as_ref(),
-            Some(entry),
-            "lookup({:?}) must match materialize_directory_bounded",
-            entry.name
-        );
+    for entry in &listed {
+        for name in BTreeSet::from([entry.name.clone(), entry.name.nfd().collect()]) {
+            assert_eq!(
+                materialized.lookup_name(&name).unwrap().as_ref(),
+                Some(entry)
+            );
+            let hit = views
+                .lookup(ViewLookupRequest {
+                    view: plan.definition.identity.clone(),
+                    directory: dir.clone(),
+                    generation: plan.generation.clone(),
+                    name,
+                })
+                .await
+                .unwrap()
+                .entry;
+            assert_eq!(hit.as_ref(), Some(entry));
+        }
     }
 
-    materialized
+    listed
 }
 
 fn file_item(temp_id: &str, hash_byte: &str, media_type: &str) -> ItemMutation {
@@ -119,8 +121,8 @@ async fn rated_hybrid_and_all_user_views_fixture() {
     let expected_gallery_dir = "がぎ Gallery (2007) Set";
     let nfd_video_title = "Cafe\u{301} Reel (2007) / Cut";
     let expected_video_leaf = "Café Reel (2007) Cut.mp4";
-    let creator_with_slash = "Artist / Band か\u{3099} (2007)";
-    let expected_creator_dir = "Artist Band が (2007)";
+    let creator_with_slash = format!("Artist / Band (2007) {}", "か\u{3099}".repeat(40));
+    let expected_creator_dir = format!("Artist Band (2007) {}…", "が".repeat(37));
     // 240 bytes in NFC (<= 255B) whose NFD form is 480 bytes (> 255B raw!).
     let long_nfc_title = "が".repeat(80);
     let long_nfd_title = "か\u{3099}".repeat(80);
@@ -145,7 +147,7 @@ async fn rated_hybrid_and_all_user_views_fixture() {
                 file_item("f-vid-att-cov", "1b", "image/jpeg"),
                 file_item("f-vid-cov-only", "1c", "video/mp4"),
                 item(
-                    creator_with_slash,
+                    &creator_with_slash,
                     [(SOURCE_PROVIDER.into(), json!("alpha"))].into(),
                     vec![AUTHOR_TYPE.into(), PUBLIC_IDENTITY_TYPE.into()],
                     "creator",
@@ -340,7 +342,7 @@ async fn rated_hybrid_and_all_user_views_fixture() {
                     vec![ARTIFACT_TYPE.into()],
                     "art-vid-cov-only",
                 ),
-                // 4d. Rated work with 240B NFC title (480B NFD > 255B raw) for NFC-before-length lookup checks.
+                // 4d. Rated work whose NFC title fits but whose NFD spelling needs shortening.
                 item(
                     &long_nfd_title,
                     [
@@ -684,14 +686,13 @@ async fn rated_hybrid_and_all_user_views_fixture() {
         &library,
         expected_gallery_dir,
         expected_video_leaf,
-        &long_nfc_title,
         &long_nfd_title,
     ))
     .await;
     Box::pin(verify_rated_saved_view_replace_preserves_root_key(&library)).await;
     Box::pin(verify_native_and_date_type_views(
         &library,
-        expected_creator_dir,
+        &expected_creator_dir,
         expected_gallery_dir,
     ))
     .await;
@@ -706,7 +707,6 @@ async fn verify_rated_view(
     library: &Library,
     expected_gallery_dir: &str,
     expected_video_leaf: &str,
-    long_nfc_title: &str,
     long_nfd_title: &str,
 ) {
     // 1. Verify `rated` hybrid view (`presets::rated_program()`).
@@ -793,9 +793,10 @@ async fn verify_rated_view(
         .entry;
     assert_eq!(nfd_lookup.as_ref(), Some(video_entry));
 
-    // Long NFD lookup (480B raw > 255B, 240B NFC <= 255B) succeeds identically across
-    // stateless `Views::lookup` and indexed `MaterializedDirectory::lookup_name`!
-    let long_entry = rated_by_name[long_nfc_title];
+    // Both lookup paths accept the displayed name's decomposed spelling.
+    let displayed = format!("{}…", "が".repeat(40));
+    let long_entry = rated_by_name[displayed.as_str()];
+    let displayed_nfd = displayed.nfd().collect::<String>();
     let materialized = rated_views
         .materialize_directory_bounded(
             &rated_plan.definition.identity,
@@ -810,14 +811,15 @@ async fn verify_rated_view(
             view: rated_plan.definition.identity.clone(),
             directory: rated_plan.root.clone(),
             generation: rated_plan.generation.clone(),
-            name: long_nfd_title.into(),
+            name: displayed_nfd.clone(),
         })
         .await
         .unwrap()
         .entry;
-    let long_indexed = materialized.lookup_name(long_nfd_title).unwrap();
+    let long_indexed = materialized.lookup_name(&displayed_nfd).unwrap();
     assert_eq!(long_stateless.as_ref(), Some(long_entry));
     assert_eq!(long_indexed.as_ref(), Some(long_entry));
+    assert!(materialized.lookup_name(long_nfd_title).unwrap().is_none());
 
     // NFD lookup whose NFC form exceeds 255B (258B NFC) is rejected identically by both.
     let over_255_nfd = "か\u{3099}".repeat(86);
@@ -1096,6 +1098,13 @@ async fn verify_objects_view(library: &Library) {
     };
     let obj_views = Views::new(library, obj_reg, vec![obj_def.clone()]).unwrap();
     let obj_plan = obj_views.open(&obj_def.identity).await.unwrap();
+    assert!(
+        obj_plan
+            .digest_inputs()
+            .unwrap()
+            .runtime_components
+            .is_empty()
+    );
     let obj_entries = verify_dir_parity(&obj_views, &obj_plan, &obj_plan.root).await;
     assert_eq!(obj_entries.len(), 12);
     for entry in &obj_entries {

@@ -1029,11 +1029,14 @@ async fn file_member_names_fixture() {
     ] {
         expected.insert(name.into(), ids[key].clone());
     }
-    // 100 NFD `e\u{301}` sequences normalize to 100 NFC `é` (200B), easily fitting
-    // within the 245B NFC budget with zero `%CC%81` explosion or truncation.
-    let nfc_prefix = "é".repeat(100);
-    expected.insert(format!("{nfc_prefix}a.mp4"), ids["nfd-a"].clone());
-    expected.insert(format!("{nfc_prefix}b.mp4"), ids["nfd-b"].clone());
+    // NFD costs three bytes per é. Shortening removes the distinguishing
+    // character, so both file identities now share one collision bucket.
+    let nfc_prefix = "é".repeat(79);
+    let mut shortened = ["nfd-a", "nfd-b"].map(|key| ids[key].clone());
+    shortened.sort();
+    let [first, second] = shortened;
+    expected.insert(format!("{nfc_prefix}….mp4"), first);
+    expected.insert(format!("{nfc_prefix}… (2).mp4"), second);
 
     let views = Views::new(&library, registry.clone(), vec![definition.clone()]).unwrap();
     let plan = views.open(&definition.identity).await.unwrap();
@@ -1042,6 +1045,14 @@ async fn file_member_names_fixture() {
         let entry = lookup(&views, &plan, plan.root.clone(), name).await;
         assert_eq!(&entry.name, name);
         assert!(entry.name.len() <= 255);
+        if name.starts_with('é') {
+            let decomposed = name.replace('é', "e\u{301}");
+            assert!(decomposed.len() <= 255);
+            assert_eq!(
+                lookup(&views, &plan, plan.root.clone(), &decomposed).await,
+                entry
+            );
+        }
         assert_eq!(
             entry.identity,
             EntryIdentity::Item {

@@ -1,6 +1,7 @@
 use super::*;
 use catalog::projection::{PublicationMetadata, PublishedFile};
 use serde_json::json;
+use unicode_normalization::UnicodeNormalization;
 use weft_core::files::FileStore;
 
 const PROVIDER: &str = "fixture.stream";
@@ -144,9 +145,11 @@ async fn dynamic_date_names_fixture() {
     assert!(listed.iter().all(|entry| !entry.name.contains("__")));
     assert!(listed.iter().all(|entry| !entry.name.contains('~')));
 
-    // 4. Long CJK titles respect the 245B NFC budget BEFORE collision suffix, so
-    //    both the first and colliding names stay <= 255B and keep `.mp4`.
-    let long_title = "繁體中文長標題展示測試內容".repeat(16);
+    // The unshortened name fits in NFC but exceeds the macOS component limit in NFD.
+    let long_title = format!("{}{}A", "が".repeat(8), "雪".repeat(62));
+    let original = format!("st.channel [26-12-03 00.00] {long_title}.mp4");
+    assert_eq!(original.len(), 243);
+    assert_eq!(original.nfd().collect::<String>().len(), 267);
     let long_a = publish_work(
         &library,
         &spec,
@@ -171,15 +174,45 @@ async fn dynamic_date_names_fixture() {
         day_base_ms + 4_000,
     )
     .await;
+    let before_read = library.state().await.unwrap().applied_version;
     let after = listing_on_day(&library, &view, &owner, "2026-12-03").await;
     let entry_a = after.iter().find(|e| member_file(e) == long_a).unwrap();
     let entry_b = after.iter().find(|e| member_file(e) == long_b).unwrap();
     assert!(entry_a.name.len() <= 245);
     assert!(entry_b.name.len() <= 255);
+    assert_eq!(entry_a.name.nfd().collect::<String>().len(), 245);
+    assert_eq!(entry_b.name.nfd().collect::<String>().len(), 249);
     assert!(entry_a.name.ends_with("….mp4"));
     assert!(entry_b.name.ends_with("… (2).mp4"));
     assert!(entry_a.name.contains(" [26-12-03 00.00] "));
     assert!(!entry_b.name.contains("__") && !entry_b.name.contains('~'));
+    let EntryIdentity::Representation {
+        work,
+        file: file_id,
+        ..
+    } = &entry_a.identity
+    else {
+        panic!()
+    };
+    assert_eq!(
+        library.get(work.clone()).await.unwrap().summary.title,
+        long_title
+    );
+    assert_eq!(
+        library.get(file_id.clone()).await.unwrap().summary.title,
+        "long.mp4"
+    );
+    assert_eq!(library.state().await.unwrap().applied_version, before_read);
+
+    #[cfg(target_os = "macos")]
+    for entry in [entry_a, entry_b] {
+        std::fs::write(temp.path().join(&entry.name), member_file(entry)).unwrap();
+        let decomposed = entry.name.nfd().collect::<String>();
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join(decomposed)).unwrap(),
+            member_file(entry)
+        );
+    }
 
     // 5. Survives reopen cleanly and CAS bytes match.
     drop(library);
@@ -311,7 +344,12 @@ async fn listing_on_day(
     let materialized = compiler
         .views(&plan)
         .unwrap()
-        .materialize_directory(&plan.definition.identity, &parent, &plan.generation, 32)
+        .materialize_directory_bounded(
+            &plan.definition.identity,
+            &parent,
+            &plan.generation,
+            MaterializeBudget::new(32, 1024),
+        )
         .await
         .unwrap();
     let mut entries = Vec::new();
@@ -338,6 +376,17 @@ async fn listing_on_day(
                     .entry,
                 Some(entry.clone())
             );
+            let nfd: String = entry.name.nfd().collect();
+            assert_eq!(
+                materialized.lookup_name(&nfd).unwrap().as_ref(),
+                Some(&entry)
+            );
+            if nfd != entry.name {
+                assert_eq!(
+                    lookup(parent.clone(), nfd).await.unwrap().entry.as_ref(),
+                    Some(&entry)
+                );
+            }
             entries.push(entry);
         }
         if !page.has_more {
@@ -345,7 +394,7 @@ async fn listing_on_day(
         }
         after = page.through;
     }
-    assert_eq!(entries, materialized);
+    assert_eq!(entries, materialized.into_vec().unwrap());
     let other = entries.remove(0);
     assert_eq!(other.name, "other");
     assert!(matches!(other.target, ViewTarget::Directory { .. }));

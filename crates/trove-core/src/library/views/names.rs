@@ -231,7 +231,7 @@ pub fn date_source_label(facts: &NameFacts, providers: &[ProviderViewSpec]) -> S
     let Some(scope) = raw_scope else {
         return format!("{code}.");
     };
-    let truncated = date_layout::soft_truncate_utf8(&scope, date_layout::DATE_SCOPE_MAX_BYTES);
+    let truncated = date_layout::truncate_scope(scope);
     if truncated.is_empty() {
         format!("{code}.")
     } else {

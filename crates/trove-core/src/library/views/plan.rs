@@ -66,6 +66,18 @@ pub fn renderer_version_tag() -> String {
     format!("trove-views-v{RENDERER_VERSION}")
 }
 
+impl ViewDefinition {
+    pub(super) fn uses_clean_names(&self) -> bool {
+        !matches!(
+            &self.tree.operation,
+            Operation::Members {
+                name,
+                open: MemberOpen::File,
+            } if name.tokens.as_slice() == [names::NameToken::FileHash]
+        )
+    }
+}
+
 /// The UI and expected-directory producer consume this same immutable plan.
 /// It owns no pool, watch task, filesystem entry, or unbounded result cache.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -349,7 +361,19 @@ impl ViewPlan {
 
         let mut sorted_providers = definition.providers.clone();
         sorted_providers.sort_by(|a, b| a.id.cmp(&b.id));
-        let mut runtime_components = Vec::with_capacity(sorted_providers.len());
+        let mut runtime_components = Vec::with_capacity(sorted_providers.len() + 1);
+        // Publish a fresh generation for clean names without invalidating the
+        // pure FileHash view or changing the saved program or directory keys.
+        if definition.uses_clean_names() {
+            let budgets = (
+                date_layout::DATE_LEAF_BUDGET_BYTES,
+                date_layout::DATE_FINAL_NAME_BUDGET_BYTES,
+            );
+            runtime_components.push((
+                "names:utf8-nfc-nfd".into(),
+                serde_json::to_vec(&budgets).map_err(|_| invalid("name budget encoding"))?,
+            ));
+        }
         for spec in &sorted_providers {
             let id = format!("provider:{}", spec.id);
             let bytes = serde_json::to_vec(spec).map_err(|_| invalid("provider rule encoding"))?;
@@ -1843,9 +1867,13 @@ mod tests {
         // Verify exact byte-for-byte framing against `weft.mount.derived.plan-digest.v1`.
         let inputs = plan_ab.digest_inputs().unwrap();
         assert_eq!(inputs.renderer_version, renderer_version_tag());
-        assert_eq!(inputs.runtime_components.len(), 2);
-        assert_eq!(inputs.runtime_components[0].0, "provider:alpha");
-        assert_eq!(inputs.runtime_components[1].0, "provider:beta");
+        assert_eq!(inputs.runtime_components.len(), 3);
+        assert_eq!(
+            inputs.runtime_components[0],
+            ("names:utf8-nfc-nfd".into(), b"[245,255]".to_vec())
+        );
+        assert_eq!(inputs.runtime_components[1].0, "provider:alpha");
+        assert_eq!(inputs.runtime_components[2].0, "provider:beta");
 
         let root_key = serde_json::to_vec(&plan_ab.root).unwrap();
         let mut hasher = blake3::Hasher::new_derive_key("weft.mount.derived.plan-digest.v1");

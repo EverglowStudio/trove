@@ -23,6 +23,7 @@ use trove_core::library::{
 };
 use weft_mount_catalog::{CatalogStore, DerivedPhase, DerivedReuse, Entry, GenerationRootRef};
 
+mod clean_name_upgrade;
 mod progress;
 
 const JULY_01: i64 = 1_782_835_200_000;

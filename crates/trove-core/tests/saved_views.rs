@@ -279,7 +279,11 @@ fn expected_plan_digest(definition: &ViewDefinition, matching: &CompiledQuery) -
     hasher.update(renderer_version.as_bytes());
     let mut sorted = definition.providers.clone();
     sorted.sort_by(|a, b| a.id.cmp(&b.id));
-    hasher.update(&(sorted.len() as u64).to_be_bytes());
+    hasher.update(&((sorted.len() + 1) as u64).to_be_bytes());
+    for part in ["names:utf8-nfc-nfd", "[245,255]"] {
+        hasher.update(&(part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
     for spec in &sorted {
         let id = format!("provider:{}", spec.id);
         let bytes = serde_json::to_vec(spec).unwrap();
