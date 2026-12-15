@@ -1,6 +1,7 @@
 //! Negative refresh decisions require a complete bounded delta at one exact
 //! read version. A failure to prove a subtree stable recompiles it normally.
 use super::*;
+use observation::ChangeWindow;
 use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
     catalog::{
@@ -38,18 +39,22 @@ enum Scope {
     ImportDays(Vec<String>),
     RetainedImportDays(ImportDayPartitions),
     NativePartitioned(NativePartitionedRefresh),
-    NativeFull(&'static str),
     SimilarMediaPartitioned(SimilarMediaPartitionedRefresh),
-    Full,
+    Full(&'static str),
+}
+
+enum Paths {
+    Local(PartitionedRefresh),
+    Full(&'static str),
 }
 
 impl Namespace {
     pub(super) async fn refresh_plan(
         &self,
-        current: &DerivedBinding,
-        target: &DerivedInputVersion,
+        window: &mut ChangeWindow<'_>,
         snapshot: Option<&PinnedViewReader<'_>>,
-    ) -> CatalogResult<DerivedRefresh> {
+    ) -> CatalogResult<(DerivedRefresh, &'static str)> {
+        let current = window.current;
         let _activity = self.begin_derived_activity();
         let _fg_guard = if snapshot.is_none()
             && view_refresh_priority(&current.plan) == pacing::ViewRefreshPriority::Foreground
@@ -59,19 +64,22 @@ impl Namespace {
             None
         };
         let result = async {
-            let refresh = Box::pin(self.refresh_plan_inner(
-                current,
-                target,
-                snapshot.map(|pinned| pinned.reads.items()),
-            ))
+            let (refresh, reason) = Box::pin(
+                self.refresh_plan_inner(window, snapshot.map(|pinned| pinned.reads.items())),
+            )
             .await?;
             if let Some(pinned) = snapshot {
-                let ancestors =
-                    Box::pin(native::ancestors(&pinned.reads, current, target, &refresh)).await?;
+                let ancestors = Box::pin(native::ancestors(
+                    &pinned.reads,
+                    current,
+                    window.target,
+                    &refresh,
+                ))
+                .await?;
                 *pinned.native.lock().map_err(|_| CatalogError::Conflict)? =
                     ancestors.map(Arc::new);
             }
-            Ok(refresh)
+            Ok((refresh, reason))
         }
         .await;
         if let Err(error) = &result {
@@ -88,10 +96,11 @@ impl Namespace {
 
     async fn refresh_plan_inner(
         &self,
-        current: &DerivedBinding,
-        target: &DerivedInputVersion,
+        window: &mut ChangeWindow<'_>,
         snapshot: Option<&ItemReadSnapshot>,
-    ) -> CatalogResult<DerivedRefresh> {
+    ) -> CatalogResult<(DerivedRefresh, &'static str)> {
+        let current = window.current;
+        let target = window.target;
         let plan = decode_plan(&current.plan)?;
         let root: DirectoryKey = decode(&current.plan.root.key, MAX_DERIVED_KEY_BYTES)?;
         let key = target.space.clone();
@@ -99,57 +108,52 @@ impl Namespace {
         let from = current.input.version.clone();
         let footprint = Arc::new(ViewFootprint::of(&plan, &root).map_err(catalog_error)?);
         let paths = if from != expected && plan.is_partitioned(&root) {
-            Box::pin(self.partitioned_changes(&plan, &root, footprint, target, snapshot, current))
-                .await?
+            Box::pin(self.partitioned_changes(&plan, &root, footprint, window, snapshot)).await?
         } else if from != expected
             && let Some(tree) = location_tree_spec(&plan, &root, &footprint)
         {
-            if Box::pin(self.location_tree_unchanged(
-                tree,
-                Arc::clone(&footprint),
-                target,
-                snapshot,
-                from,
-            ))
-            .await?
-            {
-                Some((Vec::new(), Vec::new(), None))
-            } else {
-                None
-            }
+            Box::pin(self.location_tree_changes(tree, footprint, window, snapshot)).await?
         } else if from != expected && plan.objects_view_spec(&root).is_some() {
-            Box::pin(self.objects_changes(&plan, &root, target, snapshot, from)).await?
+            Box::pin(self.objects_changes(&plan, &root, window, snapshot)).await?
         } else if from != expected {
-            Box::pin(self.non_partitioned_changes(&plan, &root, footprint, target, snapshot, from))
+            Box::pin(self.non_partitioned_changes(&plan, &root, footprint, window, snapshot))
                 .await?
         } else {
-            let scope = self
-                .read_refresh(snapshot, move |store| {
-                    Box::pin(async move {
+            self.read_refresh(snapshot, move |store| {
+                Box::pin(async move {
+                    Ok(
                         match store.item_change_summary(&key, &from, &expected).await? {
-                            ItemChangeDelta::Unchanged => Ok(Scope::Unchanged),
-                            _ => Ok(Scope::Full),
-                        }
-                    })
+                            ItemChangeDelta::Unchanged => {
+                                Paths::Local((Vec::new(), Vec::new(), None))
+                            }
+                            ItemChangeDelta::EpochChanged => Paths::Full("epoch_changed"),
+                            ItemChangeDelta::Overflow => Paths::Full("summary_overflow"),
+                            ItemChangeDelta::Summary(_) => Paths::Full("unexpected_summary"),
+                        },
+                    )
                 })
-                .await?;
-            match scope {
-                Scope::Unchanged => Some((Vec::new(), Vec::new(), None)),
-                _ => None,
-            }
+            })
+            .await?
         };
-        let Some((keys, subtrees, root_append)) = paths else {
-            let prepared = self.prepare_view(&current.plan, target, snapshot).await?;
-            if let Some(pacer) = &self.pacer {
-                pacer.record_refresh(&current.plan.digest, target.version.change_head);
+        let (keys, subtrees, root_append) = match paths {
+            Paths::Local(paths) => paths,
+            Paths::Full(reason) => {
+                window.report("prepare", Some(reason));
+                let prepared = self.prepare_view(&current.plan, target, snapshot).await?;
+                if let Some(pacer) = &self.pacer {
+                    pacer.record_refresh(&current.plan.digest, target.version.change_head);
+                }
+                return Ok((DerivedRefresh::Full(prepared), reason));
             }
-            return Ok(DerivedRefresh::Full(prepared));
         };
         if keys.is_empty() && subtrees.is_empty() {
             let rebound = plan
                 .with_input_version(&target.space, &target.version)
                 .map_err(catalog_error)?;
-            return Ok(DerivedRefresh::Unchanged(saved_plan(&rebound, &root)?));
+            return Ok((
+                DerivedRefresh::Unchanged(saved_plan(&rebound, &root)?),
+                "unaffected",
+            ));
         }
 
         let mut keys = keys
@@ -162,16 +166,27 @@ impl Namespace {
             .collect::<CatalogResult<BTreeSet<_>>>()?;
         keys.extend(dirty_subtrees.iter().cloned());
         keys.insert(current.plan.root.key.clone());
+        let reason = if root_append.is_some() {
+            "root_append"
+        } else if !dirty_subtrees.is_empty() {
+            "dirty_subtrees"
+        } else {
+            "dirty_directories"
+        };
+        window.report("prepare", Some(reason));
         let prepared = self.prepare_view(&current.plan, target, snapshot).await?;
         if let Some(pacer) = &self.pacer {
             pacer.record_refresh(&current.plan.digest, target.version.change_head);
         }
-        Ok(DerivedRefresh::Partial {
-            plan: prepared,
-            dirty_directories: keys,
-            dirty_subtrees,
-            root_append,
-        })
+        Ok((
+            DerivedRefresh::Partial {
+                plan: prepared,
+                dirty_directories: keys,
+                dirty_subtrees,
+                root_append,
+            },
+            reason,
+        ))
     }
 
     pub(super) async fn native_data_dirty_sets(
@@ -185,8 +200,9 @@ impl Namespace {
             return Ok(None);
         }
         let footprint = Arc::new(ViewFootprint::of(new_plan, root).map_err(catalog_error)?);
-        let Some((dirs, subtrees, _)) =
-            Box::pin(self.partitioned_changes(new_plan, root, footprint, target, None, previous))
+        let mut window = ChangeWindow::new(previous, target);
+        let Paths::Local((dirs, subtrees, _)) =
+            Box::pin(self.partitioned_changes(new_plan, root, footprint, &mut window, None))
                 .await?
         else {
             return Ok(None);
@@ -234,10 +250,11 @@ impl Namespace {
         plan: &ViewPlan,
         root: &DirectoryKey,
         footprint: Arc<ViewFootprint>,
-        target: &DerivedInputVersion,
+        window: &mut ChangeWindow<'_>,
         snapshot: Option<&ItemReadSnapshot>,
-        previous: &DerivedBinding,
-    ) -> CatalogResult<Option<PartitionedRefresh>> {
+    ) -> CatalogResult<Paths> {
+        let target = window.target;
+        let previous = window.current;
         let mut from = previous.input.version.clone();
         let native = plan.has_partitioned_native(root);
         let previous = native.then(|| Arc::new(previous.clone()));
@@ -278,12 +295,14 @@ impl Namespace {
                 })
                 .await?
             else {
+                let reason = window.unavailable();
                 if native {
-                    native::record_full("summary_unavailable", pages);
+                    native::record_full(reason, pages);
                 }
-                return Ok(None);
+                return Ok(Paths::Full(reason));
             };
             pages += 1;
+            window.advance(&through);
             from = through;
             match scope {
                 Scope::Unchanged => continue,
@@ -317,7 +336,7 @@ impl Namespace {
                     let date_limit = (MAX_ITEM_PAGE as usize)
                         .saturating_sub(predicate_targets(&plan.matching.query.predicate));
                     if date_limit == 0 {
-                        return Ok(None);
+                        return Ok(Paths::Full("date_selection_limit"));
                     }
                     for chunk in ids.chunks(date_limit) {
                         let partitions =
@@ -350,16 +369,13 @@ impl Namespace {
                         subtrees.insert(encode(&subtree, MAX_DERIVED_KEY_BYTES)?, subtree);
                     }
                 }
-                Scope::NativeFull(reason) => {
-                    native::record_full(reason, pages);
-                    return Ok(None);
-                }
-                Scope::Directories(_) | Scope::Full => {
+                Scope::Full(reason) => {
                     if native {
-                        native::record_full("summary_not_localizable", pages);
+                        native::record_full(reason, pages);
                     }
-                    return Ok(None);
+                    return Ok(Paths::Full(reason));
                 }
+                Scope::Directories(_) => return Ok(Paths::Full("partition_scope_mismatch")),
             }
         }
 
@@ -379,7 +395,7 @@ impl Namespace {
             // ancestors (`dirty_dirs`) while recompiling strictly the affected
             // `creator`/`top_group`/`work` subtrees (`subtrees`) and CoW-sharing
             // every untouched sibling creator and provider subtree.
-            return Ok(Some((
+            return Ok(Paths::Local((
                 dirty_dirs.into_values().collect(),
                 subtrees.into_values().collect(),
                 None,
@@ -431,7 +447,7 @@ impl Namespace {
             },
             days_remain,
         )
-        .map(Some)
+        .map(Paths::Local)
     }
 
     /// Page through `[from, target.version]` for an incoming-relation union
@@ -447,10 +463,11 @@ impl Namespace {
         &self,
         plan: &ViewPlan,
         root: &DirectoryKey,
-        target: &DerivedInputVersion,
+        window: &mut ChangeWindow<'_>,
         snapshot: Option<&ItemReadSnapshot>,
-        mut from: ItemReadVersion,
-    ) -> CatalogResult<Option<PartitionedRefresh>> {
+    ) -> CatalogResult<Paths> {
+        let target = window.target;
+        let mut from = window.current.input.version.clone();
         let mut merged = ObjectsChangeCandidates::default();
         while from != target.version {
             let candidate = plan.clone();
@@ -464,10 +481,14 @@ impl Namespace {
                 })
                 .await?
             else {
-                return Ok(None);
+                return Ok(Paths::Full(window.unavailable()));
+            };
+            window.advance(&through);
+            let Some(page_candidates) = page_candidates else {
+                return Ok(Paths::Full("objects_candidates_unavailable"));
             };
             if !merged.merge(page_candidates) || merged.overflowed {
-                return Ok(None);
+                return Ok(Paths::Full("objects_candidate_limit"));
             }
             from = through;
         }
@@ -490,11 +511,13 @@ impl Namespace {
             })
             .await?;
         match refresh {
-            ObjectsRefreshPlan::Unchanged { .. } => Ok(Some((Vec::new(), Vec::new(), None))),
-            ObjectsRefreshPlan::LocalTargets { .. } => {
-                Ok(Some((vec![root.clone()], Vec::new(), None)))
+            ObjectsRefreshPlan::Unchanged { .. } => {
+                Ok(Paths::Local((Vec::new(), Vec::new(), None)))
             }
-            ObjectsRefreshPlan::Full => Ok(None),
+            ObjectsRefreshPlan::LocalTargets { .. } => {
+                Ok(Paths::Local((vec![root.clone()], Vec::new(), None)))
+            }
+            ObjectsRefreshPlan::Full => Ok(Paths::Full("objects_visibility_unproven")),
         }
     }
 
@@ -502,31 +525,36 @@ impl Namespace {
     /// edges, or properties relevant to a `LocationTree` view (`imported-file`),
     /// paging through coalesced multi-commit bursts so non-local writes never
     /// force a `Scope::Full` rebuild or `gen_seq` churn.
-    async fn location_tree_unchanged(
+    async fn location_tree_changes(
         &self,
         tree: &LocationTreeSpec,
         footprint: Arc<ViewFootprint>,
-        target: &DerivedInputVersion,
+        window: &mut ChangeWindow<'_>,
         snapshot: Option<&ItemReadSnapshot>,
-        mut from: ItemReadVersion,
-    ) -> CatalogResult<bool> {
+    ) -> CatalogResult<Paths> {
+        let target = window.target;
+        let mut from = window.current.input.version.clone();
         while from != target.version {
             let tree_spec = tree.clone();
             let fp = Arc::clone(&footprint);
             let input = target.clone();
-            let Some(through) = self
+            let Some((through, reason)) = self
                 .read_refresh(snapshot, move |store| {
                     Box::pin(async move {
-                        location_tree_page_unchanged(store, &input, &from, &tree_spec, &fp).await
+                        location_tree_page(store, &input, &from, &tree_spec, &fp).await
                     })
                 })
                 .await?
             else {
-                return Ok(false);
+                return Ok(Paths::Full(window.unavailable()));
             };
+            window.advance(&through);
+            if let Some(reason) = reason {
+                return Ok(Paths::Full(reason));
+            }
             from = through;
         }
-        Ok(true)
+        Ok(Paths::Local((Vec::new(), Vec::new(), None)))
     }
 
     /// Page through `[from, target.version]` for non-partitioned views (such as
@@ -538,10 +566,11 @@ impl Namespace {
         plan: &ViewPlan,
         root: &DirectoryKey,
         footprint: Arc<ViewFootprint>,
-        target: &DerivedInputVersion,
+        window: &mut ChangeWindow<'_>,
         snapshot: Option<&ItemReadSnapshot>,
-        mut from: ItemReadVersion,
-    ) -> CatalogResult<Option<PartitionedRefresh>> {
+    ) -> CatalogResult<Paths> {
+        let target = window.target;
+        let mut from = window.current.input.version.clone();
         let mut dirty_dirs = BTreeMap::<Vec<u8>, DirectoryKey>::new();
         while from != target.version {
             let candidate = plan.clone();
@@ -556,8 +585,9 @@ impl Namespace {
                 })
                 .await?
             else {
-                return Ok(None);
+                return Ok(Paths::Full(window.unavailable()));
             };
+            window.advance(&through);
             from = through;
             match page_scope {
                 Scope::Unchanged => continue,
@@ -565,14 +595,19 @@ impl Namespace {
                     for dir in keys {
                         dirty_dirs.insert(encode(&dir, MAX_DERIVED_KEY_BYTES)?, dir);
                         if dirty_dirs.len() > MAX_CHANGE_SUMMARY_IDS {
-                            return Ok(None);
+                            return Ok(Paths::Full("dirty_directory_limit"));
                         }
                     }
                 }
-                _ => return Ok(None),
+                Scope::Full(reason) => return Ok(Paths::Full(reason)),
+                _ => return Ok(Paths::Full("non_partitioned_scope_mismatch")),
             }
         }
-        Ok(Some((dirty_dirs.into_values().collect(), Vec::new(), None)))
+        Ok(Paths::Local((
+            dirty_dirs.into_values().collect(),
+            Vec::new(),
+            None,
+        )))
     }
 }
 
@@ -636,14 +671,12 @@ async fn objects_page_candidates(
     from: &ItemReadVersion,
     plan: &ViewPlan,
     root: &DirectoryKey,
-) -> ItemResult<Option<(ItemReadVersion, ObjectsChangeCandidates)>> {
+) -> ItemResult<Option<(ItemReadVersion, Option<ObjectsChangeCandidates>)>> {
     let Some(page) = summary_window(store, target, from, target.version.change_head, None).await?
     else {
         return Ok(None);
     };
-    let Some(candidates) = plan.objects_change_candidates(root, &page.summary) else {
-        return Ok(None);
-    };
+    let candidates = plan.objects_change_candidates(root, &page.summary);
     Ok(Some((page.through, candidates)))
 }
 
@@ -698,13 +731,13 @@ fn location_tree_spec<'a>(
     Some(tree)
 }
 
-async fn location_tree_page_unchanged(
+async fn location_tree_page(
     store: &Store,
     target: &DerivedInputVersion,
     from: &ItemReadVersion,
     tree: &LocationTreeSpec,
     footprint: &ViewFootprint,
-) -> ItemResult<Option<ItemReadVersion>> {
+) -> ItemResult<Option<(ItemReadVersion, Option<&'static str>)>> {
     let Some(page) = summary_window(
         store,
         target,
@@ -716,7 +749,7 @@ async fn location_tree_page_unchanged(
     else {
         return Ok(None);
     };
-    if location_tree_summary_affected(
+    let reason = location_tree_full_reason(
         store,
         &target.space,
         &target.version,
@@ -724,51 +757,53 @@ async fn location_tree_page_unchanged(
         footprint,
         &page.summary,
     )
-    .await?
-    {
-        return Ok(None);
-    }
-    Ok(Some(page.through))
+    .await?;
+    Ok(Some((page.through, reason)))
 }
 
-async fn location_tree_summary_affected(
+async fn location_tree_full_reason(
     store: &Store,
     key: &ItemSpaceKey,
     version: &ItemReadVersion,
     tree: &LocationTreeSpec,
     footprint: &ViewFootprint,
     s: &ItemChangeSummary,
-) -> ItemResult<bool> {
+) -> ItemResult<Option<&'static str>> {
     if s.sets_overflow || s.items_overflow || s.edges_overflow {
-        return Ok(true);
+        return Ok(Some("summary_overflow"));
     }
     if s.definitions_changed {
-        return Ok(!additive_unrelated_definitions_only(store, key, version, footprint, s).await?);
+        return Ok(
+            (!additive_unrelated_definitions_only(store, key, version, footprint, s).await?)
+                .then_some("definitions_changed"),
+        );
     }
     if !footprint.matches_change_summary(s) {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(terminal) = tree.location.last() else {
-        return Ok(true);
+        return Ok(Some("location_step_missing"));
     };
     // Direct location relation, location item type, or location path property changes
     // always require recompiling the LocationTree view.
-    if s.relations.contains(&terminal.relation)
-        || s.touched_types.contains(SOURCE_LOCATION_TYPE)
+    if s.relations.contains(&terminal.relation) {
+        return Ok(Some("location_relation_changed"));
+    }
+    if s.touched_types.contains(SOURCE_LOCATION_TYPE)
         || s.membership_types.contains(SOURCE_LOCATION_TYPE)
     {
-        return Ok(true);
+        return Ok(Some("location_item_changed"));
     }
     for path in [&tree.root_id_path, &tree.parent_dir_path, &tree.rel_path] {
         if let Some(prop) = path.first()
             && s.properties.contains(prop)
         {
-            return Ok(true);
+            return Ok(Some("location_path_changed"));
         }
     }
     for prop in [SOURCE_ROOT_ID, SOURCE_PARENT_DIR, SOURCE_REL_PATH] {
         if s.properties.contains(prop) {
-            return Ok(true);
+            return Ok(Some("location_path_changed"));
         }
     }
 
@@ -819,7 +854,7 @@ async fn location_tree_summary_affected(
         }
     }
     if existing_candidates.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
 
     let terminal_relations = BTreeSet::from([terminal.relation.clone()]);
@@ -833,7 +868,7 @@ async fn location_tree_summary_affected(
     )
     .await?
     {
-        return Ok(true);
+        return Ok(Some("located_item_changed"));
     }
 
     // Check 1-hop neighbors along the optional parent step (e.g. `Work --artifact--> Artifact`)
@@ -932,12 +967,16 @@ async fn location_tree_summary_affected(
     .await;
     tx.rollback().await?;
     let Some(neighbors) = neighbors? else {
-        return Ok(true);
+        return Ok(Some("location_probe_limit"));
     };
     if neighbors.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
-    related(store, key, version, &neighbors, &terminal_relations, None).await
+    Ok(
+        related(store, key, version, &neighbors, &terminal_relations, None)
+            .await?
+            .then_some("location_neighbor_changed"),
+    )
 }
 
 async fn partitioned_page(
@@ -969,7 +1008,7 @@ async fn partitioned_page(
         )
         .await?;
         let count = page.through.change_head - from.change_head;
-        if !matches!(scope, Scope::Full | Scope::NativeFull(_)) || count <= 1 {
+        if !matches!(scope, Scope::Full(_)) || count <= 1 {
             return Ok(Some((page.through, scope)));
         }
         // Coalescing batches can hide the evidence needed to scope a page.
@@ -1234,19 +1273,20 @@ fn scope<'a>(
     Box::pin(async move {
         let key = &target.space;
         let version = &target.version;
-        if s.sets_overflow
-            || s.items_overflow
-            || s.edges_overflow
-            || f.reads_all_items
-            || f.indirect_owners
-        {
-            return Ok(Scope::Full);
+        if s.sets_overflow || s.items_overflow || s.edges_overflow {
+            return Ok(Scope::Full("summary_overflow"));
+        }
+        if f.reads_all_items {
+            return Ok(Scope::Full("reads_all_items"));
+        }
+        if f.indirect_owners {
+            return Ok(Scope::Full("indirect_owners"));
         }
         if s.definitions_changed {
             return if additive_unrelated_definitions_only(store, key, version, f, s).await? {
                 Ok(Scope::Unchanged)
             } else {
-                Ok(Scope::Full)
+                Ok(Scope::Full("definitions_changed"))
             };
         }
         if !f.matches_change_summary(s) {
@@ -1258,20 +1298,25 @@ fn scope<'a>(
         let membership = !s.membership_types.is_disjoint(&f.types)
             || !s.membership_item_ids.is_disjoint(&f.item_ids);
         let mut affected = edge_changed;
+        let mut trigger = "relation_changed";
         if !affected && membership {
             // A source tree cannot contain any occurrence for an anchor without
             // an incident traversal. Edge removals are already covered above.
             affected = f.source_tree.is_none()
                 || incident(store, key, version, &s.membership_item_ids, &f.relations).await?;
+            trigger = "membership_changed";
         }
         if !affected && !s.properties.is_disjoint(&f.properties) {
             affected = owner_touched
                 || incident(store, key, version, &s.touched_item_ids, &f.relations).await?;
+            trigger = "property_changed";
         }
         if !affected && s.lifecycle_membership && !s.membership_item_ids.is_empty() {
             affected = incident(store, key, version, &s.membership_item_ids, &f.relations).await?;
+            trigger = "lifecycle_changed";
         }
         if !affected && !s.title_item_ids.is_empty() {
+            trigger = "title_changed";
             affected = f.reads_work_titles
                 && (!s.title_types.is_disjoint(&f.types)
                     || !s.title_item_ids.is_disjoint(&f.item_ids));
@@ -1279,6 +1324,7 @@ fn scope<'a>(
                 affected = incident(store, key, version, &s.title_item_ids, &f.relations).await?;
             }
             if !affected && f.reads_namespace_titles {
+                trigger = "namespace_title_changed";
                 let names = f
                     .source_tree
                     .as_ref()
@@ -1294,6 +1340,7 @@ fn scope<'a>(
             }
         }
         if !affected && f.reads_files && s.files_changed {
+            trigger = "file_changed";
             affected = owner_touched
                 || incident(store, key, version, &s.file_item_ids, &f.relations).await?;
         }
@@ -1306,7 +1353,7 @@ fn scope<'a>(
                 ObjectsRefreshPlan::LocalTargets { .. } => {
                     Ok(Scope::Directories(vec![root.clone()]))
                 }
-                ObjectsRefreshPlan::Full => Ok(Scope::Full),
+                ObjectsRefreshPlan::Full => Ok(Scope::Full("objects_visibility_unproven")),
             };
         }
         if plan.has_partitioned_import_days(root) {
@@ -1327,8 +1374,11 @@ fn scope<'a>(
                     Some(members) => plan
                         .retained_import_day_partitions(&members)
                         .filter(|partitions| !partitions.days.is_empty())
-                        .map_or(Scope::Full, Scope::RetainedImportDays),
-                    None => Scope::Full,
+                        .map_or(
+                            Scope::Full("import_days_unproven"),
+                            Scope::RetainedImportDays,
+                        ),
+                    None => Scope::Full("retained_members_unavailable"),
                 });
             }
             if let Some(authors) = retained::author_changes(f, s) {
@@ -1338,7 +1388,7 @@ fn scope<'a>(
                     {
                         Some(partitions) if partitions.days.is_empty() => Scope::Unchanged,
                         Some(partitions) => Scope::RetainedImportDays(partitions),
-                        None => Scope::Full,
+                        None => Scope::Full("author_partitions_unavailable"),
                     },
                 );
             }
@@ -1356,7 +1406,7 @@ fn scope<'a>(
                 match Box::pin(native::previous_ownership(store, target, plan, previous, s)).await?
                 {
                     Ok(owners) => (!owners.is_empty()).then_some(owners),
-                    Err(reason) => return Ok(Scope::NativeFull(reason)),
+                    Err(reason) => return Ok(Scope::Full(reason)),
                 }
             } else {
                 None
@@ -1374,10 +1424,10 @@ fn scope<'a>(
             {
                 NativeRefreshPlan::Unchanged => Ok(Scope::Unchanged),
                 NativeRefreshPlan::Partial(partitions) => Ok(Scope::NativePartitioned(partitions)),
-                NativeRefreshPlan::Full => Ok(Scope::NativeFull(if s.edge_reparented {
+                NativeRefreshPlan::Full => Ok(Scope::Full(if s.edge_reparented {
                     "unproven_edge_move"
                 } else {
-                    "ownership_or_limit"
+                    trigger
                 })),
             };
         }
@@ -1391,11 +1441,16 @@ fn scope<'a>(
                 SimilarMediaRefreshPlan::Partial(partitions) => {
                     Ok(Scope::SimilarMediaPartitioned(partitions))
                 }
-                SimilarMediaRefreshPlan::Full => Ok(Scope::Full),
+                SimilarMediaRefreshPlan::Full => {
+                    Ok(Scope::Full("similar_media_partitions_unproven"))
+                }
             };
         }
-        if f.has_adaptive || !plan.has_local_anchors() {
-            return Ok(Scope::Full);
+        if f.has_adaptive {
+            return Ok(Scope::Full("adaptive_layout"));
+        }
+        if !plan.has_local_anchors() {
+            return Ok(Scope::Full("non_local_anchors"));
         }
 
         // Representation leaves depend on their Work/binding path. With unchanged
@@ -1445,7 +1500,7 @@ fn scope<'a>(
                     return Err(ItemError::StaleVersion);
                 }
                 if response.entries.len() != chunk.len() {
-                    return Ok(Scope::Full);
+                    return Ok(Scope::Full("source_owners_incomplete"));
                 }
                 for entry in response.entries {
                     let ItemPropertyOwner::Item { id } = entry.owner else {
@@ -1458,7 +1513,7 @@ fn scope<'a>(
                         .and_then(|v| v.value.as_ref())
                         .and_then(|v| v.as_str())
                     else {
-                        return Ok(Scope::Full);
+                        return Ok(Scope::Full("source_path_missing"));
                     };
                     let indexed = entry
                         .values
@@ -1470,7 +1525,7 @@ fn scope<'a>(
                             relative,
                         );
                     if indexed != Some(&serde_json::json!(components)) {
-                        return Ok(Scope::Full);
+                        return Ok(Scope::Full("source_components_mismatch"));
                     }
                     for namespace in owners.get(&id).ok_or(ItemError::Schema)? {
                         paths.push((namespace.clone(), relative.to_owned()));
@@ -1481,7 +1536,7 @@ fn scope<'a>(
                 return Ok(Scope::Directories(keys));
             }
         }
-        Ok(Scope::Full)
+        Ok(Scope::Full(trigger))
     })
 }
 

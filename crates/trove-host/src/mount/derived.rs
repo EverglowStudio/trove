@@ -622,6 +622,7 @@ pub struct Namespace {
     pub(super) recent_changes: tokio::sync::Notify,
     pub(super) rule_changes: tokio::sync::Notify,
     pending_pages: Mutex<PendingPages>,
+    page_progress: observation::PageProgress,
     unpinned_cache: Mutex<Option<UnpinnedCompilationCache>>,
     active_generations: Mutex<BTreeSet<String>>,
     boundary_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -665,6 +666,7 @@ impl Namespace {
             recent_changes: tokio::sync::Notify::new(),
             rule_changes: tokio::sync::Notify::new(),
             pending_pages: Mutex::default(),
+            page_progress: observation::PageProgress::default(),
             unpinned_cache: Mutex::default(),
             active_generations: Mutex::default(),
             boundary_locks: Mutex::default(),
@@ -870,9 +872,13 @@ impl Namespace {
     ) -> CatalogResult<DerivedPage> {
         let _activity = self.begin_derived_activity();
         let _active = self.track_active_generation(binding.generation_id.clone());
+        if after.is_empty() && directory == &binding.plan.root {
+            self.page_progress.start(binding);
+        }
         let result =
             Box::pin(self.directory_page_inner(binding, directory, after, limit, snapshot)).await;
         if let Err(error) = &result {
+            self.page_progress.failed(binding, error);
             self.record_failure(
                 "page",
                 Some(binding.generation_id.clone()),
@@ -881,7 +887,10 @@ impl Namespace {
                 error,
             );
         }
-        result
+        result.map(|(page, end, total)| {
+            self.page_progress.read(binding, &page, end, total);
+            page
+        })
     }
 
     async fn directory_page_inner(
@@ -891,7 +900,7 @@ impl Namespace {
         after: &str,
         limit: u32,
         snapshot: Option<&PinnedViewReader<'_>>,
-    ) -> CatalogResult<DerivedPage> {
+    ) -> CatalogResult<(DerivedPage, usize, usize)> {
         if !(1..=128).contains(&limit) || after.len() > MAX_CURSOR_BYTES {
             return Err(CatalogError::Invalid);
         }
@@ -1050,7 +1059,7 @@ impl Namespace {
         // DFS visits single-page children between their parent's pages. Only
         // directories with a pending continuation consume a cache slot.
         if !has_more && !was_cached {
-            return Ok(result);
+            return Ok((result, end, total));
         }
         let mut cache = cache()?;
         if !has_more {
@@ -1060,7 +1069,7 @@ impl Namespace {
         {
             cache.insert(cached_dir)?;
         }
-        Ok(result)
+        Ok((result, end, total))
     }
 }
 

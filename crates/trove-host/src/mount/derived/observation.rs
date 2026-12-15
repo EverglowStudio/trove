@@ -1,8 +1,8 @@
 //! Catalog preparation and publication have independent outcomes. Only a
 //! publication receipt can supply syscall and native callback timestamps.
 use super::*;
-use std::time::Instant;
-use weft_mount_catalog::DerivedBuildObservation;
+use std::time::{Duration, Instant};
+use weft_mount_catalog::{DerivedBuildObservation, DerivedBuildOutcome, MAX_DERIVED_GENERATIONS};
 
 /// Match the catalog's anonymous boundary key without retaining user labels.
 pub fn observation_key(id: &str) -> u64 {
@@ -21,14 +21,21 @@ pub fn view_category(id: &str) -> &'static str {
         SIMILAR_MEDIA_VIEW => "similar-media",
         RATED_VIEW_ID => "rated",
         "trove:objects" => "objects",
+        "trove:imported_file" => "imported-file",
         _ => "other",
     }
 }
 
 pub(super) fn build(observation: DerivedBuildObservation) {
     let m = observation.metrics;
+    let (stage, entries_remaining) = match observation.outcome {
+        DerivedBuildOutcome::Ready => ("ready", Some(0u64)),
+        DerivedBuildOutcome::Retained => ("retained", Some(0)),
+        _ => ("failed", None),
+    };
     tracing::info!(
         target: "trove::views", operation = "derived_build",
+        stage, entries_remaining,
         view_key = observation.view_key,
         generation_ordinal = observation.generation_ordinal,
         retained_ordinal = observation.retained_ordinal,
@@ -47,6 +54,158 @@ pub(super) fn build(observation: DerivedBuildObservation) {
     );
 }
 
+/// Count only accepted summary prefixes. Shorter retries of a speculative
+/// partitioned page must neither advance the cursor nor report a full refresh.
+pub(super) struct ChangeWindow<'a> {
+    pub(super) current: &'a DerivedBinding,
+    pub(super) target: &'a DerivedInputVersion,
+    view: &'static str,
+    pages: u64,
+    through: u64,
+}
+
+impl<'a> ChangeWindow<'a> {
+    pub(super) fn new(current: &'a DerivedBinding, target: &'a DerivedInputVersion) -> Self {
+        Self {
+            current,
+            target,
+            view: view_category(plan_view_id(&current.plan).as_deref().unwrap_or_default()),
+            pages: 0,
+            through: current.input.version.change_head,
+        }
+    }
+
+    pub(super) fn advance(&mut self, through: &ItemReadVersion) {
+        self.through = through.change_head;
+        self.pages += 1;
+        if self.pages.is_power_of_two() || self.pages.is_multiple_of(64) {
+            self.report("scan_changes", None);
+        }
+    }
+
+    pub(super) fn unavailable(&self) -> &'static str {
+        let previous = &self.current.input.version;
+        if previous.epoch != self.target.version.epoch {
+            "epoch_changed"
+        } else if previous.change_head > self.target.version.change_head {
+            "change_head_regressed"
+        } else {
+            "summary_unavailable"
+        }
+    }
+
+    fn remaining(&self) -> Option<u64> {
+        if self.current.input.version.epoch != self.target.version.epoch {
+            return None;
+        }
+        self.target.version.change_head.checked_sub(self.through)
+    }
+
+    pub(super) fn report(&self, stage: &'static str, reason: Option<&'static str>) {
+        tracing::info!(target: "trove::views", operation = "derived_progress", stage, reason,
+            view = self.view, plan_key = observation_key(&self.current.plan.digest),
+            generation_key = observation_key(&self.current.generation_id),
+            change_head = self.target.version.change_head, summary_windows = self.pages,
+            changes_done = self.through - self.current.input.version.change_head,
+            changes_remaining = self.remaining());
+    }
+}
+
+/// Product reads precede catalog commits. Until the catalog confirms completion,
+/// only the current directory has a known total. The terminal callback identifies
+/// a boundary and ordinal, so keep a bounded set of recent candidate counters.
+#[derive(Default)]
+pub(super) struct PageProgress(Mutex<VecDeque<ReadCounts>>);
+
+#[derive(Clone, Copy)]
+struct ReadCounts {
+    generation_key: u64,
+    pages: u64,
+    entries: u64,
+    last_report: Instant,
+}
+
+impl PageProgress {
+    pub(super) fn start(&self, binding: &DerivedBinding) {
+        self.record(binding, "materialize", None, None);
+    }
+
+    pub(super) fn read(
+        &self,
+        binding: &DerivedBinding,
+        page: &DerivedPage,
+        end: usize,
+        total: usize,
+    ) {
+        self.record(
+            binding,
+            "read_pages",
+            Some((page.entries.len(), end, total)),
+            None,
+        );
+    }
+
+    pub(super) fn failed(&self, binding: &DerivedBinding, error: &CatalogError) {
+        self.record(
+            binding,
+            "failed",
+            None,
+            Some(crate::mount::observation::catalog_error_kind(error)),
+        );
+    }
+
+    fn record(
+        &self,
+        binding: &DerivedBinding,
+        stage: &'static str,
+        page: Option<(usize, usize, usize)>,
+        error: Option<&'static str>,
+    ) {
+        if !tracing::enabled!(target: "trove::views", tracing::Level::INFO) {
+            return;
+        }
+        let generation_key = observation_key(&binding.generation_id);
+        let Ok(mut readers) = self.0.lock() else {
+            return;
+        };
+        let mut counts = readers
+            .iter()
+            .position(|r| r.generation_key == generation_key)
+            .and_then(|index| readers.remove(index))
+            .unwrap_or_else(|| ReadCounts {
+                generation_key,
+                pages: 0,
+                entries: 0,
+                last_report: Instant::now(),
+            });
+        if let Some((entries, _, _)) = page {
+            counts.pages += 1;
+            counts.entries += entries as u64;
+        }
+        // Sample large trees without an event per file or per directory.
+        let report = page.is_none()
+            || counts.pages.is_power_of_two()
+            || counts.pages.is_multiple_of(128)
+            || counts.last_report.elapsed() >= Duration::from_secs(2)
+            || page.is_some_and(|(entries, end, total)| end == total && end > entries);
+        if report {
+            counts.last_report = Instant::now();
+        }
+        readers.push_front(counts);
+        readers.truncate(MAX_DERIVED_GENERATIONS as usize);
+        drop(readers);
+        if report {
+            tracing::info!(target: "trove::views", operation = "derived_progress", stage, error,
+                view = view_category(plan_view_id(&binding.plan).as_deref().unwrap_or_default()),
+                plan_key = observation_key(&binding.plan.digest), generation_key,
+                change_head = binding.input.version.change_head,
+                pages_done = counts.pages, entries_done = counts.entries,
+                directory_entries_done = page.map(|(_, end, _)| end),
+                directory_entries_remaining = page.map(|(_, end, total)| total - end));
+        }
+    }
+}
+
 impl Namespace {
     pub(super) async fn observed_refresh(
         &self,
@@ -55,32 +214,27 @@ impl Namespace {
         snapshot: Option<&PinnedViewReader<'_>>,
     ) -> CatalogResult<DerivedRefresh> {
         let start = Instant::now();
-        let result = self.refresh_plan(current, target, snapshot).await;
+        let mut window = ChangeWindow::new(current, target);
+        window.report("scan_changes", None);
+        let result = self.refresh_plan(&mut window, snapshot).await;
         let (decision, reason) = match &result {
-            Ok(DerivedRefresh::Unchanged(_)) => ("unchanged", "unaffected"),
-            Ok(DerivedRefresh::Full(_)) if target.version.epoch != current.input.version.epoch => {
-                ("full", "epoch_changed")
-            }
-            Ok(DerivedRefresh::Full(_)) => ("full", "reuse_unproven"),
-            Ok(DerivedRefresh::Partial {
-                root_append: Some(_),
-                ..
-            }) => ("partial", "root_append"),
-            Ok(DerivedRefresh::Partial { dirty_subtrees, .. }) if !dirty_subtrees.is_empty() => {
-                ("partial", "dirty_subtrees")
-            }
-            Ok(DerivedRefresh::Partial { .. }) => ("partial", "dirty_directories"),
+            Ok((DerivedRefresh::Unchanged(_), reason)) => ("unchanged", *reason),
+            Ok((DerivedRefresh::Full(_), reason)) => ("full", *reason),
+            Ok((DerivedRefresh::Partial { .. }, reason)) => ("partial", *reason),
             Err(CatalogError::StaleDirectory) => ("failed", "stale"),
             Err(_) => ("failed", "planning"),
         };
         tracing::info!(target: "trove::views", operation = "derived_refresh",
-            view = view_category(plan_view_id(&current.plan).as_deref().unwrap_or_default()),
+            view = window.view,
             plan_key = observation_key(&current.plan.digest),
             generation_key = observation_key(&current.generation_id),
-            epoch = %target.version.epoch, previous_change_head = current.input.version.change_head,
+            stage = if result.is_ok() { "planned" } else { "failed" },
+            previous_change_head = current.input.version.change_head,
             change_head = target.version.change_head, pinned = snapshot.is_some(), decision, reason,
+            summary_windows = window.pages, changes_done = window.through - current.input.version.change_head,
+            changes_remaining = window.remaining(),
             elapsed_ms = start.elapsed().as_millis());
-        result
+        result.map(|(refresh, _)| refresh)
     }
 }
 
