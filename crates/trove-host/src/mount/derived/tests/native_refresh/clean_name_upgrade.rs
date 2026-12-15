@@ -4,8 +4,9 @@ use super::*;
 use unicode_normalization::UnicodeNormalization;
 
 // Before the dual budget, only provider components participated in the digest.
-fn previous_plan(mut plan: ViewPlan) -> DerivedPlan {
-    let mut encoded = saved_plan(&plan, &plan.root).unwrap();
+fn previous_plan(plan: &ViewPlan, root: &DirectoryKey) -> DerivedPlan {
+    let mut plan = plan.clone();
+    let mut encoded = saved_plan(&plan, root).unwrap();
     let inputs = plan.digest_inputs().unwrap();
     let mut providers = inputs.component_refs();
     providers.retain(|(id, _)| id.starts_with("provider:"));
@@ -83,7 +84,7 @@ async fn video(catalog: &CatalogStore, mount: &str, root: &Entry, path: &str) ->
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn clean_name_upgrade_reopens_and_republishes_both_presets_without_item_writes() {
+async fn clean_name_upgrade_reopens_without_view_selections_and_refreshes_titles() {
     Box::pin(exercise_upgrade()).await;
 }
 
@@ -100,7 +101,7 @@ async fn exercise_upgrade() {
     let saved = library.saved_views();
     saved.initialize().await.unwrap();
     let title = "が".repeat(44);
-    let (_, file_id) = publish_work_media(
+    let (work_id, file_id) = publish_work_media(
         &library,
         &host.files().owner(),
         &temp.path().join("clip"),
@@ -153,7 +154,7 @@ async fn exercise_upgrade() {
     for (item_id, name, path) in selections {
         let plan = saved.open(item_id.clone()).await.unwrap();
         let encoded = saved_plan(&plan, &plan.root).unwrap();
-        let old = previous_plan(plan);
+        let old = previous_plan(&plan, &plan.root);
         previous.plans.insert(old.digest.clone(), encoded);
         requests.push((
             item_id,
@@ -166,6 +167,56 @@ async fn exercise_upgrade() {
             },
         ));
     }
+    let query = QueryRef {
+        id: "test:files".into(),
+        version: 1,
+    };
+    let registry = QueryRegistry::new(vec![QuerySpec {
+        identity: query.clone(),
+        scope: ItemQueryScope::All,
+        predicate: ItemPredicate::Ids {
+            ids: vec![file_id.clone()],
+        }
+        .into(),
+        result_unit: ResultUnit::Work,
+    }])
+    .unwrap();
+    let hash_plan = ViewPlan::new(
+        ViewDefinition {
+            identity: ViewRef {
+                id: "trove:objects".into(),
+                version: 1,
+            },
+            query,
+            unit: DateUnitSelector::Identity,
+            dates: presets::default_dates(),
+            minimum_date: None,
+            order: vec![],
+            providers: vec![],
+            tree: Node {
+                id: "files".into(),
+                operation: Operation::Members {
+                    name: NameTemplate {
+                        tokens: vec![NameToken::FileHash],
+                        separator: String::new(),
+                    },
+                    open: MemberOpen::File,
+                },
+            },
+        },
+        &registry,
+        &library.state().await.unwrap(),
+    )
+    .unwrap();
+    let hash_request = DerivedMount {
+        boundary_id: id(),
+        parent: OccurrenceId::ROOT,
+        name: "_objects".into(),
+        plan: previous_plan(&hash_plan, &hash_plan.root),
+    };
+    let encoded = saved_plan(&hash_plan, &hash_plan.root).unwrap();
+    assert_eq!(hash_request.plan, encoded);
+    previous.plans.insert(encoded.digest.clone(), encoded);
     let mut options = config.options();
     options.derived_namespace = Some(Arc::new(previous));
     let mount = host.files().initialize_mount(options).await.unwrap();
@@ -174,6 +225,8 @@ async fn exercise_upgrade() {
         let candidate = mount.prepare_derived(request.clone()).await.unwrap();
         generation::install_generation(&catalog, candidate, None).await;
     }
+    let hash_candidate = mount.prepare_derived(hash_request.clone()).await.unwrap();
+    let hash_root = generation::install_generation(&catalog, hash_candidate, None).await;
     mount.close().await.unwrap();
     drop(catalog);
     drop(mount);
@@ -194,8 +247,25 @@ async fn exercise_upgrade() {
     let catalog = CatalogStore::open(&host.files().platform())
         .await
         .unwrap()
-        .with_derived_namespace(Some(namespace));
+        .with_derived_namespace(Some(namespace.clone()));
     let library = Library::local(host.files().owner(), &config.workspace_id);
+    let mut retained = Vec::new();
+    let providers = host.management().provider_views().await;
+    let hash_current = catalog
+        .current_derived_generation(mount_id, &hash_request.boundary_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        rule_switch::plan_rule_switch(&host.files(), &hash_current, &providers)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        hash_current.binding.generation_id,
+        hash_root.canonical_item_id
+    );
     for (item_id, path, mut desired) in requests {
         let current = catalog
             .current_derived_generation(mount_id, &desired.boundary_id)
@@ -203,10 +273,37 @@ async fn exercise_upgrade() {
             .unwrap()
             .unwrap();
         assert_eq!(current.binding.plan, desired.plan);
-        let plan = library.saved_views().open(item_id).await.unwrap();
+        let plan = library.saved_views().open(item_id.clone()).await.unwrap();
         assert!(!can_defer_startup_rule_switch(&current.binding.plan, &plan));
         desired.plan = saved_plan(&plan, &plan.root).unwrap();
         assert_eq!(desired.plan.root, current.binding.plan.root);
+        // A selection may have published only a child directory. Rechecking
+        // the same program must preserve that exact key across a digest change.
+        let child = library
+            .saved_views()
+            .lookup(
+                item_id,
+                ViewLookupRequest {
+                    view: plan.definition.identity.clone(),
+                    directory: plan.root.clone(),
+                    generation: plan.generation.clone(),
+                    name: path.split('/').next().unwrap().to_owned(),
+                },
+            )
+            .await
+            .unwrap()
+            .entry
+            .unwrap();
+        let ViewTarget::Directory { key } = child.target else {
+            panic!("expected a selectable subdirectory");
+        };
+        let mut nested = current.clone();
+        nested.binding.plan = previous_plan(&plan, &key);
+        let switch = rule_switch::plan_rule_switch(&host.files(), &nested, &providers)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(switch.desired.plan, saved_plan(&plan, &key).unwrap());
         assert!(
             catalog
                 .derived_rule_switch_needed(mount_id, &desired)
@@ -221,7 +318,23 @@ async fn exercise_upgrade() {
         let (_, old) = video(&catalog, mount_id, &old_root, path).await;
         assert!(old.name.len() <= 245 && old.name.nfd().collect::<String>().len() > 255);
 
-        let candidate = mount.prepare_derived(desired.clone()).await.unwrap();
+        // No --view selections. The startup reconciler sees only the retained
+        // boundary, saved programs and live provider rules. Drive the native
+        // publisher callbacks directly on this unmounted test catalog.
+        let switch = rule_switch::plan_rule_switch(&host.files(), &current, &providers)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(switch.desired, desired);
+        let candidate = mount
+            .prepare_derived_rule_switch(
+                switch.desired,
+                None,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
         let new_root =
             generation::install_generation(&catalog, candidate, Some(old_root.stamp())).await;
         assert_ne!(new_root.canonical_item_id, old_root.canonical_item_id);
@@ -250,10 +363,47 @@ async fn exercise_upgrade() {
                 .await,
             Err(CatalogError::NotFound)
         ));
+        retained.push((desired, path));
     }
     assert_eq!(
         ItemReadVersion::from(&library.state().await.unwrap()),
         before
+    );
+    library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::SetTitle {
+                item: ItemRef::Id(work_id),
+                title: "Updated title".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    for _ in 0..32 {
+        if !mount.refresh_derived().await.unwrap() {
+            break;
+        }
+    }
+    for (desired, path) in retained {
+        let root = catalog
+            .applied_lookup(mount_id, desired.parent, &desired.name)
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, updated) = video(&catalog, mount_id, &root, path).await;
+        assert_eq!(updated.canonical_item_id, file_id);
+        assert!(updated.name.contains("Updated title"), "{}", updated.name);
+    }
+    assert_eq!(
+        catalog
+            .current_derived_generation(mount_id, &hash_request.boundary_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .binding
+            .generation_id,
+        hash_root.canonical_item_id
     );
     mount.close().await.unwrap();
     host.close().await.unwrap();

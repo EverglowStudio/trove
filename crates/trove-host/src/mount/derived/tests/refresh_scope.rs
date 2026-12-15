@@ -2052,6 +2052,7 @@ async fn objects_view_multi_page_first_links_merges_candidates_before_visibility
             file_item("prelinked_file", &[], "bb01", 200),
             link("art_0", "prelinked_file", ARTIFACT_FILE_RELATION),
             file_item("hidden_file", &[], "cc01", 300),
+            file_item("parallel_file", &[], "cc02", 400),
         ],
     )
     .await;
@@ -2196,8 +2197,7 @@ async fn objects_view_multi_page_first_links_merges_candidates_before_visibility
     // - 9 small padding commits (32 items each, keeping each commit well below the 16 KiB
     //   single-page byte cap while pushing the window past MAX_CHANGE_SUMMARY_IDS = 256).
     // - Commit B (summary page 2+): Artifact B links `representation` to `hidden_file`.
-    // With per-page evaluation at v2, each page saw `added == 1 < live == 2` and wrongly returned `Unchanged`!
-    // Merged across all pages, `added == 2 == live == 2` -> MUST return `Partial` and expose `hidden_file`!
+    // Both parents must be tracked before looking for an unaffected live edge.
     apply(
         &lib,
         vec![
@@ -2269,8 +2269,7 @@ async fn objects_view_multi_page_first_links_merges_candidates_before_visibility
     );
 
     // 2. Multi-page additional links to an ALREADY-visible untyped File (`prelinked_file`,
-    // which already has `art_0` from v0) across >= 2 summary pages -> merged `added == 2 < live == 3`
-    // -> MUST stay `Unchanged`!
+    // which already has an unaffected live edge from `art_0`) must stay Unchanged.
     apply(
         &lib,
         vec![
@@ -2315,7 +2314,61 @@ async fn objects_view_multi_page_first_links_merges_candidates_before_visibility
         "already-visible untyped File gaining links across multiple summary pages must stay Unchanged"
     );
 
-    // 3. Multi-page merge cardinality overflow (27 small commits of 10 distinct target
+    // 3. A single multi-page commit adds two edge IDs with identical endpoints.
+    // The summary contains one relation tuple, but neither edge existed before.
+    let mut parallel = vec![
+        item("parallel_art", &[ARTIFACT_TYPE]),
+        link_id("parallel_art", &seeded["parallel_file"]),
+        link_id("parallel_art", &seeded["parallel_file"]),
+    ];
+    parallel.extend((0..260).map(|i| item(&format!("parallel_note_{i}"), &[])));
+    let receipt = lib
+        .apply(uuid::Uuid::now_v7().to_string(), None, parallel)
+        .await
+        .unwrap();
+    assert_eq!(receipt.created_edges.len(), 2);
+    let from = binding.input.version.clone();
+    let target = input(&lib).await;
+    owner
+        .storage(move |store| {
+            Box::pin(async move {
+                let version = &target.version;
+                let summary = store
+                    .item_change_summary_window_through_filtered(
+                        &target.space,
+                        &from,
+                        version,
+                        version.change_head,
+                        |_| true,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .summary;
+                assert_eq!(summary.created_item_ids.len(), 261);
+                assert_eq!(summary.added_edges.len(), 1);
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        step(&ns, &lib, &mut binding).await,
+        DerivedRefresh::Partial { dirty_directories, .. }
+            if dirty_directories == BTreeSet::from([binding.plan.root.key.clone()])
+    ));
+    binding.generation_id = uuid::Uuid::now_v7().to_string();
+    let visible = list_via_namespace(&ns, &binding).await;
+    assert_eq!(visible, materialize_expected(&lib, &registry, &def).await);
+    assert_eq!(
+        visible
+            .iter()
+            .filter(|name| name.starts_with("cc02"))
+            .count(),
+        1
+    );
+
+    // 4. Multi-page merge cardinality overflow (27 small commits of 10 distinct target
     // files each -> every single summary page is well below the 16 KiB byte cap and
     // non-overflowing, while merged 270 > MAX_CHANGE_SUMMARY_IDS) MUST fail closed
     // cleanly to `DerivedRefresh::Full`.

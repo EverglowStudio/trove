@@ -108,30 +108,27 @@ pub fn can_defer_startup_rule_switch(
         && old_plan.matching == opened_plan.matching
 }
 
-/// Resolve the authoritative CRDT base `ProviderViewSpec` list for a mounted
-/// preset view by reading its matching `SavedView` from CRDT storage.
-///
-/// When `require_saved_match` is `true` (cross-upgrade migration), returns
-/// `Ok(None)` if no matching CRDT `SavedView` with `preset_kind() == Some(kind)`
-/// exists so a non-preset or orphaned boundary is never overwritten.
-async fn resolve_preset_base_providers_for_kind(
+/// Resolve a retained boundary to one authoritative saved program. The
+/// mounted plan only identifies the program. Its provider overlay may be
+/// stale, and two different matching definitions are ambiguous.
+async fn resolve_saved_program(
     files: &FileHost,
     old_plan: &ViewPlan,
-    kind: SavedPresetKind,
-    require_saved_match: bool,
-) -> std::result::Result<Option<Vec<ProviderViewSpec>>, ConnectError> {
+    kind: Option<SavedPresetKind>,
+) -> std::result::Result<Option<SavedView>, ConnectError> {
     let library =
         trove_core::library::Library::local(files.owner(), &old_plan.root.library.workspace_id);
     let saved_views = library.saved_views();
     for attempt in 0..3usize {
         let mut after = String::new();
-        let mut matches: Vec<Vec<ProviderViewSpec>> = Vec::new();
+        let mut found: Option<SavedView> = None;
         let mut retry = false;
         loop {
             match saved_views.list(after, 128).await {
                 Ok(page) => {
                     for saved in page.entries {
-                        if saved.preset_kind() == Some(kind)
+                        if saved.preset_kind() == kind
+                            && (kind.is_some() || saved.definition == old_plan.definition)
                             && saved.definition.identity == old_plan.definition.identity
                             && saved.definition.query == old_plan.definition.query
                             && saved.definition.unit == old_plan.definition.unit
@@ -140,7 +137,13 @@ async fn resolve_preset_base_providers_for_kind(
                             && saved.definition.order == old_plan.definition.order
                             && saved.matching == old_plan.matching
                         {
-                            matches.push(saved.definition.providers);
+                            if found
+                                .as_ref()
+                                .is_some_and(|other| other.definition != saved.definition)
+                            {
+                                return Ok(None);
+                            }
+                            found = Some(saved);
                         }
                     }
                     if !page.has_more || page.through.is_empty() {
@@ -153,7 +156,7 @@ async fn resolve_preset_base_providers_for_kind(
                     break;
                 }
                 Err(error) if error.code == ErrorCode::NotFound => {
-                    return Ok((!require_saved_match).then(Vec::new));
+                    return Ok(None);
                 }
                 Err(error) => return Err(error),
             }
@@ -162,50 +165,11 @@ async fn resolve_preset_base_providers_for_kind(
             tokio::task::yield_now().await;
             continue;
         }
-        if matches.len() == 1
-            || (matches.len() > 1 && matches.windows(2).all(|pair| pair[0] == pair[1]))
-        {
-            return Ok(Some(matches.remove(0)));
-        }
-        return Ok((!require_saved_match).then(Vec::new));
+        return Ok(found);
     }
     Err(ConnectError::aborted(
         "saved view listing contended during rule reconciliation",
     ))
-}
-
-fn compile_preset_with_runtime_providers(
-    old_plan: &ViewPlan,
-    kind: SavedPresetKind,
-    providers: &[ProviderViewSpec],
-) -> CatalogResult<ViewPlan> {
-    let mut seen = BTreeSet::new();
-    for spec in providers {
-        spec.validate().map_err(catalog_error)?;
-        if !seen.insert(spec.id.as_str()) {
-            return Err(CatalogError::Invalid);
-        }
-    }
-    let mut canonical = providers.to_vec();
-    canonical.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut definition = match kind {
-        SavedPresetKind::Native => presets::native_with_providers(&canonical),
-        SavedPresetKind::DateType => presets::date_type_with_providers(&canonical),
-    };
-    definition.identity = old_plan.definition.identity.clone();
-    definition.query = old_plan.definition.query.clone();
-    definition.unit = old_plan.definition.unit.clone();
-    definition.dates = old_plan.definition.dates.clone();
-    definition.minimum_date = old_plan.definition.minimum_date.clone();
-    definition.order = old_plan.definition.order.clone();
-    let state = ViewReadState {
-        space: old_plan.root.library.clone(),
-        version: ItemReadVersion {
-            epoch: old_plan.generation.epoch.clone(),
-            change_head: old_plan.generation.change_head,
-        },
-    };
-    ViewPlan::from_compiled(definition, old_plan.matching.clone(), &state).map_err(catalog_error)
 }
 
 /// Rebuild a `ViewPlan` against runtime plugin manifest specs via
@@ -738,6 +702,98 @@ fn rule_switch_operation_id(
         .to_string()
 }
 
+pub(super) struct RuleSwitchPlan {
+    pub(super) desired: DerivedMount,
+    new_plan: ViewPlan,
+    root: DirectoryKey,
+    reuse_sets: Option<RuleSwitchReuse>,
+    migrated: bool,
+}
+
+/// Recheck the current renderer for a retained boundary, even when startup
+/// supplies no selections. A stale digest is never sufficient authority to
+/// execute a stored plan or share its rendered subtrees.
+pub(super) async fn plan_rule_switch(
+    files: &FileHost,
+    current: &DerivedGeneration,
+    runtime_providers: &[ProviderViewSpec],
+) -> crate::Result<Option<RuleSwitchPlan>> {
+    let encoded = &current.binding.plan;
+    if encoded.format != FORMAT {
+        return Ok(None);
+    }
+    encoded.validate().map_err(weft_file_host::Error::from)?;
+    let root = decode::<DirectoryKey>(&encoded.root.key, MAX_DERIVED_KEY_BYTES)
+        .map_err(weft_file_host::Error::from)?;
+    let (old_plan, verified) = match decode_plan(encoded) {
+        Ok(plan) => (plan, true),
+        Err(_) => (
+            decode::<ViewPlan>(&encoded.bytes, MAX_DERIVED_PLAN_BYTES)
+                .map_err(weft_file_host::Error::from)?,
+            false,
+        ),
+    };
+    let input = &current.binding.input;
+    if old_plan.root.library != input.space || old_plan.node(&root).is_err() {
+        return Err(crate::Error::Invalid("invalid retained view root"));
+    }
+    let mounted = SavedView {
+        item_id: String::new(),
+        definition: old_plan.definition.clone(),
+        matching: old_plan.matching.clone(),
+        enabled: true,
+    };
+    let migrated = (!verified)
+        .then(|| old_plan.legacy_preset_kind_for_migration(FORMAT, &root, &encoded.digest))
+        .flatten();
+    let kind = migrated.or_else(|| mounted.preset_kind());
+    if verified && kind.is_none() {
+        // Inline programs, including pure FileHash, have no runtime rules.
+        return Ok(None);
+    }
+    let (saved, effective) = match resolve_saved_program(files, &old_plan, kind).await? {
+        Some(saved) => {
+            let effective =
+                overlay_runtime_providers(&saved.definition.providers, runtime_providers);
+            (saved, effective)
+        }
+        // A verified standalone preset has no saved base providers.
+        None if verified => (mounted, overlay_runtime_providers(&[], runtime_providers)),
+        None => return Ok(None),
+    };
+    let state = ViewReadState {
+        space: input.space.clone(),
+        version: input.version.clone(),
+    };
+    let new_plan = saved.compile_with_runtime_providers(&effective, &state)?;
+    let plan = saved_plan(&new_plan, &root).map_err(weft_file_host::Error::from)?;
+    if plan.root != encoded.root {
+        return Err(crate::Error::Invalid("retained view root changed"));
+    }
+    if plan.digest == encoded.digest {
+        return Ok(None);
+    }
+    let reuse_sets = if verified || migrated.is_some() {
+        native_rule_switch_reuse(&old_plan, &new_plan, &root, &plan.root.key)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    Ok(Some(RuleSwitchPlan {
+        desired: DerivedMount {
+            boundary_id: current.boundary_id.clone(),
+            parent: current.parent,
+            name: current.name.clone(),
+            plan,
+        },
+        new_plan,
+        root,
+        reuse_sets,
+        migrated: migrated.is_some(),
+    }))
+}
+
 /// Reconcile every mounted derived boundary against the current runtime plugin
 /// `ProviderViewSpec` list with ZERO CRDT writes.
 pub(crate) async fn reconcile_mounted_rules(
@@ -819,39 +875,8 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
             else {
                 break;
             };
-            let (old_plan, root, preset_kind, migrated) = match decode_plan(&current.binding.plan) {
-                Ok(plan) => {
-                    let Ok(root) = decode::<DirectoryKey>(
-                        &current.binding.plan.root.key,
-                        MAX_DERIVED_KEY_BYTES,
-                    ) else {
-                        break;
-                    };
-                    let as_saved = SavedView {
-                        item_id: String::new(),
-                        definition: plan.definition.clone(),
-                        matching: plan.matching.clone(),
-                        enabled: true,
-                    };
-                    let Some(kind) = as_saved.preset_kind() else {
-                        break;
-                    };
-                    (plan, root, kind, false)
-                }
-                Err(_) => match decode_stored_plan_for_migration(&current.binding.plan) {
-                    Ok((plan, root, kind)) => (plan, root, kind, true),
-                    Err(_) => break,
-                },
-            };
-            let base_providers = match resolve_preset_base_providers_for_kind(
-                files,
-                &old_plan,
-                preset_kind,
-                migrated,
-            )
-            .await
-            {
-                Ok(Some(base)) => base,
+            let switch = match plan_rule_switch(files, &current, runtime_providers).await {
+                Ok(Some(switch)) => switch,
                 Ok(None) => break,
                 Err(error) => {
                     tracing::warn!(
@@ -860,69 +885,20 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                         view_key = observation_key(&current.boundary_id),
                         boundary_id = %current.boundary_id,
                         generation = %current.binding.generation_id,
-                        stage = "rule_switch_resolve_saved_view",
-                        error = ?error.code,
-                        "failed to resolve saved preset view for rule switch; keeping active generation"
-                    );
-                    break;
-                }
-            };
-            let effective = overlay_runtime_providers(&base_providers, runtime_providers);
-            let new_plan = match compile_preset_with_runtime_providers(
-                &old_plan,
-                preset_kind,
-                &effective,
-            ) {
-                Ok(plan) => plan,
-                Err(error) => {
-                    tracing::warn!(
-                        target: "trove::views",
-                        category = "derived_candidate_failed",
-                        view_key = observation_key(&current.boundary_id),
-                        boundary_id = %current.boundary_id,
-                        generation = %current.binding.generation_id,
                         stage = "rule_switch_plan",
-                        error = crate::mount::observation::catalog_error_kind(&error),
-                        "runtime provider view plan compilation failed; keeping active generation"
+                        error = crate::mount::observation::error_kind(&error),
+                        "failed to resolve mounted view rules; keeping active generation"
                     );
                     break;
                 }
             };
-            if new_plan.node(&root).is_err() {
-                tracing::warn!(
-                    target: "trove::views",
-                    category = "derived_candidate_failed",
-                    view_key = observation_key(&current.boundary_id),
-                    boundary_id = %current.boundary_id,
-                    generation = %current.binding.generation_id,
-                    stage = "rule_switch_root",
-                    error = "mounted boundary root no longer exists in updated runtime provider rules",
-                    "runtime provider update removed mounted subdirectory root; keeping active generation"
-                );
-                break;
-            }
-            let encoded = match saved_plan(&new_plan, &root) {
-                Ok(encoded) => encoded,
-                Err(error) => {
-                    tracing::warn!(
-                        target: "trove::views",
-                        category = "derived_candidate_failed",
-                        view_key = observation_key(&current.boundary_id),
-                        boundary_id = %current.boundary_id,
-                        generation = %current.binding.generation_id,
-                        stage = "rule_switch_encode",
-                        error = crate::mount::observation::catalog_error_kind(&error),
-                        "runtime provider view plan encoding failed; keeping active generation"
-                    );
-                    break;
-                }
-            };
-            let desired = DerivedMount {
-                boundary_id: current.boundary_id.clone(),
-                parent: current.parent,
-                name: current.name.clone(),
-                plan: encoded,
-            };
+            let RuleSwitchPlan {
+                desired,
+                new_plan,
+                root,
+                reuse_sets,
+                migrated,
+            } = switch;
             match catalog.derived_rule_switch_needed(mount_id, &desired).await {
                 Ok(false) => break,
                 Ok(true) => {}
@@ -941,36 +917,34 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                 }
             }
 
-            let reuse =
-                match native_rule_switch_reuse(&old_plan, &new_plan, &root, &desired.plan.root.key)
-                {
-                    Ok(Some(mut sets)) => {
-                        let target = catalog
-                            .derived_input(&current.binding.input.space)
+            let reuse = match reuse_sets {
+                Some(mut sets) => {
+                    let target = catalog
+                        .derived_input(&current.binding.input.space)
+                        .await
+                        .map_err(weft_file_host::Error::from)?;
+                    let mut sound = true;
+                    if target.version != current.binding.input.version {
+                        match namespace
+                            .native_data_dirty_sets(&new_plan, &root, &target, &current.binding)
                             .await
-                            .map_err(weft_file_host::Error::from)?;
-                        let mut sound = true;
-                        if target.version != current.binding.input.version {
-                            match namespace
-                                .native_data_dirty_sets(&new_plan, &root, &target, &current.binding)
-                                .await
-                            {
-                                Ok(Some((data_dirs, data_subtrees))) => {
-                                    sets.dirty_directories.extend(data_dirs);
-                                    sets.dirty_subtrees.extend(data_subtrees);
-                                }
-                                Ok(None) | Err(_) => sound = false,
+                        {
+                            Ok(Some((data_dirs, data_subtrees))) => {
+                                sets.dirty_directories.extend(data_dirs);
+                                sets.dirty_subtrees.extend(data_subtrees);
                             }
+                            Ok(None) | Err(_) => sound = false,
                         }
-                        sound.then_some(DerivedRuleSwitchReuse {
-                            expected_previous: current.binding.clone(),
-                            expected_input: target,
-                            dirty_directories: sets.dirty_directories,
-                            dirty_subtrees: sets.dirty_subtrees,
-                        })
                     }
-                    Ok(None) | Err(_) => None,
-                };
+                    sound.then_some(DerivedRuleSwitchReuse {
+                        expected_previous: current.binding.clone(),
+                        expected_input: target,
+                        dirty_directories: sets.dirty_directories,
+                        dirty_subtrees: sets.dirty_subtrees,
+                    })
+                }
+                None => None,
+            };
 
             last_desired = Some((current.clone(), desired.clone()));
             let started = std::time::Instant::now();

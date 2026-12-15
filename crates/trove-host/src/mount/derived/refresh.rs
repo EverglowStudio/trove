@@ -455,10 +455,8 @@ impl Namespace {
     /// every summary page in the window before running a single visibility
     /// proof (`localize_objects_refresh_candidates`) at `target.version`.
     ///
-    /// Merging across all summary pages preserves exact window-wide
-    /// `added_in_edge_counts`, so an untyped `File` that gains its first
-    /// `representation` in page 1 and a second `representation` in page 2 is
-    /// never misclassified as `Unchanged`.
+    /// Check live edges against the entire window. A parent changed on a
+    /// different page cannot prove that its File was already visible.
     async fn objects_changes(
         &self,
         plan: &ViewPlan,

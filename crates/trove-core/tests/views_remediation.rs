@@ -2258,8 +2258,8 @@ async fn objects_multi_page_first_links_merge_prevents_false_unchanged_and_fails
     let v2 = ItemReadVersion::from(&library.state().await.unwrap());
     let s2 = change_summary(&owner, &library, &v1, &v2).await;
 
-    // Verify per-page evaluation at `v2` would see `added == 1 < live == 2` and miss `f_new`,
-    // demonstrating why accumulating `added_in_edge_counts` across pages is essential.
+    // Looking only at page 1 would mistake the new parent from page 2 for
+    // an unaffected live edge and miss `f_new`.
     let page1_only = base_plan
         .objects_change_candidates(&base_plan.root, &s1)
         .expect("page 1 candidates");
@@ -2292,8 +2292,17 @@ async fn objects_multi_page_first_links_merge_prevents_false_unchanged_and_fails
         .objects_change_candidates(&base_plan.root, &s2)
         .expect("page 2 candidates");
     assert!(merged.merge(page2));
-    assert_eq!(merged.added_in_edge_counts.get(&f_new), Some(&2));
-    assert_eq!(merged.added_in_edge_counts.get(&f_existing), Some(&2));
+    assert_eq!(
+        merged.direct_targets,
+        BTreeSet::from([f_new.clone(), f_existing.clone()])
+    );
+    assert_eq!(
+        merged.edge_endpoint_ids,
+        s1.edge_endpoint_ids
+            .union(&s2.edge_endpoint_ids)
+            .cloned()
+            .collect()
+    );
 
     let space = library.space();
     let plan_c = base_plan.clone();

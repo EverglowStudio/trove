@@ -4,7 +4,9 @@
 //! `File` items stay visible while avoiding `Scope::Full` on regular publishes
 //! and unlinks.
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use weft_core::items::{
     ItemChangeSummary, ItemEdgePredicate, ItemPredicate, ItemRelationDirection,
     MAX_CHANGE_SUMMARY_IDS,
@@ -43,8 +45,6 @@ pub struct ObjectsViewSpec {
 pub struct ObjectsChangeCandidates {
     pub direct_targets: BTreeSet<String>,
     pub membership_parents: BTreeSet<String>,
-    pub added_in_edge_counts: BTreeMap<String, usize>,
-    pub existing_edges_changed: bool,
     pub edge_endpoint_ids: BTreeSet<String>,
     pub file_changed_ids: BTreeSet<String>,
     pub membership_changed_ids: BTreeSet<String>,
@@ -57,8 +57,8 @@ pub struct ObjectsChangeCandidates {
 
 impl ObjectsChangeCandidates {
     /// Merge another summary page's candidates across the same `[from, target]`
-    /// delta window, summing `added_in_edge_counts` and unioning all candidate
-    /// and endpoint sets before visibility evaluation.
+    /// delta window, unioning all candidates and changed endpoints before
+    /// checking whether an incoming edge was unaffected across the window.
     ///
     /// Returns `false` (and sets `self.overflowed = true`) when merged
     /// cardinality exceeds safe bounds so callers fail closed to `Full`.
@@ -69,11 +69,6 @@ impl ObjectsChangeCandidates {
         }
         self.direct_targets.extend(other.direct_targets);
         self.membership_parents.extend(other.membership_parents);
-        for (id, count) in other.added_in_edge_counts {
-            let slot = self.added_in_edge_counts.entry(id).or_default();
-            *slot = slot.saturating_add(count);
-        }
-        self.existing_edges_changed |= other.existing_edges_changed;
         self.edge_endpoint_ids.extend(other.edge_endpoint_ids);
         self.file_changed_ids.extend(other.file_changed_ids);
         self.membership_changed_ids
@@ -83,7 +78,6 @@ impl ObjectsChangeCandidates {
 
         if self.direct_targets.len() > MAX_CHANGE_SUMMARY_IDS
             || self.membership_parents.len() > MAX_CHANGE_SUMMARY_IDS
-            || self.added_in_edge_counts.len() > MAX_CHANGE_SUMMARY_IDS
             || self.edge_endpoint_ids.len() > MAX_MERGED_OBJECTS_TRACKING_IDS
             || self.file_changed_ids.len() > MAX_MERGED_OBJECTS_TRACKING_IDS
             || self.membership_changed_ids.len() > MAX_MERGED_OBJECTS_TRACKING_IDS
@@ -234,7 +228,6 @@ impl ViewPlan {
             return None;
         }
         let mut out = ObjectsChangeCandidates {
-            existing_edges_changed: summary.existing_edges_changed,
             edge_endpoint_ids: summary.edge_endpoint_ids.clone(),
             file_changed_ids: summary.file_item_ids.clone(),
             membership_changed_ids: summary.membership_item_ids.clone(),
@@ -244,9 +237,6 @@ impl ViewPlan {
 
         for edge in &summary.added_edges {
             if edge.relation == spec.incoming_relation {
-                *out.added_in_edge_counts
-                    .entry(edge.child.clone())
-                    .or_default() += 1;
                 out.direct_targets.insert(edge.child.clone());
             }
         }
@@ -486,9 +476,11 @@ enum CandidateEvaluation {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct LiveIncomingEdges {
-    total_live: usize,
-    untouched_live: usize,
+#[derive(PartialEq, Eq)]
+enum LiveIncomingEdges {
+    None,
+    AffectedOnly,
+    HasUnaffected,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -497,11 +489,9 @@ async fn inspect_live_incoming_edges(
     space: &ItemSpaceKey,
     child_id: &str,
     relation: &str,
-    stop_after_total: usize,
     candidates: &ObjectsChangeCandidates,
 ) -> ItemResult<LiveIncomingEdges> {
-    let mut total_live = 0usize;
-    let mut untouched_live = 0usize;
+    let mut live = LiveIncomingEdges::None;
     let mut after: Option<String> = None;
     loop {
         let page = publication_edges_to(
@@ -525,28 +515,20 @@ async fn inspect_live_incoming_edges(
             if !parent.summary.alive {
                 continue;
             }
-            total_live += 1;
-            let parent_untouched = !candidates.edge_endpoint_ids.contains(&edge.parent)
+            // Added relations are deduplicated by endpoints, not edge ID.
+            // Parallel live edges can all be new, regardless of their count.
+            if !candidates.edge_endpoint_ids.contains(&edge.parent)
                 && !candidates.membership_changed_ids.contains(&edge.parent)
-                && !candidates.created_ids.contains(&edge.parent);
-            if parent_untouched {
-                untouched_live += 1;
+                && !candidates.created_ids.contains(&edge.parent)
+            {
+                return Ok(LiveIncomingEdges::HasUnaffected);
             }
-            if total_live >= stop_after_total && untouched_live > 0 {
-                return Ok(LiveIncomingEdges {
-                    total_live,
-                    untouched_live,
-                });
-            }
+            live = LiveIncomingEdges::AffectedOnly;
         }
         if !more {
-            break;
+            return Ok(live);
         }
     }
-    Ok(LiveIncomingEdges {
-        total_live,
-        untouched_live,
-    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -563,7 +545,6 @@ async fn evaluate_candidates_in_tx(
     }
 
     let mut target_ids = candidates.direct_targets.clone();
-    let mut parent_visibility_changed = BTreeSet::new();
     let mut edges_read = 0usize;
     for parent_id in &candidates.membership_parents {
         let mut after: Option<String> = None;
@@ -589,7 +570,6 @@ async fn evaluate_candidates_in_tx(
             let more = page.len() == limit as usize;
             after = page.last().map(|edge| edge.id.clone());
             for edge in page {
-                parent_visibility_changed.insert(edge.child.clone());
                 target_ids.insert(edge.child);
                 if target_ids.len() > MAX_CHANGE_SUMMARY_IDS {
                     return Ok(CandidateEvaluation::Full);
@@ -620,27 +600,18 @@ async fn evaluate_candidates_in_tx(
             .any(|ty| spec.type_tags.contains(ty));
         let is_file = item.summary.kind == ItemContentKind::File && item.summary.file.is_some();
 
+        let incoming = if item.summary.alive && !has_type_tag {
+            inspect_live_incoming_edges(tx, space, &id, &spec.incoming_relation, candidates).await?
+        } else {
+            LiveIncomingEdges::None
+        };
+        let now_visible =
+            item.summary.alive && (has_type_tag || incoming != LiveIncomingEdges::None);
+
         if !is_file {
-            // Preserve exact error semantics if a non-File item accidentally satisfies
-            // the union predicate (either by tag or by incoming representation edge).
-            if item.summary.alive {
-                let incoming = if has_type_tag {
-                    1
-                } else {
-                    inspect_live_incoming_edges(
-                        tx,
-                        space,
-                        &id,
-                        &spec.incoming_relation,
-                        1,
-                        candidates,
-                    )
-                    .await?
-                    .total_live
-                };
-                if incoming > 0 {
-                    return Ok(CandidateEvaluation::Full);
-                }
+            // A matching non-File must surface the same error as full enumeration.
+            if now_visible {
+                return Ok(CandidateEvaluation::Full);
             }
             continue;
         }
@@ -658,30 +629,6 @@ async fn evaluate_candidates_in_tx(
             return Ok(CandidateEvaluation::Full);
         }
 
-        let added_count = candidates
-            .added_in_edge_counts
-            .get(&id)
-            .copied()
-            .unwrap_or(0);
-        let needed_live = added_count.saturating_add(1).max(2);
-        let incoming = if item.summary.alive {
-            inspect_live_incoming_edges(
-                tx,
-                space,
-                &id,
-                &spec.incoming_relation,
-                needed_live,
-                candidates,
-            )
-            .await?
-        } else {
-            LiveIncomingEdges {
-                total_live: 0,
-                untouched_live: 0,
-            }
-        };
-
-        let now_visible = item.summary.alive && (has_type_tag || incoming.total_live > 0);
         let item_locally_unchanged = !candidates.created_ids.contains(&id)
             && !candidates.membership_changed_ids.contains(&id)
             && !candidates.file_changed_ids.contains(&id)
@@ -689,11 +636,7 @@ async fn evaluate_candidates_in_tx(
 
         if now_visible {
             let provably_visible_before = item_locally_unchanged
-                && (has_type_tag
-                    || (!candidates.existing_edges_changed
-                        && !parent_visibility_changed.contains(&id)
-                        && incoming.total_live > added_count)
-                    || incoming.untouched_live > 0);
+                && (has_type_tag || incoming == LiveIncomingEdges::HasUnaffected);
             if !provably_visible_before {
                 present_items.push(item);
             }

@@ -242,6 +242,9 @@ pub(super) async fn publish(
     progress: Option<&ProgressEmitter>,
 ) -> Result<()> {
     if selections.is_empty() {
+        // Preserve existing boundaries, but check their renderer digests
+        // before handing them back to the incremental refresh worker.
+        host.reconcile_view_rules().await?;
         return Ok(());
     }
     let files = host.files();
