@@ -75,10 +75,17 @@ impl TroveLibrary {
     }
 }
 
-pub(super) struct Web {
-    origin: String,
-    io: Arc<dyn LibraryRangeIo>,
-    cleanup: Arc<Mutex<Option<LibraryRangeIoError>>>,
+pub(super) enum Web {
+    Peer {
+        origin: String,
+        io: Arc<dyn LibraryRangeIo>,
+        cleanup: Arc<Mutex<Option<LibraryRangeIoError>>>,
+    },
+    #[cfg(all(feature = "library-example", target_arch = "wasm32"))]
+    Opfs {
+        owner: Arc<weft_core::service::Owner>,
+        handle: web_sys::FileSystemFileHandle,
+    },
 }
 
 pub(super) async fn open_owned(
@@ -102,24 +109,33 @@ pub(super) async fn open_owned(
                 return Err(error);
             }
         };
-        let inner = Runtime::new(
+        assemble(
             client,
             workspace,
-            Backing::Web(Web {
+            Web::Peer {
                 origin,
                 io,
                 cleanup: Arc::new(Mutex::new(None)),
-            }),
-        );
-        if let Err(error) = inner.refresh().await {
-            let report = inner.close().await;
-            return Err(report.first_error.unwrap_or(error));
-        }
-        Ok(Arc::new(TroveLibrary { inner }))
+            },
+        )
+        .await
     })
     .wait()
     .await
     .map_err(|_| LibraryError::Worker)?
+}
+
+pub(super) async fn assemble(
+    client: Client,
+    workspace: String,
+    backing: Web,
+) -> Result<Arc<TroveLibrary>, LibraryError> {
+    let inner = Runtime::new(client, workspace, Backing::Web(backing));
+    if let Err(error) = inner.refresh().await {
+        let report = inner.close().await;
+        return Err(report.first_error.unwrap_or(error));
+    }
+    Ok(Arc::new(TroveLibrary { inner }))
 }
 
 fn origin(client: &Client) -> Result<String, LibraryError> {
@@ -176,16 +192,28 @@ impl Web {
         entry: LibraryEntry,
         representation: Representation,
     ) -> Result<Media, LibraryError> {
-        let ticket = client.file_open_read(&file.hash, 60).await?;
-        source::validate_ticket(&ticket, &file.hash, file.size)?;
-        let source = Arc::new(source::WebSource::new(
-            client.clone(),
-            self.origin.clone(),
-            self.io.clone(),
-            self.cleanup.clone(),
-            ticket,
-            representation.clone(),
-        ));
+        let source: Arc<dyn MediaSource> = match self {
+            Self::Peer {
+                origin,
+                io,
+                cleanup,
+            } => {
+                let ticket = client.file_open_read(&file.hash, 60).await?;
+                source::validate_ticket(&ticket, &file.hash, file.size)?;
+                Arc::new(source::WebSource::new(
+                    client.clone(),
+                    origin.clone(),
+                    io.clone(),
+                    cleanup.clone(),
+                    ticket,
+                    representation.clone(),
+                ))
+            }
+            #[cfg(all(feature = "library-example", target_arch = "wasm32"))]
+            Self::Opfs { handle, .. } => {
+                super::example::source(handle, &file, representation.clone()).await?
+            }
+        };
         let inner = match MediaSession::open(source.clone()) {
             Ok(session) => session,
             Err(error) => {
@@ -219,18 +247,21 @@ impl Web {
         mut report: LibraryCloseReport,
     ) -> LibraryCloseReport {
         // Runtime has joined every media and source before this unique I/O close.
-        let closed = self.io.close().await;
-        let cleanup = *self
-            .cleanup
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        // Each source cleanup already belongs to its retained media report and
-        // was imported by Runtime/Selection. This slot only recognizes the
-        // shared I/O callback's existing scalar replay; never import it again.
-        if let Err(error) = closed
-            && Some(error) != cleanup
-        {
-            record(&mut report, source::io_error(error).into());
+        match self {
+            Self::Peer { io, cleanup, .. } => {
+                let closed = io.close().await;
+                let cleanup = *cleanup.lock().unwrap_or_else(|error| error.into_inner());
+                // Each source cleanup already belongs to its retained media report and
+                // was imported by Runtime/Selection. This slot only recognizes the
+                // shared I/O callback's existing scalar replay; never import it again.
+                if let Err(error) = closed
+                    && Some(error) != cleanup
+                {
+                    record(&mut report, source::io_error(error).into());
+                }
+            }
+            #[cfg(all(feature = "library-example", target_arch = "wasm32"))]
+            Self::Opfs { .. } => {}
         }
         report.client_cleanup_acknowledged = client.close().await;
         report.client_local_drained = client.stats.calls.load(Ordering::Relaxed) == 0
@@ -240,7 +271,13 @@ impl Web {
         if !report.client_local_drained {
             record(&mut report, LibraryError::Worker);
         }
-        // No cache or Host belongs to this backing; preserve the existing DTO semantics.
+        #[cfg(all(feature = "library-example", target_arch = "wasm32"))]
+        if let Self::Opfs { owner, .. } = self
+            && let Err(error) = owner.close().await
+        {
+            record(&mut report, error.into());
+        }
+        // Neither a native cache nor a TroveHost belongs to this backing.
         report
     }
 }

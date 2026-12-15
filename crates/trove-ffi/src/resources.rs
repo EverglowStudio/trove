@@ -60,7 +60,10 @@ impl TroveMediaBuffer {
     pub fn length(&self) -> u32 {
         self.inner.len() as u32
     }
+}
 
+#[cfg_attr(not(feature = "owned-byte-bindings"), uniffi::export)]
+impl TroveMediaBuffer {
     /// Copies one current read into an exact-sized caller view. Errors leave the view unchanged.
     pub fn copy_into(&self, destination: &mut [u8]) -> Result<(), MediaError> {
         let bytes = self.inner.bytes()?;
@@ -69,6 +72,15 @@ impl TroveMediaBuffer {
         }
         destination.copy_from_slice(bytes);
         Ok(())
+    }
+}
+
+#[cfg(feature = "owned-byte-bindings")]
+#[uniffi::export]
+impl TroveMediaBuffer {
+    /// Bridges without writable views still need a host input lease until decode drains.
+    pub fn copy_bytes(&self) -> Result<Vec<u8>, MediaError> {
+        Ok(self.inner.bytes()?.to_vec())
     }
 }
 

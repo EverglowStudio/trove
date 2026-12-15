@@ -185,8 +185,13 @@ return `InvalidInput` without touching the destination. The Rust lease validates
 the generation before any write. Swift passes exclusive `inout Data`. Web passes
 an unshared `Uint8Array` view, including its offset and length. WASM copies the
 view across the boundary. Do not alias the view or mutate it during the call.
-This API targets Apple and browser WASM. Electron and OHOS cannot write back
-mutable byte arguments. The Rust ReadBuffer stays charged until its wrapper is
+The default bindings use this API on Apple and browser WASM. For bridges that
+cannot write back mutable arguments, including Electron and HarmonyOS, select
+the `owned-byte-bindings` feature. It exports `copy_bytes() -> Result<Vec<u8>, MediaError>`
+in place of `copy_into`. Both check the same ReadBuffer lease and generation.
+The [Library example](../../apps/library-example/consume.mjs) holds the image input
+and surface leases through decode, submission and disposal of the canvas.
+The Rust ReadBuffer stays charged until its wrapper is
 destroyed. Before copying, reserve
 a separate compressed lease for the host allocation. Reserve enough for every
 simultaneously live copy (for example chunks plus a constructed Blob); include

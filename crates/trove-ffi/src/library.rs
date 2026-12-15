@@ -3,6 +3,8 @@
 pub mod capture;
 mod directory;
 pub mod error;
+#[cfg(all(feature = "library-example", any(unix, target_arch = "wasm32")))]
+mod example;
 pub mod image;
 #[cfg(unix)]
 mod job_progress;
@@ -36,6 +38,21 @@ use std::sync::Arc;
 #[derive(uniffi::Object)]
 pub struct TroveLibrary {
     inner: Arc<runtime::Runtime>,
+}
+
+#[cfg(all(feature = "library-example", any(unix, target_arch = "wasm32")))]
+#[uniffi::export]
+impl TroveLibrary {
+    /// Create a new isolated sample or reopen it without reseeding.
+    /// Use a fresh absolute directory on Unix or a storage key in a Web Worker.
+    #[uniffi::constructor]
+    pub async fn open_example(root: String, create: bool) -> Result<Arc<Self>, LibraryError> {
+        // Keep setup and failed-start cleanup owned when the constructor observer leaves.
+        weft_core::spawn(example::open(root, create))
+            .wait()
+            .await
+            .map_err(|_| LibraryError::Worker)?
+    }
 }
 
 #[uniffi::export]

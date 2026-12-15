@@ -48,6 +48,22 @@ pub(super) enum PreparedCapture {
     Remote(trove_host::browser_capture::RemoteConfig),
 }
 
+pub(super) fn config(root: String) -> trove_host::Config {
+    trove_host::Config {
+        files: weft_file_host::Config {
+            data_root: PathBuf::from(root),
+            log_filter: "warn".into(),
+            ingest: weft_ingest::Config {
+                provider_capacity: Default::default(),
+                lease_ms: 30_000,
+                call_timeout: Duration::from_secs(60),
+                max_staging_bytes: 256 * 1024 * 1024,
+            },
+        },
+        routes: None,
+    }
+}
+
 pub async fn open_existing(
     root: String,
     workspace: String,
@@ -56,21 +72,9 @@ pub async fn open_existing(
     validate(&workspace, &location)?;
     // The owned opening task retains a late Host/cache result when an FFI observer detaches.
     tokio::spawn(async move {
-        let host = TroveHost::open(trove_host::Config {
-            files: weft_file_host::Config {
-                data_root: PathBuf::from(root),
-                log_filter: "warn".into(),
-                ingest: weft_ingest::Config {
-                    provider_capacity: Default::default(),
-                    lease_ms: 30_000,
-                    call_timeout: Duration::from_secs(60),
-                    max_staging_bytes: 256 * 1024 * 1024,
-                },
-            },
-            routes: None,
-        })
-        .await
-        .map_err(|_| LibraryError::Host)?;
+        let host = TroveHost::open(config(root))
+            .await
+            .map_err(|_| LibraryError::Host)?;
         assemble(Host::Owned(host), workspace, location).await
     })
     .await
@@ -97,7 +101,7 @@ fn validate(workspace: &str, location: &LibraryLocation) -> Result<()> {
     Ok(())
 }
 
-async fn assemble(
+pub(super) async fn assemble(
     host: Host,
     workspace: String,
     location: LibraryLocation,

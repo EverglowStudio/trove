@@ -14,6 +14,42 @@ Apple video uses Weft's libmpv/ANGLE adapter over the existing Rust byte source.
 
 See [the media binding contract](crates/trove-ffi/README.md), [media UI contracts and support matrix](tools/media-ui/README.md), [Apple build/runtime instructions](apps/apple/README.md), and the [video validation scope](apps/apple/VIDEO.md).
 
+## Library SDK example
+
+[This example](apps/library-example/consume.mjs) creates an isolated library, observes its
+typed Rust streams, reads both pages of `Pages` (64 and 1 entries), then switches to
+`Pictures`. It opens two independent handles to `Palette.png`, decodes the first into
+a canvas and verifies all four pixels. It checks that closing this preview leaves the
+second readable. After draining the library it reopens the same store and checks the
+Item, Entry and file hash. The command prints the observed frame, resource count,
+timings and close facts. A failed assertion exits unsuccessfully.
+
+Use the pinned Rust toolchain, Python 3.11+ and the native build dependencies.
+For Electron, put Electron 44 on PATH or set `ELECTRON` to its executable. For Web,
+install Chrome and Node 24+ and run `bun install --frozen-lockfile` for Playwright.
+On macOS, set `AR_wasm32_unknown_unknown` and `RANLIB_wasm32_unknown_unknown`
+to LLVM's `llvm-ar` and `llvm-ranlib` for the Wasm SQLite archive.
+Choose either command from the repository root.
+
+```sh
+python3 tools/library-example.py electron
+python3 tools/library-example.py web
+```
+
+Each command builds the matching Weft generator and a separate SDK package under
+`target/`. Electron loads the generated N-API addon in an isolated preload with
+Node integration disabled in the renderer. Chrome runs Wasm in a dedicated Worker.
+Both hosts use fresh profiles and local synthetic data. The preview displays the
+original PNG and requires no server or derivation tools.
+
+Enable `library-example` on `trove-ffi` to export
+`TroveLibrary.openExample(root, create)`. Pass `true` for initial creation and
+`false` after closing the library. Native callers supply an absolute, previously
+absent directory under an existing private parent. Web callers supply a storage
+key of 1–128 ASCII letters, digits, periods, underscores or hyphens. Rust writes
+the same Item graph and PNG to SQLite and native CAS or Worker OPFS. Both example
+commands also enable [owned byte copies](crates/trove-ffi/README.md#resource-lifetime-and-close).
+
 ## Native management
 
 [`trove-management`](crates/trove-management/README.md) provides typed Connect management and the `trove --socket PATH` CLI for accounts, one-time Sources, Catalog subscriptions, credentials, provider execution and durable ingest. The subscription scheduler uses provider discovery and weft-ingest publication receipts to commit its checkpoint after Catalog projection. A provider can request an [earlier incremental check](crates/trove-management/README.md#earlier-incremental-checks) with `trove_next_check_at_ms` in the terminal checkpoint. Native execution, cancellation and close are owned by Rust. Credentials use the same store's account-private data and synchronize through explicitly authorized existing pairs; each Management instance consumes its local accepted version. Browser session observation uses a persisted account/profile/tab binding and site permission. Within one previously selected profile, Management can enroll a unique enabled account from an already permitted, declaration-matching page selected from the complete tab list. When a watched page disappears or changes, it rediscovers a matching page, drains the old subscription and capture, then updates the same binding with a revision check. Ambiguous selection, disabled bindings and unconfirmed credential writes are not overridden. Saving, synchronization and website authentication remain separate states. Route configuration stays local to its configured node.

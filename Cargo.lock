@@ -4674,6 +4674,7 @@ dependencies = [
 name = "trove-ffi"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "bytes",
  "connectrpc",
  "futures",
@@ -4682,6 +4683,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "js-sys",
  "nix",
  "png",
  "rcgen",
@@ -4701,6 +4703,9 @@ dependencies = [
  "uniffi",
  "url",
  "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "weft-account-private",
  "weft-archive",
  "weft-core",
