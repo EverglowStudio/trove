@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { readdir, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import test from "node:test";
+import test, { afterEach } from "node:test";
 import { CaptureReceipts } from "../capture-receipts.js";
 import { uuidv7 } from "../uuidv7.js";
 import { bootBackground } from "./background-fixture.mjs";
+import { closeNative, step } from "./native-receipt-fixture.mjs";
+
+afterEach(closeNative);
 
 // Reuse the coordinator's existing Playwright dependency; never install a runner
 // or browser. This drives the real popup HTML/module, with synthetic platform I/O.
@@ -362,7 +365,7 @@ test("popup import preserves selected ordinals and queries original commands aft
       async get(key) { return { [key]: structuredClone(session[key]) }; },
       async set(value) { Object.assign(session, structuredClone(value)); }
     };
-    let receipts = new CaptureReceipts(storage, () => {});
+    let receipts = new CaptureReceipts(storage, () => {}, step);
     const node = { node_id: "fixture", label: "Fixture", kind: "local", online: true };
     const state = { nodes: [node], jobs: Array.from({ length: 32 }, (_, index) => ({
       node_id: node.node_id, command_id: "subscription-" + index, title: "Unrelated subscription", state: "running"
@@ -385,7 +388,7 @@ test("popup import preserves selected ordinals and queries original commands aft
         return receipts.submit(message, async ({ capture, command_ids, target_node_id }, request_id) => {
           submitted.push({ captureId: capture.capture_id, selected: capture.selected_asset_ids, command_ids, request_id });
           return { request_id, result: {
-            type: "capture_report", target_node_id, capture_id: capture.capture_id, plan_ms: 2, elapsed_ms: 9,
+            type: "capture_report", target_node_id, capture_id: capture.capture_id, received_at_ms: 20, plan_ms: 2, elapsed_ms: 9,
             commands: command_ids.map((command_id) => ({
               command_id, admission: "admitted", source_ms: 1, submit_ms: 3, start_ms: 4
             }))
@@ -448,7 +451,7 @@ test("popup import preserves selected ordinals and queries original commands aft
     }
     const displayed = await checkTasks(page);
     await page.close();
-    receipts = new CaptureReceipts(storage, () => {});
+    receipts = new CaptureReceipts(storage, () => {}, step);
     queried.length = 0;
     const reopened = await openDocument();
     await reopened.locator("#tab-btn-tasks").click();
@@ -473,7 +476,7 @@ test("passive reads preserve an inspect failure until the accepted operation adv
   const ref = { target_node_id: "fixture", provider: "trove.relay" };
   const operation_id = uuidv7();
   let receipt = { ...ref, operation_id, target: "asset", state: "accepted", revision: 4 };
-  const worker = await bootBackground(t, { onBridgeRequest(action) {
+  const worker = await bootBackground(t, { receiptStep: step, onBridgeRequest(action) {
     if (action.kind === "get_bridge_state") return { type: "bridge_state", state };
     const op = action.operation;
     if (op.op === "list") return { type: "external_operations", operations: [receipt] };
@@ -554,7 +557,7 @@ test("popup relay import follows the same native operation across a closed popup
     return { type: "external_operation", result: receipt };
   }
   async function boot() {
-    const worker = await bootBackground(t, { sessionStorage, onBridgeRequest });
+    const worker = await bootBackground(t, { sessionStorage, receiptStep: step, onBridgeRequest });
     worker.listeners.portMessage[0]({ version: 1, type: "bridge_state", state });
     return worker;
   }

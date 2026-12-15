@@ -90,12 +90,24 @@ export async function submitCapture(capture, token, signal, endpoint = ENDPOINT)
       409: "This capture was already used. Check the existing handoff.",
       413: "The selection exceeds the capture budget.", 429: "The helper inbox is full. Try after earlier captures expire."
     };
-    throw new Error(descriptions[response.status] ?? "The helper could not receive this capture.");
+    throw Object.assign(new Error(descriptions[response.status] ?? "The helper could not receive this capture."),
+      { status: response.status });
   }
   const receipt = await boundedJson(response);
-  if (receipt.version !== 1 || receipt.capture_id !== capture.capture_id
-      || !["accepted", "claimed", "revoked"].includes(receipt.state)
-      || !Array.isArray(receipt.media_ids) || receipt.media_ids.length !== capture.media.length
-      || receipt.expires_at_ms !== capture.expires_at_ms) throw new Error("Invalid helper receipt.");
-  return receipt;
+  return validateCaptureReceipt(receipt, capture.capture_id, capture.expires_at_ms, capture.media.length);
+}
+
+export function validateCaptureReceipt(value, id, expiresAt, count) {
+  const fields = ["version", "capture_id", "page_id", "media_ids", "expires_at_ms", "state"];
+  if (!value || typeof value !== "object" || Array.isArray(value)
+      || Object.keys(value).length !== fields.length || !fields.every((field) => Object.hasOwn(value, field))
+      || value.version !== 1 || value.capture_id !== id
+      || typeof value.page_id !== "string" || !/^page:[0-9a-f]{64}$/.test(value.page_id)
+      || !Array.isArray(value.media_ids) || value.media_ids.length !== count
+      || !value.media_ids.every((id) => typeof id === "string" && /^media:[0-9a-f]{64}$/.test(id))
+      || value.expires_at_ms !== expiresAt
+      || !["accepted", "claimed", "revoked"].includes(value.state)) {
+    throw new Error("Invalid helper receipt. The handoff result is unconfirmed.");
+  }
+  return value;
 }

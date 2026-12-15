@@ -1,4 +1,4 @@
-import { relayView } from "./capture-receipts.js";
+import { receiptVersion } from "./capture-receipts.js";
 
 const JOB_STATES = {
   pending: "排队中", running: "进行中", completed: "已完成", failed: "失败", cancelled: "已取消", paused: "已暂停"
@@ -35,23 +35,10 @@ function acceptJob(row, job) {
   row.readError = null;
 }
 
-// A Get can repeat the accepted dispatch after a later inspection failed.
-// Only a newer revision or a new outcome supersedes that failure.
-function relayAdvanced(previous, next) {
-  if (!next) return false;
-  if (!previous || next.revision > previous.revision) return true;
-  return next.revision === previous.revision && (
-    (next.ready && !previous.ready) || (next.cancel_requested && !previous.cancel_requested)
-    || (next.job_command_id && next.job_command_id !== previous.job_command_id)
-    || (next.published && !previous.published) || (next.error && next.error !== previous.error)
-    || (next.state === "withdrawn" && previous.state !== "withdrawn")
-  );
-}
-
 function relayStatus({ relay, receipt, job }) {
   if (receipt?.published) return ["已入库", "positive"];
   if (relay.publishing) return ["正在提交入库", "pending"];
-  const error = receipt?.error || (!relayAdvanced(relay.receipt, receipt) && relay.error);
+  const error = receipt?.error || relay.error;
   if (error) return [ERRORS[error] ?? "中转失败", "attention"];
   if (!receipt) return relay.pending ? ["正在核对中转", "pending"] : ["等待核对", "neutral"];
   if (receipt.state === "withdrawn") return ["中转已撤销", "neutral"];
@@ -144,8 +131,10 @@ export function createImportTasks({ doc, api, formatBytes, refreshBridgeState })
     for (const relay of relays) {
       const { target_node_id, provider, operation_id } = relay;
       const key = [target_node_id, provider, operation_id].join("/");
-      const row = add(key, relay, { relay });
-      if (relay.pending || relayAdvanced(row.receipt, relay.receipt)) {
+      const row = add(key, relay, {});
+      if (row.source !== relay) {
+        row.source = relay;
+        row.relay = relay;
         row.receipt = relay.receipt;
         row.readError = null;
       }
@@ -184,23 +173,24 @@ export function createImportTasks({ doc, api, formatBytes, refreshBridgeState })
     row.busy = true;
     row.lastRead = ++order;
     const action = row.action;
-    const reply = await api.runtime.sendMessage({ type: "bridge_rpc", task_read: true, action }).catch(() => null);
+    const source = row.source;
+    const reply = await api.runtime.sendMessage({ type: "bridge_rpc", task_read: true, action,
+      receipt_version: receiptVersion(row.receipt) }).catch(() => null);
     row.busy = false;
-    if (closed || rows.get(row.key) !== row || row.relay?.pending) return;
+    if (closed || rows.get(row.key) !== row || row.relay?.pending || source !== row.source) return;
     const result = reply?.result;
     const job = result?.type === "job_updated" && result.job;
-    const receipt = result?.type === "external_operation" && row.relay && relayView(row.relay, result.result);
     if (action.kind === "get_job" && job?.node_id === action.node_id && job.command_id === action.command_id) {
       acceptJob(row, job);
-    } else if (receipt) {
-      if (receipt.revision >= (row.receipt?.revision ?? 0)) {
-        row.readError = null;
-        if (!row.receipt?.error || relayAdvanced(row.receipt, receipt)) {
-          if (receipt.published) row.action = null;
-          row.job = receipt.job_command_id && !receipt.published
-            ? jobs.get(jobKey(row.relay.target_node_id, receipt.job_command_id)) : null;
-          row.receipt = receipt;
-        }
+    } else if (row.relay && reply?.receipt_update) {
+      row.readError = null;
+      const receipt = reply.receipt_update.view;
+      if (receipt) {
+        if (receipt.published) row.action = null;
+        row.job = receipt.job_command_id && !receipt.published
+          ? jobs.get(jobKey(row.relay.target_node_id, receipt.job_command_id)) : null;
+        row.receipt = receipt;
+        if (reply.receipt_update.progress === "advanced") row.relay = { ...row.relay, error: null };
       }
     } else {
       row.readError = ERRORS[result?.code] ?? "查询未确认";

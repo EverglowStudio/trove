@@ -56,7 +56,7 @@ function renderQueue(entries, busy) {
       issue.textContent = ISSUES[entry.issue];
       row.append(issue);
     }
-    if (!entry.expired && ["unsent", "unknown", "accepted"].includes(entry.state)) {
+    if (entry.removable) {
       const remove = document.createElement("button");
       remove.type = "button";
       remove.textContent = entry.removePending ? "Retry Remove" : entry.state === "unsent" ? "Remove unsent file" : "Remove pending handoff";
@@ -85,7 +85,7 @@ async function refreshPermissions() {
 
 function renderControls() {
   const entries = queue?.entries ?? [];
-  const unresolved = entries.filter((entry) => !entry.expired && (["unsent", "unknown"].includes(entry.state) || entry.removePending));
+  const unresolved = entries.filter((entry) => entry.pending);
   pending = unresolved.length ? { selection: unresolved.flatMap((entry) => entry.selection),
     includeSession: unresolved[0].includeSession, names: unresolved.flatMap((entry) => entry.names.length ? entry.names : [labelFor(entry)]) } : undefined;
   const busy = !ready || scanning || Boolean(controller) || credentials.busy || queue?.busy || queue?.storageFailed;

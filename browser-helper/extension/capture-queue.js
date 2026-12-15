@@ -1,5 +1,5 @@
 import { uuidv7 } from "./uuidv7.js";
-import { ENDPOINT, MAX_CAPTURE_BYTES, submitCapture } from "./protocol.js";
+import { ENDPOINT, MAX_CAPTURE_BYTES, submitCapture, validateCaptureReceipt } from "./protocol.js";
 import { hasPageAdapter, preparePageCapture } from "./page-capture.js";
 
 export const MAX_HANDOFFS = 32;
@@ -32,17 +32,9 @@ export const ISSUES = Object.freeze({
 function sendIssue(error) {
   if (["AbortError", "TimeoutError"].includes(error?.name)) return "stopped";
   if (error instanceof TypeError) return "network";
-  // protocol.js deliberately exposes fixed messages rather than response bodies.
-  const codes = new Map([
-    ["The capture format is not supported.", "format"],
-    ["Authorization or capture expired. Reconnect and capture again.", "authorization"],
-    ["The helper rejected this extension or credential origin.", "scope"],
-    ["This capture was already used. Check the existing handoff.", "conflict"],
-    ["The selection exceeds the capture budget.", "budget"],
-    ["The helper inbox is full. Try after earlier captures expire.", "capacity"],
-    ["The helper could not receive this capture.", "receiver"],
-  ]);
-  return codes.get(error?.message) ?? "receipt";
+  if (!Number.isInteger(error?.status)) return "receipt";
+  return ({ 400: "format", 401: "authorization", 403: "scope", 409: "conflict",
+    413: "budget", 429: "capacity" })[error.status] ?? "receiver";
 }
 
 function validateBody(entry) {
@@ -60,19 +52,17 @@ function validateBody(entry) {
   }
 }
 
-function validateReceipt(value, entry) {
-  const fields = ["version", "capture_id", "page_id", "media_ids", "expires_at_ms", "state"];
-  if (!value || typeof value !== "object" || Array.isArray(value)
-      || Object.keys(value).length !== fields.length || !fields.every((field) => Object.hasOwn(value, field))
-      || value.version !== 1 || value.capture_id !== entry.id
-      || typeof value.page_id !== "string" || !/^page:[0-9a-f]{64}$/.test(value.page_id)
-      || !Array.isArray(value.media_ids) || value.media_ids.length !== entry.selection.length
-      || !value.media_ids.every((id) => typeof id === "string" && /^media:[0-9a-f]{64}$/.test(id))
-      || value.expires_at_ms !== entry.expiresAt
-      || !["accepted", "claimed", "revoked"].includes(value.state)) {
-    throw new CaptureQueueError("Invalid helper receipt. The handoff result is unconfirmed.");
-  }
-  return value;
+// Only the helper can accept, claim or revoke a handoff. Keep its two new
+// identifiers alongside the original envelope metadata, without a second
+// state field to reconcile after restoring a popup.
+function receiptView(entry) {
+  if (entry.receipt === null) return null;
+  return { version: 1, capture_id: entry.id, page_id: entry.receipt.page_id,
+    media_ids: entry.receipt.media_ids, expires_at_ms: entry.expiresAt, state: entry.state };
+}
+
+function removable(entry, now) {
+  return entry.expiresAt > now && (entry.body !== null || entry.state === "accepted");
 }
 
 // Only generic files are independent targets. Site adapters keep their original
@@ -127,10 +117,15 @@ function readJournal(journal) {
       throw new CaptureQueueError("The saved handoff queue is invalid. Check Trove before continuing.");
     }
     ids.add(entry.id);
-    if (entry.body !== null) validateBody(entry);
+    if (entry.body !== null) {
+      if (!["unsent", "unknown"].includes(entry.state)) throw new CaptureQueueError("Unexpected saved handoff body.");
+      validateBody(entry);
+    }
     if (entry.receipt !== null) {
-      validateReceipt(entry.receipt, entry);
-      if (entry.receipt.state !== entry.state) throw new CaptureQueueError("The saved handoff receipt is inconsistent. Check Trove before continuing.");
+      if (Object.keys(entry.receipt).length !== 2) throw new CaptureQueueError("Unexpected saved handoff identifiers.");
+      validateCaptureReceipt(receiptView(entry), entry.id, entry.expiresAt, entry.selection.length);
+    } else if (["accepted", "claimed"].includes(entry.state)) {
+      throw new CaptureQueueError("The saved handoff receipt is missing. Check Trove before continuing.");
     }
     return entry;
   });
@@ -166,12 +161,17 @@ export class CaptureQueue {
       .map((entry) => entry.expiresAt));
   }
   get entries() {
-    return this.#entries.map(({ body, ...entry }) => ({ ...structuredClone(entry),
-      names: body === null ? [] : JSON.parse(body).media.map((media) => media.display_name),
-      expired: entry.expiresAt <= this.#now() }));
+    const now = this.#now();
+    return this.#entries.map((source) => {
+      const { body, ...entry } = structuredClone(source);
+      return { ...entry, receipt: receiptView(entry),
+        names: body === null ? [] : JSON.parse(body).media.map((media) => media.display_name),
+        expired: entry.expiresAt <= now, removable: removable(source, now),
+        pending: entry.expiresAt > now && (body !== null || entry.removePending) };
+    });
   }
   get pending() {
-    return this.entries.some((entry) => !entry.expired && (["unsent", "unknown"].includes(entry.state) || entry.removePending));
+    return this.entries.some((entry) => entry.pending);
   }
 
   async #operate(action) {
@@ -227,7 +227,7 @@ export class CaptureQueue {
       if (this.#entries.some((entry) => entry.removePending && entry.expiresAt > this.#now())) return;
       for (const entry of this.#entries) {
         if (signal.aborted) break;
-        if (entry.expiresAt <= this.#now() || !["unsent", "unknown"].includes(entry.state)) continue;
+        if (entry.expiresAt <= this.#now() || entry.body === null) continue;
         if (!pairing || pairing.expires_at_ms <= this.#now()) {
           entry.issue = "authorization";
           await this.#save();
@@ -247,10 +247,10 @@ export class CaptureQueue {
         try {
           // Our canonical JSON body is reserialized unchanged by submitCapture.
           // No recapture, cookie reread, new ID or extended expiry on retry.
-          const receipt = validateReceipt(await submitCapture(JSON.parse(entry.body), pairing.token,
-            AbortSignal.any([signal, AbortSignal.timeout(15_000)])), entry);
+          const receipt = await submitCapture(JSON.parse(entry.body), pairing.token,
+            AbortSignal.any([signal, AbortSignal.timeout(15_000)]));
           entry.state = receipt.state;
-          entry.receipt = receipt;
+          entry.receipt = { page_id: receipt.page_id, media_ids: receipt.media_ids };
           entry.body = null;
         } catch (error) {
           entry.issue = sendIssue(error);
@@ -266,7 +266,7 @@ export class CaptureQueue {
   async remove(id, pairing, signal) {
     return this.#operate(async () => {
       const entry = this.#entries.find((entry) => entry.id === id);
-      if (!entry || entry.expiresAt <= this.#now() || !["unsent", "unknown", "accepted"].includes(entry.state)) return;
+      if (!entry || !removable(entry, this.#now())) return;
       if (entry.state === "unsent") {
         entry.state = "removed";
         entry.issue = null;
@@ -292,7 +292,6 @@ export class CaptureQueue {
         await response.body?.cancel();
         if (response.status === 204) {
           entry.state = "revoked";
-          if (entry.receipt) entry.receipt = { ...entry.receipt, state: "revoked" };
           entry.removePending = false;
           entry.issue = null;
           entry.body = null;

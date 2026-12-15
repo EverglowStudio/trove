@@ -301,7 +301,8 @@ legacy `pending` or `watch_credentials` slots:
   remote nodes only).
 - **Extension-to-host requests (`bridge_request` / `bridge_response`)**:
   Bounded typed actions (`get_bridge_state`, `set_target_preferences`,
-  `submit_capture`, `check_catalog_dedup`, `job_action`, `locate_local_item`,
+  `capture_step`, `submit_capture`, `get_job`, `compare_receipts`,
+  `check_catalog_dedup`, `job_action`, `locate_local_item`,
   `query_subscription`, `create_subscription`, `update_subscription`,
   `external_operation`).
   Preferences are persisted locally in `0600` JSON (`bridge-preferences.json`);
@@ -312,6 +313,27 @@ legacy `pending` or `watch_credentials` slots:
   `local_only`, `offline`, `missing_scheduler`, `missing_plugin`,
   `missing_route`, `no_ready_account`, `ambiguous_account`) before forwarding to
   an attached UDS controller (`native::Client::serve_bridge_requests`).
+
+### Capture checkpoints
+
+The native host handles `capture_step` locally. Its input is one optional
+checkpoint and a typed event. A `prepare` event describes the selected groups
+and popup ordinals. The returned `capture_decision` binds a request ID,
+ordered command IDs and a digest of the capture ID to the target node.
+The extension saves the checkpoint in browser session storage before sending
+`submit_capture`. Only a `dispatch` decision permits that send. Checkpoints
+contain no capture bodies. Each batch has at most two groups of 128 items.
+
+After a disconnect the extension restores the checkpoint without resending.
+A `report` must match the original request, node, capture and ordered commands.
+For an unknown result, `reconcile` takes read-only `get_job` outcomes for the
+outstanding command IDs. An explicit `acknowledge` after checking permits a new
+batch and retains the old record. Neither step can start a job. The separate
+`compare_receipts` action orders display updates for the same scoped import.
+It uses only revision and outcome fields and cannot initiate an operation.
+
+The executable contract test runs with an isolated native directory and
+Node.js from the receiver workspace via `cargo test --locked --test capture_extension`.
 
 ### External operation selection
 

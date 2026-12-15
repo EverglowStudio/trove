@@ -245,6 +245,11 @@ impl Receiver {
             .by_id
             .retain(|_, entry| entry.receipt.expires_at_ms > now_ms);
         let entry = entries.by_id.get_mut(id).ok_or(Error::NotFound)?;
+        // The original DELETE may have committed before its response was lost.
+        // A claimed handoff still conflicts and can only be cancelled as a job.
+        if entry.receipt.state == ReceiptState::Revoked {
+            return Ok(());
+        }
         if entry.capture.take().is_none() {
             return Err(Error::Conflict);
         }

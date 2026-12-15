@@ -440,6 +440,8 @@ The focused pending-popup interaction contract is separate from the default
 Node contract glob, so it cannot launch Chrome during the non-browser checks:
 
 ```sh
+cargo build --locked --manifest-path browser-helper/receiver/Cargo.toml --bin trove-browser-native
+TROVE_BROWSER_NATIVE_BIN="$PWD/browser-helper/receiver/target/debug/trove-browser-native" \
 TROVE_BROWSER_TEST_PACKAGE="$PWD/apps/web/package.json" node --test browser-helper/extension/tests/popup-pending.browser.mjs
 ```
 

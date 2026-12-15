@@ -3,24 +3,10 @@ import { MAX_MEDIA } from "./protocol.js";
 
 const SESSION_KEY = "troveCaptureReceipts";
 const MAX_BATCHES = 16;
-const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const validV7 = (value) => typeof value === "string" && UUID_V7.test(value);
-
-// Capture IDs originate in adapters and follow Capture::validate_structure.
-// Bind them to this request without keeping adapter text in the journal or UI.
-async function captureKey(requestId, captureId) {
-  if (typeof captureId !== "string" || !/^[A-Za-z0-9_.-]{1,128}$/.test(captureId)) throw new Error("capture");
-  const bytes = new TextEncoder().encode(`trove-capture-v1:${requestId}:${captureId}`);
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
 const time = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
 const errors = new Set(["expired", "invalid_request", "host_unavailable", "node_offline",
   "local_only", "missing_scheduler", "missing_plugin", "missing_route", "no_ready_account",
   "ambiguous_account", "conflict", "not_found", "unconfirmed", "failed"]);
-const admissions = new Set(["unsent", "rejected", "submitted", "admitted", "unknown"]);
-const cancellations = new Set(["cancelled", "already_settled", "unknown", "failed"]);
 const duration = (start) => Math.round(performance.now() - start);
 
 // Follow the dispatch order, including a single work command owning several
@@ -81,70 +67,34 @@ export function captureBatch(submissions, selectable, click) {
     prepare_ms: Math.round(prepared - click.start), encode_ms: duration(encoding), entries };
 }
 
-async function newBatch(raw, node) {
-  if (!validV7(raw?.id) || !Array.isArray(raw.entries) || !raw.entries.length || raw.entries.length > 2
-      || typeof node !== "string" || !/^[\w.:-]{1,128}$/.test(node)) throw new Error("batch");
-  const ordinals = new Set();
-  const captures = new Set();
-  const entries = await Promise.all(raw.entries.map(async ({ capture_id, groups }) => {
-    if (captures.has(capture_id) || !Array.isArray(groups)
-        || !groups.length || groups.length > MAX_MEDIA) throw new Error("capture");
-    captures.add(capture_id);
-    const commands = groups.map((group) => {
-      if (!Array.isArray(group) || !group.length || group.length > MAX_MEDIA) throw new Error("group");
-      for (const ordinal of group) {
-        if (!Number.isSafeInteger(ordinal) || ordinal < 1 || ordinals.has(ordinal)) throw new Error("ordinal");
-        ordinals.add(ordinal);
-      }
-      return { command_id: uuidv7(), ordinals: [...group], admission: "unsent" };
-    });
-    const request_id = uuidv7();
-    return { capture_key: await captureKey(request_id, capture_id), request_id, commands };
-  }));
-  return { id: raw.id, clicked_at_ms: time(raw.clicked_at_ms), selection_ms: time(raw.selection_ms),
-    prepare_ms: time(raw.prepare_ms), encode_ms: time(raw.encode_ms), target_node_id: node, entries };
-}
-
-function receiptCommand(command, reply) {
-  if (!validV7(reply?.command_id) || reply.command_id !== command.command_id || !admissions.has(reply.admission)
-      || (reply.error != null && !errors.has(reply.error))
-      || (reply.cancellation != null && !cancellations.has(reply.cancellation))
-      || (reply.admission === "admitted" && (reply.error || time(reply.start_ms) == null
-        || time(reply.submit_ms) == null || time(reply.source_ms) == null))) return null;
-  return { command_id: command.command_id, ordinals: command.ordinals, admission: reply.admission,
-    error: reply.error ?? null, error_id: validV7(reply.error_id) ? reply.error_id : null,
-    source_ms: time(reply.source_ms), submit_ms: time(reply.submit_ms), start_ms: time(reply.start_ms),
-    cancellation: reply.cancellation ?? null, cancel_ms: time(reply.cancel_ms) };
-}
-
-function unresolved(entry) {
-  return entry.commands.some((c) => c.admission === "unknown" || c.cancellation === "unknown");
-}
-
+// Chrome owns the session checkpoint and the port. The local native bridge
+// decides which command may be sent and what a reply establishes. Serialize
+// short checkpoint transactions, never hold the writer across a job RPC.
 export class CaptureReceipts {
   #storage;
+  #step;
   #ready;
-  #batches = [];
+  #records = [];
   #writes = Promise.resolve();
   #changed;
-  #busy = false;
+  #active = new Set();
   #submitting;
 
-  constructor(storage, changed) {
+  constructor(storage, changed, step) {
     this.#storage = storage;
     this.#changed = changed;
+    this.#step = step;
   }
 
-  async restore() {
-    this.#ready ??= this.#storage.get(SESSION_KEY).then((stored) => {
-      const values = stored[SESSION_KEY];
-      if (Array.isArray(values)) this.#batches = values.slice(-MAX_BATCHES);
+  restore() {
+    return this.#ready ??= this.#storage.get(SESSION_KEY).then((stored) => {
+      const records = stored[SESSION_KEY];
+      if (Array.isArray(records)) this.#records = records.slice(-MAX_BATCHES);
     });
-    return this.#ready;
   }
 
   get batches() {
-    const batches = structuredClone(this.#batches);
+    const batches = structuredClone(this.#records.map((r) => r.checkpoint));
     if (this.#submitting) {
       for (const batch of batches) {
         const entry = batch.entries.find((e) => e.request_id === this.#submitting);
@@ -155,125 +105,111 @@ export class CaptureReceipts {
   }
 
   get uncertain() {
-    return this.#batches.flatMap((batch) => batch.entries.filter((e) => !e.acknowledged && unresolved(e)).map((entry) => ({
-      action_kind: "submit_capture", request_id: entry.request_id, capture_key: entry.capture_key,
-      target_node_id: batch.target_node_id
-    })));
+    return this.#records.filter((r) => r.pending).map(({ checkpoint, pending }) => {
+      const entry = checkpoint.entries[pending.index];
+      return { action_kind: "submit_capture", request_id: entry.request_id,
+        capture_key: entry.capture_key, target_node_id: checkpoint.target_node_id };
+    });
   }
 
-  #save() {
-    const snapshot = structuredClone(this.#batches);
-    const write = this.#writes.then(() => this.#storage.set({ [SESSION_KEY]: snapshot }));
+  #advance(event) {
+    const write = this.#writes.then(async () => {
+      await this.restore();
+      const record = event.op === "prepare"
+        ? this.#records.find((r) => r.pending) ?? this.#records.find((r) => r.checkpoint.id === event.draft.id)
+        : this.#records.find((r) => r.checkpoint.entries.some((e) => e.request_id === event.request_id));
+      if (!record && event.op !== "prepare") return;
+      const { result } = await this.#step({ kind: "capture_step", input: { checkpoint: record?.checkpoint, event } });
+      if (result?.type !== "capture_decision") return { result };
+      const { checkpoint, pending, index, outcome, code } = result.decision;
+      const entry = checkpoint.entries[index];
+      const reply = { result: { type: outcome, request_id: entry.request_id, capture_key: entry.capture_key,
+        target_node_id: checkpoint.target_node_id, commands: structuredClone(entry.commands), code } };
+      if (event.op === "prepare" && outcome !== "dispatch") return reply;
+      const next = { checkpoint, pending };
+      const records = record ? this.#records.map((r) => r === record ? next : r)
+        : [...this.#records.slice(1 - MAX_BATCHES), next];
+      // A torn write must expose the prior checkpoint, including its original
+      // command IDs, to both this worker and a newly started one.
+      await this.#storage.set({ [SESSION_KEY]: records });
+      this.#records = records;
+      if (outcome === "dispatch") this.#submitting = entry.request_id;
+      this.#changed();
+      return reply;
+    });
     this.#writes = write.catch(() => {});
     return write;
   }
 
-  async submit(message, send) {
+  #track(work) {
+    this.#active.add(work);
+    return work.finally(() => this.#active.delete(work));
+  }
+
+  submit(message, send) {
+    return this.#track(this.#submit(message, send));
+  }
+
+  async #submit({ action, batch, index }, send) {
     const start = performance.now();
-    const { action, batch, index } = message;
-    const reject = (code) => ({ result: { type: "error", code } });
-    if (this.#busy) return reject("conflict");
-    this.#busy = true;
-    let posted = false;
-    let entry;
+    let prepared;
     try {
-      await this.restore();
-      if (this.uncertain.length) return { result: { type: "unconfirmed", ...this.uncertain[0] } };
-      let record = this.#batches.find((b) => b.id === batch.id);
-      if (!record && index === 0) {
-        record = await newBatch(batch, action.target_node_id);
-        this.#batches = [...this.#batches.slice(1 - MAX_BATCHES), record];
-      }
-      const candidate = record?.entries[index];
-      if (!candidate || record.target_node_id !== action.target_node_id || candidate.dispatched_at_ms != null
-          || candidate.capture_key !== await captureKey(candidate.request_id, action.capture.capture_id)
-          || record.entries.slice(0, index).some((e) =>
-            e.commands.some((c) => c.admission !== "admitted" || c.cancellation))) return reject("conflict");
-      entry = candidate;
-      entry.captured_at_ms = time(action.capture.captured_at_ms);
-      entry.expires_at_ms = time(action.capture.expires_at_ms);
-      entry.dispatched_at_ms = Date.now();
-      for (const command of entry.commands) command.admission = "unknown";
-      // Never dispatch until a worker restart can recover the original command IDs.
-      await this.#save();
-      this.#submitting = entry.request_id;
-      this.#changed();
-      entry.worker_ms = duration(start);
+      const { capture_id, captured_at_ms, expires_at_ms } = action.capture;
+      const reply = await this.#advance({ op: "prepare", draft: batch, index,
+        target_node_id: action.target_node_id, capture_id, captured_at_ms, expires_at_ms });
+      if (reply.result.type !== "dispatch") return reply;
+      prepared = reply.result;
+      const worker_ms = duration(start);
       const sent = performance.now();
-      posted = true;
-      const response = await send({ ...action, command_ids: entry.commands.map((c) => c.command_id) }, entry.request_id);
-      entry.roundtrip_ms = duration(sent);
-      await this.accept(response);
-      if (unresolved(entry)) return { result: { type: "unconfirmed", request_id: entry.request_id,
-        capture_key: entry.capture_key, commands: entry.commands } };
-      const success = entry.commands.every((c) => c.admission === "admitted" && !c.cancellation);
-      return { result: { type: success ? "capture_submitted" : "capture_incomplete",
-        request_id: entry.request_id, capture_key: entry.capture_key,
-        code: entry.commands.find((c) => c.error)?.error, commands: entry.commands } };
+      const response = await send({ ...action, command_ids: prepared.commands.map((c) => c.command_id) }, prepared.request_id);
+      if (response?.request_id === prepared.request_id) {
+        const accepted = await this.accept(response, worker_ms, duration(sent));
+        if (accepted?.result?.request_id === prepared.request_id) return accepted;
+      }
     } catch {
-      if (posted) return { result: { type: "unconfirmed", request_id: entry.request_id, capture_key: entry.capture_key } };
-      for (const c of entry?.commands ?? []) c.admission = "unsent";
-      return reject("invalid_request");
+      if (!prepared) return { result: { type: "error", code: "invalid_request" } };
     } finally {
-      this.#submitting = null;
-      this.#busy = false;
-      this.#changed();
-    }
-  }
-
-  async accept({ request_id, result }) {
-    const batch = this.#batches.find((b) => b.entries.some((e) => e.request_id === request_id));
-    const entry = batch?.entries.find((e) => e.request_id === request_id);
-    if (!entry || !unresolved(entry)) return;
-    if (result?.type === "capture_report" && result.target_node_id === batch.target_node_id
-        && Array.isArray(result.commands) && entry.capture_key === await captureKey(request_id, result.capture_id)
-        && result.commands.length === entry.commands.length) {
-      const commands = entry.commands.map((c, i) => receiptCommand(c, result.commands[i]));
-      if (commands.every(Boolean)) {
-        entry.commands = commands;
-        entry.received_at_ms = time(result.received_at_ms);
-        entry.plan_ms = time(result.plan_ms);
-        entry.elapsed_ms = time(result.elapsed_ms);
-        entry.artifact_digest = typeof result.artifact_digest === "string" && /^[a-f0-9]{64}$/.test(result.artifact_digest)
-          ? result.artifact_digest : null;
-      }
-    } else if (result?.type === "error" && errors.has(result.code) && result.code !== "unconfirmed") {
-      for (const command of entry.commands) {
-        command.admission = "unsent";
-        command.error = result.code;
+      if (prepared && this.#submitting === prepared.request_id) {
+        this.#submitting = null;
+        this.#changed();
       }
     }
-    entry.response_at_ms = Date.now();
-    await this.#save();
-    this.#changed();
+    return { result: { ...prepared, type: "unconfirmed" } };
   }
 
-  async acknowledge(requestId) {
+  accept({ request_id, result }, worker_ms, roundtrip_ms) {
+    if (result?.type !== "capture_report" && result?.type !== "error") return;
+    return this.#advance({ op: "report", request_id, result, worker_ms, roundtrip_ms });
+  }
+
+  async acknowledge(request_id) {
+    if (this.#submitting) return false;
+    const reply = await this.#advance({ op: "acknowledge", request_id });
+    return Boolean(reply?.result?.request_id && reply.result.request_id === request_id);
+  }
+
+  reconcile(request_id, send) {
+    return this.#track(this.#reconcile(request_id, send));
+  }
+
+  async #reconcile(request_id, send) {
     await this.restore();
-    const entry = this.#batches.flatMap((b) => b.entries).find((e) => e.request_id === requestId);
-    if (!entry?.checked || this.#busy || !unresolved(entry)) return;
-    entry.acknowledged = true;
-    await this.#save();
-    this.#changed();
+    const record = this.#records.find((r) => r.pending && r.checkpoint.entries[r.pending.index].request_id === request_id);
+    if (!record || this.#submitting) return;
+    const jobs = [];
+    for (const command_id of record.pending.command_ids) {
+      const { result } = await send({ kind: "get_job", node_id: record.checkpoint.target_node_id, command_id });
+      if (result?.type === "job_updated" && result.job) {
+        const { node_id, state } = result.job;
+        jobs.push({ requested_id: command_id, node_id, command_id: result.job.command_id, state });
+      }
+    }
+    await this.#advance({ op: "reconcile", request_id, jobs });
   }
 
-  async reconcile(requestId, send) {
-    const batch = this.#batches.find((b) => b.entries.some((e) => e.request_id === requestId));
-    const entry = batch?.entries.find((e) => e.request_id === requestId);
-    if (!entry || this.#busy) return;
-    for (const command of entry.commands.filter((c) => c.admission === "unknown" || c.cancellation === "unknown")) {
-      const { result } = await send({ kind: "get_job", node_id: batch.target_node_id, command_id: command.command_id });
-      const job = result?.job;
-      if (result?.type !== "job_updated" || job?.command_id !== command.command_id || job.node_id !== batch.target_node_id) continue;
-      if (command.admission === "unknown" && ["running", "completed", "failed", "paused", "cancelled"].includes(job.state)) {
-        command.admission = ["running", "completed"].includes(job.state) ? "admitted" : "submitted";
-        command.reconciled = true;
-      }
-      if (command.cancellation === "unknown" && job.state === "cancelled") command.cancellation = "cancelled";
-    }
-    entry.checked = true;
-    await this.#save();
-    this.#changed();
+  async drain() {
+    await Promise.allSettled(this.#active);
+    await this.#writes;
   }
 }
 
@@ -299,7 +235,7 @@ function sameRelay(a, b) {
 
 // Display-only fields from a matched Rust receipt. Never copy the target,
 // selection, quote terms, digests or arbitrary diagnostics to a task view.
-export function relayView(ref, receipt) {
+function relayView(ref, receipt) {
   if (!receipt || !sameRelay(ref, receipt) || !relayStates.has(receipt.state)
       || !Number.isSafeInteger(receipt.revision) || receipt.revision < 1) return null;
   const name = receipt.quote?.display_name;
@@ -327,6 +263,12 @@ export function articlePublication(node, provider, request, receipt) {
   return { ...ref, receipt: view };
 }
 
+export function receiptVersion(view) {
+  if (!view) return null;
+  const { revision, state, confirmed, ready, published, cancel_requested, job_command_id, error } = view;
+  return { revision, state, confirmed, ready, published, cancel_requested, job_command_id, error };
+}
+
 // Only references survive a worker restart. A task read can never resume an
 // operation, supply a confirmation or authorize another publication.
 export class RelayReceipts {
@@ -336,7 +278,11 @@ export class RelayReceipts {
   #writes = Promise.resolve();
   #ready;
 
-  constructor(storage, changed) {
+  #updates = Promise.resolve();
+  #step;
+
+  constructor(storage, changed, step) {
+    this.#step = step;
     this.#storage = storage;
     this.#changed = changed;
   }
@@ -360,19 +306,50 @@ export class RelayReceipts {
     this.#writes = this.#writes.then(() => this.#storage?.set({ [RELAY_KEY]: refs })).catch(() => {});
   }
 
-  // Manual inspection, reconciliation and withdrawal can update an import.
-  // Merely browsing an operation must never create a task.
-  accept(action, result) {
+  #order(action) {
+    const update = this.#updates.then(action);
+    this.#updates = update.catch(() => {});
+    return update;
+  }
+
+  async #project(task, view, previous = task?.receipt) {
+    if (!view) return;
+    let progress = "advanced";
+    if (previous) {
+      const { result } = await this.#step({ kind: "compare_receipts",
+        previous: receiptVersion(previous), incoming: receiptVersion(view) });
+      if (result?.type !== "receipt_progress") return;
+      progress = result.progress;
+      if (progress === "stale") return { progress };
+      // An exact read can supply a missing label without superseding a
+      // previous inspection failure.
+      if (progress === "unchanged") {
+        view.display_name ??= previous.display_name ?? null;
+        view.size_bytes ??= previous.size_bytes ?? null;
+      }
+    }
+    if (task) {
+      if (!this.#tasks.includes(task)) return;
+      task.receipt = view;
+      if (progress === "advanced") delete task.error;
+    }
+    return { progress, view };
+  }
+
+  // Passive reads may update a matched card but cannot create a session
+  // import, acknowledge a write or trigger a refresh loop.
+  accept(action, result, passive) {
     if (result?.type !== "external_operation") return;
     const { target_node_id, provider, operation: { operation_id } } = action;
     const ref = { target_node_id, provider, operation_id };
     const task = this.#tasks.find((t) => sameRelay(t, ref));
-    if (!task || task.pending) return;
-    const view = relayView(task, result.result);
-    if (!view || view.revision < (task.receipt?.revision ?? 0)) return;
-    task.receipt = view;
-    delete task.error;
-    this.#changed();
+    if ((!task && !passive) || task?.pending) return;
+    const view = relayView(ref, result.result);
+    return this.#order(async () => {
+      const update = await this.#project(task, view, task?.receipt ?? passive?.version);
+      if (update?.view && !passive) this.#changed();
+      return update;
+    });
   }
 
   observe({ target_node_id, provider }, operation_id) {
@@ -381,24 +358,29 @@ export class RelayReceipts {
     task.pending = true;
     this.#remember(task);
     this.#changed();
-    return ({ result, adopted, publishing, finished }) => {
+    return ({ result, adopted, publishing, finished }) => this.#order(async () => {
       if (!this.#tasks.includes(task)) return;
       if (adopted && result.result.operation_id !== task.operation_id) {
         // Only the importer's validated, origin-scoped list can change the ID.
-        if (!UUID.test(result.result.operation_id)) return;
-        task.operation_id = result.result.operation_id;
+        const id = result.result.operation_id;
+        if (!UUID.test(id) || !relayView({ ...task, operation_id: id }, result.result)) return;
+        task.operation_id = id;
         this.#remember(task);
       }
       if (result?.type === "external_operation") {
-        const view = relayView(task, result.result);
-        if (view && view.revision >= (task.receipt?.revision ?? 0)) task.receipt = view;
-        else task.error = "unconfirmed";
+        const update = await this.#project(task, relayView(task, result.result));
+        if (!update) task.error = "unconfirmed";
       } else if (result) {
         task.error = errors.has(result.code) ? result.code : "unconfirmed";
       }
       task.pending = !finished;
       task.publishing = Boolean(publishing);
       this.#changed();
-    };
+    });
+  }
+
+  async drain() {
+    await this.#updates;
+    await this.#writes;
   }
 }

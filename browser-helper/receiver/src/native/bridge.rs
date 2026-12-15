@@ -14,6 +14,9 @@ use trove_browser_contract::{Capture, text};
 
 use super::{Error, MAX_CONTROL_BYTES, MAX_FRAME_BYTES, wire};
 
+pub(super) mod capture;
+pub(super) mod receipt;
+
 pub const MAX_BRIDGE_NODES: usize = 32;
 pub const MAX_BRIDGE_PLUGINS: usize = 64;
 pub const MAX_BRIDGE_ACCOUNTS: usize = 64;
@@ -563,6 +566,14 @@ pub enum BridgeErrorCode {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BridgeAction {
     GetBridgeState,
+    CaptureStep {
+        #[serde(deserialize_with = "capture::decode")]
+        input: Option<Box<capture::Update>>,
+    },
+    CompareReceipts {
+        previous: receipt::Version,
+        incoming: receipt::Version,
+    },
     SetTargetPreferences {
         #[serde(default)]
         capture_target_node_id: Option<String>,
@@ -660,6 +671,12 @@ pub enum BridgeRequestKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BridgeResult {
+    CaptureDecision {
+        decision: Box<capture::Decision>,
+    },
+    ReceiptProgress {
+        progress: receipt::Progress,
+    },
     BridgeState {
         state: BridgeStateSnapshot,
     },
@@ -1040,7 +1057,9 @@ impl BridgeRequestFrame {
         }
         wire::uuid(&self.request_id)?;
         let limit = match &self.action {
-            BridgeAction::SubmitCapture { .. } => MAX_FRAME_BYTES,
+            BridgeAction::SubmitCapture { .. } | BridgeAction::CaptureStep { .. } => {
+                MAX_FRAME_BYTES
+            }
             _ => MAX_CONTROL_BYTES,
         };
         if serde_json::to_vec(self)
@@ -1052,6 +1071,13 @@ impl BridgeRequestFrame {
         }
         match &self.action {
             BridgeAction::GetBridgeState => Ok(()),
+            BridgeAction::CaptureStep { input } => {
+                input.as_ref().map(|_| ()).ok_or(Error::InvalidRequest)
+            }
+            BridgeAction::CompareReceipts { previous, incoming } => {
+                previous.validate()?;
+                incoming.validate()
+            }
             BridgeAction::SetTargetPreferences {
                 capture_target_node_id,
                 subscription_target_node_id,

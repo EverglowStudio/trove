@@ -11,6 +11,8 @@ const START = 1_000_000;
 const pairing = { token: "synthetic-memory-only-capture-token", expires_at_ms: START + 3_600_000 };
 const id = (number) => `00000000-0000-7000-8000-${String(number).padStart(12, "0")}`;
 const signal = () => new AbortController().signal;
+const deliveries = (http) => http.mock.calls.map(({ arguments: [, { method, body }] }) =>
+  [method, body && JSON.parse(body).capture_id]);
 
 function fixture(count, firstId = 1, now = START) {
   const snapshot = { url: "https://fixture.invalid/page", title: "Fixture", media:
@@ -137,7 +139,7 @@ test("a pre-aborted send and a failed pre-HTTP checkpoint never dispatch", async
   state.fail = true;
   await assert.rejects(queue.send(pairing, signal()), /save the original handoffs/);
   assert.equal(queue.storageFailed, true);
-  assert.equal(http.mock.callCount(), 0);
+  assert.deepEqual(deliveries(http), []);
 });
 
 test("429 stops the sequence and same-ID retry preserves all previous outcomes", async (t) => {
@@ -172,7 +174,7 @@ test("expiry clears sensitive originals, retains unknown status and never retrie
   assert.ok(state.saved.entries.every((entry) => entry.body === null));
   assert.equal(reopened.pending, false);
   await reopened.send(pairing, signal());
-  assert.equal(http.mock.callCount(), 1);
+  assert.deepEqual(deliveries(http), [["POST", id(1)]]);
   await reopened.clearExpired();
   assert.deepEqual(reopened.entries, []);
 });
@@ -200,6 +202,8 @@ test("serial accepted and revoked handoffs still consume the 32-entry budget unt
   assert.equal(posts, MAX_HANDOFFS);
   await queue.remove(id(1), pairing, signal());
   assert.equal(queue.entries[0].state, "revoked");
+  assert.deepEqual(Object.keys(state.saved.entries[0].receipt).sort(), ["media_ids", "page_id"]);
+  assert.deepEqual(open().entries[0].receipt, { ...queue.entries[0].receipt, state: "revoked" });
   await assert.rejects(queue.enqueue(fixture(1, 40).entries), /at most 32/);
   await queue.clearExpired();
   assert.equal(queue.entries.length, 32);
@@ -219,7 +223,7 @@ test("expiry during a serial send leaves remaining items unsent without refreshi
     return receipt(options);
   });
   await queue.send(pairing, signal());
-  assert.equal(http.mock.callCount(), 1);
+  assert.deepEqual(deliveries(http), [["POST", id(1)]]);
   assert.deepEqual(queue.entries.map((entry) => entry.state), ["accepted", "unsent", "unsent"]);
   assert.ok(queue.entries.every((entry) => entry.expired && entry.expiresAt === START + CAPTURE_TTL_MS));
   assert.ok(state.saved.entries.every((entry) => entry.body === null));
@@ -270,7 +274,7 @@ test("same-ID claimed replay is a handoff state and never exposes task cancellat
   assert.deepEqual(bodies, [bodies[0], bodies[0]]);
   assert.equal(reopened.entries[0].state, "claimed");
   await reopened.remove(id(1), pairing, signal());
-  assert.equal(http.mock.callCount(), 2);
+  assert.deepEqual(deliveries(http), [["POST", id(1)], ["POST", id(1)]]);
 });
 
 test("bad receipts remain unknown and their fixed bytes survive the next popup", async (t) => {

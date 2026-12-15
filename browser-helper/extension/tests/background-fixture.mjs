@@ -2,7 +2,7 @@ import { resetSiteAdapters } from "../adapters/registry.js";
 
 let seq = 0;
 
-export async function bootBackground(t, { sessionStorage = {}, permittedOrigins = null, onBridgeRequest } = {}) {
+export async function bootBackground(t, { sessionStorage = {}, permittedOrigins = null, onBridgeRequest, receiptStep } = {}) {
   const prevChrome = globalThis.chrome;
   const listeners = {
     onInstalled: [],
@@ -27,6 +27,10 @@ export async function bootBackground(t, { sessionStorage = {}, permittedOrigins 
       postedToNative.push(msg);
       if (msg.type === "hello") hello.resolve();
       if (msg.type === "bridge_request") {
+        if (["capture_step", "compare_receipts"].includes(msg.action.kind) && receiptStep) {
+          void receiptStep(msg.action, msg.request_id).then((frame) => listeners.portMessage[0](frame));
+          return;
+        }
         bridgeRequest.resolve(msg);
         if (onBridgeRequest) void Promise.resolve(onBridgeRequest(msg.action)).then((result) => {
           listeners.portMessage[0]({ type: "bridge_response", version: 1, request_id: msg.request_id, result });

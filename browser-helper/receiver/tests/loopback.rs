@@ -228,6 +228,7 @@ fn expiry_revocation_and_restart_do_not_replay_a_capture() {
     let value = capture(now);
     first.accept(value.clone(), now).unwrap();
     first.revoke(&value.capture_id, now).unwrap();
+    first.revoke(&value.capture_id, now).unwrap();
     assert!(matches!(
         first.claim(&value.capture_id, now),
         Err(Error::Conflict)

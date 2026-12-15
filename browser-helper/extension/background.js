@@ -68,8 +68,9 @@ let opening;
 let connection;
 let bridgeState = { host_connected: false, nodes: [], preferences: {}, jobs: [] };
 const pendingBridgeRpcs = new Map();
-const receipts = new CaptureReceipts(chrome.storage.session, broadcastBridgeState);
-const relayReceipts = new RelayReceipts(chrome.storage.session, broadcastBridgeState);
+const receiptStep = (action) => sendBridgeRpc(action, BRIDGE_RPC_TIMEOUT_MS, uuidv7(), true);
+const receipts = new CaptureReceipts(chrome.storage.session, broadcastBridgeState, receiptStep);
+const relayReceipts = new RelayReceipts(chrome.storage.session, broadcastBridgeState, receiptStep);
 const unconfirmedOps = new Map();
 const importRelay = createRelayImport({
   sendBridgeRpc,
@@ -173,7 +174,6 @@ function hydrateUnconfirmedOps() {
           operation_id: typeof raw.operation_id === "string" ? raw.operation_id : null,
           command_id: typeof raw.command_id === "string" ? raw.command_id : null,
           target_node_id: typeof raw.target_node_id === "string" ? raw.target_node_id : null,
-          capture_id: typeof raw.capture_id === "string" ? raw.capture_id : null,
           subscription_id: typeof raw.subscription_id === "string" ? raw.subscription_id : null,
           timed_out_at_ms: Number.isFinite(raw.timed_out_at_ms) ? raw.timed_out_at_ms : Date.now()
         });
@@ -196,7 +196,6 @@ function recordUnconfirmedOp(requestId, action) {
     operation_id: action.operation?.operation_id ?? null,
     command_id: action.operation?.command_id ?? action.command_id ?? null,
     target_node_id: action.target_node_id ?? action.node_id ?? null,
-    capture_id: action.capture?.capture_id ?? null,
     subscription_id: action.subscription_id ?? null,
     timed_out_at_ms: Date.now()
   };
@@ -219,7 +218,6 @@ function recordUncertainExternalOpResult(requestId, result) {
     operation_id: typeof result.operation_id === "string" ? result.operation_id : null,
     command_id: typeof result.command_id === "string" ? result.command_id : null,
     target_node_id: typeof result.target_node_id === "string" ? result.target_node_id : null,
-    capture_id: null,
     subscription_id: null,
     timed_out_at_ms: Date.now()
   };
@@ -237,7 +235,6 @@ function unconfirmedResultFromEntry(op) {
     type: "unconfirmed",
     code: "unconfirmed",
     request_id: op.request_id,
-    capture_id: op.capture_id,
     action_kind: op.action_kind,
     external_op: op.external_op,
     provider: op.provider,
@@ -391,24 +388,17 @@ async function syncPassiveObservers() {
   }
 }
 
-function rejectPendingBridgeRpcs(code = "host_unavailable") {
-  for (const [id, pending] of [...pendingBridgeRpcs.entries()]) {
-    pendingBridgeRpcs.delete(id);
-    clearTimeout(pending.timer);
-    if (pending.action.kind === "submit_capture") {
-      pending.resolve({ request_id: id, result: { type: "unconfirmed" } });
-    } else if (isMutatingBridgeAction(pending.action)) {
-      const op = recordUnconfirmedOp(id, pending.action);
-      pending.resolve({
-        version: 1,
-        type: "bridge_response",
-        request_id: id,
-        result: unconfirmedResultFromEntry(op)
-      });
-    } else {
-      pending.resolve({ version: 1, type: "bridge_response", request_id: id, result: { type: "error", code } });
-    }
-  }
+// Timeout and disconnect leave the same transport uncertainty. Capture
+// receipts are already checkpointed and never enter the generic RPC list.
+function interruptBridgeRpc(request_id) {
+  const pending = pendingBridgeRpcs.get(request_id);
+  if (!pending) return;
+  pendingBridgeRpcs.delete(request_id);
+  clearTimeout(pending.timer);
+  const result = pending.action.kind === "submit_capture" ? { type: "unconfirmed" }
+    : isMutatingBridgeAction(pending.action) ? unconfirmedResultFromEntry(recordUnconfirmedOp(request_id, pending.action))
+    : { type: "error", code: "host_unavailable" };
+  pending.resolve({ version: 1, type: "bridge_response", request_id, result });
 }
 
 function sendBridgeRpc(action, timeoutMs = BRIDGE_RPC_TIMEOUT_MS, requestId = uuidv7(), taskRead = false) {
@@ -420,30 +410,10 @@ function sendBridgeRpc(action, timeoutMs = BRIDGE_RPC_TIMEOUT_MS, requestId = uu
       result: { type: "error", code: "host_unavailable" }
     });
   }
-  const isMutation = isMutatingBridgeAction(action);
-  const reference = action.kind === "submit_capture" ? { kind: action.kind } : action;
+  const reference = ["submit_capture", "capture_step", "compare_receipts"].includes(action.kind)
+    ? { kind: action.kind } : action;
   return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      pendingBridgeRpcs.delete(requestId);
-      if (reference.kind === "submit_capture") {
-        resolve({ request_id: requestId, result: { type: "unconfirmed" } });
-      } else if (isMutation) {
-        const op = recordUnconfirmedOp(requestId, reference);
-        resolve({
-          version: 1,
-          type: "bridge_response",
-          request_id: requestId,
-          result: unconfirmedResultFromEntry(op)
-        });
-      } else {
-        resolve({
-          version: 1,
-          type: "bridge_response",
-          request_id: requestId,
-          result: { type: "error", code: "host_unavailable" }
-        });
-      }
-    }, timeoutMs);
+    const timer = setTimeout(() => interruptBridgeRpc(requestId), timeoutMs);
     pendingBridgeRpcs.set(requestId, { resolve, timer, action: reference, taskRead });
     try {
       connection.port.postMessage({
@@ -641,10 +611,11 @@ function teardown(current, disconnect) {
   if (current.closing) return current.closing;
   current.status.clear();
   bridgeState = { ...bridgeState, host_connected: false };
-  rejectPendingBridgeRpcs("host_unavailable");
+  for (const id of [...pendingBridgeRpcs.keys()]) interruptBridgeRpc(id);
   broadcastBridgeState();
   current.closing = (async () => {
     await current.session.close();
+    await Promise.all([receipts.drain(), relayReceipts.drain()]);
     if (connection === current) connection = undefined;
     await reconnectLater();
   })();
@@ -854,12 +825,17 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (message.action.kind === "submit_capture") {
       void receipts.submit(message, (action, id) => sendBridgeRpc(action, BRIDGE_RPC_TIMEOUT_MS, id)).then(respond);
     } else if (message.task_read === true && (action.kind === "get_job" || op === "get")) {
-      void sendBridgeRpc(action, BRIDGE_RPC_TIMEOUT_MS, uuidv7(), true).then(respond);
+      void receiptStep(action).then(async (frame) => {
+        if (op === "get") {
+          const receipt_update = await relayReceipts.accept(action, frame.result, { version: message.receipt_version });
+          respond({ ...frame, receipt_update });
+        } else respond(frame);
+      });
     } else if (["dispatch", "publish", "inspect", "get", "cancel"].includes(op)) {
       const observe = (op === "dispatch" || op === "publish") && relayReceipts.observe(action, action.operation.operation_id);
-      void sendBridgeRpc(action).then((frame) => {
-        if (observe) observe({ result: frame.result, finished: true });
-        else relayReceipts.accept(action, frame.result);
+      void sendBridgeRpc(action).then(async (frame) => {
+        if (observe) await observe({ result: frame.result, finished: true });
+        else await relayReceipts.accept(action, frame.result);
         respond(frame);
       });
     } else {
@@ -868,11 +844,14 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     return true;
   }
   if (message?.type === "relay_import" && typeof sender.url === "string") {
-    void Promise.all([hydrateUnconfirmedOps(), relayReceipts.restore()]).then(() => importRelay(message)).then(respond);
+    void Promise.all([hydrateUnconfirmedOps(), relayReceipts.restore()]).then(() => importRelay(message)).then(async (frame) => {
+      await relayReceipts.drain();
+      respond(frame);
+    });
     return true;
   }
   if (message?.type === "capture_acknowledge_unknown") {
-    void receipts.acknowledge(message.requestId).then(() => respond({ ok: true }), () => respond({ ok: false }));
+    void receipts.acknowledge(message.requestId).then((ok) => respond({ ok }), () => respond({ ok: false }));
     return true;
   }
   if (message?.type === "bridge_reconcile_unconfirmed") {

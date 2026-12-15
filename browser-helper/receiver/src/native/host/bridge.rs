@@ -12,7 +12,7 @@ use crate::native::{
     BridgePreferencesStore, BridgeRequestFrame, BridgeResponseFrame, BridgeResponseKind,
     BridgeResult, BridgeStateFrame, BridgeStateSnapshot, SubscriptionBlockReason,
     bridge::{
-        BRIDGE_STATE_FRESHNESS_MS, BridgeAttachAck, BridgeStateAck,
+        BRIDGE_STATE_FRESHNESS_MS, BridgeAttachAck, BridgeStateAck, capture,
         evaluate_subscription_eligibility, load_configured_nodes, reveal_in_finder,
     },
 };
@@ -157,6 +157,7 @@ pub(super) struct BridgeHub {
     active_state: Option<(Uuid, BridgeStateFrame)>,
     controller: Option<(Uuid, Option<String>, mpsc::Sender<BridgeRequestFrame>)>,
     inflight_requests: HashMap<String, (Uuid, BridgeErrorCode)>,
+    capture_metrics: rust_state::Metrics<capture::Metric>,
 }
 
 impl BridgeHub {
@@ -168,6 +169,7 @@ impl BridgeHub {
             active_state: None,
             controller: None,
             inflight_requests: HashMap::new(),
+            capture_metrics: rust_state::Metrics::new(std::num::NonZeroUsize::new(64).unwrap()),
         }
     }
 
@@ -361,6 +363,11 @@ impl BridgeHub {
         request: BridgeRequestFrame,
         outgoing: &mpsc::Sender<Outgoing>,
     ) -> Result<(), Error> {
+        // A duplicated frame shares the outstanding reply. Replacing its
+        // owner would send two writes and let the later one settle the first.
+        if self.inflight_requests.contains_key(&request.request_id) {
+            return Ok(());
+        }
         let now = wire::now()?;
         if request.validate(now).is_err() {
             if wire::uuid(&request.request_id).is_ok() {
@@ -383,6 +390,39 @@ impl BridgeHub {
 
         let snapshot = self.current_snapshot();
         match &request.action {
+            BridgeAction::CompareReceipts { previous, incoming } => self.send_response(
+                outgoing,
+                BridgeResponseFrame {
+                    version: 1,
+                    kind: BridgeResponseKind::BridgeResponse,
+                    request_id: request.request_id,
+                    result: BridgeResult::ReceiptProgress {
+                        progress: previous.compare(incoming),
+                    },
+                },
+            ),
+            BridgeAction::CaptureStep { input } => {
+                let decision = input
+                    .as_deref()
+                    .ok_or(BridgeErrorCode::InvalidRequest)
+                    .and_then(|update| {
+                        capture::advance(update.clone(), now, &mut self.capture_metrics)
+                    });
+                self.send_response(
+                    outgoing,
+                    match decision {
+                        Ok(decision) => BridgeResponseFrame {
+                            version: 1,
+                            kind: BridgeResponseKind::BridgeResponse,
+                            request_id: request.request_id,
+                            result: BridgeResult::CaptureDecision {
+                                decision: Box::new(decision),
+                            },
+                        },
+                        Err(code) => BridgeResponseFrame::error(&request.request_id, code, None),
+                    },
+                )
+            }
             BridgeAction::GetBridgeState => {
                 self.send_response(
                     outgoing,
@@ -730,5 +770,58 @@ impl BridgeHub {
                 limit: MAX_FRAME_BYTES,
             })
             .map_err(|_| Error::Disconnected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::BridgeRequestKind;
+
+    #[test]
+    fn duplicate_frame_cannot_replace_the_owner_or_resurrect_a_drained_request() {
+        let directory = std::env::temp_dir().join(Uuid::now_v7().to_string());
+        let mut hub = BridgeHub::new(Uuid::now_v7().to_string(), &directory);
+        let (outgoing, mut replies) = mpsc::channel(4);
+        let (controller, mut requests) = mpsc::channel(4);
+        let owner = Uuid::now_v7();
+        let (reply, mut attached) = oneshot::channel();
+        hub.attach_controller(owner, None, controller, reply);
+        attached.try_recv().unwrap().unwrap();
+        let request = BridgeRequestFrame {
+            version: 1,
+            kind: BridgeRequestKind::BridgeRequest,
+            request_id: Uuid::now_v7().to_string(),
+            action: BridgeAction::GetJob {
+                node_id: "node".into(),
+                command_id: Uuid::now_v7().to_string(),
+            },
+        };
+        let id = request.request_id.clone();
+        hub.forward_to_controller(request.clone(), &outgoing)
+            .unwrap();
+        hub.handle_browser_request(request, &outgoing).unwrap();
+        assert_eq!(requests.try_recv().unwrap().request_id, id);
+        assert!(requests.try_recv().is_err());
+        let late = BridgeResponseFrame::error(&id, BridgeErrorCode::NotFound, None);
+        hub.forward_controller_response(Uuid::now_v7(), late.clone(), &outgoing)
+            .unwrap();
+        assert!(replies.try_recv().is_err());
+        hub.detach_controller(owner, &outgoing).unwrap();
+        let NativeMessage::BridgeResponse(response) = replies.try_recv().unwrap().message else {
+            panic!("expected a final bridge response");
+        };
+        assert_eq!(response.request_id, id);
+        assert!(matches!(
+            response.result,
+            BridgeResult::Error {
+                code: BridgeErrorCode::HostUnavailable,
+                ..
+            }
+        ));
+        assert!(hub.inflight_requests.is_empty());
+        hub.forward_controller_response(owner, late, &outgoing)
+            .unwrap();
+        assert!(replies.try_recv().is_err());
     }
 }

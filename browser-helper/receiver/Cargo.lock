@@ -716,6 +716,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust-state"
+version = "0.1.0"
+source = "git+https://github.com/EverglowStudio/rust-state.git?rev=9583107116c928d88585c59775f2de285f2e8947#9583107116c928d88585c59775f2de285f2e8947"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1040,6 +1048,7 @@ dependencies = [
  "hyper-util",
  "nix",
  "reqwest",
+ "rust-state",
  "serde",
  "serde_json",
  "subtle",
