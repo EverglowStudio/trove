@@ -36,6 +36,8 @@ pub struct ViewFootprint {
     /// The same key read by a predicate or partition remains structural.
     pub structural_properties: BTreeSet<String>,
     pub item_ids: BTreeSet<String>,
+    /// A title change can alter membership, independently of name rendering.
+    pub filters_titles: bool,
     pub reads_work_titles: bool,
     pub reads_namespace_titles: bool,
     pub reads_files: bool,
@@ -258,6 +260,7 @@ impl ViewFootprint {
                 true
             }
             ItemPredicate::Title { .. } => {
+                self.filters_titles = true;
                 self.reads_work_titles = true;
                 false
             }

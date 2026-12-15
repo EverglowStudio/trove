@@ -37,10 +37,10 @@ struct DateFixture {
 
 impl DateFixture {
     async fn new() -> Self {
-        Self::with_layout(false).await
+        Self::from_definition(daily_definition()).await
     }
 
-    async fn with_layout(group_albums: bool) -> Self {
+    async fn from_definition((mut definition, matching): (ViewDefinition, CompiledQuery)) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let host =
             crate::TroveHost::initialize(mount_tests::library(&directory.path().join("library")))
@@ -107,17 +107,6 @@ impl DateFixture {
             JULY_01,
         )
         .await;
-        let (mut definition, matching) = daily_definition();
-        if group_albums {
-            let mut album = definition.providers[0].clone();
-            album.id = "album".into();
-            album.group_as_work_in_date_type = true;
-            album.date_creator_split_at = None;
-            definition.providers.push(album);
-            let mut grouped = presets::date_type_with_providers(&definition.providers);
-            grouped.query = definition.query;
-            definition = grouped;
-        }
         definition.identity.id = DATE_TYPE_VIEW.into();
         let plan = ViewPlan::from_compiled(
             definition,
@@ -1472,7 +1461,15 @@ async fn date_refresh_reorders_pages_across_import_days_with_interleaved_publica
 async fn reorder_pages() {
     const CONTROL_DAYS: usize = 24;
     let floor = now_ns();
-    let f = DateFixture::with_layout(true).await;
+    let (mut definition, matching) = daily_definition();
+    let mut album = definition.providers[0].clone();
+    album.id = "album".into();
+    album.group_as_work_in_date_type = true;
+    album.date_creator_split_at = None;
+    definition.providers.push(album);
+    let mut grouped = presets::date_type_with_providers(&definition.providers);
+    grouped.query = definition.query;
+    let f = DateFixture::from_definition((grouped, matching)).await;
     let catalog = &f.catalog;
     let mount = &f.config.mount_id;
     let input = f.directory.path().join("publication");
@@ -1569,5 +1566,46 @@ async fn reorder_pages() {
         snapshot_tree(catalog, mount, rebuilt.occurrence_id, floor).await
     );
     drop(snapshot);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn date_refresh_keeps_title_filters_structural_when_page_order_changes() {
+    let (definition, _) = daily_definition();
+    let query = presets::date_type_query(
+        definition.query.clone(),
+        ItemPredicate::Title {
+            value: "Before".into(),
+            prefix: false,
+        },
+    )
+    .unwrap();
+    let matching = QueryRegistry::new(vec![query])
+        .unwrap()
+        .compile(&definition.query)
+        .unwrap();
+    let f = DateFixture::from_definition((definition, matching)).await;
+    let catalog = &f.catalog;
+    let mount = &f.config.mount_id;
+    let a = f.stage_file("member.jpg", JULY_02).await;
+    project_page(&f, &a, JULY_02, "member.jpg", 1, "Before").await;
+    let baseline = {
+        let snapshot = f.pin().await;
+        let (_, full) = complete_full(catalog, mount, &f.request, &snapshot).await;
+        generation::install_generation(catalog, full.unwrap(), Some(f.root.stamp())).await
+    };
+    assert_eq!(
+        all_files(catalog, mount, baseline.occurrence_id)
+            .await
+            .len(),
+        1
+    );
+    project_page(&f, &a, JULY_02, "member.jpg", 2, "After").await;
+    let rebuilt = install_full_for_unproved_change(&f, &baseline).await;
+    assert!(
+        all_files(catalog, mount, rebuilt.occurrence_id)
+            .await
+            .is_empty()
+    );
     f.close().await;
 }

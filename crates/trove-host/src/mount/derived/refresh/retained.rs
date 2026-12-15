@@ -87,7 +87,7 @@ pub(super) fn visibility_changes(
 /// Localize edits to existing `Work`, `Artifact`, and `trove:representation`
 /// edges when no partition-key or predicate property changes (for example,
 /// idempotent subscription re-sync updating display-only `trove:date_facts`,
-/// `trove:presentation_facts`, `trove:source_key`, or Work/Artifact titles).
+/// `trove:presentation_facts`, `trove:source_key`, binding order, or unfiltered titles).
 #[inline(never)]
 pub(super) fn representation_metadata_changes(
     footprint: &ViewFootprint,
@@ -96,6 +96,7 @@ pub(super) fn representation_metadata_changes(
     if !summary.existing_edges_changed
         || !summary.added_edges.is_empty()
         || !summary.created_item_ids.is_empty()
+        || (footprint.filters_titles && !summary.title_item_ids.is_empty())
         || summary.files_changed
         || summary.lifecycle_membership
         || !summary.membership_item_ids.is_empty()
