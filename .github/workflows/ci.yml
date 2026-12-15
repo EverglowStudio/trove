@@ -24,14 +24,6 @@ jobs:
       CARGO_TERM_COLOR: never
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
-      - name: Check read token
-        env:
-          WEFT_READ_TOKEN: ${{ secrets.WEFT_READ_TOKEN }}
-        run: |
-          if [ -z "$WEFT_READ_TOKEN" ]; then
-            echo "::error::secrets.WEFT_READ_TOKEN is required to fetch EverglowStudio/weft." >&2
-            exit 1
-          fi
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -60,9 +52,4 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-trove-cargo-
       - name: Run Rust checks and product contracts
-        env:
-          WEFT_READ_TOKEN: ${{ secrets.WEFT_READ_TOKEN }}
-          GIT_CONFIG_COUNT: "1"
-          GIT_CONFIG_KEY_0: credential.https://github.com.helper
-          GIT_CONFIG_VALUE_0: '!f() { if [ "$1" = get ]; then printf "%s\n" username=x-access-token "password=$WEFT_READ_TOKEN"; fi; }; f'
         run: bash tools/ci.sh all

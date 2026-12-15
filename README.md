@@ -8,6 +8,8 @@ Images support fit, zoom, pan, animation where the platform decoder supports it,
 
 `TroveLibrary` adds paged browsing and fixed-version reads; native hosts open provisioned stores and resolve existing NAS pairings in Rust. Validated media scenarios include NAS playback, mounted-file reads and explicit image preview/video remux through enabled host services, preserving the original. Representative account, ingest and recovery scenarios have been validated. Coverage is scoped per provider, input and host; it does not establish every account, content type or playback case.
 
+The Apple app requires the native media bundle described in the [Weft preparation guide](https://github.com/EverglowStudio/weft/blob/main/apple/WeftMedia/tools/DEPENDENCIES.md). This source release does not distribute the bundle.
+
 Apple video uses Weft's libmpv/ANGLE adapter over the existing Rust byte source. Its minimum H.264/High10 product loop has been validated on Catalyst and Simulator; the remaining original-container and video matrix checks are recorded in the [Apple video notes](apps/apple/VIDEO.md). Web video uses the native element or bounded MSE remux path, including tested MKV audio-track selection. The actual supported inputs, pixel, cancellation and close evidence are recorded separately for Chrome, Safari, Simulator and Catalyst; these results do not establish every format or total process/GPU memory usage.
 
 See [the media binding contract](crates/trove-ffi/README.md), [media UI contracts and support matrix](tools/media-ui/README.md), [Apple build/runtime instructions](apps/apple/README.md), and the [video validation scope](apps/apple/VIDEO.md).
@@ -179,3 +181,11 @@ Artifact selections can use `Representations` to page only their own matching bi
 Trove compiles a saved definition and its expanded query against one live ItemSpace version on the existing Owner. A change during compilation invalidates the candidate. The mount catalog stores the completed directory occurrences and file metadata, then publishes the generation. Finder pages and lookups read those entries directly. Accepted leases and open files keep the previous generation readable through a refresh. `TroveHost::view_failure` reports typed candidate errors while the published generation continues to serve readers.
 
 Source-tree native views (declared by plugins via `ProviderLayout::SourceTree`) use actual source View UUIDs as namespaces, then shared SQL child pages over original Source-owned paths. They preserve repeated Source rows and require live Path-to-File witnesses. Namespace and file lookup use exact identities with one bounded Source-property hydration per page. Directory lookup uses `DirectoryHash` over the same Source's indexed `trove:source_dir_components` String/Many array, constrained to the exact parent and live File witness. All bounded hash collisions are returned for complete safe-name verification; it never scans all paths or reverses display normalization. Import mapping v8 writes full paths and raw components together and rejects v7 destinations/pending payloads without migration. Direct video leaves use the binding's original filename and complete stable identity. Source directory hashes and three-UUID file occurrences use canonical unpadded URL-safe Base64 so nested paths retain every identity bit with shorter suffixes. Optional SourceLabel tokens are omitted without an explicitly selected namespace; neighboring Sources never supply a label. Native namespace directories use their actual View title and UUID.
+
+## License
+
+Trove's original source is available under the [MIT License](LICENSE).
+The [PDQ implementation](crates/trove-media-analysis/src/pdq.rs) retains
+Meta's BSD 3-Clause notice. See the [media analysis notes](crates/trove-media-analysis/README.md)
+for the sources of the algorithms. Separately supplied media dependencies
+retain their respective licenses.

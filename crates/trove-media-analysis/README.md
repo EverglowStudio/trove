@@ -28,6 +28,13 @@ sub-clip/re-edit matching, and NAS batch analysis crate (`trove-media-analyzer`)
   `ChangeSummaryBatchPacker`-bounded single-flight CRDT synchronization over
   Weft `platform.sock`.
 
+## Reference images
+
+To run the optional PDQ parity test against Meta's reference images, set
+`TROVE_PDQ_FIXTURES` to the `pdq/data/reg-test-input/dih` directory in a
+ThreatExchange checkout. The test reads `bridge-1-original.jpg` and
+`bridge-6-flipy.jpg` from that directory.
+
 ## State format
 
 The catalog owns all similarity declarations. Its three durable commands together
