@@ -685,6 +685,17 @@ the newest command. Before the first run all three command counts are `null`.
   subscription across settled ordinary runs. This bounded set can change or
   evict entries. A same-version exclusion adds no quarantine to the new command.
 
+Providers opt individual subscription targets into automatic history scans
+with `continuous_history: true` in the manifest. The flag defaults to false.
+The summary reads the most recently started unarchived history window from
+`runtime.backfills`, independent of the latest command or any manual windows.
+Use `history_window_id` to match runs across batches. `history_completed`,
+`history_started_at_ms`, `history_last_finished_at_ms` and `history_next_at_ms`
+describe that window. `history_batches`, `history_scanned`, `history_published`,
+`history_skipped`, `history_failures` and `history_gaps` are cumulative.
+These fields are `null` without such a window. Unset times are also `null`.
+The summary omits window bounds, cursors and the internal scope.
+
 The dispatcher owns each accepted submission through its SQL commit and retries
 when execution capacity becomes available. An admitted Start records its account
 and route for restart. A per-call context or capture clears the saved selectors.

@@ -96,6 +96,130 @@ async fn roundtrip(args: &[&str], input: Value, reply: &(impl Message + serde::S
 }
 
 #[tokio::test]
+async fn subscription_summary_reports_only_the_latest_unarchived_history_progress() {
+    let entry = |backfills| SubscriptionEntry {
+        key: Some(SubscriptionKey {
+            workspace_id: "space".into(),
+            item_id: uuid::Uuid::now_v7().to_string(),
+            ..Default::default()
+        })
+        .into(),
+        draft_json: serde_json::to_vec(&json!({
+            "kind": "collection", "title": "Collection", "source_provider": "fixture",
+            "external_id": {"namespace": "fixture", "value": "collection"},
+            "config": {"enabled": true, "interval_secs": 600, "execution_node_id": "node"}
+        }))
+        .unwrap(),
+        runtime: Some(SubscriptionRuntimeState {
+            backfills,
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    };
+    let manual = SubscriptionBackfillWindow {
+        window_id: uuid::Uuid::now_v7().to_string(),
+        after: b"start".to_vec(),
+        through: b"end".to_vec(),
+        ..Default::default()
+    };
+    let current = SubscriptionBackfillWindow {
+        window_id: ID.into(),
+        after: b"trove.history.v1".to_vec(),
+        through: br#"{"cursor":"opaque-token","since":null}"#.to_vec(),
+        history: Some(SubscriptionHistoryProgress {
+            started_at_ms: 100,
+            last_finished_at_ms: 200,
+            next_at_ms: 300,
+            batches: 5,
+            scanned: 45,
+            published: 30,
+            skipped: 12,
+            failures: 1,
+            gaps: 3,
+            scope: "internal-scope".into(),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    };
+    let mut completed = current.clone();
+    completed.window_id = uuid::Uuid::now_v7().to_string();
+    completed.completed = true;
+    let progress = completed.history.as_option_mut().unwrap();
+    progress.started_at_ms = 50;
+    progress.last_finished_at_ms = 90;
+    progress.next_at_ms = 0;
+    let mut archived = completed.clone();
+    archived.window_id = uuid::Uuid::now_v7().to_string();
+    archived.archived = true;
+    let progress = archived.history.as_option_mut().unwrap();
+    progress.started_at_ms = 400;
+    progress.last_finished_at_ms = 500;
+    let pending = SubscriptionBackfillWindow {
+        window_id: uuid::Uuid::now_v7().to_string(),
+        history: Some(SubscriptionHistoryProgress::default()).into(),
+        ..Default::default()
+    };
+    let encoded_range = json!(current)["through"].as_str().unwrap().to_owned();
+    let reply = SubscriptionEntries {
+        entries: vec![
+            entry(vec![manual.clone(), archived.clone()]),
+            entry(vec![archived, current, manual, completed.clone()]),
+            entry(vec![completed.clone()]),
+            entry(vec![pending]),
+        ],
+        ..Default::default()
+    };
+    let (output, _) = replay(
+        &["subscription", "summary", "--workspace", "space"],
+        Value::Null,
+        &reply,
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = &result["subscriptions"];
+    let active = &rows[1];
+    assert_eq!(active["backfill_pending"], 2);
+    assert_eq!(active["backfill_archived"], 1);
+    assert_eq!(active["backfill_completed"], 2);
+    for (field, value) in [
+        ("history_window_id", json!(ID)),
+        ("history_completed", json!(false)),
+        ("history_started_at_ms", json!(100)),
+        ("history_last_finished_at_ms", json!(200)),
+        ("history_next_at_ms", json!(300)),
+        ("history_batches", json!(5)),
+        ("history_scanned", json!(45)),
+        ("history_published", json!(30)),
+        ("history_skipped", json!(12)),
+        ("history_failures", json!(1)),
+        ("history_gaps", json!(3)),
+    ] {
+        assert_eq!(active[field], value, "{field}");
+        assert_eq!(rows[0].get(field), Some(&Value::Null), "{field}");
+    }
+    assert_eq!(rows[2]["history_window_id"], completed.window_id);
+    assert_eq!(rows[2]["history_completed"], true);
+    assert_eq!(rows[2]["history_next_at_ms"], Value::Null);
+    assert_eq!(rows[3]["history_completed"], false);
+    assert_eq!(rows[3]["history_batches"], 0);
+    assert_eq!(rows[3]["history_last_finished_at_ms"], Value::Null);
+    let summary = result.to_string();
+    for private in [
+        "cursor",
+        "opaque-token",
+        &encoded_range,
+        "internal-scope",
+        "after",
+        "through",
+    ] {
+        assert!(!summary.contains(private));
+    }
+}
+
+#[tokio::test]
 async fn incomplete_record_pages_never_emit_a_cursor() {
     let account = Record {
         value: Some(record::Value::Account(Box::new(Account {

@@ -424,6 +424,12 @@ where
                 .iter()
                 .filter(|w| !w.completed && !w.archived)
                 .count();
+            let history_window = runtime
+                .backfills
+                .iter()
+                .filter(|w| !w.archived && w.history.is_set())
+                .max_by_key(|w| w.history.started_at_ms);
+            let history = history_window.map(|w| &w.history);
             entries.push(serde_json::json!({
                 "item_id": key.item_id, "revision": entry.revision, "provider_id": draft.source_provider, "account_ref": draft.config.account_ref, "enabled": draft.config.enabled,
                 "paused_reason": runtime.paused_reason, "next_check_at_ms": runtime.next_check_at_ms,
@@ -435,6 +441,17 @@ where
                 "last_projection_quarantined": last.as_ref().map(|r| r.projection_quarantined),
                 "settled_quarantine_count": entry.settled_quarantine_count,
                 "backfill_pending": pending, "backfill_completed": completed, "backfill_archived": archived,
+                "history_window_id": history_window.map(|w| &w.window_id),
+                "history_completed": history_window.map(|w| w.completed),
+                "history_started_at_ms": history.map(|h| h.started_at_ms).filter(|&ms| ms != 0),
+                "history_last_finished_at_ms": history.map(|h| h.last_finished_at_ms).filter(|&ms| ms != 0),
+                "history_next_at_ms": history.map(|h| h.next_at_ms).filter(|&ms| ms != 0),
+                "history_batches": history.map(|h| h.batches),
+                "history_scanned": history.map(|h| h.scanned),
+                "history_published": history.map(|h| h.published),
+                "history_skipped": history.map(|h| h.skipped),
+                "history_failures": history.map(|h| h.failures),
+                "history_gaps": history.map(|h| h.gaps),
                 "retry_count": runtime.retry_keys.len(), "skip_count": runtime.skip_keys.len(),
             }));
         }
