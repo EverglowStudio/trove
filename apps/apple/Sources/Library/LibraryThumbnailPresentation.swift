@@ -43,7 +43,7 @@ final class LibraryThumbnailPresentation: ObservableObject {
         guard view.revision == pageRevision, !view.closing, !view.closed else { return }
         let candidates = view.entries.filter { Self.isImage($0) }
         let ids = LibraryThumbnailVisibility.visibleRows(in: viewport,
-            orderedIDs: candidates.map(\.rowIdentity), frames: frames)
+            orderedIDs: candidates.map(\.rowIdentity), frames: frames, limit: view.thumbnails.maxRows)
         visibleIDs = Set(ids)
         measuredRevision = pageRevision
         update(view)

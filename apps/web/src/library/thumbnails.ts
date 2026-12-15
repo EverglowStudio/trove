@@ -77,7 +77,7 @@ export class WebLibraryThumbnails {
     return view.entries.filter(entry => {
       const mount = this.mounts.get(entryKey(entry));
       return isLibraryThumbnailImage(entry) && mount && this.visible(mount);
-    }).slice(0, 4);
+    }).slice(0, view.thumbnails.maxRows);
   }
   private measure(): void {
     if (this.stopped || this.navigating) return;
@@ -132,7 +132,7 @@ export class WebLibraryThumbnails {
         // Closed Media may have returned its Rust slot while its JS observer
         // is still releasing. Bound retained platform owners as well; no work
         // is queued here, and drain completion re-reads the actual Rust view.
-        if (this.layers.size + this.unused.size >= 5) return;
+        if (this.layers.size + this.unused.size > window.maxRows) return;
         let output: ReturnType<TroveLibrary["thumbnail"]> | null = null;
         try {
           output = this.library.thumbnail(window.visibleEpoch, index);

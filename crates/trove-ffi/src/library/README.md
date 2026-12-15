@@ -83,8 +83,9 @@ A missing browser-visible encoding header is not proof of raw wire encoding.
 `snapshot()` and coalescing `states()` expose `LibraryView`. Rust retains only the
 current page of at most 64 entries. `show_directory(parent_item_id)`, `next_page()`
 and `refresh()` replace that page. The cursor is an opaque live keyset cursor.
-Watch changes clear it and restart the current directory from its first page;
-late query replies cannot replace a newer page. There is no recursive traversal
+Watch changes clear the cursor and validate the live window at its first
+displayed entry. A missing anchor is an explicit error. Late reads cannot
+replace newer pages. There is no recursive traversal
 or accumulated directory history. The command queue admits at most 16 requests.
 
 Each `LibraryEntry` keeps canonical Item ID, optional Entry ID, display name,
@@ -176,15 +177,27 @@ image selection's existing `media_drained` remains a completion fact independent
 of its error group; every caller must also inspect first/cleanup errors. Panic/forced process termination
 cannot promise successful cleanup.
 
-## Source-only handoff and contracts
+## State and observation
 
-Root exports and manifest changes are supplied in the independent `wiring.patch`;
-this module's worker does not edit them. Central integration must use one Weft
-revision containing both CacheSource and the `image_request` export. Unix
-Host/cache/derive dependencies must stay target-gated. The common DTO shape is
-unchanged. Portable metadata/Original composition and a WASM constructor are
-implemented in Rust source; this alone is not a passed native/WASM compilation,
-generated binding, browser, Apple, NAS, FSKit, decoding or playback result.
+The bounded worker drives a `rust_state::Store` for directory reads, alias
+selection, watch validation and closing. Thumbnail rows and each fixed image
+selection have their own task IDs. A changed viewport retires its old detail
+request while preserving a whole-image preview. The worker retains physical
+slots until media and control cleanup finish. Hosts measure visible rows and
+use `LibraryThumbnailsView.max_rows` for the current limit.
+
+Native progress streams run under a library-owned actor. Dropping one observer
+releases only its stream. Library shutdown joins even an idle subscription
+before closing its borrowed transports. Management remains responsible for
+durable job execution, progress and terminal results.
+
+Rust hosts can opt into `set_metrics_enabled(true)` and use `drain_metrics()`
+for a destructive read. The 64-event buffer contains fixed categories only.
+Disabling it discards pending events and loss counts. Full recordings contain
+private inputs. Only synthetic tests record them, and replay uses the pure
+reducers without a client, driver, exporter or file store.
+
+## Contracts
 
 `tests/library_media_contract.rs` prepares real temporary Host/SQLite/CAS
 contracts for paging/watch, fixed versions, Ready admission, sibling isolation,
@@ -212,10 +225,6 @@ invalidate a real server ticket registry and observe 403. Neither fixture proves
 browser fetch cancellation, trusted TLS/CORS, visible rendering or the required
 browser pause over 300 seconds. Those remain central product runs.
 
-No build, test, typecheck, fixture or database run was performed by the source
-worker. Direct installed rustfmt and static patch/file guards are the only local
-verification; all runtime evidence remains the central queue's responsibility.
-
 ## Media close reports and scalar projections
 
 The private media close path returns the retained Weft `MediaCloseResult`, while
@@ -237,9 +246,7 @@ An observer failure does not mark an undelivered terminal media report reported.
 The parent Library retains the complete mapped groups. The thumbnail window's
 existing separate summary still has a 32-cleanup cap and no omitted field; it is
 not a lossless media report. Neither this summary nor scalar projections add
-image/thumbnail functionality or alter their public DTOs. The close-report code and new
-contracts are source-only at handoff; central compilation and execution are
-still required.
+image/thumbnail functionality or alter their public DTOs.
 
 The Web backing no longer reimports its shared source-cleanup slot after Runtime
 has merged each media report. That slot only retains the existing scalar I/O

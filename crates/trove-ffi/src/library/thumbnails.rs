@@ -10,6 +10,9 @@ pub(super) mod window;
 use super::{LibraryEntry, LibraryError, LibraryMediaInfo, TroveLibrary};
 use std::sync::Arc;
 
+// Leave a slot for the foreground viewer.
+const MAX_ROWS: usize = super::LIBRARY_MAX_MEDIA - 1;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum LibraryThumbnailPhase {
     Pending,
@@ -28,6 +31,8 @@ pub struct LibraryThumbnailRow {
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct LibraryThumbnailsView {
+    /// Number of visible rows admitted, in directory order.
+    pub max_rows: u32,
     pub visible_epoch: u64,
     pub page_revision: u64,
     pub validation_pending: bool,

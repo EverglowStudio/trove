@@ -266,7 +266,7 @@ pub(in crate::library) fn same_source(a: &LibraryEntry, b: &LibraryEntry) -> boo
 }
 
 pub(in crate::library) fn validate_entries(entries: &[LibraryEntry]) -> Result<()> {
-    if entries.is_empty() || entries.len() > 4 {
+    if entries.is_empty() || entries.len() > super::MAX_ROWS {
         return Err(LibraryError::InvalidInput);
     }
     for (index, entry) in entries.iter().enumerate() {

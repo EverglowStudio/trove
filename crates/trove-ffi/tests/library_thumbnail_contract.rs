@@ -67,6 +67,10 @@ async fn complete_row_admission_is_atomic_and_local_unsupported_is_explicit() {
     h.original().await;
     let product = h.local().await;
     let page = settled(&product).await;
+    assert_eq!(
+        page.thumbnails.max_rows as usize + 1,
+        trove_ffi::LIBRARY_MAX_MEDIA
+    );
     let original = page.entries[0].clone();
     let mut changed = original.clone();
     changed.file.as_mut().unwrap().media_type = "image/png".into();
@@ -85,7 +89,10 @@ async fn complete_row_admission_is_atomic_and_local_unsupported_is_explicit() {
         Err(LibraryError::InvalidInput)
     );
     assert_eq!(
-        product.set_visible_thumbnails(page.revision, vec![original.clone(); 5]),
+        product.set_visible_thumbnails(
+            page.revision,
+            vec![original.clone(); page.thumbnails.max_rows as usize + 1]
+        ),
         Err(LibraryError::InvalidInput)
     );
     assert_eq!(

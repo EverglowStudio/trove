@@ -53,6 +53,7 @@ impl Thumbnails {
 
     pub fn view(&self, directory: &Directory) -> LibraryThumbnailsView {
         LibraryThumbnailsView {
+            max_rows: super::MAX_ROWS as u32,
             visible_epoch: self.state().epoch,
             page_revision: directory.page.revision,
             validation_pending: directory.pending,
