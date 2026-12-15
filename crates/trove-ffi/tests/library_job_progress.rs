@@ -344,13 +344,16 @@ async fn assert_paired_observation(
         owner: authority.files().owner(),
         allow_proxy: false,
     });
+    let revoke = weft_core::CancellationToken::new();
+    let revoked = revoke.clone();
     let rpc = trove_management::rpc::Rpc::new(
         authority.management(),
-        Arc::new(|cx| {
-            if cx
-                .header("x-trove-management")
-                .and_then(|h| h.to_str().ok())
-                == Some(MANAGEMENT)
+        Arc::new(move |cx| {
+            if !revoked.is_cancelled()
+                && cx
+                    .header("x-trove-management")
+                    .and_then(|h| h.to_str().ok())
+                    == Some(MANAGEMENT)
             {
                 Ok(())
             } else {
@@ -382,7 +385,7 @@ async fn assert_paired_observation(
     })
     .await
     .unwrap();
-    for space in [workspace, "other-workspace"] {
+    for space in ["other-workspace", workspace] {
         mac.files()
             .owner()
             .item_pair(PairRequest {
@@ -428,6 +431,24 @@ async fn assert_paired_observation(
         if space == workspace {
             assert_eq!(watch.next().await.unwrap().unwrap(), *expected);
             assert!(watch.next().await.is_none());
+            // The fixture's Management authorizer runs at each RPC admission.
+            // A previous successful stream cannot grant access to a new one.
+            lib.set_metrics_enabled(true);
+            revoke.cancel();
+            let mut refused = lib.watch_paired_job_progress(command.into(), MANAGEMENT.into());
+            assert_eq!(
+                refused.next().await.unwrap(),
+                Err(LibraryError::PermissionDenied)
+            );
+            assert!(refused.next().await.is_none());
+            assert_eq!(
+                lib.drain_metrics().events,
+                [trove_ffi::LibraryMetric::JobObservationFailed]
+            );
+            lib.set_metrics_enabled(false);
+            lib.refresh().await.unwrap();
+            let actual = authority.management().progress(command).await.unwrap();
+            assert_eq!(trove_ffi::LibraryJobProgress::from(actual), *expected);
         } else {
             assert_eq!(
                 watch.next().await.unwrap().unwrap_err(),
@@ -441,6 +462,6 @@ async fn assert_paired_observation(
     stop.cancel();
     task.await.unwrap().unwrap();
     println!(
-        "PAIRED_FFI authorized_fields_match=true wrong_token=PermissionDenied cross_workspace=NotFound"
+        "PAIRED_FFI authorized_fields_match=true wrong_token=PermissionDenied revoked=PermissionDenied cross_workspace=NotFound"
     );
 }
