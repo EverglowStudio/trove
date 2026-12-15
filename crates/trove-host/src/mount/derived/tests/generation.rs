@@ -4,20 +4,32 @@ pub(super) async fn install_generation(
     next: weft_mount_catalog::GenerationRootRef,
     expected: Option<weft_mount_catalog::EntryStamp>,
 ) -> weft_mount_catalog::Entry {
-    use weft_mount_catalog::{
-        EntryKind, GenerationExecution, GenerationStep, GenerationSwitch, PublicationCallback,
+    let request = weft_mount_catalog::GenerationSwitch {
+        operation_id: uuid::Uuid::now_v7().to_string(),
+        next,
+        expected,
     };
-    let mount = &next.mount_id;
-    let operation = uuid::Uuid::now_v7().to_string();
-    let publication = catalog
-        .prepare_generation_switch(&GenerationSwitch {
-            operation_id: operation.clone(),
-            next: next.clone(),
-            expected,
-        })
+    settle_switch(catalog, &request).await;
+    catalog
+        .lookup(
+            &request.next.mount_id,
+            request.next.parent,
+            &request.next.name,
+        )
         .await
-        .unwrap();
-    let stage = catalog.staging(mount, &operation).await.unwrap().unwrap();
+        .unwrap()
+}
+
+pub(super) async fn settle_switch(
+    catalog: &weft_mount_catalog::CatalogStore,
+    request: &weft_mount_catalog::GenerationSwitch,
+) -> weft_mount_catalog::GenerationPublication {
+    use weft_mount_catalog::{EntryKind, GenerationExecution, GenerationStep, PublicationCallback};
+    let next = &request.next;
+    let mount = &next.mount_id;
+    let operation = &request.operation_id;
+    let publication = catalog.prepare_generation_switch(request).await.unwrap();
+    let stage = catalog.staging(mount, operation).await.unwrap().unwrap();
     let temp = &stage.temporary;
     let (source, destination_parent, destination_name) =
         if let Some(previous) = &publication.previous {
@@ -26,7 +38,7 @@ pub(super) async fn install_generation(
             catalog
                 .publication_callback(
                     mount,
-                    &operation,
+                    operation,
                     &PublicationCallback::Create {
                         parent: temp.parent,
                         name: temp.name.clone(),
@@ -52,7 +64,7 @@ pub(super) async fn install_generation(
     catalog
         .generation_issued(
             mount,
-            &operation,
+            operation,
             &GenerationStep {
                 session_id: session.clone(),
                 step: 2,
@@ -62,13 +74,13 @@ pub(super) async fn install_generation(
         .await
         .unwrap();
     catalog
-        .publication_callback(mount, &operation, &rename)
+        .publication_callback(mount, operation, &rename)
         .await
         .unwrap();
     catalog
         .generation_executed(
             mount,
-            &operation,
+            operation,
             &GenerationExecution {
                 session_id: session.clone(),
                 step: 2,
@@ -83,7 +95,7 @@ pub(super) async fn install_generation(
         catalog
             .publication_callback(
                 mount,
-                &operation,
+                operation,
                 &PublicationCallback::Remove {
                     file_id: previous.file_id,
                     native_incarnation: previous.native_incarnation,
@@ -98,11 +110,7 @@ pub(super) async fn install_generation(
         2
     };
     catalog
-        .settle_generation(mount, &operation, &session, step)
-        .await
-        .unwrap();
-    catalog
-        .lookup(mount, next.parent, &next.name)
+        .settle_generation(mount, operation, &session, step)
         .await
         .unwrap()
 }

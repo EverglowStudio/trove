@@ -35,6 +35,7 @@ pub(super) mod pacing;
 pub(super) mod recent;
 mod refresh;
 pub(super) mod rule_switch;
+pub(super) mod startup;
 #[cfg(test)]
 mod tests;
 

@@ -317,7 +317,7 @@ pub struct ViewPublicationWindow {
 
 impl Drop for ViewPublicationWindow {
     fn drop(&mut self) {
-        let _ = self.startup_views.send(false);
+        self.startup_views.send_replace(false);
         if let Some(host) = &self.notify_mount {
             host.notify_view_rule_change();
         }
@@ -328,7 +328,7 @@ impl TroveHost {
     /// Hold off background rule reconciliation until startup saved-view
     /// publication completes, then wake rule reconciliation on drop.
     pub fn begin_view_publication_window(self: &Arc<Self>) -> ViewPublicationWindow {
-        let _ = self.startup_views.send(true);
+        self.startup_views.send_replace(true);
         ViewPublicationWindow {
             startup_views: self.startup_views.clone(),
             notify_mount: Some(self.clone()),
@@ -344,6 +344,29 @@ impl TroveHost {
         {
             namespace.notify_rule_change();
         }
+    }
+
+    /// Resume an existing startup replacement before considering a new build.
+    /// A returned stamp authorizes only the observed current directory.
+    pub async fn resume_startup_view(
+        &self,
+        previous: &weft_mount_catalog::DerivedGeneration,
+        desired: &weft_mount_catalog::DerivedMount,
+    ) -> Result<Option<weft_mount_catalog::EntryStamp>> {
+        let attached = self.attached_mount_context()?;
+        let mount = attached
+            .mount_id
+            .as_deref()
+            .ok_or(Error::Invalid("mount identifier is unavailable"))?;
+        let catalog = weft_mount_catalog::CatalogStore::open(&self.files.platform())
+            .await
+            .map_err(weft_file_host::Error::from)?;
+        Ok(
+            derived::startup::resume(&catalog, mount, previous, desired, async |switch| {
+                attached.host.publish_generation(switch).await
+            })
+            .await?,
+        )
     }
 
     /// Publish one saved derived boundary through the attached shared host.

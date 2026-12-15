@@ -415,54 +415,38 @@ pub(super) async fn publish(
             BoundaryAction::HotSwap {
                 current_generation_id,
             } => {
-                if !catalog
-                    .derived_rule_switch_needed(mount_id, &desired_mount)
-                    .await
-                    .map_err(weft_file_host::Error::from)?
-                {
-                    "keep_current"
-                } else if can_defer {
-                    // Preset views (`native`, `date-type`) whose user overrides
-                    // and matching query are unchanged already have a live,
-                    // readable `Current` generation on disk; let background
-                    // `rule_switch::maintain` hot-swap them asynchronously with
-                    // CoW subtree reuse so mount startup never blocks or races.
-                    host.notify_view_rule_change();
-                    "defer_rule_switch"
-                } else {
-                    let existing = catalog
-                        .applied_lookup(mount_id, parent, &selection.name)
-                        .await
-                        .map_err(weft_file_host::Error::from)?;
-                    let Some(entry) =
-                        existing.filter(|entry| entry.canonical_item_id == current_generation_id)
-                    else {
-                        return Err(Error::Invalid(
-                            "--view differs from its existing mount boundary",
-                        ));
-                    };
-                    let operation_id = host
-                        .management()
-                        .store
-                        .reserve_named_uuid(swap_operation_key(
-                            mount_id,
+                let previous =
+                    current.ok_or(Error::Invalid("saved View has no current generation"))?;
+                match host.resume_startup_view(previous, &desired_mount).await? {
+                    None => "keep_current",
+                    Some(_) if can_defer => {
+                        host.notify_view_rule_change();
+                        "defer_rule_switch"
+                    }
+                    Some(stamp) => {
+                        let operation_id = host
+                            .management()
+                            .store
+                            .reserve_named_uuid(swap_operation_key(
+                                mount_id,
+                                parent,
+                                &boundary_id,
+                                &current_generation_id,
+                                &encoded.digest,
+                            ))
+                            .await?;
+                        host.publish_view(derived::Publication {
+                            operation_id,
+                            boundary_id,
                             parent,
-                            &boundary_id,
-                            &current_generation_id,
-                            &encoded.digest,
-                        ))
+                            name: selection.name.clone(),
+                            plan,
+                            directory,
+                            expected: Some(stamp),
+                        })
                         .await?;
-                    host.publish_view(derived::Publication {
-                        operation_id,
-                        boundary_id,
-                        parent,
-                        name: selection.name.clone(),
-                        plan,
-                        directory,
-                        expected: Some(entry.stamp()),
-                    })
-                    .await?;
-                    "hot_swap"
+                        "hot_swap"
+                    }
                 }
             }
             BoundaryAction::InitialPublish => {

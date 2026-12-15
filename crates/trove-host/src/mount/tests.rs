@@ -7,6 +7,22 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 mod callback_loss;
 mod offline;
 
+#[tokio::test]
+async fn startup_view_window_survives_the_first_subscription_and_drops_without_receivers() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = TroveHost::initialize(library(&temp.path().join("library")))
+        .await
+        .unwrap();
+    assert_eq!(host.startup_views.receiver_count(), 0);
+    let window = host.begin_view_publication_window();
+    let worker = host.startup_views.subscribe();
+    assert!(*worker.borrow());
+    drop(worker);
+    drop(window);
+    assert!(!*host.startup_views.subscribe().borrow());
+    host.close().await.unwrap();
+}
+
 pub(super) fn library(root: &Path) -> crate::Config {
     crate::Config {
         files: weft_file_host::Config {

@@ -87,6 +87,7 @@ clap = { version = "4.6", features = ["derive"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 weft-mount-bridge.workspace = true
 weft-mount-catalog.workspace = true
+weft-mount-publisher.workspace = true
 weft-writeback.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
@@ -102,6 +103,3 @@ bytes = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
-
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-weft-mount-publisher.workspace = true

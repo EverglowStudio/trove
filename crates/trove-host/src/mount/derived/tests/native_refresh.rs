@@ -25,6 +25,7 @@ use weft_mount_catalog::{CatalogStore, DerivedPhase, DerivedReuse, Entry, Genera
 
 mod clean_name_upgrade;
 mod progress;
+mod startup;
 
 const JULY_01: i64 = 1_782_835_200_000;
 const DAY_MS: i64 = 86_400_000;
