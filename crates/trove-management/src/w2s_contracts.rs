@@ -2191,7 +2191,9 @@ async fn undeclared_plugin_omits_new_fields_and_rejects_explicit_options() {
         include_tags: Vec<String>,
     }
 
-    let mut host = TestHost::open().await;
+    let fixed = utc_ms("2026-12-15T00:00:00Z");
+    let mut host =
+        TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(fixed)).await;
     host.attach_stub(LEGACY_PROVIDER, "v1", None).await;
     host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&capable_metadata()))
         .await;
@@ -2223,14 +2225,7 @@ async fn undeclared_plugin_omits_new_fields_and_rejects_explicit_options() {
     let run = host
         .management
         .store
-        .admit_subscription(
-            SPACE,
-            &item,
-            "v1",
-            None,
-            None,
-            utc_ms("2026-12-15T00:00:00Z"),
-        )
+        .admit_subscription(SPACE, &item, "v1", None, None, fixed)
         .await
         .unwrap()
         .unwrap();
