@@ -17,7 +17,10 @@ impl Fixture {
         let session = TroveMediaSession::open_file(path.to_str().unwrap().into())
             .await
             .unwrap();
-        let shared = Arc::new(Shared::new());
+        let shared = Arc::new(Shared::new(ItemSpaceKey {
+            app_id: "trove".into(),
+            workspace_id: "close".into(),
+        }));
         let media = shared.reserve().unwrap().register(
             Media {
                 session,

@@ -136,11 +136,44 @@ async fn write_to_native_progress_stream_latency() {
         })
         .await
         .unwrap();
-    let mut observed = library.watch_job_progress(command.clone());
     let (mut producer, _) = tokio::time::timeout(WAIT, frames.accept())
         .await
         .unwrap()
         .unwrap();
+    // The producer is waiting at its first real write. Two observers share
+    // that execution, and closing the library must release even an idle one.
+    let mut idle = library.watch_job_progress(command.clone());
+    let mut sibling = library.watch_job_progress(command.clone());
+    for observer in [&mut idle, &mut sibling] {
+        let progress = tokio::time::timeout(WAIT, observer.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(progress.command_id, command);
+        assert_ne!(progress.phase, LibraryJobPhase::Done);
+    }
+    drop(sibling);
+    let report = tokio::time::timeout(WAIT, library.close()).await.unwrap();
+    assert_eq!(report.first_error, None);
+    assert!(report.client_local_drained && report.cache_closed);
+    assert!(idle.next().await.is_none());
+    assert_eq!(
+        library
+            .watch_job_progress(command.clone())
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err(),
+        trove_ffi::LibraryError::Closed
+    );
+    drop((idle, library));
+    let library = TroveLibrary::from_host(host.clone(), workspace.into(), LibraryLocation::Local)
+        .await
+        .unwrap();
+    let mut observed = library.watch_job_progress(command.clone());
+    let mut slow = library.watch_job_progress(command.clone());
+    assert_eq!(slow.next().await.unwrap().unwrap().command_id, command);
     let mut samples = Vec::new();
     let mut terminal = None;
     for n in 1..=FRAMES {
@@ -213,6 +246,12 @@ async fn write_to_native_progress_stream_latency() {
         )
     );
     assert!(observed.next().await.is_none());
+    let mut last = None;
+    while let Some(update) = tokio::time::timeout(WAIT, slow.next()).await.unwrap() {
+        last = Some(update.unwrap());
+    }
+    assert_eq!(last, Some(done.clone()));
+    drop(slow);
     assert_paired_observation(&host, root.path(), workspace, &command, &done).await;
     let wire = management.progress(&command).await.unwrap();
     let key = weft_ingest::JobKey {
@@ -371,7 +410,16 @@ async fn assert_paired_observation(
         )
         .await
         .unwrap();
-        let mut denied = lib.watch_paired_job_progress(command.into(), LIBRARY.into());
+        // Library authority cannot be reused as the independent Management credential.
+        let mut reused = lib.watch_paired_job_progress(command.into(), LIBRARY.into());
+        assert_eq!(
+            reused.next().await.unwrap().unwrap_err(),
+            LibraryError::InvalidInput
+        );
+        let mut denied = lib.watch_paired_job_progress(
+            command.into(),
+            "denied-progress-test-0123456789abcdef".into(),
+        );
         assert_eq!(
             denied.next().await.unwrap().unwrap_err(),
             LibraryError::PermissionDenied

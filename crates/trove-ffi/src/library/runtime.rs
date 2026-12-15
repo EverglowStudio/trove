@@ -99,6 +99,8 @@ pub(super) struct Runtime {
 pub(super) struct Shared {
     state: Mutex<State>,
     pub(super) metrics: super::metrics::Sink,
+    #[cfg(unix)]
+    pub(super) jobs: super::job_progress::Observers,
     pub(super) views: watch::Sender<LibraryView>,
     pub(super) wake: Notify,
     pub(super) stop: CancellationToken,
@@ -214,51 +216,26 @@ enum Command {
 
 impl Runtime {
     #[cfg(unix)]
-    pub(super) fn paired_job_observer(
-        &self,
-        token: &str,
-    ) -> Result<(
-        trove_management::api::ManagementServiceClient<weft_core::transport::Transport>,
-        ItemSpaceKey,
-        CancellationToken,
-    )> {
-        self.shared.lock().ensure_open()?;
-        if !matches!(
-            self.backing.native()?.location,
-            super::LibraryLocation::Pair { .. }
-        ) {
-            return Err(LibraryError::Unsupported);
-        }
-        let rpc = trove_host::browser_capture::paired_management_client(&self.client, token)
-            .map_err(|_| LibraryError::InvalidInput)?;
-        Ok((rpc, self.space.clone(), self.shared.stop.clone()))
-    }
-
-    #[cfg(unix)]
-    pub(super) fn local_job_observer(
-        &self,
-    ) -> Result<(
-        Arc<trove_management::Management>,
-        ItemSpaceKey,
-        CancellationToken,
-    )> {
+    pub(super) fn job_access(&self, token: Option<&str>) -> Result<super::job_progress::Access> {
+        use super::{LibraryLocation, job_progress::Access};
         self.shared.lock().ensure_open()?;
         let native = self.backing.native()?;
-        if native.location != super::LibraryLocation::Local {
-            return Err(LibraryError::Unsupported);
+        match (&native.location, token) {
+            (LibraryLocation::Local, None) => Ok(Access::Local(native.host.get().management())),
+            (LibraryLocation::Pair { .. }, Some(token)) => {
+                trove_host::browser_capture::paired_management_client(&self.client, token)
+                    .map(|client| Access::Paired(Box::new(client)))
+                    .map_err(|_| LibraryError::InvalidInput)
+            }
+            _ => Err(LibraryError::Unsupported),
         }
-        Ok((
-            native.host.get().management(),
-            self.space.clone(),
-            self.shared.stop.clone(),
-        ))
     }
 
     pub fn new(client: Client, workspace: String, backing: Backing) -> Arc<Self> {
-        let shared = Arc::new(Shared::new());
+        let library = Library::new(client.clone(), workspace);
+        let shared = Arc::new(Shared::new(library.space()));
         let (tx, rx) = mpsc::channel(LIBRARY_COMMAND_CAPACITY);
         let (complete, done) = Owned::channel(shared.stop.clone(), failed_close);
-        let library = Library::new(client.clone(), workspace);
         let backing = Arc::new(backing);
         let capture = Arc::new(super::capture::Registry::default());
         let runtime = Arc::new(Self {
@@ -281,6 +258,10 @@ impl Runtime {
                 Ok(report) => report,
                 Err(_) => {
                     let mut report = failed_close();
+                    #[cfg(unix)]
+                    if final_state.jobs.owner.close().await.is_err() {
+                        record(&mut report, LibraryError::Worker);
+                    }
                     report.capture = final_capture.close().await;
                     report
                 }
@@ -619,7 +600,7 @@ impl Drop for Runtime {
 }
 
 impl Shared {
-    fn new() -> Self {
+    fn new(_space: ItemSpaceKey) -> Self {
         let metrics = super::metrics::Sink::default();
         let state = State {
             directory: Store::new(Directory::default()),
@@ -636,6 +617,8 @@ impl Shared {
         let views = watch::channel(state.view()).0;
         Self {
             state: Mutex::new(state),
+            #[cfg(unix)]
+            jobs: super::job_progress::Observers::new(_space, metrics.clone()),
             metrics,
             views,
             wake: Notify::new(),
@@ -930,6 +913,8 @@ async fn run(
         tokio::select! { biased;
             _ = shared.stop.cancelled(), if !stopping => {
                 stopping = true;
+                #[cfg(unix)]
+                shared.jobs.owner.cancel();
                 rx.close();
                 let session = capture.lock().as_ref().and_then(super::capture::Slot::session);
                 if let Some(session) = session { session.begin_close(); }
@@ -995,6 +980,10 @@ async fn run(
     }
     // Start is an owned command, so this slot cannot be replaced while close awaits it.
     // Drain Capture before any borrowed Client or Host close, also for embedded Libraries.
+    #[cfg(unix)]
+    if shared.jobs.owner.close().await.is_err() {
+        shared.lock().record(LibraryError::Worker);
+    }
     let capture = capture.close().await;
     let selection = shared.lock().selection.clone();
     if let Some(selection) = selection {

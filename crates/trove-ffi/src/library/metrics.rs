@@ -13,7 +13,8 @@ pub enum LibraryMetric {
     ThumbnailReady,
     PreviewReady,
     DetailReady,
-    JobCompleted,
+    #[cfg(unix)]
+    JobObservationFailed,
 }
 
 #[derive(Clone)]
