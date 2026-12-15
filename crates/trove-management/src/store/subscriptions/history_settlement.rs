@@ -350,6 +350,19 @@ mod tests {
         let saved = windows(&state).unwrap().pop().unwrap();
         assert_eq!(saved.window_id, window.window_id);
         assert_eq!(saved.history.last_finished_at_ms, NOW);
+        if state.paused_reason.is_some() {
+            let mut deleted = page(b"");
+            deleted.state = "cancelled";
+            deleted.error = Some(ErrorCode::Canceled);
+            store
+                .finish_subscription(None, &settled, deleted, NOW + 2)
+                .await
+                .unwrap();
+            let drained = read().await.unwrap().unwrap();
+            assert!(drained.active_command_id.is_none());
+            assert!(drained.paused_reason.is_none());
+            assert!(drained.next_check_at_ms.is_none());
+        }
         drop(store);
         platform.close().await.unwrap();
         (state, settled, saved)
