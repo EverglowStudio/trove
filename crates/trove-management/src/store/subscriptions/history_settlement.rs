@@ -242,14 +242,8 @@ mod tests {
         assert_eq!(window.history.scanned, 0);
     }
 
-    // Freeze a real backfill assignment, then attach progress to its stored window.
-    // Settlement stays independent of the scheduler's history eligibility decisions.
-    async fn stored(
-        outcome: RunOutcome,
-    ) -> (states::Model, runs::Model, SubscriptionBackfillWindow) {
-        let platform = weft_storage::Store::open("sqlite::memory:").await.unwrap();
-        let store = ManagementStore::open(&platform).await.unwrap();
-        let item = SubscriptionItem {
+    fn subscription(store: &ManagementStore) -> SubscriptionItem {
+        SubscriptionItem {
             item_id: Uuid::now_v7().to_string(),
             revision: 1,
             subscription: SubscriptionDraft {
@@ -271,7 +265,26 @@ mod tests {
                     initial_window: None,
                 },
             },
-        };
+        }
+    }
+
+    fn credential_failure() -> RunOutcome {
+        RunOutcome {
+            state: "failed",
+            error: Some(ErrorCode::Unauthenticated),
+            paused_credential_revision: Some(7),
+            ..page(br#"{"cursor":null,"scanned":5}"#)
+        }
+    }
+
+    // Freeze a real backfill assignment, then attach progress to its stored window.
+    // Settlement stays independent of the scheduler's history eligibility decisions.
+    async fn stored(
+        outcome: RunOutcome,
+    ) -> (states::Model, runs::Model, SubscriptionBackfillWindow) {
+        let platform = weft_storage::Store::open("sqlite::memory:").await.unwrap();
+        let store = ManagementStore::open(&platform).await.unwrap();
+        let item = subscription(&store);
         let mut window = window();
         let progress = std::mem::take(&mut window.history);
         let mut state = store
@@ -325,7 +338,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .finish_subscription(Some(&item), &run, page(b""), NOW + 1)
+            .finish_subscription(Some(&item), &run, credential_failure(), NOW + 1)
             .await
             .unwrap();
         let state = read().await.unwrap().unwrap();
@@ -362,6 +375,7 @@ mod tests {
             assert!(drained.active_command_id.is_none());
             assert!(drained.paused_reason.is_none());
             assert!(drained.next_check_at_ms.is_none());
+            assert_eq!(drained.backfill_windows, state.backfill_windows);
         }
         drop(store);
         platform.close().await.unwrap();
@@ -429,11 +443,7 @@ mod tests {
             Some(950_000)
         );
 
-        let mut paused = page(br#"{"cursor":null,"scanned":5}"#);
-        paused.state = "failed";
-        paused.error = Some(ErrorCode::Unauthenticated);
-        paused.paused_credential_revision = Some(7);
-        let (state, run, saved) = stored(paused).await;
+        let (state, run, saved) = stored(credential_failure()).await;
         assert_eq!(state.paused_reason.as_deref(), Some("credentials"));
         assert_eq!(state.paused_credential_revision, Some(7));
         assert_eq!(state.active_command_id.as_ref(), Some(&run.command_id));
@@ -441,5 +451,214 @@ mod tests {
         assert_eq!(run.finished_at_ms, None);
         assert_eq!(saved.history.failures, 1);
         assert_eq!(saved.through, window().through);
+    }
+
+    async fn history_run(store: &ManagementStore) -> (SubscriptionItem, runs::Model) {
+        let item = subscription(store);
+        store
+            .observe_subscription("space", &item, 10)
+            .await
+            .unwrap();
+        let head = store
+            .admit_subscription("space", &item, "fixture", None, None, 10)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .finish_subscription(Some(&item), &head, page(b"head"), NOW - 2)
+            .await
+            .unwrap();
+        let caps = serde_json::from_value(json!({
+            "kind": item.subscription.kind,
+            "continuous_history": true
+        }))
+        .unwrap();
+        let history = store
+            .admit_with_scan(
+                "space",
+                &item,
+                "fixture",
+                None,
+                Some(&caps),
+                NOW - 1,
+                Admission::History,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(history.window_id.is_some());
+        (item, history)
+    }
+
+    #[tokio::test]
+    async fn cancelling_paused_history_releases_the_head_without_charging_another_failure() {
+        let platform = weft_storage::Store::open("sqlite::memory:").await.unwrap();
+        let store = ManagementStore::open(&platform).await.unwrap();
+        let (item, run) = history_run(&store).await;
+        let read = || states::Entity::find_by_id(&item.item_id).one(&store.connection);
+        store
+            .finish_subscription(Some(&item), &run, credential_failure(), NOW)
+            .await
+            .unwrap();
+        let paused = read().await.unwrap().unwrap();
+        assert_eq!(paused.paused_reason.as_deref(), Some("credentials"));
+        assert_eq!(windows(&paused).unwrap()[0].history.failures, 1);
+        let cancelled = RunOutcome {
+            state: "cancelled",
+            error: Some(ErrorCode::Canceled),
+            ..page(b"")
+        };
+        store
+            .finish_subscription(Some(&item), &run, cancelled, NOW + 1)
+            .await
+            .unwrap();
+        store
+            .finish_subscription(Some(&item), &run, credential_failure(), NOW + 2)
+            .await
+            .unwrap();
+        let released = read().await.unwrap().unwrap();
+        assert!(released.active_command_id.is_none());
+        assert!(released.paused_reason.is_none());
+        assert!(released.paused_credential_revision.is_none());
+        assert_eq!(released.next_check_at_ms, Some(NOW + 1));
+        assert_eq!(released.backfill_windows, paused.backfill_windows);
+        assert_eq!(released.checkpoint_bytes, b"head");
+        let settled = runs::Entity::find_by_id(&run.command_id)
+            .one(&store.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.state, "cancelled");
+        assert_eq!(settled.finished_at_ms, Some(NOW + 1));
+        let next = store
+            .admit_subscription("space", &item, "fixture", None, None, NOW + 2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(next.window_id.is_none());
+        drop(store);
+        platform.close().await.unwrap();
+    }
+
+    fn request(item: &SubscriptionItem) -> RunSubscriptionNowRequest {
+        RunSubscriptionNowRequest {
+            key: Some(SubscriptionKey {
+                workspace_id: "space".into(),
+                item_id: item.item_id.clone(),
+                ..Default::default()
+            })
+            .into(),
+            command_id: Uuid::now_v7().to_string(),
+            expected_revision: item.revision,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn run_now_ignores_history_backoff_but_obeys_provider_deadlines() {
+        let platform = weft_storage::Store::open("sqlite::memory:").await.unwrap();
+        let store = ManagementStore::open(&platform).await.unwrap();
+        for (label, after, wait, reason) in [
+            (None, 0, 0, "local_interval"),
+            (Some("fixture.http_429"), 0, 300_000, "rate_limited"),
+            (None, 90_000, 90_000, "retry_after"),
+        ] {
+            let (item, run) = history_run(&store).await;
+            let failure = RunOutcome {
+                state: "failed",
+                error: Some(ErrorCode::Unavailable),
+                diagnostic_label: label.map(str::to_owned),
+                retry_after_ms: after,
+                ..page(b"")
+            };
+            store
+                .finish_subscription(Some(&item), &run, failure, NOW)
+                .await
+                .unwrap();
+            let at = |time| store.clone().with_clock(std::sync::Arc::new(move || time));
+            if wait > 0 {
+                let held = at(NOW + 1)
+                    .manual_attempt(&request(&item), &item, "fixture", false)
+                    .await
+                    .unwrap();
+                assert_eq!(held.status, "deferred");
+                assert_eq!(held.reason, reason);
+                assert_eq!(held.basis, "provider");
+                assert_eq!(held.blocking_run_command_id, Some(run.command_id));
+                assert_eq!(held.earliest_at_ms, Some(NOW + wait));
+            }
+            let accepted = at(NOW + std::cmp::max(wait, 1))
+                .manual_attempt(&request(&item), &item, "fixture", false)
+                .await
+                .unwrap();
+            assert_eq!(accepted.status, "accepted");
+            assert_eq!(accepted.reason, "local_interval");
+            assert_eq!(accepted.original_next_check_at_ms, Some(NOW - 2 + 600_000));
+            let ordinary = runs::Entity::find_by_id(accepted.run_command_id)
+                .one(&store.connection)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(ordinary.window_id.is_none());
+            assert_eq!(ordinary.previous_checkpoint, b"head");
+        }
+        drop(store);
+        platform.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_now_obeys_provider_holds_from_explicit_backfills() {
+        let platform = weft_storage::Store::open("sqlite::memory:").await.unwrap();
+        let store = ManagementStore::open(&platform)
+            .await
+            .unwrap()
+            .with_clock(std::sync::Arc::new(|| NOW + 1));
+        let item = subscription(&store);
+        let manual = request(&item);
+        store
+            .observe_subscription("space", &item, 10)
+            .await
+            .unwrap();
+        let window_id = Uuid::now_v7().to_string();
+        store
+            .put_backfill(
+                &manual.key,
+                PutSubscriptionBackfillRequest {
+                    window_id: window_id.clone(),
+                    after: b"lo".to_vec(),
+                    through: b"hi".to_vec(),
+                    ..Default::default()
+                },
+                NOW - 1,
+            )
+            .await
+            .unwrap();
+        let run = store
+            .admit_subscription("space", &item, "fixture", None, None, NOW - 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.window_id.as_ref(), Some(&window_id));
+        let failure = RunOutcome {
+            state: "failed",
+            error: Some(ErrorCode::Unavailable),
+            diagnostic_label: Some("fixture.http_429/retry_after_900".into()),
+            ..page(b"")
+        };
+        store
+            .finish_subscription(Some(&item), &run, failure, NOW)
+            .await
+            .unwrap();
+        let held = store
+            .manual_attempt(&manual, &item, "fixture", false)
+            .await
+            .unwrap();
+        assert_eq!(held.status, "deferred");
+        assert_eq!(held.reason, "rate_limited");
+        assert_eq!(held.earliest_at_ms, Some(NOW + 900_000));
+        assert_eq!(held.blocking_run_command_id, Some(run.command_id));
+        drop(store);
+        platform.close().await.unwrap();
     }
 }

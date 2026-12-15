@@ -198,7 +198,10 @@ async fn check_time(
         };
         check.basis = "provider";
     }
-    if let Some(manual) = manual
+    // Provider holds apply to every run. Only an ordinary failure makes the
+    // ordinary due time a local retry deadline for run-now.
+    if ordinary_failure
+        && let Some(manual) = manual
         && manual.due > now
     {
         let safe = if retry::allows_manual(code, label.as_deref()) {
@@ -207,8 +210,7 @@ async fn check_time(
             } else {
                 "integrity_recheck"
             })
-        } else if ordinary_failure
-            && manual.item.item_id == id
+        } else if manual.item.item_id == id
             && retry::allows_replacement(code, label.as_deref())
             && manual.matches_binding(tx, &command, true).await?
         {
@@ -2426,6 +2428,7 @@ impl ManagementStore {
             let ingest_completed = outcome.state == "completed";
             let mut queue = windows(&state)?;
             let preview_pending = next_window(&queue, false).is_some();
+            let mut automatic = false;
             let mut progress = None;
             let mut checkpoint = state.checkpoint_bytes.clone();
             let mut checkpoint_settled = false;
@@ -2435,13 +2438,21 @@ impl ManagementStore {
                     .find(|v| &v.window_id == id)
                     .ok_or(Error::Schema)?;
                 if window.history.is_set() {
-                    // A replay cannot charge the same pause twice. Deletion must still drain it.
-                    if item.is_some() && state.paused_reason.is_some() && current.state == "failed"
-                    {
+                    automatic = true;
+                    let paused = state.paused_reason.as_deref() == Some("credentials")
+                        && current.state == "failed";
+                    let replay = paused
+                        && outcome.state == "failed"
+                        && outcome.error == Some(connectrpc::ErrorCode::Unauthenticated);
+                    if replay && item.is_some() {
                         return Ok(None);
                     }
-                    history_settlement::settle(window, &mut outcome, now)?;
-                    progress = window.history.as_option_mut();
+                    // Cancellation and deletion release a paused command. Its page
+                    // failure and retry deadline were already recorded at the pause.
+                    if !(replay || paused && outcome.state == "cancelled") {
+                        history_settlement::settle(window, &mut outcome, now)?;
+                        progress = window.history.as_option_mut();
+                    }
                 } else if ingest_completed {
                     window.completed = true;
                 } else if outcome.state == "previewed" {
@@ -2454,7 +2465,6 @@ impl ManagementStore {
                 checkpoint = candidate;
                 checkpoint_settled = !checkpoint.is_empty();
             }
-            let automatic = progress.is_some();
             let completed = outcome.state == "completed";
             let pause =
                 item.is_some() && outcome.error == Some(connectrpc::ErrorCode::Unauthenticated);
@@ -2525,7 +2535,8 @@ impl ManagementStore {
                 if pause || (!config.enabled && !pending) {
                     None
                 } else if automatic {
-                    state.next_check_at_ms
+                    // A credential pause clears the ordinary due time.
+                    Some(state.next_check_at_ms.unwrap_or(now))
                 } else if let Some((decision, _)) = decision {
                     Some(now.saturating_add(decision.wait_ms))
                 } else if (completed || outcome.state == "previewed") && pending {
