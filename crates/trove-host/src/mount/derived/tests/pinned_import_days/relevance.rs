@@ -42,15 +42,23 @@ impl DateFixture {
         Self::from_definition(daily_definition()).await
     }
 
-    async fn from_definition((mut definition, matching): (ViewDefinition, CompiledQuery)) -> Self {
+    async fn from_definition(definition: (ViewDefinition, CompiledQuery)) -> Self {
+        Self::with_entry_limit(definition, None).await
+    }
+
+    async fn with_entry_limit(
+        (mut definition, matching): (ViewDefinition, CompiledQuery),
+        max_realized_entries: Option<u64>,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let host =
             crate::TroveHost::initialize(mount_tests::library(&directory.path().join("library")))
                 .await
                 .unwrap();
         let mut config = mount_tests::config(&host, directory.path().join("unused")).await;
-        // The scale fixture retains the baseline, partial and full ten-thousand-file trees.
-        config.max_realized_entries = 40_000;
+        if let Some(limit) = max_realized_entries {
+            config.max_realized_entries = limit;
+        }
         let owner = host.files().owner();
         let library = Library::local(owner.clone(), &config.workspace_id);
         let space = library.space();

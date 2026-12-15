@@ -52,7 +52,9 @@ impl DerivedNamespace for TimedPages<'_> {
 
 async fn measure_flat_videos(total: usize, days: usize) {
     let floor = now_ns();
-    let f = DateFixture::new().await;
+    // Only the ten-thousand-video case needs extra room for three generations.
+    let entry_limit = (total == 10_000).then_some(40_000);
+    let f = DateFixture::with_entry_limit(daily_definition(), entry_limit).await;
     let mount = &f.config.mount_id;
     let catalog = &f.catalog;
     let owner = f.host.files().owner();
