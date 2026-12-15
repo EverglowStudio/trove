@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { initUnifiedUi, evaluateClientSubscriptionEligibility, computeEstimatedSizeBytes } from "../popup-ui.js";
+import { initUnifiedUi, evaluateClientSubscriptionEligibility, computeEstimatedSizeBytes, formatBytes } from "../popup-ui.js";
+import { createImportTasks } from "../popup-tasks.js";
 import { registerSiteAdapter, resetSiteAdapters } from "../adapters/registry.js";
 
 class FakeElement {
@@ -167,6 +168,42 @@ function sampleBridgeState() {
   };
 }
 
+function importBatch({ node_id, command_id }, ordinal = 1) {
+  return { target_node_id: node_id, clicked_at_ms: 1000, entries: [
+    { commands: [{ command_id, ordinals: [ordinal], admission: "admitted" }] }
+  ] };
+}
+
+test("a late exact lookup cannot undo a newer capture failure or expose another node's job", async () => {
+  const { elements, doc } = await createDomFromPopupHtml();
+  const state = sampleBridgeState();
+  const job = state.jobs[0];
+  const request = Promise.withResolvers();
+  const api = { runtime: { sendMessage: () => request.promise } };
+  const tasks = createImportTasks({ doc, api, formatBytes });
+  const captures = [importBatch(job)];
+  const update = () => tasks.update({ connected: true, state, captures, relays: [] });
+  const list = elements.get("tasks-list");
+  const text = () => list.findAll(() => true).map((node) => node.textContent).join(" ");
+  update();
+  const lookup = list.findAll((n) => n.textContent === "查询原命令")[0].emit("click");
+  state.jobs[0] = { ...job, updated_at_ms: job.updated_at_ms + 1, state: "failed", can_cancel: false,
+    phase: "failed", error_code: "Rejected", percent: null, speed_bps: null };
+  update();
+  request.resolve({ result: { type: "job_updated", job: { ...job, title: "Stale" } } });
+  await lookup;
+  assert.match(text(), /Demo gallery.*失败.*Rejected/);
+  assert.doesNotMatch(text(), /Stale|60%|取消/);
+  assert.equal(elements.get("tasks-badge").hidden, true);
+
+  api.runtime.sendMessage = async () => ({ result: { type: "job_updated", job: {
+    ...job, node_id: "mac-local", title: "Unrelated job"
+  } } });
+  await list.findAll((n) => n.textContent === "查询原命令")[0].emit("click");
+  assert.match(text(), /Rejected.*查询未确认/);
+  assert.doesNotMatch(text(), /Unrelated job/);
+});
+
 test("manifest declares sidePanel with popup.html, declarativeNetRequestWithHostAccess, and keeps a single UI", async () => {
   const manifest = JSON.parse(await readFile(new URL("../manifest.json", import.meta.url), "utf8"));
   assert.ok(manifest.permissions.includes("sidePanel"));
@@ -315,7 +352,8 @@ test("unified popup/SidePanel UI supports synchronous sidePanel.open, 3 tabs, pa
     runtime: {
       async sendMessage(message) {
         if (message.type === "bridge_snapshot") {
-          return { connected: true, state, prefs: { minImageDimension: 200, autoCollapseOnSubmit: false } };
+          return { connected: true, state, capture_batches: state.jobs.map((job) => importBatch(job)),
+            prefs: { minImageDimension: 200, autoCollapseOnSubmit: false } };
         }
         if (message.type === "ui_prefs_set") {
           return { minImageDimension: 200, autoCollapseOnSubmit: false, ...message.prefs };
@@ -592,15 +630,24 @@ test("SidePanel re-verifies active tab/document before submit, handles unconfirm
   });
   await controller.ready;
 
-  // 1) Live bridge_state_push from Service Worker updates Tasks badge immediately.
+  // 1) Only this browser's imports appear in the list, footer and count.
   assert.ok(onMessageListener);
+  assert.equal(elements.get("tasks-badge").hidden, true);
+  assert.equal(elements.get("mini-job-bar").hidden, true);
+  assert.equal(elements.get("tasks-list").children.length, 0);
+  const imported = { ...state.jobs[0], command_id: "job-running-2", title: "My import" };
+  const unrelated = { ...imported, node_id: "mac-local", title: "Other node" };
   onMessageListener({
     type: "bridge_state_push",
     connected: true,
-    state: { ...state, jobs: [...state.jobs, { ...state.jobs[0], command_id: "job-running-2" }] },
+    state: { ...state, jobs: [...state.jobs, unrelated, imported] },
+    capture_batches: [importBatch(imported, 5)],
     unconfirmed: []
   });
-  assert.equal(elements.get("tasks-badge").textContent, "2");
+  assert.equal(elements.get("tasks-badge").textContent, "1");
+  assert.equal(elements.get("tasks-list").children.length, 1);
+  assert.match(elements.get("mini-job-text").textContent, /My import.*60%/);
+  assert.deepEqual(elements.get("tasks-list").findAll((e) => e.tagName === "STRONG").map((e) => e.textContent), ["My import"]);
 
   // 2) If active document changed before submit click, stale submission is ABORTED without calling submit_capture!
   activeDocId = "doc-v2-reloaded";

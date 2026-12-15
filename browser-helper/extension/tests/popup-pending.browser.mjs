@@ -4,6 +4,8 @@ import { readdir, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { CaptureReceipts } from "../capture-receipts.js";
+import { uuidv7 } from "../uuidv7.js";
+import { bootBackground } from "./background-fixture.mjs";
 
 // Reuse the coordinator's existing Playwright dependency; never install a runner
 // or browser. This drives the real popup HTML/module, with synthetic platform I/O.
@@ -55,8 +57,11 @@ async function syntheticPlatform(page, origin, sendMessage = async () => ({ conn
         globalThis.fixtureClipboardWrites.push(text);
       }
     } });
+    const listeners = new Set();
+    globalThis.fixturePush = (message) => { for (const listener of listeners) listener(message); };
     Object.defineProperty(globalThis, "chrome", { configurable: true, value: {
-      runtime: { sendMessage: (message) => globalThis.fixtureMessage(message) },
+      runtime: { sendMessage: (message) => globalThis.fixtureMessage(message),
+        onMessage: { addListener: (fn) => listeners.add(fn), removeListener: (fn) => listeners.delete(fn) } },
       storage: { session: {
         async setAccessLevel() {}, async get(key) { return { [key]: structuredClone(storage[key]) }; },
         async set(value) { Object.assign(storage, structuredClone(value)); }, async remove(key) { delete storage[key]; }
@@ -359,7 +364,9 @@ test("popup import preserves selected ordinals and queries original commands aft
     };
     let receipts = new CaptureReceipts(storage, () => {});
     const node = { node_id: "fixture", label: "Fixture", kind: "local", online: true };
-    const state = { nodes: [node], jobs: [] };
+    const state = { nodes: [node], jobs: Array.from({ length: 32 }, (_, index) => ({
+      node_id: node.node_id, command_id: "subscription-" + index, title: "Unrelated subscription", state: "running"
+    })) };
     const submitted = [], queried = [];
     async function sendMessage(message) {
       if (message.type === "tab_sniff_state") {
@@ -387,9 +394,12 @@ test("popup import preserves selected ordinals and queries original commands aft
       }
       if (action.kind === "get_job") {
         queried.push(action);
+        const index = submitted[0].command_ids.indexOf(action.command_id);
+        assert.ok(index >= 0);
         return { result: { type: "job_updated", job: {
-          node_id: action.node_id, command_id: action.command_id, title: "Fixture job", state: "running",
-          provider: "trove.browser", phase: "download", bytes_done: 512, bytes_total: 1024, speed_bps: 256
+          node_id: action.node_id, command_id: action.command_id, title: "Audio " + [1, 3][index],
+          provider: "trove.browser", state: "running", phase: "source_download", percent: 50, bytes_done: 512,
+          bytes_total: 1024, speed_bps: 256, items_done: 0, items_total: 1, progress: { targets_final: true }
         } } };
       }
       return {};
@@ -416,36 +426,168 @@ test("popup import preserves selected ordinals and queries original commands aft
     assert.equal(JSON.stringify(session).includes(origin), false);
 
     await page.locator("#tab-btn-tasks").click();
-    const card = page.locator("#tasks-list .task-card").first();
-    await card.waitFor();
-    const displayed = await card.innerText();
-    for (const value of [batch.id, entry.capture_key, request_id, "规划 2 ms", "宿主 9 ms"]) {
-      assert.ok(displayed.includes(value), value);
+    async function checkTasks(document) {
+      const list = document.locator("#tasks-list");
+      await list.getByText("Audio 3", { exact: true }).waitFor();
+      assert.equal(await list.locator(".task-card").count(), 2);
+      const displayed = await list.innerText();
+      for (const value of [batch.id, entry.capture_key, request_id, captureId, origin, ...command_ids, "Unrelated subscription"]) {
+        assert.equal(displayed.includes(value), false);
+      }
+      for (const [index, ordinal] of [1, 3].entries()) {
+        const card = list.locator(".task-card").nth(index);
+        assert.equal(await card.locator("strong").innerText(), "Audio " + ordinal);
+        assert.ok((await card.innerText()).includes("第 " + ordinal + " 项"));
+        assert.equal(await card.locator(".status-badge").innerText(), "源文件下载中");
+        assert.equal(await card.locator("progress").getAttribute("value"), "50");
+        assert.match(await card.innerText(), /512 B \/ 1\.0 KB · 256 B\/s · 0\/1 项/);
+      }
+      assert.equal(await document.locator("#tasks-badge").innerText(), "2");
+      assert.match(await document.locator("#mini-job-text").textContent(), /Audio 1.*50%/);
+      return displayed;
     }
-    for (const [index, ordinal] of [1, 3].entries()) {
-      assert.ok(displayed.includes(`第 ${ordinal} 项 · 已准入 · ${command_ids[index]}`));
-    }
-    assert.equal(displayed.includes(captureId), false);
-    assert.equal(displayed.includes(origin), false);
-
+    const displayed = await checkTasks(page);
     await page.close();
     receipts = new CaptureReceipts(storage, () => {});
+    queried.length = 0;
     const reopened = await openDocument();
     await reopened.locator("#tab-btn-tasks").click();
-    const restored = reopened.locator("#tasks-list .task-card").first();
-    await restored.waitFor();
-    assert.equal(await restored.innerText(), displayed);
-    const lookup = restored.getByRole("button", { name: "查询原命令" });
-    for (const index of [1, 0]) {
-      await lookup.nth(index).click();
-      await restored.getByText(`已准入 · 进行中 · ${command_ids[index]}`).waitFor();
-      assert.deepEqual(queried.at(-1), { kind: "get_job", node_id: node.node_id, command_id: command_ids[index] });
-    }
-    assert.match(await reopened.locator("#tasks-list").innerText(), /trove\.browser · download · 512 B \/ 1\.0 KB · 256 B\/s/);
-    assert.equal(queried.length, 2);
+    assert.equal(await checkTasks(reopened), displayed);
+    assert.deepEqual(queried, command_ids.map((command_id) => ({
+      kind: "get_job", node_id: node.node_id, command_id
+    })));
+    await reopened.getByRole("button", { name: "查询原命令" }).first().click();
+    assert.deepEqual(queried.at(-1), { kind: "get_job", node_id: node.node_id, command_id: command_ids[0] });
     assert.equal(submitted.length, 1, "reopening and querying must not resubmit");
     assert.deepEqual(errors, []);
   } finally {
+    await browser?.close();
+    await new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); });
+  }
+});
+
+test("popup relay import follows the same native operation across a closed popup and worker restart", { timeout: 30_000 }, async (t) => {
+  const { server, origin } = await popupServer();
+  let browser;
+  const inspected = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const finished = Promise.withResolvers();
+  const sessionStorage = {};
+  const node = { node_id: "fixture", label: "Fixture", kind: "local", online: true };
+  const state = { nodes: [node], host_connected: true, jobs: [
+    { node_id: node.node_id, command_id: uuidv7(), state: "running", title: "Subscription" }
+  ] };
+  const operations = [];
+  const operation_id = uuidv7();
+  let receipt = {
+    target_node_id: node.node_id, provider: "trove.relay", target: "private-selection", operation_id,
+    revision: 4, state: "accepted", quote: { display_name: "Sample.zip", size_bytes: 1024, quote_digest: "private-digest" }
+  };
+  async function onBridgeRequest(action) {
+    if (action.kind === "get_bridge_state") return { type: "bridge_state", state };
+    if (action.kind !== "external_operation") return { type: "error", code: "not_found" };
+    const op = action.operation;
+    operations.push(op);
+    if (op.op === "list") return { type: "external_operations", operations: [receipt] };
+    if (op.op === "inspect") {
+      inspected.resolve();
+      await release.promise;
+      receipt = { ...receipt, command_id: op.command_id, revision: 5, ready_digest: "a".repeat(64) };
+    }
+    if (op.op === "publish") {
+      receipt = { ...receipt, command_id: op.command_id, revision: 6, job_command_id: op.command_id };
+    }
+    return { type: "external_operation", result: receipt };
+  }
+  async function boot() {
+    const worker = await bootBackground(t, { sessionStorage, onBridgeRequest });
+    worker.listeners.portMessage[0]({ version: 1, type: "bridge_state", state });
+    return worker;
+  }
+  let worker = await boot();
+  const errors = [];
+  async function openDocument(withAdapter = false) {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(8000);
+    page.on("pageerror", (error) => errors.push(error.message));
+    await syntheticPlatform(page, origin, (message) => new Promise((resolve) => {
+      const sender = { id: worker.extId, url: "chrome-extension://" + worker.extId + "/popup.html" };
+      const handled = worker.listeners.onMessage[0](message, sender, (reply) => {
+        if (message.type === "relay_import") finished.resolve(reply);
+        resolve(reply);
+      });
+      if (!handled) resolve({});
+    }));
+    if (withAdapter) {
+      await page.route(origin + "/adapters/installed.js", (route) => route.fulfill({
+        contentType: "text/javascript", body: `
+          import { registerSiteAdapter } from "./registry.js";
+          export function registerInstalledAdapters() {
+            registerSiteAdapter({
+              id: "fixture", provider: "trove.article", matchesUrl: () => true,
+              extractCapture: () => ({
+                provider: "article", viewKind: "work_detail", work_external_id: "private-origin", items: [],
+                relay: { provider: "trove.relay", label: "Relay", import_on_click: true, requests: [{
+                  id: "item", label: "Import", target: "private-selection", selected_key: "private-selection",
+                  action_kind: "download", work_external_id: "private-origin", origin_provider: "trove.article",
+                  origin_source_target: "private-origin", selection_json: "{}",
+                  source_format_name: "source", source_format_version: 1,
+                  selection_format_name: "selection", selection_format_version: 1,
+                  selected_ref_format_name: "identity", selected_ref_format_version: 1
+                }] }
+              })
+            });
+          }`
+      }));
+    }
+    await openPopup(page, origin);
+    return page;
+  }
+  try {
+    browser = await chromium.launch({ channel: "chrome", headless: true });
+    const first = await openDocument(true);
+    await first.locator("[data-relay-import-req-id]").click();
+    await inspected.promise;
+    await first.evaluate((frame) => globalThis.fixturePush(frame), worker.pushedToUi.at(-1));
+    await first.locator("#tab-btn-tasks").click();
+    await first.locator("#tasks-list").getByText("中转中", { exact: true }).waitFor();
+    await first.close();
+
+    const second = await openDocument();
+    await second.locator("#tab-btn-tasks").click();
+    await second.getByText("中转中", { exact: true }).waitFor();
+    assert.match(await second.locator("#tasks-list").innerText(), /Sample\.zip/);
+    assert.equal(await second.locator("#tasks-badge").innerText(), "1");
+    assert.match(await second.locator("#mini-job-text").textContent(), /Sample\.zip.*中转中/);
+    assert.equal(await second.locator("#tasks-list .task-card").count(), 1);
+    await second.close();
+    release.resolve();
+    const reply = await finished.promise;
+    assert.equal(reply.result.result.job_command_id, receipt.job_command_id);
+    assert.equal(worker.pushedToUi.some((frame) => frame.relay_imports?.[0]?.publishing), true);
+    const [reference] = sessionStorage.troveRelayImports;
+    assert.deepEqual(reference, { target_node_id: node.node_id, provider: receipt.provider, operation_id,
+      clicked_at_ms: reference.clicked_at_ms });
+    assert.doesNotMatch(JSON.stringify(sessionStorage), /private-|Sample\.zip|ready_digest|confirmation/);
+
+    receipt = { ...receipt, revision: 7, error_message: "publication_failed" };
+    worker = await boot();
+    const reopened = await openDocument();
+    await reopened.locator("#tab-btn-tasks").click();
+    await reopened.getByText("入库失败", { exact: true }).waitFor();
+    assert.equal(await reopened.locator("#tasks-badge").isVisible(), false);
+    const list = reopened.locator("#tasks-list");
+    assert.match(await list.innerText(), /Sample\.zip/);
+    assert.doesNotMatch(await list.innerText(), /Subscription|private-|digest|[\da-f]{8}-[\da-f]{4}-/);
+    assert.equal(await list.getByText("重试", { exact: true }).count(), 0);
+    receipt = { ...receipt, revision: 8, error_message: null, published_file_id: uuidv7() };
+    await list.getByRole("button", { name: "刷新中转状态" }).click();
+    await list.getByText("已入库", { exact: true }).waitFor();
+    assert.deepEqual(operations.map((op) => op.op), ["list", "list", "inspect", "publish", "get", "get"]);
+    assert.ok(operations.slice(2).every((op) => op.operation_id === operation_id));
+    assert.deepEqual(errors, []);
+  } finally {
+    release.resolve();
     await browser?.close();
     await new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); });
   }

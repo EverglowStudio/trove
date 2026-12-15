@@ -17,7 +17,8 @@ async function captureKey(requestId, captureId) {
 
 const time = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
 const errors = new Set(["expired", "invalid_request", "host_unavailable", "node_offline",
-  "missing_plugin", "conflict", "not_found", "unconfirmed", "failed"]);
+  "local_only", "missing_scheduler", "missing_plugin", "missing_route", "no_ready_account",
+  "ambiguous_account", "conflict", "not_found", "unconfirmed", "failed"]);
 const admissions = new Set(["unsent", "rejected", "submitted", "admitted", "unknown"]);
 const cancellations = new Set(["cancelled", "already_settled", "unknown", "failed"]);
 const duration = (start) => Math.round(performance.now() - start);
@@ -127,6 +128,7 @@ export class CaptureReceipts {
   #writes = Promise.resolve();
   #changed;
   #busy = false;
+  #submitting;
 
   constructor(storage, changed) {
     this.#storage = storage;
@@ -141,7 +143,16 @@ export class CaptureReceipts {
     return this.#ready;
   }
 
-  get batches() { return structuredClone(this.#batches); }
+  get batches() {
+    const batches = structuredClone(this.#batches);
+    if (this.#submitting) {
+      for (const batch of batches) {
+        const entry = batch.entries.find((e) => e.request_id === this.#submitting);
+        if (entry) entry.submitting = true;
+      }
+    }
+    return batches;
+  }
 
   get uncertain() {
     return this.#batches.flatMap((batch) => batch.entries.filter((e) => !e.acknowledged && unresolved(e)).map((entry) => ({
@@ -151,7 +162,7 @@ export class CaptureReceipts {
   }
 
   #save() {
-    const snapshot = this.batches;
+    const snapshot = structuredClone(this.#batches);
     const write = this.#writes.then(() => this.#storage.set({ [SESSION_KEY]: snapshot }));
     this.#writes = write.catch(() => {});
     return write;
@@ -185,6 +196,8 @@ export class CaptureReceipts {
       for (const command of entry.commands) command.admission = "unknown";
       // Never dispatch until a worker restart can recover the original command IDs.
       await this.#save();
+      this.#submitting = entry.request_id;
+      this.#changed();
       entry.worker_ms = duration(start);
       const sent = performance.now();
       posted = true;
@@ -202,6 +215,7 @@ export class CaptureReceipts {
       for (const c of entry?.commands ?? []) c.admission = "unsent";
       return reject("invalid_request");
     } finally {
+      this.#submitting = null;
       this.#busy = false;
       this.#changed();
     }
@@ -260,5 +274,120 @@ export class CaptureReceipts {
     entry.checked = true;
     await this.#save();
     this.#changed();
+  }
+}
+
+const RELAY_KEY = "troveRelayImports";
+const MAX_RELAYS = 64;
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const relayStates = new Set(["selected", "quoted", "dispatch_fenced", "accepted", "need_confirm",
+  "rejected", "not_sent", "unknown", "withdrawn"]);
+const relayErrors = new Set(["publication_failed", "publication_cancelled", "inspection_rejected",
+  "inspection_unknown", "need_confirm", "rejected", "cancelled", "transport_error", "invalid_input",
+  "ambiguous_dispatch_state", "dispatch_failed"]);
+
+function relayReference({ target_node_id, provider, operation_id, clicked_at_ms }) {
+  if (typeof target_node_id !== "string" || !/^[\w.:-]{1,128}$/.test(target_node_id)
+      || typeof provider !== "string" || !/^[\w.-]{1,128}$/.test(provider)
+      || typeof operation_id !== "string" || !UUID.test(operation_id) || time(clicked_at_ms) == null) return null;
+  return { target_node_id, provider, operation_id, clicked_at_ms };
+}
+
+function sameRelay(a, b) {
+  return a.target_node_id === b.target_node_id && a.provider === b.provider && a.operation_id === b.operation_id;
+}
+
+// Display-only fields from a matched Rust receipt. Never copy the target,
+// selection, quote terms, digests or arbitrary diagnostics to a task view.
+export function relayView(ref, receipt) {
+  if (!receipt || !sameRelay(ref, receipt) || !relayStates.has(receipt.state)
+      || !Number.isSafeInteger(receipt.revision) || receipt.revision < 1) return null;
+  const name = receipt.quote?.display_name;
+  const error = receipt.error_message?.replace?.(/ \(HTTP \d{3}\)$/, "");
+  return {
+    revision: receipt.revision, state: receipt.state,
+    confirmed: Boolean(receipt.confirmation_id), ready: Boolean(receipt.ready_digest),
+    published: Boolean(receipt.published_file_id), cancel_requested: Boolean(receipt.cancel_requested),
+    job_command_id: typeof receipt.job_command_id === "string" && UUID.test(receipt.job_command_id) ? receipt.job_command_id : null,
+    display_name: typeof name === "string" && !/[\\/:?#=\x00-\x1f]/.test(name) ? name.slice(0, 256) : null,
+    size_bytes: Number.isSafeInteger(receipt.quote?.size_bytes) && receipt.quote.size_bytes >= 0
+      ? receipt.quote.size_bytes : null,
+    error: error ? (relayErrors.has(error) ? error : "failed") : null
+  };
+}
+
+// Only references survive a worker restart. A task read can never resume an
+// operation, supply a confirmation or authorize another publication.
+export class RelayReceipts {
+  #tasks = [];
+  #storage;
+  #changed;
+  #writes = Promise.resolve();
+  #ready;
+
+  constructor(storage, changed) {
+    this.#storage = storage;
+    this.#changed = changed;
+  }
+
+  restore() {
+    return this.#ready ??= (async () => {
+      const stored = await this.#storage?.get(RELAY_KEY);
+      const refs = stored?.[RELAY_KEY];
+      if (Array.isArray(refs)) {
+        const restored = refs.slice(-MAX_RELAYS).filter(Boolean).map(relayReference).filter(Boolean);
+        this.#tasks = [...restored.filter((r) => !this.#tasks.some((t) => sameRelay(r, t))), ...this.#tasks].slice(-MAX_RELAYS);
+      }
+    })().catch(() => {});
+  }
+
+  get tasks() { return structuredClone(this.#tasks); }
+
+  #remember(task) {
+    this.#tasks = [...this.#tasks.filter((t) => t !== task && !sameRelay(t, task)).slice(1 - MAX_RELAYS), task];
+    const refs = this.#tasks.map(relayReference);
+    this.#writes = this.#writes.then(() => this.#storage?.set({ [RELAY_KEY]: refs })).catch(() => {});
+  }
+
+  // Manual inspection, reconciliation and withdrawal can update an import.
+  // Merely browsing an operation must never create a task.
+  accept(action, result) {
+    if (result?.type !== "external_operation") return;
+    const { target_node_id, provider, operation: { operation_id } } = action;
+    const ref = { target_node_id, provider, operation_id };
+    const task = this.#tasks.find((t) => sameRelay(t, ref));
+    if (!task || task.pending) return;
+    const view = relayView(task, result.result);
+    if (!view || view.revision < (task.receipt?.revision ?? 0)) return;
+    task.receipt = view;
+    delete task.error;
+    this.#changed();
+  }
+
+  observe({ target_node_id, provider }, operation_id) {
+    const task = relayReference({ target_node_id, provider, operation_id, clicked_at_ms: Date.now() });
+    if (!task) return;
+    task.pending = true;
+    this.#remember(task);
+    this.#changed();
+    return ({ result, adopted, publishing, finished }) => {
+      if (!this.#tasks.includes(task)) return;
+      if (adopted && result.result.operation_id !== task.operation_id) {
+        // Only the importer's validated, origin-scoped list can change the ID.
+        if (!UUID.test(result.result.operation_id)) return;
+        task.operation_id = result.result.operation_id;
+        this.#remember(task);
+      }
+      if (result?.type === "external_operation") {
+        const view = relayView(task, result.result);
+        if (view && view.revision >= (task.receipt?.revision ?? 0)) task.receipt = view;
+        else task.error = "unconfirmed";
+      } else if (result) {
+        task.error = errors.has(result.code) ? result.code : "unconfirmed";
+      }
+      task.pending = !finished;
+      task.publishing = Boolean(publishing);
+      this.#changed();
+    };
   }
 }

@@ -1,4 +1,4 @@
-import { CaptureReceipts } from "./capture-receipts.js";
+import { CaptureReceipts, RelayReceipts } from "./capture-receipts.js";
 import { uuidv7 } from "./uuidv7.js";
 import { createRelayImport } from "./relay-import.js";
 import { networkUrl } from "./protocol.js";
@@ -69,9 +69,11 @@ let connection;
 let bridgeState = { host_connected: false, nodes: [], preferences: {}, jobs: [] };
 const pendingBridgeRpcs = new Map();
 const receipts = new CaptureReceipts(chrome.storage.session, broadcastBridgeState);
+const relayReceipts = new RelayReceipts(chrome.storage.session, broadcastBridgeState);
 const unconfirmedOps = new Map();
 const importRelay = createRelayImport({
   sendBridgeRpc,
+  observeImport: (action, id) => relayReceipts.observe(action, id),
   isUnconfirmed: (id) => [...unconfirmedOps.values()].some(
     (entry) => entry.action_kind === "external_operation" && entry.operation_id === id
   )
@@ -115,6 +117,14 @@ export function isTrustedExtensionPageSender(sender, runtime = chrome.runtime) {
   return true;
 }
 
+function taskSnapshot() {
+  return {
+    capture_batches: receipts.batches,
+    relay_imports: relayReceipts.tasks,
+    unconfirmed: [...unconfirmedOps.values(), ...receipts.uncertain]
+  };
+}
+
 function broadcastBridgeState() {
   if (typeof chrome?.runtime?.sendMessage !== "function") return;
   const connected = isBridgeConnected();
@@ -125,7 +135,7 @@ function broadcastBridgeState() {
       connected,
       connecting,
       state: bridgeState,
-      capture_batches: receipts.batches, unconfirmed: [...unconfirmedOps.values(), ...receipts.uncertain]
+      ...taskSnapshot()
     })).catch(() => {});
   } catch { /* No popup or SidePanel currently listening. */ }
 }
@@ -401,7 +411,7 @@ function rejectPendingBridgeRpcs(code = "host_unavailable") {
   }
 }
 
-function sendBridgeRpc(action, timeoutMs = BRIDGE_RPC_TIMEOUT_MS, requestId = uuidv7()) {
+function sendBridgeRpc(action, timeoutMs = BRIDGE_RPC_TIMEOUT_MS, requestId = uuidv7(), taskRead = false) {
   if (!connection || connection.closing || connection.session.closed) {
     return Promise.resolve({
       version: 1,
@@ -434,7 +444,7 @@ function sendBridgeRpc(action, timeoutMs = BRIDGE_RPC_TIMEOUT_MS, requestId = uu
         });
       }
     }, timeoutMs);
-    pendingBridgeRpcs.set(requestId, { resolve, timer, action: reference });
+    pendingBridgeRpcs.set(requestId, { resolve, timer, action: reference, taskRead });
     try {
       connection.port.postMessage({
         version: 1,
@@ -680,6 +690,14 @@ async function open() {
         const wasConfirmed = current.confirmed;
         current.confirmed = true;
         const pending = pendingBridgeRpcs.get(frame.request_id);
+        // Passive task reads must not clear uncertain writes, replace the node
+        // snapshot, or feed their own result back into another refresh.
+        if (pending?.taskRead) {
+          pendingBridgeRpcs.delete(frame.request_id);
+          clearTimeout(pending.timer);
+          pending.resolve(frame);
+          return;
+        }
         if (!pending && frame.result?.type === "capture_report") {
           void receipts.accept(frame).catch(() => {});
         }
@@ -803,7 +821,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     return false;
   }
   if (message?.type === "bridge_snapshot" && Object.keys(message).length === 1) {
-    void Promise.all([readUiPrefs(), hydrateUnconfirmedOps(), receipts.restore().catch(() => {})]).then(([prefs]) => {
+    void Promise.all([readUiPrefs(), hydrateUnconfirmedOps(), receipts.restore().catch(() => {}), relayReceipts.restore()]).then(([prefs]) => {
       const connected = isBridgeConnected();
       const connecting = isPortOpen() && !connected;
       respond({
@@ -811,7 +829,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         connecting,
         state: bridgeState,
         prefs,
-        capture_batches: receipts.batches, unconfirmed: [...unconfirmedOps.values(), ...receipts.uncertain]
+        ...taskSnapshot()
       });
     });
     return true;
@@ -831,15 +849,26 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     return true;
   }
   if (message?.type === "bridge_rpc" && message.action && typeof message.action === "object") {
+    const { action } = message;
+    const op = action.kind === "external_operation" ? action.operation?.op : null;
     if (message.action.kind === "submit_capture") {
       void receipts.submit(message, (action, id) => sendBridgeRpc(action, BRIDGE_RPC_TIMEOUT_MS, id)).then(respond);
+    } else if (message.task_read === true && (action.kind === "get_job" || op === "get")) {
+      void sendBridgeRpc(action, BRIDGE_RPC_TIMEOUT_MS, uuidv7(), true).then(respond);
+    } else if (["dispatch", "publish", "inspect", "get", "cancel"].includes(op)) {
+      const observe = (op === "dispatch" || op === "publish") && relayReceipts.observe(action, action.operation.operation_id);
+      void sendBridgeRpc(action).then((frame) => {
+        if (observe) observe({ result: frame.result, finished: true });
+        else relayReceipts.accept(action, frame.result);
+        respond(frame);
+      });
     } else {
       void sendBridgeRpc(message.action).then(respond);
     }
     return true;
   }
   if (message?.type === "relay_import" && typeof sender.url === "string") {
-    void hydrateUnconfirmedOps().then(() => importRelay(message)).then(respond);
+    void Promise.all([hydrateUnconfirmedOps(), relayReceipts.restore()]).then(() => importRelay(message)).then(respond);
     return true;
   }
   if (message?.type === "capture_acknowledge_unknown") {
@@ -871,9 +900,9 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         }
         persistUnconfirmedOps();
         broadcastBridgeState();
-        respond({ ok: true, state: bridgeState, capture_batches: receipts.batches, unconfirmed: [...unconfirmedOps.values(), ...receipts.uncertain] });
+        respond({ ok: true, state: bridgeState, ...taskSnapshot() });
       } else {
-        respond({ ok: false, state: bridgeState, capture_batches: receipts.batches, unconfirmed: [...unconfirmedOps.values(), ...receipts.uncertain] });
+        respond({ ok: false, state: bridgeState, ...taskSnapshot() });
       }
     });
     return true;
@@ -918,6 +947,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
 registerDevReload(chrome);
 void hydrateUnconfirmedOps();
 void receipts.restore().catch(() => {});
+void relayReceipts.restore();
 void sniffer.hydrate();
 void open();
 void syncPassiveObservers();

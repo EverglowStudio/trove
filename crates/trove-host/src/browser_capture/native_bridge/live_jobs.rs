@@ -145,6 +145,42 @@ impl BridgeRuntime {
         )
     }
 
+    // Resolve an entry name only for an exact command lookup. The periodic
+    // node-wide snapshot must not enumerate source names or fetch each source.
+    async fn job_title(&self, node: &str, job: &Job) -> Option<String> {
+        let key = api::Key {
+            kind: "source".into(),
+            id: job.source_id.clone(),
+            ..Default::default()
+        };
+        let (record, workspace) = if node == self.local_node_id {
+            (
+                self.management.store.get(key).await.ok()?,
+                &self.local_destination.workspace_id,
+            )
+        } else {
+            let remote = self.remotes.iter().find(|r| r.node_id == node)?;
+            let record = tokio::time::timeout(Duration::from_millis(1200), remote.rpc.get(key))
+                .await
+                .ok()?
+                .ok()?
+                .into_owned();
+            (record, &remote.workspace_id)
+        };
+        let record::Value::Source(source) = record.value? else {
+            return None;
+        };
+        let name = source.entry_name.trim();
+        (source.id == job.source_id
+            && source.provider == job.provider_id
+            && source.workspace_id == *workspace
+            && !name.is_empty()
+            && name.len() <= 240
+            && !name.contains(['/', '\\', ':', '?', '#', '='])
+            && !name.contains(char::is_control))
+        .then(|| name.to_owned())
+    }
+
     pub(super) async fn get_job(&self, node: &str, command_id: &str) -> BridgeResult {
         let job = if node == self.local_node_id {
             self.management.job(command_id).await.ok()
@@ -177,9 +213,14 @@ impl BridgeRuntime {
             None
         };
         match job {
-            Some(job) if job.command_id == command_id => BridgeResult::JobUpdated {
-                job: self.observe_job(node, &job).await,
-            },
+            Some(job) if job.command_id == command_id => {
+                let (mut job, title) =
+                    tokio::join!(self.observe_job(node, &job), self.job_title(node, &job));
+                if let Some(title) = title {
+                    job.title = title;
+                }
+                BridgeResult::JobUpdated { job }
+            }
             _ => BridgeResult::Error {
                 code: BridgeErrorCode::NotFound,
                 block_reason: None,
@@ -396,6 +437,42 @@ mod tests {
             .cancel(&ids[JOBS_PER_NODE])
             .await
             .unwrap();
+        let last = &ids[JOBS_PER_NODE];
+        assert!(
+            !runtime
+                .collect_snapshot()
+                .await
+                .jobs
+                .iter()
+                .any(|job| &job.command_id == last)
+        );
+        let BridgeResult::JobUpdated { job } = runtime.get_job(&runtime.local_node_id, last).await
+        else {
+            panic!("missing capture outside the history page");
+        };
+        assert_eq!(job.title, "sample");
+        assert_eq!(job.state, BridgeJobState::Cancelled);
+        assert_eq!(&job.command_id, last);
+        let mut original = runtime.management.job(last).await.unwrap();
+        original.provider_id = "other".into();
+        assert_eq!(
+            runtime.job_title(&runtime.local_node_id, &original).await,
+            None
+        );
+        let sensitive = runtime
+            .ensure_local_source(
+                "trove.browser",
+                "media:masked",
+                "https://fixture.example/file?sig=private",
+            )
+            .await
+            .unwrap();
+        original.provider_id = sensitive.provider;
+        original.source_id = sensitive.id;
+        assert_eq!(
+            runtime.job_title(&runtime.local_node_id, &original).await,
+            None
+        );
         drop(runtime);
         host.close().await.unwrap();
     }

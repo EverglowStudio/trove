@@ -1,7 +1,35 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { captureBatch, CaptureReceipts } from "../capture-receipts.js";
+import { captureBatch, CaptureReceipts, RelayReceipts } from "../capture-receipts.js";
 import { uuidv7 } from "../uuidv7.js";
+
+test("scoped relay adoption follows only the matched receipt and projects no selection or raw diagnostics", async () => {
+  const { storage } = fixture();
+  const journal = new RelayReceipts(storage, () => {});
+  await journal.restore();
+  const ref = { target_node_id: "node", provider: "trove.relay", operation_id: uuidv7() };
+  const action = { ...ref, operation: { op: "get", operation_id: ref.operation_id } };
+  const result = (fields) => ({ type: "external_operation", result: {
+    ...ref, state: "accepted", revision: 5, target: "private-target", selection_json: "private-selection",
+    quote: { display_name: "https://fixture.example/?key=private", quote_digest: "private-digest" },
+    ...fields
+  } });
+  journal.accept(action, result());
+  assert.deepEqual(journal.tasks, []);
+  const observe = journal.observe(ref, uuidv7());
+  observe({ adopted: true, result: result() });
+  assert.equal(journal.tasks.length, 1);
+  assert.equal(journal.tasks[0].operation_id, ref.operation_id);
+  observe({ result: result({ error_message: "private-diagnostic" }), finished: true });
+  assert.equal(journal.tasks[0].receipt.error, "failed");
+  assert.doesNotMatch(JSON.stringify(journal.tasks), /private|https:/);
+  for (const fields of [{ revision: 4 }, { provider: "other" }, { target_node_id: "other" }, { operation_id: uuidv7() }]) {
+    journal.accept(action, result({ ...fields, published_file_id: uuidv7() }));
+    assert.equal(journal.tasks[0].receipt.published, false);
+  }
+  journal.accept(action, result({ revision: 6, error_message: "inspection_rejected" }));
+  assert.equal(journal.tasks[0].receipt.error, "inspection_rejected");
+});
 
 function fixture() {
   let data = {};

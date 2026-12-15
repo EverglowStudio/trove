@@ -1,87 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { uuidv7 } from "../uuidv7.js";
+import { bootBackground } from "./background-fixture.mjs";
 import { registerSiteAdapter, resetSiteAdapters } from "../adapters/registry.js";
 
 let seq = 0;
-
-async function bootBackground(t, { sessionStorage = {}, permittedOrigins = null } = {}) {
-  const prevChrome = globalThis.chrome;
-  const listeners = {
-    onInstalled: [],
-    onStartup: [],
-    onAlarm: [],
-    onMessage: [],
-    onMessageExternal: [],
-    portMessage: [],
-    portDisconnect: []
-  };
-  const postedToNative = [];
-  const hello = Promise.withResolvers();
-  const bridgeRequest = Promise.withResolvers();
-  const pushedToUi = [];
-  const storage = { nativeBrowserId: "01941234-5678-7abc-8def-0123456789ab" };
-  const extId = "a".repeat(32);
-
-  const port = {
-    onMessage: { addListener: (fn) => listeners.portMessage.push(fn) },
-    onDisconnect: { addListener: (fn) => listeners.portDisconnect.push(fn) },
-    postMessage: (msg) => {
-      postedToNative.push(msg);
-      if (msg.type === "hello") hello.resolve();
-      if (msg.type === "bridge_request") bridgeRequest.resolve(msg);
-    },
-    disconnect: () => {}
-  };
-
-  globalThis.chrome = {
-    runtime: {
-      id: extId,
-      getManifest: () => ({ manifest_version: 3, name: "Trove", version: "0.6.20" }),
-      getURL: (p) => `chrome-extension://${extId}/${p}`,
-      reload: () => {},
-      connectNative: () => port,
-      onInstalled: { addListener: (fn) => listeners.onInstalled.push(fn) },
-      onStartup: { addListener: (fn) => listeners.onStartup.push(fn) },
-      onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
-      onMessageExternal: { addListener: (fn) => listeners.onMessageExternal.push(fn) },
-      sendMessage: (msg) => { pushedToUi.push(msg); return Promise.resolve(); }
-    },
-    management: {
-      getSelf: async () => ({ id: extId, installType: "development" })
-    },
-    permissions: permittedOrigins ? {
-      contains: async ({ origins }) => origins.every((o) => permittedOrigins.has(o))
-    } : undefined,
-    storage: {
-      local: {
-        setAccessLevel: async () => {},
-        get: async (k) => ({ [k]: storage[k] }),
-        set: async (obj) => { Object.assign(storage, obj); }
-      },
-      session: {
-        get: async (k) => ({ [k]: sessionStorage[k] }),
-        set: async (obj) => { Object.assign(sessionStorage, obj); }
-      }
-    },
-    alarms: {
-      create: async () => {},
-      onAlarm: { addListener: (fn) => listeners.onAlarm.push(fn) }
-    },
-    action: {
-      setBadgeText: async () => {},
-      setBadgeBackgroundColor: async () => {}
-    }
-  };
-  t.after(() => {
-    globalThis.chrome = prevChrome;
-    resetSiteAdapters();
-  });
-
-  const mod = await import(`../background.js?sec=${++seq}`);
-  await hello.promise;
-  return { mod, listeners, postedToNative, pushedToUi, extId, sessionStorage, bridgeRequest: bridgeRequest.promise };
-}
 
 test("background rejects content scripts on privileged bridge/sniff messages while accepting sanitized main-frame passive_observation", async (t) => {
   const { listeners, pushedToUi, extId } = await bootBackground(t);
@@ -443,9 +366,8 @@ test("background records external_operation_uncertain in unconfirmedOps, persist
   const genericRecPending = new Promise((resolve) => {
     rebooted.listeners.onMessage[0]({ type: "bridge_reconcile_unconfirmed" }, popupSender, resolve);
   });
-  await new Promise((r) => setTimeout(r, 5));
-  const stateReq = rebooted.postedToNative.find((m) => m.action?.kind === "get_bridge_state");
-  assert.ok(stateReq);
+  const stateReq = await rebooted.bridgeRequest;
+  assert.equal(stateReq.action.kind, "get_bridge_state");
   rebooted.listeners.portMessage[0]({
     version: 1,
     type: "bridge_response",
@@ -456,41 +378,31 @@ test("background records external_operation_uncertain in unconfirmedOps, persist
   assert.equal(genericRec.ok, true);
   assert.equal(genericRec.unconfirmed.length, 1);
 
-  // Confirmed `op: "get"` response reconciles and clears that exact operation_id!
-  const getPending = new Promise((resolve) => {
-    rebooted.listeners.onMessage[0]({
-      type: "bridge_rpc",
-      action: {
-        kind: "external_operation",
-        target_node_id: "nas-remote-1",
-        provider: "trove.relay-provider",
-        operation: { op: "get", operation_id: opId }
-      }
-    }, popupSender, resolve);
-  });
-  const getReq = rebooted.postedToNative.find((m) => m.action?.operation?.op === "get");
-  assert.ok(getReq);
-  rebooted.listeners.portMessage[0]({
-    version: 1,
-    type: "bridge_response",
-    request_id: getReq.request_id,
-    result: {
-      type: "external_operation",
-      result: {
-        target_node_id: "nas-remote-1",
-        provider: "trove.relay-provider",
-        operation_id: opId,
-        command_id: cmdId,
-        revision: 4,
-        state: "accepted"
-      }
-    }
-  });
-  await getPending;
-  const snapAfterGet = await new Promise((resolve) => {
-    rebooted.listeners.onMessage[0]({ type: "bridge_snapshot" }, popupSender, resolve);
-  });
-  assert.equal(snapAfterGet.unconfirmed.length, 0);
+  // Passive reads for the task list must not acknowledge an uncertain write.
+  for (const task_read of [true, false]) {
+    const getPending = new Promise((resolve) => {
+      rebooted.listeners.onMessage[0]({
+        type: "bridge_rpc", task_read, action: {
+          kind: "external_operation", target_node_id: "nas-remote-1", provider: "trove.relay-provider",
+          operation: { op: "get", operation_id: opId }
+        }
+      }, popupSender, resolve);
+    });
+    const getReq = rebooted.postedToNative.at(-1);
+    assert.equal(getReq.action.operation.op, "get");
+    rebooted.listeners.portMessage[0]({
+      version: 1, type: "bridge_response", request_id: getReq.request_id,
+      result: { type: "external_operation", result: {
+        target_node_id: "nas-remote-1", provider: "trove.relay-provider",
+        operation_id: opId, command_id: cmdId, revision: 4, state: "accepted"
+      } }
+    });
+    assert.equal((await getPending).result.result.operation_id, opId);
+    const snapAfterGet = await new Promise((resolve) => {
+      rebooted.listeners.onMessage[0]({ type: "bridge_snapshot" }, popupSender, resolve);
+    });
+    assert.equal(snapAfterGet.unconfirmed.length, task_read ? 1 : 0);
+  }
 });
 
 test("background installs extension-only declarative Referer preview rules, gates bridge connection confirmation & reconnect, runs SPA observation queries, and bounds viewModeBySite", async (t) => {

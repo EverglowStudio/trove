@@ -1,4 +1,5 @@
 import { captureBatch } from "./capture-receipts.js";
+import { createImportTasks } from "./popup-tasks.js";
 import { uuidv7 } from "./uuidv7.js";
 import { canRetryPublication, hasPaidPreview, relayPublicationName } from "./relay-import.js";
 import { networkUrl, prepareCapture } from "./protocol.js";
@@ -116,15 +117,6 @@ const SUB_BLOCK_LABELS = Object.freeze({
   missing_route: "所选远端节点缺少可用网络线路。",
   no_ready_account: "所选远端节点没有该站点的就绪账号凭据。",
   ambiguous_account: "存在多个就绪账号，请在下方选择要绑定的账号。"
-});
-
-const JOB_STATE_LABELS = Object.freeze({
-  pending: ["排队中", "pending"],
-  running: ["进行中", "pending"],
-  completed: ["已完成", "positive"],
-  failed: ["失败", "attention"],
-  cancelled: ["已取消", "neutral"],
-  paused: ["已暂停", "neutral"]
 });
 
 export function formatBytes(bytes) {
@@ -254,6 +246,8 @@ export function initUnifiedUi({
   let bridgeState = { host_connected: false, nodes: [], preferences: {}, jobs: [] };
   let unconfirmedOps = [];
   let captureBatches = [];
+  let relayImports = [];
+  const importTasks = createImportTasks({ doc, api, formatBytes, refreshBridgeState });
   let uiPrefs = { minImageDimension: DEFAULT_MIN_IMAGE_DIMENSION, autoCollapseOnSubmit: false, viewModeBySite: {} };
 
   let currentDescriptor = null;
@@ -2537,183 +2531,8 @@ export function initUnifiedUi({
     }
   }
 
-  function renderReceipts(list, jobs) {
-    const labels = { unsent: "未发送", rejected: "提交被拒", submitted: "已建单", admitted: "已准入", unknown: "结果未知" };
-    const cancelled = { cancelled: "已撤销", already_settled: "撤销前已结束", failed: "撤销失败", unknown: "撤销结果未知" };
-    const timing = (label, value) => value == null ? null : `${label} ${value} ms`;
-    for (const batch of [...captureBatches].reverse()) {
-      const card = doc.createElement("li");
-      card.className = "task-card";
-      const heading = doc.createElement("strong");
-      heading.textContent = `采集批次 · ${new Date(batch.clicked_at_ms).toLocaleString()} · ${batch.target_node_id}`;
-      card.append(heading);
-      const line = (...parts) => {
-        const text = doc.createElement("p");
-        text.className = "detail";
-        text.textContent = parts.filter(Boolean).join(" · ");
-        card.append(text);
-      };
-      line(batch.id, timing("选定", batch.selection_ms), timing("准备", batch.prepare_ms), timing("编码", batch.encode_ms));
-      for (const entry of batch.entries) {
-        line(`采集 ${entry.capture_key}`, `请求 ${entry.request_id}`, timing("后台", entry.worker_ms),
-          timing("桥接往返", entry.roundtrip_ms), timing("规划", entry.plan_ms), timing("宿主", entry.elapsed_ms));
-        for (const command of entry.commands) {
-          const job = jobs.find((j) => j.node_id === batch.target_node_id && j.command_id === command.command_id);
-          line(`第 ${command.ordinals.join("、")} 项`, labels[command.admission], cancelled[command.cancellation],
-            job && JOB_STATE_LABELS[job.state]?.[0], command.error, command.error_id, command.command_id,
-            timing("来源", command.source_ms), timing("提交", command.submit_ms),
-            timing("启动", command.start_ms), timing("撤销", command.cancel_ms));
-          if (command.admission === "unsent" || command.admission === "rejected") continue;
-          const check = doc.createElement("button");
-          check.type = "button";
-          check.className = "small-btn";
-          check.textContent = "查询原命令";
-          check.addEventListener("click", async () => {
-            check.disabled = true;
-            const result = await api.runtime.sendMessage({ type: "bridge_rpc", action: {
-              kind: "get_job", node_id: batch.target_node_id, command_id: command.command_id
-            } }).catch(() => null);
-            const found = result?.result?.job;
-            if (found?.node_id === batch.target_node_id && found.command_id === command.command_id) {
-              bridgeState.jobs = [found, ...(bridgeState.jobs ?? []).filter((j) =>
-                j.node_id !== found.node_id || j.command_id !== found.command_id)];
-              renderTasks();
-            } else {
-              check.disabled = false;
-              check.textContent = "查询未确认，重新核对";
-            }
-          });
-          card.append(check);
-        }
-        if (entry.checked && !entry.acknowledged && entry.commands.some((c) =>
-          c.admission === "unknown" || c.cancellation === "unknown")) {
-          const acknowledge = doc.createElement("button");
-          acknowledge.type = "button";
-          acknowledge.className = "small-btn";
-          acknowledge.textContent = "保留未知记录，解除新提交限制";
-          acknowledge.addEventListener("click", async () => {
-            await api.runtime.sendMessage({ type: "capture_acknowledge_unknown", requestId: entry.request_id });
-          });
-          card.append(acknowledge);
-        }
-      }
-      list.append(card);
-    }
-  }
-
   function renderTasks() {
-    const jobs = bridgeState.jobs ?? [];
-    const activeJobs = jobs.filter((j) => j.state === "pending" || j.state === "running");
-
-    const badge = el("tasks-badge");
-    if (badge) {
-      badge.hidden = activeJobs.length === 0;
-      badge.textContent = String(activeJobs.length);
-    }
-
-    const miniBar = el("mini-job-bar");
-    if (miniBar) {
-      const latest = activeJobs[0] ?? jobs[0];
-      if (!latest) {
-        miniBar.hidden = true;
-      } else {
-        miniBar.hidden = false;
-        const pct = latest.percent;
-        const speed = latest.speed_bps ? ` · ${formatBytes(latest.speed_bps)}/s` : "";
-        el("mini-job-text").textContent = `${latest.title} · ${latest.phase}${pct == null ? "" : ` (${pct}%)`}${speed}`;
-        const fill = el("mini-job-fill");
-        if (fill?.style) fill.style.width = `${Math.min(100, Math.max(0, pct))}%`;
-      }
-    }
-
-    const empty = el("tasks-empty");
-    const list = el("tasks-list");
-    if (!list) return;
-    list.replaceChildren();
-    renderReceipts(list, jobs);
-    if (!jobs.length && !captureBatches.length) {
-      if (empty) empty.hidden = false;
-      return;
-    }
-    if (empty) empty.hidden = true;
-    for (const job of jobs) {
-      const li = doc.createElement("li");
-      li.className = "task-card";
-      const head = doc.createElement("div");
-      head.className = "task-head";
-      const title = doc.createElement("strong");
-      title.textContent = job.title;
-      const [label, tone] = JOB_STATE_LABELS[job.state] ?? [job.state, "neutral"];
-      const pill = doc.createElement("span");
-      pill.className = "status-badge";
-      pill.dataset.tone = tone;
-      pill.textContent = label;
-      head.append(title, pill);
-
-      const meta = doc.createElement("p");
-      meta.className = "detail";
-      const pctText = job.percent != null ? `${job.percent}%` : "";
-      const speedText = job.speed_bps == null ? "" : job.speed_bps === 0 ? "0 B/s" : `${formatBytes(job.speed_bps)}/s`;
-      const progress = job.progress;
-      const itemsText = job.items_total > 0 ? `${job.items_done}/${job.items_total} 项${progress?.targets_final ? "" : "（已知）"}` : "";
-      const bytes = (n) => n === 0 ? "0 B" : formatBytes(n);
-      const size = (done, total, estimated) => done == null ? "" :
-        `${bytes(done)} / ${total == null ? "总量未知" : (estimated ? "约 " : "") + bytes(total)}`;
-      const observed = job.updated_at_ms ? `观测变化 ${new Date(job.updated_at_ms).toLocaleString()}` : "";
-      const source = progress?.source_bytes != null ? `源下载 ${size(progress.source_bytes, progress.source_total, progress.source_estimated)}` : "";
-      const written = job.state === "completed" ? `已发布 ${bytes(job.bytes_done)}` :
-        size(job.bytes_done, job.bytes_total, progress?.estimated);
-      meta.textContent = [job.node_id, job.provider, job.phase, pctText, written, source, speedText, itemsText,
-        observed, job.error_code, progress?.error_id, progress?.attempt != null ? `尝试 ${progress.attempt}` : ""]
-        .filter(Boolean).join(" · ");
-
-      const actions = doc.createElement("div");
-      actions.className = "task-actions";
-      if (job.can_cancel) {
-        const cancelBtn = doc.createElement("button");
-        cancelBtn.type = "button";
-        cancelBtn.className = "small-btn";
-        cancelBtn.textContent = "取消";
-        cancelBtn.addEventListener("click", async () => {
-          await api.runtime.sendMessage({
-            type: "bridge_rpc",
-            action: { kind: "job_action", node_id: job.node_id, command_id: job.command_id, job_action: "cancel" }
-          });
-          await refreshBridgeState();
-        });
-        actions.append(cancelBtn);
-      }
-      if (job.can_retry) {
-        const retryBtn = doc.createElement("button");
-        retryBtn.type = "button";
-        retryBtn.className = "small-btn";
-        retryBtn.textContent = "重试";
-        retryBtn.addEventListener("click", async () => {
-          await api.runtime.sendMessage({
-            type: "bridge_rpc",
-            action: { kind: "job_action", node_id: job.node_id, command_id: job.command_id, job_action: "retry" }
-          });
-          await refreshBridgeState();
-        });
-        actions.append(retryBtn);
-      }
-      if (job.state === "completed" && job.local_date_type_path) {
-        const locateBtn = doc.createElement("button");
-        locateBtn.type = "button";
-        locateBtn.className = "small-btn";
-        locateBtn.textContent = "在 Finder 中定位";
-        locateBtn.addEventListener("click", async () => {
-          await api.runtime.sendMessage({
-            type: "bridge_rpc",
-            action: { kind: "locate_local_item", path: job.local_date_type_path }
-          });
-        });
-        actions.append(locateBtn);
-      }
-      li.append(head, meta);
-      if (actions.children.length) li.append(actions);
-      list.append(li);
-    }
+    importTasks.update({ connected: bridgeConnected, state: bridgeState, captures: captureBatches, relays: relayImports });
   }
 
   function applyBridgePush(connected, nextState, nextUnconfirmed) {
@@ -2740,6 +2559,7 @@ export function initUnifiedUi({
       if (snap?.state) bridgeState = snap.state;
       if (Array.isArray(snap?.unconfirmed)) unconfirmedOps = snap.unconfirmed;
       if (Array.isArray(snap?.capture_batches)) captureBatches = snap.capture_batches;
+      if (Array.isArray(snap?.relay_imports)) relayImports = snap.relay_imports;
       if (snap?.prefs) {
         uiPrefs = {
           minImageDimension: DEFAULT_MIN_IMAGE_DIMENSION,
@@ -3604,6 +3424,7 @@ export function initUnifiedUi({
   const onRuntimePush = (message) => {
     if (message?.type === "bridge_state_push") {
       if (Array.isArray(message.capture_batches)) captureBatches = message.capture_batches;
+      if (Array.isArray(message.relay_imports)) relayImports = message.relay_imports;
       applyBridgePush(message.connected, message.state, message.unconfirmed);
     }
   };
@@ -3623,6 +3444,7 @@ export function initUnifiedUi({
   api?.tabs?.onActivated?.addListener?.(onTabActivated);
   api?.tabs?.onUpdated?.addListener?.(onTabUpdated);
   win?.addEventListener?.("pagehide", () => {
+    importTasks.close();
     api?.runtime?.onMessage?.removeListener?.(onRuntimePush);
     api?.tabs?.onActivated?.removeListener?.(onTabActivated);
     api?.tabs?.onUpdated?.removeListener?.(onTabUpdated);

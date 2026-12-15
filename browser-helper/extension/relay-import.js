@@ -74,6 +74,7 @@ function stopped(receipt, manualInspection = false) {
 // Share only the in-flight promise. Every later click consults the host again.
 export function createRelayImport({
   sendBridgeRpc,
+  observeImport,
   isUnconfirmed = () => false,
   now = Date.now,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -110,14 +111,18 @@ export function createRelayImport({
     const retryKey = failed && JSON.stringify([failed.operation_id, failed.job_command_id,
       failed.revision, failed.ready_digest, failed.quote.display_name, select.route_mode]);
     if (!pending.has(key)) {
-      const promise = run(action, resume?.operation_id, failed).finally(() => pending.delete(key));
+      const observe = observeImport?.(action, resume?.operation_id ?? select.operation_id);
+      const promise = run(action, resume?.operation_id, failed, observe).then((frame) => {
+        observe?.({ result: frame.result, finished: true });
+        return frame;
+      }).finally(() => pending.delete(key));
       pending.set(key, { retryKey, promise });
     }
     const current = pending.get(key);
     return current.retryKey === retryKey ? current.promise : Promise.resolve(errorReply("conflict"));
   };
 
-  async function run({ target_node_id, provider, operation: select }, resumeId, failed) {
+  async function run({ target_node_id, provider, operation: select }, resumeId, failed, observe) {
     const accountKey = JSON.stringify([target_node_id, provider, select.account_id ?? null]);
     const route = select.route_mode ? { route_mode: select.route_mode } : {};
     const rpc = async (operation) => {
@@ -147,6 +152,8 @@ export function createRelayImport({
     if (resumeId && receipt?.operation_id !== resumeId) return errorReply("conflict", resumeId, scoped);
     let frame = { ...scoped, result: { type: "external_operation", result: receipt } };
     const operation_id = receipt?.operation_id ?? select.operation_id;
+    // The scoped list may have resolved the click to an existing operation.
+    if (receipt) observe?.({ result: frame.result, adopted: true });
     const conflict = () => errorReply("conflict", operation_id, frame);
 
     async function get() {
@@ -166,6 +173,7 @@ export function createRelayImport({
         return false;
       }
       if (operation.op === "dispatch" && !currentQuote(receipt.quote, now)) return false;
+      if (operation.op === "publish") observe?.({ publishing: true });
       frame = await rpc(operation);
       const result = frame?.result;
       const next = result?.type === "external_operation" && result.result;
@@ -183,6 +191,8 @@ export function createRelayImport({
         return false;
       }
       receipt = next;
+      // Publish additionally verifies its job ID below before the final view.
+      if (operation.op !== "publish") observe?.({ result });
       return true;
     }
 
