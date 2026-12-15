@@ -141,10 +141,16 @@ struct TestHost {
 
 impl TestHost {
     async fn open_in(root: tempfile::TempDir) -> Self {
+        Self::open_with_time(root, None).await
+    }
+    async fn open_with_time(root: tempfile::TempDir, clock: Option<i64>) -> Self {
         let url = format!("sqlite:{}", root.path().join("management.db").display());
         let owner = Owner::open(&url).await.unwrap();
         let platform = Arc::new(Store::open(&url).await.unwrap());
         let mut store = ManagementStore::open(&platform).await.unwrap();
+        if let Some(now) = clock {
+            store = store.with_clock(Arc::new(move || now));
+        }
         store.attach_owner(&owner);
         let logs = root.path().join("logs");
         let cas = root.path().join("cas");
@@ -1902,7 +1908,9 @@ async fn subscription_run_namespace_isolation_and_credential_keys_have_zero_coll
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn initial_window_five_modes_utc_freezing_cross_month_retry_and_backfill_isolation() {
-    let mut host = TestHost::open().await;
+    let fixed = utc_ms("2026-12-01T00:00:00Z");
+    let mut host =
+        TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(fixed)).await;
     let meta = capable_metadata();
     host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
     let node = host.management.store.node_id.clone();
@@ -1973,7 +1981,7 @@ async fn initial_window_five_modes_utc_freezing_cross_month_retry_and_backfill_i
         .unwrap();
 
     let root = host.close().await;
-    let mut host = TestHost::open_in(root).await;
+    let mut host = TestHost::open_with_time(root, Some(fixed)).await;
     let library = Library::local(host.owner.clone(), SPACE);
     let default_item = library
         .catalog()
@@ -6664,3 +6672,5 @@ async fn deferred_local_peer_records_account_waiter_and_wakes_immediately_on_gua
 
     host.close().await;
 }
+
+mod continuous_history;
