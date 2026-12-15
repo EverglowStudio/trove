@@ -1444,6 +1444,7 @@ pub(crate) struct RetryScan {
 pub(crate) enum Admission {
     Scheduled,
     History,
+    #[cfg(test)]
     Ordinary,
     Manual,
     AutoCancelPull,
@@ -1608,6 +1609,7 @@ impl ManagementStore {
     ) -> Result<Option<runs::Model>> {
         let history = matches!(admission, Admission::History);
         let ordinary_only = !matches!(admission, Admission::Scheduled | Admission::History);
+        let requires_full_pull = ordinary_only && !matches!(admission, Admission::Manual);
         let state = state_in(tx, key).await?;
         if let Some(command) = &state.active_command_id {
             if ordinary_only || history {
@@ -1822,7 +1824,7 @@ impl ManagementStore {
                         }
                     }
                     if ext_ref.head_only {
-                        if matches!(admission, Admission::Ordinary | Admission::AutoCancelPull) {
+                        if requires_full_pull {
                             return Err(Error::Invalid(
                                 "head_only initial window cannot prove auto-cancel completion",
                             ));
@@ -1906,7 +1908,7 @@ impl ManagementStore {
         )?;
         let mut verified_siblings = 0u32;
         if let (Some(scan), Some(ext)) = (scan, &ext)
-            && !matches!(admission, Admission::Ordinary | Admission::AutoCancelPull)
+            && !requires_full_pull
             && !ext_dirty
             && !run_ctx.head_only
             && window.is_none()
