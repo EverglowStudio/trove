@@ -2,6 +2,7 @@
 
 pub mod comics;
 mod convert;
+pub mod file_thumbnails;
 pub mod images;
 pub mod library;
 pub mod reader;
@@ -10,6 +11,7 @@ pub mod source;
 pub mod types;
 
 pub use comics::*;
+pub use file_thumbnails::*;
 pub use images::*;
 pub use library::*;
 pub use reader::*;

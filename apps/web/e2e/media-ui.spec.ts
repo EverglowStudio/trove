@@ -177,21 +177,33 @@ test("GIF clock draws frame-specific pixels and direct replacement drains old pi
 
 test("selected files paginate with at most four real thumbnail surfaces", async ({ page }) => {
   await boot(page);
-  await page.getByLabel("Choose media files").setInputFiles(["image-rgb", "image-orientation", "image-alpha", "image-icc", "image-animation"].map(id => sample(id).path));
-  await expect(page.getByRole("navigation", { name: "Media files", exact: true }).getByRole("button")).toHaveCount(4);
-  await expect.poll(() => page.locator(".file-thumbnail canvas").count()).toBe(4);
+  const settled = async (retained: number, retired: number) => {
+    await expect(page.locator(".file-thumbnail canvas")).toHaveCount(retained);
+    await expect.poll(() => page.evaluate(() => window.__troveUi.thumbnails())).toMatchObject({
+      retained, draining: 0, working: false, failure: null,
+      lastClosed: Array.from({ length: retired }, () => closedThumbnail),
+    });
+  };
+  const picker = page.getByLabel("Choose media files");
+  const rows = page.getByRole("navigation", { name: "Media files", exact: true }).getByRole("button");
+  await picker.setInputFiles(["image-rgb", "image-orientation", "image-alpha", "image-icc", "image-animation"].map(id => sample(id).path));
+  await expect(rows).toHaveCount(4);
+  await settled(4, 0);
   await page.getByRole("button", { name: "Next files", exact: true }).click();
-  await expect(page.getByRole("navigation", { name: "Media files", exact: true }).getByRole("button")).toHaveCount(1);
-  await expect.poll(() => page.locator(".file-thumbnail canvas").count()).toBe(1);
+  await expect(rows).toHaveCount(1);
+  await settled(1, 4);
   await page.getByRole("button", { name: "Previous files", exact: true }).click();
-  await expect.poll(() => page.locator(".file-thumbnail canvas").count()).toBe(4);
+  await settled(4, 1);
+
+  await expect(page.getByRole("button", { name: "Open files", exact: true })).toBeEnabled();
+  // The archive occupies its visible position. The fifth image belongs to the next page.
+  await picker.setInputFiles(["image-rgb", "comic-cbz", "image-alpha", "image-icc", "image-animation"].map(id => sample(id).path));
+  await expect(rows).toHaveCount(4);
+  await settled(3, 4);
+  await expect(rows.nth(1).locator("canvas")).toHaveCount(0);
   await page.getByRole("button", { name: "Close", exact: true }).click();
   await closed(page);
-  await expect(page.locator(".file-thumbnail canvas")).toHaveCount(0);
-  await expect.poll(() => page.evaluate(() => window.__troveUi.thumbnails())).toMatchObject({ retained: 0, draining: 0, working: false, failure: null });
-  for (const budget of await page.evaluate(() => window.__troveUi.thumbnails().lastClosed)) {
-    expect(budget).toEqual(closedThumbnail);
-  }
+  await settled(0, 3);
 });
 
 test("CBZ: natural index, real oriented pages, double/RTL/strip, broken page and drain", async ({ page }, info) => {

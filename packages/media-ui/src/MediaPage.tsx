@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
 import { ComicControls, ImageControls } from "./VisualControls.tsx";
 import type { VisualProps } from "./VisualControls.tsx";
-import type { MediaCommand, MediaState } from "./bindings.ts";
+import type { FileThumbnailPage, MediaCommand, MediaState } from "./bindings.ts";
 
 export interface OpenItem { id: string; name: string; size: number; location: "This device" | "Media channel" }
 export interface RemoteDraft { path: string; version: string; size: string; name: string }
@@ -21,6 +21,7 @@ export interface MediaPageProps extends VisualProps {
   onFiles(files: File[]): void;
   onRemote(draft: RemoteDraft): void;
   onSelect(id: string): void;
+  filePage(total: number, page: number): FileThumbnailPage;
   onThumbnail(id: string, mount: HTMLElement | null): void;
   onClose(): void;
   onCommand(command: MediaCommand): void;
@@ -50,8 +51,9 @@ export function MediaPage(props: MediaPageProps) {
   const [seekDraft, setSeekDraft] = useState<number | null>(null);
   const [filePage, setFilePage] = useState(0);
   useEffect(() => setFilePage(0), [props.items]);
-  const pageCount = Math.max(1, Math.ceil(props.items.length / 4));
-  const visibleItems = props.items.slice(Math.min(filePage, pageCount - 1) * 4, (Math.min(filePage, pageCount - 1) + 1) * 4);
+  const range = useMemo(() => props.runtime === "ready" && props.items.length > 0
+    ? props.filePage(props.items.length, filePage) : null, [props.runtime, props.filePage, props.items.length, filePage]);
+  const visibleItems = range ? props.items.slice(range.start, range.end) : [];
   const active = props.items.find(item => item.id === props.selectedId);
   const state = props.state;
   const comicFailure = props.comic?.error && state?.phase !== "Closed" ? (props.comic.error.variant === "Unsupported" ? "Unsupported" : "Failed") : null;
@@ -89,10 +91,10 @@ export function MediaPage(props: MediaPageProps) {
         {visibleItems.map(item => <FileRow key={item.id} item={item} selected={item.id === props.selectedId}
           busy={props.busy} onSelect={props.onSelect} onThumbnail={props.onThumbnail} />)}
       </nav> : <div className="library-empty"><p>Your open files appear here.</p><p>Drop images, comic archives or videos to begin. Select a video with its WebVTT files to add subtitles.</p></div>}
-      {props.items.length > 4 && <nav className="file-pagination" aria-label="File pages">
-        <button className="button" disabled={filePage === 0} onClick={() => setFilePage(page => page - 1)}>Previous files</button>
-        <span>{filePage + 1} / {pageCount}</span>
-        <button className="button" disabled={filePage >= pageCount - 1} onClick={() => setFilePage(page => page + 1)}>Next files</button>
+      {range && range.pageCount > 1 && <nav className="file-pagination" aria-label="File pages">
+        <button className="button" disabled={range.index === 0} onClick={() => setFilePage(range.index - 1)}>Previous files</button>
+        <span>{range.index + 1} / {range.pageCount}</span>
+        <button className="button" disabled={range.index + 1 === range.pageCount} onClick={() => setFilePage(range.index + 1)}>Next files</button>
       </nav>}
       <div className="library-footnote"><span className="privacy-dot" /> Local files stay on this device.</div>
     </aside>

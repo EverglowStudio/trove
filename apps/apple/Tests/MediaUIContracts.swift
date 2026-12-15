@@ -181,6 +181,51 @@ final class MediaUIContracts: XCTestCase {
         XCTAssertEqual(media.snapshot().budget.inFlight, 0)
     }
 
+    func testSelectedFileThumbnailReplacementDrainsBeforeReopen() async throws {
+        let strip = FileThumbnails()
+        let archive = try fixture("comic/pages.cbz")
+        let alpha = try fixture("image/alpha.png")
+        let rotated = try fixture("image/orientation-6.jpg")
+        let gif = try fixture("image/animation.gif")
+        do {
+            strip.show([archive, alpha])
+            try await eventually { strip.image(for: alpha) != nil }
+            XCTAssertNil(strip.image(for: archive))
+            let old = try XCTUnwrap(strip.image(for: alpha))
+            try mount(Form { ImageStage(presentation: old).frame(height: 96) })
+            try await eventually { old.state.phase == .submitted }
+            XCTAssertNotNil(old.pipeline.imageView.image)
+
+            strip.show([rotated])
+            strip.show([])
+            strip.show([gif])
+            XCTAssertTrue(old.pipeline.imageView.isHidden)
+            try await eventually { strip.image(for: gif) != nil }
+            XCTAssertNil(strip.image(for: rotated))
+            XCTAssertNil(strip.image(for: alpha))
+            XCTAssertNil(old.pipeline.imageView.image)
+            XCTAssertEqual(old.state.phase, .closed)
+            let budget = old.pipeline.budget()
+            XCTAssertEqual(budget.resources, 0)
+            XCTAssertEqual(budget.compressedBytes, 0)
+            XCTAssertEqual(budget.decodedBytes, 0)
+            XCTAssertEqual(budget.inFlight, 0)
+            let latest = try XCTUnwrap(strip.image(for: gif))
+            await strip.close()
+            XCTAssertNil(strip.image(for: gif))
+            XCTAssertEqual(latest.state.phase, .closed)
+
+            strip.show([rotated])
+            try await eventually { strip.image(for: rotated) != nil }
+            await strip.close()
+            XCTAssertNil(strip.image(for: rotated))
+            XCTAssertNil(strip.closeError)
+        } catch {
+            await strip.close()
+            throw error
+        }
+    }
+
     func testProductSelectionAndBackgroundDrainWithoutVideoAttachment() async throws {
         let model = MediaModel()
         try mount(MediaView(model: model))

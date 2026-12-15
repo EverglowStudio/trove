@@ -2,7 +2,7 @@ import { uuidv7 } from "./uuidv7";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import { MediaPage } from "@trove/media-ui";
-import { closeRuntime } from "@trove/media-ui/bindings";
+import { closeRuntime, trove_ffi } from "@trove/media-ui/bindings";
 import type { OpenItem, RemoteDraft } from "@trove/media-ui";
 import { WebMediaHost } from "./host.ts";
 import type { SourceInput } from "./source.ts";
@@ -39,18 +39,18 @@ function App() {
   const choiceRef = useRef(choices);
   choiceRef.current = choices;
   const thumbnailMounts = useRef(new Map<string, HTMLElement>());
+  const refreshThumbnails = useCallback(() => {
+    void thumbnails.set([...thumbnailMounts.current].flatMap(([id, mount]) => {
+      const choice = choiceRef.current.find(value => value.item.id === id);
+      return choice ? [{ input: choice.input, mount }] : [];
+    }));
+  }, []);
   const onThumbnail = useCallback((id: string, node: HTMLElement | null) => {
     if (node) thumbnailMounts.current.set(id, node); else thumbnailMounts.current.delete(id);
-    queueMicrotask(() => { void thumbnails.set([...thumbnailMounts.current].flatMap(([id, mount]) => {
-      const choice = choiceRef.current.find(value => value.item.id === id);
-      return choice ? [{ id, input: choice.input, mount }] : [];
-    })); });
-  }, []);
+    refreshThumbnails();
+  }, [refreshThumbnails]);
   const open = (choice: FileChoice) => {
-    void thumbnails.set([...thumbnailMounts.current].flatMap(([id, mount]) => {
-      const selected = choiceRef.current.find(value => value.item.id === id);
-      return selected ? [{ id, input: selected.input, mount }] : [];
-    }));
+    refreshThumbnails();
     const mount = surface.current;
     if (mount) void library.closeMedia().then(() => host.open(choice.input, choice.item.id, mount));
   };
@@ -84,7 +84,7 @@ function App() {
   const items = useMemo(() => choices.map(choice => choice.item), [choices]);
   const presentation = libraryImagePresentation(library, libraryView.image);
   return <><LibraryPanel library={library} mount={surface} mediaView={view} /><MediaPage {...view} items={items} surface={surface} {...(presentation ? { presentation } : {})}
-    onThumbnail={onThumbnail} onImageView={view => host.imageView(view)} onAnimate={enabled => host.animate(enabled)}
+    filePage={trove_ffi.fileThumbnailPage} onThumbnail={onThumbnail} onImageView={view => host.imageView(view)} onAnimate={enabled => host.animate(enabled)}
     onComicLayout={(mode, direction) => host.comicLayout(mode, direction)} onComicTurn={turn => host.comicTurn(turn)}
     onComicPage={rank => host.comicPage(rank)} onComicIndex={start => host.comicIndex(start)} onFiles={addFiles} onRemote={addRemote} onSelect={id => { const choice = choices.find(value => value.item.id === id); if (choice) open(choice); }}
     onClose={() => { void thumbnails.set([]); void library.closeMedia(); }} onCommand={command => host.command(command)} /></>;
