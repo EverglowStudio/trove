@@ -225,6 +225,9 @@ pub struct SubscriptionTargetCapabilities {
     /// Can replay all explicit holes against a fully enumerated, uncommitted scan.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry_scan: bool,
+    /// Can scan older history in bounded batches with a resumable cursor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continuous_history: bool,
 }
 
 impl SubscriptionTargetCapabilities {

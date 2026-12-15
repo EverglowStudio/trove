@@ -1355,6 +1355,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                     filter_rebind: true,
                     author_username: true,
                     retry_scan: false,
+                    continuous_history: true,
                 },
                 SubscriptionTargetCapabilities {
                     kind: SubscriptionKind::PublicIdentity,
@@ -1365,14 +1366,21 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                     filter_rebind: false,
                     author_username: false,
                     retry_scan: false,
+                    continuous_history: false,
                 },
             ],
         }),
     };
     meta.validate().unwrap();
+    let serialized = serde_json::to_value(&meta).unwrap();
+    let targets = &serialized["subscriptions"]["targets"];
+    assert_eq!(targets[0]["continuous_history"], true);
+    assert!(targets[1].get("continuous_history").is_none());
+    let meta = ProviderManifestMetadata::parse(&serde_json::to_vec(&serialized).unwrap()).unwrap();
     let general = meta
         .subscription_capabilities(SubscriptionKind::PublicIdentity, "creator/42")
         .unwrap();
+    assert!(general.continuous_history);
     assert_eq!(
         general.effective_default_initial_window(),
         Some(SubscriptionInitialWindow::CurrentMonth)
@@ -1380,6 +1388,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
     let special = meta
         .subscription_capabilities(SubscriptionKind::PublicIdentity, "creator/special/7")
         .unwrap();
+    assert!(!special.continuous_history);
     assert_eq!(
         special.effective_default_initial_window(),
         Some(SubscriptionInitialWindow::HeadOnly)
@@ -1427,6 +1436,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                 filter_rebind: false,
                 author_username: false,
                 retry_scan: false,
+                continuous_history: false,
             }],
         }),
     };
@@ -1446,6 +1456,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                     filter_rebind: false,
                     author_username: false,
                     retry_scan: false,
+                    continuous_history: false,
                 },
                 SubscriptionTargetCapabilities {
                     kind: SubscriptionKind::Collection,
@@ -1456,6 +1467,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
                     filter_rebind: false,
                     author_username: false,
                     retry_scan: false,
+                    continuous_history: false,
                 },
             ],
         }),

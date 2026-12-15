@@ -431,6 +431,7 @@ fn mock_target_caps() -> SubscriptionTargetCapabilities {
         filter_rebind: true,
         author_username: true,
         retry_scan: false,
+        continuous_history: false,
     }
 }
 

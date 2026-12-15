@@ -169,6 +169,20 @@ message SubscriptionBackfillWindow {
   string window_id = 1; bytes after = 2; bytes through = 3;
   bool dry_run = 4; uint64 revision = 5; bool completed = 6; bool previewed = 7;
   bool archived = 8;
+  // Only automatic history windows carry progress. Their range is the next batch input.
+  SubscriptionHistoryProgress history = 9;
+}
+message SubscriptionHistoryProgress {
+  int64 started_at_ms = 1;
+  int64 last_finished_at_ms = 2;
+  int64 next_at_ms = 3;
+  uint64 batches = 4;
+  uint64 scanned = 5;
+  uint64 published = 6;
+  uint64 skipped = 7;
+  uint64 failures = 8;
+  string scope = 9;
+  uint64 gaps = 10;
 }
 message PutSubscriptionBackfillRequest {
   SubscriptionKey key = 1; string window_id = 2; bytes after = 3; bytes through = 4;

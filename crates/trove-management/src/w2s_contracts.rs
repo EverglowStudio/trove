@@ -322,6 +322,7 @@ fn capable_metadata() -> ProviderManifestMetadata {
                 filter_rebind: true,
                 author_username: true,
                 retry_scan: false,
+                continuous_history: false,
             }],
         }),
     }
@@ -4370,6 +4371,7 @@ async fn inventory_options_and_defaults_resolve_per_concrete_target_prefix() {
                     filter_rebind: false,
                     author_username: true,
                     retry_scan: false,
+                    continuous_history: false,
                 },
                 SubscriptionTargetCapabilities {
                     kind: SubscriptionKind::PublicIdentity,
@@ -4380,6 +4382,7 @@ async fn inventory_options_and_defaults_resolve_per_concrete_target_prefix() {
                     filter_rebind: false,
                     author_username: false,
                     retry_scan: false,
+                    continuous_history: false,
                 },
             ],
         }),
