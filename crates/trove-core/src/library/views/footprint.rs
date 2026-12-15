@@ -4,6 +4,7 @@ use super::{
     names::{NameTemplate, NameToken},
     *,
 };
+use crate::library::catalog::facts::PAGE_ORDINAL;
 use std::collections::BTreeSet;
 use weft_core::{ConnectError, items::*};
 
@@ -31,9 +32,8 @@ pub struct ViewFootprint {
     pub properties: BTreeSet<String>,
     /// Properties read by matching predicates, date partition fields, branch
     /// predicates, grouping keys, orders, or source/location tree paths.
-    /// Excludes display-only `HYDRATION_PATHS` added solely by `NameTemplate`,
-    /// so metadata edits outside `structural_properties` cannot move an item
-    /// across view partitions or alter query membership.
+    /// Excludes display-only hydration and terminal representation page order.
+    /// The same key read by a predicate or partition remains structural.
     pub structural_properties: BTreeSet<String>,
     pub item_ids: BTreeSet<String>,
     pub reads_work_titles: bool,
@@ -229,7 +229,7 @@ impl ViewFootprint {
             ItemEdgePredicate::Not { predicate } => self.edge(predicate),
             ItemEdgePredicate::Filter { filter } => self.filter(filter),
             ItemEdgePredicate::PropertyState { property, .. } => {
-                self.properties.insert(property.clone());
+                self.path(std::slice::from_ref(property));
             }
         }
     }
@@ -270,7 +270,7 @@ impl ViewFootprint {
                 false
             }
             ItemPredicate::PropertyState { property, .. } => {
-                self.properties.insert(property.clone());
+                self.path(std::slice::from_ref(property));
                 false
             }
             ItemPredicate::Scope { scope } => self.scope(scope),
@@ -420,7 +420,18 @@ impl ViewFootprint {
                 let (relation, _, order) = policy.parts();
                 self.relations.insert(relation.into());
                 self.relations.insert(presets::ARTIFACT_RELATION.into());
-                self.orders(&order);
+                // Binding ordinals only order and name leaves inside the selected
+                // partition. Re-list it, without erasing any other use of the key.
+                for term in &order {
+                    if let ItemQueryOrder::Time { path, .. } = term
+                        && let [key] = path.as_slice()
+                        && key == PAGE_ORDINAL
+                    {
+                        self.properties.insert(key.clone());
+                    } else {
+                        self.orders(std::slice::from_ref(term));
+                    }
+                }
                 self.reads_files = true;
             }
             Operation::PreserveSourceTree { source, name } => {
@@ -732,6 +743,37 @@ fn member_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn binding_page_order_is_local_only_when_no_structural_reader_uses_it() {
+        let tree = presets::date_type().tree;
+        let mut f = ViewFootprint::default();
+        f.node(&tree);
+        assert!(f.properties.contains(PAGE_ORDINAL));
+        assert!(!f.structural_properties.contains(PAGE_ORDINAL));
+        assert!(
+            f.structural_properties
+                .contains(crate::library::catalog::facts::MEDIA_KIND)
+        );
+        f.predicate(&ItemPredicate::PropertyState {
+            property: PAGE_ORDINAL.into(),
+            state: ItemPropertyState::Present,
+        });
+        assert!(f.structural_properties.contains(PAGE_ORDINAL));
+
+        let mut f = ViewFootprint::default();
+        f.edge(&ItemEdgePredicate::PropertyState {
+            property: PAGE_ORDINAL.into(),
+            state: ItemPropertyState::Present,
+        });
+        f.node(&tree);
+        assert!(f.structural_properties.contains(PAGE_ORDINAL));
+
+        let mut f = ViewFootprint::default();
+        f.orders(&presets::representations().order);
+        f.node(&tree);
+        assert!(f.structural_properties.contains(PAGE_ORDINAL));
+    }
+
     #[test]
     fn complements_do_not_guard_an_untyped_query_and_nested_layouts_keep_dependencies() {
         let mut f = ViewFootprint::default();

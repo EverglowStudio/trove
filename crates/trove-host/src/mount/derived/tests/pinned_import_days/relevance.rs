@@ -37,6 +37,10 @@ struct DateFixture {
 
 impl DateFixture {
     async fn new() -> Self {
+        Self::with_layout(false).await
+    }
+
+    async fn with_layout(group_albums: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let host =
             crate::TroveHost::initialize(mount_tests::library(&directory.path().join("library")))
@@ -104,6 +108,16 @@ impl DateFixture {
         )
         .await;
         let (mut definition, matching) = daily_definition();
+        if group_albums {
+            let mut album = definition.providers[0].clone();
+            album.id = "album".into();
+            album.group_as_work_in_date_type = true;
+            album.date_creator_split_at = None;
+            definition.providers.push(album);
+            let mut grouped = presets::date_type_with_providers(&definition.providers);
+            grouped.query = definition.query;
+            definition = grouped;
+        }
         definition.identity.id = DATE_TYPE_VIEW.into();
         let plan = ViewPlan::from_compiled(
             definition,
@@ -1203,7 +1217,7 @@ async fn binding_subscription_to_existing_author_is_unchanged_and_renaming_autho
 async fn date_type_representation_metadata_resync_stays_partial_and_structural_edit_fails_closed() {
     use trove_core::library::catalog::{
         ARTIFACT_FILE_RELATION, WORK_ARTIFACT_RELATION,
-        facts::{DATE_FACTS, PRESENTATION_FACTS, SOURCE_KEY},
+        facts::{DATE_FACTS, PAGE_ORDINAL, PRESENTATION_FACTS, SOURCE_KEY},
     };
     let fixture = DateFixture::new().await;
     let catalog = &fixture.catalog;
@@ -1316,7 +1330,7 @@ async fn date_type_representation_metadata_resync_stays_partial_and_structural_e
     let work_id = work.item.id.clone();
 
     // 1. Idempotent subscription overlap re-sync: updates Work + Artifact titles and
-    // display-only properties (`trove:date_facts`, `trove:presentation_facts`,
+    // binding order and display properties (`trove:date_facts`, `trove:presentation_facts`,
     // `trove:source_key`) plus an existing `trove:representation` edge without touching
     // any structural/partition property. Must plan Partial strictly for JULY_01!
     fixture
@@ -1337,6 +1351,11 @@ async fn date_type_representation_metadata_resync_stays_partial_and_structural_e
                     item: ItemRef::Id(work_id.clone()),
                     key: SOURCE_KEY.into(),
                     value: Some(serde_json::json!("fixture:resync:day1")),
+                },
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(artifact_id.clone()),
+                    key: PAGE_ORDINAL.into(),
+                    value: Some(serde_json::json!(2)),
                 },
                 ItemMutation::SetProperty {
                     item: ItemRef::Id(artifact_id.clone()),
@@ -1411,4 +1430,144 @@ async fn date_type_representation_metadata_resync_stays_partial_and_structural_e
     }
 
     fixture.close().await;
+}
+
+async fn project_page(
+    f: &DateFixture,
+    publication: &(String, ItemFile),
+    day: i64,
+    member: &str,
+    ordinal: i64,
+    title: &str,
+) {
+    let metadata = serde_json::json!({
+        "work": { "external_id": { "namespace": "album", "value": "shared" }, "title": title },
+        "media": {
+            "external_id": { "namespace": "album", "value": member },
+            "name": member, "kind": "image", "page_ordinal": ordinal,
+        },
+    });
+    let public = PublicationMetadata::parse(&serde_json::to_vec(&metadata).unwrap()).unwrap();
+    f.library
+        .catalog()
+        .project_metadata(
+            "album",
+            PublishedFile {
+                item_id: &publication.0,
+                file: Some(&publication.1),
+                first_published_at_ms: Some(day),
+                ..Default::default()
+            },
+            &public,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn date_refresh_reorders_pages_across_import_days_with_interleaved_publications() {
+    Box::pin(reorder_pages()).await;
+}
+
+async fn reorder_pages() {
+    const CONTROL_DAYS: usize = 24;
+    let floor = now_ns();
+    let f = DateFixture::with_layout(true).await;
+    let catalog = &f.catalog;
+    let mount = &f.config.mount_id;
+    let input = f.directory.path().join("publication");
+    let owner = f.host.files().owner();
+    for n in 1..=CONTROL_DAYS {
+        let name = format!("control-{n}.mp4");
+        publish(
+            &f.library,
+            &owner,
+            &input,
+            &name,
+            name.as_bytes(),
+            JULY_01 - n as i64 * DAY_MS,
+        )
+        .await;
+    }
+    let day3 = JULY_02 + DAY_MS;
+    let day4 = day3 + DAY_MS;
+    let a = f.stage_file("a.jpg", JULY_02).await;
+    let b = f.stage_file("b.jpg", JULY_02).await;
+    let c = f.stage_file("c.jpg", day3).await;
+    project_page(&f, &a, JULY_02, "a.jpg", 1, "Before").await;
+    project_page(&f, &b, JULY_02, "b.jpg", 2, "Before").await;
+    project_page(&f, &c, day3, "c.jpg", 3, "Before").await;
+    f.publish_file("untouched.jpg", JULY_02).await;
+    let baseline = {
+        let snapshot = f.pin().await;
+        let (_, full) = complete_full(catalog, mount, &f.request, &snapshot).await;
+        generation::install_generation(catalog, full.unwrap(), Some(f.root.stamp())).await
+    };
+    let before = all_files(catalog, mount, baseline.occurrence_id).await;
+    assert_eq!(before.len(), CONTROL_DAYS + 5);
+    assert!(
+        before
+            .iter()
+            .any(|(p, file)| p.ends_with("/0001.jpg") && file == &a.1)
+    );
+
+    // Keep each publication as its own operation, as in a coalesced change page.
+    // The Work rename also affects c, which has no new representation edit.
+    project_page(&f, &a, JULY_02, "a.jpg", 2, "After").await;
+    let fresh = f.stage_file("fresh.mp4", day4).await;
+    project_page(&f, &b, JULY_02, "b.jpg", 1, "After").await;
+    f.project_file("fresh.mp4", day4, &fresh.0, &fresh.1, None)
+        .await;
+    let snapshot = f.pin().await;
+    let previous = current(catalog, mount).await;
+    // A purely additive publication may commit past the pin. Its file must
+    // appear in neither generation until the next refresh.
+    publish(
+        &f.library,
+        &owner,
+        &input,
+        "after-pin.mp4",
+        b"after",
+        day4 + DAY_MS,
+    )
+    .await;
+    let start = std::time::Instant::now();
+    let refresh = snapshot
+        .reader
+        .plan_refresh(&previous, &snapshot.input)
+        .await
+        .unwrap();
+    assert_dirty_days(&refresh, &[2, 3, 4], &[2, 3]);
+    let (_, result) = complete(catalog, mount, &f.request, &snapshot, &previous, &refresh).await;
+    let partial =
+        generation::install_generation(catalog, result.unwrap(), Some(baseline.stamp())).await;
+    let partial_time = start.elapsed();
+    let actual = snapshot_tree(catalog, mount, partial.occurrence_id, floor).await;
+    let after = all_files(catalog, mount, partial.occurrence_id).await;
+    assert_eq!(after.len(), CONTROL_DAYS + 6);
+    assert!(
+        after
+            .iter()
+            .any(|(p, file)| p.ends_with("/0001.jpg") && file == &b.1)
+    );
+    assert!(
+        after
+            .iter()
+            .any(|(p, file)| p.contains("After") && file == &c.1)
+    );
+    assert!(after.values().any(|file| file == &fresh.1));
+    let start = std::time::Instant::now();
+    let (_, full) = complete_full(catalog, mount, &f.request, &snapshot).await;
+    let rebuilt =
+        generation::install_generation(catalog, full.unwrap(), Some(partial.stamp())).await;
+    eprintln!(
+        "date-type mixed page edits partial {partial_time:?}, full {:?}",
+        start.elapsed()
+    );
+    assert_eq!(
+        actual,
+        snapshot_tree(catalog, mount, rebuilt.occurrence_id, floor).await
+    );
+    drop(snapshot);
+    f.close().await;
 }
