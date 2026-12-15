@@ -1426,7 +1426,8 @@ async fn sqlite_tables_and_columns(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn schema_v17_zero_ddl_check_offline_and_legacy_v17_db_compatibility() {
-    let mut host = TestHost::open().await;
+    let now = utc_ms("2026-12-15T10:00:00Z");
+    let mut host = TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
     let meta = capable_metadata();
     host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
 
@@ -1477,14 +1478,7 @@ async fn schema_v17_zero_ddl_check_offline_and_legacy_v17_db_compatibility() {
     let _run = host
         .management
         .store
-        .admit_subscription(
-            SPACE,
-            &item,
-            "v1",
-            None,
-            caps,
-            utc_ms("2026-12-15T10:00:00Z"),
-        )
+        .admit_subscription(SPACE, &item, "v1", None, caps, now)
         .await
         .unwrap()
         .unwrap();
@@ -1680,7 +1674,8 @@ async fn schema_v17_zero_ddl_check_offline_and_legacy_v17_db_compatibility() {
     offline_store.close().await.unwrap();
 
     // Reopen cleanly without migration and verify pre-W2-S subscription resumes from checkpoint at revision 1.
-    let reopened = TestHost::open_in(root).await;
+    let resumed_at = utc_ms("2027-02-10T00:00:00Z");
+    let reopened = TestHost::open_with_time(root, Some(resumed_at)).await;
     let fetched = reopened
         .management
         .get_subscription(legacy_key.clone())
@@ -1696,14 +1691,7 @@ async fn schema_v17_zero_ddl_check_offline_and_legacy_v17_db_compatibility() {
     let legacy_run = reopened
         .management
         .store
-        .admit_subscription(
-            SPACE,
-            &legacy_item,
-            "v1",
-            None,
-            caps,
-            utc_ms("2027-02-10T00:00:00Z"),
-        )
+        .admit_subscription(SPACE, &legacy_item, "v1", None, caps, resumed_at)
         .await
         .unwrap()
         .unwrap();
@@ -2749,7 +2737,8 @@ async fn inventory_display_name_author_username_ownership_and_cross_account_conf
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn versioned_updates_cas_replay_and_controlled_filter_rebind() {
-    let mut host = TestHost::open().await;
+    let now = utc_ms("2026-12-15T10:00:00Z");
+    let mut host = TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
     let meta = capable_metadata();
     host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
     host.attach_stub(LEGACY_PROVIDER, "v1", None).await;
@@ -3056,7 +3045,7 @@ async fn versioned_updates_cas_replay_and_controlled_filter_rebind() {
     // Reopen without background scheduler so manual admit_subscription runs deterministically,
     // and enable the subscription via set_subscription_enabled (preserving pending_filter_rebind).
     let root = host.close().await;
-    let mut host = TestHost::open_in(root).await;
+    let mut host = TestHost::open_with_time(root, Some(now)).await;
     host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
     let enabled_entry = host
         .management
@@ -3081,14 +3070,7 @@ async fn versioned_updates_cas_replay_and_controlled_filter_rebind() {
     let run1 = host
         .management
         .store
-        .admit_subscription(
-            SPACE,
-            &item,
-            "v1",
-            None,
-            caps,
-            utc_ms("2026-12-15T10:00:00Z"),
-        )
+        .admit_subscription(SPACE, &item, "v1", None, caps, now)
         .await
         .unwrap()
         .unwrap();
@@ -3114,7 +3096,8 @@ async fn versioned_updates_cas_replay_and_controlled_filter_rebind() {
         .await
         .unwrap();
     let root = host.close().await;
-    let mut host = TestHost::open_in(root).await;
+    let retry_at = utc_ms("2026-12-15T12:00:00Z");
+    let mut host = TestHost::open_with_time(root, Some(retry_at)).await;
     host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
     let library = Library::local(host.owner.clone(), SPACE);
     let item = library
@@ -3126,14 +3109,7 @@ async fn versioned_updates_cas_replay_and_controlled_filter_rebind() {
     let run2 = host
         .management
         .store
-        .admit_subscription(
-            SPACE,
-            &item,
-            "v1",
-            None,
-            caps,
-            utc_ms("2026-12-15T12:00:00Z"),
-        )
+        .admit_subscription(SPACE, &item, "v1", None, caps, retry_at)
         .await
         .unwrap()
         .unwrap();
@@ -3818,7 +3794,8 @@ async fn inventory_anonymous_existing_subscription_triggers_account_conflict() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn first_run_filter_edits_require_scheduler_ownership_and_drained_runtime() {
-    let mut host = TestHost::open().await;
+    let now = utc_ms("2026-12-15T10:00:00Z");
+    let mut host = TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
     let meta = capable_metadata();
     host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
     let node = host.management.store.node_id.clone();
@@ -3881,14 +3858,7 @@ async fn first_run_filter_edits_require_scheduler_ownership_and_drained_runtime(
     let _active_run = host
         .management
         .store
-        .admit_subscription(
-            SPACE,
-            &inflight_item,
-            "v1",
-            None,
-            caps,
-            utc_ms("2026-12-15T10:00:00Z"),
-        )
+        .admit_subscription(SPACE, &inflight_item, "v1", None, caps, now)
         .await
         .unwrap()
         .unwrap();
@@ -4161,7 +4131,8 @@ async fn checkpoint_filter_rebind_rejects_account_node_parent_and_non_tag_edits(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn initial_window_edit_recovery_on_replay_and_direct_admission() {
-    let mut host = TestHost::open().await;
+    let now = utc_ms("2026-12-15T10:00:00Z");
+    let mut host = TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
     let meta = capable_metadata();
     host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
     let node = host.management.store.node_id.clone();
@@ -4191,14 +4162,7 @@ async fn initial_window_edit_recovery_on_replay_and_direct_admission() {
     let run1 = host
         .management
         .store
-        .admit_subscription(
-            SPACE,
-            &item,
-            "v1",
-            None,
-            caps,
-            utc_ms("2026-12-15T10:00:00Z"),
-        )
+        .admit_subscription(SPACE, &item, "v1", None, caps, now)
         .await
         .unwrap()
         .unwrap();
