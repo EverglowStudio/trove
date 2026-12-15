@@ -76,6 +76,8 @@ export function extractGenericPageSnapshot(doc = document, locationHref = locati
           main.add(entity["@id"] || entity);
           if (typeof entity === "object") queue.push(entity);
         }
+        // A reference can precede its full entity in a later script block.
+        if (node["@id"] && Object.keys(node).every((key) => key === "@id" || key === "@type")) continue;
         if (!node["@graph"] || node["@type"]) pool.push(node);
       }
     } catch { /* Malformed blocks do not invalidate other metadata. */ }

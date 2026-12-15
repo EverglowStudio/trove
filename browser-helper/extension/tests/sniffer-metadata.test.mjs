@@ -770,3 +770,20 @@ test("inline mainEntity and multilingual metadata fit byte limits without splitt
   assert.equal(meta.summary, "A\nB");
   assert.ok(!JSON.stringify(meta).includes("�"));
 });
+
+test("mainEntity references resolve across separate JSON-LD scripts", () => {
+  const doc = {
+    querySelectorAll(selector) {
+      if (!selector.startsWith("script")) return [];
+      return [
+        { "@type": "WebPage", name: "Site", mainEntity: { "@id": "#film" }},
+        { "@type": "VideoObject", "@id": "#film", name: "Feature", author: { "@id": "#credit" }, uploadDate: "2026-12-16", keywords: "music" },
+        { "@type": "Person", "@id": "#credit", name: "Creator" }
+      ].map((node) => ({ textContent: JSON.stringify(node) }));
+    }
+  };
+  assert.deepEqual(extractPageMetadataFromDocument(doc, "https://film.example/watch/7"), {
+    title: "Feature", author: "Creator", tags: ["music"], published_at: "2026-12-16",
+    canonical_url: "https://film.example/watch/7"
+  });
+});

@@ -3289,6 +3289,12 @@ export function initUnifiedUi({
         return { mediaPayload, headers };
       };
 
+      // Some adapters build their own envelope from an earlier snapshot.
+      // Retain their explicit values and include verified document fields.
+      const withPageMetadata = (capture) => {
+        if (!snapshot.page_metadata || !Object.keys(snapshot.page_metadata).length) return capture;
+        return { ...capture, page_metadata: { ...snapshot.page_metadata, ...capture.page_metadata } };
+      };
       const submissions = [];
       if (currentDescriptor.observedSnapshot) {
         // Keep generic Deep Search items strictly out of structured `observed_snapshot`
@@ -3312,7 +3318,7 @@ export function initUnifiedUi({
               selected_asset_ids: selectedAssetIds,
               observed_snapshot: currentDescriptor.observedSnapshot
             });
-          submissions.push({ capture, chosen: snapshotChosen });
+          submissions.push({ capture: withPageMetadata(capture), chosen: snapshotChosen });
         }
         if (deepChosen.length) {
           const allDeep = selectableItems().filter((item) => Boolean(item.deepSearch));
@@ -3364,7 +3370,7 @@ export function initUnifiedUi({
             page_metadata: currentDescriptor.pageMetadata,
             selected_asset_ids: selectedAssetIds
           });
-        submissions.push({ capture, chosen });
+        submissions.push({ capture: withPageMetadata(capture), chosen });
       }
 
       const node = (bridgeState.nodes ?? []).find((n) => n.node_id === targetNodeId);

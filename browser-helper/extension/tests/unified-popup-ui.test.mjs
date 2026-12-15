@@ -2737,6 +2737,7 @@ test("hardening regressions: sprite takes precedence over uncropped image URL, d
             provider: "site-alpha",
             expires_at_ms: Date.now() + 300_000,
             page: { url: ctx.snapshot.url, headers: ctx.headers.page },
+            page_metadata: { title: "Adapter title" },
             media: chosenItems.map((item, idx) => ({
               url: item.url,
               display_name: item.displayName,
@@ -2754,7 +2755,13 @@ test("hardening regressions: sprite takes precedence over uncropped image URL, d
   const rpcs = [];
   const fakeApi = {
     tabs: { async query() { return [{ id: 85, windowId: 4, url: "https://gallery.example/work/300", title: "Work 300" }]; } },
-    scripting: { async executeScript() { return [{ documentId: "doc-300", result: "https://gallery.example/work/300" }]; } },
+    scripting: { async executeScript({ func }) {
+      const url = "https://gallery.example/work/300";
+      const result = func.name === "extractGenericPageSnapshot"
+        ? { url, page_metadata: { title: "Document title", summary: "Document summary" } }
+        : url;
+      return [{ documentId: "doc-300", result }];
+    } },
     runtime: {
       async sendMessage(msg) {
         if (msg.type === "bridge_snapshot") return { connected: true, state, prefs: { minImageDimension: 200 } };
@@ -2815,6 +2822,7 @@ test("hardening regressions: sprite takes precedence over uncropped image URL, d
   assert.equal(buildCaptureCalls[0].chosenItems[1].selected_quality_id, "mp4-720");
   assert.equal(buildCaptureCalls[0].ctx.mediaPayload[1].url, "https://cdn.gallery.example/720.mp4");
   assert.equal(submittedCaptures.length, 1);
+  assert.deepEqual(submittedCaptures[0].page_metadata, { title: "Adapter title", summary: "Document summary" });
   assert.equal(submittedCaptures[0].media[1].url, "https://cdn.gallery.example/720.mp4");
   assert.equal(submittedCaptures[0].media[1].source_key, "sk-mp4-720");
 
