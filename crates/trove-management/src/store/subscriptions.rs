@@ -2400,7 +2400,7 @@ impl ManagementStore {
         &self,
         item: Option<&SubscriptionItem>,
         run: &runs::Model,
-        outcome: RunOutcome,
+        mut outcome: RunOutcome,
         now: i64,
     ) -> Result<()> {
         let tx = self.begin().await?;
@@ -2422,35 +2422,45 @@ impl ManagementStore {
             {
                 return Err(Error::Conflict);
             }
-            let completed = outcome.state == "completed";
+            // A completed ingest still needs compaction if its history checkpoint is invalid.
+            let ingest_completed = outcome.state == "completed";
             let mut queue = windows(&state)?;
+            let preview_pending = next_window(&queue, false).is_some();
+            let mut progress = None;
             let mut checkpoint = state.checkpoint_bytes.clone();
             let mut checkpoint_settled = false;
-            if let Some(window) = &run.window_id {
-                if completed {
-                    queue
-                        .iter_mut()
-                        .find(|v| &v.window_id == window)
-                        .ok_or(Error::Schema)?
-                        .completed = true;
+            if let Some(id) = &current.window_id {
+                let window = queue
+                    .iter_mut()
+                    .find(|v| &v.window_id == id)
+                    .ok_or(Error::Schema)?;
+                if window.history.is_set() {
+                    if state.paused_reason.is_some() && current.state == "failed" {
+                        return Ok(None);
+                    }
+                    history_settlement::settle(window, &mut outcome, now)?;
+                    progress = window.history.as_option_mut();
+                } else if ingest_completed {
+                    window.completed = true;
                 } else if outcome.state == "previewed" {
-                    queue
-                        .iter_mut()
-                        .find(|v| &v.window_id == window && v.dry_run)
-                        .ok_or(Error::Schema)?
-                        .previewed = true;
+                    if !window.dry_run {
+                        return Err(Error::Schema);
+                    }
+                    window.previewed = true;
                 }
             } else if let Some(candidate) = outcome.files.checkpoint {
                 checkpoint = candidate;
                 checkpoint_settled = !checkpoint.is_empty();
             }
+            let automatic = progress.is_some();
+            let completed = outcome.state == "completed";
             let pause =
                 item.is_some() && outcome.error == Some(connectrpc::ErrorCode::Unauthenticated);
             let retry_job = pause && run.dry_request.is_none();
             let decision = if let (Some(item), Some(code), "failed") =
                 (item, outcome.error, outcome.state)
                 && !pause
-                && (item.subscription.config.enabled || next_window(&queue, false).is_some())
+                && (automatic || item.subscription.config.enabled || preview_pending)
             {
                 let label = current
                     .diagnostic_label
@@ -2458,8 +2468,14 @@ impl ManagementStore {
                     .or(outcome.diagnostic_label.as_deref());
                 let fault = retry::Fault::classify(code, label);
                 let previous = if fault == retry::Fault::Network {
-                    // Only consecutive failures count. The current row is still open.
-                    runs::Entity::find()
+                    // Interleaved history pages and ordinary checks have independent backoff.
+                    let mut recent = runs::Entity::find();
+                    if let Some(id) = &current.window_id {
+                        recent = recent.filter(runs::Column::WindowId.eq(id));
+                    } else {
+                        recent = recent.filter(runs::Column::WindowId.is_null());
+                    }
+                    recent
                         .select_only()
                         .columns([runs::Column::Error, runs::Column::DiagnosticLabel])
                         .filter(runs::Column::SubscriptionItemId.eq(&run.subscription_item_id))
@@ -2492,11 +2508,22 @@ impl ManagementStore {
             } else {
                 None
             };
+            if let Some(progress) = progress
+                && !completed
+            {
+                let delay = decision.map_or_else(
+                    || item.map_or(0, |i| i64::from(i.subscription.config.interval_secs) * 1000),
+                    |(decision, _)| decision.wait_ms,
+                );
+                progress.next_at_ms = now.saturating_add(delay);
+            }
             let next = item.and_then(|item| {
                 let config = &item.subscription.config;
                 let pending = next_window(&queue, config.enabled).is_some();
                 if pause || (!config.enabled && !pending) {
                     None
+                } else if automatic {
+                    state.next_check_at_ms
                 } else if let Some((decision, _)) = decision {
                     Some(now.saturating_add(decision.wait_ms))
                 } else if (completed || outcome.state == "previewed") && pending {
@@ -2505,7 +2532,6 @@ impl ManagementStore {
                     Some(now.saturating_add(i64::from(config.interval_secs) * 1000))
                 }
             });
-            let skip: BTreeSet<String> = unpack(&state.skip_keys)?;
             let quarantined_targets = outcome.files.quarantined;
             let failed = outcome
                 .files
@@ -2515,22 +2541,28 @@ impl ManagementStore {
                 .max(usize::from(outcome.error.is_some()));
             let raw_failed = outcome.files.failed;
             let published_targets = outcome.files.published;
-            let mut new_failures = raw_failed.clone();
-            new_failures.retain(|key| !skip.contains(key));
-            let offered = offered_retries(&current)?;
-            let mut retry = Vec::new();
-            let mut attempted = Vec::new();
-            for key in retry_queue(&state)? {
-                let failed = new_failures.remove(&key);
-                // Discovery can fail an unoffered key again. Keep its place until it gets a turn.
-                if failed && offered.contains(&key) {
-                    attempted.push(key);
-                } else if failed || !outcome.files.fulfilled.contains(&key) {
-                    retry.push(key);
+            let retry = if automatic {
+                None
+            } else {
+                let skip: BTreeSet<String> = unpack(&state.skip_keys)?;
+                let mut new_failures = raw_failed.clone();
+                new_failures.retain(|key| !skip.contains(key));
+                let offered = offered_retries(&current)?;
+                let mut retry = Vec::new();
+                let mut attempted = Vec::new();
+                for key in retry_queue(&state)? {
+                    let failed = new_failures.remove(&key);
+                    // Discovery can fail an unoffered key again. Keep its place until it gets a turn.
+                    if failed && offered.contains(&key) {
+                        attempted.push(key);
+                    } else if failed || !outcome.files.fulfilled.contains(&key) {
+                        retry.push(key);
+                    }
                 }
-            }
-            retry.extend(new_failures);
-            retry.extend(attempted);
+                retry.extend(new_failures);
+                retry.extend(attempted);
+                Some(pack_queue(&retry)?)
+            };
             let failed_revision = outcome
                 .paused_credential_revision
                 .or(state.paused_credential_revision)
@@ -2550,8 +2582,10 @@ impl ManagementStore {
             let all_expected_published_and_projected =
                 outcome.files.all_expected_published_and_projected;
             let mut model = state.into_active_model();
-            model.retry_keys = Set(pack_queue(&retry)?);
-            model.checkpoint_bytes = Set(checkpoint.clone());
+            if let Some(retry) = retry {
+                model.retry_keys = Set(retry);
+                model.checkpoint_bytes = Set(checkpoint.clone());
+            }
             model.active_command_id = Set(retry_job.then(|| run.command_id.clone()));
             model.backfill_windows = Set(pack(&queue)?);
             model.next_check_at_ms = Set(next);
@@ -2579,7 +2613,7 @@ impl ManagementStore {
                 ),
                 _ => (run_account_id, None, None),
             };
-            if !retry_job {
+            if !retry_job && !automatic {
                 let proof = records::LastRunExecutionProof {
                     command_id: current.command_id.clone(),
                     account_id: proof_account_id,
@@ -2661,7 +2695,7 @@ impl ManagementStore {
             let mut history = current.into_active_model();
             history.state = Set(outcome.state.into());
             history.finished_at_ms = Set((!retry_job).then_some(now));
-            history.compact_pending = Set(completed);
+            history.compact_pending = Set(ingest_completed);
             history.discovered =
                 Set(i64::try_from(outcome.discovered).map_err(|_| Error::Capacity)?);
             history.skipped = Set(i64::try_from(outcome.skipped).map_err(|_| Error::Capacity)?);
@@ -2698,6 +2732,8 @@ impl ManagementStore {
         Ok(())
     }
 }
+
+mod history_settlement;
 
 pub(crate) struct RunOutcome {
     pub state: &'static str,

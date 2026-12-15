@@ -1,0 +1,432 @@
+//! Settle one automatic history page without advancing the ordinary subscription head.
+use super::*;
+use serde::{Deserialize, Serialize};
+
+const RECHECK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Through {
+    #[serde(deserialize_with = "cursor")]
+    cursor: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    since: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Checkpoint {
+    #[serde(deserialize_with = "cursor")]
+    cursor: Option<String>,
+    scanned: u64,
+}
+
+// An absent cursor must fail decoding. Only an explicit null can end a round.
+fn cursor<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let cursor = Option::<String>::deserialize(input)?;
+    if cursor
+        .as_ref()
+        .is_some_and(|s| s.is_empty() || s.len() > 4096)
+    {
+        return Err(serde::de::Error::custom("invalid history cursor"));
+    }
+    Ok(cursor)
+}
+
+fn object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    // Struct deserialization also accepts positional arrays.
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    serde_json::from_slice(bytes).ok()
+}
+
+fn next_page(
+    window: &SubscriptionBackfillWindow,
+    files: &FileSettlement,
+) -> Option<(Through, u64)> {
+    if window.after != b"trove.history.v1"
+        || !files.failed.is_empty()
+        // Acknowledged projection quarantines are gaps in an otherwise settled page.
+        || (!files.all_expected_published_and_projected && files.quarantined.is_empty())
+    {
+        return None;
+    }
+    let mut through: Through = object(&window.through)?;
+    if let Some(since) = &through.since {
+        canonical_rfc3339_utc(since).ok()?;
+    }
+    let checkpoint: Checkpoint = object(files.checkpoint.as_deref()?)?;
+    if checkpoint.cursor.is_some() && checkpoint.cursor == through.cursor {
+        return None;
+    }
+    through.cursor = checkpoint.cursor;
+    Some((through, checkpoint.scanned))
+}
+
+pub(super) fn settle(
+    window: &mut SubscriptionBackfillWindow,
+    outcome: &mut RunOutcome,
+    now: i64,
+) -> Result<()> {
+    let completed = outcome.state == "completed";
+    let page = if completed && outcome.error.is_none() {
+        next_page(window, &outcome.files)
+    } else {
+        None
+    };
+    let progress = window.history.as_option_mut().ok_or(Error::Schema)?;
+    progress.last_finished_at_ms = now;
+    if let Some((through, scanned)) = page {
+        window.completed = through.cursor.is_none();
+        window.through = pack(&through)?;
+        progress.batches = progress.batches.saturating_add(1);
+        progress.scanned = progress.scanned.saturating_add(scanned);
+        progress.published = progress.published.saturating_add(outcome.published);
+        progress.skipped = progress.skipped.saturating_add(outcome.skipped);
+        progress.gaps = progress
+            .gaps
+            .saturating_add(outcome.files.quarantined.len() as u64);
+        progress.next_at_ms = if window.completed {
+            now.saturating_add(RECHECK_MS)
+        } else {
+            now
+        };
+    } else {
+        progress.failures = progress.failures.saturating_add(1);
+        // Commit the failed occurrence and release the command so the head can still run.
+        if completed {
+            outcome.state = "failed";
+            if outcome.error.is_none() {
+                outcome.error = Some(connectrpc::ErrorCode::DataLoss);
+                outcome.diagnostic_label = Some("publication/protocol".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::uuid::Uuid;
+    use connectrpc::ErrorCode;
+    use serde_json::json;
+    use trove_core::library::catalog::{
+        ExternalId, SubscriptionConfig, SubscriptionDraft, SubscriptionKind,
+    };
+
+    const SINCE: &str = "2026-05-01T08:00:00+08:00";
+    const NOW: i64 = 10_000;
+    const HEAD_DUE: i64 = 900_000;
+
+    fn window() -> SubscriptionBackfillWindow {
+        SubscriptionBackfillWindow {
+            window_id: Uuid::now_v7().to_string(),
+            after: b"trove.history.v1".to_vec(),
+            through: pack(&json!({"cursor":"prior", "since":SINCE})).unwrap(),
+            revision: 1,
+            history: Some(SubscriptionHistoryProgress {
+                started_at_ms: 10,
+                scope: "fixture".into(),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        }
+    }
+
+    fn page(checkpoint: &[u8]) -> RunOutcome {
+        RunOutcome {
+            state: "completed",
+            discovered: 3,
+            published: 1,
+            skipped: 2,
+            files: FileSettlement {
+                checkpoint: Some(checkpoint.to_vec()),
+                all_expected_published_and_projected: true,
+                fulfilled: BTreeSet::from(["hole".into()]),
+                ..Default::default()
+            },
+            error: None,
+            retry_after_ms: 0,
+            diagnostic_label: None,
+            paused_credential_revision: None,
+        }
+    }
+
+    #[test]
+    fn continues_with_exact_opaque_cursor_and_since_then_rechecks_in_seven_days() {
+        let mut window = window();
+        let id = window.window_id.clone();
+        let cursor = "🚀".repeat(1024);
+        let mut first = page(&pack(&json!({"cursor":cursor,"scanned":8})).unwrap());
+        settle(&mut window, &mut first, NOW).unwrap();
+        assert!(!window.completed);
+        assert_eq!(window.history.next_at_ms, NOW);
+        assert_eq!(
+            unpack::<serde_json::Value>(&window.through).unwrap(),
+            json!({"cursor":cursor,"since":SINCE})
+        );
+        let mut last = page(br#"{"cursor":null,"scanned":4}"#);
+        settle(&mut window, &mut last, NOW + 50).unwrap();
+        assert!(window.completed);
+        assert_eq!(window.window_id, id);
+        assert_eq!(window.history.scope, "fixture");
+        assert_eq!(window.history.started_at_ms, 10);
+        assert_eq!(window.history.last_finished_at_ms, NOW + 50);
+        assert_eq!(window.history.next_at_ms, NOW + 50 + 604_800_000);
+        assert_eq!(window.history.batches, 2);
+        assert_eq!(window.history.scanned, 12);
+        assert_eq!(window.history.published, 2);
+        assert_eq!(window.history.skipped, 4);
+        assert_eq!(window.history.failures, 0);
+        assert_eq!(
+            unpack::<serde_json::Value>(&window.through).unwrap(),
+            json!({"cursor":null,"since":SINCE})
+        );
+    }
+
+    #[test]
+    fn empty_initial_page_ends_only_with_an_explicit_boundary() {
+        let mut window = window();
+        window.through = br#"{"cursor":null,"since":null}"#.to_vec();
+        let mut empty = page(br#"{"cursor":null,"scanned":0}"#);
+        empty.published = 0;
+        empty.discovered = 0;
+        empty.skipped = 0;
+        settle(&mut window, &mut empty, NOW).unwrap();
+        assert!(window.completed);
+        assert_eq!(window.history.batches, 1);
+        assert_eq!(window.history.next_at_ms, NOW + 604_800_000);
+    }
+
+    #[test]
+    fn rejects_missing_malformed_stalled_and_unsettled_pages() {
+        let mut window = window();
+        let input = window.through.clone();
+        let too_long = pack(&json!({"cursor":"🚀".repeat(1025),"scanned":1})).unwrap();
+        for invalid in [
+            b"".as_slice(),
+            b"\xff",
+            br#"{"scanned":1}"#,
+            br#"{"cursor":null}"#,
+            br#"{"cursor":"prior","scanned":1}"#,
+            br#"{"cursor":"","scanned":1}"#,
+            br#"{"cursor":7,"scanned":1}"#,
+            br#"{"cursor":null,"scanned":-1}"#,
+            br#"{"cursor":null,"scanned":18446744073709551616}"#,
+            br#"{"cursor":null,"scanned":0,"extra":false}"#,
+            br#"{"cursor":"more","cursor":null,"scanned":1}"#,
+            b"[null,0]",
+            &too_long,
+        ] {
+            let mut outcome = page(invalid);
+            settle(&mut window, &mut outcome, NOW).unwrap();
+            assert_eq!(outcome.state, "failed");
+            assert_eq!(outcome.error, Some(ErrorCode::DataLoss));
+            assert_eq!(
+                outcome.diagnostic_label.as_deref(),
+                Some("publication/protocol")
+            );
+        }
+        let mut pending = page(br#"{"cursor":null,"scanned":1}"#);
+        pending.files.all_expected_published_and_projected = false;
+        settle(&mut window, &mut pending, NOW).unwrap();
+        assert_eq!(pending.state, "failed");
+        assert_eq!(window.through, input);
+        assert!(!window.completed);
+        assert_eq!(window.history.batches, 0);
+        assert_eq!(window.history.scanned, 0);
+    }
+
+    // Freeze a real backfill assignment, then attach progress to its stored window.
+    // Settlement stays independent of the scheduler's history eligibility decisions.
+    async fn stored(
+        outcome: RunOutcome,
+    ) -> (states::Model, runs::Model, SubscriptionBackfillWindow) {
+        let platform = weft_storage::Store::open("sqlite::memory:").await.unwrap();
+        let store = ManagementStore::open(&platform).await.unwrap();
+        let item = SubscriptionItem {
+            item_id: Uuid::now_v7().to_string(),
+            revision: 1,
+            subscription: SubscriptionDraft {
+                kind: SubscriptionKind::PublicIdentity,
+                title: "Creator".into(),
+                external_id: ExternalId {
+                    namespace: "fixture:creator".into(),
+                    value: "creator".into(),
+                },
+                source_provider: "fixture".into(),
+                config: SubscriptionConfig {
+                    enabled: true,
+                    interval_secs: 600,
+                    filters: Default::default(),
+                    route_policy: SubscriptionRoute::Direct,
+                    execution_node_id: store.node_id.clone(),
+                    parent_item_id: None,
+                    account_ref: None,
+                    initial_window: None,
+                },
+            },
+        };
+        let mut window = window();
+        let progress = std::mem::take(&mut window.history);
+        let mut state = store
+            .observe_subscription("space", &item, 10)
+            .await
+            .unwrap()
+            .into_active_model();
+        state.checkpoint_bytes = Set(b"head".to_vec());
+        state.backfill_windows = Set(pack(&[&window]).unwrap());
+        state.update(&store.connection).await.unwrap();
+        let run = store
+            .admit_subscription("space", &item, "fixture", None, None, 10)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.window_id.as_ref(), Some(&window.window_id));
+        window.history = progress;
+        let read = || states::Entity::find_by_id(&item.item_id).one(&store.connection);
+        let mut state = read().await.unwrap().unwrap().into_active_model();
+        state.next_check_at_ms = Set(Some(HEAD_DUE));
+        state.retry_keys = Set(pack(&["hole", "other"]).unwrap());
+        state.skip_keys = Set(pack(&["skip"]).unwrap());
+        state.backfill_windows = Set(pack(&[&window]).unwrap());
+        state.update(&store.connection).await.unwrap();
+
+        let mut ext = SubscriptionRuntimeExt::empty("space", "fixture", &item.item_id);
+        let proof = records::LastRunExecutionProof {
+            command_id: Uuid::now_v7().to_string(),
+            account_id: None,
+            credential_revision: None,
+            remote_account_key: None,
+            execution_node_id: store.node_id.clone(),
+            ordinary: true,
+            head_only: false,
+            succeeded: true,
+            all_expected_published_and_projected: true,
+            checkpoint_settled: true,
+        };
+        ext.retained_run_proofs
+            .insert(proof.command_id.clone(), proof.clone());
+        ext.last_run_proof = Some(proof);
+        ext.completed_targets.insert("done".into(), "v1".into());
+        let tx = store.begin().await.unwrap();
+        records::upsert_subscription_ext_in(&tx, &ext)
+            .await
+            .unwrap();
+        finish(tx, Ok(())).await.unwrap();
+
+        store
+            .finish_subscription(Some(&item), &run, outcome, NOW)
+            .await
+            .unwrap();
+        store
+            .finish_subscription(Some(&item), &run, page(b""), NOW + 1)
+            .await
+            .unwrap();
+        let state = read().await.unwrap().unwrap();
+        let settled = runs::Entity::find_by_id(&run.command_id)
+            .one(&store.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.committed_checkpoint, b"head");
+        assert_eq!(state.checkpoint_bytes, b"head");
+        assert_eq!(retry_queue(&state).unwrap(), ["hole", "other"]);
+        assert_eq!(unpack::<Vec<String>>(&state.skip_keys).unwrap(), ["skip"]);
+        let after = store
+            .read_subscription_ext("space", "fixture", &item.item_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.completed_targets, ext.completed_targets);
+        assert!(after.quarantined_targets.is_empty());
+        assert_eq!(after.last_run_proof, ext.last_run_proof);
+        assert_eq!(after.retained_run_proofs, ext.retained_run_proofs);
+        let saved = windows(&state).unwrap().pop().unwrap();
+        assert_eq!(saved.window_id, window.window_id);
+        assert_eq!(saved.history.last_finished_at_ms, NOW);
+        drop(store);
+        platform.close().await.unwrap();
+        (state, settled, saved)
+    }
+
+    #[tokio::test]
+    async fn quarantines_commit_as_gaps_without_overwriting_ordinary_progress() {
+        let mut outcome = page(br#"{"cursor":null,"scanned":5}"#);
+        outcome.files.all_expected_published_and_projected = false;
+        outcome.files.quarantined.insert(
+            "broken".into(),
+            records::QuarantinedTarget {
+                version: "v1".into(),
+                error_code: ErrorCode::DataLoss.grpc_code() as i32,
+                diagnostic_label: "publication/protocol".into(),
+                command_id: Uuid::now_v7().to_string(),
+            },
+        );
+        let (state, run, window) = stored(outcome).await;
+        assert_eq!(state.next_check_at_ms, Some(HEAD_DUE));
+        assert!(state.active_command_id.is_none());
+        assert_eq!(run.state, "completed");
+        assert_eq!(run.failed, 1);
+        assert!(window.completed);
+        assert_eq!(window.history.gaps, 1);
+        assert_eq!(window.history.failures, 0);
+        assert_eq!(window.history.scanned, 5);
+    }
+
+    #[tokio::test]
+    async fn missing_checkpoint_fails_and_releases_the_command_for_ordinary_checks() {
+        let mut outcome = page(b"");
+        outcome.files.checkpoint = None;
+        let (state, run, saved) = stored(outcome).await;
+        assert_eq!(state.next_check_at_ms, Some(HEAD_DUE));
+        assert!(state.active_command_id.is_none());
+        assert_eq!(run.state, "failed");
+        assert_eq!(run.finished_at_ms, Some(NOW));
+        assert_eq!(run.error, Some(ErrorCode::DataLoss.grpc_code() as i32));
+        assert!(run.compact_pending);
+        assert_eq!(saved.through, window().through);
+        assert!(!saved.completed);
+        assert_eq!(saved.history.failures, 1);
+        assert_eq!(saved.history.next_at_ms, NOW + 600_000);
+    }
+
+    #[tokio::test]
+    async fn provider_hold_and_credentials_do_not_advance_a_failed_page() {
+        let mut limited = page(br#"{"cursor":null,"scanned":5}"#);
+        limited.state = "failed";
+        limited.error = Some(ErrorCode::Unavailable);
+        limited.retry_after_ms = 950_000;
+        limited.files.failed.insert("new".into());
+        let (state, run, saved) = stored(limited).await;
+        assert_eq!(state.next_check_at_ms, Some(HEAD_DUE));
+        assert!(state.active_command_id.is_none());
+        assert_eq!(saved.history.next_at_ms, NOW + 950_000);
+        assert_eq!(saved.history.failures, 1);
+        assert_eq!(saved.through, window().through);
+        assert_eq!(
+            run.diagnostic_label
+                .as_deref()
+                .and_then(retry::provider_wait_ms),
+            Some(950_000)
+        );
+
+        let mut paused = page(br#"{"cursor":null,"scanned":5}"#);
+        paused.state = "failed";
+        paused.error = Some(ErrorCode::Unauthenticated);
+        paused.paused_credential_revision = Some(7);
+        let (state, run, saved) = stored(paused).await;
+        assert_eq!(state.paused_reason.as_deref(), Some("credentials"));
+        assert_eq!(state.paused_credential_revision, Some(7));
+        assert_eq!(state.active_command_id.as_ref(), Some(&run.command_id));
+        assert_eq!(state.next_check_at_ms, None);
+        assert_eq!(run.finished_at_ms, None);
+        assert_eq!(saved.history.failures, 1);
+        assert_eq!(saved.through, window().through);
+    }
+}
