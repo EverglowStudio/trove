@@ -14,6 +14,8 @@ use trove_core::library::{
 use weft_core::items::DIRECTORY_RELATION;
 use weft_file_host::mount::MountHost;
 
+mod scale;
+
 const PROVIDER: &str = "fixture";
 const TAG: &str = "archive-tag";
 const CONTROL: &str = "2026-07-01/fixture. old.mp4";
@@ -46,7 +48,9 @@ impl DateFixture {
             crate::TroveHost::initialize(mount_tests::library(&directory.path().join("library")))
                 .await
                 .unwrap();
-        let config = mount_tests::config(&host, directory.path().join("unused")).await;
+        let mut config = mount_tests::config(&host, directory.path().join("unused")).await;
+        // The scale fixture retains the baseline, partial and full ten-thousand-file trees.
+        config.max_realized_entries = 40_000;
         let owner = host.files().owner();
         let library = Library::local(owner.clone(), &config.workspace_id);
         let space = library.space();
