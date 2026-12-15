@@ -1,5 +1,6 @@
 //! The publishing node owns each occurrence through projection, history and compaction.
 mod discovery;
+mod history;
 pub(crate) mod publications;
 mod retry_scan;
 use super::*;
@@ -292,6 +293,7 @@ impl Management {
             async move {
                 let mut pending = JoinSet::new();
                 let mut active = BTreeMap::new();
+                let mut history_due = 0;
                 let mut timer = tokio::time::interval(Duration::from_secs(2));
                 timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
@@ -392,11 +394,26 @@ impl Management {
                         record_check(error, "load_subscription_schedule");
                     }
                     due_rows.sort_by(|a, b| schedule_order_key(a).cmp(&schedule_order_key(b)));
-                    for row in due_rows {
+                    let mut candidates = Vec::new();
+                    let now = store.now_ms();
+                    if now >= history_due && !stop.is_cancelled() {
+                        history_due = now.saturating_add(8_000);
+                        match manager.idle_history_candidates(&workspace).await {
+                            Ok(rows) => candidates = rows,
+                            Err(error) => record_check(error, "history_candidates"),
+                        }
+                    }
+                    let mut admitted = std::collections::BTreeSet::new();
+                    let regular = due_rows.into_iter().map(|r| (r.item_id, None));
+                    let background = candidates.into_iter().map(|(id, p)| (id, Some(p)));
+                    for (id, provider) in regular.chain(background) {
+                        if provider.as_ref().is_some_and(|p| admitted.contains(p)) {
+                            continue;
+                        }
                         if stop.is_cancelled() {
                             break;
                         }
-                        match active.entry(row.item_id.clone()) {
+                        match active.entry(id.clone()) {
                             Entry::Occupied(mut entry) => {
                                 if let Activity::InvalidEnvelope(blocked) = entry.get_mut() {
                                     blocked.record_pending_status(&store).await;
@@ -404,7 +421,12 @@ impl Management {
                             }
                             Entry::Vacant(entry) => {
                                 match manager
-                                    .prepare_subscription_check(&workspace, &library, &row.item_id)
+                                    .prepare_subscription_check(
+                                        &workspace,
+                                        &library,
+                                        &id,
+                                        provider.is_some(),
+                                    )
                                     .await
                                 {
                                     Ok(Some(prepared)) => {
@@ -412,7 +434,9 @@ impl Management {
                                         let manager = manager.clone();
                                         let library = library.clone();
                                         let dispatch = manager.dispatch();
-                                        let id = row.item_id;
+                                        if let Some(p) = provider {
+                                            admitted.insert(p);
+                                        }
                                         pending.spawn(
                                             async move {
                                                 let result = manager
@@ -752,7 +776,7 @@ impl Management {
     ) -> Result<()> {
         let library = self.store.library(workspace)?;
         if let Some(prepared) = self
-            .prepare_subscription_check(workspace, &library, id)
+            .prepare_subscription_check(workspace, &library, id, false)
             .await?
         {
             let _ = self.execute_subscription_check(&library, prepared).await?;
@@ -765,6 +789,7 @@ impl Management {
         workspace: &str,
         library: &trove_core::library::Library,
         id: &str,
+        history: bool,
     ) -> Result<Option<PreparedCheck>> {
         let (reclaim_abandoned, prepared_result) = {
             let _gate = self.store.subscription_gate.lock().await;
@@ -772,6 +797,9 @@ impl Management {
                 return Ok(None);
             }
             let Some(item) = current_subscription(library, id).await? else {
+                if history {
+                    return Ok(None);
+                }
                 // Recovery must settle the frozen occurrence even after Catalog deletion.
                 let Some((provider_id, run)) =
                     self.store.deleted_subscription_run(workspace, id).await?
@@ -791,6 +819,13 @@ impl Management {
                 .store
                 .observe_subscription(workspace, &item, now)
                 .await?;
+            if history
+                && (state.active_command_id.is_some()
+                    || state.paused_reason.is_some()
+                    || state.next_check_at_ms.is_none_or(|due| due <= now))
+            {
+                return Ok(None);
+            }
             // Only a frozen occurrence may cross the drain fence. Recheck
             // under the subscription gate, never from the stale due scan.
             let work = if state.active_command_id.is_some() && state.paused_reason.is_none() {
@@ -883,7 +918,7 @@ impl Management {
                         account_guard,
                     }));
                 }
-                if state.next_check_at_ms.is_none_or(|due| due > now) {
+                if !history && state.next_check_at_ms.is_none_or(|due| due > now) {
                     if let Some(mut guard) = account_guard.take() {
                         guard.suppress_wake();
                     }
@@ -928,7 +963,7 @@ impl Management {
                     item.subscription.kind,
                     &item.subscription.external_id.value,
                 );
-                let scan = if target_caps.is_some_and(|c| c.retry_scan) {
+                let scan = if !history && target_caps.is_some_and(|c| c.retry_scan) {
                     self.verified_retry_scan(&item, &state).await?
                 } else {
                     None
@@ -942,7 +977,7 @@ impl Management {
                         plugin.metadata.view.as_ref(),
                         target_caps,
                         now,
-                        false,
+                        if history { storage::Admission::History } else { storage::Admission::Scheduled },
                         scan.as_ref(),
                     )
                     .await?;

@@ -188,6 +188,10 @@ async fn write(
     Ok(())
 }
 
+pub(super) async fn has_pending(db: &impl ConnectionTrait, key: &SubscriptionKey) -> Result<bool> {
+    Ok(pending(db, key).await?.is_some())
+}
+
 async fn pending(db: &impl ConnectionTrait, key: &SubscriptionKey) -> Result<Option<Order>> {
     read_order(db, PENDING, &key.workspace_id, &key.item_id).await
 }

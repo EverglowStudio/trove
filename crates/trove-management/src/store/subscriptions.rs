@@ -1,4 +1,5 @@
 //! Node-local progress and immutable command assignments. Catalog owns configuration.
+mod history;
 pub(crate) mod manual;
 use super::{
     entities::{binding, subscription_run as runs, subscription_runtime as states},
@@ -54,13 +55,30 @@ fn unpack<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 fn windows(state: &states::Model) -> Result<Vec<SubscriptionBackfillWindow>> {
     unpack(&state.backfill_windows)
 }
+pub(crate) fn history_priority(bytes: &[u8], now: i64) -> Result<Option<i64>> {
+    let queue: Vec<SubscriptionBackfillWindow> = unpack(bytes)?;
+    if next_window(&queue, true).is_some() {
+        return Ok(None);
+    }
+    for window in queue {
+        if let Some(progress) = window.history.as_option() {
+            return Ok((!window.archived && progress.next_at_ms <= now)
+                .then_some(progress.last_finished_at_ms));
+        }
+    }
+    Ok(Some(0))
+}
+
 fn next_window(
     queue: &[SubscriptionBackfillWindow],
     enabled: bool,
 ) -> Option<&SubscriptionBackfillWindow> {
-    queue
-        .iter()
-        .find(|w| !w.archived && !w.completed && if w.dry_run { !w.previewed } else { enabled })
+    queue.iter().find(|w| {
+        w.history.is_unset()
+            && !w.archived
+            && !w.completed
+            && if w.dry_run { !w.previewed } else { enabled }
+    })
 }
 pub(crate) fn has_pending_preview(row: &states::Model) -> Result<bool> {
     Ok(next_window(&windows(row)?, false).is_some())
@@ -544,7 +562,10 @@ impl ManagementStore {
                 return Err(Error::Conflict);
             }
             let has_open_window = windows(&state)?.iter().any(|window| {
-                !window.archived && !window.completed && (!window.dry_run || !window.previewed)
+                window.history.is_unset()
+                    && !window.archived
+                    && !window.completed
+                    && (!window.dry_run || !window.previewed)
             });
             if state.active_command_id.is_some()
                 || state.paused_reason.is_some()
@@ -576,7 +597,10 @@ impl ManagementStore {
                 return Err(Error::Conflict);
             }
             let has_open_window = windows(&state)?.iter().any(|window| {
-                !window.archived && !window.completed && (!window.dry_run || !window.previewed)
+                window.history.is_unset()
+                    && !window.archived
+                    && !window.completed
+                    && (!window.dry_run || !window.previewed)
             });
             if state.active_command_id.is_some()
                 || state.paused_reason.is_some()
@@ -716,6 +740,9 @@ impl ManagementStore {
         now: i64,
     ) -> Result<()> {
         uuid(&input.window_id)?;
+        if input.after == history::MARKER {
+            return Err(Error::Invalid("reserved history range"));
+        }
         for bound in [&input.after, &input.through] {
             if bound.is_empty() || bound.len() > 4096 {
                 return Err(Error::Invalid("invalid backfill bound"));
@@ -758,6 +785,9 @@ impl ManagementStore {
             }
             let mut queue = windows(&row)?;
             if let Some(window) = queue.iter_mut().find(|w| w.window_id == next.window_id) {
+                if window.history.is_set() {
+                    return Err(Error::Conflict);
+                }
                 let same_range = window.after == next.after
                     && window.through == next.through
                     && window.dry_run == next.dry_run;
@@ -1410,6 +1440,7 @@ pub(crate) struct RetryScan {
 
 pub(crate) enum Admission {
     Scheduled,
+    History,
     Ordinary,
     Manual,
     AutoCancelPull,
@@ -1458,7 +1489,11 @@ impl ManagementStore {
             view,
             target_caps,
             now,
-            ordinary_only,
+            if ordinary_only {
+                Admission::Ordinary
+            } else {
+                Admission::Scheduled
+            },
             None,
         )
         .await
@@ -1473,7 +1508,7 @@ impl ManagementStore {
         view: Option<&trove_core::library::views::ProviderViewSpec>,
         target_caps: Option<&SubscriptionTargetCapabilities>,
         now: i64,
-        ordinary_only: bool,
+        admission: Admission,
         scan: Option<&RetryScan>,
     ) -> Result<Option<runs::Model>> {
         let key = SubscriptionKey {
@@ -1493,11 +1528,7 @@ impl ManagementStore {
                 view,
                 target_caps,
                 now,
-                if ordinary_only {
-                    Admission::Ordinary
-                } else {
-                    Admission::Scheduled
-                },
+                admission,
                 scan,
             )
             .await
@@ -1572,10 +1603,11 @@ impl ManagementStore {
         admission: Admission,
         scan: Option<&RetryScan>,
     ) -> Result<Option<runs::Model>> {
-        let ordinary_only = !matches!(admission, Admission::Scheduled);
+        let history = matches!(admission, Admission::History);
+        let ordinary_only = !matches!(admission, Admission::Scheduled | Admission::History);
         let state = state_in(tx, key).await?;
         if let Some(command) = &state.active_command_id {
-            if ordinary_only {
+            if ordinary_only || history {
                 return Ok(None);
             }
             return Ok(Some(
@@ -1587,7 +1619,30 @@ impl ManagementStore {
         }
         let draft = &item.subscription;
         let config = &draft.config;
-        if ordinary_only {
+        if history {
+            if !config.enabled
+                || config.execution_node_id != self.node_id
+                || state.paused_reason.is_some()
+                || state.next_check_at_ms.is_none_or(|due| due <= now)
+                || manual::has_pending(tx, key).await?
+            {
+                return Ok(None);
+            }
+            // Never use otherwise idle time to jump an ordinary failed check's backoff.
+            let latest = runs::Entity::find()
+                .select_only()
+                .column(runs::Column::State)
+                .filter(runs::Column::SubscriptionItemId.eq(&key.item_id))
+                .filter(runs::Column::WindowId.is_null())
+                .filter(runs::Column::DryRequest.is_null())
+                .order_by_desc(runs::Column::CommandId)
+                .into_tuple::<String>()
+                .one(tx)
+                .await?;
+            if latest.as_deref() != Some("completed") {
+                return Ok(None);
+            }
+        } else if ordinary_only {
             if !config.enabled || state.paused_reason.is_some() {
                 return Ok(None);
             }
@@ -1634,8 +1689,13 @@ impl ManagementStore {
         let Some(route) = self.subscription_route_in(tx, workspace, item).await? else {
             return Ok(None);
         };
-        let queue = windows(&state)?;
-        let window = if ordinary_only {
+        let mut queue = windows(&state)?;
+        let window = if history {
+            let Some(next) = history::select(&mut queue, item, target_caps, now)? else {
+                return Ok(None);
+            };
+            Some(next)
+        } else if ordinary_only {
             None
         } else {
             next_window(&queue, config.enabled).cloned()
@@ -1666,6 +1726,13 @@ impl ManagementStore {
         let mut ext =
             records::read_subscription_ext_in(tx, workspace, &draft.source_provider, &item.item_id)
                 .await?;
+        if history
+            && ext
+                .as_ref()
+                .is_some_and(|ext| ext.pending_filter_rebind.is_some())
+        {
+            return Ok(None);
+        }
         let mut ext_dirty = false;
         if let Some(ext_ref) = ext.as_mut()
             && let Some(pending) = ext_ref.pending_filter_rebind.as_mut()
@@ -1811,7 +1878,11 @@ impl ManagementStore {
             max_file_bytes: weft_core::files::MAX_FILE_SIZE,
         };
         request.validate()?;
-        let mut retry = retry_queue(&state)?;
+        let mut retry = if history {
+            Vec::new()
+        } else {
+            retry_queue(&state)?
+        };
         let completed_targets: Vec<String> = if window.is_none() {
             ext.as_ref()
                 .map(|ext| ext.completed_targets.keys().cloned().collect())
@@ -1933,6 +2004,9 @@ impl ManagementStore {
         .insert(tx)
         .await?;
         let mut runtime = state.into_active_model();
+        if history {
+            runtime.backfill_windows = Set(pack(&queue)?);
+        }
         if !dry && !matches!(admission, Admission::Manual) && retry.len() > 1 {
             // An executor's account and route may leave none of the offered retries visible.
             retry.rotate_left(1);

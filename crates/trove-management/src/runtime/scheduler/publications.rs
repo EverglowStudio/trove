@@ -557,11 +557,6 @@ pub(super) async fn settle(
         let full = page.len() == store::MAX_PAGE as usize;
         for target in page {
             after = target.key;
-            if target.source.directory {
-                covered &= Some(&after) == job.root_target.as_ref();
-                continue;
-            }
-            covered &= target.parent_item_id == root_file_parent;
             if let Some(quarantine) = quarantines.get(&after) {
                 all_expected_published_and_projected = false;
                 result.quarantined.insert(
@@ -578,6 +573,11 @@ pub(super) async fn settle(
                 }
                 continue;
             }
+            if target.source.directory {
+                covered &= Some(&after) == job.root_target.as_ref();
+                continue;
+            }
+            covered &= target.parent_item_id == root_file_parent;
             let projected_target = target.projected
                 && (target.publication.is_some() || is_zero_media_source(&target.source));
             if target.excluded || projected_target {
