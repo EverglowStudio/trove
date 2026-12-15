@@ -54,6 +54,18 @@ pub(super) struct Request {
 
 pub(super) type Reserved = (Request, ScratchReservation);
 
+// A probe may outlive a scan that closed the CAS gate or found the provider busy.
+pub(super) fn retain_candidate(
+    reserved: Reserved,
+    candidates: &[(String, String)],
+) -> Option<Reserved> {
+    let request = &reserved.0;
+    candidates
+        .iter()
+        .any(|(id, provider)| id == &request.id && provider == &request.provider)
+        .then_some(reserved)
+}
+
 // The scheduler owns at most one probe per provider, with a host-wide bound.
 // A blocked filesystem cannot pin a subscription, an account or the dispatch loop.
 #[derive(Default)]
@@ -231,6 +243,39 @@ impl Management {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn late_probe_releases_scratch_when_the_latest_scan_excludes_it() {
+        use crate::scratch::{ScratchLocation, ScratchPolicy};
+        let dir = tempfile::tempdir().unwrap();
+        let admission = ScratchAdmission::new(
+            ScratchLocation::explicit(dir.path().to_owned()),
+            ScratchPolicy {
+                min_headroom_bytes: 0,
+                safety_margin_bytes: 0,
+                ..Default::default()
+            },
+        );
+        let mut probes = Probes::default();
+        probes.start(
+            Request {
+                id: "first".into(),
+                provider: "provider".into(),
+                artifact: "artifact".into(),
+                revision: 1,
+                executor: "local".into(),
+                bytes: 1,
+            },
+            admission.clone(),
+            CancellationToken::new(),
+        );
+        let reserved = probes.next().await.unwrap();
+        let rows = [("first".into(), "provider".into())];
+        let retained = retain_candidate(reserved, &rows).unwrap();
+        assert_eq!(admission.reserved_bytes(), 1);
+        assert!(retain_candidate(retained, &[]).is_none());
+        assert_eq!(admission.active_reservations(), 0);
+    }
 
     #[test]
     fn only_active_work_holds_the_provider_slot_across_pages() {

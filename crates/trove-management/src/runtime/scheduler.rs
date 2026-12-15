@@ -306,6 +306,7 @@ impl Management {
                 let mut pending = JoinSet::new();
                 let mut active = BTreeMap::new();
                 let mut history_due = 0;
+                let mut candidates = Vec::new();
                 let mut probes = history::Probes::default();
                 let mut timer = tokio::time::interval(Duration::from_secs(2));
                 timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -409,10 +410,11 @@ impl Management {
                         record_check(error, "load_subscription_schedule");
                     }
                     due_rows.sort_by(|a, b| schedule_order_key(a).cmp(&schedule_order_key(b)));
-                    let mut candidates = Vec::new();
                     let now = store.now_ms();
-                    if now >= history_due && !stop.is_cancelled() {
+                    let scan = now >= history_due && !stop.is_cancelled();
+                    if scan {
                         history_due = now.saturating_add(8_000);
+                        candidates.clear();
                         match manager.idle_history_candidates(&workspace, reserve).await {
                             Ok(rows) => candidates = rows,
                             Err(error) => record_check(error, "history_candidates"),
@@ -420,9 +422,11 @@ impl Management {
                     }
                     let mut admitted = std::collections::BTreeSet::new();
                     let regular = due_rows.into_iter().map(|r| (r.item_id, None, None));
-                    let ready =
-                        reserved.map(|r| (r.0.id.clone(), Some(r.0.provider.clone()), Some(r)));
-                    let background = candidates.into_iter().map(|(id, p)| (id, Some(p), None));
+                    let ready = reserved
+                        .and_then(|r| history::retain_candidate(r, &candidates))
+                        .map(|r| (r.0.id.clone(), Some(r.0.provider.clone()), Some(r)));
+                    let fresh = if scan { candidates.as_slice() } else { &[] };
+                    let background = fresh.iter().cloned().map(|(id, p)| (id, Some(p), None));
                     for (id, provider, reservation) in regular.chain(ready).chain(background) {
                         if provider.as_ref().is_some_and(|p| admitted.contains(p)) {
                             continue;
