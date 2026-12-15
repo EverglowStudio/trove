@@ -1609,3 +1609,125 @@ async fn date_refresh_keeps_title_filters_structural_when_page_order_changes() {
     );
     f.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn date_refresh_publishes_one_multi_page_commit_like_a_full_rebuild() {
+    use trove_core::library::catalog::{
+        ARTIFACT_TYPE, CATALOG_TYPE, WORK_TYPE,
+        facts::{IS_PREFERRED, MEDIA_KIND, MEDIA_ROLE},
+    };
+    use weft_storage::items::MAX_CHANGE_SUMMARY_IDS;
+
+    // Repeated IDs in the saved Work predicate consume two raw selection
+    // targets even though the footprint contains only one ID.
+    let (definition, _) = daily_definition();
+    let excluded = ItemPredicate::Not {
+        predicate: Box::new(ItemPredicate::Ids { ids: vec![id()] }),
+    };
+    let query = presets::date_type_query(
+        definition.query.clone(),
+        ItemPredicate::And {
+            predicates: vec![excluded.clone(), excluded],
+        },
+    )
+    .unwrap();
+    let matching = QueryRegistry::new(vec![query])
+        .unwrap()
+        .compile(&definition.query)
+        .unwrap();
+    let fixture = DateFixture::from_definition((definition, matching)).await;
+    let catalog = &fixture.catalog;
+    let mount = &fixture.config.mount_id;
+    let previous = current(catalog, mount).await;
+    let control = lookup_path(catalog, mount, &fixture.root, CONTROL)
+        .await
+        .unwrap();
+
+    // More than a page of new members share one Work and one existing File.
+    // The last member lands on a different day from every other member.
+    let mut changes = vec![ItemMutation::Create {
+        temp_id: "work".into(),
+        kind: ItemContentKind::Metadata,
+        types: vec![CATALOG_TYPE.into(), WORK_TYPE.into()],
+        title: "Publication".into(),
+        properties: [(SOURCE_PROVIDER.into(), PROVIDER.into())].into(),
+        file: None,
+    }];
+    for i in 0..=MAX_CHANGE_SUMMARY_IDS {
+        let member = format!("member-{i}");
+        let day = if i == MAX_CHANGE_SUMMARY_IDS {
+            JULY_02 + DAY_MS
+        } else {
+            JULY_02
+        };
+        changes.push(ItemMutation::Create {
+            temp_id: member.clone(),
+            kind: ItemContentKind::Metadata,
+            types: vec![CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+            title: format!("{member}.mp4"),
+            properties: [
+                (SOURCE_PROVIDER.into(), PROVIDER.into()),
+                (MEDIA_KIND.into(), "video".into()),
+                (MEDIA_ROLE.into(), "primary".into()),
+                (TimeField::FirstImport.property().into(), day.into()),
+                (TimeField::LatestImport.property().into(), day.into()),
+            ]
+            .into(),
+            file: None,
+        });
+        changes.push(ItemMutation::Link {
+            temp_id: format!("work-{i}"),
+            parent: ItemRef::Temp("work".into()),
+            child: ItemRef::Temp(member.clone()),
+            relation: WORK_ARTIFACT_RELATION.into(),
+            types: vec![],
+            name: String::new(),
+            properties: Default::default(),
+            order: ItemOrderTarget::End,
+        });
+        changes.push(ItemMutation::Link {
+            temp_id: format!("file-{i}"),
+            parent: ItemRef::Temp(member),
+            child: ItemRef::Id(fixture.old_file.clone()),
+            relation: ARTIFACT_FILE_RELATION.into(),
+            types: vec![],
+            name: format!("member-{i}.mp4"),
+            properties: [
+                (IS_PREFERRED.into(), true.into()),
+                (MEDIA_ROLE.into(), "primary".into()),
+            ]
+            .into(),
+            order: ItemOrderTarget::End,
+        });
+    }
+    fixture.library.apply(id(), None, changes).await.unwrap();
+    let snapshot = fixture.pin().await;
+    assert_eq!(
+        snapshot.input.version.change_head,
+        previous.input.version.change_head + 1
+    );
+    let refresh = partial_plan(&snapshot, &previous, &[2, 3], &[], true).await;
+    let (_, result) = complete(
+        catalog,
+        mount,
+        &fixture.request,
+        &snapshot,
+        &previous,
+        &refresh,
+    )
+    .await;
+    let next =
+        generation::install_generation(catalog, result.unwrap(), Some(fixture.root.stamp())).await;
+    let unchanged = lookup_path(catalog, mount, &next, CONTROL).await.unwrap();
+    assert_eq!(unchanged.native_incarnation, control.native_incarnation);
+    let incremental = all_files(catalog, mount, next.occurrence_id).await;
+    assert_eq!(incremental.len(), MAX_CHANGE_SUMMARY_IDS + 2);
+    let (_, full) = complete_full(catalog, mount, &fixture.request, &snapshot).await;
+    let rebuilt = generation::install_generation(catalog, full.unwrap(), Some(next.stamp())).await;
+    assert_eq!(
+        all_files(catalog, mount, rebuilt.occurrence_id).await,
+        incremental
+    );
+    drop(snapshot);
+    fixture.close().await;
+}

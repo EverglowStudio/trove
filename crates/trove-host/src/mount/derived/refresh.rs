@@ -314,18 +314,26 @@ impl Namespace {
                     continue;
                 }
                 Scope::ImportDays(ids) => {
-                    let partitions = Box::pin(views.partitioned_refresh(identity, ids))
-                        .await
-                        .map_err(catalog_error)?;
-                    direction = partitions.direction;
-                    for root_entry in partitions.root_entries {
-                        let ViewTarget::Directory { key } = &root_entry.target else {
-                            return Err(CatalogError::Conflict);
-                        };
-                        root_entries.insert(encode(key, MAX_DERIVED_KEY_BYTES)?, root_entry);
+                    let date_limit = (MAX_ITEM_PAGE as usize)
+                        .saturating_sub(predicate_targets(&plan.matching.query.predicate));
+                    if date_limit == 0 {
+                        return Ok(None);
                     }
-                    for subtree in partitions.subtrees {
-                        subtrees.insert(encode(&subtree, MAX_DERIVED_KEY_BYTES)?, subtree);
+                    for chunk in ids.chunks(date_limit) {
+                        let partitions =
+                            Box::pin(views.partitioned_refresh(identity, chunk.to_vec()))
+                                .await
+                                .map_err(catalog_error)?;
+                        direction = partitions.direction;
+                        for root_entry in partitions.root_entries {
+                            let ViewTarget::Directory { key } = &root_entry.target else {
+                                return Err(CatalogError::Conflict);
+                            };
+                            root_entries.insert(encode(key, MAX_DERIVED_KEY_BYTES)?, root_entry);
+                        }
+                        for subtree in partitions.subtrees {
+                            subtrees.insert(encode(&subtree, MAX_DERIVED_KEY_BYTES)?, subtree);
+                        }
                     }
                 }
                 Scope::RetainedImportDays(partitions) => {
@@ -568,6 +576,44 @@ impl Namespace {
     }
 }
 
+// The selection budget counts raw ID occurrences in the saved predicate,
+// including repetitions that ViewFootprint's set collapses.
+fn predicate_targets(predicate: &ItemPredicate) -> usize {
+    match predicate {
+        ItemPredicate::And { predicates } | ItemPredicate::Or { predicates } => {
+            predicates.iter().map(predicate_targets).sum()
+        }
+        ItemPredicate::Not { predicate } => predicate_targets(predicate),
+        ItemPredicate::Exists {
+            target_predicate, ..
+        } => predicate_targets(target_predicate),
+        ItemPredicate::Ids { ids } => ids.len(),
+        ItemPredicate::Relation { filter } => filter.targets.len(),
+        _ => 0,
+    }
+}
+
+/// A multi-page operation is one proof boundary. In particular, neither
+/// filtering nor an addition-only proof may use a subset of its witnesses.
+async fn summary_window(
+    store: &Store,
+    target: &DerivedInputVersion,
+    from: &ItemReadVersion,
+    end: u64,
+    filter: Option<&ViewFootprint>,
+) -> ItemResult<Option<ItemChangeSummaryPage>> {
+    let window = store
+        .item_change_summary_window_through_filtered(
+            &target.space,
+            from,
+            &target.version,
+            end,
+            |commit| filter.is_none_or(|footprint| footprint.matches_change_summary(commit)),
+        )
+        .await?;
+    Ok(window.filter(|window| window.through != *from))
+}
+
 async fn non_partitioned_page(
     store: &Store,
     target: &DerivedInputVersion,
@@ -576,20 +622,10 @@ async fn non_partitioned_page(
     root: &DirectoryKey,
     footprint: &ViewFootprint,
 ) -> ItemResult<Option<(ItemReadVersion, Scope)>> {
-    let Some(page) = store
-        .item_change_summary_page_through(
-            &target.space,
-            from,
-            &target.version,
-            target.version.change_head,
-        )
-        .await?
+    let Some(page) = summary_window(store, target, from, target.version.change_head, None).await?
     else {
         return Ok(None);
     };
-    if page.through == *from {
-        return Ok(None);
-    }
     let page_scope = scope(store, target, None, plan, root, footprint, &page.summary).await?;
     Ok(Some((page.through, page_scope)))
 }
@@ -601,20 +637,10 @@ async fn objects_page_candidates(
     plan: &ViewPlan,
     root: &DirectoryKey,
 ) -> ItemResult<Option<(ItemReadVersion, ObjectsChangeCandidates)>> {
-    let Some(page) = store
-        .item_change_summary_page_through(
-            &target.space,
-            from,
-            &target.version,
-            target.version.change_head,
-        )
-        .await?
+    let Some(page) = summary_window(store, target, from, target.version.change_head, None).await?
     else {
         return Ok(None);
     };
-    if page.through == *from {
-        return Ok(None);
-    }
     let Some(candidates) = plan.objects_change_candidates(root, &page.summary) else {
         return Ok(None);
     };
@@ -679,21 +705,17 @@ async fn location_tree_page_unchanged(
     tree: &LocationTreeSpec,
     footprint: &ViewFootprint,
 ) -> ItemResult<Option<ItemReadVersion>> {
-    let Some(page) = store
-        .item_change_summary_page_through_filtered(
-            &target.space,
-            from,
-            &target.version,
-            target.version.change_head,
-            |commit| footprint.matches_change_summary(commit),
-        )
-        .await?
+    let Some(page) = summary_window(
+        store,
+        target,
+        from,
+        target.version.change_head,
+        Some(footprint),
+    )
+    .await?
     else {
         return Ok(None);
     };
-    if page.through == *from {
-        return Ok(None);
-    }
     if location_tree_summary_affected(
         store,
         &target.space,
@@ -931,27 +953,11 @@ async fn partitioned_page(
     loop {
         // Only native receives a previous binding. Keep unrelated property
         // owners out of its ownership probes before coalescing the page.
-        let page = if previous_native.is_some() {
-            store
-                .item_change_summary_page_through_filtered(
-                    &target.space,
-                    from,
-                    &target.version,
-                    end,
-                    |commit| footprint.matches_change_summary(commit),
-                )
-                .await?
-        } else {
-            store
-                .item_change_summary_page_through(&target.space, from, &target.version, end)
-                .await?
-        };
-        let Some(page) = page else {
+        let Some(page) =
+            summary_window(store, target, from, end, previous_native.map(|_| footprint)).await?
+        else {
             return Ok(None);
         };
-        if page.through == *from {
-            return Ok(None);
-        }
         let scope = scope(
             store,
             target,

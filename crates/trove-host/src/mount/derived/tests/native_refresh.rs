@@ -1971,8 +1971,8 @@ async fn exercise_native_full_fallbacks() {
     .await;
     drop(snapshot);
 
-    // Fallback 2: Single-batch ItemChangeSummary overflow (> 256 items) forces Full.
-    let overflow: Vec<_> = (0..260)
+    // A complete multi-page commit of unconnected items is provably irrelevant.
+    let bulk: Vec<_> = (0..260)
         .map(|i| ItemMutation::Create {
             temp_id: format!("bulk-{i}"),
             kind: ItemContentKind::Metadata,
@@ -1982,7 +1982,40 @@ async fn exercise_native_full_fallbacks() {
             file: None,
         })
         .collect();
-    library.apply(id(), None, overflow).await.unwrap();
+    let created = library.apply(id(), None, bulk).await.unwrap();
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    let previous = current_binding(&catalog, mount_id).await;
+    assert_eq!(
+        snapshot.input.version.change_head,
+        previous.input.version.change_head + 1
+    );
+    assert!(matches!(
+        snapshot
+            .reader
+            .plan_refresh(&previous, &snapshot.input)
+            .await
+            .unwrap(),
+        DerivedRefresh::Unchanged(_)
+    ));
+    drop(snapshot);
+
+    // One owner's path set cannot fit in a page. Even an unrelated property
+    // must force Full if its commit cannot produce a complete summary.
+    let paths = (0..300)
+        .map(|i| (format!("field{i}"), serde_json::json!(i)))
+        .collect();
+    library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::SetProperty {
+                item: ItemRef::Id(created.created_items["bulk-0"].clone()),
+                key: EXT_PROPERTY.into(),
+                value: Some(serde_json::Value::Object(paths)),
+            }],
+        )
+        .await
+        .unwrap();
     let _root = Box::pin(assert_native_full_fallback(
         &namespace, &catalog, mount_id, &space, &request, root,
     ))

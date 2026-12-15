@@ -364,8 +364,15 @@ async fn rated_and_source_selectors_check_namespace_titles_removal_file_facts_an
     .await;
     assert!(matches!(
         step(&ns, &lib, &mut rated).await,
-        DerivedRefresh::Full(_)
+        DerivedRefresh::Unchanged(_)
     ));
+    assert!(
+        ns.page(&rated, &rated.plan.root, "", 128)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
     drop(lib);
     drop(ns);
     owner.close().await.unwrap();
@@ -1725,18 +1732,37 @@ async fn objects_view_localizes_representation_edges_and_matches_full_rebuild() 
         materialize_expected(&lib, &registry, &def).await
     );
 
-    // 7. Single-batch summary overflow (>256 items) safely falls back to Full.
-    let overflow: Vec<_> = (0..260u32)
-        .map(|i| ItemMutation::Create {
-            temp_id: format!("ov-{i}"),
-            title: format!("ov-{i}"),
-            kind: ItemContentKind::Metadata,
-            types: vec![],
-            properties: Default::default(),
-            file: None,
-        })
-        .collect();
-    apply(&lib, overflow).await;
+    // 7. A single multi-page commit of unrelated metadata has no File targets.
+    apply(
+        &lib,
+        (0..260).map(|i| item(&format!("note-{i}"), &[])).collect(),
+    )
+    .await;
+    assert!(matches!(
+        step(&ns, &lib, &mut binding).await,
+        DerivedRefresh::Unchanged(_)
+    ));
+    assert_eq!(
+        list_via_namespace(&ns, &binding).await,
+        materialize_expected(&lib, &registry, &def).await
+    );
+
+    // 8. Even with a complete summary, 257 distinct File targets exceed
+    // the independent visibility probe budget.
+    apply(
+        &lib,
+        (0..257)
+            .map(|i| {
+                file_item(
+                    &format!("target-{i}"),
+                    &[FILE_TYPE],
+                    &format!("cc{i:04x}"),
+                    1,
+                )
+            })
+            .collect(),
+    )
+    .await;
     assert!(matches!(
         step(&ns, &lib, &mut binding).await,
         DerivedRefresh::Full(_)
@@ -2168,7 +2194,7 @@ async fn objects_view_multi_page_first_links_merges_candidates_before_visibility
     // 1. Multi-page first-links window:
     // - Commit A (summary page 1): Artifact A links `representation` to `hidden_file`.
     // - 9 small padding commits (32 items each, keeping each commit well below the 16 KiB
-    //   per-commit summary byte cap while pushing the window past MAX_CHANGE_SUMMARY_IDS = 256).
+    //   single-page byte cap while pushing the window past MAX_CHANGE_SUMMARY_IDS = 256).
     // - Commit B (summary page 2+): Artifact B links `representation` to `hidden_file`.
     // With per-page evaluation at v2, each page saw `added == 1 < live == 2` and wrongly returned `Unchanged`!
     // Merged across all pages, `added == 2 == live == 2` -> MUST return `Partial` and expose `hidden_file`!
@@ -2519,6 +2545,38 @@ async fn non_partitioned_rated_view_pages_pure_metadata_commits_as_unchanged() {
         ),
         "rating change coalesced with multi-page pure-meta commits must refresh rated view, got {after_rating_change:?}"
     );
+
+    // One atomic commit can also span pages. A relevant owner among otherwise
+    // disjoint changes must never be skipped when the commit is certified.
+    let metadata = |value: &str| {
+        work_ids
+            .iter()
+            .map(|work| ItemMutation::SetProperty {
+                item: ItemRef::Id(work.clone()),
+                key: SUMMARY_PROPERTY.into(),
+                value: Some(json!(value)),
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = rated.input.version.change_head;
+    apply(&lib, metadata("all unrelated")).await;
+    assert!(matches!(
+        step(&ns, &lib, &mut rated).await,
+        DerivedRefresh::Unchanged(_)
+    ));
+    assert_eq!(rated.input.version.change_head, before + 1);
+    let mut mixed = metadata("one rating changed");
+    mixed.push(ItemMutation::SetProperty {
+        item: ItemRef::Id(work_ids.last().unwrap().clone()),
+        key: "test:rating".into(),
+        value: Some(json!(1)),
+    });
+    apply(&lib, mixed).await;
+    assert!(!matches!(
+        step(&ns, &lib, &mut rated).await,
+        DerivedRefresh::Unchanged(_)
+    ));
+    assert_eq!(rated.input.version.change_head, before + 2);
 
     drop(lib);
     drop(ns);
