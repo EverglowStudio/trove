@@ -272,6 +272,10 @@ impl Management {
             let _work = owner.admit_work()?;
             let mut lock = owner.registration_lock.lock().await;
             let catalog = lock.as_mut().ok_or_else(invalid)?;
+            catalog.forget_reaped();
+            if catalog.exiting.keys().any(|(v, _)| v == &version) {
+                return Err(Error::Conflict);
+            }
             let mut next = catalog.index.clone();
             let retire = matches!(edit, Edit::Retire);
             match edit {
@@ -318,7 +322,11 @@ impl Management {
                 };
                 let count = table.current.len() - existing;
                 drop(table);
-                let protected = next.defaults().into_iter().collect();
+                let protected = next
+                    .defaults()
+                    .into_iter()
+                    .map(|k| (version.clone(), k))
+                    .collect();
                 let mut slots = owner.reserve_slots(catalog, count, &protected).await?;
                 let table = owner.plugins.lock().await;
                 let requested = table

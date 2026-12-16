@@ -80,6 +80,7 @@ pub(super) struct Catalog {
     sources: source::Sources,
     unavailable: BTreeMap<Key, &'static str>,
     idle: BTreeMap<(String, Key), tokio::time::Instant>,
+    exiting: BTreeMap<(String, Key), PluginHandle>,
     path: PathBuf,
     index: Index,
 }
@@ -283,6 +284,7 @@ impl Management {
                 sources,
                 unavailable: Default::default(),
                 idle: Default::default(),
+                exiting: Default::default(),
                 load_executor: Arc::new(load_executor),
             })
         })
@@ -394,6 +396,10 @@ impl Management {
             let catalog = guard.as_mut().ok_or_else(invalid)?;
             if owner.stop.is_cancelled() {
                 return Err(Error::Closed);
+            }
+            catalog.forget_reaped();
+            if catalog.exiting.keys().any(|(_, key)| key == &k) {
+                return Err(Error::Conflict);
             }
             let mut next = catalog.index.clone();
             let mut candidate = None;

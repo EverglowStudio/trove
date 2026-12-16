@@ -2254,14 +2254,14 @@ def plugin_report(host, command, *args):
     } and all(type(n) is int and 0 <= n < 2**64 for n in capacity.values()), error)
     check(capacity["limit"] > 0 and capacity["processes_per_update"] > 0
           and sum(capacity[k] for k in ("resident", "starting", "exiting", "reserved")) <= capacity["limit"]
-          and capacity["executor_replicas"] <= capacity["resident"]
+          and capacity["executor_replicas"] <= capacity["resident"] + capacity["starting"] + capacity["exiting"]
           and capacity["reclaimable"] <= capacity["resident"], error)
     versions = result["versions"]
     for row in versions:
         check(set(row) == {"plugin_id", "artifact", "release", "current", "active", "pending",
                            "oldest_ms", "healthy", "blockers", "state", "replicas"}, error)
         oldest = row["oldest_ms"]
-        check(row["state"] in ("resident", "stored", "failed", "missing")
+        check(row["state"] in ("resident", "stored", "failed", "missing", "exiting")
               and type(row["healthy"]) is bool
               and type(row["replicas"]) is int and 0 <= row["replicas"] < 2**64
               and (oldest is None or type(oldest) is int and -2**63 <= oldest < 2**63)

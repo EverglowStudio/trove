@@ -163,6 +163,9 @@ class PluginStaging(unittest.TestCase):
         row = dict(self.version("active", current=True), replicas=2)
         report = self.report([row])
         capacity = report["capacity"]
+        draining = dict(report, capacity=dict(capacity, exiting=1, starting=1, executor_replicas=4))
+        self.ns["compose"] = lambda *args, **kwargs: json.dumps(draining)
+        self.assertEqual(self.ns["plugin_report"]("host", "plugin-status"), draining)
         invalid = [dict(report, retired="active"), dict(versions=[row], retired="")]
         for change in (dict(limit=0), dict(limit=2**64), dict(reserved=-1), dict(starting="1"),
                        dict(exiting=0.0), dict(stored_only=1), dict(executor_replicas=4), dict(executor_replicas=1)):

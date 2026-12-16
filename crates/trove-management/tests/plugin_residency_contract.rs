@@ -297,3 +297,84 @@ async fn only_one_idle_slot_can_be_reused_and_only_after_exit() {
     .await
     .expect("one-slot pressure test must make progress");
 }
+
+#[tokio::test]
+async fn graceful_timeout_protects_a_retained_build_until_the_child_is_reaped() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path();
+    let rig = Rig::open(root, 1).await;
+    let m = &rig.management;
+    rig.activate(1).await.unwrap();
+    m.select_plugin_version(ID.into(), "v0".into())
+        .await
+        .unwrap();
+    let index = fs::read(root.join("index.json")).unwrap();
+    let exiting = UnixListener::bind(root.join("exiting")).unwrap();
+    let sweep = m.reclaim_idle_plugins();
+    tokio::pin!(sweep);
+    let child = tokio::select! {
+        _ = &mut sweep => panic!("unload must wait for the child"),
+        child = entered(&exiting) => child,
+    };
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    assert!(matches!(
+        sweep.await,
+        Err(Error::Plugin(weft_plugin_host::Error::Timeout))
+    ));
+    tokio::time::resume();
+    let report = m.plugin_versions().await.unwrap();
+    assert_eq!(report.capacity.exiting, 1);
+    assert_eq!(version(&report, 1).state, "exiting");
+    assert!(matches!(
+        m.retire_plugin_version(ID.into(), "v1".into()).await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        m.select_plugin_version(ID.into(), "v1".into()).await,
+        Err(Error::Conflict)
+    ));
+    assert_eq!(fs::read(root.join("index.json")).unwrap(), index);
+    release(child).await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let report = m.plugin_versions().await.unwrap();
+            if version(&report, 1).state == "stored" {
+                settled(root, &report, 1, &[1], 0);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn periodic_sweep_releases_idle_generation_without_another_update() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let rig = Rig::open(temp.path(), 1).await;
+    let held = rig.current().await;
+    rig.activate(2).await.unwrap();
+    // Advance the sweeper without depending on wall-time sleeps. No status
+    // request or update can initiate a collection in this test.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(120)).await;
+    tokio::time::resume();
+    assert_eq!(describe(&held, "original").await, "v0");
+    drop(held);
+    for _ in 0..32 {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::resume();
+        let report = rig.management.plugin_versions().await.unwrap();
+        if version(&report, 0).state == "stored" {
+            settled(temp.path(), &report, 1, &[2], 2);
+            rig.close().await;
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("idle generation was not unloaded");
+}

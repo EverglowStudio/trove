@@ -126,7 +126,10 @@ impl Management {
         self.reserve_slots(
             catalog,
             usize::from(primary) + usize::from(replica),
-            &BTreeSet::from([k.clone()]),
+            &BTreeSet::from([
+                (store::BUILTIN.into(), k.clone()),
+                (executor.into(), k.clone()),
+            ]),
         )
         .await
     }

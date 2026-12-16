@@ -97,7 +97,7 @@ impl Residency {
 enum Sweep<'a> {
     Idle,
     All,
-    Pressure(usize, &'a BTreeSet<Key>),
+    Pressure(usize, &'a BTreeSet<Slot>),
 }
 
 async fn lock_groups(table: &plugins::PluginTable) -> Groups {
@@ -148,6 +148,13 @@ fn unpinned(usage: &plugin_usage::Counts, (exec, k): &Slot) -> bool {
     }
 }
 
+impl Catalog {
+    pub(super) fn forget_reaped(&mut self) {
+        self.exiting
+            .retain(|_, handle| handle.wait_exit().now_or_never().is_none());
+    }
+}
+
 impl Management {
     /// Explicitly recheck idle generations, without retiring their releases.
     pub async fn reclaim_idle_plugins(&self) -> Result<PluginVersions> {
@@ -166,8 +173,12 @@ impl Management {
         &self,
         catalog: &mut Catalog,
         count: usize,
-        protect: &BTreeSet<Key>,
+        protect: &BTreeSet<Slot>,
     ) -> Result<ProcessReservation> {
+        catalog.forget_reaped();
+        if catalog.exiting.keys().any(|slot| protect.contains(slot)) {
+            return Err(Error::Conflict);
+        }
         match self.host.reserve_processes(count) {
             Err(weft_plugin_host::Error::Capacity) => {
                 self.collect(catalog, Sweep::Pressure(count, protect))
@@ -182,6 +193,7 @@ impl Management {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
+        catalog.forget_reaped();
         let slots = {
             // Same lock order as a durable version change. No process I/O
             // is performed while admission or plugin lookup is fenced.
@@ -207,18 +219,29 @@ impl Management {
                 Sweep::Pressure(needed, protect) => {
                     let c = self.host.process_capacity();
                     let free = c.limit - (c.resident + c.exiting + c.starting + c.reserved);
-                    eligible.retain(|(_, k)| !protect.contains(k));
-                    eligible.sort_by_key(|slot| (catalog.idle[slot], slot.0 == store::BUILTIN));
+                    eligible.retain(|slot| !protect.contains(slot));
+                    // Release replicas first. A primary is also the verified
+                    // source needed to install a replacement executor.
+                    eligible.sort_by_key(|slot| (slot.0 == store::BUILTIN, catalog.idle[slot]));
                     eligible.truncate(needed.saturating_sub(free));
                 }
             }
+            let removed: BTreeSet<_> = eligible.iter().cloned().collect();
+            eligible.retain(|(exec, k)| {
+                exec != store::BUILTIN
+                    || groups.iter().all(|(version, group)| {
+                        !group.retained.contains_key(k)
+                            || removed.contains(&(version.clone(), k.clone()))
+                    })
+            });
             for slot @ (exec, k) in &eligible {
                 let map = if exec == store::BUILTIN {
                     &mut table.retained
                 } else {
                     &mut groups.get_mut(exec).expect("locked group").retained
                 };
-                map.remove(k);
+                let plugin = map.remove(k).expect("locked candidate");
+                catalog.exiting.insert(slot.clone(), plugin.handle);
                 catalog.idle.remove(slot);
             }
             eligible
@@ -239,6 +262,7 @@ impl Management {
                 first.get_or_insert(err);
             }
         }
+        catalog.forget_reaped();
         first.map_or(Ok(()), |err| Err(err.into()))
     }
 
@@ -271,7 +295,11 @@ impl Management {
                 .values()
                 .filter(|g| g.retained.get(&entry.key).is_some_and(super::healthy))
                 .count() as u64;
+            let exiting = catalog.exiting.iter().any(|((_, key), handle)| {
+                key == &entry.key && handle.wait_exit().now_or_never().is_none()
+            });
             let state = match plugin {
+                None if exiting => "exiting",
                 Some(_) if healthy => "resident",
                 Some(_) => "failed",
                 None => catalog
@@ -287,6 +315,9 @@ impl Management {
             let active = live.map_or(0, |u| u.active);
             let pending = live.map_or(0, |u| u.pending);
             let mut blockers = Vec::new();
+            if exiting {
+                blockers.push("exiting".into());
+            }
             if entry.current {
                 blockers.push("current".into());
             }
