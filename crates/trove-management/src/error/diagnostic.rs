@@ -426,6 +426,7 @@ enum Node<'a> {
     Route(&'a weft_route::RouteError),
     Protocol(&'a trove_integration_protocol::Error),
     Log(&'a weft_host_logging::InitError),
+    LogOutput(&'a weft_host_logging::OutputError),
     Leaf(Cause),
 }
 
@@ -708,20 +709,31 @@ impl<'a> Node<'a> {
                     E::Encoding(_) => "integration.encoding",
                 }))
             }
+            Self::LogOutput(error) => {
+                let cause = Cause::io("logging.output", &error.source);
+                match &error.rollback {
+                    Some(rollback) => Pair(
+                        Self::Leaf(cause),
+                        "logging.rollback",
+                        Self::Leaf(Cause::io("logging.io", rollback)),
+                    ),
+                    None => Leaf(cause),
+                }
+            }
             Self::Log(error) => {
-                use weft_host_logging::InitError as E;
+                use weft_host_logging::{Failure, InitError as E};
                 match error {
-                    E::Output(error) => {
-                        let cause = Cause::io("logging.output", &error.source);
-                        match &error.rollback {
-                            Some(rollback) => Pair(
-                                Self::Leaf(cause),
-                                "logging.rollback",
-                                Self::Leaf(Cause::io("logging.io", rollback)),
-                            ),
-                            None => Leaf(cause),
-                        }
-                    }
+                    E::Output(error) => Next(Self::LogOutput(error)),
+                    E::InstallCleanup(error) => Pair(
+                        Self::Log(&error.install),
+                        "logging.install_cleanup",
+                        match &error.cleanup {
+                            Failure::Output(error) => Self::LogOutput(error),
+                            Failure::WorkerStopped => {
+                                Self::Leaf(Cause::plain("logging.worker_stopped"))
+                            }
+                        },
+                    ),
                     E::AlreadyOwned => Leaf(Cause::plain("logging.already_owned")),
                     E::RuntimeRequired => Leaf(Cause::plain("logging.runtime_required")),
                     E::InvalidFilter => Leaf(Cause::plain("logging.invalid_filter")),
@@ -1445,6 +1457,41 @@ mod tests {
         let (_, record) = emit((*shared).clone()).await;
         assert_eq!(record["fields"]["error"], "management.conflict");
         assert_eq!(record["fields"]["diagnostic_truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn logging_installation_keeps_cleanup_and_rollback_without_private_paths() {
+        use weft_host_logging::{Failure, InitError, InstallCleanup, OutputError};
+        for (cleanup, expected) in [
+            (
+                Failure::WorkerStopped,
+                "logging.install_cleanup=logging.worker_stopped",
+            ),
+            (
+                Failure::Output(OutputError {
+                    operation: SECRET,
+                    path: SECRET.into(),
+                    source: Arc::new(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        MustNotFormat,
+                    )),
+                    rollback: Some(Arc::new(io::Error::from_raw_os_error(2))),
+                }),
+                "logging.install_cleanup=logging.output/PermissionDenied;logging.rollback=logging.io/NotFound/errno=2",
+            ),
+        ] {
+            let error = InitError::InstallCleanup(Box::new(InstallCleanup {
+                install: InitError::GlobalSubscriberInstalled,
+                cleanup,
+            }));
+            let (_, record) = emit(error.into()).await;
+            assert_eq!(
+                record["fields"]["error"],
+                "logging.global_subscriber_installed"
+            );
+            assert_eq!(record["fields"]["cleanup_error"], expected);
+            assert_eq!(record["fields"]["diagnostic_truncated"], false);
+        }
     }
 
     #[tokio::test]
