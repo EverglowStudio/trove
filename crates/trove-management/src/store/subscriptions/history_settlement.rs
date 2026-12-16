@@ -4,6 +4,31 @@ use serde::{Deserialize, Serialize};
 
 const RECHECK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
+pub(super) async fn previous_succeeded(
+    tx: &DatabaseTransaction,
+    subscription: &str,
+    window: &str,
+) -> Result<bool> {
+    // Inspect the last finished page, including failures. An intervening head
+    // check must neither grant nor consume a history retry.
+    let previous = runs::Entity::find()
+        .select_only()
+        .columns([
+            runs::Column::State,
+            runs::Column::Error,
+            runs::Column::Failed,
+        ])
+        .filter(runs::Column::SubscriptionItemId.eq(subscription))
+        .filter(runs::Column::WindowId.eq(window))
+        .filter(runs::Column::FinishedAtMs.is_not_null())
+        .order_by_desc(runs::Column::CommandId)
+        .limit(1)
+        .into_tuple::<(String, Option<i32>, i64)>()
+        .one(tx)
+        .await?;
+    Ok(matches!(previous, Some((state, None, 0)) if state == "completed"))
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Through {

@@ -2692,7 +2692,29 @@ impl ManagementStore {
                     .diagnostic_label
                     .as_deref()
                     .or(outcome.diagnostic_label.as_deref());
-                let fault = retry::Fault::classify(code, label);
+                let interval = item.subscription.config.interval_secs;
+                let mut fault = retry::Fault::classify(code, label);
+                let mut after = outcome.retry_after_ms;
+                if automatic
+                    && outcome.published > 0
+                    && let Some(wait) = retry::plugin_limit_wait_ms(code, label, after)
+                {
+                    // A persisted provider floor survives even when the local
+                    // interval cannot be shortened.
+                    after = wait;
+                    if wait <= retry::COOLDOWN_MS
+                        && i64::from(interval) * 1000 > retry::COOLDOWN_MS
+                        && let Some(id) = &current.window_id
+                        && history_settlement::previous_succeeded(
+                            &tx,
+                            &current.subscription_item_id,
+                            id,
+                        )
+                        .await?
+                    {
+                        fault = retry::Fault::Limited(wait);
+                    }
+                }
                 let previous = if fault == retry::Fault::Network {
                     // Interleaved history pages and ordinary checks have independent backoff.
                     let mut recent = runs::Entity::find();
@@ -2723,14 +2745,7 @@ impl ManagementStore {
                 } else {
                     0
                 };
-                Some((
-                    fault.plan(
-                        item.subscription.config.interval_secs,
-                        previous,
-                        outcome.retry_after_ms,
-                    ),
-                    code,
-                ))
+                Some((fault.plan(interval, previous, after), code))
             } else {
                 None
             };

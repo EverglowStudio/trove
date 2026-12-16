@@ -4,7 +4,7 @@ use connectrpc::{ConnectError, ErrorCode};
 
 pub(crate) const QUICK_RETRIES: u32 = 5;
 pub(crate) const RATE_LIMITED: &str = "rate_limited";
-const COOLDOWN_MS: i64 = 300_000;
+pub(super) const COOLDOWN_MS: i64 = 300_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
@@ -29,6 +29,17 @@ fn split_after(label: &str) -> (&str, Option<i64>) {
         return (base, Some(seconds.min(86_400) as i64 * 1000));
     }
     (label, None)
+}
+
+pub(super) fn plugin_limit_wait_ms(
+    code: ErrorCode,
+    label: Option<&str>,
+    after_ms: i64,
+) -> Option<i64> {
+    let (base, stored) = split_after(label?);
+    let wait = after_ms.max(stored.unwrap_or(0));
+    (code == ErrorCode::ResourceExhausted && base == "plugin.rpc/resource_exhausted" && wait > 0)
+        .then_some(wait)
 }
 
 pub(crate) fn has_permission_denial_detail(label: &str) -> bool {
