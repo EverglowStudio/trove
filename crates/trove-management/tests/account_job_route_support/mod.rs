@@ -348,10 +348,17 @@ impl Plugin for AccountProvider {
     }
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         assert_eq!(request.invocation.as_option(), Some(&call.invocation));
-        let socket = self
+        let mut socket = self
             .context(&call, &request.context, &request.target.id, "read")
             .await;
-        if std::env::var("TROVE_ACCOUNT_JOB_MODE").unwrap() == "blocked" {
+        let mode = std::env::var("TROVE_ACCOUNT_JOB_MODE").unwrap();
+        if mode == "probe" {
+            // The parent holds the SQLite writer while it probes this live SDK call.
+            assert_eq!(socket.read_u8().await.unwrap(), b'?');
+            assert!(!call.cancelled.is_cancelled());
+            socket.write_u8(b'r').await.unwrap();
+        }
+        if matches!(mode.as_str(), "blocked" | "probe") {
             assert!(
                 self.calls
                     .lock()

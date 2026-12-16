@@ -10,7 +10,7 @@ use sea_orm::TransactionTrait;
 use support::{Harness, route_counts};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use trove_management::{Error, api};
-use weft_ingest::jobs::JobStore;
+use weft_ingest::{JobState, ProgressOutcome, jobs::JobStore};
 use weft_route::RouteError;
 
 #[test]
@@ -115,7 +115,12 @@ async fn cancel_close_and_revocation_join_provider_cleanup_and_ingest_before_rel
     for action in ["cancel", "close", "revoke"] {
         let gate = CompletionGate::new(false);
         let h = Harness::database_with_completion(None, Some(gate.observer())).await;
-        register(&h, PROVIDER, "account_plugin", "blocked").await;
+        let mode = if action == "cancel" {
+            "probe"
+        } else {
+            "blocked"
+        };
+        register(&h, PROVIDER, "account_plugin", mode).await;
         let account = account(&h, credentials()).await;
         let command = submit(&h, PROVIDER, TARGET).await;
         let execution = h.management.start(start(&command, &account)).await.unwrap();
@@ -130,6 +135,13 @@ async fn cancel_close_and_revocation_join_provider_cleanup_and_ingest_before_rel
         assert_ne!(root.invocation.lease_id, read.invocation.lease_id);
         assert_ne!(resolve.invocation.lease_id, read.invocation.lease_id);
         route_counts(&h, 1, 0).await;
+        let job = key(&command);
+        let worker = h.ingest.watch_progress(&job).unwrap();
+        let held = if action == "cancel" {
+            Some(h.ingest.jobs().begin().await.unwrap())
+        } else {
+            None
+        };
         let (management, routes, stop_command) =
             (h.management.clone(), h.routes.clone(), command.clone());
         let mut stopping = tokio::spawn(async move {
@@ -145,8 +157,55 @@ async fn cancel_close_and_revocation_join_provider_cleanup_and_ingest_before_rel
                 _ => unreachable!(),
             }
         });
+        if let Some(writer) = held {
+            use weft_core::diagnostics::file_io::{self, Phase, TaskKind};
+            // Wait for this command's withdrawal owner, independently of the
+            // earlier Management draining signal and the original worker.
+            bounded(async {
+                while !matches!(
+                    h.ingest.progress(&job).unwrap().outcome,
+                    ProgressOutcome::Draining
+                ) || !file_io::snapshot().active.iter().any(|task| {
+                    task.kind == TaskKind::Withdraw
+                        && task.active.iter().any(|phase| phase.phase == Phase::Sql)
+                }) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert_eq!(
+                JobStore::query_connection(&writer, &job)
+                    .await
+                    .unwrap()
+                    .state(),
+                JobState::Running
+            );
+            bounded(cleanup.write_all(b"?")).await.unwrap();
+            assert_eq!(bounded(cleanup.read_u8()).await.unwrap(), b'r');
+            assert!(matches!(worker.latest().outcome, ProgressOutcome::Running));
+            assert!((&mut stopping).now_or_never().is_none());
+            writer.rollback().await.unwrap();
+        }
         // Only the SDK's actual finish_call writes this, after cancellation.
         assert_eq!(bounded(cleanup.read_u8()).await.unwrap(), b'c');
+        if action == "cancel" {
+            let receipt = h
+                .ingest
+                .jobs()
+                .query(&job)
+                .await
+                .unwrap()
+                .into_full()
+                .unwrap();
+            assert_eq!(
+                (receipt.state, receipt.published_files),
+                (JobState::Cancelled, 0)
+            );
+            assert_eq!(
+                execution.progress().latest().state,
+                api::TaskState::Draining
+            );
+        }
         assert!(execution.wait().now_or_never().is_none());
         assert!(h.management.wait(&command).now_or_never().is_none());
         if action != "revoke" {
@@ -182,6 +241,10 @@ async fn cancel_close_and_revocation_join_provider_cleanup_and_ingest_before_rel
             None
         };
         route_counts(&h, 0, 0).await;
+        assert_eq!(h.ingest.active_attempts(), 0);
+        if action == "cancel" {
+            assert_eq!(h.ingest.reserved_staging_bytes(), 0);
+        }
         assert!(matches!(
             bounded(h.routes.watch_lease(read.route.lease_id)).await,
             Err(RouteError::Unavailable)
