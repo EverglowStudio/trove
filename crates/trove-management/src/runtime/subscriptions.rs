@@ -557,6 +557,23 @@ impl Management {
         Ok(receipt)
     }
 
+    pub(super) async fn manual_route_ready(
+        &self,
+        provider: &str,
+        route: Option<&RouteChoice>,
+    ) -> Result<bool> {
+        let status = self
+            .routes
+            .as_ref()
+            .map(|runtime| runtime.status().borrow().clone());
+        let catalog = self
+            .platform
+            .route_catalog()
+            .await
+            .map_err(weft_route::RouteError::from)?;
+        Ok(evaluate_provider_route(provider, route, &catalog.active, status.as_ref()).1)
+    }
+
     // Both callers hold subscription_gate and a live admission token. Never
     // recover with frozen plugin metadata or the previous credential selection.
     pub(super) async fn try_manual_check(
@@ -608,16 +625,7 @@ impl Management {
                 .store
                 .subscription_route_in(&self.store.connection, &key.workspace_id, &item)
                 .await?;
-            let status = self
-                .routes
-                .as_ref()
-                .map(|runtime| runtime.status().borrow().clone());
-            let catalog = self
-                .platform
-                .route_catalog()
-                .await
-                .map_err(weft_route::RouteError::from)?;
-            evaluate_provider_route(provider, route.as_ref(), &catalog.active, status.as_ref()).1
+            self.manual_route_ready(provider, route.as_ref()).await?
         } else {
             true
         };

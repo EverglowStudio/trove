@@ -51,7 +51,7 @@ impl Turns {
     pub fn lookahead(&mut self, now: i64, history: bool) -> i64 {
         self.0
             .retain(|_, turn| turn.waiting.as_ref().is_none_or(|check| check.at > now));
-        if history && !self.0.is_empty() {
+        if history && self.0.values().any(|turn| turn.waiting.is_none()) {
             LOOKAHEAD_MS
         } else {
             0
@@ -68,11 +68,20 @@ impl AdmissionScan<'_> {
         if let Some(item) = current_subscription(library, &row.1).await?
             && let Some(account) = item.subscription.config.account_ref
             && let Some(turn) = self.turns.0.get(&account)
-            && turn.waiting.as_ref().is_none_or(|check| check.id == row.1)
+            && turn.waiting.is_none()
         {
             self.upcoming.entry(account).or_default().push(row);
         }
         Ok(())
+    }
+
+    pub(super) fn has_upcoming(&self, account: &str) -> bool {
+        self.upcoming.contains_key(account)
+            || self
+                .turns
+                .0
+                .get(account)
+                .is_some_and(|turn| turn.waiting.is_some())
     }
 
     // Fresh Catalog and runtime checks under the same gate as history admission.
@@ -88,24 +97,17 @@ impl AdmissionScan<'_> {
         let Some(turn) = self.turns.0.get_mut(account) else {
             return Ok(false);
         };
-        let mut rows = self.upcoming.remove(account).unwrap_or_default();
-        rows.sort_unstable();
-        let through = manager.store.now_ms().saturating_add(LOOKAHEAD_MS);
-        let mut first: Option<Check> = None;
-        for (due, id) in rows {
-            // A provider floor can only push a row further back in this order.
-            if first
-                .as_ref()
-                .is_some_and(|check| (due, &id) >= (check.at, &check.id))
-            {
-                break;
-            }
+        let through = turn.waiting.as_ref().map_or_else(
+            || manager.store.now_ms().saturating_add(LOOKAHEAD_MS),
+            |check| check.at,
+        );
+        let check = async |id: String, scanned_due: Option<i64>| -> Result<Option<Check>> {
             let peer;
             let item = if id == current.item_id {
                 current
             } else {
                 let Some(item) = current_subscription(library, &id).await? else {
-                    continue;
+                    return Ok(None);
                 };
                 peer = item;
                 &peer
@@ -116,7 +118,7 @@ impl AdmissionScan<'_> {
                 || config.execution_node_id != manager.store.node_id
                 || config.account_ref.as_deref() != Some(account)
             {
-                continue;
+                return Ok(None);
             }
             let supported = manager
                 .plugins
@@ -131,23 +133,54 @@ impl AdmissionScan<'_> {
                         .is_ok()
                 });
             if !supported {
-                continue;
+                return Ok(None);
             }
-            if let Some(at) = manager
+            let Some((at, pending_route)) = manager
                 .store
-                .upcoming_ordinary_at(workspace, item, due, through)
+                .upcoming_ordinary(workspace, item, scanned_due, through)
                 .await?
+            else {
+                return Ok(None);
+            };
+            if let Some(route) = pending_route
+                && !manager
+                    .manual_route_ready(&draft.source_provider, Some(&route))
+                    .await?
             {
-                let check = Check {
-                    at,
-                    id,
-                    revision: item.revision,
-                };
-                if first.as_ref().is_none_or(|other| check < *other) {
-                    first = Some(check);
+                return Ok(None);
+            }
+            Ok(Some(Check {
+                at,
+                id,
+                revision: item.revision,
+            }))
+        };
+        let first = if let Some(bound) = &turn.waiting {
+            // Scheduled may have repaired a raw due time since the scan. Re-read
+            // only the original target, keeping the original effective deadline.
+            check(bound.id.clone(), None).await?
+        } else {
+            let Some(mut rows) = self.upcoming.remove(account) else {
+                return Ok(false);
+            };
+            rows.sort_unstable();
+            let mut first: Option<Check> = None;
+            for (due, id) in rows {
+                // A provider floor can only push a row further back in this order.
+                if first
+                    .as_ref()
+                    .is_some_and(|check| (due, &id) >= (check.at, &check.id))
+                {
+                    break;
+                }
+                if let Some(next) = check(id, Some(due)).await?
+                    && first.as_ref().is_none_or(|other| next < *other)
+                {
+                    first = Some(next);
                 }
             }
-        }
+            first
+        };
         if first
             .as_ref()
             .is_some_and(|check| check.at <= manager.store.now_ms())

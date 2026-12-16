@@ -1122,7 +1122,7 @@ impl Management {
                     }
                     // Only an eligible history candidate may spend a turn. A probe
                     // needs the same preflight even when no check is approaching.
-                    if probe.is_some() || account.is_some_and(|id| admissions.upcoming.contains_key(id)) {
+                    if probe.is_some() || account.is_some_and(|id| admissions.has_upcoming(id)) {
                         let mut eligible = false;
                         self.store.admit_with_scan(
                             workspace, &item, &plugin.handle.manifest().artifact, plugin.metadata.view.as_ref(),

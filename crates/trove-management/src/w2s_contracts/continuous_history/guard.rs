@@ -153,6 +153,157 @@ async fn next_history_yields_to_its_own_check_without_advancing_the_schedule() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_reschedule_keeps_the_original_effective_deadline() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut f = Fixture::open(false).await;
+        let store = f.host.management.store.clone();
+        let source = state_in(&store.connection, &f.source).await.unwrap();
+        let peer = store
+            .library(SPACE)
+            .unwrap()
+            .catalog()
+            .subscription(f.peer.item_id.clone())
+            .await
+            .unwrap();
+        let deadline = f.start + 900_000;
+        let due = deadline - 8_000;
+        {
+            let _gate = store.subscription_gate.lock().await;
+            schedule(&store, &f.peer, f.start).await;
+            let run = store
+                .admit_subscription(SPACE, &peer, "v1", None, None, f.start)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut outcome =
+                empty_outcome("failed", Some(connectrpc::ErrorCode::Unavailable), None);
+            outcome.diagnostic_label = Some("fixture.http_429/retry_after_900".into());
+            store
+                .finish_subscription(Some(&peer), &run, outcome, f.start)
+                .await
+                .unwrap();
+            schedule(&store, &f.peer, due).await;
+        }
+        f.scan(deadline - 16_000).await;
+        assert_eq!(
+            state_in(&store.connection, &f.peer)
+                .await
+                .unwrap()
+                .next_check_at_ms,
+            Some(due)
+        );
+        assert_eq!(
+            state_in(&store.connection, &f.source).await.unwrap(),
+            source
+        );
+
+        // Scheduled repairs the raw time after the due scan. It is still the same check.
+        f.scan(due).await;
+        let held = state_in(&store.connection, &f.peer).await.unwrap();
+        assert_eq!(held.next_check_at_ms, Some(deadline));
+        assert!(held.active_command_id.is_none());
+        let row = state_in(&store.connection, &f.source).await.unwrap();
+        assert!(
+            row.active_command_id.is_none() && row.backfill_windows == source.backfill_windows,
+            "history started before the bound provider deadline"
+        );
+        assert!(f.listings.try_recv().is_err());
+
+        f.advance(deadline);
+        let settled = wait_for_next_interval(&store, &f.peer).await;
+        assert_eq!(settled.checkpoint_bytes, b"new-head");
+        assert_eq!(f.listings.try_recv().unwrap().target, PEER);
+        f.host.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_manual_on_a_disabled_route_cannot_take_the_ordinary_turn() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut f = Fixture::open(false).await;
+        let m = f.host.management.clone();
+        let store = &m.store;
+        // Import fixture bytes locally. With no route engine the node stays disabled.
+        let bytes = b"proxies: [{name: test, type: trojan, server: node.invalid, \
+                      port: 443, password: fixture}]";
+        f.host
+            ._routes
+            .import_subscription(
+                "fixture".into(),
+                "https://fixture.invalid/routes".into(),
+                bytes.to_vec(),
+                19001,
+            )
+            .await
+            .unwrap();
+        let node = loop {
+            if let Some(node) = m.routes().await.unwrap().nodes.into_iter().next() {
+                break node;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(!node.enabled);
+        let item = store
+            .library(SPACE)
+            .unwrap()
+            .catalog()
+            .subscription(f.peer.item_id.clone())
+            .await
+            .unwrap();
+        let mut config = item.subscription.config;
+        config.route_policy = SubscriptionRoute::Node(node.id);
+        let updated = m
+            .update_subscription(UpdateSubscriptionRequest {
+                key: Some(f.peer.clone()).into(),
+                command_id: id(),
+                expected_revision: item.revision,
+                config_json: serde_json::to_vec(&config).unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let start = f.start + 8_000;
+        schedule(store, &f.peer, start + 2_000).await;
+        schedule(store, &f.source, start + 15_000).await;
+        let manual = RunSubscriptionNowRequest {
+            command_id: id(),
+            key: Some(f.peer.clone()).into(),
+            expected_revision: updated.revision,
+            defer: true,
+            ..Default::default()
+        };
+        let receipt = m.run_subscription_now(manual.clone()).await.unwrap();
+        assert!(receipt.pending && receipt.reason == "route_unavailable");
+        let peer = state_in(&store.connection, &f.peer).await.unwrap();
+        let before = state_in(&store.connection, &f.source).await.unwrap();
+        for now in [start, start + 8_000] {
+            f.scan(now).await;
+            assert_eq!(state_in(&store.connection, &f.peer).await.unwrap(), peer);
+            let row = state_in(&store.connection, &f.source).await.unwrap();
+            assert!(
+                row == before,
+                "history displaced its own check while the peer route was unavailable"
+            );
+            assert!(f.listings.try_recv().is_err());
+        }
+        f.advance(start + 15_000);
+        let settled = wait_for_next_interval(store, &f.source).await;
+        assert_eq!(settled.checkpoint_bytes, b"new-head");
+        assert_eq!(settled.backfill_windows, before.backfill_windows);
+        assert_eq!(f.listings.try_recv().unwrap().target, SOURCE);
+        let pending = store.existing_manual(&manual).await.unwrap().unwrap();
+        assert!(pending.pending && pending.reason == "route_unavailable");
+        assert_eq!(state_in(&store.connection, &f.peer).await.unwrap(), peer);
+        drop(m);
+        f.host.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn staggered_peers_cannot_extend_a_turn_after_a_busy_due_scan() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut f = Fixture::open(false).await;
@@ -391,9 +542,10 @@ async fn effective_check_time_respects_provider_holds_paid_expiry_and_explicit_w
     let before = state_in(&store.connection, &peer).await.unwrap();
     let checked = async |through| {
         store
-            .upcoming_ordinary_at(SPACE, &item, due, through)
+            .upcoming_ordinary(SPACE, &item, Some(due), through)
             .await
             .unwrap()
+            .map(|(at, _)| at)
     };
     assert_eq!(checked(deadline - 1).await, None);
     assert_eq!(checked(deadline).await, Some(deadline));
@@ -416,7 +568,7 @@ async fn effective_check_time_respects_provider_holds_paid_expiry_and_explicit_w
     schedule(store, &explicit, due).await;
     assert_eq!(
         store
-            .upcoming_ordinary_at(SPACE, &manual, due, deadline)
+            .upcoming_ordinary(SPACE, &manual, Some(due), deadline)
             .await
             .unwrap(),
         None

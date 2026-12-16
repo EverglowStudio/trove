@@ -1690,13 +1690,13 @@ impl ManagementStore {
 
     // Look ahead without going through Scheduled, which may advance the schedule
     // or merge a pending manual request. A provider hold can outlive the raw due time.
-    pub(crate) async fn upcoming_ordinary_at(
+    pub(crate) async fn upcoming_ordinary(
         &self,
         workspace: &str,
         item: &SubscriptionItem,
-        due: i64,
+        scanned_due: Option<i64>,
         through: i64,
-    ) -> Result<Option<i64>> {
+    ) -> Result<Option<(i64, Option<RouteChoice>)>> {
         use sea_orm::TransactionTrait;
         use states::Column as C;
         let draft = &item.subscription;
@@ -1705,39 +1705,47 @@ impl ManagementStore {
         };
         let tx = self.connection.begin().await?;
         let result = async {
-            let Some(bytes) = states::Entity::find_by_id(&item.item_id)
+            let Some((due, bytes)) = states::Entity::find_by_id(&item.item_id)
                 .select_only()
-                .column(C::BackfillWindows)
+                .columns([C::NextCheckAtMs, C::BackfillWindows])
                 .filter(C::WorkspaceId.eq(workspace))
                 .filter(C::ProviderId.eq(&draft.source_provider))
-                .filter(C::NextCheckAtMs.eq(due))
+                .filter(C::NextCheckAtMs.lte(through))
                 .filter(C::ActiveCommandId.is_null())
                 .filter(C::PausedReason.is_null())
-                .into_tuple::<Vec<u8>>()
+                .into_tuple::<(i64, Vec<u8>)>()
                 .one(&tx)
                 .await?
             else {
                 return Ok(None);
             };
-            if next_window(&unpack::<Vec<_>>(&bytes)?, true).is_some() {
+            if scanned_due.is_some_and(|raw| raw != due)
+                || next_window(&unpack::<Vec<_>>(&bytes)?, true).is_some()
+            {
                 return Ok(None);
             }
             let at = earliest_check(&tx, &item.item_id, due, None).await?;
-            if at > through
-                || self
-                    .subscription_route_in(&tx, workspace, item)
-                    .await?
-                    .is_none()
-                || !self
-                    .subscription_account_ready(&tx, account, &draft.source_provider)
-                    .await?
+            if at > through {
+                return Ok(None);
+            }
+            let Some(route) = self.subscription_route_in(&tx, workspace, item).await? else {
+                return Ok(None);
+            };
+            if !self
+                .subscription_account_ready(&tx, account, &draft.source_provider)
+                .await?
                 || !self
                     .inventory_allows_subscription_in(&tx, workspace, draft, at)
                     .await?
             {
                 return Ok(None);
             }
-            Ok(Some(at))
+            // prepare_scheduled_merge leaves local network intents pending until
+            // the manual route check succeeds. Resolve readiness outside this transaction.
+            let pending_route = (draft.config.route_policy != SubscriptionRoute::Local
+                && manual::has_matching_pending(&tx, workspace, item).await?)
+                .then_some(route);
+            Ok(Some((at, pending_route)))
         }
         .await;
         finish(tx, result).await

@@ -192,6 +192,17 @@ pub(super) async fn has_pending(db: &impl ConnectionTrait, key: &SubscriptionKey
     Ok(pending(db, key).await?.is_some())
 }
 
+// A stale intent is rejected by prepare_scheduled_merge and cannot gate its replacement.
+pub(super) async fn has_matching_pending(
+    db: &impl ConnectionTrait,
+    workspace: &str,
+    item: &SubscriptionItem,
+) -> Result<bool> {
+    Ok(read_order(db, PENDING, workspace, &item.item_id)
+        .await?
+        .is_some_and(|order| order.request.expected_revision == item.revision))
+}
+
 async fn pending(db: &impl ConnectionTrait, key: &SubscriptionKey) -> Result<Option<Order>> {
     read_order(db, PENDING, &key.workspace_id, &key.item_id).await
 }
