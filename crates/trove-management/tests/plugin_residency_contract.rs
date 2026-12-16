@@ -360,12 +360,19 @@ async fn periodic_sweep_releases_idle_generation_without_another_update() {
     let rig = Rig::open(temp.path(), 1).await;
     let held = rig.current().await;
     rig.activate(2).await.unwrap();
+    // Connect RPC deadlines and the isolated SDK process use wall time.
+    // Complete the RPC before advancing only this runtime's clock.
+    assert_eq!(describe(&held, "original").await, "v0");
     // Advance the sweeper without depending on wall-time sleeps. No status
     // request or update can initiate a collection in this test.
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(120)).await;
     tokio::time::resume();
-    assert_eq!(describe(&held, "original").await, "v0");
+    assert!(!held.is_stopped());
+    assert_eq!(
+        version(&rig.management.plugin_versions().await.unwrap(), 0).state,
+        "resident"
+    );
     drop(held);
     for _ in 0..32 {
         tokio::time::pause();
