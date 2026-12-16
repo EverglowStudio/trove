@@ -566,6 +566,10 @@ pub enum BridgeErrorCode {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BridgeAction {
     GetBridgeState,
+    SetCaptureMetrics {
+        enabled: bool,
+    },
+    DrainCaptureMetrics {},
     CaptureStep {
         #[serde(deserialize_with = "capture::decode")]
         input: Option<Box<capture::Update>>,
@@ -671,6 +675,13 @@ pub enum BridgeRequestKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BridgeResult {
+    CaptureMetricsConsent {
+        enabled: bool,
+    },
+    CaptureMetrics {
+        events: Vec<capture::Metric>,
+        dropped: u64,
+    },
     CaptureDecision {
         decision: Box<capture::Decision>,
     },
@@ -1070,7 +1081,9 @@ impl BridgeRequestFrame {
             return Err(Error::ResourceExhausted);
         }
         match &self.action {
-            BridgeAction::GetBridgeState => Ok(()),
+            BridgeAction::GetBridgeState
+            | BridgeAction::SetCaptureMetrics { .. }
+            | BridgeAction::DrainCaptureMetrics {} => Ok(()),
             BridgeAction::CaptureStep { input } => {
                 input.as_ref().map(|_| ()).ok_or(Error::InvalidRequest)
             }

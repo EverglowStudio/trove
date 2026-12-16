@@ -142,9 +142,10 @@ enum Outcome {
     CaptureSubmitted,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(Serialize, Deserialize))]
-pub(crate) enum Metric {
+/// Only these payload-free decisions may leave the native session's metrics buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Metric {
     Prepared,
     Confirmed,
     Incomplete,

@@ -3439,6 +3439,38 @@ export function initUnifiedUi({
 
   el("mini-job-bar")?.addEventListener("click", () => { setActiveTab("tasks"); });
 
+  const metricControls = [
+    [el("capture-metrics-enable"), { kind: "set_capture_metrics", enabled: true }],
+    [el("capture-metrics-drain"), { kind: "drain_capture_metrics" }],
+    [el("capture-metrics-disable"), { kind: "set_capture_metrics", enabled: false }]
+  ];
+  for (const [button, action] of metricControls) {
+    button?.addEventListener("click", async () => {
+      const status = el("capture-metrics-status");
+      for (const [control] of metricControls) control.disabled = true;
+      try {
+        const { result } = await api.runtime.sendMessage({ type: "bridge_rpc", action });
+        if (action.kind === "set_capture_metrics" && result.type === "capture_metrics_consent"
+            && result.enabled === action.enabled) {
+          status.textContent = result.enabled ? "已开启本次连接的记录。" : "已停用并清空记录。";
+          return;
+        }
+        const labels = { prepared: "准备", confirmed: "已确认", incomplete: "未完成",
+          unknown: "未确认", reconciled: "已核对", acknowledged: "已知悉" };
+        if (action.kind !== "drain_capture_metrics" || result.type !== "capture_metrics"
+            || !Array.isArray(result.events) || !result.events.every((event) => Object.hasOwn(labels, event))
+            || !Number.isSafeInteger(result.dropped) || result.dropped < 0) throw new Error();
+        const counts = Object.entries(labels).map(([event, label]) =>
+          `${label} ${result.events.filter((value) => value === event).length}`);
+        status.textContent = [...counts, `丢弃 ${result.dropped}`].join(" · ");
+      } catch {
+        status.textContent = "未能确认操作结果，请检查本地桥接连接。";
+      } finally {
+        for (const [control] of metricControls) control.disabled = false;
+      }
+    });
+  }
+
   el("pref-min-image")?.addEventListener("change", async () => {
     const val = Number(el("pref-min-image").value);
     if (!Number.isSafeInteger(val) || val < 0 || val > 4096) return;

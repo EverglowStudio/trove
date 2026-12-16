@@ -10,6 +10,112 @@ use crate::native::{
 };
 use tokio::sync::watch;
 
+async fn capture_rpc(browser: &mut Browser, action: Value) -> Value {
+    let request_id = Uuid::now_v7().to_string();
+    let request = json!({
+        "version": 1, "type": "bridge_request", "request_id": request_id, "action": action
+    });
+    framing::write(&mut browser.input, &request, MAX_FRAME_BYTES)
+        .await
+        .unwrap();
+    let reply: Value =
+        tokio::time::timeout(WAIT, framing::read(&mut browser.output, MAX_FRAME_BYTES))
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("native bridge must answer the local request");
+    assert_eq!(reply["type"], "bridge_response");
+    assert_eq!(reply["request_id"], request_id);
+    reply["result"].clone()
+}
+
+#[tokio::test]
+async fn capture_metrics_require_local_consent_and_drain_once_per_native_session() {
+    let directory = Directory::new();
+    let mut browser = Browser::start(directory.config(), PROFILE1).await;
+    assert!(matches!(
+        browser.message().await,
+        wire::NativeMessage::Status(_)
+    ));
+    let prepare = || {
+        json!({"kind": "capture_step", "input": {"event": {
+            "op": "prepare", "index": 0, "target_node_id": "private-node",
+            "capture_id": "private-capture", "draft": {
+                "id": Uuid::now_v7().to_string(),
+                "entries": [{"capture_id": "private-capture", "groups": [[1, 2]]}]
+            }
+        }}})
+    };
+    let consent = |enabled| json!({"kind": "set_capture_metrics", "enabled": enabled});
+    let drain = || json!({"kind": "drain_capture_metrics"});
+    let empty = json!({"type": "capture_metrics", "events": [], "dropped": 0});
+    let opened = json!({"type": "capture_metrics_consent", "enabled": true});
+    let closed = json!({"type": "capture_metrics_consent", "enabled": false});
+
+    assert_eq!(
+        capture_rpc(&mut browser, prepare()).await["decision"]["outcome"],
+        "dispatch"
+    );
+    assert_eq!(capture_rpc(&mut browser, drain()).await, empty);
+    assert_eq!(capture_rpc(&mut browser, consent(true)).await, opened);
+    let mut invalid = prepare();
+    invalid["input"]["event"]["draft"]["entries"][0]["groups"] = json!([]);
+    assert_eq!(
+        capture_rpc(&mut browser, invalid).await["code"],
+        "invalid_request"
+    );
+    for _ in 0..67 {
+        let mut request = prepare();
+        let reply = capture_rpc(&mut browser, request.clone()).await;
+        assert_eq!(reply["decision"]["outcome"], "dispatch");
+        request["input"]["checkpoint"] = reply["decision"]["checkpoint"].clone();
+        let duplicate = capture_rpc(&mut browser, request).await;
+        assert_eq!(duplicate["decision"]["outcome"], "unconfirmed");
+        assert_eq!(
+            duplicate["decision"]["checkpoint"],
+            reply["decision"]["checkpoint"]
+        );
+    }
+    assert_eq!(
+        capture_rpc(&mut browser, drain()).await,
+        json!({"type": "capture_metrics", "events": vec!["prepared"; 64], "dropped": 3})
+    );
+    assert_eq!(capture_rpc(&mut browser, drain()).await, empty);
+
+    // Revoke with both queued events and a nonzero loss counter.
+    for _ in 0..65 {
+        assert_eq!(
+            capture_rpc(&mut browser, prepare()).await["decision"]["outcome"],
+            "dispatch"
+        );
+    }
+    assert_eq!(capture_rpc(&mut browser, consent(false)).await, closed);
+    assert_eq!(
+        capture_rpc(&mut browser, prepare()).await["decision"]["outcome"],
+        "dispatch"
+    );
+    assert_eq!(capture_rpc(&mut browser, consent(true)).await, opened);
+    assert_eq!(capture_rpc(&mut browser, drain()).await, empty);
+    assert_eq!(
+        capture_rpc(&mut browser, prepare()).await["decision"]["outcome"],
+        "dispatch"
+    );
+    browser.close(Ok(())).await;
+
+    // Neither consent nor an unread batch survives a new port for the same profile.
+    let mut browser = Browser::start(directory.config(), PROFILE1).await;
+    assert!(matches!(
+        browser.message().await,
+        wire::NativeMessage::Status(_)
+    ));
+    assert_eq!(
+        capture_rpc(&mut browser, prepare()).await["decision"]["outcome"],
+        "dispatch"
+    );
+    assert_eq!(capture_rpc(&mut browser, drain()).await, empty);
+    browser.close(Ok(())).await;
+}
+
 fn local_node() -> BridgeNode {
     BridgeNode {
         node_id: "mac-local".into(),

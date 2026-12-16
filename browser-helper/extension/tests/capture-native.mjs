@@ -3,6 +3,7 @@ import { afterEach, test } from "node:test";
 import { closeNative, step } from "./native-receipt-fixture.mjs";
 import { bootBackground } from "./background-fixture.mjs";
 import { captureBatch, CaptureReceipts, RelayReceipts } from "../capture-receipts.js";
+import { initUnifiedUi } from "../popup-ui.js";
 import { uuidv7 } from "../uuidv7.js";
 
 afterEach(closeNative);
@@ -32,6 +33,52 @@ function report(action, request_id) {
     commands: action.command_ids.map((command_id) => ({ command_id, admission: "admitted",
       source_ms: 1, submit_ms: 1, start_ms: 1 })) } };
 }
+
+test("only explicit extension UI actions enable and take local capture diagnostics", async (t) => {
+  const worker = await bootBackground(t, {
+    receiptStep: step,
+    async onBridgeRequest(action) {
+      if (action.kind === "submit_capture") return report(action).result;
+      return (await step(action)).result;
+    }
+  });
+  const sender = { id: worker.extId, url: `chrome-extension://${worker.extId}/popup.html` };
+  const sendMessage = (message) => new Promise((resolve) => {
+    assert.equal(worker.listeners.onMessage[0](message, sender, resolve), true);
+  });
+  const status = { textContent: "" };
+  const elements = { "capture-metrics-status": status };
+  for (const key of ["enable", "drain", "disable"]) {
+    elements[`capture-metrics-${key}`] = { addEventListener(type, fn) { this[type] = fn; } };
+  }
+  const ui = initUnifiedUi({
+    doc: { getElementById: (id) => elements[id] },
+    api: { runtime: { sendMessage }, tabs: { query: async () => [] } }
+  });
+  await ui.ready;
+  const page = { id: worker.extId, tab: { id: 7 }, url: "https://example.invalid/" };
+  for (const action of [{ kind: "set_capture_metrics", enabled: true }, { kind: "drain_capture_metrics" }]) {
+    assert.equal(worker.listeners.onMessage[0]({ type: "bridge_rpc", action }, page, assert.fail), false);
+  }
+  const submit = async () => {
+    const reply = await sendMessage({ type: "bridge_rpc", ...fixture().message });
+    assert.equal(reply.result.type, "capture_submitted");
+  };
+  await submit();
+  await elements["capture-metrics-drain"].click();
+  assert.match(status.textContent, /准备 0 · 已确认 0/);
+  await elements["capture-metrics-enable"].click();
+  assert.match(status.textContent, /已开启/);
+  await submit();
+  await elements["capture-metrics-drain"].click();
+  assert.equal(status.textContent, "准备 1 · 已确认 1 · 未完成 0 · 未确认 0 · 已核对 0 · 已知悉 0 · 丢弃 0");
+  await submit();
+  await elements["capture-metrics-disable"].click();
+  assert.match(status.textContent, /已停用并清空/);
+  await elements["capture-metrics-drain"].click();
+  assert.match(status.textContent, /准备 0 · 已确认 0/);
+  assert.doesNotMatch(JSON.stringify([worker.pushedToUi, worker.sessionStorage]), /capture_metrics|private-content|private-locator/);
+});
 
 test("batch checkpoints before side effects, records partial failure and compensation, never stores the capture", async () => {
   const { storage, open, message } = fixture();

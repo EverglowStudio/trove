@@ -122,7 +122,7 @@ fn compensation_and_late_reports_replay_without_dispatch_or_double_counting() {
     };
     assert_eq!(changed("/schema", json!("unknown")), Mismatch::Schema);
     assert_eq!(
-        changed("/frames/0/transition/metrics/0", json!("Confirmed")),
+        changed("/frames/0/transition/metrics/0", json!("confirmed")),
         Mismatch::Metrics(1)
     );
     assert_eq!(
@@ -136,38 +136,4 @@ fn compensation_and_late_reports_replay_without_dispatch_or_double_counting() {
         changed("/frames/4/transition/step/seq", json!(3)),
         Mismatch::Sequence(5)
     );
-}
-
-#[test]
-fn metrics_are_opt_in_bounded_and_tied_to_a_new_decision() {
-    let mut metrics = Metrics::new(NonZeroUsize::new(64).unwrap());
-    let update = || Update {
-        checkpoint: None,
-        event: fixture().1,
-    };
-    advance(update(), 0, &mut metrics).unwrap();
-    assert!(metrics.drain().events.is_empty());
-    metrics.set_enabled(true);
-    for now in 1..=67 {
-        let input = update();
-        let decision = advance(input.clone(), now, &mut metrics).unwrap();
-        let duplicate = advance(
-            Update {
-                checkpoint: Some(decision.checkpoint.clone()),
-                event: input.event,
-            },
-            now,
-            &mut metrics,
-        )
-        .unwrap();
-        assert_eq!(duplicate.outcome, Outcome::Unconfirmed);
-        assert_eq!(duplicate.checkpoint, decision.checkpoint);
-    }
-    let batch = metrics.drain();
-    assert_eq!(batch.dropped, 3);
-    assert_eq!(batch.events, vec![Metric::Prepared; 64]);
-    assert!(metrics.drain().events.is_empty());
-    advance(update(), 70, &mut metrics).unwrap();
-    metrics.set_enabled(false);
-    assert!(metrics.drain().events.is_empty());
 }

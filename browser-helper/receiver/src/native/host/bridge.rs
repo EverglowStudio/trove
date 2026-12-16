@@ -169,7 +169,7 @@ impl BridgeHub {
             active_state: None,
             controller: None,
             inflight_requests: HashMap::new(),
-            capture_metrics: rust_state::Metrics::new(std::num::NonZeroUsize::new(64).unwrap()),
+            capture_metrics: rust_state::Metrics::default(),
         }
     }
 
@@ -388,8 +388,36 @@ impl BridgeHub {
             return Err(Error::Protocol);
         }
 
-        let snapshot = self.current_snapshot();
         match &request.action {
+            // Consent and destructive reads belong to this extension port only.
+            // Never forward them to a controller or publish them in bridge state.
+            BridgeAction::SetCaptureMetrics { enabled } => {
+                self.capture_metrics.set_enabled(*enabled);
+                self.send_response(
+                    outgoing,
+                    BridgeResponseFrame {
+                        version: 1,
+                        kind: BridgeResponseKind::BridgeResponse,
+                        request_id: request.request_id,
+                        result: BridgeResult::CaptureMetricsConsent { enabled: *enabled },
+                    },
+                )
+            }
+            BridgeAction::DrainCaptureMetrics {} => {
+                let batch = self.capture_metrics.drain();
+                self.send_response(
+                    outgoing,
+                    BridgeResponseFrame {
+                        version: 1,
+                        kind: BridgeResponseKind::BridgeResponse,
+                        request_id: request.request_id,
+                        result: BridgeResult::CaptureMetrics {
+                            events: batch.events,
+                            dropped: batch.dropped,
+                        },
+                    },
+                )
+            }
             BridgeAction::CompareReceipts { previous, incoming } => self.send_response(
                 outgoing,
                 BridgeResponseFrame {
@@ -430,7 +458,9 @@ impl BridgeHub {
                         version: 1,
                         kind: BridgeResponseKind::BridgeResponse,
                         request_id: request.request_id,
-                        result: BridgeResult::BridgeState { state: snapshot },
+                        result: BridgeResult::BridgeState {
+                            state: self.current_snapshot(),
+                        },
                     },
                 )?;
                 Ok(())
@@ -439,6 +469,7 @@ impl BridgeHub {
                 capture_target_node_id,
                 subscription_target_node_id,
             } => {
+                let snapshot = self.current_snapshot();
                 if let Some(cap_id) = capture_target_node_id
                     && !snapshot.nodes.iter().any(|n| &n.node_id == cap_id)
                 {
@@ -512,6 +543,7 @@ impl BridgeHub {
                 Ok(())
             }
             BridgeAction::LocateLocalItem { path } => {
+                let snapshot = self.current_snapshot();
                 // Authorize strictly against a verified completed local job record in live state.
                 let authorized_path = snapshot
                     .jobs
@@ -554,6 +586,7 @@ impl BridgeHub {
                 provider,
                 ..
             } => {
+                let snapshot = self.current_snapshot();
                 // Explicit target must match a known node; remembered preference falls back only if absent.
                 let preferred = match target_node_id.as_deref() {
                     Some(explicit) => Some(explicit),
@@ -607,6 +640,7 @@ impl BridgeHub {
                 account_id,
                 ..
             } => {
+                let snapshot = self.current_snapshot();
                 let eligibility = evaluate_subscription_eligibility(
                     &snapshot.nodes,
                     Some(target_node_id.as_str()),
@@ -634,6 +668,7 @@ impl BridgeHub {
                 provider,
                 ..
             } => {
+                let snapshot = self.current_snapshot();
                 let block_reason = if let Some(provider_id) = provider {
                     let elig = evaluate_subscription_eligibility(
                         &snapshot.nodes,
@@ -696,6 +731,7 @@ impl BridgeHub {
                 node_id: target_node_id,
                 ..
             } => {
+                let snapshot = self.current_snapshot();
                 match snapshot.nodes.iter().find(|n| &n.node_id == target_node_id) {
                     None => {
                         self.send_response(
