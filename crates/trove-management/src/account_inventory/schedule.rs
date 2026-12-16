@@ -94,7 +94,7 @@ impl ManagementStore {
             .order_by_asc(rule::Column::NextPullAtMs)
             .order_by_asc(rule::Column::AccountId)
             .order_by_asc(rule::Column::Collection)
-            .one(&self.connection)
+            .one(&self.poll_connection)
             .await?;
         let Some(candidate) = candidate else {
             return Ok(None);

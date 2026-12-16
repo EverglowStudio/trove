@@ -8,6 +8,9 @@ use sea_orm::{
     QueryOrder, QuerySelect, Set, sea_query::OnConflict,
 };
 
+#[cfg(test)]
+mod tests;
+
 pub(super) struct ActiveRun {
     pub row: run::Model,
     pub plan: Plan,
@@ -105,7 +108,7 @@ impl ManagementStore {
             .filter(plan::Column::NextSlot.lte(now))
             .order_by_asc(plan::Column::NextSlot)
             .limit(32)
-            .all(&self.connection)
+            .all(&self.poll_connection)
             .await?;
         for candidate in candidates {
             let tx = self.begin().await?;
@@ -163,7 +166,7 @@ impl ManagementStore {
             .filter(run::Column::Id.gt(after))
             .order_by_asc(run::Column::Id)
             .limit(32)
-            .all(&self.connection)
+            .all(&self.poll_connection)
             .await?
             .into_iter()
             .map(active)

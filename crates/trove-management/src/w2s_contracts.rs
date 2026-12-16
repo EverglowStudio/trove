@@ -460,19 +460,9 @@ fn empty_outcome(
     }
 }
 
-#[tokio::test]
-async fn schedule_retry_inventory_keeps_failed_pages_out_of_the_committed_snapshot() {
-    use crate::{
-        account_inventory::PullFailures,
-        store::{records, retry::Fault},
-    };
-    let fixture = TestStore::open().await;
-    let store = &fixture.store;
-    let access = create_account(store, CAPABLE_PROVIDER, "retry-account").await;
-    let account = access.account.id;
-    let collection = "memberships";
+fn scheduled_inventory_rule(store: &ManagementStore) -> PublicationRule {
     let config = base_draft(&store.node_id, CAPABLE_PROVIDER, "creator/one", None).config;
-    let rule = PublicationRule {
+    PublicationRule {
         workspace_id: SPACE.into(),
         identity_namespace: format!("{CAPABLE_PROVIDER}:creator"),
         kind: SubscriptionKind::PublicIdentity,
@@ -491,7 +481,68 @@ async fn schedule_retry_inventory_keeps_failed_pages_out_of_the_committed_snapsh
             },
         }),
         auto_cancel: None,
+    }
+}
+
+#[tokio::test]
+async fn inventory_claim_rechecks_the_due_time_after_the_candidate_read() {
+    use crate::account_inventory::schema::rule;
+    use sea_orm::ActiveModelTrait;
+    use tokio::sync::Notify;
+
+    let mut fixture = TestStore::open().await;
+    let store = &mut fixture.store;
+    let access = create_account(store, CAPABLE_PROVIDER, "poll-account").await;
+    let collection = "memberships";
+    let due = store
+        .set_inventory_rule(&access, collection, 0, scheduled_inventory_rule(store))
+        .await
+        .unwrap()
+        .next_pull_at_ms
+        .unwrap();
+    let writer = store.begin().await.unwrap();
+    ManagementStore::lock(&writer).await.unwrap();
+    rule::ActiveModel {
+        account_id: Set(access.account.id.to_string()),
+        collection: Set(collection.into()),
+        next_pull_at_ms: Set(Some(due + 1)),
+        ..Default::default()
+    }
+    .update(&writer)
+    .await
+    .unwrap();
+    let selected = Arc::new(Notify::new());
+    let signal = selected.clone();
+    store
+        .poll_connection
+        .set_metric_callback(move |_| signal.notify_one());
+    let (claim, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(store.claim_inventory_pull(due), async {
+            selected.notified().await;
+            writer.commit().await.unwrap();
+        })
+    })
+    .await
+    .expect("the candidate read must precede the primary lock");
+    assert!(claim.unwrap().is_none());
+    let claim = store.claim_inventory_pull(due + 1).await.unwrap().unwrap();
+    assert_eq!(claim.account_id, access.account.id);
+    assert_eq!(claim.collection, collection);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn schedule_retry_inventory_keeps_failed_pages_out_of_the_committed_snapshot() {
+    use crate::{
+        account_inventory::PullFailures,
+        store::{records, retry::Fault},
     };
+    let fixture = TestStore::open().await;
+    let store = &fixture.store;
+    let access = create_account(store, CAPABLE_PROVIDER, "retry-account").await;
+    let account = access.account.id;
+    let collection = "memberships";
+    let rule = scheduled_inventory_rule(store);
     let mut due = store
         .set_inventory_rule(&access, collection, 0, rule)
         .await
@@ -4747,6 +4798,109 @@ async fn ensure_subscription_idempotent_replay_independent_of_plugin_registratio
     assert_eq!(replayed_b.revision, created_b.revision);
     assert_eq!(replayed_b.draft_json, created_b.draft_json);
 
+    host.close().await;
+}
+
+#[tokio::test]
+async fn inventory_poll_drains_a_superseded_mirror_pause_without_changing_the_subscription() {
+    use crate::store::records::{self, PendingInventoryEffect, PendingInventoryEffectPayload};
+
+    let host = TestHost::open().await;
+    let store = &host.management.store;
+    store
+        .background_auto_cancel_paused
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let library = store.library(SPACE).unwrap();
+    let catalog = library.catalog();
+    catalog.initialize().await.unwrap();
+    let account_id = id();
+    let draft = base_draft(
+        &store.node_id,
+        CAPABLE_PROVIDER,
+        "creator/one",
+        Some(account_id.clone()),
+    );
+    let item = catalog.ensure_subscription(id(), draft).await.unwrap();
+    let effect = PendingInventoryEffect {
+        version: 1,
+        effect_key: records::pending_mirror_pause_key(SPACE, &item.item_id, item.revision),
+        payload: PendingInventoryEffectPayload::MirrorPause {
+            workspace_id: SPACE.into(),
+            provider_id: CAPABLE_PROVIDER.into(),
+            account_id,
+            item_id: item.item_id.clone(),
+            expected_config_revision: item.revision,
+        },
+    };
+    let writer = store.begin().await.unwrap();
+    ManagementStore::lock(&writer).await.unwrap();
+    records::upsert_pending_effect_in(&writer, &effect)
+        .await
+        .unwrap();
+    writer.commit().await.unwrap();
+    let mut config = item.subscription.config;
+    config.interval_secs += 1;
+    let edited = catalog
+        .update_subscription(id(), item.item_id.clone(), item.revision, config, false)
+        .await
+        .unwrap();
+
+    host.management.poll_auto_cancel_tick().await.unwrap();
+    assert!(
+        store
+            .list_pending_inventory_effects(None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(catalog.subscription(item.item_id).await.unwrap(), edited);
+    host.close().await;
+}
+
+#[tokio::test]
+async fn idle_polls_auto_cancel_while_the_sqlite_writer_is_busy() {
+    use crate::{account_inventory::auto_cancel::AUTO_CANCEL_LEAD_MS, store::records};
+
+    let now = 100_000_000;
+    let host = TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
+    let store = &host.management.store;
+    store
+        .background_auto_cancel_paused
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut reservation = InventoryAutoCancelReservation {
+        workspace_id: SPACE.into(),
+        account_id: id(),
+        provider_id: CAPABLE_PROVIDER.into(),
+        artifact: "v1".into(),
+        remote_account_key: "fixture".into(),
+        target_key: "creator/one".into(),
+        plan_key: "monthly".into(),
+        billing_cycle_at_ms: now + AUTO_CANCEL_LEAD_MS + 1,
+        credential_revision: 1,
+        ..Default::default()
+    };
+    store
+        .upsert_inventory_auto_cancel(SPACE, &reservation)
+        .await
+        .unwrap();
+    let writer = store.begin().await.unwrap();
+    ManagementStore::lock(&writer).await.unwrap();
+    reservation.billing_cycle_at_ms = now;
+    records::upsert_inventory_auto_cancel_in(&writer, SPACE, &reservation)
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        host.management.poll_auto_cancel_tick(),
+    )
+    .await;
+    writer.commit().await.unwrap();
+    assert_eq!(result.expect("idle auto-cancel poll").unwrap().checked, 0);
+    let report = host.management.poll_auto_cancel_tick().await.unwrap();
+    assert_eq!(
+        (report.checked, report.revoked, report.cancels_sent),
+        (1, 1, 0)
+    );
     host.close().await;
 }
 

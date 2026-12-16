@@ -14,12 +14,31 @@ use crate::{
 use wire::{InventoryAction, InventoryResult};
 
 impl Management {
+    pub(crate) async fn poll_auto_cancel_tick(&self) -> Result<AutoCancelTickReport> {
+        let _work = self.admit_work()?;
+        // A WAL snapshot may skip an idle tick, but must never drive an effect or
+        // a cancellation. Re-read any work on the primary as in an explicit tick.
+        if !std::ptr::eq(self.platform.read_connection(), self.platform.connection())
+            && self.store.auto_cancel_poll_is_idle().await?
+        {
+            return Ok(AutoCancelTickReport::default());
+        }
+        self.run_admitted_auto_cancel_tick(None).await
+    }
+
     /// Execute one deterministic pass over pending inventory effects and due auto-cancel reservations.
     pub async fn run_auto_cancel_tick(
         &self,
         account_id: Option<Uuid>,
     ) -> Result<AutoCancelTickReport> {
         let _work = self.admit_work()?;
+        self.run_admitted_auto_cancel_tick(account_id).await
+    }
+
+    async fn run_admitted_auto_cancel_tick(
+        &self,
+        account_id: Option<Uuid>,
+    ) -> Result<AutoCancelTickReport> {
         let worker = Worker {
             platform: self.platform.clone(),
             download_admission: self.download_admission.clone(),

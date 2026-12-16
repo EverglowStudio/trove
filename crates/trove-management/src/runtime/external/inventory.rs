@@ -43,7 +43,7 @@ impl Management {
                         }
                     };
                     if run_bg_auto_cancel
-                        && let Err(error) = Box::pin(manager.run_auto_cancel_tick(None)).await
+                        && let Err(error) = Box::pin(manager.poll_auto_cancel_tick()).await
                         && !matches!(error, Error::Conflict)
                         && !stop.is_cancelled()
                     {

@@ -828,15 +828,37 @@ impl ManagementStore {
         Ok(rows.into_iter().map(|(_, r)| r).collect())
     }
 
+    pub(crate) async fn auto_cancel_poll_is_idle(&self) -> Result<bool> {
+        Ok(
+            records::list_pending_effects_in(&self.poll_connection, None)
+                .await?
+                .is_empty()
+                && Self::due_auto_cancel_reservations_in(
+                    &self.poll_connection,
+                    None,
+                    self.now_ms(),
+                )
+                .await?
+                .is_empty(),
+        )
+    }
+
     pub(crate) async fn due_auto_cancel_reservations(
         &self,
         account_id: Option<Uuid>,
         now_ms: i64,
     ) -> Result<Vec<(String, InventoryAutoCancelReservation)>> {
+        Self::due_auto_cancel_reservations_in(&self.connection, account_id, now_ms).await
+    }
+
+    async fn due_auto_cancel_reservations_in(
+        db: &sea_orm::DatabaseConnection,
+        account_id: Option<Uuid>,
+        now_ms: i64,
+    ) -> Result<Vec<(String, InventoryAutoCancelReservation)>> {
         let account_str = account_id.map(|id| id.to_string());
         let rows =
-            records::list_inventory_auto_cancels_in(&self.connection, account_str.as_deref(), None)
-                .await?;
+            records::list_inventory_auto_cancels_in(db, account_str.as_deref(), None).await?;
         Ok(rows
             .into_iter()
             .filter(|(_, res)| match res.state {

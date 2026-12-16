@@ -70,10 +70,12 @@ pub(crate) fn executor(defaults: Option<&ExecutionDefaults>) -> Result<String> {
     }
 }
 
-/// Borrows the platform pool. It does not close the database or start workers.
+/// Borrows the platform pools. It does not close the database or start workers.
 #[derive(Clone)]
 pub struct ManagementStore {
     pub(crate) connection: DatabaseConnection,
+    // Only for unlocked scheduler candidates. Rechecks and writes use the primary.
+    pub(crate) poll_connection: DatabaseConnection,
     pub(crate) node_id: String,
     owner: Option<std::sync::Weak<weft_core::service::Owner>>,
     fixed_routes: std::sync::Arc<std::sync::Mutex<Vec<TrustedFixedRoute>>>,
@@ -197,6 +199,7 @@ impl ManagementStore {
             job_budget: JobBudget::default(),
             node_id: Self::recovery_node(connection).await?,
             connection: connection.clone(),
+            poll_connection: connection.clone(),
         };
         let tx = store.begin().await?;
         let result = async {
@@ -250,6 +253,7 @@ impl ManagementStore {
             background_auto_cancel_paused: Default::default(),
             job_budget,
             connection: store.connection().clone(),
+            poll_connection: store.read_connection().clone(),
             node_id: store.identity().await?,
         };
         schema::open(&this).await?;
