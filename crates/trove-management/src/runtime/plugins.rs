@@ -734,7 +734,7 @@ impl PluginRegistry {
 
         // Step 2: Sample `now_ms` right BEFORE launching the replacement so a delayed
         // reap/wait can never record an already-expired timestamp and exceed 3 launches/5m.
-        {
+        let mut reservation = {
             let mut plugins = self.plugins.lock().await;
             let registered = plugins.version_mut(id, artifact).ok_or(Error::NotFound)?;
             let spawn_now_ms = (self.clock)();
@@ -753,11 +753,18 @@ impl PluginRegistry {
                 });
                 return Err(Error::Plugin(authoritative_failure));
             }
+            // Another update can claim the reaped slot. Leave the detached
+            // generation retryable until we can actually start a replacement.
+            let reservation = self.host.reserve_processes(1)?;
             registered.recent_restarts_ms.push_back(spawn_now_ms);
-        }
+            reservation
+        };
 
         // Step 3: Spawn replacement WITHOUT holding `self.plugins`.
-        let mut new_handle = match self.launch(spec.to_registration()).await {
+        let mut new_handle = match self
+            .launch_reserved(spec.to_registration(), &mut reservation)
+            .await
+        {
             Ok(handle) => handle,
             Err(error) => {
                 // Retain the replacement handshake failure as authoritative quarantine state
@@ -849,6 +856,8 @@ impl PluginRegistry {
     }
 }
 
+#[cfg(test)]
+mod respawn_capacity_tests;
 #[cfg(test)]
 mod respawn_tests;
 
