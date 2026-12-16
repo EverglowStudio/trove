@@ -414,9 +414,15 @@ fn subscription_member_key(
                         .map(Some)
                         .map_err(|_| weft_ingest::jobs::JobError::Schema);
                 }
+                // Only a directory can project a work without publishing a file.
+                // Unknown byte length does not make a file a metadata-only target.
                 if !meta.has_media() {
-                    // Valid zero-media work targets have no File/Artifact member identity.
-                    return Ok(None);
+                    if source.directory {
+                        return Ok(None);
+                    }
+                    return ownership::encode_unparsed_target_identity(&target_key)
+                        .map(Some)
+                        .map_err(|_| weft_ingest::jobs::JobError::Schema);
                 }
                 let Ok(work_key) = meta
                     .work_external_id_scoped(&request.plugin_id, &effective_scope)
@@ -459,6 +465,8 @@ fn map_exclusion_error(error: Error) -> weft_ingest::jobs::JobError {
     }
 }
 
+// Check the existing owner before a skip can settle a subscription target.
+// Publication repeats this read-only decision before reserving any new slot.
 fn subscription_member_excluded<'a>(
     tx: &'a DatabaseTransaction,
     request: &'a weft_ingest::jobs::SubmitJob,
@@ -490,17 +498,6 @@ fn subscription_member_excluded<'a>(
                             &persisted.metadata,
                         )
                         .map_err(map_exclusion_error)?;
-                    if ManagementStore::recently_deleted_excludes_variant_in_transaction(
-                        tx,
-                        &request.space.workspace_id,
-                        &member_key,
-                        &variant_key,
-                    )
-                    .await
-                    .map_err(map_exclusion_error)?
-                    {
-                        return Ok(Some(SkipReason::Suppressed));
-                    }
                     let owner = ownership::LogicalFileOwner {
                         source_provider: request.plugin_id.clone(),
                         work_key,
@@ -515,6 +512,17 @@ fn subscription_member_excluded<'a>(
                     )
                     .await
                     .map_err(map_exclusion_error)?;
+                    if ManagementStore::recently_deleted_excludes_variant_in_transaction(
+                        tx,
+                        &request.space.workspace_id,
+                        &owner.member_key,
+                        &owner.variant_key,
+                    )
+                    .await
+                    .map_err(map_exclusion_error)?
+                    {
+                        return Ok(Some(SkipReason::Suppressed));
+                    }
                 } else {
                     ManagementStore::ensure_unparsed_slot_unbound_in_transaction(tx, &reference)
                         .await
@@ -553,17 +561,6 @@ fn subscription_member_excluded<'a>(
                 variant_key,
                 target_key,
             } => {
-                if ManagementStore::recently_deleted_excludes_variant_in_transaction(
-                    tx,
-                    &request.space.workspace_id,
-                    &member_key,
-                    &variant_key,
-                )
-                .await
-                .map_err(map_exclusion_error)?
-                {
-                    return Ok(Some(SkipReason::Suppressed));
-                }
                 let reference = weft_ingest::jobs::PublicationRef {
                     namespace: request.key.namespace.clone(),
                     publication_scope: request.publication_scope.clone(),
@@ -583,6 +580,17 @@ fn subscription_member_excluded<'a>(
                 )
                 .await
                 .map_err(map_exclusion_error)?;
+                if ManagementStore::recently_deleted_excludes_variant_in_transaction(
+                    tx,
+                    &request.space.workspace_id,
+                    &owner.member_key,
+                    &owner.variant_key,
+                )
+                .await
+                .map_err(map_exclusion_error)?
+                {
+                    return Ok(Some(SkipReason::Suppressed));
+                }
                 if request.incremental.is_some()
                     && let Some(reason) =
                         subscription_completed_target_in_transaction(tx, request, &target_key)
@@ -621,9 +629,7 @@ fn subscription_member_reserve_in_transaction<'a>(
                 target_key,
             } => {
                 if request.incremental.is_some()
-                    && let Some(reason) =
-                        subscription_completed_target_in_transaction(tx, request, &target_key)
-                            .await?
+                    && let Some(reason) = subscription_member_excluded(tx, request, key).await?
                 {
                     return Ok(Some(reason));
                 }
@@ -670,18 +676,6 @@ fn subscription_member_reserve_in_transaction<'a>(
                         &local_target,
                     )
                     .map_err(map_exclusion_error)?;
-                if request.incremental.is_some()
-                    && ManagementStore::recently_deleted_excludes_variant_in_transaction(
-                        tx,
-                        &request.space.workspace_id,
-                        &member_key,
-                        &variant_key,
-                    )
-                    .await
-                    .map_err(map_exclusion_error)?
-                {
-                    return Ok(Some(SkipReason::Suppressed));
-                }
                 let reference = weft_ingest::jobs::PublicationRef {
                     namespace: request.key.namespace.clone(),
                     publication_scope: request.publication_scope.clone(),
@@ -718,21 +712,7 @@ fn subscription_member_reserve_in_transaction<'a>(
                 target_key,
             } => {
                 if request.incremental.is_some()
-                    && ManagementStore::recently_deleted_excludes_variant_in_transaction(
-                        tx,
-                        &request.space.workspace_id,
-                        &member_key,
-                        &variant_key,
-                    )
-                    .await
-                    .map_err(map_exclusion_error)?
-                {
-                    return Ok(Some(SkipReason::Suppressed));
-                }
-                if request.incremental.is_some()
-                    && let Some(reason) =
-                        subscription_completed_target_in_transaction(tx, request, &target_key)
-                            .await?
+                    && let Some(reason) = subscription_member_excluded(tx, request, key).await?
                 {
                     return Ok(Some(reason));
                 }
@@ -784,36 +764,10 @@ fn subscription_member_reserve_in_transaction<'a>(
                 .map_err(map_exclusion_error)?;
                 Ok(None)
             }
-            ownership::ParsedTargetIdentity::Unparsed { target_key } => {
-                let reference = weft_ingest::jobs::PublicationRef {
-                    namespace: request.key.namespace.clone(),
-                    publication_scope: request.publication_scope.clone(),
-                    target_key: target_key.clone(),
-                };
-                ManagementStore::ensure_unparsed_slot_unbound_in_transaction(tx, &reference)
-                    .await
-                    .map_err(map_exclusion_error)?;
-                if request.incremental.is_some()
-                    && let Some(reason) =
-                        subscription_completed_target_in_transaction(tx, request, &target_key)
-                            .await?
-                {
-                    return Ok(Some(reason));
-                }
-                Ok(None)
+            ownership::ParsedTargetIdentity::Unparsed { .. }
+            | ownership::ParsedTargetIdentity::LegacyMember { .. } => {
+                subscription_member_excluded(tx, request, key).await
             }
-            ownership::ParsedTargetIdentity::LegacyMember {
-                member_key,
-                variant_key,
-            } => ManagementStore::recently_deleted_excludes_variant_in_transaction(
-                tx,
-                &request.space.workspace_id,
-                &member_key,
-                &variant_key,
-            )
-            .await
-            .map(|excluded| excluded.then_some(SkipReason::Suppressed))
-            .map_err(map_exclusion_error),
         }
     })
 }
