@@ -1252,6 +1252,28 @@ async fn imported_file_location_tree_keeps_similarity_and_unlocated_import_indep
     assert_eq!(entries(&separate).await, original);
     assert_eq!(entries(&combined).await, original);
 
+    // The same file is now also an endpoint of a relation read by this view.
+    // A set difference against the similarity endpoints would lose it.
+    apply(
+        &lib,
+        vec![
+            item("work", &[WORK_TYPE]),
+            item("artifact", &[ARTIFACT_TYPE]),
+            link("work", "artifact", WORK_ARTIFACT_RELATION),
+            representation(ItemRef::Id(files["local"].clone())),
+        ],
+    )
+    .await;
+    let mut shared = start.clone();
+    assert!(matches!(
+        step(&ns, &lib, &mut shared).await,
+        DerivedRefresh::Full(_)
+    ));
+    assert_eq!(
+        entries(&shared).await,
+        entries(&imported_file_binding(&lib, &ns).await).await
+    );
+
     // Including an actual removal of the local binding must invalidate that same window.
     apply(
         &lib,

@@ -868,6 +868,21 @@ async fn location_tree_page(
     Ok(Some((page.through, reason)))
 }
 
+// A merged page can include both publication and analysis edges. Only new edges
+// preserve their relation and both endpoints. Edits can also carry an old parent.
+fn complete_location_additions(s: &ItemChangeSummary) -> bool {
+    if s.existing_edges_changed || s.edge_reparented {
+        return false;
+    }
+    let mut relations = BTreeSet::new();
+    let mut endpoints = BTreeSet::new();
+    for edge in &s.added_edges {
+        relations.insert(&edge.relation);
+        endpoints.extend([&edge.parent, &edge.child]);
+    }
+    relations.into_iter().eq(&s.relations) && endpoints.into_iter().eq(&s.edge_endpoint_ids)
+}
+
 async fn location_tree_full_reason(
     store: &Store,
     key: &ItemSpaceKey,
@@ -940,10 +955,20 @@ async fn location_tree_full_reason(
         }
     }
     if rels_relevant {
-        for id in &s.edge_endpoint_ids {
+        let mut include = |id: &String| {
             if !s.created_item_ids.contains(id) {
                 existing_candidates.insert(id.clone());
             }
+        };
+        if !s.relations.is_subset(&footprint.relations) && complete_location_additions(s) {
+            for edge in &s.added_edges {
+                if footprint.relations.contains(&edge.relation) {
+                    include(&edge.parent);
+                    include(&edge.child);
+                }
+            }
+        } else {
+            s.edge_endpoint_ids.iter().for_each(include);
         }
     }
     if files_relevant {
