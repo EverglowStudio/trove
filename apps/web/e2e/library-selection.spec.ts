@@ -33,7 +33,12 @@ for (const reason of ["media close", "Library shutdown", "same row selected agai
         if (reason === "backend failure") {
           const backend = session.attachBackend();
           try {
+            // The browser binding attaches the Rust backend on the first pull.
+            if ((await backend.next()).done) throw new Error("The backend stream ended before opening");
             const request = session.command({ tag: "Close" });
+            const closing = await backend.next();
+            if (closing.done || closing.value.target.intent !== "Closed" || closing.value.sequence !== request.sequence
+                || closing.value.generation !== request.generation) throw new Error("Missing terminal backend Close");
             session.reportBackend({ sequence: request.sequence, generation: request.generation,
               event: { tag: "Closed", result: { firstError: mediaError("Backend cleanup failed", "Backend"),
                 cleanupErrors: [], omittedCleanupErrors: 0 } } });
