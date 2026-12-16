@@ -1058,25 +1058,230 @@ pub(super) async fn imported_file_plan(lib: &Library) -> ViewPlan {
         .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn imported_file_location_tree_skips_non_local_batches_including_multi_commit_bursts_and_recompiles_local_changes()
- {
-    use trove_core::library::catalog::{
-        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION, FILE_TYPE,
-        LOCATED_AT_RELATION, SOURCE_LOCATION_TYPE, WORK_ARTIFACT_RELATION,
-        facts::{RATING100, SOURCE_PARENT_DIR, SOURCE_PROVIDER, SOURCE_REL_PATH, SOURCE_ROOT_ID},
-    };
-    let file_item = |name: &str, hash: &str, size: u64| ItemMutation::Create {
+async fn imported_file_binding(lib: &Library, ns: &Namespace) -> DerivedBinding {
+    let plan = imported_file_plan(lib).await;
+    let input = input(lib).await;
+    let plan = ns
+        .prepare(&saved_plan(&plan, &plan.root).unwrap(), &input)
+        .await
+        .unwrap();
+    DerivedBinding {
+        input,
+        plan,
+        generation_id: uuid::Uuid::now_v7().to_string(),
+    }
+}
+
+fn catalog_file(name: &str, hash: &str, size: u64) -> ItemMutation {
+    ItemMutation::Create {
         temp_id: name.into(),
         title: name.into(),
         kind: ItemContentKind::File,
-        types: vec![FILE_TYPE.into()],
+        types: vec![catalog::FILE_TYPE.into()],
         properties: Default::default(),
         file: Some(ItemFile {
             hash: format!("{hash:0<64}"),
             size,
             media_type: "application/octet-stream".into(),
         }),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imported_file_location_tree_keeps_similarity_and_unlocated_import_independent() {
+    use trove_core::library::catalog::{
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, Assertion, CONFIRMED_PROPERTY, LOCATED_AT_RELATION,
+        SIMILARITY_MEMBER_RELATION, SOURCE_PROPERTY, WORK_ARTIFACT_RELATION, assertion_mutation,
+        facts::{
+            MEDIA_ROLE, SIM_CLUSTER_KEY, SIM_MEDIA_KIND, SIM_MEMBER_COUNT, SIM_RANK,
+            SIM_SORT_ORDINAL, SIM_TIER_EXACT,
+        },
+        source_location_mutation,
+    };
+    use weft_core::items::ItemChangeDelta;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", dir.path().join("location.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let lib = Library::local(owner.clone(), "location-window");
+    lib.catalog().initialize().await.unwrap();
+    let representation = |file| {
+        assertion_mutation(
+            "binding".into(),
+            ARTIFACT_FILE_RELATION.into(),
+            ItemRef::Temp("artifact".into()),
+            file,
+            Assertion {
+                source: "fixture".into(),
+                confirmed: true,
+                role: None,
+                properties: [(MEDIA_ROLE.into(), json!("primary"))].into(),
+            },
+        )
+        .unwrap()
+    };
+    let seed = lib
+        .apply(
+            "seed".into(),
+            None,
+            vec![
+                catalog_file("peer-a", "aa", 1024),
+                catalog_file("peer-b", "aa", 1024),
+                catalog_file("local", "aa", 1024),
+                item("work", &[WORK_TYPE]),
+                item("artifact", &[ARTIFACT_TYPE]),
+                source_location_mutation("location".into(), Some("root"), "local.mp4", None)
+                    .unwrap(),
+                link("work", "artifact", WORK_ARTIFACT_RELATION),
+                link("artifact", "location", LOCATED_AT_RELATION),
+                representation(ItemRef::Temp("local".into())),
+            ],
+        )
+        .await
+        .unwrap();
+    let files = &seed.created_items;
+    let cluster = super::similar_media::create_pair_cluster(
+        &lib,
+        SIM_TIER_EXACT,
+        "G00001",
+        &files["peer-a"],
+        &files["peer-b"],
+        10_000,
+        None,
+    )
+    .await;
+    let ns = Namespace::new(owner.clone());
+    let entries = async |binding: &DerivedBinding| {
+        let page = ns.page(binding, &binding.plan.root, "", 128).await.unwrap();
+        assert!(!page.has_more);
+        page.entries
+    };
+    let unchanged = async |binding: &mut DerivedBinding| {
+        matches!(step(&ns, &lib, binding).await, DerivedRefresh::Unchanged(_))
+    };
+    let start = imported_file_binding(&lib, &ns).await;
+    let original = entries(&start).await;
+    assert_eq!(original.len(), 1);
+    assert!(matches!(
+        &original[0].target,
+        DerivedTarget::File { canonical_item_id, .. } if canonical_item_id == &files["local"]
+    ));
+
+    // The located file participates only as a similarity endpoint.
+    apply(
+        &lib,
+        vec![
+            ItemMutation::SetProperty {
+                item: ItemRef::Id(cluster.clone()),
+                key: SIM_MEMBER_COUNT.into(),
+                value: Some(json!(3)),
+            },
+            assertion_mutation(
+                "third".into(),
+                SIMILARITY_MEMBER_RELATION.into(),
+                ItemRef::Id(cluster.clone()),
+                ItemRef::Id(files["local"].clone()),
+                Assertion {
+                    source: "nas-media-analysis".into(),
+                    confirmed: false,
+                    role: None,
+                    properties: [
+                        (SIM_CLUSTER_KEY.into(), json!("G00001")),
+                        (SIM_RANK.into(), json!(3)),
+                        (SIM_SORT_ORDINAL.into(), json!(10_003)),
+                        (SIM_MEDIA_KIND.into(), json!("video")),
+                    ]
+                    .into(),
+                },
+            )
+            .unwrap(),
+        ],
+    )
+    .await;
+    let mut separate = start.clone();
+    assert!(unchanged(&mut separate).await);
+    let space = lib.space();
+    let from = start.input.version.clone();
+    let to = separate.input.version.clone();
+    let summary = owner
+        .storage(move |store| {
+            Box::pin(async move {
+                let ItemChangeDelta::Summary(summary) =
+                    store.item_change_summary(&space, &from, &to).await.unwrap()
+                else {
+                    panic!("expected a complete similarity summary")
+                };
+                Ok(summary)
+            })
+        })
+        .await
+        .unwrap();
+    assert!(summary.created_item_ids.is_empty());
+    assert_eq!(summary.touched_item_ids, BTreeSet::from([cluster.clone()]));
+    assert_eq!(summary.added_edges.len(), 1);
+    assert!(summary.relations.contains(SIMILARITY_MEMBER_RELATION));
+    assert_eq!(
+        summary.edge_endpoint_ids,
+        BTreeSet::from([cluster, files["local"].clone()])
+    );
+    assert!(summary.properties.contains(SOURCE_PROPERTY));
+    assert!(summary.properties.contains(CONFIRMED_PROPERTY));
+
+    // Publication creates the file first, then connects a new, unlocated Work.
+    let online = apply(&lib, vec![catalog_file("online", "bb", 2048)]).await;
+    assert!(unchanged(&mut separate).await);
+    apply(
+        &lib,
+        vec![
+            item("work", &[WORK_TYPE]),
+            item("artifact", &[ARTIFACT_TYPE]),
+            link("work", "artifact", WORK_ARTIFACT_RELATION),
+            representation(ItemRef::Id(online["online"].clone())),
+        ],
+    )
+    .await;
+    assert!(unchanged(&mut separate).await);
+    let mut combined = start.clone();
+    let combined_unchanged = unchanged(&mut combined).await;
+    assert_eq!(
+        combined.input.version.change_head,
+        start.input.version.change_head + 3
+    );
+    let full = imported_file_binding(&lib, &ns).await;
+    assert_eq!(original, entries(&full).await);
+    assert_eq!(entries(&separate).await, original);
+    assert_eq!(entries(&combined).await, original);
+
+    // Including an actual removal of the local binding must invalidate that same window.
+    apply(
+        &lib,
+        vec![ItemMutation::Unlink {
+            edge_id: seed.created_edges["binding"].clone(),
+        }],
+    )
+    .await;
+    let mut removed = start;
+    assert!(matches!(
+        step(&ns, &lib, &mut removed).await,
+        DerivedRefresh::Full(_)
+    ));
+    assert!(entries(&removed).await.is_empty());
+    drop(ns);
+    drop(lib);
+    owner.close().await.unwrap();
+    assert!(
+        combined_unchanged,
+        "independent similarity and unlocated import commits must remain unchanged together"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imported_file_location_tree_skips_non_local_batches_including_multi_commit_bursts_and_recompiles_local_changes()
+ {
+    use trove_core::library::catalog::{
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION, LOCATED_AT_RELATION,
+        SOURCE_LOCATION_TYPE, WORK_ARTIFACT_RELATION,
+        facts::{RATING100, SOURCE_PARENT_DIR, SOURCE_PROVIDER, SOURCE_REL_PATH, SOURCE_ROOT_ID},
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -1111,7 +1316,7 @@ async fn imported_file_location_tree_skips_non_local_batches_including_multi_com
                 file: None,
             },
             item("local_art", &[ARTIFACT_TYPE]),
-            file_item("local_file", "a1", 100),
+            catalog_file("local_file", "a1", 100),
             ItemMutation::Create {
                 temp_id: "local_loc".into(),
                 title: "local1.jpg".into(),
@@ -1133,7 +1338,7 @@ async fn imported_file_location_tree_skips_non_local_batches_including_multi_com
                 file: None,
             },
             item("online_art", &[ARTIFACT_TYPE]),
-            file_item("online_file", "b2", 200),
+            catalog_file("online_file", "b2", 200),
             link("online_author", "online_work", AUTHORED_RELATION),
             link("online_work", "online_art", WORK_ARTIFACT_RELATION),
             link("online_art", "online_file", ARTIFACT_FILE_RELATION),
@@ -1142,17 +1347,7 @@ async fn imported_file_location_tree_skips_non_local_batches_including_multi_com
     .await;
 
     let ns = Namespace::new(owner.clone());
-    let plan = imported_file_plan(&lib).await;
-    let initial_input = input(&lib).await;
-    let prepared = ns
-        .prepare(&saved_plan(&plan, &plan.root).unwrap(), &initial_input)
-        .await
-        .unwrap();
-    let mut binding = DerivedBinding {
-        input: initial_input,
-        plan: prepared,
-        generation_id: uuid::Uuid::now_v7().to_string(),
-    };
+    let mut binding = imported_file_binding(&lib, &ns).await;
 
     // Case A: Single online subscription batch (new Work + Artifact + File linked
     // to existing online Author, ZERO `located_at`) -> MUST be `Unchanged`.
@@ -1161,7 +1356,7 @@ async fn imported_file_location_tree_skips_non_local_batches_including_multi_com
         vec![
             item("sub_work", &[WORK_TYPE]),
             item("sub_art", &[ARTIFACT_TYPE]),
-            file_item("sub_file", "c3", 300),
+            catalog_file("sub_file", "c3", 300),
             ItemMutation::Link {
                 temp_id: uuid::Uuid::now_v7().to_string(),
                 parent: ItemRef::Id(initial["online_author"].clone()),
@@ -1200,7 +1395,7 @@ async fn imported_file_location_tree_skips_non_local_batches_including_multi_com
                 value: Some(json!(80)),
             },
             item("online_art_2", &[ARTIFACT_TYPE]),
-            file_item("online_file_2", "d4", 400),
+            catalog_file("online_file_2", "d4", 400),
             ItemMutation::Link {
                 temp_id: uuid::Uuid::now_v7().to_string(),
                 parent: ItemRef::Id(initial["online_work"].clone()),
@@ -1233,7 +1428,7 @@ async fn imported_file_location_tree_skips_non_local_batches_including_multi_com
             let file = format!("burst_f_{batch}_{idx}");
             mutations.push(item(&work, &[WORK_TYPE]));
             mutations.push(item(&art, &[ARTIFACT_TYPE]));
-            mutations.push(file_item(
+            mutations.push(catalog_file(
                 &file,
                 &format!("{batch:02x}{idx:02x}"),
                 u64::from(batch * 100 + idx + 1),
@@ -1261,7 +1456,7 @@ async fn imported_file_location_tree_skips_non_local_batches_including_multi_com
         vec![
             item("local_work_2", &[WORK_TYPE]),
             item("local_art_2", &[ARTIFACT_TYPE]),
-            file_item("local_file_2", "e5", 500),
+            catalog_file("local_file_2", "e5", 500),
             ItemMutation::Create {
                 temp_id: "local_loc_2".into(),
                 title: "local2.jpg".into(),
