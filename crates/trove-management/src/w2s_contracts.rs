@@ -124,7 +124,7 @@ impl Plugin for StubPlugin {
     }
 }
 
-struct TestHost {
+pub(crate) struct TestHost {
     _root: tempfile::TempDir,
     url: String,
     owner: Arc<Owner>,
@@ -134,7 +134,7 @@ struct TestHost {
     host: Arc<Host>,
     _routes: Arc<RouteRuntime>,
     _logging: Arc<Logging>,
-    management: Arc<Management>,
+    pub(crate) management: Arc<Management>,
     plugin_stop: CancellationToken,
     plugin_tasks: Vec<tokio::task::JoinHandle<std::io::Result<()>>>,
 }
@@ -143,7 +143,7 @@ impl TestHost {
     async fn open_in(root: tempfile::TempDir) -> Self {
         Self::open_with_time(root, None).await
     }
-    async fn open_with_time(root: tempfile::TempDir, clock: Option<i64>) -> Self {
+    pub(crate) async fn open_with_time(root: tempfile::TempDir, clock: Option<i64>) -> Self {
         Self::open_with_scratch(root, clock, None).await
     }
     async fn open_with_scratch(
@@ -267,7 +267,7 @@ impl TestHost {
         self.management.attach_plugin(handle, None).await.unwrap();
     }
 
-    async fn close(self) -> tempfile::TempDir {
+    pub(crate) async fn close(self) -> tempfile::TempDir {
         let _ = self.management.close().await;
         self.plugin_stop.cancel();
         for task in self.plugin_tasks {
@@ -357,7 +357,7 @@ fn capable_metadata() -> ProviderManifestMetadata {
     }
 }
 
-fn base_draft(
+pub(crate) fn base_draft(
     node_id: &str,
     provider: &str,
     target: &str,

@@ -297,4 +297,25 @@ mod tests {
         assert_eq!(server_wait_ms(&cause, 500), 119_500);
         assert_eq!(server_wait_ms(&cause, 100_000), 60_000);
     }
+
+    #[test]
+    fn schedule_retry_follows_nested_primary_errors_only() {
+        use weft_ingest::Error as IngestError;
+        let provider = |seconds: &str| {
+            let mut rpc = ConnectError::unavailable("fixture");
+            rpc.response_headers_mut()
+                .insert("retry-after", seconds.parse().unwrap());
+            IngestError::Provider(weft_plugin_host::Error::Rpc(Arc::new(rpc)))
+        };
+        for (primary, expected) in [(provider("75"), 75_000), (IngestError::Closed, 0)] {
+            let error = Error::Cleanup {
+                cause: Arc::new(Error::Ingest(IngestError::Cleanup {
+                    cause: Arc::new(primary),
+                    cleanup: Arc::new(provider("900")),
+                })),
+                cleanup: Arc::new(Error::Ingest(provider("3600"))),
+            };
+            assert_eq!(server_wait_ms(&error, 0), expected);
+        }
+    }
 }
