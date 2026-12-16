@@ -1,6 +1,7 @@
 import { uuidv7 } from "../uuidv7.js";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { sessionArea } from "./background-fixture.mjs";
 import { binding } from "./credential-fixtures.mjs";
 import { statusFrame, statusId } from "./account-status-fixtures.mjs";
 
@@ -26,7 +27,7 @@ test("the actual worker automatically connects, owns disconnect drain, and recon
   let storageTrusted = false;
   let scans = 0;
   const api = {
-    storage: { local: {
+    storage: { session: sessionArea(), local: {
       async setAccessLevel(value) { assert.equal(value.accessLevel, "TRUSTED_CONTEXTS"); storageTrusted = true; },
       async get(key) { assert.equal(key, "nativeBrowserId"); return { ...stored }; },
       async set(value) { assert.deepEqual(Object.keys(value), ["nativeBrowserId"]); Object.assign(stored, value); }
@@ -108,6 +109,7 @@ test("the actual worker automatically connects, owns disconnect drain, and recon
     await localReconnectHello.promise;
     assert.equal(ports.length, 3);
     assert.deepEqual(ports[2].frames, first.frames);
+    assert.deepEqual(await api.storage.session.get(), {});
   } finally { globalThis.chrome = old; }
 });
 
@@ -117,7 +119,7 @@ test("actual worker exposes only current valid Rust status and clears closed, ex
   const port = { onMessage: event(), onDisconnect: event(), postMessage(frame) { frames.push(frame); hello.resolve(); },
     disconnect() { assert.fail("Display validation must not terminate a collection port"); } };
   const api = { runtime: { id: "a".repeat(32), onInstalled: event(), onStartup: event(), onMessage: event(), connectNative() { return port; } },
-    storage: { local: { async setAccessLevel() {}, async get() { return { nativeBrowserId: statusId(1) }; }, async set(value) { writes.push(value); } } },
+    storage: { session: sessionArea(), local: { async setAccessLevel() {}, async get() { return { nativeBrowserId: statusId(1) }; }, async set(value) { writes.push(value); } } },
     alarms: { onAlarm: event(), async create() { ended.resolve(); } } };
   const view = () => {
     let result;
@@ -149,6 +151,7 @@ test("actual worker exposes only current valid Rust status and clears closed, ex
     assert.deepEqual(writes, []);
     port.onDisconnect.emit(); await ended.promise;
     assert.deepEqual(view().credential_status, { availability: "disconnected", frame: null });
+    assert.deepEqual(await api.storage.session.get(), {});
   } finally { globalThis.chrome = old; }
 });
 
@@ -163,7 +166,7 @@ test("the existing native_status reads a completed category without collecting o
     postMessage(frame) { frames.push(frame); (frame.type === "hello" ? hello : result).resolve(); },
     disconnect() { assert.fail("Status must not disconnect the port"); } };
   const api = {
-    storage: { local: { async setAccessLevel() {}, async get() { return { nativeBrowserId: id }; },
+    storage: { session: sessionArea(), local: { async setAccessLevel() {}, async get() { return { nativeBrowserId: id }; },
       async set(value) { writes.push(value); } } },
     runtime: { id: "a".repeat(32), onInstalled: event(), onStartup: event(), onMessage: event(),
       connectNative() { return port; } },
@@ -217,6 +220,7 @@ test("the existing native_status reads a completed category without collecting o
     assert.deepEqual(status(), { connected: false, busy: false, last_failure: null, permission_plan: null, observation_diagnostics: [],
       credential_status: { availability: "disconnected", frame: null } });
     assert.deepEqual(calls, completedCalls);
+    assert.deepEqual(await api.storage.session.get(), {});
   } finally {
     globalThis.chrome = old;
     if (oldNavigator) Object.defineProperty(globalThis, "navigator", oldNavigator);
@@ -233,7 +237,7 @@ test("native_status exposes each admitted binding's public checks without new Ch
     frames.push(frame); if (frame.type === "hello") hello.resolve(); if (frame.result?.type === "watching") watching.resolve();
   }, disconnect() { assert.fail("A diagnostic cannot disconnect the native port"); } };
   const api = {
-    storage: { local: { async setAccessLevel() {}, async get() { return { nativeBrowserId: statusId(1) }; }, async set(value) { writes.push(value); } } },
+    storage: { session: sessionArea(), local: { async setAccessLevel() {}, async get() { return { nativeBrowserId: statusId(1) }; }, async set(value) { writes.push(value); } } },
     runtime: { id: "a".repeat(32), onInstalled: event(), onStartup: event(), onMessage: event(), connectNative() { return port; } },
     alarms: { onAlarm: event(), async create() { ended.resolve(); } },
     tabs: { onUpdated: event(), onRemoved: event(), onReplaced: event(), async get(id) {
@@ -286,6 +290,7 @@ test("native_status exposes each admitted binding's public checks without new Ch
     assert.equal(frames.some((frame) => Object.hasOwn(frame, "observation_diagnostics")), false, "Native wire shape is unchanged");
     port.onDisconnect.emit(); await ended.promise;
     assert.deepEqual(status().observation_diagnostics, []);
+    assert.deepEqual(await api.storage.session.get(), {});
   } finally {
     port.onDisconnect.emit(); await ended.promise;
     globalThis.chrome = old;

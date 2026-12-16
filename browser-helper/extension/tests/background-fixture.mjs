@@ -2,6 +2,16 @@ import { resetSiteAdapters } from "../adapters/registry.js";
 
 let seq = 0;
 
+export function sessionArea(storage = {}) {
+  return {
+    async get(key) {
+      if (key == null) return structuredClone(storage);
+      return Object.hasOwn(storage, key) ? { [key]: structuredClone(storage[key]) } : {};
+    },
+    async set(values) { Object.assign(storage, structuredClone(values)); }
+  };
+}
+
 export async function bootBackground(t, { sessionStorage = {}, permittedOrigins = null, onBridgeRequest, receiptStep } = {}) {
   const prevChrome = globalThis.chrome;
   const listeners = {
@@ -65,10 +75,7 @@ export async function bootBackground(t, { sessionStorage = {}, permittedOrigins 
         get: async (k) => ({ [k]: storage[k] }),
         set: async (obj) => { Object.assign(storage, obj); }
       },
-      session: {
-        get: async (k) => ({ [k]: sessionStorage[k] }),
-        set: async (obj) => { Object.assign(sessionStorage, obj); }
-      }
+      session: sessionArea(sessionStorage)
     },
     alarms: {
       create: async () => {},

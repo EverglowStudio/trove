@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { sessionArea } from "./background-fixture.mjs";
 import { createRelayImport, hasPaidPreview, relayPublicationName } from "../relay-import.js";
 
 const select = {
@@ -310,7 +311,7 @@ test("worker accepts only an explicit extension page request and finishes withou
       id, onInstalled: noop, onStartup: noop, connectNative: () => port,
       onMessage: { addListener(fn) { listener = fn; } }
     },
-    storage: { local: { async setAccessLevel() {}, async get() { return {}; }, async set() {} } },
+    storage: { session: sessionArea(), local: { async setAccessLevel() {}, async get() { return {}; }, async set() {} } },
     alarms: { onAlarm: noop }
   };
   await import("../background.js?relay");
