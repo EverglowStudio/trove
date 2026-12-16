@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "scheduler_projection_contract/next_check.rs"]
+mod next_check;
 #[path = "scheduler_projection_contract/prefix.rs"]
 mod prefix;
 #[path = "scheduler_projection_contract/retry_queue.rs"]
@@ -68,6 +70,26 @@ async fn until<T>(mut read: impl AsyncFnMut() -> Option<T>) -> T {
     })
     .await
     .expect("scheduler observation timed out")
+}
+
+async fn finished(
+    h: &Harness,
+    sub: &SubscriptionKey,
+    command: &str,
+) -> trove_management::api::SubscriptionRun {
+    until(async || {
+        h.management
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(sub.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|r| r.command_id == command && r.finished_at_ms.is_some())
+    })
+    .await
 }
 
 async fn command_results(h: &Harness, key: &JobKey) -> JobResults {

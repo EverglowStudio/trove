@@ -89,6 +89,34 @@ fn scheduled(row: &states::Model, enabled: bool) -> Result<bool> {
     Ok(row.paused_reason.is_none() && (enabled || has_pending_preview(row)?))
 }
 
+fn checkpoint_due_ms(previous: &[u8], candidate: &[u8], now: i64) -> Option<i64> {
+    // Compare the opaque payload without interpreting provider fields. Changing
+    // only the hint (or the JSON formatting) must not rearm an immediate check.
+    #[derive(serde::Deserialize)]
+    struct Checkpoint {
+        #[serde(default)]
+        trove_next_check_at_ms: serde_json::Value,
+        #[serde(flatten)]
+        payload: serde_json::Map<String, serde_json::Value>,
+    }
+
+    let checkpoint: Checkpoint = serde_json::from_slice(candidate).ok()?;
+    let due = checkpoint.trove_next_check_at_ms.as_i64()?;
+    if due < 0 {
+        return None;
+    }
+    if due > now {
+        return Some(due);
+    }
+    if checkpoint.payload.is_empty() || previous == candidate {
+        return None;
+    }
+    let prior = serde_json::from_slice::<Checkpoint>(previous).ok();
+    prior
+        .is_none_or(|p| p.payload != checkpoint.payload)
+        .then_some(now)
+}
+
 struct ManualCheck<'a> {
     due: i64,
     workspace: &'a str,
@@ -2706,22 +2734,6 @@ impl ManagementStore {
                 );
                 progress.next_at_ms = now.saturating_add(delay);
             }
-            let next = item.and_then(|item| {
-                let config = &item.subscription.config;
-                let pending = next_window(&queue, config.enabled).is_some();
-                if pause || (!config.enabled && !pending) {
-                    None
-                } else if automatic {
-                    // A credential pause clears the ordinary due time.
-                    Some(state.next_check_at_ms.unwrap_or(now))
-                } else if let Some((decision, _)) = decision {
-                    Some(now.saturating_add(decision.wait_ms))
-                } else if (completed || outcome.state == "previewed") && pending {
-                    Some(now)
-                } else {
-                    Some(now.saturating_add(i64::from(config.interval_secs) * 1000))
-                }
-            });
             let quarantined_targets = outcome.files.quarantined;
             let failed = outcome
                 .files
@@ -2731,8 +2743,8 @@ impl ManagementStore {
                 .max(usize::from(outcome.error.is_some()));
             let raw_failed = outcome.files.failed;
             let published_targets = outcome.files.published;
-            let retry = if automatic {
-                None
+            let (retry, had_retries) = if automatic {
+                (None, false)
             } else {
                 let skip: BTreeSet<String> = unpack(&state.skip_keys)?;
                 let mut new_failures = raw_failed.clone();
@@ -2740,7 +2752,9 @@ impl ManagementStore {
                 let offered = offered_retries(&current)?;
                 let mut retry = Vec::new();
                 let mut attempted = Vec::new();
-                for key in retry_queue(&state)? {
+                let previous = retry_queue(&state)?;
+                let had_retries = !previous.is_empty();
+                for key in previous {
                     let failed = new_failures.remove(&key);
                     // Discovery can fail an unoffered key again. Keep its place until it gets a turn.
                     if failed && offered.contains(&key) {
@@ -2751,7 +2765,7 @@ impl ManagementStore {
                 }
                 retry.extend(new_failures);
                 retry.extend(attempted);
-                Some(pack_queue(&retry)?)
+                (Some(pack_queue(&retry)?), had_retries)
             };
             let failed_revision = outcome
                 .paused_credential_revision
@@ -2771,6 +2785,35 @@ impl ManagementStore {
             let run_succeeded = completed && outcome.error.is_none() && failed == 0;
             let all_expected_published_and_projected =
                 outcome.files.all_expected_published_and_projected;
+            let next = item.and_then(|item| {
+                let config = &item.subscription.config;
+                let pending = next_window(&queue, config.enabled).is_some();
+                if pause || (!config.enabled && !pending) {
+                    None
+                } else if automatic {
+                    // A credential pause clears the ordinary due time.
+                    Some(state.next_check_at_ms.unwrap_or(now))
+                } else if let Some((decision, _)) = decision {
+                    Some(now.saturating_add(decision.wait_ms))
+                } else if (completed || outcome.state == "previewed") && pending {
+                    Some(now)
+                } else {
+                    let due = now.saturating_add(i64::from(config.interval_secs) * 1000);
+                    if ordinary
+                        && run_succeeded
+                        && all_expected_published_and_projected
+                        && checkpoint_settled
+                        && !had_retries
+                        && current.state == "running"
+                        && current.error.is_none()
+                        && let Some(hint) =
+                            checkpoint_due_ms(&state.checkpoint_bytes, &checkpoint, now)
+                    {
+                        return Some(std::cmp::min(due, hint));
+                    }
+                    Some(due)
+                }
+            });
             let mut model = state.into_active_model();
             if let Some(retry) = retry {
                 model.retry_keys = Set(retry);
@@ -2969,6 +3012,48 @@ pub(crate) fn preview_request(run: &runs::Model) -> Result<Option<SubmitJob>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn checkpoint_due_only_rearms_elapsed_hints_on_progress() {
+        let previous = br#"{"head":{"id":1},"trove_next_check_at_ms":120}"#;
+        assert_eq!(checkpoint_due_ms(previous, previous, 100), Some(120));
+        assert_eq!(checkpoint_due_ms(previous, previous, 120), None);
+        for due in [0, 50, 100] {
+            let same = format!(r#"{{"trove_next_check_at_ms":{due}, "head": {{"id":1}}}}"#);
+            assert_eq!(checkpoint_due_ms(previous, same.as_bytes(), 100), None);
+            let advanced = json!({"head":{"id":2},"trove_next_check_at_ms":due});
+            assert_eq!(
+                checkpoint_due_ms(previous, &serde_json::to_vec(&advanced).unwrap(), 100),
+                Some(100)
+            );
+        }
+    }
+
+    #[test]
+    fn checkpoint_due_ignores_invalid_or_absent_hints() {
+        for input in [
+            "",
+            "opaque",
+            "42",
+            r#"[0]"#,
+            r#"{"head":2}"#,
+            r#"{"head":{"trove_next_check_at_ms":0}}"#,
+            r#"{"trove_next_check_at_ms":0}"#,
+            r#"{"head":2,"trove_next_check_at_ms":null}"#,
+            r#"{"head":2,"trove_next_check_at_ms":true}"#,
+            r#"{"head":2,"trove_next_check_at_ms":"0"}"#,
+            r#"{"head":2,"trove_next_check_at_ms":-1}"#,
+            r#"{"head":2,"trove_next_check_at_ms":1.0}"#,
+            r#"{"head":2,"trove_next_check_at_ms":9223372036854775808}"#,
+            r#"{"head":2,"trove_next_check_at_ms":1,"trove_next_check_at_ms":2}"#,
+        ] {
+            assert_eq!(
+                checkpoint_due_ms(&[], input.as_bytes(), 100),
+                None,
+                "{input}"
+            );
+        }
+    }
 
     #[test]
     fn retry_scan_requires_the_complete_context_after_account_and_route_binding() {

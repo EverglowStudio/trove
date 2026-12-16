@@ -34,6 +34,12 @@ enum Activity {
     InvalidEnvelope(BlockedCommand),
 }
 
+enum CheckOutcome {
+    Pending,
+    InvalidEnvelope(BlockedCommand),
+    Settled,
+}
+
 /// Tracks the single active local subscription run occupying an account slot.
 pub(crate) struct SubscriptionAccountSlot {
     pub(super) subscription_item_id: String,
@@ -340,6 +346,20 @@ impl Management {
             async move {
                 let mut pending = JoinSet::new();
                 let mut active = BTreeMap::new();
+                // Rescan only after the settled task has left the active set.
+                // A wake from inside that task can arrive while it still owns the ID.
+                let joined_check = |active: &mut BTreeMap<String, Activity>, (id, result)| {
+                    active.remove(&id);
+                    match result {
+                        Ok(CheckOutcome::Settled) => return true,
+                        Ok(CheckOutcome::Pending) => {}
+                        Ok(CheckOutcome::InvalidEnvelope(command)) => {
+                            active.insert(id, Activity::InvalidEnvelope(command));
+                        }
+                        Err(error) => record_check(error, "check_subscription"),
+                    }
+                    false
+                };
                 let mut history_due = 0;
                 let mut candidates = Vec::new();
                 let mut probes = history::Probes::default();
@@ -351,16 +371,9 @@ impl Management {
                     tokio::select! { biased;
                         _=stop.cancelled()=>break,
                         Some(joined)=pending.join_next(),if !pending.is_empty()=>{
-                            let (id,result) = joined.map_err(Error::from)?;
-                            match result {
-                                Ok(Some(command)) => { active.insert(id, Activity::InvalidEnvelope(command)); }
-                                Ok(None) => { active.remove(&id); }
-                                Err(error) => {
-                                    active.remove(&id);
-                                    record_check(error, "check_subscription");
-                                }
+                            if !joined_check(&mut active, joined.map_err(Error::from)?) {
+                                continue;
                             }
-                            continue;
                         }
                         Some(ready)=probes.next()=> reserved = Some(ready),
                         _=timer.tick()=>{},
@@ -369,19 +382,7 @@ impl Management {
                     // Drain any already-completed tasks before scanning due rows so freed
                     // subscription IDs and account slots are visible immediately.
                     while let Some(joined) = pending.try_join_next() {
-                        let (id, result) = joined.map_err(Error::from)?;
-                        match result {
-                            Ok(Some(command)) => {
-                                active.insert(id, Activity::InvalidEnvelope(command));
-                            }
-                            Ok(None) => {
-                                active.remove(&id);
-                            }
-                            Err(error) => {
-                                active.remove(&id);
-                                record_check(error, "check_subscription");
-                            }
-                        }
+                        joined_check(&mut active, joined.map_err(Error::from)?);
                     }
                     let Some(manager) = manager.upgrade() else {
                         break;
@@ -1223,7 +1224,7 @@ impl Management {
         &self,
         library: &trove_core::library::Library,
         prepared: PreparedCheck,
-    ) -> Result<Option<BlockedCommand>> {
+    ) -> Result<CheckOutcome> {
         let PreparedCheck {
             recovered,
             work: _work,
@@ -1340,7 +1341,7 @@ impl Management {
                     if let Some(guard) = account_guard.as_mut() {
                         guard.suppress_wake();
                     }
-                    return Ok(None);
+                    return Ok(CheckOutcome::Pending);
                 }
                 // A recovered publication does not depend on the provider being available again.
                 // Drain even when `published_files == 0` so zero-media work projections proceed.
@@ -1387,7 +1388,7 @@ impl Management {
                         if let Some(guard) = account_guard.as_mut() {
                             guard.suppress_wake();
                         }
-                        return Ok(None);
+                        return Ok(CheckOutcome::Pending);
                     }
                     Err(e) => {
                         if let Some(guard) = account_guard.as_mut() {
@@ -1415,7 +1416,7 @@ impl Management {
                     if let Some(guard) = account_guard.as_mut() {
                         guard.suppress_wake();
                     }
-                    return Ok(None);
+                    return Ok(CheckOutcome::Pending);
                 }
                 // Only this scheduler can dispatch the local subscription. Its worker
                 // has joined, and pull assignments exclude the local node. Recheck
@@ -1522,7 +1523,7 @@ impl Management {
                     if let Some(guard) = account_guard.as_mut() {
                         guard.suppress_wake();
                     }
-                    return Ok(None);
+                    return Ok(CheckOutcome::Pending);
                 }
                 let (error, invalid_envelope) = match projection {
                     ProjectionFailure::InvalidEnvelope(error) => (error, true),
@@ -1552,13 +1553,13 @@ impl Management {
                     }
                     tracing::warn!(target:"trove::management",subscription_id=%id,provider_id=%provider_id,job_id=%run.command_id,error_id=%event.id,error_code=projection_code.grpc_code(),diagnostic_label=%label,phase=TaskPhase::Publish as i32,"subscription projection awaits retry");
                 }
-                return Ok(blocked);
+                return Ok(blocked.map_or(CheckOutcome::Pending, CheckOutcome::InvalidEnvelope));
             }
             if !settling {
                 if let Some(guard) = account_guard.as_mut() {
                     guard.suppress_wake();
                 }
-                return Ok(None);
+                return Ok(CheckOutcome::Pending);
             }
             let state = match job.state {
                 JobState::Completed => "completed",
@@ -1662,8 +1663,7 @@ impl Management {
             guard.release();
         }
         tracing::info!(target:"trove::management",subscription_id=%id,provider_id=%provider_id,job_id=%run.command_id,phase=stage as i32,"subscription finished");
-        self.wake_subscription_scheduler();
-        Ok(None)
+        Ok(CheckOutcome::Settled)
     }
 }
 

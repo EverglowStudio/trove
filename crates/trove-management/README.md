@@ -541,6 +541,25 @@ and its active run and queued discovery previews have drained. Either paired
 node can edit the interval. A remote assignee can retrieve the original binding
 after completion or a later reassignment.
 
+### Earlier incremental checks
+
+An ordinary incremental discovery can request an earlier check in its terminal
+`candidate_checkpoint`. A JSON object may include a top-level integer
+`trove_next_check_at_ms`. For example, `{"cursor":"page-2","trove_next_check_at_ms":0}`
+requests another run immediately. Positive values are absolute UTC Unix
+timestamps in milliseconds. A future timestamp can schedule an empty result
+for an earlier check even when the checkpoint is unchanged. Zero and elapsed
+timestamps require a changed, nonempty checkpoint payload, ignoring this
+field and JSON formatting. A hint can only shorten the configured interval.
+
+The host commits the due time with the checkpoint after successful publication
+and projection, including an ordinary `run-now`. It saves and returns the
+original bytes and never reuses a hint from an earlier run. Missing, invalid
+and negative hints leave scheduling unchanged. Retries, quarantine, backfills,
+previews, failures, pauses and cancellations keep their existing rules.
+After restart the scheduler uses the saved due time and the usual account
+and backoff checks.
+
 ### Host-local route subscriptions
 
 Run the following commands against each execution host. Replace

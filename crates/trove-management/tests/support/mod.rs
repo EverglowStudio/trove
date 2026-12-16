@@ -667,6 +667,16 @@ impl Harness {
         budget: weft_ingest::jobs::JobBudget,
         logs: Option<PathBuf>,
     ) -> Self {
+        Self::database_with_clock(database, completion, budget, logs, None).await
+    }
+
+    pub async fn database_with_clock(
+        database: Option<String>,
+        completion: Option<weft_ingest::CompletionObserver>,
+        budget: weft_ingest::jobs::JobBudget,
+        logs: Option<PathBuf>,
+        clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
+    ) -> Self {
         // Keep UDS paths below macOS sockaddr_un's limit.
         let root = tempfile::Builder::new()
             .prefix("p17-")
@@ -678,6 +688,9 @@ impl Harness {
         let mut store = ManagementStore::open_with_job_budget(&platform, budget)
             .await
             .unwrap();
+        if let Some(clock) = clock {
+            store = store.with_clock(clock);
+        }
         let route_owner = Owner::open(&url).await.unwrap();
         store.attach_owner(&route_owner);
         let logs = logs.unwrap_or_else(|| root.path().join("logs"));
