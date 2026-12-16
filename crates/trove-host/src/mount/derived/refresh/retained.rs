@@ -164,11 +164,13 @@ impl TaggedBinding {
             && summary.removed_membership_types.is_empty()
             && exactly(&summary.membership_types, &[CATALOG_TYPE, TAG_TYPE])
             && !summary.untyped_titles
-            && exactly(&summary.title_item_ids, &[tag, artifact])
-            && exactly(
-                &summary.title_types,
-                &[CATALOG_TYPE, TAG_TYPE, ARTIFACT_TYPE],
-            )
+            && ((exactly(&summary.title_item_ids, &[tag])
+                && exactly(&summary.title_types, &[CATALOG_TYPE, TAG_TYPE]))
+                || (exactly(&summary.title_item_ids, &[tag, artifact])
+                    && exactly(
+                        &summary.title_types,
+                        &[CATALOG_TYPE, TAG_TYPE, ARTIFACT_TYPE],
+                    )))
             && exactly(
                 &summary.touched_types,
                 &[CATALOG_TYPE, TAG_TYPE, WORK_TYPE, ARTIFACT_TYPE],
@@ -1114,4 +1116,28 @@ async fn read_author_partitions_at(
         days: days.into_values().collect(),
         subtrees: subtrees.into_values().collect(),
     }))
+}
+
+#[cfg(test)]
+impl Namespace {
+    pub(in crate::mount::derived) async fn summary_requires_full_for_test(
+        &self,
+        plan: ViewPlan,
+        target: DerivedInputVersion,
+        summary: ItemChangeSummary,
+    ) -> bool {
+        let footprint = ViewFootprint::of(&plan, &plan.root).unwrap();
+        let decision = self
+            .read_refresh(None, move |store| {
+                Box::pin(async move {
+                    scope(
+                        store, &target, None, &plan, &plan.root, &footprint, &summary,
+                    )
+                    .await
+                })
+            })
+            .await
+            .unwrap();
+        matches!(decision, Scope::Full(_))
+    }
 }
