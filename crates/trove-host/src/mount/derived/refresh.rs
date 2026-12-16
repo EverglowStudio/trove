@@ -1098,7 +1098,7 @@ async fn partitioned_page(
     loop {
         // Only native receives a previous binding. Keep unrelated property
         // owners out of its ownership probes before coalescing the page.
-        let Some(page) = summary_window(
+        let Some(mut page) = summary_window(
             store,
             target,
             &cursor.from,
@@ -1109,6 +1109,10 @@ async fn partitioned_page(
         else {
             return Ok(None);
         };
+        if cursor.previous_native.is_some() {
+            native::narrow_similarity_endpoints(store, target, &cursor.from, footprint, &mut page)
+                .await?;
+        }
         let scope = scope(
             store,
             target,

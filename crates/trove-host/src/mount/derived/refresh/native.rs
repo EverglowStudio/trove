@@ -3,13 +3,71 @@
 //! chain of directory backing slices must agree before a row can be used.
 use super::*;
 use trove_core::library::{
-    catalog::{ARTIFACT_FILE_RELATION, WORK_ARTIFACT_RELATION, WORK_TYPE},
+    catalog::{
+        ARTIFACT_FILE_RELATION, SIMILARITY_MEMBER_RELATION, WORK_ARTIFACT_RELATION, WORK_TYPE,
+    },
     views::{NativeViewLayout, NativeWorkOwnership},
 };
 use weft_storage::sea_orm::{
     ConnectionTrait, DatabaseTransaction, QueryResult,
     sea_query::{Alias, Expr, ExprTrait, Query, SelectStatement},
 };
+
+/// Keep one ownership decision for the entire window. A later edit may need a
+/// previous parent from an earlier move, even across an unrelated analysis write.
+pub(super) async fn narrow_similarity_endpoints(
+    store: &Store,
+    target: &DerivedInputVersion,
+    from: &ItemReadVersion,
+    footprint: &ViewFootprint,
+    page: &mut ItemChangeSummaryPage,
+) -> ItemResult<()> {
+    // Storage bounds each page. Inspect only its checked prefix, retaining
+    // the original plan if any commit in that prefix cannot be proven.
+    let count = page.through.change_head - from.change_head;
+    let summary = &mut page.summary;
+    if count < 2
+        || !summary.relations.contains(SIMILARITY_MEMBER_RELATION)
+        || footprint.relations.contains(SIMILARITY_MEMBER_RELATION)
+        || !footprint.matches_change_summary(summary)
+        || summary.definitions_changed
+        || summary.items_overflow
+        || summary.edges_overflow
+        || summary.sets_overflow
+    {
+        return Ok(());
+    }
+
+    let mut cursor = from.clone();
+    let mut keep = BTreeSet::new();
+    let mut unrelated = BTreeSet::new();
+    while cursor != page.through {
+        let end = cursor.change_head + 1;
+        let Some(commit) = summary_window(store, target, &cursor, end, Some(footprint)).await?
+        else {
+            return Ok(());
+        };
+        if commit.through.change_head != end || commit.through.epoch != page.through.epoch {
+            return Ok(());
+        }
+        let delta = commit.summary;
+        if delta.relations.len() == 1
+            && delta.relations.contains(SIMILARITY_MEMBER_RELATION)
+            && !footprint.matches_change_summary(&delta)
+        {
+            unrelated.extend(delta.edge_endpoint_ids);
+        } else {
+            keep.extend(delta.edge_endpoint_ids);
+        }
+        cursor = commit.through;
+    }
+    // Never subtract an endpoint also present in a relevant operation. Keep
+    // touched items, lifecycle, creation and reparenting witnesses intact.
+    summary
+        .edge_endpoint_ids
+        .retain(|id| !unrelated.contains(id) || keep.contains(id));
+    Ok(())
+}
 
 pub(super) fn record_full(reason: &'static str, pages: usize) {
     tracing::info!(

@@ -25,6 +25,7 @@ use weft_mount_catalog::{CatalogStore, DerivedPhase, DerivedReuse, Entry, Genera
 
 mod channel_history;
 mod clean_name_upgrade;
+mod mixed_analysis;
 mod progress;
 mod startup;
 

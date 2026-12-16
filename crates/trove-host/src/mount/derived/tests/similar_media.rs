@@ -187,7 +187,7 @@ async fn create_pair_cluster_with_savings(
         .clone()
 }
 
-async fn create_pair_cluster(
+pub(super) async fn create_pair_cluster(
     library: &Library,
     tier: &str,
     cluster_key: &str,
