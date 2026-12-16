@@ -12,7 +12,12 @@ pub(crate) fn load(plugins_file: &Path, release: &str) -> trove_management::Resu
     let root = plugins_file
         .parent()
         .ok_or(trove_management::Error::Invalid("invalid NAS plugin root"))?;
-    read(root, release).map_err(|_| trove_management::Error::Invalid("invalid NAS plugin release"))
+    read(root, release).map_err(|error| match error {
+        Error::Io(cause) if cause.kind() == std::io::ErrorKind::NotFound => {
+            trove_management::Error::NotFound
+        }
+        _ => trove_management::Error::Invalid("invalid NAS plugin release"),
+    })
 }
 
 pub(crate) fn load_executor(

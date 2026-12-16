@@ -93,7 +93,7 @@ of a verified NAS image build.
 
 ```sh
 just trove-nas plugin-update --root "$root" --project "$project" --plugin-manifest-json "$plugin"
-just trove-nas plugin-status --root "$root" --project "$project"
+just trove-nas plugin-status --root "$root" --project "$project" --planned-updates 1
 just trove-nas plugin-select --root "$root" --project "$project" --plugin-id "$id" --artifact "$previous"
 just trove-nas executor-update --root "$root" --project "$project" --manifest "$build"
 just trove-nas executor-status --root "$root" --project "$project"
@@ -107,6 +107,16 @@ and retries keep their original versions. The executor handles discovery and
 read streams. The owner retains the lock, storage, lease checks, publication,
 credentials and billing. A separate analyzer may keep its data and log mounts.
 External mounts overlapping the plugin tree block these operations.
+
+`plugin-status` reports the owner's `capacity` separately from the version
+list. Each version has a state (`resident`, `stored`, `failed` or `missing`),
+a resident executor replica count and a service health flag. Stored versions
+remain selectable. With `--planned-updates N`, the workspace CLI reports a
+read-only `process_budget` for N simultaneous updates. Free slots exclude
+resident, starting, exiting and reserved slots. Replicas already count toward
+occupancy. The projected budget assumes all reclaimable processes have exited.
+Only the owner's reservation admits an update. The CLI budget calculation
+requests no process changes and grants no permission to remove a release.
 
 After an uncertain reply, inspect status. Keep old versions for rollback until
 all leases, recoverable work and borrowed handles have drained. Use

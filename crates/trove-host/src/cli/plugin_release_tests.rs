@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::{Value, json};
 use std::os::unix::fs::symlink;
+use trove_management::Error as ManagementError;
 
 const RELEASE: &str = "v2.0_1-test";
 
@@ -125,6 +126,46 @@ fn accepts_a_standalone_executable_without_optional_assets() {
 }
 
 #[test]
+fn missing_release_directories_and_declared_files_are_not_found() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("plugins.json");
+    assert!(matches!(
+        load(&base, RELEASE),
+        Err(ManagementError::NotFound)
+    ));
+    let versions = root.path().join("versions");
+    fs::create_dir(&versions).unwrap();
+    chmod(&versions, 0o700);
+    assert!(matches!(
+        load(&base, RELEASE),
+        Err(ManagementError::NotFound)
+    ));
+
+    let fixture = Fixture::new();
+    let manifest = fixture.seal();
+    for path in [
+        &manifest,
+        &fixture.executable,
+        &fixture.declaration,
+        &fixture.worker,
+    ] {
+        let backup = fixture.root.path().join("backup");
+        chmod(&fixture.dir, 0o700);
+        fs::rename(path, &backup).unwrap();
+        chmod(&fixture.dir, 0o500);
+        assert!(matches!(fixture.load(), Err(ManagementError::NotFound)));
+        chmod(&fixture.dir, 0o700);
+        fs::rename(&backup, path).unwrap();
+        chmod(&fixture.dir, 0o500);
+        assert!(fixture.load().is_ok());
+    }
+    chmod(&manifest, 0o600);
+    fs::write(&manifest, b"malformed").unwrap();
+    chmod(&manifest, 0o400);
+    assert!(matches!(fixture.load(), Err(ManagementError::Invalid(_))));
+}
+
+#[test]
 fn rejects_invalid_release_names_before_accessing_the_filesystem() {
     for name in [
         "",
@@ -157,7 +198,7 @@ fn rejects_unsealed_or_non_private_files_and_symlinks() {
     ] {
         for unsafe_mode in [mode | 0o200, mode | 0o040] {
             chmod(path, unsafe_mode);
-            assert!(fixture.load().is_err());
+            assert!(matches!(fixture.load(), Err(ManagementError::Invalid(_))));
         }
         chmod(path, mode);
     }
@@ -173,7 +214,7 @@ fn rejects_unsealed_or_non_private_files_and_symlinks() {
         fs::rename(path, &outside).unwrap();
         symlink(&outside, path).unwrap();
         chmod(&fixture.dir, 0o500);
-        assert!(fixture.load().is_err());
+        assert!(matches!(fixture.load(), Err(ManagementError::Invalid(_))));
         chmod(&fixture.dir, 0o700);
         fs::remove_file(path).unwrap();
         fs::rename(&outside, path).unwrap();
@@ -182,7 +223,7 @@ fn rejects_unsealed_or_non_private_files_and_symlinks() {
     let moved = fixture.dir.with_file_name("moved");
     fs::rename(&fixture.dir, &moved).unwrap();
     symlink(&moved, &fixture.dir).unwrap();
-    assert!(fixture.load().is_err());
+    assert!(matches!(fixture.load(), Err(ManagementError::Invalid(_))));
 }
 
 #[test]
@@ -199,7 +240,7 @@ fn rejects_tampering_with_every_hashed_asset() {
         };
         // Whitespace changes the digest while preserving a valid declaration.
         replace(&[original.as_slice(), b" "].concat());
-        assert!(fixture.load().is_err());
+        assert!(matches!(fixture.load(), Err(ManagementError::Invalid(_))));
         replace(&original);
         assert!(fixture.load().is_ok());
     }
@@ -286,7 +327,7 @@ fn rejects_foreign_paths_multiple_plugins_and_mismatched_bindings() {
         let mut fixture = Fixture::new();
         change(&mut fixture);
         fixture.seal();
-        assert!(fixture.load().is_err());
+        assert!(matches!(fixture.load(), Err(ManagementError::Invalid(_))));
     }
 
     reject(|f| {

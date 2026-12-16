@@ -95,6 +95,15 @@ class PluginStaging(unittest.TestCase):
             with self.assertRaisesRegex(self.refused, "unexpected_plugin_assets"):
                 verify(directory, release)
 
+    @staticmethod
+    def report(versions, retired=""):
+        replicas = sum(v["replicas"] for v in versions)
+        return dict(versions=versions, retired=retired, capacity=dict(
+            limit=32, resident=sum(v["state"] == "resident" for v in versions) + replicas,
+            starting=0, exiting=0, reserved=0, executor_replicas=replicas,
+            stored_only=sum(v["state"] == "stored" for v in versions),
+            reclaimable=0, processes_per_update=1))
+
     def action(self, command, before, after=(), retired=""):
         args = SimpleNamespace(host_release="host", plugin_id="synthetic.a", artifact="demo:1")
         (self.root / "current").write_text("host")
@@ -103,9 +112,9 @@ class PluginStaging(unittest.TestCase):
 
         def compose(host, *argv, deadline=None):
             if argv[-1] == "plugin-status":
-                return json.dumps(dict(versions=before, retired=""))
+                return json.dumps(self.report(before))
             self.assertEqual(argv[-3:], (command, args.plugin_id, args.artifact))
-            return json.dumps(dict(versions=after, retired=retired))
+            return json.dumps(self.report(after, retired))
 
         def findmnt(argv, **kwargs):
             self.assertEqual(argv[0], "findmnt")
@@ -120,7 +129,51 @@ class PluginStaging(unittest.TestCase):
     @staticmethod
     def version(release, artifact="demo:1", current=False):
         return dict(plugin_id="synthetic.a", artifact=artifact, release=release, current=current,
-                    active=0, pending=0, blockers=[])
+                    state="resident", healthy=True, replicas=0, active=0, pending=0, oldest_ms=None, blockers=[])
+
+    def test_stored_version_survives_status_and_reselection(self):
+        self.stage()
+        manifest = self.versions / "candidate/plugins.json"
+        identity = manifest.stat().st_ino, manifest.read_bytes()
+        stored = dict(self.version("candidate"), state="stored", healthy=False)
+        active = dict(self.version("active", "demo:2", True), replicas=2)
+        status = self.action("plugin-status", [stored, active])
+        self.assertEqual(status, self.report([stored, active]))
+        self.assertEqual(status["capacity"]["resident"], 3)
+        self.assertEqual(status["capacity"]["stored_only"], 1)
+        self.assertEqual(status["retired"], "")
+        selected = self.version("candidate", current=True)
+        for changed in (dict(selected, healthy=False), dict(stored, current=True)):
+            with self.assertRaisesRegex(self.refused, "plugin_activation_unconfirmed"):
+                self.action("plugin-select", [stored, active], [changed])
+        result = self.action("plugin-select", [stored, active], [selected, dict(active, current=False)])
+        self.assertEqual(result["capacity"]["stored_only"], 0)
+        self.assertNotIn("removed_release", result)
+        self.assertEqual((manifest.stat().st_ino, manifest.read_bytes()), identity)
+
+    def test_retirement_requires_a_valid_response_before_deleting_files(self):
+        self.stage()
+        retained = self.version("candidate")
+        active = self.version("active", "demo:2", True)
+        with self.assertRaisesRegex(self.refused, "invalid_plugin_rollout_response"):
+            self.action("plugin-retire", [retained, active], [dict(active, state="unknown")], "candidate")
+        self.assertTrue((self.versions / "candidate/plugins.json").is_file())
+
+    def test_status_requires_consistent_process_counts_and_cannot_grant_removal(self):
+        row = dict(self.version("active", current=True), replicas=2)
+        report = self.report([row])
+        capacity = report["capacity"]
+        invalid = [dict(report, retired="active"), dict(versions=[row], retired="")]
+        for change in (dict(limit=0), dict(limit=2**64), dict(reserved=-1), dict(starting="1"),
+                       dict(exiting=0.0), dict(stored_only=1), dict(executor_replicas=4), dict(executor_replicas=1)):
+            invalid.append(dict(report, capacity=dict(capacity, **change)))
+        for change in (dict(replicas=True), dict(healthy=0), dict(active=2**64), dict(oldest_ms=2**63),
+                       dict(state="unknown"), dict(state="stored")):
+            invalid.append(dict(report, versions=[dict(row, **change)]))
+        for response in invalid:
+            with self.subTest(response=response), self.assertRaisesRegex(self.refused, "invalid_plugin_rollout_response"):
+                self.ns["compose"] = lambda *args, **kwargs: json.dumps(response)
+                self.ns["plugin_report"]("host", "plugin-status")
 
     def test_retirement_replays_after_interruption_and_completed_removal(self):
         self.stage()

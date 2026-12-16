@@ -70,6 +70,24 @@ message PluginVersions {
   repeated PluginVersion versions = 1;
   // Only a successful retirement may grant removal of a non-empty release.
   string retired = 2;
+  PluginCapacity capacity = 3;
+}
+
+message PluginCapacity {
+  uint64 limit = 1;
+  // These three classes count disjoint sets of processes.
+  uint64 resident = 2;
+  uint64 starting = 3;
+  uint64 exiting = 4;
+  // Slots reserved before registration.
+  uint64 reserved = 5;
+  // Resident executor replicas already count toward occupancy.
+  uint64 executor_replicas = 6;
+  // Version count, independent of the process limit.
+  uint64 stored_only = 7;
+  // These slots remain occupied until the host reaps the processes.
+  uint64 reclaimable = 8;
+  uint64 processes_per_update = 9;
 }
 
 message PluginVersion {
@@ -82,4 +100,7 @@ message PluginVersion {
   optional int64 oldest_ms = 7;
   bool healthy = 8;
   repeated string blockers = 9;
+  // One of resident, stored, failed or missing. Health describes serviceability.
+  string state = 10;
+  uint64 replicas = 11;
 }

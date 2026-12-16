@@ -1245,6 +1245,8 @@ def prepare_release(release, values):
 
 def selected_plugins(release, deadline=None):
     selected, companions = [], {}
+    # The selection check spans two host images. Compare durable identities
+    # independently of each image's process accounting.
     for row in rollout(release, "plugin-status", deadline=deadline)["versions"]:
         key = row["plugin_id"], row["artifact"]
         version = row["release"]
@@ -2231,7 +2233,7 @@ def rollout(host, command, *args, deadline=None):
         check(isinstance(row, dict) and isinstance(row.get("release"), str)
               and type(row.get("current")) is bool and isinstance(row.get("blockers"), list)
               and all(isinstance(value, str) for value in row["blockers"])
-              and all(type(row.get(key)) is int and row[key] >= 0 for key in ("active", "pending")), error)
+              and all(type(row.get(key)) is int and 0 <= row[key] < 2**64 for key in ("active", "pending")), error)
         key = plugin_key(row.get("plugin_id"), row.get("artifact"))
         check(key not in keys and not (row["current"] and key[0] in current), error)
         keys.add(key)
@@ -2239,7 +2241,34 @@ def rollout(host, command, *args, deadline=None):
             current.add(key[0])
         if row["release"]:
             plugin_name(row["release"])
-    return dict(versions=result["versions"], retired=result["retired"])
+    return result
+
+
+def plugin_report(host, command, *args):
+    result = rollout(host, command, *args)
+    error = "invalid_plugin_rollout_response"
+    capacity = result.get("capacity")
+    check(isinstance(capacity, dict) and set(capacity) == {
+        "limit", "resident", "starting", "exiting", "reserved", "executor_replicas",
+        "stored_only", "reclaimable", "processes_per_update"
+    } and all(type(n) is int and 0 <= n < 2**64 for n in capacity.values()), error)
+    check(capacity["limit"] > 0 and capacity["processes_per_update"] > 0
+          and sum(capacity[k] for k in ("resident", "starting", "exiting", "reserved")) <= capacity["limit"]
+          and capacity["executor_replicas"] <= capacity["resident"]
+          and capacity["reclaimable"] <= capacity["resident"], error)
+    versions = result["versions"]
+    for row in versions:
+        check(set(row) == {"plugin_id", "artifact", "release", "current", "active", "pending",
+                           "oldest_ms", "healthy", "blockers", "state", "replicas"}, error)
+        oldest = row["oldest_ms"]
+        check(row["state"] in ("resident", "stored", "failed", "missing")
+              and type(row["healthy"]) is bool
+              and type(row["replicas"]) is int and 0 <= row["replicas"] < 2**64
+              and (oldest is None or type(oldest) is int and -2**63 <= oldest < 2**63)
+              and (row["state"] != "stored" or row["replicas"] == 0), error)
+    check(sum(v["state"] == "stored" for v in versions) == capacity["stored_only"]
+          and sum(v["replicas"] for v in versions) <= capacity["executor_replicas"], error)
+    return dict(versions=versions, retired=result["retired"], capacity=capacity)
 
 
 def running_plugin_host(host, values):
@@ -2341,7 +2370,7 @@ def rollout_action(action, args):
     running_plugin_host(host, values)
     if action.startswith("executor-"):
         return executor_action(host, action, args.release)
-    before = rollout(host, "plugin-status")
+    before = plugin_report(host, "plugin-status")
     if action == "plugin-status":
         facts.update(before)
         return
@@ -2369,9 +2398,9 @@ def rollout_action(action, args):
         arguments = key
     started = time.monotonic()
     try:
-        result = rollout(host, action, *arguments)
+        result = plugin_report(host, action, *arguments)
     except Refused:
-        facts["versions"] = before["versions"]
+        facts.update(versions=before["versions"], capacity_before=before["capacity"])
         raise
     facts.update(result, handshake_elapsed_s=round(time.monotonic() - started, 3))
     if action == "plugin-retire":
@@ -2394,7 +2423,8 @@ def rollout_action(action, args):
                 os.fsync(fd)
             facts["removed_release"] = retired
     else:
-        check(any((v["plugin_id"], v["artifact"]) == key and v["release"] == release and v["current"]
+        check(any((v["plugin_id"], v["artifact"]) == key and v["release"] == release
+                  and v["current"] and v["state"] == "resident" and v["healthy"]
                   for v in result["versions"]), "plugin_activation_unconfirmed")
 
 
@@ -2817,6 +2847,7 @@ def locked(action, args):
         facts.update(current=current, nas_image=values.get("NAS_IMAGE"), session=session["session"],
                      plugin_rollout=not current or values.get("PLUGIN_ROOT") == str(root / "plugins"))
         if args.plugins_only:
+            facts["plugin_capacity"] = True
             return
         if pending := pending_rollback():
             facts["pending_rollback"] = pending["candidate"]

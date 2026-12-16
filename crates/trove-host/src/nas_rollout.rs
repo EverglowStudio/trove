@@ -7,8 +7,8 @@ use connectrpc::{
 use std::{path::PathBuf, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use trove_management::{
-    DrainStatus, ExecutorVersion, ExecutorVersions, Management, PluginVersion, PluginVersions,
-    rpc::MAX_CONTROL_BYTES,
+    DrainStatus, ExecutorVersion, ExecutorVersions, Management, PluginCapacity, PluginVersion,
+    PluginVersions, rpc::MAX_CONTROL_BYTES,
 };
 
 #[allow(clippy::all)]
@@ -228,7 +228,7 @@ impl Command {
                     ..Default::default()
                 })
                 .await?;
-            Ok(Output::Plugins(response.into_owned().into()))
+            Ok(Output::Plugins(response.into_owned().try_into()?))
         };
         let drain = async |operation| {
             let response = client
@@ -349,8 +349,22 @@ impl From<api::DrainStatus> for DrainStatus {
 
 impl From<PluginVersions> for api::PluginVersions {
     fn from(value: PluginVersions) -> Self {
+        let capacity = value.capacity;
         Self {
             retired: value.retired,
+            capacity: Some(api::PluginCapacity {
+                limit: capacity.limit,
+                resident: capacity.resident,
+                starting: capacity.starting,
+                exiting: capacity.exiting,
+                reserved: capacity.reserved,
+                executor_replicas: capacity.executor_replicas,
+                stored_only: capacity.stored_only,
+                reclaimable: capacity.reclaimable,
+                processes_per_update: capacity.processes_per_update,
+                ..Default::default()
+            })
+            .into(),
             versions: value
                 .versions
                 .into_iter()
@@ -359,6 +373,8 @@ impl From<PluginVersions> for api::PluginVersions {
                     artifact: v.artifact,
                     release: v.release,
                     current: v.current,
+                    state: v.state,
+                    replicas: v.replicas,
                     active: v.active,
                     pending: v.pending,
                     oldest_ms: v.oldest_ms,
@@ -374,10 +390,35 @@ impl From<PluginVersions> for api::PluginVersions {
 
 // Use the domain serializer for CLI JSON. Proto JSON would turn 64-bit numbers
 // into strings and omit default values, including empty releases and counts.
-impl From<api::PluginVersions> for PluginVersions {
-    fn from(value: api::PluginVersions) -> Self {
-        Self {
+impl TryFrom<api::PluginVersions> for PluginVersions {
+    type Error = ConnectError;
+
+    fn try_from(value: api::PluginVersions) -> Result<Self, Self::Error> {
+        let capacity = value
+            .capacity
+            .into_option()
+            .ok_or_else(|| ConnectError::data_loss("missing plugin capacity"))?;
+        if value.versions.iter().any(|v| {
+            !matches!(
+                v.state.as_str(),
+                "resident" | "stored" | "failed" | "missing"
+            )
+        }) {
+            return Err(ConnectError::data_loss("invalid plugin state"));
+        }
+        Ok(Self {
             retired: value.retired,
+            capacity: PluginCapacity {
+                limit: capacity.limit,
+                resident: capacity.resident,
+                starting: capacity.starting,
+                exiting: capacity.exiting,
+                reserved: capacity.reserved,
+                executor_replicas: capacity.executor_replicas,
+                stored_only: capacity.stored_only,
+                reclaimable: capacity.reclaimable,
+                processes_per_update: capacity.processes_per_update,
+            },
             versions: value
                 .versions
                 .into_iter()
@@ -386,6 +427,8 @@ impl From<api::PluginVersions> for PluginVersions {
                     artifact: v.artifact,
                     release: v.release,
                     current: v.current,
+                    state: v.state,
+                    replicas: v.replicas,
                     active: v.active,
                     pending: v.pending,
                     oldest_ms: v.oldest_ms,
@@ -393,7 +436,7 @@ impl From<api::PluginVersions> for PluginVersions {
                     blockers: v.blockers,
                 })
                 .collect(),
-        }
+        })
     }
 }
 
@@ -402,16 +445,26 @@ fn status_json_keeps_numeric_counts_empty_values_and_optional_lease_time() {
     use buffa::Message;
     use serde_json::json;
     let expected = json!({
+        "capacity": {
+            "limit": u64::MAX, "resident": 5, "starting": 2, "exiting": 1,
+            "reserved": 5, "executor_replicas": 3, "stored_only": 1,
+            "reclaimable": 1, "processes_per_update": 2
+        },
         "versions": [
             {
                 "plugin_id": "trove.fixture", "artifact": "build-1", "release": "",
                 "current": false, "active": 0, "pending": 0, "oldest_ms": null,
-                "healthy": false, "blockers": []
+                "state": "stored", "replicas": 0, "healthy": false, "blockers": []
             },
             {
                 "plugin_id": "trove.fixture", "artifact": "build-2", "release": "v2",
                 "current": true, "active": u64::MAX, "pending": 1, "oldest_ms": 0,
-                "healthy": true, "blockers": ["active"]
+                "state": "resident", "replicas": 3, "healthy": true, "blockers": ["active"]
+            },
+            {
+                "plugin_id": "trove.fixture", "artifact": "build-3", "release": "v3",
+                "current": false, "active": 0, "pending": 0, "oldest_ms": null,
+                "state": "resident", "replicas": 0, "healthy": true, "blockers": []
             }
         ],
         "retired": ""
@@ -420,9 +473,28 @@ fn status_json_keeps_numeric_counts_empty_values_and_optional_lease_time() {
     let encoded = api::PluginVersions::from(domain).encode_to_vec();
     let response = api::PluginVersions::decode_from_slice(&encoded).unwrap();
     assert_eq!(
-        serde_json::to_value(Output::Plugins(response.into())).unwrap(),
+        serde_json::to_value(Output::Plugins(response.try_into().unwrap())).unwrap(),
         expected
     );
+}
+
+#[test]
+fn plugin_report_requires_capacity_and_a_known_state() {
+    let mut report = api::PluginVersions::default();
+    assert!(PluginVersions::try_from(report.clone()).is_err());
+    report.capacity = Some(api::PluginCapacity {
+        limit: 8,
+        processes_per_update: 1,
+        ..Default::default()
+    })
+    .into();
+    report.versions.push(api::PluginVersion::default());
+    assert!(PluginVersions::try_from(report.clone()).is_err());
+    for state in ["failed", "missing"] {
+        report.versions[0].state = state.into();
+        let decoded = PluginVersions::try_from(report.clone()).unwrap();
+        assert_eq!(decoded.versions[0].state, state);
+    }
 }
 
 #[test]
@@ -549,6 +621,31 @@ async fn with_local_control(test: impl AsyncFnOnce(PathBuf, CancellationToken)) 
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_plugin_release_preserves_the_report_over_local_connect() {
+    with_local_control(async |socket, stop| {
+        let status = async || {
+            let output = Command::Status.execute(socket.clone()).await.unwrap();
+            serde_json::to_value(output).unwrap()
+        };
+        let before = status().await;
+        assert_eq!(before["versions"], serde_json::json!([]));
+        assert_eq!(before["retired"], "");
+        assert_eq!(before["capacity"]["stored_only"], 0);
+        assert_eq!(before["capacity"]["executor_replicas"], 0);
+        let missing = Command::Activate {
+            release: "absent".into(),
+        };
+        let Err(error) = missing.execute(socket.clone()).await else {
+            panic!("missing release activated");
+        };
+        assert_eq!(error.code, connectrpc::ErrorCode::NotFound);
+        assert_eq!(status().await, before);
+        assert!(!stop.is_cancelled());
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
