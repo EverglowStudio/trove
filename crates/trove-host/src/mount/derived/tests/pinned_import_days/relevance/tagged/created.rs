@@ -5,6 +5,27 @@ use trove_core::library::catalog::{
 };
 
 mod mixed;
+mod multiple;
+
+fn new_tag(temp: &str, title: &str) -> ItemMutation {
+    record_mutation(
+        temp.into(),
+        Record {
+            type_id: TAG_TYPE.into(),
+            title: title.into(),
+            external_id: Some(ExternalId {
+                namespace: PROVIDER.into(),
+                value: temp.into(),
+            }),
+            properties: [
+                (SOURCE_PROVIDER.into(), PROVIDER.into()),
+                (PUBLICATION_PROVIDER.into(), PROVIDER.into()),
+            ]
+            .into(),
+        },
+    )
+    .unwrap()
+}
 
 pub(super) fn create_tag_and_resync(
     work: &str,
@@ -12,23 +33,7 @@ pub(super) fn create_tag_and_resync(
     binding: &str,
 ) -> Vec<ItemMutation> {
     let mut changes = vec![
-        record_mutation(
-            "fresh".into(),
-            Record {
-                type_id: TAG_TYPE.into(),
-                title: "New label".into(),
-                external_id: Some(ExternalId {
-                    namespace: PROVIDER.into(),
-                    value: "fresh".into(),
-                }),
-                properties: [
-                    (SOURCE_PROVIDER.into(), PROVIDER.into()),
-                    (PUBLICATION_PROVIDER.into(), PROVIDER.into()),
-                ]
-                .into(),
-            },
-        )
-        .unwrap(),
+        new_tag("fresh", "New label"),
         ItemMutation::SetTitle {
             item: ItemRef::Id(artifact.into()),
             title: "Revised member".into(),
@@ -56,7 +61,7 @@ fn assert_created_summary(
     work: &str,
     artifact: &str,
     file: &str,
-    tag: &str,
+    tags: &[&str],
     retitled_artifact: bool,
 ) {
     assert!(s.existing_edges_changed && s.lifecycle_membership);
@@ -65,16 +70,21 @@ fn assert_created_summary(
     assert!(s.untyped_item_ids.is_empty() && !s.untyped_membership && !s.untyped_titles);
     assert!(!s.removed_membership_types_unknown && s.removed_membership_types.is_empty());
     assert!(s.file_item_ids.is_empty());
-    assert_eq!(s.created_item_ids, BTreeSet::from([tag.to_owned()]));
+    assert_eq!(s.created_item_ids.len(), tags.len());
+    assert_eq!(
+        s.created_item_ids,
+        tags.iter()
+            .copied()
+            .map(String::from)
+            .collect::<BTreeSet<_>>()
+    );
     assert_eq!(s.membership_item_ids, s.created_item_ids);
-    assert_eq!(
-        s.touched_item_ids,
-        [work, artifact, tag].map(String::from).into()
-    );
-    assert_eq!(
-        s.edge_endpoint_ids,
-        [work, artifact, file, tag].map(String::from).into()
-    );
+    let mut ids = s.created_item_ids.clone();
+    assert!(ids.insert(work.into()));
+    assert!(ids.insert(artifact.into()));
+    assert_eq!(s.touched_item_ids, ids);
+    assert!(ids.insert(file.into()));
+    assert_eq!(s.edge_endpoint_ids, ids);
     assert_eq!(
         s.touched_types,
         [ARTIFACT_TYPE, CATALOG_TYPE, TAG_TYPE, WORK_TYPE]
@@ -86,7 +96,10 @@ fn assert_created_summary(
         [CATALOG_TYPE, TAG_TYPE].map(String::from).into()
     );
     if retitled_artifact {
-        assert_eq!(s.title_item_ids, [artifact, tag].map(String::from).into());
+        assert_eq!(
+            s.title_item_ids,
+            [artifact, tags[0]].map(String::from).into()
+        );
         assert_eq!(
             s.title_types,
             [ARTIFACT_TYPE, CATALOG_TYPE, TAG_TYPE]
@@ -103,11 +116,16 @@ fn assert_created_summary(
             .map(String::from)
             .into()
     );
-    assert_eq!(s.added_edges.len(), 1);
-    let edge = s.added_edges.first().unwrap();
-    assert_eq!(edge.relation, WORK_TAG_RELATION);
-    assert_eq!(edge.parent, work);
-    assert_eq!(edge.child, tag);
+    assert_eq!(s.added_edges.len(), tags.len());
+    for tag in tags {
+        assert!(
+            s.added_edges
+                .iter()
+                .any(|edge| edge.relation == WORK_TAG_RELATION
+                    && edge.parent == work
+                    && edge.child == *tag)
+        );
+    }
     assert_eq!(
         s.properties,
         [
@@ -128,6 +146,7 @@ fn assert_created_summary(
 #[derive(Debug)]
 enum CalendarEdit {
     TagTitleOnly,
+    TwoTagTitles,
     TagAndArtifactTitle,
     ProviderRegrouping,
 }
@@ -135,6 +154,11 @@ enum CalendarEdit {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_tag_without_artifact_title_refreshes_only_the_retained_day() {
     Box::pin(check_calendar(CalendarEdit::TagTitleOnly)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_new_tags_refresh_only_the_retained_day() {
+    Box::pin(check_calendar(CalendarEdit::TwoTagTitles)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -165,10 +189,13 @@ async fn creator_fixture() -> DateFixture {
 }
 
 async fn check_calendar(case: CalendarEdit) {
-    let tag_title_only = matches!(case, CalendarEdit::TagTitleOnly);
+    let tag_title_only = matches!(
+        case,
+        CalendarEdit::TagTitleOnly | CalendarEdit::TwoTagTitles
+    );
     let regroup = matches!(case, CalendarEdit::ProviderRegrouping);
     let (days, expected_files, expected_reads): (&[u8], usize, usize) = match case {
-        CalendarEdit::TagTitleOnly => (&[2], 2, 3),
+        CalendarEdit::TagTitleOnly | CalendarEdit::TwoTagTitles => (&[2], 2, 3),
         CalendarEdit::TagAndArtifactTitle => (&[2, 3], 15, 6),
         CalendarEdit::ProviderRegrouping => (&[2, 3], 16, 7),
     };
@@ -193,6 +220,9 @@ async fn check_calendar(case: CalendarEdit) {
             .await
             .unwrap();
         changes.retain(|mutation| !matches!(mutation, ItemMutation::SetTitle { .. }));
+        if matches!(case, CalendarEdit::TwoTagTitles) {
+            changes.extend(multiple::second_tag(&work));
+        }
     } else {
         b = f.stage_file("second.jpg", JULY_02 + DAY_MS).await;
         project_page(&f, &b, JULY_02 + DAY_MS, "second.jpg", 2, "Album").await;
@@ -271,14 +301,11 @@ async fn check_calendar(case: CalendarEdit) {
     let edit = f.library.apply(id(), None, changes).await.unwrap();
     let snapshot = f.pin().await;
     let summary = resync_summary(&f, &previous, &snapshot.input).await;
-    assert_created_summary(
-        &summary,
-        &work,
-        &artifact,
-        &a.0,
-        &edit.created_items["fresh"],
-        !tag_title_only,
-    );
+    let mut tags = vec![edit.created_items["fresh"].as_str()];
+    if matches!(case, CalendarEdit::TwoTagTitles) {
+        tags.push(&edit.created_items["second"]);
+    }
+    assert_created_summary(&summary, &work, &artifact, &a.0, &tags, !tag_title_only);
 
     // Cross the two accepted title sets without changing any other evidence.
     let mut mismatch = *summary;
@@ -464,7 +491,7 @@ async fn new_tag_preserves_work_provider_and_title_filters() {
                 work,
                 artifact,
                 &f.old_file,
-                &edit.created_items["fresh"],
+                &[&edit.created_items["fresh"]],
                 true,
             );
         }
