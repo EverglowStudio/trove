@@ -1524,3 +1524,5 @@ async fn recovered_pending_history_yields_to_due_account_and_preserves_cursor() 
     );
     host.close().await;
 }
+
+mod resolve;
