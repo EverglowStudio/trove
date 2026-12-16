@@ -3,10 +3,10 @@ use std::time::Instant;
 use trove_core::library::catalog::{
     ARTIFACT_TYPE, Assertion, CATALOG_TYPE, CONFIRMED_PROPERTY, SOURCE_PROPERTY, WORK_TAG_RELATION,
     WORK_TYPE, assertion_mutation,
-    facts::{DATE_FACTS, PRESENTATION_FACTS, SOURCE_KEY},
+    facts::{DATE_FACTS, DISPLAY_UNIT_REF, PRESENTATION_FACTS, SOURCE_KEY},
 };
 use weft_core::items::{ItemPropertyMutation, ItemPropertyValue};
-use weft_storage::items::ItemChangeDelta;
+use weft_storage::items::{ItemChangeDelta, MAX_CHANGE_SUMMARY_IDS};
 
 fn resync(work: &str, artifact: &str, binding: &str, tag: &str) -> Vec<ItemMutation> {
     vec![
@@ -203,6 +203,163 @@ async fn tagged_resync_refreshes_the_work_and_its_existing_siblings() {
     f.close().await;
 }
 
+enum DisplayReference {
+    Sibling,
+    Moved,
+    OtherWork,
+    Artifact,
+}
+
+fn set_display_unit(binding: &str, target: &str) -> ItemMutation {
+    ItemMutation::EditEdgeProperties {
+        edge_id: binding.into(),
+        mutations: vec![ItemPropertyMutation::MapSet {
+            path: Vec::new(),
+            key: DISPLAY_UNIT_REF.into(),
+            value: ItemPropertyValue::Json(target.into()),
+        }],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tagged_resync_requires_coverage_of_explicit_display_references() {
+    for reference in [
+        DisplayReference::Moved,
+        DisplayReference::OtherWork,
+        DisplayReference::Artifact,
+        DisplayReference::Sibling,
+    ] {
+        Box::pin(check_display_reference(reference)).await;
+    }
+}
+
+async fn check_display_reference(reference: DisplayReference) {
+    let floor = now_ns();
+    let f = DateFixture::new().await;
+    let catalog = &f.catalog;
+    let mount = &f.config.mount_id;
+    let (other, _, _) = f.representation(&f.old_file).await;
+    let siblings = matches!(
+        reference,
+        DisplayReference::Moved | DisplayReference::Sibling
+    );
+    let seed = f
+        .library
+        .apply(
+            id(),
+            None,
+            flat_members(
+                &f.old_file,
+                [JULY_02]
+                    .into_iter()
+                    .chain(siblings.then_some(JULY_02 + DAY_MS)),
+            ),
+        )
+        .await
+        .unwrap();
+    let work = &seed.created_items["work"];
+    let artifact = &seed.created_items["member-0"];
+    let binding = &seed.created_edges["file-0"];
+    let second = if siblings {
+        seed.created_edges["file-1"].clone()
+    } else {
+        let other = f
+            .library
+            .apply(id(), None, flat_members(&f.old_file, [JULY_02 + DAY_MS]))
+            .await
+            .unwrap();
+        other.created_edges["file-0"].clone()
+    };
+    let mut changes = resync(work, artifact, binding, &f.tag);
+    let display = if matches!(reference, DisplayReference::Artifact) {
+        // The Ref property does not constrain its target to Works.
+        changes.push(ItemMutation::SetProperty {
+            item: ItemRef::Id(artifact.clone()),
+            key: PRESENTATION_FACTS.into(),
+            value: Some(serde_json::json!({"collection": "Updated", "mime_observations": []})),
+        });
+        artifact
+    } else {
+        work
+    };
+    f.library
+        .apply(id(), None, vec![set_display_unit(&second, display)])
+        .await
+        .unwrap();
+    if matches!(reference, DisplayReference::Moved) {
+        // Move the membership before installing the baseline. The explicit
+        // display unit survives, but the old parent has no retained edge.
+        f.library
+            .apply(
+                id(),
+                None,
+                vec![ItemMutation::MoveEdge {
+                    edge_id: seed.created_edges["work-1"].clone(),
+                    parent: ItemRef::Id(other),
+                    order: ItemOrderTarget::End,
+                }],
+            )
+            .await
+            .unwrap();
+    }
+    let baseline = {
+        let snapshot = f.pin().await;
+        let (_, full) = complete_full(catalog, mount, &f.request, &snapshot).await;
+        generation::install_generation(catalog, full.unwrap(), Some(f.root.stamp())).await
+    };
+    let before = all_files(catalog, mount, baseline.occurrence_id).await;
+    let old = before
+        .keys()
+        .find(|path| path.starts_with("2026-07-03/"))
+        .unwrap();
+    assert!(!old.contains("Updated"));
+    let previous = current(catalog, mount).await;
+    f.library.apply(id(), None, changes).await.unwrap();
+    let snapshot = f.pin().await;
+    assert_resync_summary(&f, &previous, &snapshot.input, work, artifact, &f.old_file).await;
+    let result = if matches!(reference, DisplayReference::Sibling) {
+        let refresh = partial_plan(&snapshot, &previous, &[2, 3], &[], true).await;
+        complete(catalog, mount, &f.request, &snapshot, &previous, &refresh)
+            .await
+            .1
+    } else {
+        let refresh = snapshot
+            .reader
+            .plan_refresh(&previous, &snapshot.input)
+            .await
+            .unwrap();
+        let DerivedRefresh::Full(plan) = refresh else {
+            panic!("a display reference outside the retained siblings requires a rebuild")
+        };
+        let candidate = catalog
+            .begin_derived_using(mount, &f.request, Some(&snapshot))
+            .await
+            .unwrap();
+        catalog
+            .complete_derived_using(mount, &candidate.binding, &plan, None, Some(&snapshot))
+            .await
+    };
+    let installed =
+        generation::install_generation(catalog, result.unwrap(), Some(baseline.stamp())).await;
+    let actual = snapshot_tree(catalog, mount, installed.occurrence_id, floor).await;
+    assert!(!actual.1.contains_key(old));
+    assert!(
+        actual
+            .1
+            .keys()
+            .any(|path| path.starts_with("2026-07-03/") && path.contains("Updated"))
+    );
+    let (_, full) = complete_full(catalog, mount, &f.request, &snapshot).await;
+    let rebuilt =
+        generation::install_generation(catalog, full.unwrap(), Some(installed.stamp())).await;
+    assert_eq!(
+        actual,
+        snapshot_tree(catalog, mount, rebuilt.occurrence_id, floor).await
+    );
+    drop(snapshot);
+    f.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tagged_resync_rechecks_work_eligibility() {
     use trove_core::library::{ItemPropertyState, ItemRelationDirection};
@@ -375,15 +532,35 @@ async fn tagged_resync_requires_exclusive_roles_including_existing_siblings() {
 
 #[tokio::test]
 async fn tagged_resync_counts_all_endpoints_towards_the_member_limit() {
-    use weft_storage::items::MAX_CHANGE_SUMMARY_IDS;
-    let f = DateFixture::new().await;
     // The Work, Tag and File take the union one ID over the limit.
-    let days = std::iter::repeat_n(JULY_02, MAX_CHANGE_SUMMARY_IDS - 2);
+    check_retained_limit(MAX_CHANGE_SUMMARY_IDS - 2, 0).await;
+}
+
+#[tokio::test]
+async fn tagged_resync_charges_display_references_to_the_same_edge_limit() {
+    // All IDs fit. The fourth in-scope reference takes the edge count over.
+    check_retained_limit(MAX_CHANGE_SUMMARY_IDS - 3, 4).await;
+}
+
+async fn check_retained_limit(members: usize, references: usize) {
+    let f = DateFixture::new().await;
+    let days = std::iter::repeat_n(JULY_02, members);
     let seed = f
         .library
         .apply(id(), None, flat_members(&f.old_file, days))
         .await
         .unwrap();
+    if references > 0 {
+        let refs = (0..references)
+            .map(|i| {
+                set_display_unit(
+                    &seed.created_edges[&format!("file-{i}")],
+                    &seed.created_items["work"],
+                )
+            })
+            .collect();
+        f.library.apply(id(), None, refs).await.unwrap();
+    }
     generation::install_generation(
         &f.catalog,
         f.mount.prepare_derived(f.request.clone()).await.unwrap(),

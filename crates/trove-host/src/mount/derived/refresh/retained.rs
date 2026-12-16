@@ -6,7 +6,7 @@ use trove_core::library::catalog::{
     CONFIRMED_PROPERTY, FILE_TYPE, IN_COLLECTION_RELATION, LOCATED_AT_RELATION,
     SOURCE_LOCATION_TYPE, SOURCE_PROPERTY, TAG_TYPE, WORK_ARTIFACT_RELATION, WORK_TAG_RELATION,
     WORK_TYPE,
-    facts::{DATE_FACTS, PRESENTATION_FACTS, SOURCE_KEY},
+    facts::{DATE_FACTS, DISPLAY_UNIT_REF, PRESENTATION_FACTS, SOURCE_KEY},
 };
 use weft_storage::{
     items::publication::{
@@ -160,6 +160,71 @@ impl TaggedBinding {
             let edges =
                 publication_edges_between(tx, space, parent, relation, child, None, 2).await?;
             if !matches!(edges.as_slice(), [edge] if edge.visible) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    // An explicit display unit takes precedence over the current Work parent.
+    // Even a binding moved before the installed version can still use either
+    // touched item's presentation. Probe the reverse index, including hidden
+    // edges, and require every binding's Artifact in the retained proof.
+    async fn display_refs_covered(
+        &self,
+        tx: &DatabaseTransaction,
+        space: &ItemSpaceKey,
+        members: &BTreeSet<String>,
+        remaining: usize,
+    ) -> ItemResult<bool> {
+        use weft_storage::sea_orm::{
+            ConnectionTrait,
+            sea_query::{Expr, ExprTrait, JoinType, Query},
+        };
+        let Some(space_id) = space_exists_in(tx, space).await? else {
+            return Ok(false);
+        };
+        let property = Query::select()
+            .column("name_id")
+            .from("weft_item_name")
+            .and_where(Expr::col("space_id").eq(space_id))
+            .and_where(Expr::col("name").eq(DISPLAY_UNIT_REF))
+            .to_owned();
+        // Leave unknown owners unmatched so the left join fails closed.
+        // Item keys and edge keys share the same numeric range in EAV.
+        const EDGE_OWNER_KIND: i64 = 1;
+        let query = Query::select()
+            .column(("e", "parent_id"))
+            .from_as("weft_item_eav_ref", "r")
+            .join_as(
+                JoinType::LeftJoin,
+                "weft_item_edge",
+                "e",
+                Expr::col(("e", "space_id"))
+                    .equals(("r", "space_id"))
+                    .and(Expr::col(("e", "local_id")).equals(("r", "owner_key")))
+                    .and(Expr::col(("r", "owner_kind")).eq(EDGE_OWNER_KIND)),
+            )
+            .and_where(Expr::col(("r", "space_id")).eq(space_id))
+            .and_where(Expr::col(("r", "property_id")).in_subquery(property))
+            .and_where(Expr::col(("r", "target_id")).is_in([
+                validate_uuid_bytes(&self.work)?,
+                validate_uuid_bytes(&self.artifact)?,
+            ]))
+            .limit((remaining + 1) as u64)
+            .to_owned();
+        let rows = tx.query_all(&query).await?;
+        if rows.len() > remaining {
+            return Ok(false);
+        }
+        for row in rows {
+            let Some(parent) = row.try_get::<Option<Vec<u8>>>("", "parent_id")? else {
+                return Ok(false);
+            };
+            let Ok(id) = uuid::Uuid::from_slice(&parent) else {
+                return Ok(false);
+            };
+            if !members.contains(&id.to_string()) {
                 return Ok(false);
             }
         }
@@ -431,6 +496,12 @@ async fn read_at(
                 break;
             }
         }
+    }
+    let remaining = MAX_CHANGE_SUMMARY_IDS - edges_read;
+    if let Some(binding) = &changes.tagged_binding
+        && !Box::pin(binding.display_refs_covered(tx, space, &ids, remaining)).await?
+    {
+        return Ok(None);
     }
     let mut members = Vec::new();
     for id in ids {
