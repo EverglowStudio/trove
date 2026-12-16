@@ -58,6 +58,15 @@ enum PartitionScan<'a, 'b> {
     },
 }
 
+// Move this state between reads of one scan. Only a pinned date scan
+// reuses member rows. Every window still proves its scope independently.
+struct PartitionCursor {
+    from: ItemReadVersion,
+    probe_end: u64,
+    previous_native: Option<Arc<DerivedBinding>>,
+    date_members: Option<retained::MemberCache>,
+}
+
 impl Namespace {
     pub(super) async fn refresh_plan(
         &self,
@@ -305,7 +314,7 @@ impl Namespace {
     ) -> CatalogResult<Paths> {
         let native = plan.has_partitioned_native(root);
         let is_import_days = plan.has_partitioned_import_days(root);
-        let (target, mut from, previous, mut progress) = match scan {
+        let (target, from, previous_native, mut progress) = match scan {
             PartitionScan::Installed(window) => (
                 window.target,
                 window.current.input.version.clone(),
@@ -330,25 +339,22 @@ impl Namespace {
         let mut check_calendar = false;
         let mut pages = 0usize;
 
-        while from != target.version {
+        let mut cursor = PartitionCursor {
+            from,
+            probe_end: target.version.change_head,
+            previous_native,
+            date_members: (is_import_days && snapshot.is_some()).then(BTreeMap::new),
+        };
+        while cursor.from != target.version {
             let candidate = plan.clone();
             let boundary = root.clone();
             let footprint = footprint.clone();
             let input = target.clone();
-            let previous = previous.clone();
-            let Some((through, scope)) = self
+            let Some((next, scope)) = self
                 .read_refresh(snapshot, move |store| {
                     Box::pin(async move {
-                        partitioned_page(
-                            store,
-                            &input,
-                            &from,
-                            &candidate,
-                            &boundary,
-                            &footprint,
-                            previous.as_deref(),
-                        )
-                        .await
+                        partitioned_page(store, &input, cursor, &candidate, &boundary, &footprint)
+                            .await
                     })
                 })
                 .await?
@@ -363,9 +369,9 @@ impl Namespace {
             };
             pages += 1;
             if let Some(window) = &mut progress {
-                window.advance(&through);
+                window.advance(&next.from);
             }
-            from = through;
+            cursor = next;
             match scope {
                 Scope::Unchanged => continue,
                 Scope::NativePartitioned(partitions) => {
@@ -1044,38 +1050,54 @@ async fn location_tree_full_reason(
 async fn partitioned_page(
     store: &Store,
     target: &DerivedInputVersion,
-    from: &ItemReadVersion,
+    mut cursor: PartitionCursor,
     plan: &ViewPlan,
     root: &DirectoryKey,
     footprint: &ViewFootprint,
-    previous_native: Option<&DerivedBinding>,
-) -> ItemResult<Option<(ItemReadVersion, Scope)>> {
-    let mut end = target.version.change_head;
+) -> ItemResult<Option<(PartitionCursor, Scope)>> {
+    let mut end = cursor.probe_end;
     loop {
         // Only native receives a previous binding. Keep unrelated property
         // owners out of its ownership probes before coalescing the page.
-        let Some(page) =
-            summary_window(store, target, from, end, previous_native.map(|_| footprint)).await?
+        let Some(page) = summary_window(
+            store,
+            target,
+            &cursor.from,
+            end,
+            cursor.previous_native.as_ref().map(|_| footprint),
+        )
+        .await?
         else {
             return Ok(None);
         };
         let scope = scope(
             store,
             target,
-            previous_native,
+            Some(&mut cursor),
             plan,
             root,
             footprint,
             &page.summary,
         )
         .await?;
-        let count = page.through.change_head - from.change_head;
+        let count = page.through.change_head - cursor.from.change_head;
         if !matches!(scope, Scope::Full(_)) || count <= 1 {
-            return Ok(Some((page.through, scope)));
+            // A mixed import can force the full prefix down to one commit
+            // repeatedly. After a split, try twice the proven width next time.
+            // Only the store's checked through version advances the cursor.
+            if cursor.date_members.is_some() && end < target.version.change_head {
+                cursor.probe_end = page
+                    .through
+                    .change_head
+                    .saturating_add(count.saturating_mul(2))
+                    .min(target.version.change_head);
+            }
+            cursor.from = page.through;
+            return Ok(Some((cursor, scope)));
         }
         // Coalescing batches can hide the evidence needed to scope a page.
         // Retry a shorter prefix against the same snapshot.
-        end = from.change_head + count / 2;
+        end = cursor.from.change_head + count / 2;
     }
 }
 
@@ -1326,7 +1348,7 @@ async fn additive_unrelated_definitions_only(
 fn scope<'a>(
     store: &'a Store,
     target: &'a DerivedInputVersion,
-    previous: Option<&'a DerivedBinding>,
+    cursor: Option<&'a mut PartitionCursor>,
     plan: &'a ViewPlan,
     root: &'a DirectoryKey,
     f: &'a ViewFootprint,
@@ -1431,7 +1453,9 @@ fn scope<'a>(
                 .or_else(|| retained::publication_changes(f, s))
             {
                 let allow_empty = changes.allow_empty_result();
-                return Ok(match retained::read(store, key, version, changes).await? {
+                let cache = cursor.and_then(|scan| scan.date_members.as_mut());
+                let members = retained::read(store, key, version, changes, cache).await?;
+                return Ok(match members {
                     Some(members) if members.is_empty() && allow_empty => Scope::Unchanged,
                     Some(members) => plan
                         .retained_import_day_partitions(&members)
@@ -1463,7 +1487,7 @@ fn scope<'a>(
                 Some(Vec::new())
             } else if s.properties.contains(SOURCE_PROVIDER)
                 && !s.touched_item_ids.is_subset(&s.created_item_ids)
-                && let Some(previous) = previous
+                && let Some(previous) = cursor.and_then(|scan| scan.previous_native.as_deref())
             {
                 match Box::pin(native::previous_ownership(store, target, plan, previous, s)).await?
                 {

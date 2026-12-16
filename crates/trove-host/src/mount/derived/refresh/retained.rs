@@ -228,16 +228,19 @@ pub(super) fn publication_changes(
     })
 }
 
+pub(super) type MemberCache = BTreeMap<String, Item>;
+
 #[inline(never)]
 pub(super) fn read<'a>(
     store: &'a Store,
     space: &'a ItemSpaceKey,
     version: &'a ItemReadVersion,
     changes: MemberChanges,
+    cache: Option<&'a mut MemberCache>,
 ) -> BoxedItemFuture<'a, Option<Vec<ItemProperties>>> {
     Box::pin(async move {
         let tx = store.item_query_snapshot().await?;
-        let result = Box::pin(read_at(&tx, space, version, changes)).await;
+        let result = Box::pin(read_at(&tx, space, version, changes, cache)).await;
         tx.rollback().await?;
         result
     })
@@ -249,6 +252,7 @@ async fn read_at(
     space: &ItemSpaceKey,
     version: &ItemReadVersion,
     changes: MemberChanges,
+    mut cache: Option<&mut MemberCache>,
 ) -> ItemResult<Option<Vec<ItemProperties>>> {
     let state = Store::item_state_in_transaction(tx, space).await?;
     if ItemReadVersion::from(&state) != *version {
@@ -323,8 +327,20 @@ async fn read_at(
     }
     let mut members = Vec::new();
     for id in ids {
-        let Some(item) = publication_item(tx, space, &id).await? else {
-            return Ok(None);
+        // Keep at most one summary's worth of rows. Neither membership
+        // nor strict_work_children is a property of a cached row.
+        let item = if let Some(row) = cache.as_ref().and_then(|rows| rows.get(&id)) {
+            row.clone()
+        } else {
+            let Some(item) = publication_item(tx, space, &id).await? else {
+                return Ok(None);
+            };
+            if let Some(rows) = cache.as_deref_mut()
+                && rows.len() < MAX_CHANGE_SUMMARY_IDS
+            {
+                rows.insert(id, item.clone());
+            }
+            item
         };
         if item.summary.types.iter().any(|kind| kind == ARTIFACT_TYPE) {
             members.push(item.properties);

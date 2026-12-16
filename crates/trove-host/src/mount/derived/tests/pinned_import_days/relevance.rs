@@ -14,6 +14,7 @@ use trove_core::library::{
 use weft_core::items::DIRECTORY_RELATION;
 use weft_file_host::mount::MountHost;
 
+mod continuous;
 mod scale;
 mod stale;
 
@@ -262,6 +263,37 @@ impl DateFixture {
             )
             .await
             .unwrap();
+    }
+
+    async fn representation(&self, file: &str) -> (String, String, String) {
+        let parent = async |child: String, relation: &str| {
+            let page = self
+                .library
+                .query(
+                    ItemQuery {
+                        scope: ItemQueryScope::Parents {
+                            relation: relation.into(),
+                            child,
+                        },
+                        predicate: Default::default(),
+                        order: Vec::new(),
+                    },
+                    String::new(),
+                    2,
+                )
+                .await
+                .unwrap();
+            let [entry] = page.entries.as_slice() else {
+                panic!("expected one parent for a published file or artifact");
+            };
+            (
+                entry.item.id.clone(),
+                entry.edge.as_ref().unwrap().id.clone(),
+            )
+        };
+        let (artifact, edge) = parent(file.to_owned(), ARTIFACT_FILE_RELATION).await;
+        let (work, _) = parent(artifact.clone(), WORK_ARTIFACT_RELATION).await;
+        (work, artifact, edge)
     }
 
     async fn edit_subscription(&self, enabled: bool) {
@@ -1217,9 +1249,8 @@ async fn binding_subscription_to_existing_author_is_unchanged_and_renaming_autho
 
 #[tokio::test]
 async fn date_type_representation_metadata_resync_stays_partial_and_structural_edit_fails_closed() {
-    use trove_core::library::catalog::{
-        ARTIFACT_FILE_RELATION, WORK_ARTIFACT_RELATION,
-        facts::{DATE_FACTS, PAGE_ORDINAL, PRESENTATION_FACTS, SOURCE_KEY},
+    use trove_core::library::catalog::facts::{
+        DATE_FACTS, PAGE_ORDINAL, PRESENTATION_FACTS, SOURCE_KEY,
     };
     let fixture = DateFixture::new().await;
     let catalog = &fixture.catalog;
@@ -1288,48 +1319,7 @@ async fn date_type_representation_metadata_resync_stays_partial_and_structural_e
         pacing::ViewRefreshPriority::Background
     );
 
-    // Find the Artifact, Work, and representation edge for fixture.old_file (JULY_01).
-    let bindings = fixture
-        .library
-        .query(
-            ItemQuery {
-                scope: ItemQueryScope::Parents {
-                    relation: ARTIFACT_FILE_RELATION.into(),
-                    child: fixture.old_file.clone(),
-                },
-                predicate: Default::default(),
-                order: Vec::new(),
-            },
-            String::new(),
-            2,
-        )
-        .await
-        .unwrap();
-    let [binding] = bindings.entries.as_slice() else {
-        panic!("expected one representation edge for old_file");
-    };
-    let rep_edge_id = binding.edge.as_ref().unwrap().id.clone();
-    let artifact_id = binding.item.id.clone();
-    let works = fixture
-        .library
-        .query(
-            ItemQuery {
-                scope: ItemQueryScope::Parents {
-                    relation: WORK_ARTIFACT_RELATION.into(),
-                    child: artifact_id.clone(),
-                },
-                predicate: Default::default(),
-                order: Vec::new(),
-            },
-            String::new(),
-            2,
-        )
-        .await
-        .unwrap();
-    let [work] = works.entries.as_slice() else {
-        panic!("expected one owning Work for old_file");
-    };
-    let work_id = work.item.id.clone();
+    let (work_id, artifact_id, rep_edge_id) = fixture.representation(&fixture.old_file).await;
 
     // 1. Idempotent subscription overlap re-sync: updates Work + Artifact titles and
     // binding order and display properties (`trove:date_facts`, `trove:presentation_facts`,
@@ -1434,6 +1424,18 @@ async fn date_type_representation_metadata_resync_stays_partial_and_structural_e
     fixture.close().await;
 }
 
+async fn album_fixture() -> DateFixture {
+    let (mut definition, matching) = daily_definition();
+    let mut album = definition.providers[0].clone();
+    album.id = "album".into();
+    album.group_as_work_in_date_type = true;
+    album.date_creator_split_at = None;
+    definition.providers.push(album);
+    let mut grouped = presets::date_type_with_providers(&definition.providers);
+    grouped.query = definition.query;
+    DateFixture::from_definition((grouped, matching)).await
+}
+
 async fn project_page(
     f: &DateFixture,
     publication: &(String, ItemFile),
@@ -1474,15 +1476,7 @@ async fn date_refresh_reorders_pages_across_import_days_with_interleaved_publica
 async fn reorder_pages() {
     const CONTROL_DAYS: usize = 24;
     let floor = now_ns();
-    let (mut definition, matching) = daily_definition();
-    let mut album = definition.providers[0].clone();
-    album.id = "album".into();
-    album.group_as_work_in_date_type = true;
-    album.date_creator_split_at = None;
-    definition.providers.push(album);
-    let mut grouped = presets::date_type_with_providers(&definition.providers);
-    grouped.query = definition.query;
-    let f = DateFixture::from_definition((grouped, matching)).await;
+    let f = album_fixture().await;
     let catalog = &f.catalog;
     let mount = &f.config.mount_id;
     let input = f.directory.path().join("publication");
