@@ -104,8 +104,9 @@ impl JobCompletion {
     async fn persist(&self, label: &str, failure: &Failure) -> Result<bool> {
         let provider =
             matches!(&failure.cause, Error::Ingest(error) if error.is_provider_failure());
-        // Projection can outlive this worker and its typed response metadata.
-        let subscription_label = if self.log.subscription_id.is_some() {
+        // Keep the response wait on the job until projection settles. Cancellation
+        // must not turn an uncommitted wait into a new subscription hold.
+        let binding_with_wait = if self.log.subscription_id.is_some() {
             Some(store::retry::history_label(
                 scheduler::subscription_error_code(&failure.cause),
                 label.to_owned(),
@@ -117,7 +118,8 @@ impl JobCompletion {
         self.store
             .persist_job_failure(
                 &self.log.job_id,
-                Some(subscription_label.as_deref().unwrap_or(label)),
+                Some(label),
+                binding_with_wait.as_deref(),
                 Some(&failure.id),
                 provider.then_some(self.previous_attempt),
             )

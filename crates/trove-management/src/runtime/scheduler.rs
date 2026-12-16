@@ -780,7 +780,7 @@ impl Management {
                     && run
                         .diagnostic_label
                         .as_deref()
-                        .is_some_and(|label| label.starts_with("plugin.rpc/permission_denied/"))
+                        .is_some_and(store::retry::has_permission_denial_detail)
                 {
                     let pause_id = self
                         .store
@@ -1567,9 +1567,17 @@ impl Management {
             if state == "failed"
                 && !deleted
                 && run.execution_node_id == self.store.node_id
-                && let Some(wait) = saved_projection_wait_ms(&run)
+                && saved_projection_error(&run).is_some()
             {
-                retry_after_ms = wait;
+                // Only a frozen projection can reuse the worker's wait. A retrying
+                // command may still have the previous attempt's diagnostic.
+                let binding_label = self.store.job_diagnostic(&run.command_id).await?;
+                retry_after_ms = [run.diagnostic_label.as_deref(), binding_label.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(store::retry::provider_wait_ms)
+                    .max()
+                    .unwrap_or(0);
             }
             let runtime = states::Entity::find_by_id(id)
                 .one(&self.store.connection)
@@ -1700,13 +1708,6 @@ fn saved_projection_error(run: &runs::Model) -> Option<connectrpc::ErrorCode> {
         .and_then(|code| connectrpc::ErrorCode::from_grpc_code(code as u32))
 }
 
-fn saved_projection_wait_ms(run: &runs::Model) -> Option<i64> {
-    // A projecting run cannot start another attempt. A retrying run can
-    // still have the previous attempt's label in the pre-dispatch snapshot.
-    saved_projection_error(run)?;
-    store::retry::provider_wait_ms(run.diagnostic_label.as_deref()?)
-}
-
 fn failed_run_code(
     job: &JobSnapshot,
     run: &runs::Model,
@@ -1766,114 +1767,125 @@ fn failure_outcome(code: connectrpc::ErrorCode, label: String) -> RunOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::w2s_contracts::{TestHost, base_draft};
+    use connectrpc::{ConnectError, ErrorCode};
+
+    async fn stage_failed_projection(
+        m: &Management,
+        target: &str,
+        primary: ConnectError,
+        wait: Option<&str>,
+    ) -> (SubscriptionKey, String, SubscriptionItem) {
+        use weft_ingest::{Error as IngestError, JobFailure};
+
+        let now = m.store.now_ms();
+        let draft = base_draft(&m.store.node_id, "fixture", target, None);
+        let entry = m
+            .ensure_subscription(EnsureSubscriptionRequest {
+                workspace_id: "space".into(),
+                command_id: uuid::Uuid::now_v7().to_string(),
+                draft_json: serde_json::to_vec(&draft).unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let key = entry.key.into_option().unwrap();
+        let item = m
+            .store
+            .library("space")
+            .unwrap()
+            .catalog()
+            .subscription(key.item_id.clone())
+            .await
+            .unwrap();
+        let run = m
+            .store
+            .admit_subscription("space", &item, "v1", None, None, now)
+            .await
+            .unwrap()
+            .unwrap();
+        let jobs = m.ingest.jobs();
+        let claim = jobs
+            .claim(
+                &store::job_key(&run.command_id).unwrap(),
+                &m.store.node_id,
+                "worker",
+                60_000,
+            )
+            .await
+            .unwrap();
+        jobs.fail(
+            &claim,
+            JobFailure {
+                kind: FailureKind::Provider,
+                operation: "discover".into(),
+                detail: "fixture".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let rpc = |mut error: ConnectError, seconds: Option<&str>| {
+            if let Some(seconds) = seconds {
+                error
+                    .trailers_mut()
+                    .insert("retry-after", seconds.parse().unwrap());
+            }
+            Arc::new(IngestError::Provider(weft_plugin_host::Error::Rpc(
+                Arc::new(error),
+            )))
+        };
+        let cause = Error::Ingest(IngestError::Cleanup {
+            cause: rpc(primary, wait),
+            cleanup: rpc(ConnectError::unavailable("cleanup"), Some("3600")),
+        });
+        let job = JobCompletion {
+            log: operations::JobLog {
+                job_id: run.command_id.clone(),
+                subscription_id: Some(key.item_id.clone()),
+                provider_id: "fixture".into(),
+                diagnostics: Some(m.diagnostics.clone()),
+            },
+            store: m.store.clone(),
+            previous_attempt: 0,
+        };
+        let (failure, label) = Failure::record_for(cause, "subscription_execution", Some(&job.log));
+        job.persist(&label, &failure).await.unwrap();
+        record_projection_error(
+            &m.store,
+            &run.command_id,
+            failure.cause.code().grpc_code() as i32,
+            "connect/internal",
+        )
+        .await
+        .unwrap();
+        (key, run.command_id, item)
+    }
 
     #[tokio::test]
     async fn schedule_retry_projection_reopens_with_only_the_primary_wait() {
-        use crate::w2s_contracts::{TestHost, base_draft};
-        use connectrpc::{ConnectError, ErrorCode};
-        use weft_ingest::{Error as IngestError, JobFailure};
-
         let now = 1_700_000_000_000;
         let host = TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
         let m = &host.management;
         let mut cases = Vec::new();
         for (target, wait) in [("creator/primary", Some("900")), ("creator/cleanup", None)] {
-            let draft = base_draft(&m.store.node_id, "fixture", target, None);
-            let entry = m
-                .ensure_subscription(EnsureSubscriptionRequest {
-                    workspace_id: "space".into(),
-                    command_id: uuid::Uuid::now_v7().to_string(),
-                    draft_json: serde_json::to_vec(&draft).unwrap(),
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
-            let key = entry.key.into_option().unwrap();
-            let item = m
-                .store
-                .library("space")
-                .unwrap()
-                .catalog()
-                .subscription(key.item_id.clone())
-                .await
-                .unwrap();
-            let run = m
-                .store
-                .admit_subscription("space", &item, "v1", None, None, now)
-                .await
-                .unwrap()
-                .unwrap();
-            let jobs = m.ingest.jobs();
-            let claim = jobs
-                .claim(
-                    &store::job_key(&run.command_id).unwrap(),
-                    &m.store.node_id,
-                    "worker",
-                    60_000,
-                )
-                .await
-                .unwrap();
-            jobs.fail(
-                &claim,
-                JobFailure {
-                    kind: FailureKind::Provider,
-                    operation: "discover".into(),
-                    detail: "fixture".into(),
-                },
+            let (key, command, _) = stage_failed_projection(
+                m,
+                target,
+                ConnectError::unavailable("retry-after: 9999"),
+                wait,
             )
-            .await
-            .unwrap();
-
-            let rpc = |seconds: Option<&str>| {
-                let mut error = ConnectError::unavailable("retry-after: 9999");
-                if let Some(seconds) = seconds {
-                    error
-                        .trailers_mut()
-                        .insert("retry-after", seconds.parse().unwrap());
-                }
-                Arc::new(IngestError::Provider(weft_plugin_host::Error::Rpc(
-                    Arc::new(error),
-                )))
-            };
-            let cause = Error::Ingest(IngestError::Cleanup {
-                cause: rpc(wait),
-                cleanup: rpc(Some("3600")),
-            });
-            let job = JobCompletion {
-                log: operations::JobLog {
-                    job_id: run.command_id.clone(),
-                    subscription_id: Some(key.item_id.clone()),
-                    provider_id: "fixture".into(),
-                    diagnostics: None,
-                },
-                store: m.store.clone(),
-                previous_attempt: 0,
-            };
-            let (failure, label) =
-                Failure::record_for(cause, "subscription_execution", Some(&job.log));
-            job.persist(&label, &failure).await.unwrap();
+            .await;
             let expected = if wait.is_some() {
                 "plugin.rpc/unavailable/retry_after_900"
             } else {
                 "plugin.rpc/unavailable"
             };
             assert_eq!(
-                m.store
-                    .job_diagnostic(&run.command_id)
-                    .await
-                    .unwrap()
-                    .as_deref(),
+                m.store.job_diagnostic(&command).await.unwrap().as_deref(),
                 Some(expected)
             );
-            record_projection_error(
-                &m.store,
-                &run.command_id,
-                failure.cause.code().grpc_code() as i32,
-                "connect/internal",
-            )
-            .await
-            .unwrap();
-            cases.push((key, run.command_id, expected, wait));
+            cases.push((key, command, expected, wait));
         }
 
         let settled = now + 10_000;
@@ -1900,6 +1912,90 @@ mod tests {
             } else {
                 assert!((2_000..=3_000).contains(&delay));
             }
+        }
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn schedule_retry_cancelled_projection_keeps_only_the_original_provider_hold() {
+        let now = 1_700_000_000_000;
+        let host = TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
+        let m = &host.management;
+        m.diagnostics.register(
+            "fixture",
+            vec![trove_core::library::views::ProviderDiagnosticRule {
+                code: "resource_exhausted".into(),
+                message_exact: None,
+                message_prefix: Some("Rate ".into()),
+                label: "plugin.rpc/resource_exhausted/fixture.http_429".into(),
+                http_status: None,
+            }],
+        );
+        let plain = stage_failed_projection(
+            m,
+            "creator/cancel",
+            ConnectError::unavailable("fixture"),
+            Some("7200"),
+        )
+        .await;
+        let limited = stage_failed_projection(
+            m,
+            "creator/limited",
+            ConnectError::resource_exhausted("Rate retry_after=5400"),
+            Some("7200"),
+        )
+        .await;
+
+        let settled = now + 10_000;
+        let host = TestHost::open_with_time(host.close().await, Some(settled)).await;
+        let m = &host.management;
+        for ((key, command, item), hold) in [(plain, None), (limited, Some(5_400_000))] {
+            let label = m.store.job_diagnostic(&command).await.unwrap().unwrap();
+            assert_eq!(store::retry::provider_wait_ms(&label), Some(7_200_000));
+            assert_eq!(m.cancel(&command).await.unwrap().state, "cancelled");
+            m.check_subscription_for_test("space", &key.item_id)
+                .await
+                .unwrap();
+            let run = runs::Entity::find_by_id(&command)
+                .one(&m.store.connection)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(run.state, "cancelled");
+            assert_eq!(run.error, Some(ErrorCode::Canceled.grpc_code() as i32));
+            assert_eq!(
+                run.diagnostic_label
+                    .as_deref()
+                    .and_then(store::retry::provider_wait_ms),
+                hold
+            );
+            let runtime = m.get_subscription(key).await.unwrap().runtime;
+            assert!(runtime.active_command_id.is_none());
+            let due = settled + 3_600_000;
+            assert_eq!(runtime.next_check_at_ms, Some(due));
+            if hold.is_some() {
+                assert!(
+                    m.store
+                        .admit_subscription("space", &item, "v1", None, None, due)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            let next = m
+                .store
+                .admit_subscription(
+                    "space",
+                    &item,
+                    "v1",
+                    None,
+                    None,
+                    hold.map_or(due, |wait| settled + wait),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(next.command_id, command);
         }
         host.close().await;
     }
@@ -2072,9 +2168,8 @@ mod tests {
 
         run.diagnostic_label = Some("plugin.rpc/unavailable/retry_after_900".into());
         run.state = "retrying".into();
-        assert_eq!(saved_projection_wait_ms(&run), None);
+        assert_eq!(saved_projection_error(&run), None);
         run.state = "projecting".into();
-        assert_eq!(saved_projection_wait_ms(&run), Some(900_000));
         assert!(
             !should_run_local_job(&run, &job, "local-node"),
             "projecting runs must not re-enter local start_file execution"

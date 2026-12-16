@@ -1535,6 +1535,54 @@ async fn credential_pause_repeated_denial_requires_new_credentials_and_latest_pa
 }
 
 #[tokio::test(start_paused = true)]
+async fn credential_pause_retry_after_is_not_a_permission_denial_detail() {
+    let clock = VirtualClock::new(base_time_ms());
+    let mut host = VirtualHost::open(clock.clone()).await;
+    let (account, key, _) =
+        pause_after_credential_retry(&mut host, connectrpc::ErrorCode::PermissionDenied).await;
+    let m = &host.management;
+    let paused = m.get_subscription(key.clone()).await.unwrap().runtime;
+    let command = paused.active_command_id.as_deref().unwrap();
+    let ext = m
+        .store
+        .read_subscription_ext(SPACE, PROVIDER, &key.item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let pause = Uuid::parse_str(ext.last_credential_pause_id.as_deref().unwrap()).unwrap();
+    clock.reset((pause.as_u128() >> 80) as i64 + 2_000);
+    host.save_credential(account, 2, "sid=three").await;
+
+    // Keep the same pause, credential revision and expired one-second wait.
+    // Only the registered diagnostic should require the additional interval.
+    for (base, attempt) in [(DENIED_DIAGNOSTIC, 2), ("plugin.rpc/permission_denied", 3)] {
+        let label = crate::store::retry::history_label(
+            connectrpc::ErrorCode::PermissionDenied,
+            base.into(),
+            1_000,
+        )
+        .unwrap();
+        m.store
+            .set_job_diagnostic(command, Some(&label))
+            .await
+            .unwrap();
+        m.check_subscription_for_test(SPACE, &key.item_id)
+            .await
+            .unwrap();
+        assert_eq!(m.job(command).await.unwrap().attempt, Some(attempt));
+        let runtime = m.get_subscription(key.clone()).await.unwrap().runtime;
+        if attempt == 2 {
+            assert_eq!(runtime, paused);
+        } else {
+            assert!(runtime.paused_reason.is_none());
+            assert!(runtime.active_command_id.is_none());
+            assert_eq!(runtime.checkpoint, b"cp-default");
+        }
+    }
+    host.close().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn credential_pause_previous_denial_does_not_delay_a_sign_in_refresh() {
     let mut host = VirtualHost::open(VirtualClock::new(base_time_ms())).await;
     let (account, key, _) =

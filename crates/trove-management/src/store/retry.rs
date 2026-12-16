@@ -31,6 +31,12 @@ fn split_after(label: &str) -> (&str, Option<i64>) {
     (label, None)
 }
 
+pub(crate) fn has_permission_denial_detail(label: &str) -> bool {
+    let (base, _) = split_after(label);
+    base.strip_prefix("plugin.rpc/permission_denied/")
+        .is_some_and(|detail| !detail.is_empty())
+}
+
 /// Reconstruct a provider floor independently of the mutable next-check time.
 pub(crate) fn provider_wait_ms(label: &str) -> Option<i64> {
     let (base, after) = split_after(label);
