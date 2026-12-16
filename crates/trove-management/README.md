@@ -101,7 +101,10 @@ service exposes `GetJobProgress(JobKey)` and server-streaming
 files. External operations and media derivations have their own execution owners.
 
 Each stream binds to one execution, emits its current value and ends after one
-terminal value. Readers see the latest watch update at their own pace. Dropping
+terminal value. Connect rechecks Management authority before delivering each
+frame, including the first. Revocation ends the stream with the authorization
+error on the next update and leaves the job running.
+Readers see the latest watch update at their own pace. Dropping
 a reader detaches that observer. The bounded execution registry owns live state.
 After restart the Connect projection reports `Unobserved` with the durable job
 state. Native callers can use `JobProgressStream::message_with_transfer` to

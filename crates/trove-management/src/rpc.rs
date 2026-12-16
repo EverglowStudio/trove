@@ -801,10 +801,18 @@ impl ManagementService for Rpc {
             })
             .await?
             .body;
-        Response::stream_ok(futures::stream::unfold(stream, |mut stream| async move {
-            let value = stream.message().await?;
-            Some((Ok(value), stream))
-        }))
+        // A grant may be withdrawn while the job is idle. Check after the
+        // wait so the next frame cannot escape under the original admission.
+        Response::stream_ok(futures::stream::try_unfold(
+            (stream, self.authorize.clone(), context),
+            |(mut stream, authorize, context)| async move {
+                let Some(value) = stream.message().await else {
+                    return Ok(None);
+                };
+                authorize(&context)?;
+                Ok(Some((value, (stream, authorize, context))))
+            },
+        ))
     }
     unary!(
         list_jobs,

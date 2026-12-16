@@ -458,6 +458,65 @@ async fn no_live_registry_never_replays_attempt_or_infers_success_and_authorizat
     assert_eq!(h.finish().await, None);
 }
 
+#[tokio::test]
+async fn revoked_rpc_rejects_both_the_unread_first_frame_and_a_pending_update() {
+    use buffa::{HasMessageView, Message};
+    use connectrpc::{ConnectError, ErrorCode, RequestContext, ServiceRequest};
+    use futures::StreamExt;
+    use std::sync::Arc;
+
+    let h = Harness::open().await;
+    let command = submit(&h, "blocked").await;
+    let execution = h.management.start(start(&command)).await.unwrap();
+    let _read = tokio::time::timeout(Duration::from_secs(5), h.events.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let revoke = CancellationToken::new();
+    let revoked = revoke.clone();
+    let service = rpc::Rpc::new(
+        h.management.clone(),
+        Arc::new(move |_| {
+            if revoked.is_cancelled() {
+                Err(ConnectError::permission_denied("revoked"))
+            } else {
+                Ok(())
+            }
+        }),
+    );
+    let key = JobKey {
+        command_id: command.clone(),
+        workspace_id: Some("progress-contract".into()),
+        ..Default::default()
+    };
+    let body = hyper::body::Bytes::from(key.encode_to_vec());
+    let view = JobKey::decode_view(&body).unwrap();
+    let open = || {
+        service.watch_job_progress(
+            RequestContext::new(Default::default()),
+            ServiceRequest::from_parts(&view, &body),
+        )
+    };
+    let unread = open().await.unwrap().body;
+    let mut waiting = open().await.unwrap().body;
+    assert!(matches!(waiting.next().await, Some(Ok(_))));
+    assert!(waiting.next().now_or_never().is_none());
+    revoke.cancel();
+    assert!(execution.wait().now_or_never().is_none());
+    assert_eq!(
+        h.management.cancel(&command).await.unwrap().state,
+        "cancelled"
+    );
+    for mut stream in [unread, waiting] {
+        assert!(
+            matches!(stream.next().await, Some(Err(error)) if error.code == ErrorCode::PermissionDenied)
+        );
+        assert!(stream.next().await.is_none());
+    }
+    drop(service);
+    assert_eq!(h.finish().await, None);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closed_store_reopen_keeps_durable_job_but_no_fine_grained_progress() {
     use std::sync::Arc;

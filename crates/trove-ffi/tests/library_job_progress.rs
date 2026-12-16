@@ -1,24 +1,37 @@
 #![cfg(unix)]
 use futures::StreamExt;
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use trove_ffi::{LibraryJobPhase, LibraryJobTotalKind, LibraryLocation, TroveLibrary};
+use trove_ffi::{
+    LibraryError, LibraryJobPhase, LibraryJobTotalKind, LibraryLocation, TroveLibrary,
+};
 use trove_management::api::{
     Mutation, Record, RouteChoice, RouteEnable, Source, Start, Submit, record, route_choice,
 };
 use weft_plugin_host::{Endpoint, Executable, Registration};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "uses the separately built synthetic protocol fixture"]
-async fn write_to_native_progress_stream_latency() {
-    const FRAMES: u64 = 100;
-    const CHUNK: u64 = 4096;
-    const WAIT: Duration = Duration::from_secs(20);
+const CHUNK: u64 = 4096;
+const WAIT: Duration = Duration::from_secs(20);
+const WORKSPACE: &str = "ffi-progress";
+const LIBRARY: &str = "paired-library-test-0123456789abcdef";
+const MANAGEMENT: &str = "paired-progress-test-0123456789abcdef";
+
+struct Transfer {
+    root: tempfile::TempDir,
+    host: Arc<trove_host::TroveHost>,
+    command: String,
+    run: trove_management::Execution,
+    producer: tokio::net::UnixStream,
+}
+
+async fn start_transfer(frame_count: u64) -> Transfer {
     let root = tempfile::Builder::new()
         .prefix("s1-ffi-")
         .tempdir_in("/tmp")
         .unwrap();
-    let workspace = "ffi-progress";
     let host = trove_host::TroveHost::initialize(trove_host::Config {
         files: weft_file_host::Config {
             data_root: root.path().join("node"),
@@ -27,18 +40,11 @@ async fn write_to_native_progress_stream_latency() {
                 provider_capacity: Default::default(),
                 lease_ms: 3000,
                 call_timeout: WAIT,
-                max_staging_bytes: 2 * FRAMES * CHUNK,
+                max_staging_bytes: 2 * frame_count * CHUNK,
             },
         },
         routes: None,
     })
-    .await
-    .unwrap();
-    let other = TroveLibrary::from_host(
-        host.clone(),
-        "other-workspace".into(),
-        LibraryLocation::Local,
-    )
     .await
     .unwrap();
     let management = host.management();
@@ -51,7 +57,7 @@ async fn write_to_native_progress_stream_latency() {
         .insert("WEFT_FIXTURE_FRAME_GATE".into(), path.into_os_string());
     exe.env.insert(
         "WEFT_FIXTURE_FILE_BYTES".into(),
-        (CHUNK * FRAMES).to_string().into(),
+        (CHUNK * frame_count).to_string().into(),
     );
     exe.env
         .insert("WEFT_FIXTURE_CHUNK_BYTES".into(), CHUNK.to_string().into());
@@ -80,7 +86,7 @@ async fn write_to_native_progress_stream_latency() {
     let source_id = id();
     let source = Source {
         id: source_id.clone(),
-        workspace_id: workspace.into(),
+        workspace_id: WORKSPACE.into(),
         provider: "fixture".into(),
         execution_node_id: host.files().platform().identity().await.unwrap(),
         remote_id: "file-0".into(),
@@ -109,18 +115,9 @@ async fn write_to_native_progress_stream_latency() {
             command_id: command.clone(),
             source_id,
             artifact: "fixture-v1".into(),
-            max_file_bytes: CHUNK * FRAMES,
+            max_file_bytes: CHUNK * frame_count,
             ..Default::default()
         })
-        .await
-        .unwrap();
-    assert!(matches!(
-        other.watch_job_progress(command.clone()).next().await,
-        Some(Err(trove_ffi::LibraryError::NotFound))
-    ));
-    let _ = other.close().await;
-    drop(other);
-    let library = TroveLibrary::from_host(host.clone(), workspace.into(), LibraryLocation::Local)
         .await
         .unwrap();
     let run = management
@@ -136,9 +133,47 @@ async fn write_to_native_progress_stream_latency() {
         })
         .await
         .unwrap();
-    let (mut producer, _) = tokio::time::timeout(WAIT, frames.accept())
+    let (producer, _) = tokio::time::timeout(WAIT, frames.accept())
         .await
         .unwrap()
+        .unwrap();
+    Transfer {
+        root,
+        host,
+        command,
+        run,
+        producer,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "uses the separately built synthetic protocol fixture"]
+async fn write_to_native_progress_stream_latency() {
+    const FRAMES: u64 = 100;
+    let Transfer {
+        root,
+        host,
+        command,
+        run,
+        mut producer,
+    } = start_transfer(FRAMES).await;
+    let management = host.management();
+    let workspace = WORKSPACE;
+    let other = TroveLibrary::from_host(
+        host.clone(),
+        "other-workspace".into(),
+        LibraryLocation::Local,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        other.watch_job_progress(command.clone()).next().await,
+        Some(Err(trove_ffi::LibraryError::NotFound))
+    ));
+    let _ = other.close().await;
+    drop(other);
+    let library = TroveLibrary::from_host(host.clone(), workspace.into(), LibraryLocation::Local)
+        .await
         .unwrap();
     // The producer is waiting at its first real write. Two observers share
     // that execution, and closing the library must release even an idle one.
@@ -312,15 +347,32 @@ async fn write_to_native_progress_stream_latency() {
     }
 }
 
-async fn assert_paired_observation(
-    authority: &std::sync::Arc<trove_host::TroveHost>,
-    root: &std::path::Path,
-    workspace: &str,
-    command: &str,
-    expected: &trove_ffi::LibraryJobProgress,
-) {
-    use std::sync::Arc;
-    use trove_ffi::LibraryError;
+struct Pair {
+    mac: Arc<trove_host::TroveHost>,
+    revoke: weft_core::CancellationToken,
+    stop: weft_core::CancellationToken,
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+impl Pair {
+    async fn library(&self, space: &str) -> Arc<TroveLibrary> {
+        TroveLibrary::from_host(
+            self.mac.clone(),
+            space.into(),
+            LibraryLocation::Pair {
+                pairing_id: "authority".into(),
+            },
+        )
+        .await
+        .unwrap()
+    }
+    async fn close(self) {
+        self.mac.close().await.unwrap();
+        self.stop.cancel();
+        self.task.await.unwrap().unwrap();
+    }
+}
+
+async fn open_pair(authority: &Arc<trove_host::TroveHost>, root: &std::path::Path) -> Pair {
     use trove_management::api::ManagementServiceExt;
     use weft_core::{
         lan,
@@ -328,8 +380,6 @@ async fn assert_paired_observation(
         rpc,
     };
 
-    const LIBRARY: &str = "paired-library-test-0123456789abcdef";
-    const MANAGEMENT: &str = "paired-progress-test-0123456789abcdef";
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("https://{}", listener.local_addr().unwrap());
     let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
@@ -385,7 +435,7 @@ async fn assert_paired_observation(
     })
     .await
     .unwrap();
-    for space in ["other-workspace", workspace] {
+    for space in ["other-workspace", WORKSPACE] {
         mac.files()
             .owner()
             .item_pair(PairRequest {
@@ -404,15 +454,25 @@ async fn assert_paired_observation(
             })
             .await
             .unwrap();
-        let lib = TroveLibrary::from_host(
-            mac.clone(),
-            space.into(),
-            LibraryLocation::Pair {
-                pairing_id: "authority".into(),
-            },
-        )
-        .await
-        .unwrap();
+    }
+    Pair {
+        mac,
+        revoke,
+        stop,
+        task,
+    }
+}
+
+async fn assert_paired_observation(
+    authority: &Arc<trove_host::TroveHost>,
+    root: &std::path::Path,
+    workspace: &str,
+    command: &str,
+    expected: &trove_ffi::LibraryJobProgress,
+) {
+    let pair = open_pair(authority, root).await;
+    for space in ["other-workspace", workspace] {
+        let lib = pair.library(space).await;
         // Library authority cannot be reused as the independent Management credential.
         let mut reused = lib.watch_paired_job_progress(command.into(), LIBRARY.into());
         assert_eq!(
@@ -431,10 +491,9 @@ async fn assert_paired_observation(
         if space == workspace {
             assert_eq!(watch.next().await.unwrap().unwrap(), *expected);
             assert!(watch.next().await.is_none());
-            // The fixture's Management authorizer runs at each RPC admission.
             // A previous successful stream cannot grant access to a new one.
             lib.set_metrics_enabled(true);
-            revoke.cancel();
+            pair.revoke.cancel();
             let mut refused = lib.watch_paired_job_progress(command.into(), MANAGEMENT.into());
             assert_eq!(
                 refused.next().await.unwrap(),
@@ -458,10 +517,107 @@ async fn assert_paired_observation(
         drop((denied, watch));
         lib.close().await;
     }
-    mac.close().await.unwrap();
-    stop.cancel();
-    task.await.unwrap().unwrap();
+    pair.close().await;
     println!(
         "PAIRED_FFI authorized_fields_match=true wrong_token=PermissionDenied revoked=PermissionDenied cross_workspace=NotFound"
     );
+}
+
+#[tokio::test]
+#[ignore = "uses the separately built synthetic protocol fixture"]
+async fn revocation_ends_live_paired_progress_and_discards_unread_frames() {
+    use std::task::{Context, Wake, Waker};
+
+    struct Unread(tokio::sync::Notify);
+    impl Wake for Unread {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    let Transfer {
+        root,
+        host,
+        command,
+        run,
+        mut producer,
+    } = start_transfer(3).await;
+    let pair = open_pair(&host, root.path()).await;
+    let lib = pair.library(WORKSPACE).await;
+    let watch = || lib.watch_paired_job_progress(command.clone(), MANAGEMENT.into());
+    let mut live = watch();
+    let mut slow = watch();
+    tokio::time::timeout(WAIT, async {
+        for observer in [&mut live, &mut slow] {
+            let initial = observer.next().await.unwrap().unwrap();
+            assert_eq!(initial.command_id, command);
+            assert_eq!(initial.bytes_done_total, 0);
+            assert_ne!(initial.phase, LibraryJobPhase::Done);
+        }
+        // Register for the slow reader's next update without taking the value.
+        let unread = Arc::new(Unread(tokio::sync::Notify::new()));
+        let waker = Waker::from(unread.clone());
+        let mut pending = std::pin::pin!(slow.next());
+        assert!(
+            pending
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        lib.set_metrics_enabled(true);
+        assert_eq!(producer.read_u64().await.unwrap(), CHUNK);
+        producer.write_u8(1).await.unwrap();
+        unread.0.notified().await;
+        loop {
+            let progress = live.next().await.unwrap().unwrap();
+            if progress.bytes_done_total == CHUNK {
+                break;
+            }
+        }
+        assert_eq!(producer.read_u64().await.unwrap(), 2 * CHUNK);
+        pair.revoke.cancel();
+        producer.write_u8(1).await.unwrap();
+        assert_eq!(
+            live.next().await.unwrap(),
+            Err(LibraryError::PermissionDenied)
+        );
+        assert!(live.next().await.is_none());
+        // Both observers have processed their terminal facts before the slow read.
+        let mut failed = Vec::new();
+        while failed.len() < 2 {
+            failed.extend(lib.drain_metrics().events);
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(failed, [trove_ffi::LibraryMetric::JobObservationFailed; 2]);
+        assert_eq!(pending.await.unwrap(), Err(LibraryError::PermissionDenied));
+        assert!(slow.next().await.is_none());
+
+        let mut refused = watch();
+        assert_eq!(
+            refused.next().await.unwrap(),
+            Err(LibraryError::PermissionDenied)
+        );
+        assert!(refused.next().await.is_none());
+        lib.set_metrics_enabled(false);
+        let batch = lib.drain_metrics();
+        assert!(batch.events.is_empty());
+        assert_eq!(batch.dropped, 0);
+
+        // The separate Library grant and the original execution are still live.
+        lib.refresh().await.unwrap();
+        assert_eq!(producer.read_u64().await.unwrap(), 3 * CHUNK);
+        producer.write_u8(1).await.unwrap();
+        assert_eq!(run.wait().await.unwrap().state, "completed");
+        let actual = host.management().progress(&command).await.unwrap();
+        assert_eq!(actual.bytes_done_total, 3 * CHUNK);
+        assert_eq!(actual.percent, Some(100));
+    })
+    .await
+    .unwrap();
+    let report = lib.close().await;
+    assert_eq!(report.first_error, None);
+    assert!(report.client_local_drained && report.cache_closed);
+    drop(lib);
+    pair.close().await;
+    host.close().await.unwrap();
 }
