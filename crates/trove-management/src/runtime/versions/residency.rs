@@ -124,18 +124,37 @@ fn candidates(index: &Index, table: &plugins::PluginTable, groups: &Groups) -> V
         if !unborrowed(table, groups, k) {
             continue;
         }
-        if !e.current && table.retained.get(k).is_some_and(healthy) {
+        if !e.current && table.retained.contains_key(k) {
             out.push((store::BUILTIN.into(), k.clone()));
         }
         for (executor, group) in groups {
-            if (!e.current || executor != &index.executor)
-                && group.retained.get(k).is_some_and(healthy)
-            {
+            if (!e.current || executor != &index.executor) && group.retained.contains_key(k) {
                 out.push((executor.clone(), k.clone()));
             }
         }
     }
     out
+}
+
+// A crashed process can leave a registration but no live process slot.
+// Remove it together with the old generation, without counting it as space.
+fn reaped(table: &plugins::PluginTable, groups: &Groups, (exec, k): &Slot) -> bool {
+    let plugin = if exec == store::BUILTIN {
+        &table.retained[k]
+    } else {
+        &groups[exec].retained[k]
+    };
+    plugin.detached_from_host || plugin.handle.wait_exit().now_or_never().is_some()
+}
+
+fn protect_sources(slots: &mut Vec<Slot>, groups: &Groups) {
+    let removed: BTreeSet<_> = slots.iter().cloned().collect();
+    slots.retain(|(exec, k)| {
+        exec != store::BUILTIN
+            || groups.iter().all(|(version, group)| {
+                !group.retained.contains_key(k) || removed.contains(&(version.clone(), k.clone()))
+            })
+    });
 }
 
 fn unpinned(usage: &plugin_usage::Counts, (exec, k): &Slot) -> bool {
@@ -208,6 +227,7 @@ impl Management {
             }
             let usage = self.plugin_usage().await?;
             eligible.retain(|slot| unpinned(&usage, slot));
+            protect_sources(&mut eligible, &groups);
             let now = Instant::now();
             catalog.idle.retain(|k, _| eligible.contains(k));
             for slot in &eligible {
@@ -223,17 +243,21 @@ impl Management {
                     // Release replicas first. A primary is also the verified
                     // source needed to install a replacement executor.
                     eligible.sort_by_key(|slot| (slot.0 == store::BUILTIN, catalog.idle[slot]));
-                    eligible.truncate(needed.saturating_sub(free));
+                    let mut deficit = needed.saturating_sub(free);
+                    eligible.retain(|slot| {
+                        if reaped(&table, &groups, slot) {
+                            return true;
+                        }
+                        if deficit == 0 {
+                            return false;
+                        }
+                        deficit -= 1;
+                        true
+                    });
                 }
             }
-            let removed: BTreeSet<_> = eligible.iter().cloned().collect();
-            eligible.retain(|(exec, k)| {
-                exec != store::BUILTIN
-                    || groups.iter().all(|(version, group)| {
-                        !group.retained.contains_key(k)
-                            || removed.contains(&(version.clone(), k.clone()))
-                    })
-            });
+            protect_sources(&mut eligible, &groups);
+            let mut exits = Vec::new();
             for slot @ (exec, k) in &eligible {
                 let map = if exec == store::BUILTIN {
                     &mut table.retained
@@ -241,21 +265,28 @@ impl Management {
                     &mut groups.get_mut(exec).expect("locked group").retained
                 };
                 let plugin = map.remove(k).expect("locked candidate");
-                catalog.exiting.insert(slot.clone(), plugin.handle);
+                if !plugin.detached_from_host {
+                    let finished = plugin.handle.wait_exit().now_or_never().is_some();
+                    exits.push((slot.clone(), finished));
+                    catalog.exiting.insert(slot.clone(), plugin.handle);
+                }
                 catalog.idle.remove(slot);
             }
-            eligible
+            exits
         };
-        let mut exits = futures::stream::iter(slots.into_iter().map(
-            |(executor, (id, artifact))| async move {
-                if executor == store::BUILTIN {
+        let mut exits = futures::stream::FuturesUnordered::new();
+        for ((executor, (id, artifact)), finished) in slots {
+            exits.push(async move {
+                let result = if executor == store::BUILTIN {
                     self.host.unload_version(&id, &artifact).await
                 } else {
                     self.host.unload_executor(&executor, &id, &artifact).await
-                }
-            },
-        ))
-        .buffer_unordered(64);
+                };
+                // The host removes even a crashed registration. Its old
+                // failure is not a failure of this eviction.
+                if finished { Ok(()) } else { result.map(|_| ()) }
+            });
+        }
         let mut first = None;
         while let Some(result) = exits.next().await {
             if let Err(err) = result {
@@ -269,8 +300,10 @@ impl Management {
     pub(super) async fn status_locked(&self, catalog: &Catalog) -> Result<PluginVersions> {
         let table = self.plugins.lock().await;
         let groups = lock_groups(&table).await;
-        let eligible = candidates(&catalog.index, &table, &groups);
+        let mut eligible = candidates(&catalog.index, &table, &groups);
         let usage = self.plugin_usage().await?;
+        eligible.retain(|slot| unpinned(&usage, slot));
+        protect_sources(&mut eligible, &groups);
         let raw = self.host.process_capacity();
         let mut capacity = PluginCapacity {
             limit: raw.limit as u64,
@@ -282,7 +315,7 @@ impl Management {
             stored_only: 0,
             reclaimable: eligible
                 .iter()
-                .filter(|slot| unpinned(&usage, slot))
+                .filter(|slot| !reaped(&table, &groups, slot))
                 .count() as u64,
             processes_per_update: 1 + u64::from(catalog.index.executor != store::BUILTIN),
         };
