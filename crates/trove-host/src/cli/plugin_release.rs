@@ -2,22 +2,90 @@
 use super::*;
 use std::fs;
 use trove_browser_contract::rules::Declaration;
-use trove_management::PluginInput;
+use trove_management::{PluginInput, PluginVersions};
 
 #[cfg(test)]
 #[path = "plugin_release_tests.rs"]
 mod tests;
 
 pub(crate) fn load(plugins_file: &Path, release: &str) -> trove_management::Result<PluginInput> {
+    checked_input(plugins_file, release, None, verify_binary)
+}
+
+fn checked_input(
+    plugins_file: &Path,
+    release: &str,
+    expected: Option<(&str, &str)>,
+    verify: impl FnMut(&Path, &str) -> Result<()>,
+) -> trove_management::Result<PluginInput> {
     let root = plugins_file
         .parent()
         .ok_or(trove_management::Error::Invalid("invalid NAS plugin root"))?;
-    read(root, release).map_err(|error| match error {
+    read(root, release, expected, verify).map_err(|error| match error {
         Error::Io(cause) if cause.kind() == std::io::ErrorKind::NotFound => {
             trove_management::Error::NotFound
         }
         _ => trove_management::Error::Invalid("invalid NAS plugin release"),
     })
+}
+
+/// Only status can reuse a digest result. Every load hashes the opened file.
+#[derive(Default)]
+pub(crate) struct StatusChecks {
+    binaries: BTreeMap<PathBuf, (fs::Metadata, bool)>,
+}
+
+impl StatusChecks {
+    pub(crate) fn inspect(&mut self, plugins_file: &Path, report: &mut PluginVersions) {
+        // Retain at most the files referenced by this snapshot. The validated
+        // path includes the expected digest. Recheck ownership and mode on every open.
+        let previous = std::mem::take(&mut self.binaries);
+        let mut verify = |path: &Path, digest: &str| {
+            let mut file = open_binary(path)?;
+            let metadata = file.metadata()?;
+            let valid = match previous.get(path) {
+                Some((old, valid)) if same_binary(old, &metadata) => *valid,
+                _ => sha256_file(&mut file)? == digest,
+            };
+            self.binaries.insert(path.to_owned(), (metadata, valid));
+            if !valid {
+                return Err(Error::Invalid("invalid release executable"));
+            }
+            Ok(())
+        };
+        for version in &mut report.versions {
+            if version.state != "stored" || version.release.is_empty() {
+                continue;
+            }
+            let expected = (version.plugin_id.as_str(), version.artifact.as_str());
+            let state =
+                match checked_input(plugins_file, &version.release, Some(expected), &mut verify) {
+                    Ok(_) => continue,
+                    Err(trove_management::Error::NotFound) => "missing",
+                    Err(_) => "failed",
+                };
+            version.state = state.into();
+            version.healthy = false;
+            if !version.blockers.iter().any(|b| b == "unavailable") {
+                version.blockers.push("unavailable".into());
+            }
+        }
+        report.capacity.stored_only = report
+            .versions
+            .iter()
+            .filter(|v| v.state == "stored" && v.replicas == 0)
+            .count() as u64;
+    }
+}
+
+fn same_binary(old: &fs::Metadata, current: &fs::Metadata) -> bool {
+    old.dev() == current.dev()
+        && old.ino() == current.ino()
+        && old.len() == current.len()
+        && old.ctime() == current.ctime()
+        && old.ctime_nsec() == current.ctime_nsec()
+        && old.mtime() == current.mtime()
+        && old.mtime_nsec() == current.mtime_nsec()
 }
 
 pub(crate) fn load_executor(
@@ -55,7 +123,12 @@ fn read_executor(root: &Path, version: &str) -> Result<PathBuf> {
     Ok(binary)
 }
 
-fn read(root: &Path, release: &str) -> Result<PluginInput> {
+fn read(
+    root: &Path,
+    release: &str,
+    expected: Option<(&str, &str)>,
+    mut verify: impl FnMut(&Path, &str) -> Result<()>,
+) -> Result<PluginInput> {
     if release.len() > 96
         || !release
             .as_bytes()
@@ -88,8 +161,12 @@ fn read(root: &Path, release: &str) -> Result<PluginInput> {
         .try_into()
         .map_err(|_| Error::Invalid("expected exactly one plugin per release"))?;
     plugin.validate()?;
+    if expected.is_some_and(|key| key != (plugin.plugin_id.as_str(), plugin.artifact.as_str())) {
+        return Err(Error::Invalid("plugin release identity mismatch"));
+    }
     let mut files = BTreeSet::from([manifest.as_path(), plugin.executable.as_path()]);
-    verify_executable(&dir, &plugin.executable, "executable-")?;
+    let digest = asset_digest(&dir, &plugin.executable, "executable-")?;
+    verify(&plugin.executable, digest)?;
     let declaration = if let Some(path) = &plugin.browser_credentials {
         let digest = asset_digest(&dir, path, "browser_credentials-")?;
         let bytes = read_bounded(open_private(path, 0o400)?, MAX_DECLARATION_BYTES)?;
@@ -111,9 +188,11 @@ fn read(root: &Path, release: &str) -> Result<PluginInput> {
         .as_ref()
         .and_then(|c| c.remux_worker.as_ref())
     {
-        if verify_executable(&dir, &worker.path, "remux_worker-")? != worker.sha256 {
+        let digest = asset_digest(&dir, &worker.path, "remux_worker-")?;
+        if digest != worker.sha256 {
             return Err(Error::Invalid("plugin worker digest mismatch"));
         }
+        verify(&worker.path, digest)?;
         files.insert(&worker.path);
         Some(worker.path.canonicalize()?)
     } else {
@@ -127,17 +206,16 @@ fn read(root: &Path, release: &str) -> Result<PluginInput> {
     Ok((plugin.into_registration(remux_worker), declaration))
 }
 
-fn verify_executable<'a>(dir: &Path, path: &'a Path, prefix: &str) -> Result<&'a str> {
-    let digest = asset_digest(dir, path, prefix)?;
-    verify_binary(path, digest)?;
-    Ok(digest)
+fn open_binary(path: &Path) -> Result<File> {
+    let executable = open_private(path, 0o500)?;
+    if nix::unistd::access(path, AccessFlags::X_OK).is_err() {
+        return Err(Error::Invalid("invalid release executable"));
+    }
+    Ok(executable)
 }
 
 fn verify_binary(path: &Path, digest: &str) -> Result<()> {
-    let mut executable = open_private(path, 0o500)?;
-    if nix::unistd::access(path, AccessFlags::X_OK).is_err()
-        || sha256_file(&mut executable)? != digest
-    {
+    if sha256_file(&mut open_binary(path)?)? != digest {
         return Err(Error::Invalid("invalid release executable"));
     }
     Ok(())

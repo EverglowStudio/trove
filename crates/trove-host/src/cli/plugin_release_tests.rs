@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::{Value, json};
 use std::os::unix::fs::symlink;
-use trove_management::Error as ManagementError;
+use trove_management::{Error as ManagementError, PluginCapacity, PluginVersion};
 
 const RELEASE: &str = "v2.0_1-test";
 
@@ -82,6 +82,41 @@ impl Fixture {
     fn load(&self) -> trove_management::Result<PluginInput> {
         load(&self.root.path().join("plugins.json"), RELEASE)
     }
+
+    fn status(&self, checks: &mut StatusChecks) -> PluginVersions {
+        let row = |artifact: &str, release: &str, state: &str, blocker: &str| PluginVersion {
+            plugin_id: "trove.fixture".into(),
+            artifact: artifact.into(),
+            release: release.into(),
+            state: state.into(),
+            current: state == "resident",
+            healthy: state == "resident",
+            active: 0,
+            pending: u64::from(blocker == "recovery"),
+            oldest_ms: None,
+            replicas: 0,
+            blockers: vec![blocker.into()],
+        };
+        let mut report = PluginVersions {
+            versions: vec![
+                row("build-2", RELEASE, "stored", "recovery"),
+                row("base", "", "stored", "in_use"),
+                row("active", "active", "resident", "current"),
+                row("stopping", "stopping", "exiting", "exiting"),
+            ],
+            capacity: PluginCapacity {
+                limit: 10,
+                resident: 1,
+                exiting: 1,
+                stored_only: 2,
+                processes_per_update: 1,
+                ..Default::default()
+            },
+            retired: String::new(),
+        };
+        checks.inspect(&self.root.path().join("plugins.json"), &mut report);
+        report
+    }
 }
 
 impl Drop for Fixture {
@@ -126,6 +161,103 @@ fn accepts_a_standalone_executable_without_optional_assets() {
 }
 
 #[test]
+fn status_rechecks_stored_files_without_touching_selection_pins_or_retirement() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seal();
+    let mut checks = StatusChecks::default();
+    let before = fixture.status(&mut checks);
+    assert_eq!(before.capacity.stored_only, 2);
+    assert_eq!(before.versions[0].state, "stored");
+    let unchanged = serde_json::to_value(&before.versions[1..]).unwrap();
+    for path in [
+        &manifest,
+        &fixture.executable,
+        &fixture.declaration,
+        &fixture.worker,
+    ] {
+        let backup = fixture.root.path().join("backup");
+        chmod(&fixture.dir, 0o700);
+        fs::rename(path, &backup).unwrap();
+        chmod(&fixture.dir, 0o500);
+        assert!(matches!(fixture.load(), Err(ManagementError::NotFound)));
+        let missing = fixture.status(&mut checks);
+        let row = &missing.versions[0];
+        assert_eq!(row.state, "missing");
+        assert!(!row.healthy);
+        assert_eq!(row.blockers, ["recovery", "unavailable"]);
+        assert_eq!(row.pending, 1);
+        assert_eq!(row.artifact, "build-2");
+        assert_eq!(missing.capacity.stored_only, 1);
+        assert_eq!(missing.capacity.exiting, 1);
+        assert!(missing.retired.is_empty());
+        assert_eq!(
+            serde_json::to_value(&missing.versions[1..]).unwrap(),
+            unchanged
+        );
+        chmod(&fixture.dir, 0o700);
+        fs::rename(&backup, path).unwrap();
+        chmod(&fixture.dir, 0o500);
+        assert!(fixture.load().is_ok());
+        assert_eq!(fixture.status(&mut checks).capacity.stored_only, 2);
+    }
+}
+
+#[test]
+fn status_detects_replaced_binaries_and_invalid_manifests_after_a_warm_check() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seal();
+    let mut checks = StatusChecks::default();
+    for path in [
+        &fixture.executable,
+        &fixture.worker,
+        &fixture.declaration,
+        &manifest,
+    ] {
+        let original_status = fixture.status(&mut checks);
+        assert_eq!(original_status.versions[0].state, "stored");
+        assert_eq!(
+            serde_json::to_value(fixture.status(&mut checks)).unwrap(),
+            serde_json::to_value(original_status).unwrap()
+        );
+        let backup = fixture.root.path().join("backup");
+        let original = fs::metadata(path).unwrap();
+        chmod(&fixture.dir, 0o700);
+        fs::rename(path, &backup).unwrap();
+        fs::write(path, vec![0; original.len() as usize]).unwrap();
+        chmod(path, original.mode() & 0o7777);
+        chmod(&fixture.dir, 0o500);
+        let damaged = fixture.status(&mut checks);
+        assert_eq!(damaged.versions[0].state, "failed");
+        assert_eq!(damaged.versions[0].blockers, ["recovery", "unavailable"]);
+        assert_eq!(damaged.capacity.stored_only, 1);
+        assert!(matches!(fixture.load(), Err(ManagementError::Invalid(_))));
+        chmod(&fixture.dir, 0o700);
+        fs::rename(&backup, path).unwrap();
+        chmod(&fixture.dir, 0o500);
+        assert!(fixture.load().is_ok());
+    }
+}
+
+#[test]
+fn status_rejects_a_different_binding_and_an_untrusted_asset_path() {
+    let mut checks = StatusChecks::default();
+    let mut fixture = Fixture::new();
+    fixture.manifest["plugins"][0]["artifact"] = json!("other");
+    fixture.seal();
+    assert!(fixture.load().is_ok());
+    assert_eq!(fixture.status(&mut checks).versions[0].state, "failed");
+
+    let mut fixture = Fixture::new();
+    let outside = fixture
+        .root
+        .path()
+        .join(fixture.executable.file_name().unwrap());
+    fixture.manifest["plugins"][0]["executable"] = json!(outside);
+    fixture.seal();
+    assert_eq!(fixture.status(&mut checks).versions[0].state, "failed");
+}
+
+#[test]
 fn missing_release_directories_and_declared_files_are_not_found() {
     let root = tempfile::tempdir().unwrap();
     let base = root.path().join("plugins.json");
@@ -143,22 +275,12 @@ fn missing_release_directories_and_declared_files_are_not_found() {
 
     let fixture = Fixture::new();
     let manifest = fixture.seal();
-    for path in [
-        &manifest,
-        &fixture.executable,
-        &fixture.declaration,
-        &fixture.worker,
-    ] {
-        let backup = fixture.root.path().join("backup");
-        chmod(&fixture.dir, 0o700);
-        fs::rename(path, &backup).unwrap();
-        chmod(&fixture.dir, 0o500);
-        assert!(matches!(fixture.load(), Err(ManagementError::NotFound)));
-        chmod(&fixture.dir, 0o700);
-        fs::rename(&backup, path).unwrap();
-        chmod(&fixture.dir, 0o500);
-        assert!(fixture.load().is_ok());
-    }
+    let mut checks = StatusChecks::default();
+    let moved = fixture.dir.with_file_name("moved");
+    fs::rename(&fixture.dir, &moved).unwrap();
+    let missing = fixture.status(&mut checks);
+    fs::rename(&moved, &fixture.dir).unwrap();
+    assert_eq!(missing.versions[0].state, "missing");
     chmod(&manifest, 0o600);
     fs::write(&manifest, b"malformed").unwrap();
     chmod(&manifest, 0o400);
@@ -179,7 +301,7 @@ fn rejects_invalid_release_names_before_accessing_the_filesystem() {
         &"a".repeat(97),
     ] {
         assert!(matches!(
-            read(Path::new("unused"), name),
+            read(Path::new("unused"), name, None, verify_binary),
             Err(Error::Invalid("invalid plugin release name"))
         ));
     }
@@ -230,7 +352,9 @@ fn rejects_unsealed_or_non_private_files_and_symlinks() {
 fn rejects_tampering_with_every_hashed_asset() {
     let fixture = Fixture::new();
     fixture.seal();
+    let mut checks = StatusChecks::default();
     for path in [&fixture.executable, &fixture.declaration, &fixture.worker] {
+        assert_eq!(fixture.status(&mut checks).versions[0].state, "stored");
         let original = fs::read(path).unwrap();
         let mode = path.metadata().unwrap().mode() & 0o7777;
         let replace = |bytes: &[u8]| {
@@ -240,6 +364,7 @@ fn rejects_tampering_with_every_hashed_asset() {
         };
         // Whitespace changes the digest while preserving a valid declaration.
         replace(&[original.as_slice(), b" "].concat());
+        assert_eq!(fixture.status(&mut checks).versions[0].state, "failed");
         assert!(matches!(fixture.load(), Err(ManagementError::Invalid(_))));
         replace(&original);
         assert!(fixture.load().is_ok());

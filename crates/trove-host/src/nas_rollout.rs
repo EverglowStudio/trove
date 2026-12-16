@@ -23,6 +23,7 @@ use wire::trove::nas::v1::{
 struct Control {
     management: Arc<Management>,
     plugins_file: Option<PathBuf>,
+    release_checks: Arc<tokio::sync::Mutex<release::StatusChecks>>,
     stop: CancellationToken,
 }
 
@@ -39,6 +40,7 @@ pub fn register_local(
     Arc::new(Control {
         management,
         plugins_file,
+        release_checks: Default::default(),
         stop,
     })
     .register(router)
@@ -70,7 +72,21 @@ impl api::Rollout for Control {
             .operation
             .ok_or_else(|| ConnectError::invalid_argument("missing plugin operation"))?;
         let versions = match operation {
-            Operation::Status(_) => self.management.plugin_versions().await,
+            Operation::Status(_) => {
+                // Queue status readers before taking their snapshots. Management
+                // holds no registry lock during the subsequent file checks.
+                let mut checks = self.release_checks.clone().lock_owned().await;
+                let mut versions = self.management.plugin_versions().await.map_err(rejected)?;
+                if let Some(plugins_file) = self.plugins_file.clone() {
+                    versions = tokio::task::spawn_blocking(move || {
+                        checks.inspect(&plugins_file, &mut versions);
+                        versions
+                    })
+                    .await
+                    .map_err(|_| ConnectError::internal("plugin validation worker failed"))?;
+                }
+                Ok(versions)
+            }
             Operation::Activate(name) => {
                 let plugins_file = self.plugins_file.clone().ok_or_else(|| {
                     ConnectError::failed_precondition("NAS plugins not configured")
@@ -401,7 +417,7 @@ impl TryFrom<api::PluginVersions> for PluginVersions {
         if value.versions.iter().any(|v| {
             !matches!(
                 v.state.as_str(),
-                "resident" | "stored" | "failed" | "missing"
+                "resident" | "stored" | "exiting" | "failed" | "missing"
             )
         }) {
             return Err(ConnectError::data_loss("invalid plugin state"));
@@ -465,6 +481,11 @@ fn status_json_keeps_numeric_counts_empty_values_and_optional_lease_time() {
                 "plugin_id": "trove.fixture", "artifact": "build-3", "release": "v3",
                 "current": false, "active": 0, "pending": 0, "oldest_ms": null,
                 "state": "resident", "replicas": 0, "healthy": true, "blockers": []
+            },
+            {
+                "plugin_id": "trove.fixture", "artifact": "build-4", "release": "v4",
+                "current": false, "active": 0, "pending": 0, "oldest_ms": null,
+                "state": "exiting", "replicas": 0, "healthy": false, "blockers": ["exiting"]
             }
         ],
         "retired": ""
