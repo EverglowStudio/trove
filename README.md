@@ -26,7 +26,9 @@ draws the first into a canvas and verifies all four pixels. After closing the
 preview, it verifies that Rust can still identify the PNG from the second handle's
 bytes. It waits for the library to drain and its stream to end, then reopens the
 same store and checks the Item, Entry and file hash.
-The command prints the observed frame, resource count, timings and close facts.
+The report includes `observerCancelled` after the surviving stream delivers both
+pages. `rootsReadyMs` measures the time to a usable root listing, which can arrive
+after the initial loading snapshot. `closeMs` includes stream termination.
 A failed assertion exits unsuccessfully.
 
 Use the pinned Rust toolchain, Python 3.11+ and the native build dependencies.

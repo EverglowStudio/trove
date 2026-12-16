@@ -110,7 +110,7 @@ async function browse(api, { releaseReference: release }, { root, canvas, native
   const page = parent => until(states, view => !view.loading && !view.thumbnails.validationPending &&
     view.parentItemId === parent);
   const roots = await page(null);
-  facts.firstFrameMs = Math.round(performance.now() - started);
+  facts.rootsReadyMs = Math.round(performance.now() - started);
   facts.rootCount = roots.entries.length;
   const folder = name => roots.entries.find(e => e.kind === "Folder" && e.displayName === name)?.itemId;
   const pages = folder("Pages"), pictures = folder("Pictures");
@@ -120,6 +120,7 @@ async function browse(api, { releaseReference: release }, { root, canvas, native
   const observer = observe(refs, library);
   check((await observer.next()).value?.revision === roots.revision, "Independent first frame");
   await observer.cancel();
+  check((await observer.next()).done, "Observer did not end");
   await library.showDirectory(pages);
   const first = await page(pages);
   check(first.entries.length === 64 && first.hasMore && first.through, "First page");
@@ -128,6 +129,7 @@ async function browse(api, { releaseReference: release }, { root, canvas, native
     view.parentItemId === pages && !view.hasMore);
   const ids = new Set([...first.entries, ...last.entries].map(e => e.itemId));
   check(last.entries.length === 1 && ids.size === 65, "Continuation");
+  facts.observerCancelled = true;
   facts.pageSizes = [first.entries.length, last.entries.length];
   show(`Pages · ${first.entries.length} + ${last.entries.length} items`);
 

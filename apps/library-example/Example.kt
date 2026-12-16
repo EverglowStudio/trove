@@ -116,8 +116,9 @@ private suspend fun browse(root: String, create: Boolean, facts: MutableList<Str
         val states = library.states().produceIn(this)
         try {
             val roots = states.page(null)
-            val firstMs = SystemClock.elapsedRealtime() - started
-            check(roots.entries.size == 2 && library.states().first().revision == roots.revision)
+            val rootsReadyMs = SystemClock.elapsedRealtime() - started
+            val current = library.states().use { it.first() }
+            check(roots.entries.size == 2 && current.revision == roots.revision)
             fun folder(name: String) = roots.entries.single {
                 it.kind == LibraryItemKind.FOLDER && it.displayName == name
             }.itemId
@@ -129,7 +130,7 @@ private suspend fun browse(root: String, create: Boolean, facts: MutableList<Str
             library.nextPage()
             val last = states.page(pages, last = true)
             check(last.entries.size == 1 && (first.entries + last.entries).map { it.itemId }.toSet().size == 65)
-            facts += "roots=${roots.entries.size} firstMs=$firstMs pages=${first.entries.size}+${last.entries.size}"
+            facts += "roots=${roots.entries.size} rootsReadyMs=$rootsReadyMs observerCancelled=true pages=${first.entries.size}+${last.entries.size}"
 
             library.showDirectory(pictures)
             val entry = states.page(pictures).entries.single()

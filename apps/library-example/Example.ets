@@ -159,7 +159,7 @@ async function browse(root: string, create: boolean, facts: string[]): Promise<L
   const states = library.states()
   try {
     const roots = await page(states, null)
-    const firstMs = nowMs() - started
+    const rootsReadyMs = nowMs() - started
     const observer = library.states()
     try {
       const initial = await observer.next()
@@ -169,6 +169,7 @@ async function browse(root: string, create: boolean, facts: string[]): Promise<L
     } finally {
       await observer.cancel()
     }
+    if ((await observer.next()).kind !== 'done') throw new Error('Observer did not end')
     const pages = folder(roots, 'Pages')
     const pictures = folder(roots, 'Pictures')
     await library.showDirectory(pages)
@@ -179,7 +180,7 @@ async function browse(root: string, create: boolean, facts: string[]): Promise<L
     const ids = new Set<string>()
     for (const row of first.entries.concat(last.entries)) ids.add(row.itemId)
     if (last.entries.length !== 1 || ids.size !== 65) throw new Error('Continuation')
-    facts.push(`roots=${roots.entries.length} firstMs=${firstMs} pages=${first.entries.length}+${last.entries.length}`)
+    facts.push(`roots=${roots.entries.length} rootsReadyMs=${rootsReadyMs} observerCancelled=true pages=${first.entries.length}+${last.entries.length}`)
 
     await library.showDirectory(pictures)
     const files = await page(states, pictures)

@@ -134,7 +134,7 @@ private func browse(_ root: String, create: Bool, facts: inout [String]) async t
         var states = stream.makeAsyncIterator()
         let ((entry, closing), report) = try await withClose(library.close) {
             let roots = try await page(&states, nil)
-            let firstMs = nowMs() - started
+            let rootsReadyMs = nowMs() - started
             guard roots.entries.count == 2 else { throw LibraryCheck.directory }
             try await library.states().use { observer in
                 var extra = observer.makeAsyncIterator()
@@ -156,7 +156,7 @@ private func browse(_ root: String, create: Bool, facts: inout [String]) async t
             let last = try await page(&states, pages, last: true)
             guard last.entries.count == 1, Set((first.entries + last.entries).map(\.itemId)).count == 65
             else { throw LibraryCheck.page }
-            facts.append("roots=\(roots.entries.count) firstMs=\(firstMs) pages=\(first.entries.count)+\(last.entries.count)")
+            facts.append("roots=\(roots.entries.count) rootsReadyMs=\(rootsReadyMs) observerCancelled=true pages=\(first.entries.count)+\(last.entries.count)")
 
             let pictures = try folder("Pictures")
             try await library.showDirectory(parentItemId: pictures)
