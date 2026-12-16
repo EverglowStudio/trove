@@ -60,7 +60,7 @@ private suspend fun decode(image: TroveImageSession, media: TroveMediaSession): 
     val probe = image.probe()
     val header = checkNotNull(probe.header)
     check(header.format == ImageFormat.PNG && header.storedWidth == 2u && header.storedHeight == 2u)
-    return image.reserveInput().withReference { input ->
+    return checkNotNull(image.reserveInput()).withReference { input ->
         val bytes = media.readAt(probe.sourceGeneration, 0uL, probe.source.size.toUInt(), WorkPriority.VISIBLE)
             .withReference { read -> read.wait().withReference { it.copyBytes() } }
         check(bytes.size.toULong() == probe.source.size)

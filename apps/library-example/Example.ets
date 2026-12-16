@@ -86,6 +86,7 @@ async function decode(preview: TroveImageSession, media: TroveMediaSession): Pro
     throw new Error('Unexpected PNG header')
   }
   const input = preview.reserveInput()
+  if (input === null) throw new Error('Missing image input lease')
   try {
     const bytes = await read(media, probe)
     input.finish()
