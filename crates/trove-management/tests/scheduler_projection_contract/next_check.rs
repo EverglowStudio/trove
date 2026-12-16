@@ -182,6 +182,35 @@ async fn publication_continues_immediately_and_an_empty_check_survives_restart()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn unchanged_deadline_crossed_during_a_run_triggers_one_immediate_check() {
+    let now = Arc::new(AtomicI64::new(START));
+    let h = open(None, now.clone()).await;
+    let key = enable(&h).await;
+    let due = START + 100;
+    let head = format!(r#"{{"head":1,"trove_next_check_at_ms":{due}}}"#);
+    let checkpoint = head.as_bytes();
+    complete(&h, &key, &[], checkpoint, None).await;
+    assert_eq!(state(&h, &key).await.next_check_at_ms, Some(due));
+
+    now.store(due - 1, Ordering::SeqCst);
+    let early = manual(&h, &key).await;
+    assert_eq!(early.status, "accepted");
+    now.store(due + 1, Ordering::SeqCst);
+    let crossed = complete(&h, &key, checkpoint, checkpoint, None).await;
+    assert_eq!(crossed.command_id, early.run_command_id);
+    assert_eq!(crossed.started_at_ms, due - 1);
+    assert_eq!(crossed.finished_at_ms, Some(due + 1));
+    assert_eq!(state(&h, &key).await.next_check_at_ms, Some(due + 1));
+
+    let follow_up = complete(&h, &key, checkpoint, checkpoint, None).await;
+    assert_eq!(follow_up.started_at_ms, due + 1);
+    let idle = state(&h, &key).await;
+    assert_eq!(idle.next_check_at_ms, Some(due + 1 + INTERVAL));
+    assert!(idle.active_command_id.is_none());
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn quarantine_and_unchanged_or_late_hints_keep_the_interval() {
     let h = open(None, Arc::new(AtomicI64::new(START))).await;
     let key = enable(&h).await;

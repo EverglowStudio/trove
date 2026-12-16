@@ -89,9 +89,12 @@ fn scheduled(row: &states::Model, enabled: bool) -> Result<bool> {
     Ok(row.paused_reason.is_none() && (enabled || has_pending_preview(row)?))
 }
 
-fn checkpoint_due_ms(previous: &[u8], candidate: &[u8], now: i64) -> Option<i64> {
-    // Compare the opaque payload without interpreting provider fields. Changing
-    // only the hint (or the JSON formatting) must not rearm an immediate check.
+fn checkpoint_due_ms(
+    previous: &[u8],
+    candidate: &[u8],
+    started_at_ms: i64,
+    now: i64,
+) -> Option<i64> {
     #[derive(serde::Deserialize)]
     struct Checkpoint {
         #[serde(default)]
@@ -108,6 +111,12 @@ fn checkpoint_due_ms(previous: &[u8], candidate: &[u8], now: i64) -> Option<i64>
     if due > now {
         return Some(due);
     }
+    // A deadline crossed during this run gets one immediate check. The next
+    // run starts at or after that deadline and must show progress to repeat it.
+    if due > 0 && due > started_at_ms {
+        return Some(now);
+    }
+    // Compare opaque payloads without counting hint or formatting changes.
     if checkpoint.payload.is_empty() || previous == candidate {
         return None;
     }
@@ -2806,8 +2815,12 @@ impl ManagementStore {
                         && !had_retries
                         && current.state == "running"
                         && current.error.is_none()
-                        && let Some(hint) =
-                            checkpoint_due_ms(&state.checkpoint_bytes, &checkpoint, now)
+                        && let Some(hint) = checkpoint_due_ms(
+                            &state.checkpoint_bytes,
+                            &checkpoint,
+                            current.started_at_ms,
+                            now,
+                        )
                     {
                         return Some(std::cmp::min(due, hint));
                     }
@@ -3014,17 +3027,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn checkpoint_due_only_rearms_elapsed_hints_on_progress() {
+    fn checkpoint_due_distinguishes_crossed_and_stale_deadlines() {
         let previous = br#"{"head":{"id":1},"trove_next_check_at_ms":120}"#;
-        assert_eq!(checkpoint_due_ms(previous, previous, 100), Some(120));
-        assert_eq!(checkpoint_due_ms(previous, previous, 120), None);
+        let unchanged = |start, now| checkpoint_due_ms(previous, previous, start, now);
+        assert_eq!(unchanged(100, 119), Some(120));
+        assert_eq!(unchanged(119, 120), Some(120));
+        assert_eq!(unchanged(119, 121), Some(121));
+        assert_eq!(unchanged(120, 121), None);
+        assert_eq!(unchanged(121, 121), None);
         for due in [0, 50, 100] {
             let same = format!(r#"{{"trove_next_check_at_ms":{due}, "head": {{"id":1}}}}"#);
-            assert_eq!(checkpoint_due_ms(previous, same.as_bytes(), 100), None);
+            assert_eq!(checkpoint_due_ms(previous, same.as_bytes(), 100, 101), None);
             let advanced = json!({"head":{"id":2},"trove_next_check_at_ms":due});
             assert_eq!(
-                checkpoint_due_ms(previous, &serde_json::to_vec(&advanced).unwrap(), 100),
-                Some(100)
+                checkpoint_due_ms(previous, &serde_json::to_vec(&advanced).unwrap(), 100, 101),
+                Some(101)
             );
         }
     }
@@ -3048,7 +3065,7 @@ mod tests {
             r#"{"head":2,"trove_next_check_at_ms":1,"trove_next_check_at_ms":2}"#,
         ] {
             assert_eq!(
-                checkpoint_due_ms(&[], input.as_bytes(), 100),
+                checkpoint_due_ms(&[], input.as_bytes(), 99, 100),
                 None,
                 "{input}"
             );

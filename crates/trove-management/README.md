@@ -548,9 +548,11 @@ An ordinary incremental discovery can request an earlier check in its terminal
 `trove_next_check_at_ms`. For example, `{"cursor":"page-2","trove_next_check_at_ms":0}`
 requests another run immediately. Positive values are absolute UTC Unix
 timestamps in milliseconds. A future timestamp can schedule an empty result
-for an earlier check even when the checkpoint is unchanged. Zero and elapsed
-timestamps require a changed, nonempty checkpoint payload, ignoring this
-field and JSON formatting. A hint can only shorten the configured interval.
+for an earlier check even when the checkpoint is unchanged. If a positive
+deadline falls after the run starts and at or before settlement, the scheduler
+schedules one immediate follow-up. Zero and timestamps already due at run
+start require a changed, nonempty checkpoint payload, ignoring this field
+and JSON formatting. A hint can only shorten the configured interval.
 
 The host commits the due time with the checkpoint after successful publication
 and projection, including an ordinary `run-now`. It saves and returns the
