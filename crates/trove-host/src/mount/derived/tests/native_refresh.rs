@@ -23,6 +23,7 @@ use trove_core::library::{
 };
 use weft_mount_catalog::{CatalogStore, DerivedPhase, DerivedReuse, Entry, GenerationRootRef};
 
+mod channel_history;
 mod clean_name_upgrade;
 mod progress;
 mod startup;
