@@ -276,17 +276,50 @@ impl Namespace {
         })
     }
 
-    pub(super) async fn retry_day_unchanged(
+    pub(super) async fn retry_unchanged_days<'a>(
         &self,
-        plan: &ViewPlan,
-        day: &DirectoryKey,
+        encoded: &DerivedPlan,
+        candidates: impl Iterator<Item = &'a DerivedDirectory>,
         from: &ItemReadVersion,
         target: &DerivedInputVersion,
         snapshot: &ItemReadSnapshot,
-    ) -> CatalogResult<bool> {
-        let footprint = Arc::new(ViewFootprint::of(plan, &plan.root).map_err(catalog_error)?);
+    ) -> CatalogResult<BTreeSet<Vec<u8>>> {
+        let plan = decode_plan(encoded)?;
+        // Every candidate has one group. Index that entire binding so each
+        // changed path needs only a lookup in the bounded candidate set.
+        let day_key = |group: trove_core::library::views::GroupBinding| match group.value {
+            GroupValue::Date {
+                key: DateGroupKey::Day { year, month, day },
+            } => Some((group.node, year, month, day)),
+            _ => None,
+        };
+        let mut clean = BTreeMap::new();
+        for directory in candidates {
+            let key = directory_key(&plan, &encoded.root, directory)?;
+            if key.groups.len() != 1 {
+                return Err(CatalogError::Invalid);
+            }
+            let day = key
+                .groups
+                .into_iter()
+                .next()
+                .and_then(day_key)
+                .ok_or(CatalogError::Invalid)?;
+            if clean.insert(day, &directory.key).is_some() {
+                return Err(CatalogError::Conflict);
+            }
+        }
+        let footprint = Arc::new(ViewFootprint::of(&plan, &plan.root).map_err(catalog_error)?);
+        #[cfg(test)]
+        if let Some(probe) = self.retry_probe.get() {
+            probe
+                .proofs
+                .lock()
+                .unwrap()
+                .push((from.change_head, target.version.change_head));
+        }
         let Paths::Local((dirs, subtrees, _)) = Box::pin(self.partitioned_changes(
-            plan,
+            &plan,
             &plan.root,
             footprint,
             PartitionScan::Retry { from, target },
@@ -294,14 +327,20 @@ impl Namespace {
         ))
         .await?
         else {
-            return Ok(false);
+            return Ok(BTreeSet::new());
         };
-        // The implicit calendar re-list is not a subtree invalidation.
-        // Explicit changes above, at or below this day invalidate the whole day.
-        Ok(!dirs
-            .iter()
-            .chain(&subtrees)
-            .any(|key| key.groups.starts_with(&day.groups) || day.groups.starts_with(&key.groups)))
+        // The installed plan adds the implicit calendar re-list separately.
+        // An explicit root affects every day. A day or descendant affects
+        // exactly the candidate with the same first group.
+        for path in dirs.into_iter().chain(subtrees) {
+            let Some(first) = path.groups.into_iter().next() else {
+                return Ok(BTreeSet::new());
+            };
+            if let Some(day) = day_key(first) {
+                clean.remove(&day);
+            }
+        }
+        Ok(clean.into_values().cloned().collect())
     }
 
     async fn partitioned_changes(

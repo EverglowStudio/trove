@@ -4,7 +4,10 @@ use trove_core::library::catalog::facts::SOURCE_KEY;
 use weft_core::items::{ItemPropertyMutation, ItemPropertyValue};
 use weft_mount_catalog::{DerivedBuildDecision, DerivedBuildOutcome, MAX_PAGE};
 
-async fn rename_existing(f: &DateFixture, file: &str) {
+mod budget;
+mod multiple;
+
+async fn rename_existing(f: &DateFixture, file: &str, title: &str) {
     let mut child = file.to_owned();
     let mut changes = Vec::new();
     for relation in [ARTIFACT_FILE_RELATION, WORK_ARTIFACT_RELATION] {
@@ -33,14 +36,14 @@ async fn rename_existing(f: &DateFixture, file: &str) {
                 mutations: vec![ItemPropertyMutation::MapSet {
                     path: Vec::new(),
                     key: SOURCE_KEY.into(),
-                    value: ItemPropertyValue::Json("fixture:resynced".into()),
+                    value: ItemPropertyValue::Json(format!("fixture:resynced-{title}").into()),
                 }],
             });
         }
         child = parent.item.id.clone();
         changes.push(ItemMutation::SetTitle {
             item: ItemRef::Id(child.clone()),
-            title: "renamed.mp4".into(),
+            title: title.into(),
         });
     }
     f.library.apply(id(), None, changes).await.unwrap();
@@ -93,7 +96,7 @@ async fn retry_day(edit: Edit, spill: bool) {
         Err(CatalogError::NotFound)
     ));
     match edit {
-        Edit::OtherDay => rename_existing(&f, &f.old_file).await,
+        Edit::OtherDay => rename_existing(&f, &f.old_file, "renamed.mp4").await,
         Edit::EmptyOtherDay => {
             let old = lookup_path(catalog, mount, &f.root, CONTROL).await.unwrap();
             let selected = catalog
@@ -107,7 +110,7 @@ async fn retry_day(edit: Edit, spill: bool) {
             // The added edges and subsequent existing-edge edit cannot be
             // scoped together. The retry must read beyond the clean prefix.
             publish(&f.library, &owner, &path, "extra.mp4", b"extra", JULY_01).await;
-            rename_existing(&f, &focus).await;
+            rename_existing(&f, &focus, "renamed.mp4").await;
         }
         Edit::MoveIntoDay => set_import_time(&f.library, &f.old_file, JULY_02).await,
     }
@@ -221,17 +224,18 @@ async fn stale_retry_discards_the_day_on_a_full_refresh_after_a_move() {
     Box::pin(retry_day(Edit::MoveIntoDay, false)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelling_after_the_last_page_drops_the_spill_without_publication() {
+async fn cancel_after_days(days: &[u8]) {
     let f = DateFixture::new().await;
     let mount = &f.config.mount_id;
     let catalog = &f.catalog;
     let previous = current(catalog, mount).await;
-    let days = std::iter::repeat_n(JULY_02, MAX_PAGE as usize);
-    f.library
-        .apply(id(), None, flat_members(&f.old_file, days))
-        .await
-        .unwrap();
+    for &day in days {
+        let dates = std::iter::repeat_n(JULY_01 + i64::from(day - 1) * DAY_MS, MAX_PAGE as usize);
+        f.library
+            .apply(id(), None, flat_members(&f.old_file, dates))
+            .await
+            .unwrap();
+    }
     *f.namespace.pending_pages.lock().unwrap() = PendingPages::with_limits(16, 256, 2048);
     let mut pins = f.namespace.refresh_pins(&previous.plan, &f.space).unwrap();
     let snapshot = pins.pin().await.unwrap().unwrap();
@@ -240,7 +244,7 @@ async fn cancelling_after_the_last_page_drops_the_spill_without_publication() {
         dirty_directories,
         dirty_subtrees,
         root_append,
-    } = partial_plan(&snapshot, &previous, &[2], &[], true).await
+    } = partial_plan(&snapshot, &previous, days, &[], true).await
     else {
         unreachable!()
     };
@@ -249,7 +253,7 @@ async fn cancelling_after_the_last_page_drops_the_spill_without_publication() {
         .await
         .unwrap();
 
-    // Cancel at the first host checkpoint after the complete day was retained.
+    // Cancel at the first host checkpoint after all complete days were retained.
     let probe = f.namespace.retry_probe.get_or_init(Default::default);
     probe.resume.notify_one();
     let result = catalog
@@ -265,7 +269,7 @@ async fn cancelling_after_the_last_page_drops_the_spill_without_publication() {
             }),
             Some(&snapshot),
             &|| {
-                if probe.completed.lock().unwrap().is_empty() {
+                if probe.completed.lock().unwrap().len() < days.len() {
                     Ok(())
                 } else {
                     Err(CatalogError::Closed)
@@ -274,12 +278,13 @@ async fn cancelling_after_the_last_page_drops_the_spill_without_publication() {
         )
         .await;
     assert!(matches!(result, Err(CatalogError::Closed)));
-    assert_eq!(probe.spills.load(Ordering::Relaxed), 1);
+    assert_eq!(probe.spills.load(Ordering::Relaxed), days.len());
     drop(snapshot);
-    let weak = probe.completed.lock().unwrap()[0].clone();
-    assert!(weak.upgrade().is_some());
+    let retained = probe.completed.lock().unwrap().clone();
+    assert_eq!(retained.len(), days.len());
+    assert!(retained.iter().all(|weak| weak.upgrade().is_some()));
     drop(pins);
-    assert!(weak.upgrade().is_none());
+    assert!(retained.iter().all(|weak| weak.upgrade().is_none()));
     assert_eq!(f.namespace.pending_pages.lock().unwrap().iter().count(), 0);
     catalog
         .release_derived(mount, &candidate.binding.generation_id)
@@ -288,6 +293,16 @@ async fn cancelling_after_the_last_page_drops_the_spill_without_publication() {
     assert_eq!(current(catalog, mount).await, previous);
     assert!(catalog.pending_generations(mount).await.unwrap().is_empty());
     f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_after_the_last_page_drops_the_spill_without_publication() {
+    Box::pin(cancel_after_days(&[2])).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_after_two_days_drops_both_spills_without_publication() {
+    Box::pin(cancel_after_days(&[2, 3])).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
