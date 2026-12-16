@@ -25,13 +25,13 @@ type BoxedItemFuture<'a, T> =
 pub(super) struct MemberChanges {
     members: BTreeSet<String>,
     owners: BTreeSet<String>,
-    existing_works: BTreeSet<String>,
+    existing_items: BTreeSet<String>,
     existing_titled: BTreeSet<String>,
     reused_tags: BTreeSet<String>,
     tagged_binding: Option<TaggedBinding>,
     claimed_files: BTreeSet<String>,
     created_item_ids: BTreeSet<String>,
-    allow_existing_artifacts: bool,
+    representation_metadata: bool,
     strict_work_children: bool,
     allow_empty_result: bool,
 }
@@ -79,13 +79,13 @@ pub(super) fn visibility_changes(
     Some(MemberChanges {
         members,
         owners: touched,
-        existing_works: BTreeSet::new(),
+        existing_items: BTreeSet::new(),
         existing_titled: BTreeSet::new(),
         reused_tags: BTreeSet::new(),
         tagged_binding: None,
         claimed_files: BTreeSet::new(),
         created_item_ids: BTreeSet::new(),
-        allow_existing_artifacts: false,
+        representation_metadata: false,
         strict_work_children: false,
         allow_empty_result: false,
     })
@@ -213,24 +213,25 @@ impl TaggedBinding {
         }
         Ok(true)
     }
+}
 
+impl MemberChanges {
     // An explicit display unit takes precedence over the current Work parent.
-    // Even a binding moved before the installed version can still use either
-    // touched item's presentation. Probe the reverse index, including hidden
-    // edges, and require every binding's Artifact in the retained proof.
-    async fn display_refs_covered(
+    // A split window can put the tag and a display target edit on different
+    // pages. Check every page's changed Works and Artifacts at the final pin,
+    // including references on hidden edges and previously moved bindings.
+    async fn display_referrers(
         &self,
         tx: &DatabaseTransaction,
         space: &ItemSpaceKey,
-        members: &BTreeSet<String>,
         remaining: usize,
-    ) -> ItemResult<bool> {
+    ) -> ItemResult<Option<BTreeSet<String>>> {
         use weft_storage::sea_orm::{
             ConnectionTrait,
             sea_query::{Expr, ExprTrait, JoinType, Query},
         };
         let Some(space_id) = space_exists_in(tx, space).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         let property = Query::select()
             .column("name_id")
@@ -242,15 +243,19 @@ impl TaggedBinding {
         // Item keys and edge keys share the same numeric range in EAV.
         const EDGE_OWNER_KIND: i64 = 1;
         let new_tag = self
-            .creates_tag
-            .then(|| validate_uuid_bytes(&self.tag))
+            .tagged_binding
+            .as_ref()
+            .filter(|binding| binding.creates_tag)
+            .map(|binding| validate_uuid_bytes(&binding.tag))
             .transpose()?;
-        let targets = [
-            validate_uuid_bytes(&self.work)?,
-            validate_uuid_bytes(&self.artifact)?,
-        ]
-        .into_iter()
-        .chain(new_tag.iter().cloned());
+        // The member limit already charges these IDs, including the endpoints
+        // removed from a tagged binding after role verification.
+        let mut targets =
+            Vec::with_capacity(self.existing_items.len() + usize::from(new_tag.is_some()));
+        for id in &self.existing_items {
+            targets.push(validate_uuid_bytes(id)?);
+        }
+        targets.extend(new_tag.iter().cloned());
         let query = Query::select()
             .column(("e", "parent_id"))
             .column(("r", "target_id"))
@@ -271,27 +276,30 @@ impl TaggedBinding {
             .to_owned();
         let rows = tx.query_all(&query).await?;
         if rows.len() > remaining {
-            return Ok(false);
+            return Ok(None);
         }
+        let mut referrers = BTreeSet::new();
         for row in rows {
             // Creation can resolve a previously dangling display reference.
             // Never treat such a Tag as independent, even on a known sibling.
             if let Some(tag) = &new_tag
                 && row.try_get::<Vec<u8>>("", "target_id")? == *tag
             {
-                return Ok(false);
+                return Ok(None);
             }
             let Some(parent) = row.try_get::<Option<Vec<u8>>>("", "parent_id")? else {
-                return Ok(false);
+                return Ok(None);
             };
             let Ok(id) = uuid::Uuid::from_slice(&parent) else {
-                return Ok(false);
+                return Ok(None);
             };
-            if !members.contains(&id.to_string()) {
-                return Ok(false);
+            let id = id.to_string();
+            if !self.members.contains(&id) {
+                return Ok(None);
             }
+            referrers.insert(id);
         }
-        Ok(true)
+        Ok(Some(referrers))
     }
 }
 
@@ -365,13 +373,13 @@ pub(super) fn representation_metadata_changes(
     Some(MemberChanges {
         members,
         owners: BTreeSet::new(),
-        existing_works: existing,
+        existing_items: existing,
         existing_titled: BTreeSet::new(),
         reused_tags: BTreeSet::new(),
         tagged_binding,
         claimed_files: BTreeSet::new(),
         created_item_ids: BTreeSet::new(),
-        allow_existing_artifacts: true,
+        representation_metadata: true,
         strict_work_children: false,
         allow_empty_result: false,
     })
@@ -461,13 +469,13 @@ pub(super) fn publication_changes(
     Some(MemberChanges {
         members,
         owners,
-        existing_works,
+        existing_items: existing_works,
         existing_titled,
         reused_tags,
         tagged_binding: None,
         claimed_files,
         created_item_ids: summary.created_item_ids.clone(),
-        allow_existing_artifacts: false,
+        representation_metadata: false,
         strict_work_children: true,
         allow_empty_result: true,
     })
@@ -496,15 +504,14 @@ async fn read_at(
     tx: &DatabaseTransaction,
     space: &ItemSpaceKey,
     version: &ItemReadVersion,
-    changes: MemberChanges,
+    mut changes: MemberChanges,
     mut cache: Option<&mut MemberCache>,
 ) -> ItemResult<Option<Vec<ItemProperties>>> {
     let state = Store::item_state_in_transaction(tx, space).await?;
     if ItemReadVersion::from(&state) != *version {
         return Err(ItemError::StaleVersion);
     }
-    let mut owners = changes.owners;
-    for id in &changes.existing_works {
+    for id in &changes.existing_items {
         if changes.reused_tags.contains(id) {
             if changes.existing_titled.contains(id)
                 || !Box::pin(exclusive_publication_tag(tx, space, id)).await?
@@ -512,12 +519,12 @@ async fn read_at(
                 return Ok(None);
             }
         } else if Box::pin(exclusive_work(tx, space, id)).await? {
-            owners.insert(id.clone());
-        } else if changes.allow_existing_artifacts
+            changes.owners.insert(id.clone());
+        } else if changes.representation_metadata
             && Box::pin(exclusive_artifact(tx, space, id)).await?
         {
             continue;
-        } else if !changes.allow_existing_artifacts
+        } else if !changes.representation_metadata
             && !changes.existing_titled.contains(id)
             && Box::pin(exclusive_pure_author(tx, space, id)).await?
         {
@@ -534,13 +541,13 @@ async fn read_at(
             return Ok(None);
         }
     }
-    let mut ids = changes.members;
+    let ids = &mut changes.members;
     let mut member_limit = MAX_CHANGE_SUMMARY_IDS;
     if let Some(binding) = &changes.tagged_binding {
         // The two touched rows passed the exclusive Work/Artifact checks above.
         // A tag may originate on any catalog item, so require this exact owner.
-        if !owners.contains(&binding.work)
-            || owners.contains(&binding.artifact)
+        if !changes.owners.contains(&binding.work)
+            || changes.owners.contains(&binding.artifact)
             || !Box::pin(binding.verified(tx, space)).await?
         {
             return Ok(None);
@@ -556,7 +563,7 @@ async fn read_at(
         return Ok(None);
     }
     let mut edges_read = 0;
-    for owner in owners {
+    for owner in &changes.owners {
         // A Work hidden as its last binding is removed can disappear from all
         // ordinary graph queries. Retained edges prove every potentially
         // affected sibling at the version of the visibility change.
@@ -566,7 +573,7 @@ async fn read_at(
             let page = publication_edges_from(
                 tx,
                 space,
-                &owner,
+                owner,
                 WORK_ARTIFACT_RELATION,
                 after.as_deref(),
                 limit,
@@ -587,14 +594,21 @@ async fn read_at(
             }
         }
     }
-    let remaining = MAX_CHANGE_SUMMARY_IDS - edges_read;
-    if let Some(binding) = &changes.tagged_binding
-        && !Box::pin(binding.display_refs_covered(tx, space, &ids, remaining)).await?
-    {
-        return Ok(None);
-    }
+    let referrers = if changes.representation_metadata && !changes.existing_items.is_empty() {
+        let remaining = MAX_CHANGE_SUMMARY_IDS - edges_read;
+        let Some(referrers) = Box::pin(changes.display_referrers(tx, space, remaining)).await?
+        else {
+            return Ok(None);
+        };
+        referrers
+    } else {
+        BTreeSet::new()
+    };
     let mut members = Vec::new();
-    for id in ids {
+    for id in changes.members {
+        // Untagged summaries include File and Work endpoints as well. Only
+        // an Artifact whose day we actually retain can cover a reference.
+        let require_artifact = changes.tagged_binding.is_some() || referrers.contains(&id);
         // Keep at most one summary's worth of rows. Neither membership
         // nor strict_work_children is a property of a cached row.
         let item = if let Some(row) = cache.as_ref().and_then(|rows| rows.get(&id)) {
@@ -610,9 +624,7 @@ async fn read_at(
             }
             item
         };
-        if changes.tagged_binding.is_some()
-            && !has_only_role(&item, ItemContentKind::Metadata, ARTIFACT_TYPE)
-        {
+        if require_artifact && !has_only_role(&item, ItemContentKind::Metadata, ARTIFACT_TYPE) {
             return Ok(None);
         }
         if item.summary.types.iter().any(|kind| kind == ARTIFACT_TYPE) {

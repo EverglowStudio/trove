@@ -4,6 +4,8 @@ use trove_core::library::catalog::{
     record_mutation,
 };
 
+mod mixed;
+
 pub(super) fn create_tag_and_resync(
     work: &str,
     artifact: &str,
@@ -249,23 +251,7 @@ async fn check_calendar(regroup: bool) {
         .await
         .unwrap();
     let planned = start.elapsed();
-    let next = match &refresh {
-        DerivedRefresh::Partial { .. } => {
-            complete(catalog, mount, &f.request, &snapshot, &previous, &refresh)
-                .await
-                .1
-        }
-        DerivedRefresh::Full(plan) => {
-            let candidate = catalog
-                .begin_derived_using(mount, &f.request, Some(&snapshot))
-                .await
-                .unwrap();
-            catalog
-                .complete_derived_using(mount, &candidate.binding, plan, None, Some(&snapshot))
-                .await
-        }
-        DerivedRefresh::Unchanged(_) => panic!("the Work collection changed"),
-    };
+    let next = complete_planned(&f, &snapshot, &previous, &refresh).await;
     let installed =
         generation::install_generation(catalog, next.unwrap(), Some(baseline.stamp())).await;
     let elapsed = start.elapsed();
@@ -335,6 +321,33 @@ async fn check_calendar(regroup: bool) {
     assert_eq!(unchanged.native_incarnation, control.native_incarnation);
     drop(snapshot);
     f.close().await;
+}
+
+async fn complete_planned(
+    f: &DateFixture,
+    snapshot: &DerivedSnapshot<'_>,
+    previous: &DerivedBinding,
+    refresh: &DerivedRefresh,
+) -> CatalogResult<GenerationRootRef> {
+    let catalog = &f.catalog;
+    let mount = &f.config.mount_id;
+    match refresh {
+        DerivedRefresh::Partial { .. } => {
+            complete(catalog, mount, &f.request, snapshot, previous, refresh)
+                .await
+                .1
+        }
+        DerivedRefresh::Full(plan) => {
+            let candidate = catalog
+                .begin_derived_using(mount, &f.request, Some(snapshot))
+                .await
+                .unwrap();
+            catalog
+                .complete_derived_using(mount, &candidate.binding, plan, None, Some(snapshot))
+                .await
+        }
+        DerivedRefresh::Unchanged(_) => panic!("expected a metadata refresh"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
