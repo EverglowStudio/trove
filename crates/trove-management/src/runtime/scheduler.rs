@@ -704,6 +704,9 @@ impl Management {
         job.state == JobState::Failed && !job.paused_by_user && {
             let table = self.plugins.lock().await;
             table.current.contains_key(&job.request.plugin_id)
+                && !table
+                    .catalogued
+                    .contains(&(job.request.plugin_id.clone(), job.request.artifact.clone()))
                 && table
                     .version(&job.request.plugin_id, &job.request.artifact)
                     .is_none()

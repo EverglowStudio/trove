@@ -161,6 +161,29 @@ impl Management {
         }
     }
 
+    pub(in crate::runtime) async fn binding_resident(&self, binding: &Binding) -> bool {
+        let table = self.plugins.lock().await;
+        let request = &binding.request;
+        if table
+            .version(&request.plugin_id, &request.artifact)
+            .is_none()
+        {
+            return false;
+        }
+        if binding.executor == store::BUILTIN {
+            return true;
+        }
+        let Some(group) = table.executors.get(&binding.executor) else {
+            return false;
+        };
+        group
+            .plugins
+            .lock()
+            .await
+            .version(&request.plugin_id, &request.artifact)
+            .is_some()
+    }
+
     // Only a verified persisted binding can request an executor or an old
     // generation. User-supplied artifact expectations are never selectors.
     pub(in crate::runtime) async fn ensure_binding_generation(
@@ -172,17 +195,10 @@ impl Management {
             binding.request.artifact.clone(),
         );
         let executor = binding.executor.clone();
-        let table = self.plugins.lock().await;
-        if table.version(&k.0, &k.1).is_some()
-            && (executor == store::BUILTIN
-                || if let Some(group) = table.executors.get(&executor) {
-                    group.plugins.lock().await.retained.contains_key(&k)
-                } else {
-                    false
-                })
-        {
+        if self.binding_resident(binding).await {
             return Ok(());
         }
+        let table = self.plugins.lock().await;
         let absent = if table.current.contains_key(&k.0) {
             Error::Conflict
         } else {

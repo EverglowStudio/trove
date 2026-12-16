@@ -225,6 +225,9 @@ pub(crate) type RegisteredPlugins = Arc<tokio::sync::Mutex<PluginTable>>;
 
 #[derive(Default)]
 pub(crate) struct PluginTable {
+    // Keep selection evidence under the existing admission fence, even if
+    // a release could not be loaded. Scheduler code may hold the SQL gate.
+    pub(super) catalogued: std::collections::BTreeSet<(String, String)>,
     pub(super) executors: BTreeMap<String, PluginRegistry>,
     pub(super) current: BTreeMap<String, RegisteredPlugin>,
     pub(super) retained: BTreeMap<(String, String), RegisteredPlugin>,

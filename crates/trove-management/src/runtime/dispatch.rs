@@ -7,13 +7,15 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+pub(super) enum Recovery {
+    Plugin(String),
+    Placement,
+    Restored(std::collections::BTreeSet<String>),
+}
+
 pub(super) enum Command {
     Submit(Submit, oneshot::Sender<Result<Job>>, TaskTrackerToken),
-    Recover(
-        Option<String>,
-        oneshot::Sender<Result<()>>,
-        TaskTrackerToken,
-    ),
+    Recover(Recovery, oneshot::Sender<Result<()>>, TaskTrackerToken),
 }
 
 pub(super) async fn run(
@@ -45,7 +47,7 @@ pub(super) async fn run(
                     let _work = pending.remove(&id);
                     let attempt = async {
                         let binding = manager.store.binding(&id).await?;
-                        dispatch(&manager, &binding, None, &mut pending).await
+                        dispatch(&manager, &binding, None, &mut pending, false).await
                     }.await;
                     if let Err(error) = attempt {
                         Failure::record(error, "retry_job_admission");
@@ -59,7 +61,7 @@ pub(super) async fn run(
                         let result = async {
                             let (binding, record) = manager.store.bind_job(input).await?;
                             if binding.start_on_submit {
-                                dispatch(&manager, &binding, Some(&record), &mut pending).await?;
+                                dispatch(&manager, &binding, Some(&record), &mut pending, false).await?;
                             }
                             let (record, transfer) = manager
                                 .ingest
@@ -74,7 +76,7 @@ pub(super) async fn run(
                         let _ = reply.send(result);
                     }
                     Command::Recover(plugin, reply, _work) => {
-                        let result = recover(&manager, plugin.as_deref(), &mut pending).await;
+                        let result = recover(&manager, &plugin, &mut pending).await;
                         let _ = reply.send(result);
                     }
                 }
@@ -85,7 +87,7 @@ pub(super) async fn run(
 
 async fn recover(
     manager: &Management,
-    plugin: Option<&str>,
+    recovery: &Recovery,
     pending: &mut BTreeMap<String, TaskTrackerToken>,
 ) -> Result<()> {
     let mut after = String::new();
@@ -98,10 +100,20 @@ async fn recover(
         for id in page {
             let result = async {
                 let binding = manager.store.binding(&id).await?;
-                if plugin.map_or(binding.placement.is_some(), |plugin| {
-                    plugin == binding.request.plugin_id
-                }) {
-                    dispatch(manager, &binding, None, pending).await?;
+                let selected = match recovery {
+                    Recovery::Plugin(id) => id == &binding.request.plugin_id,
+                    Recovery::Placement => binding.placement.is_some(),
+                    Recovery::Restored(ids) => ids.contains(&binding.request.plugin_id),
+                };
+                if selected {
+                    dispatch(
+                        manager,
+                        &binding,
+                        None,
+                        pending,
+                        matches!(recovery, Recovery::Restored(_)),
+                    )
+                    .await?;
                 }
                 Ok(())
             }
@@ -118,6 +130,7 @@ async fn dispatch(
     binding: &Binding,
     submitted: Option<&JobRecord>,
     pending: &mut BTreeMap<String, TaskTrackerToken>,
+    restored: bool,
 ) -> Result<()> {
     if binding.request.incremental.is_some() {
         return Ok(());
@@ -187,8 +200,16 @@ async fn dispatch(
     }
     // Missing generations keep their original intent. One unavailable
     // release must not prevent unrelated recoveries or management startup.
-    if download && manager.ensure_binding_generation(binding).await.is_err() {
-        return Ok(());
+    if download {
+        // Startup has already attempted each pinned generation once. Do not
+        // multiply a failed handshake timeout by the number of waiting jobs.
+        if restored {
+            if !manager.binding_resident(binding).await {
+                return Ok(());
+            }
+        } else if manager.ensure_binding_generation(binding).await.is_err() {
+            return Ok(());
+        }
     }
     let processor = if let Some(placement) = &binding.placement {
         let ready = manager

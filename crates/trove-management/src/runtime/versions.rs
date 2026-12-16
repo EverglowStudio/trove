@@ -301,17 +301,21 @@ impl Management {
                 .filter(|entry| {
                     entry.current == current && (current || usage.plugins.contains_key(&entry.key))
                 })
-                .cloned();
+                .cloned()
+                .collect::<Vec<_>>();
             let sources = &catalog.sources;
-            let mut launches = futures::stream::iter(inputs.map(|entry| async move {
-                let result = async {
-                    let input = sources.read(&entry).await?;
-                    self.launch_in(&self.registry, input, None).await
-                }
-                .await;
-                (entry, result)
-            }))
-            .buffer_unordered(8);
+            let tasks: Vec<_> = inputs
+                .into_iter()
+                .map(|entry| async move {
+                    let result = async {
+                        let input = sources.read(&entry).await?;
+                        self.launch_in(&self.registry, input, None).await
+                    }
+                    .await;
+                    (entry, result)
+                })
+                .collect();
+            let mut launches = futures::stream::iter(tasks).buffer_unordered(8);
             while let Some((entry, result)) = launches.next().await {
                 match result {
                     Ok(plugin) => {
@@ -335,22 +339,31 @@ impl Management {
                     Err(error) => return Err(error),
                 }
             }
+            if current {
+                self.restore_executors(&catalog, &mut table, &usage).await?;
+            }
         }
         for (id, plugin) in &table.current {
             self.diagnostics
                 .register(id, plugin.metadata.diagnostics.clone());
         }
-        self.restore_executors(&catalog, &mut table, &usage).await?;
+        self.restore_pinned_replicas(&catalog, &mut table, &usage)
+            .await;
         let defaults = catalog.index.selection(&table);
-        let ids = defaults.plugins.keys().cloned().collect::<Vec<_>>();
+        let ids = defaults.plugins.keys().cloned().collect();
+        table.catalogued = catalog
+            .index
+            .entries
+            .iter()
+            .map(|e| e.key.clone())
+            .collect();
         *self.store.plugin_defaults.write().await = Some(defaults);
         *self.plugins.lock().await = table;
         *guard = Some(catalog);
         self.residency.start(self);
         drop(guard);
-        for id in ids {
-            self.dispatch_recovery(Some(id)).await?;
-        }
+        self.dispatch_restored(dispatch::Recovery::Restored(ids))
+            .await?;
         self.wake_subscription_scheduler();
         self.store.notify_storage_changed().await
     }
@@ -566,7 +579,7 @@ impl Management {
             }
             validate_view(&table, selected)?;
             if let Some(old) = table.current.get(&k.0)
-                && candidate.is_some()
+                && !catalog.index.entries.iter().any(|e| e.key == *k)
                 && ((old.handle.manifest().incremental_discovery
                     && !selected.handle.manifest().incremental_discovery)
                     || !old
@@ -603,6 +616,11 @@ impl Management {
             staged.install(&mut table).await;
         }
         *defaults = Some(next.selection(&table));
+        if retire {
+            table.catalogued.remove(k);
+        } else {
+            table.catalogued.insert(k.clone());
+        }
         catalog.index = next;
         catalog.unavailable.remove(k);
         catalog.idle.retain(|(_, key), _| key != k);

@@ -36,7 +36,13 @@ impl Plugin for Provider {
             plugin_id: self.id.clone(),
             artifact: self.artifact.clone(),
             protocol_version: PROTOCOL_VERSION,
-            capabilities: vec!["discover".into()],
+            // Newer artifacts add a capability. Selecting v0 must work both
+            // before and after it is unloaded.
+            capabilities: if self.artifact == "v0" {
+                vec!["discover".into()]
+            } else {
+                vec!["discover".into(), "read".into()]
+            },
             ..Default::default()
         }
     }

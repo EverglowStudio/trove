@@ -965,6 +965,13 @@ impl Management {
     }
 
     pub(crate) async fn dispatch_recovery(&self, plugin: Option<String>) -> Result<()> {
+        self.dispatch_restored(
+            plugin.map_or(dispatch::Recovery::Placement, dispatch::Recovery::Plugin),
+        )
+        .await
+    }
+
+    async fn dispatch_restored(&self, plugin: dispatch::Recovery) -> Result<()> {
         let work = self.continue_work()?;
         let (reply, response) = tokio::sync::oneshot::channel();
         self.dispatcher

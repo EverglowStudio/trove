@@ -186,51 +186,60 @@ impl Management {
                 return Err(invalid());
             }
         }
-        let mut versions: Vec<_> = index
-            .executors
-            .iter()
-            .filter(|v| *v != store::BUILTIN)
-            .collect();
-        versions.sort_by_key(|&v| v != &index.executor);
-        for version in versions {
-            let requested = index
-                .entries
-                .iter()
-                .filter(|entry| table.version(&entry.key.0, &entry.key.1).is_some())
-                .filter(|entry| {
-                    (entry.current && version == &index.executor)
-                        || usage.executors.contains_key(&(
-                            version.clone(),
-                            entry.key.0.clone(),
-                            entry.key.1.clone(),
-                        ))
-                })
-                .map(|entry| {
-                    source(
-                        &entry.key,
-                        table
-                            .version(&entry.key.0, &entry.key.1)
-                            .ok_or_else(invalid)?,
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?;
-            if requested.is_empty() && version != &index.executor {
-                continue;
+        if index.executor != store::BUILTIN {
+            // Current replicas form one activation group. A retained pin
+            // cannot consume a slot ahead of them or undo their handshake.
+            let mut requested = Vec::new();
+            for (id, plugin) in &table.current {
+                let key = (id.clone(), plugin.handle.manifest().artifact.clone());
+                requested.push(source(&key, plugin)?);
             }
-            let Ok(mut slots) = self.host.reserve_processes(requested.len()) else {
-                continue;
-            };
-            match self
-                .stage_group(catalog, version, None, requested, &mut slots)
-                .await
+            if let Ok(mut slots) = self.host.reserve_processes(requested.len())
+                && let Ok(group) = self
+                    .stage_group(catalog, &index.executor, None, requested, &mut slots)
+                    .await
             {
-                Ok(staged) => staged.install(table).await,
-                // Keep the index and all pins, even when the selected executable
-                // is missing. Management must be able to select a healthy build.
-                Err(_) => continue,
+                group.install(table).await;
             }
         }
         Ok(())
+    }
+
+    pub(super) async fn restore_pinned_replicas(
+        &self,
+        catalog: &Catalog,
+        table: &mut plugins::PluginTable,
+        usage: &Counts,
+    ) {
+        for (version, id, artifact) in usage.executors.keys() {
+            let Some(plugin) = table.version(id, artifact) else {
+                continue;
+            };
+            let group = table.executors.get(version).cloned();
+            if version == &catalog.index.executor
+                && (group.is_none()
+                    || table
+                        .current
+                        .get(id)
+                        .is_some_and(|p| p.handle.manifest().artifact == *artifact))
+            {
+                continue;
+            }
+            let Ok(request) = source(&(id.clone(), artifact.clone()), plugin) else {
+                continue;
+            };
+            let Ok(mut slots) = self.host.reserve_processes(1) else {
+                break;
+            };
+            // Old replicas are independent. Preserve the healthy group on
+            // a missing bundle, failed handshake or unavailable process slot.
+            if let Ok(staged) = self
+                .stage_group(catalog, version, group, vec![request], &mut slots)
+                .await
+            {
+                staged.install(table).await;
+            }
+        }
     }
 
     pub async fn executor_versions(&self) -> Result<ExecutorVersions> {
