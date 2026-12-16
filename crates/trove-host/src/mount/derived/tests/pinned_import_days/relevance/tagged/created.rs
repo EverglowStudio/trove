@@ -1,0 +1,487 @@
+use super::*;
+use trove_core::library::catalog::{
+    AUTHOR_TYPE, AUTHORED_RELATION, EXTERNAL_ID_PROPERTY, projection::PUBLICATION_PROVIDER,
+    record_mutation,
+};
+
+pub(super) fn create_tag_and_resync(
+    work: &str,
+    artifact: &str,
+    binding: &str,
+) -> Vec<ItemMutation> {
+    let mut changes = vec![
+        record_mutation(
+            "fresh".into(),
+            Record {
+                type_id: TAG_TYPE.into(),
+                title: "New label".into(),
+                external_id: Some(ExternalId {
+                    namespace: PROVIDER.into(),
+                    value: "fresh".into(),
+                }),
+                properties: [
+                    (SOURCE_PROVIDER.into(), PROVIDER.into()),
+                    (PUBLICATION_PROVIDER.into(), PROVIDER.into()),
+                ]
+                .into(),
+            },
+        )
+        .unwrap(),
+        ItemMutation::SetTitle {
+            item: ItemRef::Id(artifact.into()),
+            title: "Revised member".into(),
+        },
+    ];
+    changes.extend(resync_to(
+        work,
+        artifact,
+        binding,
+        ItemRef::Temp("fresh".into()),
+    ));
+    changes
+}
+
+fn set_provider(item: &str, provider: &str) -> ItemMutation {
+    ItemMutation::SetProperty {
+        item: ItemRef::Id(item.into()),
+        key: SOURCE_PROVIDER.into(),
+        value: Some(provider.into()),
+    }
+}
+
+fn assert_created_summary(
+    s: &ItemChangeSummary,
+    work: &str,
+    artifact: &str,
+    file: &str,
+    tag: &str,
+) {
+    assert!(s.existing_edges_changed && s.lifecycle_membership);
+    assert!(!s.files_changed && !s.edge_reparented && !s.definitions_changed);
+    assert!(!s.items_overflow && !s.edges_overflow && !s.sets_overflow);
+    assert!(s.untyped_item_ids.is_empty() && !s.untyped_membership && !s.untyped_titles);
+    assert!(s.file_item_ids.is_empty());
+    assert_eq!(s.created_item_ids, BTreeSet::from([tag.to_owned()]));
+    assert_eq!(s.membership_item_ids, s.created_item_ids);
+    assert_eq!(s.title_item_ids, [artifact, tag].map(String::from).into());
+    assert_eq!(
+        s.touched_item_ids,
+        [work, artifact, tag].map(String::from).into()
+    );
+    assert_eq!(
+        s.edge_endpoint_ids,
+        [work, artifact, file, tag].map(String::from).into()
+    );
+    assert_eq!(
+        s.touched_types,
+        [ARTIFACT_TYPE, CATALOG_TYPE, TAG_TYPE, WORK_TYPE]
+            .map(String::from)
+            .into()
+    );
+    assert_eq!(
+        s.membership_types,
+        [CATALOG_TYPE, TAG_TYPE].map(String::from).into()
+    );
+    assert_eq!(
+        s.title_types,
+        [ARTIFACT_TYPE, CATALOG_TYPE, TAG_TYPE]
+            .map(String::from)
+            .into()
+    );
+    assert_eq!(
+        s.relations,
+        [ARTIFACT_FILE_RELATION, WORK_TAG_RELATION]
+            .map(String::from)
+            .into()
+    );
+    assert_eq!(s.added_edges.len(), 1);
+    let edge = s.added_edges.first().unwrap();
+    assert_eq!(edge.relation, WORK_TAG_RELATION);
+    assert_eq!(edge.parent, work);
+    assert_eq!(edge.child, tag);
+    assert_eq!(
+        s.properties,
+        [
+            CONFIRMED_PROPERTY,
+            DATE_FACTS,
+            EXTERNAL_ID_PROPERTY,
+            PRESENTATION_FACTS,
+            PUBLICATION_PROVIDER,
+            SOURCE_PROPERTY,
+            SOURCE_KEY,
+            SOURCE_PROVIDER,
+        ]
+        .map(String::from)
+        .into()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_tag_and_artifact_title_refresh_only_the_two_retained_days() {
+    Box::pin(check_calendar(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_tag_with_provider_regrouping_removes_the_old_split_directory() {
+    Box::pin(check_calendar(true)).await;
+}
+
+async fn creator_fixture() -> DateFixture {
+    let (daily, _) = daily_definition();
+    let mut grouped = daily.providers[0].clone();
+    grouped.group_as_work_in_date_type = true;
+    grouped.date_creator_split_at = None;
+    let mut creator = grouped.clone();
+    creator.id = "album".into();
+    creator.group_as_work_in_date_type = false;
+    creator.date_creator_split_at = Some(1);
+    let definition = presets::date_type_with_providers(&[creator, grouped]);
+    let matching = presets::registry()
+        .unwrap()
+        .compile(&definition.query)
+        .unwrap();
+    DateFixture::from_definition((definition, matching)).await
+}
+
+async fn check_calendar(regroup: bool) {
+    let floor = now_ns();
+    let f = if regroup {
+        creator_fixture().await
+    } else {
+        album_fixture().await
+    };
+    let mount = &f.config.mount_id;
+    let catalog = &f.catalog;
+    let plan = decode_plan(&f.request.plan).unwrap();
+    let footprint = ViewFootprint::of(&plan, &plan.root).unwrap();
+    assert!(footprint.has_adaptive && footprint.structural_properties.contains(SOURCE_PROVIDER));
+    let a = f.stage_file("first.jpg", JULY_02).await;
+    let b = f.stage_file("second.jpg", JULY_02 + DAY_MS).await;
+    project_page(&f, &a, JULY_02, "first.jpg", 1, "Album").await;
+    project_page(&f, &b, JULY_02 + DAY_MS, "second.jpg", 2, "Album").await;
+    let (work, artifact, binding) = f.representation(&a.0).await;
+    let mut changes = create_tag_and_resync(&work, &artifact, &binding);
+    if regroup {
+        // Two members exceed the creator threshold. Moving one into the
+        // other provider's Work branch leaves its untouched peer flat.
+        let peer = f.stage_file("peer.jpg", JULY_02).await;
+        project_page(&f, &peer, JULY_02, "peer.jpg", 3, "Album").await;
+        f.library
+            .apply(
+                id(),
+                None,
+                vec![
+                    record_mutation(
+                        "creator".into(),
+                        Record {
+                            type_id: AUTHOR_TYPE.into(),
+                            title: "Artist".into(),
+                            external_id: None,
+                            properties: Default::default(),
+                        },
+                    )
+                    .unwrap(),
+                    assertion_mutation(
+                        "authored".into(),
+                        AUTHORED_RELATION.into(),
+                        ItemRef::Temp("creator".into()),
+                        ItemRef::Id(work.clone()),
+                        Assertion {
+                            source: PROVIDER.into(),
+                            confirmed: true,
+                            role: Some("creator".into()),
+                            properties: Default::default(),
+                        },
+                    )
+                    .unwrap(),
+                ],
+            )
+            .await
+            .unwrap();
+        changes.push(set_provider(&artifact, PROVIDER));
+    }
+    f.library
+        .apply(
+            id(),
+            None,
+            flat_members(&f.old_file, (3..15).map(|i| JULY_01 + i * DAY_MS)),
+        )
+        .await
+        .unwrap();
+    let baseline = {
+        let snapshot = f.pin().await;
+        let (_, full) = complete_full(catalog, mount, &f.request, &snapshot).await;
+        generation::install_generation(catalog, full.unwrap(), Some(f.root.stamp())).await
+    };
+    let before = all_files(catalog, mount, baseline.occurrence_id).await;
+    assert_eq!(before.len(), if regroup { 16 } else { 15 });
+    let old = before.iter().find(|(_, file)| *file == &a.1).unwrap().0;
+    let old_group = old.rsplit_once('/').unwrap().0;
+    if regroup {
+        assert_eq!(
+            old_group.split('/').count(),
+            4,
+            "expected day/other/creator/work"
+        );
+    }
+    let control = lookup_path(catalog, mount, &baseline, CONTROL)
+        .await
+        .unwrap();
+    let previous = current(catalog, mount).await;
+    let edit = f.library.apply(id(), None, changes).await.unwrap();
+    let snapshot = f.pin().await;
+    let summary = resync_summary(&f, &previous, &snapshot.input).await;
+    assert_created_summary(
+        &summary,
+        &work,
+        &artifact,
+        &a.0,
+        &edit.created_items["fresh"],
+    );
+
+    // Execute either production decision before asserting locality, so this
+    // fixture also measures the unmodified planner with only the test patch.
+    let count = f.namespace.materialization_count();
+    let start = Instant::now();
+    let refresh = snapshot
+        .reader
+        .plan_refresh(&previous, &snapshot.input)
+        .await
+        .unwrap();
+    let planned = start.elapsed();
+    let next = match &refresh {
+        DerivedRefresh::Partial { .. } => {
+            complete(catalog, mount, &f.request, &snapshot, &previous, &refresh)
+                .await
+                .1
+        }
+        DerivedRefresh::Full(plan) => {
+            let candidate = catalog
+                .begin_derived_using(mount, &f.request, Some(&snapshot))
+                .await
+                .unwrap();
+            catalog
+                .complete_derived_using(mount, &candidate.binding, plan, None, Some(&snapshot))
+                .await
+        }
+        DerivedRefresh::Unchanged(_) => panic!("the Work collection changed"),
+    };
+    let installed =
+        generation::install_generation(catalog, next.unwrap(), Some(baseline.stamp())).await;
+    let elapsed = start.elapsed();
+    let reads = f.namespace.materialization_count() - count;
+    let unchanged = lookup_path(catalog, mount, &installed, CONTROL)
+        .await
+        .unwrap();
+    let actual = snapshot_tree(catalog, mount, installed.occurrence_id, floor).await;
+    let count = f.namespace.materialization_count();
+    let start = Instant::now();
+    let (_, full) = complete_full(catalog, mount, &f.request, &snapshot).await;
+    let rebuilt =
+        generation::install_generation(catalog, full.unwrap(), Some(installed.stamp())).await;
+    let full_reads = f.namespace.materialization_count() - count;
+    eprintln!(
+        "new tag regroup={regroup} partial={} plan={planned:?} refresh={elapsed:?} materializations={reads} full={:?} materializations={full_reads}",
+        matches!(refresh, DerivedRefresh::Partial { .. }),
+        start.elapsed()
+    );
+    assert_eq!(
+        actual,
+        snapshot_tree(catalog, mount, rebuilt.occurrence_id, floor).await
+    );
+    assert!(!actual.1.contains_key(old_group));
+    assert!(!actual.1.contains_key(old));
+    assert!(actual.1["2026-07-02"].semantic_mtime_ns.is_some());
+    assert_eq!(
+        actual.1.values().filter(|e| e.file.is_some()).count(),
+        before.len()
+    );
+    if regroup {
+        let creator = old_group.rsplit_once('/').unwrap().0;
+        let day = actual
+            .1
+            .iter()
+            .filter(|(path, entry)| path.starts_with("2026-07-02/") && entry.file.is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(day.len(), 2);
+        assert!(day.iter().all(|(path, _)| path.split('/').count() == 4));
+        assert!(
+            day.iter()
+                .any(|(path, e)| path.rsplit_once('/').unwrap().0 == creator
+                    && e.file.as_ref() != Some(&a.1))
+        );
+        assert!(
+            day.iter()
+                .any(|(path, e)| path.rsplit_once('/').unwrap().0 != creator
+                    && e.file.as_ref() == Some(&a.1))
+        );
+    } else {
+        for (day, file) in [("2026-07-02/", &a.1), ("2026-07-03/", &b.1)] {
+            assert!(actual.1.iter().any(|(path, e)| path.starts_with(day)
+                && path.contains("Updated")
+                && e.file.as_ref() == Some(file)));
+        }
+    }
+    let DerivedRefresh::Partial { root_append, .. } = &refresh else {
+        panic!("expected a local refresh of July 2 and 3");
+    };
+    assert_dirty_days(&refresh, &[2, 3], &[2, 3]);
+    assert_eq!(root_append.as_ref().unwrap().entries.len(), 2);
+    // Both days and their complete other subtrees, including the creator
+    // directories and the remaining Work directory after regrouping.
+    assert_eq!(reads, if regroup { 7 } else { 6 });
+    assert!(reads < full_reads);
+    assert_eq!(unchanged.file_id, control.file_id);
+    assert_eq!(unchanged.native_incarnation, control.native_incarnation);
+    drop(snapshot);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_tag_preserves_work_provider_and_title_filters() {
+    for predicate in [
+        ItemPredicate::from(ItemFilter {
+            types: vec![],
+            properties: vec![ItemPropertyFilter {
+                path: vec![SOURCE_PROVIDER.into()],
+                operator: ItemPropertyOperator::Eq,
+                value: ItemScalar::String(PROVIDER.into()),
+            }],
+        }),
+        ItemPredicate::Title {
+            value: "Publication".into(),
+            prefix: false,
+        },
+    ] {
+        let filters_provider = matches!(predicate, ItemPredicate::Filter { .. });
+        let (definition, _) = daily_definition();
+        let query = presets::date_type_query(definition.query.clone(), predicate).unwrap();
+        let matching = QueryRegistry::new(vec![query])
+            .unwrap()
+            .compile(&definition.query)
+            .unwrap();
+        let f = DateFixture::from_definition((definition, matching)).await;
+        let catalog = &f.catalog;
+        let mount = &f.config.mount_id;
+        let seed = f
+            .library
+            .apply(id(), None, flat_members(&f.old_file, [JULY_02]))
+            .await
+            .unwrap();
+        let work = &seed.created_items["work"];
+        let artifact = &seed.created_items["member-0"];
+        let mut changes = create_tag_and_resync(work, artifact, &seed.created_edges["file-0"]);
+        if filters_provider {
+            // The same set of changed keys can remove an entire Work.
+            changes.push(set_provider(work, "different"));
+        }
+        let baseline = generation::install_generation(
+            catalog,
+            f.mount.prepare_derived(f.request.clone()).await.unwrap(),
+            Some(f.root.stamp()),
+        )
+        .await;
+        let has_member = |files: &BTreeMap<String, ItemFile>| {
+            files.keys().any(|path| path.starts_with("2026-07-02/"))
+        };
+        assert!(has_member(
+            &all_files(catalog, mount, baseline.occurrence_id).await
+        ));
+        let previous = current(catalog, mount).await;
+        let edit = f.library.apply(id(), None, changes).await.unwrap();
+        {
+            let snapshot = f.pin().await;
+            let summary = resync_summary(&f, &previous, &snapshot.input).await;
+            assert_created_summary(
+                &summary,
+                work,
+                artifact,
+                &f.old_file,
+                &edit.created_items["fresh"],
+            );
+        }
+        let rebuilt = install_full_for_unproved_change(&f, &baseline).await;
+        assert_eq!(
+            has_member(&all_files(catalog, mount, rebuilt.occurrence_id).await),
+            !filters_provider
+        );
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn new_tag_cannot_be_a_display_target_in_the_pinned_version() {
+    let f = DateFixture::new().await;
+    let (work, artifact, binding) = f.representation(&f.old_file).await;
+    let previous = current(&f.catalog, &f.config.mount_id).await;
+    let edit = f
+        .library
+        .apply(
+            id(),
+            None,
+            create_tag_and_resync(&work, &artifact, &binding),
+        )
+        .await
+        .unwrap();
+    // Local UUIDs are allocated during Create. The next commit can use the
+    // new ID on an existing binding. A split prefix still reads the final pin.
+    f.library
+        .apply(
+            id(),
+            None,
+            vec![set_display_unit(&binding, &edit.created_items["fresh"])],
+        )
+        .await
+        .unwrap();
+    let snapshot = f.pin().await;
+    assert_eq!(
+        snapshot.input.version.change_head,
+        previous.input.version.change_head + 2
+    );
+    let refresh = snapshot
+        .reader
+        .plan_refresh(&previous, &snapshot.input)
+        .await
+        .unwrap();
+    assert!(matches!(refresh, DerivedRefresh::Full(_)));
+    drop(snapshot);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_tag_rejects_unproved_roles_visibility_and_partition_changes() {
+    enum Edit {
+        AuthorTag,
+        HiddenBinding,
+        WorkTitle,
+        ImportDay,
+    }
+    for edit in [
+        Edit::AuthorTag,
+        Edit::HiddenBinding,
+        Edit::WorkTitle,
+        Edit::ImportDay,
+    ] {
+        let f = DateFixture::new().await;
+        let (work, artifact, binding) = f.representation(&f.old_file).await;
+        let mut changes = create_tag_and_resync(&work, &artifact, &binding);
+        changes.push(match edit {
+            Edit::AuthorTag => ItemMutation::AddType {
+                item: ItemRef::Temp("fresh".into()),
+                type_id: AUTHOR_TYPE.into(),
+            },
+            Edit::HiddenBinding => ItemMutation::Unlink { edge_id: binding },
+            Edit::WorkTitle => ItemMutation::SetTitle {
+                item: ItemRef::Id(work),
+                title: "Another Work".into(),
+            },
+            Edit::ImportDay => ItemMutation::SetProperty {
+                item: ItemRef::Id(artifact),
+                key: TimeField::LatestImport.property().into(),
+                value: Some(JULY_02.into()),
+            },
+        });
+        assert_full(&f, changes).await;
+        f.close().await;
+    }
+}

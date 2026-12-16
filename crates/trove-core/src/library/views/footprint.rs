@@ -553,6 +553,19 @@ impl ViewPlan {
             .is_ok_and(|expected| expected == self.matching.query.predicate)
     }
 
+    /// The preset reads the provider for naming and for grouping within a
+    /// day's non-video subtree. A saved query can also use it for eligibility.
+    pub fn import_day_provider_is_local(&self) -> bool {
+        if !self.has_partitioned_import_days(&self.root) || !self.matching.query.order.is_empty() {
+            return false;
+        }
+        let mut matching = ViewFootprint::default();
+        matching.predicate(&self.matching.query.predicate);
+        !matching
+            .structural_properties
+            .contains(crate::library::catalog::facts::SOURCE_PROVIDER)
+    }
+
     /// True when this view matches the canonical `native` layout partitioned by
     /// `trove:source_provider`, enabling incremental provider-partition refresh.
     pub fn has_partitioned_native(&self, root: &DirectoryKey) -> bool {

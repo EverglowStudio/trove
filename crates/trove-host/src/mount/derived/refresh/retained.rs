@@ -3,10 +3,11 @@
 use super::*;
 use trove_core::library::catalog::{
     ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION, CATALOG_TYPE,
-    CONFIRMED_PROPERTY, FILE_TYPE, IN_COLLECTION_RELATION, LOCATED_AT_RELATION,
-    SOURCE_LOCATION_TYPE, SOURCE_PROPERTY, TAG_TYPE, WORK_ARTIFACT_RELATION, WORK_TAG_RELATION,
-    WORK_TYPE,
-    facts::{DATE_FACTS, DISPLAY_UNIT_REF, PRESENTATION_FACTS, SOURCE_KEY},
+    CONFIRMED_PROPERTY, EXTERNAL_ID_PROPERTY, FILE_TYPE, IN_COLLECTION_RELATION,
+    LOCATED_AT_RELATION, SOURCE_LOCATION_TYPE, SOURCE_PROPERTY, TAG_TYPE, WORK_ARTIFACT_RELATION,
+    WORK_TAG_RELATION, WORK_TYPE,
+    facts::{DATE_FACTS, DISPLAY_UNIT_REF, PRESENTATION_FACTS, SOURCE_KEY, SOURCE_PROVIDER},
+    projection::PUBLICATION_PROVIDER,
 };
 use weft_storage::{
     items::publication::{
@@ -97,19 +98,34 @@ struct TaggedBinding {
     tag: String,
     artifact: String,
     file: String,
+    creates_tag: bool,
 }
 
 impl TaggedBinding {
-    fn from_summary(summary: &ItemChangeSummary) -> Option<Self> {
+    fn from_summary(summary: &ItemChangeSummary, existing: &BTreeSet<String>) -> Option<Self> {
         let edge = summary.added_edges.first()?;
-        let touched = &summary.touched_item_ids;
         let endpoints = &summary.edge_endpoint_ids;
         if summary.added_edges.len() != 1
             || edge.relation != WORK_TAG_RELATION
             || summary.relations.len() != 2
             || !summary.relations.contains(WORK_TAG_RELATION)
             || summary.edge_reparented
-            || !summary.title_item_ids.is_empty()
+            || existing.len() != 2
+            || !existing.contains(&edge.parent)
+            || existing.contains(&edge.child)
+            || endpoints.len() != 4
+            || !existing.is_subset(endpoints)
+            || !endpoints.contains(&edge.child)
+        {
+            return None;
+        }
+        let artifact = existing.iter().find(|id| **id != edge.parent)?;
+        let creates_tag = !summary.created_item_ids.is_empty();
+        if creates_tag {
+            if !Self::new_tag_summary(summary, &edge.child, artifact) {
+                return None;
+            }
+        } else if !summary.title_item_ids.is_empty()
             || summary.properties.iter().any(|key| {
                 !matches!(
                     key.as_str(),
@@ -120,24 +136,56 @@ impl TaggedBinding {
                         | SOURCE_KEY
                 )
             })
-            || touched.len() != 2
-            || !touched.contains(&edge.parent)
-            || touched.contains(&edge.child)
-            || endpoints.len() != 4
-            || !touched.is_subset(endpoints)
-            || !endpoints.contains(&edge.child)
         {
             return None;
         }
         Some(Self {
             work: edge.parent.clone(),
             tag: edge.child.clone(),
-            artifact: touched.iter().find(|id| **id != edge.parent)?.clone(),
+            artifact: artifact.clone(),
             file: endpoints
-                .difference(touched)
+                .difference(existing)
                 .find(|id| **id != edge.child)?
                 .clone(),
+            creates_tag,
         })
+    }
+
+    fn new_tag_summary(summary: &ItemChangeSummary, tag: &str, artifact: &str) -> bool {
+        let exactly = |actual: &BTreeSet<String>, expected: &[&str]| {
+            actual.len() == expected.len() && expected.iter().all(|name| actual.contains(*name))
+        };
+        exactly(&summary.created_item_ids, &[tag])
+            && summary.touched_item_ids.contains(tag)
+            && summary.lifecycle_membership
+            && summary.membership_item_ids == summary.created_item_ids
+            && !summary.untyped_membership
+            && !summary.removed_membership_types_unknown
+            && summary.removed_membership_types.is_empty()
+            && exactly(&summary.membership_types, &[CATALOG_TYPE, TAG_TYPE])
+            && !summary.untyped_titles
+            && exactly(&summary.title_item_ids, &[tag, artifact])
+            && exactly(
+                &summary.title_types,
+                &[CATALOG_TYPE, TAG_TYPE, ARTIFACT_TYPE],
+            )
+            && exactly(
+                &summary.touched_types,
+                &[CATALOG_TYPE, TAG_TYPE, WORK_TYPE, ARTIFACT_TYPE],
+            )
+            && exactly(
+                &summary.properties,
+                &[
+                    CONFIRMED_PROPERTY,
+                    DATE_FACTS,
+                    EXTERNAL_ID_PROPERTY,
+                    PRESENTATION_FACTS,
+                    PUBLICATION_PROVIDER,
+                    SOURCE_PROPERTY,
+                    SOURCE_KEY,
+                    SOURCE_PROVIDER,
+                ],
+            )
     }
 
     async fn verified(&self, tx: &DatabaseTransaction, space: &ItemSpaceKey) -> ItemResult<bool> {
@@ -193,8 +241,19 @@ impl TaggedBinding {
         // Leave unknown owners unmatched so the left join fails closed.
         // Item keys and edge keys share the same numeric range in EAV.
         const EDGE_OWNER_KIND: i64 = 1;
+        let new_tag = self
+            .creates_tag
+            .then(|| validate_uuid_bytes(&self.tag))
+            .transpose()?;
+        let targets = [
+            validate_uuid_bytes(&self.work)?,
+            validate_uuid_bytes(&self.artifact)?,
+        ]
+        .into_iter()
+        .chain(new_tag.iter().cloned());
         let query = Query::select()
             .column(("e", "parent_id"))
+            .column(("r", "target_id"))
             .from_as("weft_item_eav_ref", "r")
             .join_as(
                 JoinType::LeftJoin,
@@ -207,10 +266,7 @@ impl TaggedBinding {
             )
             .and_where(Expr::col(("r", "space_id")).eq(space_id))
             .and_where(Expr::col(("r", "property_id")).in_subquery(property))
-            .and_where(Expr::col(("r", "target_id")).is_in([
-                validate_uuid_bytes(&self.work)?,
-                validate_uuid_bytes(&self.artifact)?,
-            ]))
+            .and_where(Expr::col(("r", "target_id")).is_in(targets))
             .limit((remaining + 1) as u64)
             .to_owned();
         let rows = tx.query_all(&query).await?;
@@ -218,6 +274,13 @@ impl TaggedBinding {
             return Ok(false);
         }
         for row in rows {
+            // Creation can resolve a previously dangling display reference.
+            // Never treat such a Tag as independent, even on a known sibling.
+            if let Some(tag) = &new_tag
+                && row.try_get::<Vec<u8>>("", "target_id")? == *tag
+            {
+                return Ok(false);
+            }
             let Some(parent) = row.try_get::<Option<Vec<u8>>>("", "parent_id")? else {
                 return Ok(false);
             };
@@ -233,28 +296,19 @@ impl TaggedBinding {
 }
 
 /// Localize edits to existing `Work`, `Artifact`, and `trove:representation`
-/// edges when no partition-key or predicate property changes (for example,
+/// edges when no import day, media branch or selection filter changes (for example,
 /// idempotent subscription re-sync updating display-only `trove:date_facts`,
 /// `trove:presentation_facts`, `trove:source_key`, binding order, or unfiltered titles).
 #[inline(never)]
 pub(super) fn representation_metadata_changes(
+    plan: &ViewPlan,
     footprint: &ViewFootprint,
     summary: &ItemChangeSummary,
 ) -> Option<MemberChanges> {
     if !summary.existing_edges_changed
-        || !summary.created_item_ids.is_empty()
         || (footprint.filters_titles && !summary.title_item_ids.is_empty())
         || summary.files_changed
-        || summary.lifecycle_membership
-        || !summary.membership_item_ids.is_empty()
         || !summary.untyped_item_ids.is_empty()
-        || !summary
-            .properties
-            .is_disjoint(&footprint.structural_properties)
-        || summary
-            .touched_types
-            .iter()
-            .any(|kind| !matches!(kind.as_str(), ARTIFACT_TYPE | CATALOG_TYPE | WORK_TYPE))
         || !summary.relations.contains(ARTIFACT_FILE_RELATION)
         || summary
             .relations
@@ -263,19 +317,55 @@ pub(super) fn representation_metadata_changes(
     {
         return None;
     }
+    let creates_tag = !summary.created_item_ids.is_empty();
+    if creates_tag && (summary.created_item_ids.len() != 1 || summary.touched_item_ids.len() != 3) {
+        return None;
+    }
+    let existing: BTreeSet<_> = summary
+        .touched_item_ids
+        .difference(&summary.created_item_ids)
+        .cloned()
+        .collect();
     // The footprint check above excludes any view that reads the tag relation.
-    let tagged_binding = if summary.added_edges.is_empty() {
+    let tagged_binding = if !creates_tag && summary.added_edges.is_empty() {
         None
     } else {
-        Some(TaggedBinding::from_summary(summary)?)
+        Some(TaggedBinding::from_summary(summary, &existing)?)
     };
-    let touched = summary.touched_item_ids.clone();
+    if !creates_tag {
+        if summary.lifecycle_membership
+            || !summary.membership_item_ids.is_empty()
+            || summary
+                .touched_types
+                .iter()
+                .any(|kind| !matches!(kind.as_str(), ARTIFACT_TYPE | CATALOG_TYPE | WORK_TYPE))
+            || !summary
+                .properties
+                .is_disjoint(&footprint.structural_properties)
+        {
+            return None;
+        }
+    } else {
+        // The summary cannot attribute provider edits to the Tag. A change
+        // on an old Artifact can regroup its whole creator branch, which the
+        // retained day and non-video subtree refresh must cover in full.
+        if !summary.membership_types.is_disjoint(&footprint.types)
+            || !summary.created_item_ids.is_disjoint(&footprint.item_ids)
+            || !plan.import_day_provider_is_local()
+            || summary
+                .properties
+                .intersection(&footprint.structural_properties)
+                .any(|key| key != SOURCE_PROVIDER)
+        {
+            return None;
+        }
+    }
     let mut members = summary.edge_endpoint_ids.clone();
-    members.extend(touched.iter().cloned());
+    members.extend(existing.iter().cloned());
     Some(MemberChanges {
         members,
         owners: BTreeSet::new(),
-        existing_works: touched,
+        existing_works: existing,
         existing_titled: BTreeSet::new(),
         reused_tags: BTreeSet::new(),
         tagged_binding,

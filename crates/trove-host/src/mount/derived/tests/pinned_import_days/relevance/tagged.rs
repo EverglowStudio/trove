@@ -6,9 +6,15 @@ use trove_core::library::catalog::{
     facts::{DATE_FACTS, DISPLAY_UNIT_REF, PRESENTATION_FACTS, SOURCE_KEY},
 };
 use weft_core::items::{ItemPropertyMutation, ItemPropertyValue};
-use weft_storage::items::{ItemChangeDelta, MAX_CHANGE_SUMMARY_IDS};
+use weft_storage::items::{ItemChangeDelta, ItemChangeSummary, MAX_CHANGE_SUMMARY_IDS};
+
+mod created;
 
 fn resync(work: &str, artifact: &str, binding: &str, tag: &str) -> Vec<ItemMutation> {
+    resync_to(work, artifact, binding, ItemRef::Id(tag.into()))
+}
+
+fn resync_to(work: &str, artifact: &str, binding: &str, tag: ItemRef) -> Vec<ItemMutation> {
     vec![
         ItemMutation::SetProperty {
             item: ItemRef::Id(work.into()),
@@ -32,7 +38,7 @@ fn resync(work: &str, artifact: &str, binding: &str, tag: &str) -> Vec<ItemMutat
             "tag".into(),
             WORK_TAG_RELATION.into(),
             ItemRef::Id(work.into()),
-            ItemRef::Id(tag.into()),
+            tag,
             Assertion {
                 source: PROVIDER.into(),
                 confirmed: true,
@@ -44,20 +50,16 @@ fn resync(work: &str, artifact: &str, binding: &str, tag: &str) -> Vec<ItemMutat
     ]
 }
 
-async fn assert_resync_summary(
+async fn resync_summary(
     f: &DateFixture,
     previous: &DerivedBinding,
     target: &DerivedInputVersion,
-    work: &str,
-    artifact: &str,
-    file: &str,
-) {
+) -> Box<ItemChangeSummary> {
     let from = previous.input.version.clone();
     let to = target.version.clone();
     assert_eq!(to.change_head, from.change_head + 1);
     let space = f.space.clone();
-    let summary = f
-        .namespace
+    f.namespace
         .owner
         .storage(move |store| {
             Box::pin(async move {
@@ -70,7 +72,18 @@ async fn assert_resync_summary(
             })
         })
         .await
-        .unwrap();
+        .unwrap()
+}
+
+async fn assert_resync_summary(
+    f: &DateFixture,
+    previous: &DerivedBinding,
+    target: &DerivedInputVersion,
+    work: &str,
+    artifact: &str,
+    file: &str,
+) {
+    let summary = resync_summary(f, previous, target).await;
     assert!(summary.created_item_ids.is_empty());
     assert_eq!(
         summary.touched_item_ids,
@@ -363,17 +376,22 @@ async fn check_display_reference(reference: DisplayReference) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tagged_resync_rechecks_work_eligibility() {
     use trove_core::library::{ItemPropertyState, ItemRelationDirection};
-    for predicate in [
-        ItemPredicate::Exists {
-            relation: WORK_TAG_RELATION.into(),
-            direction: ItemRelationDirection::Outgoing,
-            edge_predicate: Default::default(),
-            target_predicate: Box::default(),
-        },
-        ItemPredicate::PropertyState {
-            property: PRESENTATION_FACTS.into(),
-            state: ItemPropertyState::Present,
-        },
+    let tagged = ItemPredicate::Exists {
+        relation: WORK_TAG_RELATION.into(),
+        direction: ItemRelationDirection::Outgoing,
+        edge_predicate: Default::default(),
+        target_predicate: Box::default(),
+    };
+    for (predicate, creates_tag) in [
+        (tagged.clone(), false),
+        (tagged, true),
+        (
+            ItemPredicate::PropertyState {
+                property: PRESENTATION_FACTS.into(),
+                state: ItemPropertyState::Present,
+            },
+            false,
+        ),
     ] {
         let f = DateFixture::new().await;
         let catalog = &f.catalog;
@@ -383,12 +401,14 @@ async fn tagged_resync_rechecks_work_eligibility() {
             .apply(id(), None, flat_members(&f.old_file, [JULY_02]))
             .await
             .unwrap();
-        let changes = resync(
-            &seed.created_items["work"],
-            &seed.created_items["member-0"],
-            &seed.created_edges["file-0"],
-            &f.tag,
-        );
+        let work = &seed.created_items["work"];
+        let member = &seed.created_items["member-0"];
+        let binding = &seed.created_edges["file-0"];
+        let changes = if creates_tag {
+            created::create_tag_and_resync(work, member, binding)
+        } else {
+            resync(work, member, binding, &f.tag)
+        };
         let mut request = f.request.clone();
         let definition = decode_plan(&request.plan).unwrap().definition;
         let query = presets::date_type_query(definition.query.clone(), predicate).unwrap();

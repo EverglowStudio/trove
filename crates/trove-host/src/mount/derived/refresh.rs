@@ -1488,7 +1488,7 @@ fn scope<'a>(
                 });
             }
             if let Some(changes) = retained::visibility_changes(f, s)
-                .or_else(|| retained::representation_metadata_changes(f, s))
+                .or_else(|| retained::representation_metadata_changes(plan, f, s))
                 .or_else(|| retained::publication_changes(f, s))
             {
                 let allow_empty = changes.allow_empty_result();
