@@ -3449,7 +3449,7 @@ mod tests {
             name: "Text-Only Announcement".into(),
             version: "v1".into(),
             size: None,
-            directory: false,
+            directory: true,
             public_metadata: zero_media_envelope.clone(),
         };
 

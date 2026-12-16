@@ -1,15 +1,54 @@
 use super::*;
+use crate::recently_deleted::{SUBSCRIBED_MEMBER_EXCLUSION, TrashScope};
 use futures::{StreamExt, TryStreamExt};
 use std::sync::{
     atomic::{AtomicBool, AtomicI64, Ordering},
     mpsc,
 };
 use trove_core::library::catalog::{ARTIFACT_FILE_RELATION, facts::PRESENTATION_FACTS};
-use weft_ingest::jobs::PublicationRef;
+use trove_core::library::views::{DirectoryKey, presets::DATE_TYPE_VIEW};
+use weft_ingest::jobs::{
+    IncrementalDiscovery, JobError, PublicationObject, PublicationRef, SkipReason, SourceTarget,
+    SubmitJob,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rescan {
+    Other,
+    MissingMedia,
+    UnknownSizeMissingMedia,
+    DeletedOther,
+    DeletedSame,
+    WorkOnly,
+}
+
+impl Rescan {
+    fn target(self) -> Target {
+        let mut file = history_file();
+        let mut metadata: Value = serde_json::from_slice(&file.public_metadata).unwrap();
+        if self != Self::DeletedSame {
+            metadata["work"]["external_id"]["value"] = json!("other-work");
+            metadata["media"]["external_id"]["value"] = json!("other-media");
+        }
+        if matches!(
+            self,
+            Self::MissingMedia | Self::UnknownSizeMissingMedia | Self::WorkOnly
+        ) {
+            metadata.as_object_mut().unwrap().remove("media");
+        }
+        if matches!(self, Self::UnknownSizeMissingMedia | Self::WorkOnly) {
+            file.size = None;
+        }
+        file.public_metadata = serde_json::to_vec(&metadata).unwrap();
+        file.version = "v2".into();
+        file
+    }
+}
 
 struct RescanPlugin {
     history: HistoryPlugin,
-    other_owner: Arc<AtomicBool>,
+    rescan: Rescan,
+    changed: Arc<AtomicBool>,
     calls: mpsc::Sender<&'static str>,
 }
 
@@ -28,31 +67,42 @@ impl Plugin for RescanPlugin {
         let initial = listing && request.incremental.start.is_none();
         let mut stream = self.history.discover_stream(call, request).await?;
         let mut frame = stream.next().await.unwrap()?;
-        let other = self.other_owner.load(Ordering::SeqCst);
-        if describe_file {
-            let file = frame.entry.as_option_mut().unwrap();
-            if other {
-                let mut metadata: Value = serde_json::from_slice(&file.public_metadata).unwrap();
-                metadata["work"]["external_id"]["value"] = json!("other-work");
-                metadata["media"]["external_id"]["value"] = json!("other-media");
-                file.public_metadata = serde_json::to_vec(&metadata).unwrap();
-                file.version = "v2".into();
+        let changed = self.changed.load(Ordering::SeqCst);
+        if self.rescan == Rescan::WorkOnly {
+            frame.entry.as_option_mut().unwrap().public_metadata =
+                self.rescan.target().public_metadata;
+        } else if describe_file {
+            if changed {
+                *frame.entry.as_option_mut().unwrap() = self.rescan.target();
             }
             self.calls
-                .send(if other { "describe-v2" } else { "describe-v1" })
+                .send(if changed {
+                    "describe-v2"
+                } else {
+                    "describe-v1"
+                })
                 .unwrap();
         } else if listing {
             if initial {
-                frame.targets.push(history_file());
+                frame.targets.push(if changed {
+                    self.rescan.target()
+                } else {
+                    history_file()
+                });
             } else {
                 // Keep the conflicting placement identical so only ownership can stop Read.
                 frame.targets = vec![Target {
                     id: FILE.into(),
-                    display_name: if other { "earlier.bin" } else { "earlier.tmp" }.into(),
+                    display_name: if changed {
+                        "earlier.bin"
+                    } else {
+                        "earlier.tmp"
+                    }
+                    .into(),
                     ..Default::default()
                 }];
-                if other {
-                    frame.candidate_checkpoint = b"rejected-head".to_vec();
+                if changed {
+                    frame.candidate_checkpoint = b"rescan-head".to_vec();
                 }
             }
         }
@@ -78,6 +128,31 @@ impl Plugin for RescanPlugin {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resolved_rescans_reuse_the_file_and_reject_a_different_owner_before_read() {
+    check_rescan(Rescan::Other).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolved_file_without_media_cannot_overwrite_a_bound_slot() {
+    check_rescan(Rescan::MissingMedia).await;
+    check_rescan(Rescan::UnknownSizeMissingMedia).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolved_owner_conflict_precedes_deletion_suppression() {
+    check_rescan(Rescan::DeletedOther).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolved_deleted_owner_stays_suppressed() {
+    check_rescan(Rescan::DeletedSame).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_media_directory_projects_a_work_without_reading_a_file() {
+    check_rescan(Rescan::WorkOnly).await;
+}
+
+async fn check_rescan(rescan: Rescan) {
     let now = Arc::new(AtomicI64::new(utc_ms("2026-12-15T00:00:00Z")));
     let clock = now.clone();
     let mut host = TestHost::open_with_clock(
@@ -88,20 +163,21 @@ async fn resolved_rescans_reuse_the_file_and_reject_a_different_owner_before_rea
     .await;
     let (listings, requests) = mpsc::channel();
     let (calls, events) = mpsc::channel();
-    let other_owner = Arc::new(AtomicBool::new(false));
+    let changed = Arc::new(AtomicBool::new(false));
     host.attach_plugin(RescanPlugin {
         history: HistoryPlugin {
             provider: CAPABLE_PROVIDER,
             listings,
             read_barrier: None,
         },
-        other_owner: other_owner.clone(),
+        rescan,
+        changed: changed.clone(),
         calls,
     })
     .await;
     let key = history_subscription(&host, SOURCE, None, &[]).await;
     let m = &host.management;
-    let run = async |history: bool, expected: &[&str]| {
+    let run = async |key: &SubscriptionKey, target: &str, history: bool, expected: &[&str]| {
         m.check_subscription_mode_for_test(SPACE, &key.item_id, history)
             .await
             .unwrap();
@@ -115,16 +191,40 @@ async fn resolved_rescans_reuse_the_file_and_reject_a_different_owner_before_rea
         assert!(state.active_command_id.is_none(), "{state:?}");
         assert_eq!(events.try_iter().collect::<Vec<_>>(), expected, "{state:?}");
         let request = requests.try_recv().unwrap();
-        assert_eq!(request.target, SOURCE);
+        assert_eq!(request.target, target);
         assert_eq!(
             matches!(&request.incremental.start, Some(Boundary::Backfill(_))),
             history
         );
         state
     };
-    let first = run(false, &["describe-v1", "read"]).await;
+    let library = Library::local(host.owner.clone(), SPACE);
+    if rescan == Rescan::WorkOnly {
+        let state = run(&key, SOURCE, false, &[]).await;
+        assert_eq!(state.checkpoint, HEAD);
+        let catalog = library.catalog();
+        let works = catalog
+            .works(
+                ItemQuery {
+                    scope: ItemQueryScope::All,
+                    predicate: Default::default(),
+                    order: vec![],
+                },
+                String::new(),
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(works.entries.len(), 1);
+        let work = &works.entries[0].item;
+        assert_eq!(work.title, "Earlier work");
+        assert!(catalog.files_for_work(&work.id).await.unwrap().is_empty());
+        host.close().await;
+        return;
+    }
+    let first = run(&key, SOURCE, false, &["describe-v1", "read"]).await;
     assert_eq!(first.checkpoint, HEAD);
-    let reference = PublicationRef {
+    let reference_for = |key: &SubscriptionKey| PublicationRef {
         namespace: "trove".into(),
         publication_scope: crate::store::jobs::publication_scope(
             &key.item_id,
@@ -135,6 +235,7 @@ async fn resolved_rescans_reuse_the_file_and_reject_a_different_owner_before_rea
         .unwrap(),
         target_key: blake3::hash(FILE.as_bytes()).to_hex().to_string(),
     };
+    let reference = reference_for(&key);
     let publication = async || {
         host._ingest
             .jobs()
@@ -145,7 +246,6 @@ async fn resolved_rescans_reuse_the_file_and_reject_a_different_owner_before_rea
     };
     let original = publication().await;
     assert_eq!(original.source_version, "v1");
-    let library = Library::local(host.owner.clone(), SPACE);
     let unchanged = async || {
         assert_eq!(publication().await, original);
         let file = library.get(original.item_id.clone()).await.unwrap();
@@ -185,7 +285,7 @@ async fn resolved_rescans_reuse_the_file_and_reject_a_different_owner_before_rea
     };
     unchanged().await;
 
-    let history = run(true, &["describe-v1"]).await;
+    let history = run(&key, SOURCE, true, &["describe-v1"]).await;
     assert_eq!(history.checkpoint, HEAD);
     let window = &history.backfills[0];
     assert_eq!(window.history.published, 1);
@@ -197,26 +297,183 @@ async fn resolved_rescans_reuse_the_file_and_reject_a_different_owner_before_rea
     unchanged().await;
 
     now.store(first.next_check_at_ms.unwrap(), Ordering::SeqCst);
-    let next = run(false, &["describe-v1"]).await;
+    let next = run(&key, SOURCE, false, &["describe-v1"]).await;
     assert_eq!(next.checkpoint, b"new-head");
     unchanged().await;
 
-    other_owner.store(true, Ordering::SeqCst);
+    changed.store(true, Ordering::SeqCst);
+    if rescan == Rescan::DeletedOther {
+        // Publish B under a different subscription, then delete its actual catalog member.
+        let peer = history_subscription(&host, PEER, None, &[]).await;
+        let state = run(&peer, PEER, false, &["describe-v2", "read"]).await;
+        assert_eq!(state.checkpoint, HEAD);
+        let other = host
+            ._ingest
+            .jobs()
+            .publication_object(&reference_for(&peer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(other.item_id, original.item_id);
+        delete_publication(&host, &library, &other).await;
+    } else if rescan == Rescan::DeletedSame {
+        delete_publication(&host, &library, &original).await;
+    }
     now.store(next.next_check_at_ms.unwrap(), Ordering::SeqCst);
-    let rejected = run(false, &["describe-v2"]).await;
-    assert_eq!(rejected.checkpoint, next.checkpoint);
+    let rescanned = run(&key, SOURCE, false, &["describe-v2"]).await;
     let latest = m
         .store
         .subscription_history(&key, "", 1, true)
         .await
         .unwrap();
-    let failed = &latest.runs[0];
-    assert_eq!(failed.state, "failed");
-    assert_eq!(
-        failed.error.and_then(|e| e.as_known()),
-        Some(TaskErrorCode::Aborted)
-    );
-    assert_eq!(failed.published, 0);
-    unchanged().await;
+    let result = &latest.runs[0];
+    assert_eq!(result.published, 0);
+    if rescan == Rescan::DeletedSame {
+        assert_eq!(rescanned.checkpoint, b"rescan-head");
+        assert_eq!(result.skipped, 1);
+        let skips = crate::skips::from_wire(result.skipped, &result.skip_counts).unwrap();
+        assert!(
+            skips
+                .iter()
+                .any(|(_, reason, count)| reason == SkipReason::Suppressed && count == 1)
+        );
+        assert_eq!(publication().await, original);
+        assert!(
+            library
+                .catalog()
+                .works_for_file(&original.item_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    } else {
+        assert_eq!(rescanned.checkpoint, next.checkpoint);
+        assert_eq!(result.state, "failed");
+        assert_eq!(
+            result.error.and_then(|e| e.as_known()),
+            Some(TaskErrorCode::Aborted)
+        );
+        unchanged().await;
+    }
+    check_publish_guard(&host, &reference, rescan).await;
     host.close().await;
+}
+
+async fn delete_publication(host: &TestHost, library: &Library, object: &PublicationObject) {
+    let works = library
+        .catalog()
+        .works_for_file(&object.item_id)
+        .await
+        .unwrap();
+    assert_eq!(works.len(), 1);
+    let media = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Parents {
+                    child: object.item_id.clone(),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: vec![],
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(media.entries.len(), 1);
+    let binding = media.entries[0].edge.as_ref().unwrap();
+    let file = object.file.as_ref().unwrap();
+    host.management
+        .delete_member(
+            &TrashScope::library_owner(SPACE).unwrap(),
+            TrashMemberRequest {
+                workspace_id: SPACE.into(),
+                command_id: id(),
+                member: Some(TrashMember {
+                    work_id: works[0].summary.id.clone(),
+                    artifact_id: media.entries[0].item.id.clone(),
+                    binding_id: binding.id.clone(),
+                    file_id: object.item_id.clone(),
+                    file: Some(PublicationFile {
+                        hash: file.hash.clone(),
+                        size: file.size,
+                        media_type: file.media_type.clone(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .into(),
+                origin: Some(TrashOrigin {
+                    view_version: 1,
+                    name: binding.name.clone(),
+                    parent_json: serde_json::to_vec(&DirectoryKey {
+                        library: library.space(),
+                        view: DATE_TYPE_VIEW.into(),
+                        node: "fixture".into(),
+                        groups: Vec::new(),
+                    })
+                    .unwrap(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+// The early guard prevents these targets reaching the final transaction in a normal run.
+async fn check_publish_guard(host: &TestHost, reference: &PublicationRef, rescan: Rescan) {
+    let target = rescan.target();
+    let source = SourceTarget {
+        id: target.id,
+        name: target.display_name,
+        version: target.version,
+        size: target.size,
+        directory: false,
+        public_metadata: target.public_metadata,
+    };
+    let store = &host.management.store;
+    let mut request = SubmitJob {
+        key: crate::store::jobs::job_key(&id()).unwrap(),
+        publication_scope: reference.publication_scope.clone(),
+        target_node: store.node_id.clone(),
+        plugin_id: CAPABLE_PROVIDER.into(),
+        artifact: "v1".into(),
+        space: Library::local(host.owner.clone(), SPACE).space(),
+        parent_item_id: None,
+        source: SOURCE.into(),
+        expected_root: None,
+        incremental: Some(IncrementalDiscovery::Initial),
+        name: "Creator".into(),
+        max_file_bytes: 1024,
+    };
+    let guard = SUBSCRIBED_MEMBER_EXCLUSION;
+    let key = (guard.identity)(&request, &source).unwrap().unwrap();
+    let publish = guard.before_publish.unwrap();
+    let tx = store.begin().await.unwrap();
+    let result = publish(&tx, &request, &source, &key).await;
+    if rescan == Rescan::DeletedSame {
+        assert_eq!(result.unwrap(), Some(SkipReason::Suppressed));
+    } else {
+        assert!(matches!(result, Err(JobError::Conflict)));
+    }
+    if matches!(rescan, Rescan::DeletedSame | Rescan::DeletedOther) {
+        request.publication_scope = id();
+        let unbound = PublicationRef {
+            publication_scope: request.publication_scope.clone(),
+            ..reference.clone()
+        };
+        assert_eq!(
+            publish(&tx, &request, &source, &key).await.unwrap(),
+            Some(SkipReason::Suppressed)
+        );
+        ManagementStore::ensure_unparsed_slot_unbound_in_transaction(&tx, &unbound)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
 }
