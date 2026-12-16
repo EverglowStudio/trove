@@ -51,10 +51,10 @@ async fn rename_existing(f: &DateFixture, file: &str, title: &str) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Edit {
-    OtherDay,
-    EmptyOtherDay,
-    SameDay,
-    MoveIntoDay,
+    RenameElsewhere,
+    RemoveLastElsewhere,
+    RenameFocus,
+    MoveIntoFocus,
 }
 
 async fn retry_day(edit: Edit, spill: bool) {
@@ -96,8 +96,8 @@ async fn retry_day(edit: Edit, spill: bool) {
         Err(CatalogError::NotFound)
     ));
     match edit {
-        Edit::OtherDay => rename_existing(&f, &f.old_file, "renamed.mp4").await,
-        Edit::EmptyOtherDay => {
+        Edit::RenameElsewhere => rename_existing(&f, &f.old_file, "renamed.mp4").await,
+        Edit::RemoveLastElsewhere => {
             let old = lookup_path(catalog, mount, &f.root, CONTROL).await.unwrap();
             let selected = catalog
                 .selected_derived_file(mount, old.stamp())
@@ -106,13 +106,13 @@ async fn retry_day(edit: Edit, spill: bool) {
                 .unwrap();
             f.namespace.remove_file(&id(), &selected).await.unwrap();
         }
-        Edit::SameDay => {
+        Edit::RenameFocus => {
             // The added edges and subsequent existing-edge edit cannot be
             // scoped together. The retry must read beyond the clean prefix.
             publish(&f.library, &owner, &path, "extra.mp4", b"extra", JULY_01).await;
             rename_existing(&f, &focus, "renamed.mp4").await;
         }
-        Edit::MoveIntoDay => set_import_time(&f.library, &f.old_file, JULY_02).await,
+        Edit::MoveIntoFocus => set_import_time(&f.library, &f.old_file, JULY_02).await,
     }
     probe.resume.notify_one();
     assert!(refresh.await.unwrap());
@@ -136,18 +136,18 @@ async fn retry_day(edit: Edit, spill: bool) {
     assert_eq!(root.canonical_item_id, next.generation_id);
     {
         let builds = probe.builds.lock().unwrap();
-        let reusable = matches!(edit, Edit::OtherDay | Edit::EmptyOtherDay);
+        let reusable = matches!(edit, Edit::RenameElsewhere | Edit::RemoveLastElsewhere);
         assert_eq!(builds.len(), 2);
         assert_eq!(builds[0].outcome, DerivedBuildOutcome::Stale);
         assert_eq!(builds[1].outcome, DerivedBuildOutcome::Ready);
         assert_eq!(builds[0].decision, DerivedBuildDecision::RootAppend);
         assert!(builds.iter().all(|b| b.metrics.product_pages >= 2));
-        if edit == Edit::EmptyOtherDay {
+        if edit == Edit::RemoveLastElsewhere {
             assert_eq!(builds[1].decision, DerivedBuildDecision::Partial);
             assert_eq!(builds[1].metrics.merged_root_pages, 0);
         }
         let completed = probe.completed.lock().unwrap();
-        if edit == Edit::MoveIntoDay {
+        if edit == Edit::MoveIntoFocus {
             assert_eq!(builds[1].decision, DerivedBuildDecision::Full);
             assert_eq!(completed.len(), 1);
         } else {
@@ -173,18 +173,18 @@ async fn retry_day(edit: Edit, spill: bool) {
     assert_eq!(
         actual.1.values().filter(|e| e.file.is_some()).count(),
         MAX_PAGE as usize
-            + usize::from(edit != Edit::EmptyOtherDay)
-            + usize::from(edit == Edit::SameDay)
+            + usize::from(edit != Edit::RemoveLastElsewhere)
+            + usize::from(edit == Edit::RenameFocus)
     );
     assert!(actual.1["2026-07-02"].semantic_mtime_ns.is_some());
     let changed = match edit {
-        Edit::OtherDay => RENAMED,
-        Edit::EmptyOtherDay => {
+        Edit::RenameElsewhere => RENAMED,
+        Edit::RemoveLastElsewhere => {
             assert!(!actual.1.contains_key("2026-07-01"));
             "2026-07-02/fixture. focus.mp4"
         }
-        Edit::SameDay => "2026-07-02/fixture. renamed.mp4",
-        Edit::MoveIntoDay => "2026-07-02/fixture. old.mp4",
+        Edit::RenameFocus => "2026-07-02/fixture. renamed.mp4",
+        Edit::MoveIntoFocus => "2026-07-02/fixture. old.mp4",
     };
     assert!(actual.1[changed].file.is_some());
     let snapshot = f.pin().await;
@@ -201,27 +201,27 @@ async fn retry_day(edit: Edit, spill: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_retry_reuses_a_completed_day_after_another_day_changes() {
-    Box::pin(retry_day(Edit::OtherDay, false)).await;
+    Box::pin(retry_day(Edit::RenameElsewhere, false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_retry_replays_an_anonymous_spill_from_the_first_page() {
-    Box::pin(retry_day(Edit::OtherDay, true)).await;
+    Box::pin(retry_day(Edit::RenameElsewhere, true)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_retry_relists_the_calendar_after_deleting_the_last_file_of_another_day() {
-    Box::pin(retry_day(Edit::EmptyOtherDay, false)).await;
+    Box::pin(retry_day(Edit::RemoveLastElsewhere, false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_retry_recomputes_a_day_renamed_after_its_last_page() {
-    Box::pin(retry_day(Edit::SameDay, false)).await;
+    Box::pin(retry_day(Edit::RenameFocus, false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_retry_discards_the_day_on_a_full_refresh_after_a_move() {
-    Box::pin(retry_day(Edit::MoveIntoDay, false)).await;
+    Box::pin(retry_day(Edit::MoveIntoFocus, false)).await;
 }
 
 async fn cancel_after_days(days: &[u8]) {
