@@ -48,6 +48,7 @@ impl Staged {
         owner: &Management,
         catalog: &Catalog,
         requested: Vec<(Key, RestartSpec, PluginHandle)>,
+        slots: &mut ProcessReservation,
     ) -> Result<()> {
         let loader = catalog.load_executor.clone();
         let version = self.version.clone();
@@ -59,7 +60,7 @@ impl Staged {
                 continue;
             }
             let input = (spec.in_executor(&path), None);
-            let registered = owner.launch_in(&self.group, input).await?;
+            let registered = owner.launch_in(&self.group, input, Some(slots)).await?;
             let candidate = registered.handle.manifest();
             let provider = original.manifest();
             if candidate.metadata != provider.metadata
@@ -126,6 +127,7 @@ impl Management {
         version: &str,
         group: Option<PluginRegistry>,
         requested: Vec<(Key, RestartSpec, PluginHandle)>,
+        slots: &mut ProcessReservation,
     ) -> Result<Staged> {
         let mut staged = Staged {
             version: version.into(),
@@ -134,7 +136,7 @@ impl Management {
             additions: Default::default(),
             required: requested.iter().map(|(key, _, _)| key.clone()).collect(),
         };
-        if let Err(error) = staged.prepare(self, catalog, requested).await {
+        if let Err(error) = staged.prepare(self, catalog, requested, slots).await {
             staged.discard().await;
             return Err(error);
         }
@@ -145,9 +147,10 @@ impl Management {
         &self,
         catalog: &Catalog,
         key: &Key,
+        version: &str,
         candidate: Option<&RegisteredPlugin>,
+        slots: &mut ProcessReservation,
     ) -> Result<Option<Staged>> {
-        let version = &catalog.index.executor;
         if version == store::BUILTIN {
             return Ok(None);
         }
@@ -156,9 +159,12 @@ impl Management {
             .or_else(|| table.version(&key.0, &key.1))
             .ok_or_else(invalid)?;
         let requested = vec![source(key, plugin)?];
-        let group = table.executors.get(version).cloned().ok_or_else(invalid)?;
+        let group = table.executors.get(version).cloned();
+        if group.is_none() && catalog.index.executor == version {
+            return Err(Error::Conflict);
+        }
         drop(table);
-        self.stage_group(catalog, version, Some(group), requested)
+        self.stage_group(catalog, version, group, requested, slots)
             .await
             .map(Some)
     }
@@ -167,8 +173,8 @@ impl Management {
         &self,
         catalog: &Catalog,
         table: &mut plugins::PluginTable,
+        usage: &Counts,
     ) -> Result<()> {
-        let usage = self.plugin_usage().await?;
         let index = &catalog.index;
         for (version, id, artifact) in usage.executors.keys() {
             if !index.executors.contains(version)
@@ -180,7 +186,13 @@ impl Management {
                 return Err(invalid());
             }
         }
-        for version in index.executors.iter().filter(|v| *v != store::BUILTIN) {
+        let mut versions: Vec<_> = index
+            .executors
+            .iter()
+            .filter(|v| *v != store::BUILTIN)
+            .collect();
+        versions.sort_by_key(|&v| v != &index.executor);
+        for version in versions {
             let requested = index
                 .entries
                 .iter()
@@ -202,7 +214,16 @@ impl Management {
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
-            match self.stage_group(catalog, version, None, requested).await {
+            if requested.is_empty() && version != &index.executor {
+                continue;
+            }
+            let Ok(mut slots) = self.host.reserve_processes(requested.len()) else {
+                continue;
+            };
+            match self
+                .stage_group(catalog, version, None, requested, &mut slots)
+                .await
+            {
                 Ok(staged) => staged.install(table).await,
                 // Keep the index and all pins, even when the selected executable
                 // is missing. Management must be able to select a healthy build.
@@ -279,16 +300,36 @@ impl Management {
                 if table.current.is_empty() {
                     return Err(invalid());
                 }
+                let group = table.executors.get(&version).cloned();
+                let existing = if let Some(group) = &group {
+                    let replicas = group.plugins.lock().await;
+                    table
+                        .current
+                        .iter()
+                        .filter(|(id, p)| {
+                            replicas.retained.contains_key(&(
+                                (*id).clone(),
+                                p.handle.manifest().artifact.clone(),
+                            ))
+                        })
+                        .count()
+                } else {
+                    0
+                };
+                let count = table.current.len() - existing;
+                drop(table);
+                let protected = next.defaults().into_iter().collect();
+                let mut slots = owner.reserve_slots(catalog, count, &protected).await?;
+                let table = owner.plugins.lock().await;
                 let requested = table
                     .current
                     .iter()
                     .map(|(id, p)| source(&(id.clone(), p.handle.manifest().artifact.clone()), p))
                     .collect::<Result<Vec<_>>>()?;
-                let group = table.executors.get(&version).cloned();
                 drop(table);
                 Some(
                     owner
-                        .stage_group(catalog, &version, group, requested)
+                        .stage_group(catalog, &version, group, requested, &mut slots)
                         .await?,
                 )
             } else {
@@ -340,6 +381,7 @@ impl Management {
                 unused.discard().await;
             }
             let (mut report, old) = committed?;
+            owner.residency.changed();
             let path = catalog.path.clone();
             let synced = tokio::task::spawn_blocking(move || {
                 File::open(path.parent().expect("registry directory"))?.sync_all()

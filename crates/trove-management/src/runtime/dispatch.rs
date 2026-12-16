@@ -182,15 +182,12 @@ async fn dispatch(
             .placement
             .as_ref()
             .is_some_and(|p| p.artifact().is_none());
-    if !(download || tail)
-        || download
-            && !manager
-                .plugins
-                .lock()
-                .await
-                .version(&binding.request.plugin_id, &binding.request.artifact)
-                .is_some()
-    {
+    if !(download || tail) {
+        return Ok(());
+    }
+    // Missing generations keep their original intent. One unavailable
+    // release must not prevent unrelated recoveries or management startup.
+    if download && manager.ensure_binding_generation(binding).await.is_err() {
         return Ok(());
     }
     let processor = if let Some(placement) = &binding.placement {

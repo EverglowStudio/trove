@@ -12,7 +12,11 @@ use std::{
 };
 
 mod executors;
+mod residency;
+mod source;
 pub use executors::{ExecutorVersion, ExecutorVersions};
+pub(super) use residency::Residency;
+use weft_plugin_host::ProcessReservation;
 
 pub type PluginInput = (Registration, Option<Declaration>);
 type Key = (String, String);
@@ -73,6 +77,9 @@ struct Index {
 
 pub(super) struct Catalog {
     load_executor: executors::Loader,
+    sources: source::Sources,
+    unavailable: BTreeMap<Key, &'static str>,
+    idle: BTreeMap<(String, Key), tokio::time::Instant>,
     path: PathBuf,
     index: Index,
 }
@@ -136,7 +143,7 @@ impl Index {
         Ok(())
     }
 
-    fn read(path: &Path, initial: &BTreeMap<Key, PluginInput>) -> Result<Self> {
+    fn read(path: &Path, initial: &BTreeMap<Key, source::Base>) -> Result<Self> {
         let value = match fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| invalid())?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self {
@@ -201,13 +208,17 @@ impl Management {
         &self,
         registry: &PluginRegistry,
         (registration, declaration): PluginInput,
+        reservation: Option<&mut ProcessReservation>,
     ) -> Result<RegisteredPlugin> {
         let (id, artifact) = key(&registration);
         let (browser_credentials, capture_account_policy) =
             validate_declaration(declaration, &id, &artifact)?;
         let restart_spec = RestartSpec::from_registration(&registration);
         let uses_scratch = plugins::registration_uses_scratch(&registration);
-        let handle = registry.launch(registration).await?;
+        let handle = match reservation {
+            Some(slots) => registry.launch_reserved(registration, slots).await?,
+            None => registry.launch(registration).await?,
+        };
         let metadata = ProviderManifestMetadata::parse(&handle.manifest().metadata);
         if self.stop.is_cancelled() || metadata.is_err() || handle.is_stopped() {
             let _ = registry.unload(&id, &artifact).await;
@@ -235,7 +246,7 @@ impl Management {
         &self,
         path: PathBuf,
         base: Vec<PluginInput>,
-        load: impl Fn(&str) -> Result<PluginInput> + Send + 'static,
+        load: impl Fn(&str) -> Result<PluginInput> + Send + Sync + 'static,
     ) -> Result<()> {
         self.restore_nas_plugin_versions(path, base, load, |_| Err(invalid()))
             .await
@@ -245,7 +256,7 @@ impl Management {
         &self,
         path: PathBuf,
         base: Vec<PluginInput>,
-        load: impl Fn(&str) -> Result<PluginInput> + Send + 'static,
+        load: impl Fn(&str) -> Result<PluginInput> + Send + Sync + 'static,
         load_executor: impl Fn(&str) -> Result<PathBuf> + Send + Sync + 'static,
     ) -> Result<()> {
         let _work = self.admit_work()?;
@@ -253,76 +264,87 @@ impl Management {
         if guard.is_some() || !self.plugins.lock().await.current.is_empty() {
             return Err(Error::Conflict);
         }
-        let (catalog, inputs) = tokio::task::spawn_blocking(move || {
-            let mut initial = BTreeMap::new();
-            for input in base {
-                if initial.insert(key(&input.0), input).is_some() {
-                    return Err(invalid());
-                }
-            }
-            let index = Index::read(&path, &initial)?;
-            let mut inputs = Vec::new();
-            for entry in &index.entries {
-                let input = if entry.release.is_empty() {
-                    initial.remove(&entry.key).ok_or_else(invalid)
-                } else {
-                    load(&entry.release)
-                };
-                match input {
-                    Ok(input) if key(&input.0) == entry.key => inputs.push((entry.clone(), input)),
-                    _ if !entry.current => continue,
-                    _ => return Err(invalid()),
-                }
-            }
-            if initial.keys().any(|key| {
+        let usage = self.plugin_usage().await?;
+        let mut catalog = tokio::task::spawn_blocking(move || {
+            let sources = source::Sources::new(base, load)?;
+            let index = Index::read(&path, &sources.base)?;
+            if sources.base.keys().any(|key| {
                 !index
-                    .retired
+                    .entries
                     .iter()
+                    .chain(&index.retired)
                     .any(|entry| &entry.key == key && entry.release.is_empty())
             }) {
                 return Err(invalid());
             }
-            Ok((
-                Catalog {
-                    path,
-                    index,
-                    load_executor: Arc::new(load_executor),
-                },
-                inputs,
-            ))
+            Ok::<_, Error>(Catalog {
+                path,
+                index,
+                sources,
+                unavailable: Default::default(),
+                idle: Default::default(),
+                load_executor: Arc::new(load_executor),
+            })
         })
         .await??;
-        let mut launches =
-            futures::stream::iter(inputs.into_iter().map(|(entry, input)| async move {
-                (entry, self.launch_in(&self.registry, input).await)
+        let mut table = plugins::PluginTable::default();
+        // An unselected release is allowed to be broken. Never let it take
+        // the last slot needed for an active default, or substitute a default
+        // for a missing pin.
+        for current in [true, false] {
+            let inputs = catalog
+                .index
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.current == current && (current || usage.plugins.contains_key(&entry.key))
+                })
+                .cloned();
+            let sources = &catalog.sources;
+            let mut launches = futures::stream::iter(inputs.map(|entry| async move {
+                let result = async {
+                    let input = sources.read(&entry).await?;
+                    self.launch_in(&self.registry, input, None).await
+                }
+                .await;
+                (entry, result)
             }))
             .buffer_unordered(8);
-        let mut table = plugins::PluginTable::default();
-        while let Some((entry, result)) = launches.next().await {
-            // An inactive build may be the very reason the operator rolled back.
-            // Its pins remain durable and unavailable, never rebound to the default.
-            let plugin = match result {
-                Ok(plugin) => plugin,
-                Err(_) if !entry.current => continue,
-                Err(error) => return Err(error),
-            };
-            validate_view(&table, &plugin)?;
-            if entry.current {
-                table.current.insert(entry.key.0, plugin);
-            } else {
-                table.retained.insert(entry.key, plugin);
+            while let Some((entry, result)) = launches.next().await {
+                match result {
+                    Ok(plugin) => {
+                        if let Err(error) = validate_view(&table, &plugin) {
+                            let _ = self.registry.unload(&entry.key.0, &entry.key.1).await;
+                            if current {
+                                return Err(error);
+                            }
+                            catalog.unavailable.insert(entry.key, "failed");
+                        } else if current {
+                            table.current.insert(entry.key.0, plugin);
+                        } else {
+                            table.retained.insert(entry.key, plugin);
+                        }
+                    }
+                    Err(error) if !current => {
+                        catalog
+                            .unavailable
+                            .insert(entry.key, source::failure(&error));
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
         for (id, plugin) in &table.current {
             self.diagnostics
                 .register(id, plugin.metadata.diagnostics.clone());
         }
-        self.restore_executors(&catalog, &mut table).await?;
+        self.restore_executors(&catalog, &mut table, &usage).await?;
         let defaults = catalog.index.selection(&table);
         let ids = defaults.plugins.keys().cloned().collect::<Vec<_>>();
         *self.store.plugin_defaults.write().await = Some(defaults);
         *self.plugins.lock().await = table;
         *guard = Some(catalog);
+        self.residency.start(self);
         drop(guard);
         for id in ids {
             self.dispatch_recovery(Some(id)).await?;
@@ -334,9 +356,7 @@ impl Management {
     pub async fn plugin_versions(&self) -> Result<PluginVersions> {
         let guard = self.registration_lock.lock().await;
         let catalog = guard.as_ref().ok_or_else(invalid)?;
-        let usage = self.plugin_usage().await?;
-        let plugins = self.plugins.lock().await;
-        report(&catalog.index, &plugins, &usage.plugins)
+        self.status_locked(catalog).await
     }
 
     pub async fn activate_plugin_version(
@@ -381,14 +401,13 @@ impl Management {
             // A caller may lose the response after the atomic commit but before
             // deleting the sealed directory. Only return its exact original release.
             if retire && let Some(old) = next.retired.iter().find(|old| old.key == k) {
-                let usage = owner.plugin_usage().await?;
-                let table = owner.plugins.lock().await;
-                let mut status = report(&catalog.index, &table, &usage.plugins)?;
+                let mut status = owner.status_locked(catalog).await?;
                 status.retired = old.release.clone();
                 return Ok(status);
             }
+            let mut input = None;
             let entry = match change {
-                Change::Activate(release, input) => {
+                Change::Activate(release, fresh) => {
                     if release.is_empty()
                         || next
                             .retired
@@ -406,7 +425,7 @@ impl Management {
                         release,
                         current: true,
                     };
-                    candidate = Some(owner.launch_in(&owner.registry, *input).await?);
+                    input = Some(*fresh);
                     entry
                 }
                 Change::Select | Change::Retire => {
@@ -417,9 +436,6 @@ impl Management {
                         .ok_or(Error::NotFound)?;
                     if retire && next.entries[pos].current {
                         return Err(Error::Conflict);
-                    }
-                    if !retire {
-                        owner.registry.pinned(&k.0, &k.1).await?;
                     }
                     next.entries.remove(pos)
                 }
@@ -440,8 +456,25 @@ impl Management {
             let mut staged = None;
             let result = async {
                 if !retire {
+                    let executor = catalog.index.executor.clone();
+                    let mut slots = owner.reserve_generation(catalog, &k, &executor).await?;
+                    candidate = if let Some(input) = input {
+                        Some(
+                            owner
+                                .launch_in(&owner.registry, input, Some(&mut slots))
+                                .await?,
+                        )
+                    } else {
+                        owner.load_generation(catalog, &entry, &mut slots).await?
+                    };
                     staged = owner
-                        .prepare_plugin_executor(catalog, &k, candidate.as_ref())
+                        .prepare_plugin_executor(
+                            catalog,
+                            &k,
+                            &executor,
+                            candidate.as_ref(),
+                            &mut slots,
+                        )
                         .await?;
                 }
                 owner
@@ -456,7 +489,7 @@ impl Management {
                 drop(unused);
                 let _ = owner.host.remove_version(&k.0, &k.1).await;
             }
-            let (mut report, attached) = result?;
+            let attached = result?;
             let path = catalog.path.clone();
             let synced = tokio::task::spawn_blocking(move || {
                 File::open(path.parent().expect("index directory"))?.sync_all()
@@ -468,11 +501,15 @@ impl Management {
                     owner.host.remove_version(&k.0, &k.1).await?;
                 }
                 released?;
-                report.retired = entry.release;
             } else {
                 owner.wake_subscription_scheduler();
+                owner.residency.changed();
             }
             synced??;
+            let mut report = owner.status_locked(catalog).await?;
+            if retire {
+                report.retired = entry.release;
+            }
             Ok(report)
         })
         .await?
@@ -486,7 +523,7 @@ impl Management {
         candidate: &mut Option<RegisteredPlugin>,
         retire: bool,
         staged: &mut Option<executors::Staged>,
-    ) -> Result<(PluginVersions, bool)> {
+    ) -> Result<bool> {
         // Admission holds a read guard through binding commit, or the subscription
         // gate through selection and creation of a frozen subscription attempt.
         let _subscription = self.store.subscription_gate.lock().await;
@@ -503,9 +540,10 @@ impl Management {
         if retire && (selected.is_some_and(in_use) || executors::in_use_for(&table, k).await) {
             return Err(Error::Conflict);
         }
-        let usage = self.plugin_usage().await?;
         if retire
-            && usage
+            && self
+                .plugin_usage()
+                .await?
                 .plugins
                 .get(k)
                 .is_some_and(|u| u.active != 0 || u.pending != 0)
@@ -560,8 +598,9 @@ impl Management {
         }
         *defaults = Some(next.selection(&table));
         catalog.index = next;
-        let status = report(&catalog.index, &table, &usage.plugins)?;
-        Ok((status, attached))
+        catalog.unavailable.remove(k);
+        catalog.idle.retain(|(_, key), _| key != k);
+        Ok(attached)
     }
 }
 
@@ -577,58 +616,4 @@ fn healthy(plugin: &RegisteredPlugin) -> bool {
 
 fn in_use(plugin: &RegisteredPlugin) -> bool {
     plugin.active_respawn.is_some() || !plugin.handle.is_exclusively_held()
-}
-
-fn report(
-    index: &Index,
-    table: &plugins::PluginTable,
-    usage: &BTreeMap<Key, plugin_usage::Usage>,
-) -> Result<PluginVersions> {
-    let mut versions = Vec::new();
-    for entry in &index.entries {
-        let (id, artifact) = &entry.key;
-        let plugin = table.version(id, artifact);
-        let healthy = plugin.is_some_and(|plugin| {
-            !plugin.handle.is_stopped()
-                && !plugin.detached_from_host
-                && plugin.quarantine_failure.is_none()
-        });
-        let live = usage.get(&entry.key);
-        let active = live.map_or(0, |u| u.active);
-        let pending = live.map_or(0, |u| u.pending);
-        let mut blockers = Vec::new();
-        if entry.current {
-            blockers.push("current".into());
-        }
-        if active != 0 {
-            blockers.push("active".into());
-        }
-        if pending != 0 {
-            blockers.push("recovery".into());
-        }
-        if plugin.is_none() {
-            blockers.push("unavailable".into());
-        }
-        if plugin.is_some_and(in_use) {
-            blockers.push("in_use".into());
-        }
-        versions.push(PluginVersion {
-            plugin_id: id.clone(),
-            artifact: artifact.clone(),
-            release: entry.release.clone(),
-            current: entry.current,
-            healthy,
-            state: if healthy { "resident" } else { "failed" }.into(),
-            replicas: 0,
-            active,
-            pending,
-            oldest_ms: live.and_then(|u| u.oldest_ms),
-            blockers,
-        });
-    }
-    Ok(PluginVersions {
-        capacity: PluginCapacity::default(),
-        versions,
-        retired: String::new(),
-    })
 }

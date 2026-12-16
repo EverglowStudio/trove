@@ -1,0 +1,325 @@
+//! Process eviction is reversible. It never changes the durable selection,
+//! authorizes release deletion or fabricates a replacement for a pinned job.
+use super::*;
+use std::sync::{OnceLock, Weak};
+use tokio::{
+    sync::{Notify, OwnedMutexGuard},
+    time::Instant,
+};
+
+type Groups = BTreeMap<String, OwnedMutexGuard<plugins::PluginTable>>;
+type Slot = (String, Key);
+const REUSE: Duration = Duration::from_secs(15);
+const SWEEP: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+pub(in crate::runtime) struct Residency {
+    owner: OnceLock<Weak<Management>>,
+    wake: Arc<Notify>,
+    pub(in crate::runtime) task: OnceLock<Completion<()>>,
+}
+
+/// The job future can finish through any error or cancellation branch.
+pub(in crate::runtime) struct Release(Arc<Notify>);
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+impl Residency {
+    pub(in crate::runtime) fn attach(&self, owner: &Arc<Management>) {
+        let _ = self.owner.set(Arc::downgrade(owner));
+    }
+
+    pub(in crate::runtime) fn release(&self) -> Option<Release> {
+        self.task.get().map(|_| Release(self.wake.clone()))
+    }
+
+    pub(super) fn manager(&self) -> Result<Arc<Management>> {
+        self.owner
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or(Error::Closed)
+    }
+
+    pub(super) fn changed(&self) {
+        self.wake.notify_one();
+    }
+
+    pub(super) fn start(&self, management: &Management) {
+        let manager = self.owner.get().expect("attached management").clone();
+        let stop = management.stop.clone();
+        let wake = self.wake.clone();
+        let task = owned(
+            async move {
+                let mut delay = SWEEP;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => break,
+                        _ = wake.notified() => {},
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    let Some(manager) = manager.upgrade() else {
+                        break;
+                    };
+                    // Coalesce rapid completions. Continuous traffic must not defer
+                    // the first pass forever.
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    }
+                    delay = SWEEP;
+                    let Ok(_work) = manager.admit_work() else {
+                        continue;
+                    };
+                    let mut guard = manager.registration_lock.lock().await;
+                    if let Some(catalog) = guard.as_mut() {
+                        if manager.collect(catalog, Sweep::Idle).await.is_err() {
+                            tracing::warn!("idle plugin reclamation deferred");
+                        }
+                        if !catalog.idle.is_empty() {
+                            delay = REUSE;
+                        }
+                    }
+                }
+                Ok(())
+            },
+            "plugin_residency",
+            &management.logging,
+            management.failures.clone(),
+        );
+        let _ = self.task.set(task);
+    }
+}
+
+enum Sweep<'a> {
+    Idle,
+    All,
+    Pressure(usize, &'a BTreeSet<Key>),
+}
+
+async fn lock_groups(table: &plugins::PluginTable) -> Groups {
+    let mut groups = Groups::new();
+    for (version, group) in &table.executors {
+        groups.insert(version.clone(), group.plugins.clone().lock_owned().await);
+    }
+    groups
+}
+
+// Fence every registry before looking at SQL. A borrower can commit a pin
+// before releasing the last handle, including a handle from an older process.
+fn unborrowed(table: &plugins::PluginTable, groups: &Groups, k: &Key) -> bool {
+    !table.version(&k.0, &k.1).is_some_and(in_use)
+        && !groups
+            .values()
+            .any(|g| g.retained.get(k).is_some_and(in_use))
+}
+
+fn candidates(index: &Index, table: &plugins::PluginTable, groups: &Groups) -> Vec<Slot> {
+    let mut out = vec![];
+    for e in &index.entries {
+        let k = &e.key;
+        if !unborrowed(table, groups, k) {
+            continue;
+        }
+        if !e.current && table.retained.get(k).is_some_and(healthy) {
+            out.push((store::BUILTIN.into(), k.clone()));
+        }
+        for (executor, group) in groups {
+            if (!e.current || executor != &index.executor)
+                && group.retained.get(k).is_some_and(healthy)
+            {
+                out.push((executor.clone(), k.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn unpinned(usage: &plugin_usage::Counts, (exec, k): &Slot) -> bool {
+    if exec == store::BUILTIN {
+        !usage.plugins.contains_key(k)
+    } else {
+        !usage
+            .executors
+            .contains_key(&(exec.clone(), k.0.clone(), k.1.clone()))
+    }
+}
+
+impl Management {
+    /// Explicitly recheck idle generations, without retiring their releases.
+    pub async fn reclaim_idle_plugins(&self) -> Result<PluginVersions> {
+        let owner = self.residency.manager()?;
+        tokio::spawn(async move {
+            let _work = owner.admit_work()?;
+            let mut lock = owner.registration_lock.lock().await;
+            let catalog = lock.as_mut().ok_or_else(invalid)?;
+            owner.collect(catalog, Sweep::All).await?;
+            owner.status_locked(catalog).await
+        })
+        .await?
+    }
+
+    pub(super) async fn reserve_slots(
+        &self,
+        catalog: &mut Catalog,
+        count: usize,
+        protect: &BTreeSet<Key>,
+    ) -> Result<ProcessReservation> {
+        match self.host.reserve_processes(count) {
+            Err(weft_plugin_host::Error::Capacity) => {
+                self.collect(catalog, Sweep::Pressure(count, protect))
+                    .await?;
+                Ok(self.host.reserve_processes(count)?)
+            }
+            other => Ok(other?),
+        }
+    }
+
+    async fn collect(&self, catalog: &mut Catalog, mode: Sweep<'_>) -> Result<()> {
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        let slots = {
+            // Same lock order as a durable version change. No process I/O
+            // is performed while admission or plugin lookup is fenced.
+            let _gate = self.store.subscription_gate.lock().await;
+            let _defaults = self.store.plugin_defaults.write().await;
+            let mut table = self.plugins.lock().await;
+            let mut groups = lock_groups(&table).await;
+            let mut eligible = candidates(&catalog.index, &table, &groups);
+            if eligible.is_empty() {
+                catalog.idle.clear();
+                return Ok(());
+            }
+            let usage = self.plugin_usage().await?;
+            eligible.retain(|slot| unpinned(&usage, slot));
+            let now = Instant::now();
+            catalog.idle.retain(|k, _| eligible.contains(k));
+            for slot in &eligible {
+                catalog.idle.entry(slot.clone()).or_insert(now);
+            }
+            match mode {
+                Sweep::All => {}
+                Sweep::Idle => eligible.retain(|k| now.duration_since(catalog.idle[k]) >= REUSE),
+                Sweep::Pressure(needed, protect) => {
+                    let c = self.host.process_capacity();
+                    let free = c.limit - (c.resident + c.exiting + c.starting + c.reserved);
+                    eligible.retain(|(_, k)| !protect.contains(k));
+                    eligible.sort_by_key(|slot| (catalog.idle[slot], slot.0 == store::BUILTIN));
+                    eligible.truncate(needed.saturating_sub(free));
+                }
+            }
+            for slot @ (exec, k) in &eligible {
+                let map = if exec == store::BUILTIN {
+                    &mut table.retained
+                } else {
+                    &mut groups.get_mut(exec).expect("locked group").retained
+                };
+                map.remove(k);
+                catalog.idle.remove(slot);
+            }
+            eligible
+        };
+        let mut exits = futures::stream::iter(slots.into_iter().map(
+            |(executor, (id, artifact))| async move {
+                if executor == store::BUILTIN {
+                    self.host.unload_version(&id, &artifact).await
+                } else {
+                    self.host.unload_executor(&executor, &id, &artifact).await
+                }
+            },
+        ))
+        .buffer_unordered(64);
+        let mut first = None;
+        while let Some(result) = exits.next().await {
+            if let Err(err) = result {
+                first.get_or_insert(err);
+            }
+        }
+        first.map_or(Ok(()), |err| Err(err.into()))
+    }
+
+    pub(super) async fn status_locked(&self, catalog: &Catalog) -> Result<PluginVersions> {
+        let table = self.plugins.lock().await;
+        let groups = lock_groups(&table).await;
+        let eligible = candidates(&catalog.index, &table, &groups);
+        let usage = self.plugin_usage().await?;
+        let raw = self.host.process_capacity();
+        let mut capacity = PluginCapacity {
+            limit: raw.limit as u64,
+            resident: raw.resident as u64,
+            starting: raw.starting as u64,
+            exiting: raw.exiting as u64,
+            reserved: raw.reserved as u64,
+            executor_replicas: raw.executor_replicas as u64,
+            stored_only: 0,
+            reclaimable: eligible
+                .iter()
+                .filter(|slot| unpinned(&usage, slot))
+                .count() as u64,
+            processes_per_update: 1 + u64::from(catalog.index.executor != store::BUILTIN),
+        };
+        let mut versions = Vec::new();
+        for entry in &catalog.index.entries {
+            let (id, artifact) = &entry.key;
+            let plugin = table.version(id, artifact);
+            let healthy = plugin.is_some_and(healthy);
+            let replicas = groups
+                .values()
+                .filter(|g| g.retained.get(&entry.key).is_some_and(super::healthy))
+                .count() as u64;
+            let state = match plugin {
+                Some(_) if healthy => "resident",
+                Some(_) => "failed",
+                None => catalog
+                    .unavailable
+                    .get(&entry.key)
+                    .copied()
+                    .unwrap_or("stored"),
+            };
+            if state == "stored" && replicas == 0 {
+                capacity.stored_only += 1;
+            }
+            let live = usage.plugins.get(&entry.key);
+            let active = live.map_or(0, |u| u.active);
+            let pending = live.map_or(0, |u| u.pending);
+            let mut blockers = Vec::new();
+            if entry.current {
+                blockers.push("current".into());
+            }
+            if active != 0 {
+                blockers.push("active".into());
+            }
+            if pending != 0 {
+                blockers.push("recovery".into());
+            }
+            if matches!(state, "missing" | "failed") {
+                blockers.push("unavailable".into());
+            }
+            if !unborrowed(&table, &groups, &entry.key) {
+                blockers.push("in_use".into());
+            }
+            versions.push(PluginVersion {
+                plugin_id: id.clone(),
+                artifact: artifact.clone(),
+                release: entry.release.clone(),
+                current: entry.current,
+                healthy,
+                state: state.into(),
+                replicas,
+                active,
+                pending,
+                oldest_ms: live.and_then(|u| u.oldest_ms),
+                blockers,
+            });
+        }
+        Ok(PluginVersions {
+            capacity,
+            versions,
+            retired: String::new(),
+        })
+    }
+}

@@ -165,7 +165,7 @@ impl RestartSpec {
         spec.to_registration()
     }
 
-    fn to_registration(&self) -> Registration {
+    pub(super) fn to_registration(&self) -> Registration {
         let mut executable = Executable::new(&self.path);
         executable.args.clone_from(&self.args);
         executable.env.clone_from(&self.env);
@@ -380,6 +380,17 @@ impl PluginRegistry {
             .get(version)
             .cloned()
             .ok_or(Error::Conflict)
+    }
+
+    pub(super) async fn launch_reserved(
+        &self,
+        reg: Registration,
+        reservation: &mut weft_plugin_host::ProcessReservation,
+    ) -> std::result::Result<PluginHandle, weft_plugin_host::Error> {
+        match &self.executor {
+            None => reservation.register_version(reg).await,
+            Some((version, _)) => reservation.register_executor(version, reg).await,
+        }
     }
 
     pub(super) async fn launch(

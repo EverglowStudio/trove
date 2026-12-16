@@ -140,19 +140,7 @@ impl Management {
         // the live PluginHandle AFTER scratch admission so waiting jobs pick up any
         // respawn that happened while waiting.
         if !terminal_receipt {
-            let plugins = self.plugins.lock().await;
-            if plugins
-                .version(&binding.request.plugin_id, &binding.request.artifact)
-                .is_none()
-            {
-                return Err(
-                    if plugins.current.contains_key(&binding.request.plugin_id) {
-                        Error::Conflict
-                    } else {
-                        Error::NotFound
-                    },
-                );
-            }
+            self.ensure_binding_generation(&binding).await?;
         }
         let publications = if binding.request.incremental.is_none() && self.store.has_catalog() {
             Some(self.publication_consumer(&binding).await)
@@ -239,11 +227,13 @@ impl Management {
                 },
             };
             let failures = self.failures.clone();
+            let release = self.residency.release();
             let execution = Execution {
                 recovered_placement: (!explicit_start && processor.is_some() && published)
                     .then(|| request.clone()),
                 done: owned_with_origin(
                     async move {
+                        let _release = release;
                         let started_at = std::time::Instant::now();
                         super::operations::JobLog::target_phase(
                             TaskPhase::Queued,

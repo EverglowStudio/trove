@@ -277,6 +277,7 @@ pub struct Management {
     processing: Arc<processing::ProcessingQueue>,
     dispatcher: tokio::sync::mpsc::Sender<dispatch::Command>,
     dispatcher_task: std::sync::OnceLock<Completion<()>>,
+    residency: versions::Residency,
     account_inventory_task: std::sync::OnceLock<Completion<()>>,
     pub(crate) maintenance_task: std::sync::OnceLock<Completion<()>>,
     pub(crate) maintenance_execution: Mutex<crate::maintenance::Execution>,
@@ -455,6 +456,7 @@ impl Management {
             store,
             dispatcher,
             dispatcher_task: Default::default(),
+            residency: Default::default(),
             account_inventory_task: Default::default(),
             maintenance_task: Default::default(),
             maintenance_execution: Default::default(),
@@ -495,6 +497,7 @@ impl Management {
             &this.logging,
             this.failures.clone(),
         ));
+        this.residency.attach(&this);
         this.start_account_inventory_schedule();
         this.start_maintenance();
         this
@@ -1340,6 +1343,9 @@ impl Management {
         // work and routes. Product ownership closes shared services afterwards.
         if let Some(dispatcher) = self.dispatcher_task.get() {
             self.join_owned(dispatcher.clone()).await;
+        }
+        if let Some(sweeper) = self.residency.task.get() {
+            self.join_owned(sweeper.clone()).await;
         }
         if let Some(inventory) = self.account_inventory_task.get() {
             self.join_owned(inventory.clone()).await;
