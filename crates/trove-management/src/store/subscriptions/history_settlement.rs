@@ -485,8 +485,10 @@ mod tests {
 
     async fn checked_head(
         store: &ManagementStore,
+        interval_secs: u32,
     ) -> (SubscriptionItem, SubscriptionTargetCapabilities) {
-        let item = subscription(store);
+        let mut item = subscription(store);
+        item.subscription.config.interval_secs = interval_secs;
         store
             .observe_subscription("space", &item, 10)
             .await
@@ -508,31 +510,312 @@ mod tests {
         (item, caps)
     }
 
-    async fn history_run(store: &ManagementStore) -> (SubscriptionItem, runs::Model) {
-        let (item, caps) = checked_head(store).await;
-        let history = store
+    async fn history_at(
+        store: &ManagementStore,
+        item: &SubscriptionItem,
+        caps: &SubscriptionTargetCapabilities,
+        now: i64,
+    ) -> Option<runs::Model> {
+        store
             .admit_with_scan(
                 "space",
-                &item,
+                item,
                 "fixture",
                 None,
-                Some(&caps),
-                NOW - 1,
+                Some(caps),
+                now,
                 Admission::History,
                 None,
             )
             .await
             .unwrap()
-            .unwrap();
+    }
+
+    async fn history_run(store: &ManagementStore) -> (SubscriptionItem, runs::Model) {
+        let (item, caps) = checked_head(store, 600).await;
+        let history = history_at(store, &item, &caps, NOW - 1).await.unwrap();
         assert!(history.window_id.is_some());
         (item, history)
+    }
+
+    const PLUGIN_LIMIT: &str = "plugin.rpc/resource_exhausted";
+    const HOUR: i64 = 3_600_000;
+
+    fn throttled(after: i64) -> RunOutcome {
+        RunOutcome {
+            state: "failed",
+            error: Some(ErrorCode::ResourceExhausted),
+            retry_after_ms: after,
+            diagnostic_label: Some(PLUGIN_LIMIT.into()),
+            ..page(b"")
+        }
+    }
+
+    async fn continued_history(
+        store: &ManagementStore,
+        first: RunOutcome,
+    ) -> (
+        SubscriptionItem,
+        SubscriptionTargetCapabilities,
+        runs::Model,
+    ) {
+        let (item, caps) = checked_head(store, 3600).await;
+        let run = history_at(store, &item, &caps, NOW - 1).await.unwrap();
+        store
+            .finish_subscription(Some(&item), &run, first, NOW)
+            .await
+            .unwrap();
+        let next = history_at(store, &item, &caps, NOW).await.unwrap();
+        assert_eq!(next.window_id, run.window_id);
+        (item, caps, next)
+    }
+
+    #[tokio::test]
+    async fn history_throttle_allows_one_retry_and_an_ordinary_check_keeps_priority() {
+        let platform = weft_storage::Store::open("sqlite::memory:").await.unwrap();
+        let store = ManagementStore::open(&platform).await.unwrap();
+        let first = page(br#"{"cursor":"more","scanned":3}"#);
+        let (item, caps, run) = continued_history(&store, first).await;
+        let key = request(&item).key.into_option().unwrap();
+        let before = state_in(&store.connection, &key).await.unwrap();
+        let due = before.next_check_at_ms.unwrap();
+        let failed = due - 300_000;
+        store
+            .set_job_diagnostic(
+                &run.command_id,
+                Some("plugin.rpc/resource_exhausted/retry_after_75"),
+            )
+            .await
+            .unwrap();
+        let mut failure = throttled(0);
+        failure.diagnostic_label = Some("publication/provider".into());
+        store
+            .finish_subscription(Some(&item), &run, failure, failed)
+            .await
+            .unwrap();
+        let state = state_in(&store.connection, &key).await.unwrap();
+        let saved = windows(&state).unwrap().remove(0);
+        assert_eq!(saved.history.next_at_ms, due);
+        assert_eq!(saved.through, windows(&before).unwrap()[0].through);
+        assert_eq!(state.next_check_at_ms, Some(due));
+        assert_eq!(state.checkpoint_bytes, b"head");
+        assert!(history_at(&store, &item, &caps, due - 1).await.is_none());
+        assert!(history_at(&store, &item, &caps, due).await.is_none());
+
+        let head = store
+            .admit_subscription("space", &item, "fixture", None, None, due)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(head.window_id.is_none());
+        store
+            .finish_subscription(Some(&item), &head, page(b"new-head"), due + 1)
+            .await
+            .unwrap();
+        let retry = history_at(&store, &item, &caps, due + 1).await.unwrap();
+        assert_eq!(retry.window_id, run.window_id);
+        store
+            .finish_subscription(Some(&item), &retry, throttled(60_000), due + 2)
+            .await
+            .unwrap();
+        let state = state_in(&store.connection, &key).await.unwrap();
+        let again = windows(&state).unwrap().remove(0);
+        assert_eq!(again.history.next_at_ms, due + 2 + HOUR);
+        assert_eq!(again.history.failures, 2);
+        assert_eq!(again.through, saved.through);
+        assert_eq!(state.next_check_at_ms, Some(due + 1 + HOUR));
+        assert_eq!(state.checkpoint_bytes, b"new-head");
+        assert!(
+            history_at(&store, &item, &caps, due + 2 + 300_000)
+                .await
+                .is_none()
+        );
+        drop(store);
+        platform.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn history_throttle_requires_exact_short_hint_and_preserves_provider_floor() {
+        use ErrorCode::{PermissionDenied, ResourceExhausted as Limit};
+        let platform = weft_storage::Store::open("sqlite::memory:").await.unwrap();
+        let store = ManagementStore::open(&platform).await.unwrap();
+        for (code, label, after, expected) in [
+            (Limit, PLUGIN_LIMIT, 1, 300_000),
+            (Limit, PLUGIN_LIMIT, 300_000, 300_000),
+            (Limit, PLUGIN_LIMIT, 0, HOUR),
+            (Limit, PLUGIN_LIMIT, 300_001, HOUR),
+            (
+                Limit,
+                "plugin.rpc/resource_exhausted/retry_after_0",
+                0,
+                HOUR,
+            ),
+            (
+                Limit,
+                "plugin.rpc/resource_exhausted/retry_after_301",
+                30_000,
+                HOUR,
+            ),
+            (
+                Limit,
+                "plugin.rpc/resource_exhausted/retry_after_7200",
+                30_000,
+                2 * HOUR,
+            ),
+            (
+                Limit,
+                "plugin.rpc/resource_exhausted/retry_after_30",
+                2 * HOUR,
+                2 * HOUR,
+            ),
+            (Limit, "connect/resource_exhausted", 60_000, HOUR),
+            (Limit, "publication/capacity", 60_000, HOUR),
+            (
+                Limit,
+                "plugin.rpc/resource_exhausted/input.budget/used_2/limit_1",
+                60_000,
+                HOUR,
+            ),
+            (
+                Limit,
+                "plugin.rpc/resource_exhausted/fixture.http_429",
+                60_000,
+                300_000,
+            ),
+            (PermissionDenied, PLUGIN_LIMIT, 60_000, HOUR),
+        ] {
+            let first = page(br#"{"cursor":"more","scanned":3}"#);
+            let (item, caps, run) = continued_history(&store, first).await;
+            store
+                .set_job_diagnostic(&run.command_id, Some(label))
+                .await
+                .unwrap();
+            let mut outcome = throttled(after);
+            outcome.error = Some(code);
+            store
+                .finish_subscription(Some(&item), &run, outcome, NOW + 1)
+                .await
+                .unwrap();
+            let state = state_in(&store.connection, &request(&item).key)
+                .await
+                .unwrap();
+            assert_eq!(
+                windows(&state).unwrap()[0].history.next_at_ms,
+                NOW + 1 + expected,
+                "{label} {after}"
+            );
+            if expected == 300_000 {
+                assert!(
+                    history_at(&store, &item, &caps, NOW + expected)
+                        .await
+                        .is_none()
+                );
+                assert!(
+                    history_at(&store, &item, &caps, NOW + 1 + expected)
+                        .await
+                        .is_some()
+                );
+            }
+        }
+        drop(store);
+        platform.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn history_throttle_requires_publication_and_a_clean_preceding_page() {
+        let platform = weft_storage::Store::open("sqlite::memory:").await.unwrap();
+        let store = ManagementStore::open(&platform).await.unwrap();
+        for case in ["first", "gap", "unpublished", "cancelled"] {
+            let (item, run) = if case == "first" {
+                let (item, caps) = checked_head(&store, 3600).await;
+                let run = history_at(&store, &item, &caps, NOW).await.unwrap();
+                (item, run)
+            } else {
+                let mut first = page(br#"{"cursor":"more","scanned":3}"#);
+                if case == "gap" {
+                    first.files.quarantined.insert(
+                        "broken".into(),
+                        records::QuarantinedTarget {
+                            version: "v1".into(),
+                            error_code: ErrorCode::DataLoss.grpc_code() as i32,
+                            diagnostic_label: "publication/protocol".into(),
+                            command_id: Uuid::now_v7().to_string(),
+                        },
+                    );
+                }
+                let (item, _, run) = continued_history(&store, first).await;
+                (item, run)
+            };
+            let mut outcome = throttled(60_000);
+            if case == "unpublished" {
+                outcome.published = 0;
+            } else if case == "cancelled" {
+                outcome.state = "cancelled";
+                outcome.error = Some(ErrorCode::Canceled);
+            }
+            store
+                .finish_subscription(Some(&item), &run, outcome, NOW + 1)
+                .await
+                .unwrap();
+            let state = state_in(&store.connection, &request(&item).key)
+                .await
+                .unwrap();
+            assert_eq!(
+                windows(&state).unwrap()[0].history.next_at_ms,
+                NOW + 1 + HOUR,
+                "{case}"
+            );
+        }
+        drop(store);
+        platform.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn history_throttle_leaves_ordinary_and_explicit_backfill_delays_alone() {
+        let platform = weft_storage::Store::open("sqlite::memory:").await.unwrap();
+        let store = ManagementStore::open(&platform).await.unwrap();
+        for backfill in [false, true] {
+            let (item, _) = checked_head(&store, 3600).await;
+            let key = request(&item).key.into_option().unwrap();
+            if backfill {
+                store
+                    .put_backfill(
+                        &key,
+                        PutSubscriptionBackfillRequest {
+                            window_id: Uuid::now_v7().to_string(),
+                            after: b"lo".to_vec(),
+                            through: b"hi".to_vec(),
+                            ..Default::default()
+                        },
+                        NOW,
+                    )
+                    .await
+                    .unwrap();
+            }
+            let run = store
+                .admit_subscription_with_options(
+                    "space", &item, "fixture", None, None, NOW, !backfill,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(run.window_id.is_some(), backfill);
+            store
+                .finish_subscription(Some(&item), &run, throttled(60_000), NOW + 1)
+                .await
+                .unwrap();
+            let state = state_in(&store.connection, &key).await.unwrap();
+            assert_eq!(state.next_check_at_ms, Some(NOW + 1 + HOUR));
+        }
+        drop(store);
+        platform.close().await.unwrap();
     }
 
     #[tokio::test]
     async fn history_probe_and_admission_require_room_to_settle_the_page() {
         let platform = weft_storage::Store::open("sqlite::memory:").await.unwrap();
         let store = ManagementStore::open(&platform).await.unwrap();
-        let (item, caps) = checked_head(&store).await;
+        let (item, caps) = checked_head(&store, 600).await;
         let key = request(&item).key.into_option().unwrap();
         let mut state = state_in(&store.connection, &key)
             .await
