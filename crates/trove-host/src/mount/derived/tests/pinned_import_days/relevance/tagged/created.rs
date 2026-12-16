@@ -404,7 +404,7 @@ async fn check_calendar(case: CalendarEdit) {
     f.close().await;
 }
 
-async fn complete_planned(
+pub(super) async fn complete_planned(
     f: &DateFixture,
     snapshot: &DerivedSnapshot<'_>,
     previous: &DerivedBinding,
