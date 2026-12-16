@@ -17,8 +17,23 @@ pub use executors::{ExecutorVersion, ExecutorVersions};
 pub type PluginInput = (Registration, Option<Declaration>);
 type Key = (String, String);
 
+/// Process classes are disjoint. Replicas are a subset, not extra slots.
+#[derive(Default, Serialize, Deserialize)]
+pub struct PluginCapacity {
+    pub limit: u64,
+    pub resident: u64,
+    pub starting: u64,
+    pub exiting: u64,
+    pub reserved: u64,
+    pub executor_replicas: u64,
+    pub stored_only: u64,
+    pub reclaimable: u64,
+    pub processes_per_update: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct PluginVersions {
+    pub capacity: PluginCapacity,
     pub versions: Vec<PluginVersion>,
     pub retired: String,
 }
@@ -30,6 +45,8 @@ pub struct PluginVersion {
     pub release: String,
     pub current: bool,
     pub healthy: bool,
+    pub state: String,
+    pub replicas: u64,
     pub active: u64,
     pub pending: u64,
     pub oldest_ms: Option<i64>,
@@ -601,6 +618,8 @@ fn report(
             release: entry.release.clone(),
             current: entry.current,
             healthy,
+            state: if healthy { "resident" } else { "failed" }.into(),
+            replicas: 0,
             active,
             pending,
             oldest_ms: live.and_then(|u| u.oldest_ms),
@@ -608,6 +627,7 @@ fn report(
         });
     }
     Ok(PluginVersions {
+        capacity: PluginCapacity::default(),
         versions,
         retired: String::new(),
     })
