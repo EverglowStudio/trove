@@ -36,7 +36,7 @@ private fun draw(image: TroveImageSession, source: Bitmap): ImageReceipt {
     val height = source.height.toUInt()
     image.configure(ImageMetadata(width, height, 1u, 1u))
     image.setView(ImageViewport(2u, 2u, 1.0, 0.5, 0.5))
-    return image.beginFrame(checkNotNull(image.nextPass())).withReference { work ->
+    return checkNotNull(image.nextFrame()).withReference { work ->
         val plan = work.request()
         check(plan.outputWidth == width && plan.outputHeight == height)
         val output = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
@@ -136,7 +136,8 @@ private suspend fun browse(root: String, create: Boolean, facts: MutableList<Str
             check(entry.displayName == "Palette.png" && entry.file?.mediaType == "image/png")
             library.withMedia(entry) { sibling ->
                 val resources = library.withMedia(entry, ::preview)
-                check(isImageSource(sibling))
+                // No extension or MIME hint. Only a successful byte probe can identify the image.
+                check(sibling.selectReader(MediaFileHint("sibling", null, null), null) == MediaSelectionKind.Image)
                 facts += "PNG=2x2 pixels=4 resources=$resources sibling=true"
             }
             entry

@@ -16,13 +16,16 @@ See [the media binding contract](crates/trove-ffi/README.md), [media UI contract
 
 ## Library SDK example
 
-The [Electron and Web](apps/library-example/consume.mjs), [Android](apps/library-example/Example.kt)
-and [HarmonyOS](apps/library-example/Example.ets) examples exercise the same Rust SDK.
-Each creates an isolated library, observes typed Rust streams, reads both pages of
-`Pages` (64 and 1 entries), then switches to `Pictures`. It opens two independent
-handles to `Palette.png`, draws the first into a canvas and verifies all four pixels.
-It checks that closing this preview leaves the second readable. After draining
-the library it reopens the same store and checks the Item, Entry and file hash.
+The [Electron and Web](apps/library-example/consume.mjs), [iOS](apps/library-example/Example.swift),
+[Android](apps/library-example/Example.kt) and [HarmonyOS](apps/library-example/Example.ets)
+examples exercise the same Rust SDK. Each creates an isolated library, checks the
+current view on a second subscription, then cancels that subscription. The first
+stream stays active while the example reads both pages of `Pages` (64 and 1 entries)
+and switches to `Pictures`. It opens two independent handles to `Palette.png`,
+draws the first into a canvas and verifies all four pixels. After closing the
+preview, it verifies that Rust can still identify the PNG from the second handle's
+bytes. It waits for the library to drain and its stream to end, then reopens the
+same store and checks the Item, Entry and file hash.
 The command prints the observed frame, resource count, timings and close facts.
 A failed assertion exits unsuccessfully.
 
@@ -33,8 +36,13 @@ On macOS, set `AR_wasm32_unknown_unknown` and `RANLIB_wasm32_unknown_unknown`
 to LLVM's `llvm-ar` and `llvm-ranlib` for the Wasm SQLite archive.
 
 For mobile, follow the [UniFFI simulator setup](https://github.com/EverglowStudio/uniffi-rs/blob/frain/dev/tools/mobile/README.md).
-Use an unlocked ARM64 emulator and replace the device argument with its serial or
-local address. Android requires the `aarch64-linux-android` Rust target and
+Start an ARM64 simulator or emulator and pass its identifier explicitly. For iOS,
+use an Apple silicon Mac, Xcode with Swift 6, an iOS 17+ simulator and the
+`aarch64-apple-ios-sim` Rust target. Set `SIMULATOR_UDID` to the chosen device's
+UDID from `xcrun simctl list devices booted`. The SDK example uses ImageIO and
+Core Graphics and does not require the full Apple app's video bundle. For Android
+and HarmonyOS, unlock the emulator and replace the sample serial or local address.
+Android requires the `aarch64-linux-android` Rust target and
 `ANDROID_NDK_HOME` pointing to an installed NDK. HarmonyOS requires the
 `aarch64-unknown-linux-ohos` target and `OHOS_NDK_HOME=$DEVECO_SDK_HOME/default/openharmony`.
 Choose a command from the repository root.
@@ -42,6 +50,7 @@ Choose a command from the repository root.
 ```sh
 python3 tools/library-example.py electron
 python3 tools/library-example.py web
+python3 tools/library-example.py ios --device "$SIMULATOR_UDID"
 python3 tools/library-example.py android --device emulator-5554
 python3 tools/library-example.py harmony --device 127.0.0.1:5555
 ```
@@ -49,17 +58,19 @@ python3 tools/library-example.py harmony --device 127.0.0.1:5555
 Each command resolves the generator and host tools from the pinned Weft source.
 Electron loads the generated N-API addon in an isolated preload with Node integration
 disabled in the renderer. Chrome runs Wasm in a dedicated Worker. Both use fresh
-profiles. Android generates Kotlin bindings from the ARM64 shared library. HarmonyOS
-builds a standalone HAR and packages it in a debug HAP. Each mobile run installs a
-temporary app, verifies its visible report and uninstalls it. Mobile previews use
-offscreen canvases. All hosts use local synthetic data and the original PNG.
+profiles. iOS generates Swift bindings from the simulator static library and Android
+generates Kotlin bindings from the ARM64 shared library. HarmonyOS builds a standalone
+HAR and packages it in a debug HAP. Each mobile run installs a temporary app, checks
+its report for a final `PASS` and uninstalls it. The iOS runner reads the report from
+the app sandbox. Mobile previews use offscreen canvases. All hosts use local synthetic
+data and the original PNG.
 
 Enable `library-example` on `trove-ffi` to export
 `TroveLibrary.openExample(root, create)`. Pass `true` for initial creation and
 `false` after closing the library. Native callers supply an absolute, previously
 absent directory under an existing private parent. Web callers supply a storage
 key of 1–128 ASCII letters, digits, periods, underscores or hyphens. Rust writes
-the same Item graph and PNG to SQLite and native CAS or Worker OPFS. All four
+the same Item graph and PNG to SQLite and native CAS or Worker OPFS. All five
 commands also enable [owned byte copies](crates/trove-ffi/README.md#resource-lifetime-and-close).
 
 ## Native management

@@ -37,9 +37,8 @@ async function draw(preview: TroveImageSession, bitmap: image.PixelMap): Promise
   const size = (await bitmap.getImageInfo()).size
   preview.configure({ width: size.width, height: size.height, frameCount: 1, loopCount: 1 })
   preview.setView({ width: 2, height: 2, zoom: 1, centerX: 0.5, centerY: 0.5 })
-  const pass = preview.nextPass()
-  if (pass === null) throw new Error('Missing decode pass')
-  const work = preview.beginFrame(pass)
+  const work = preview.nextFrame()
+  if (work === null) throw new Error('Missing decode pass')
   try {
     const plan = work.request()
     if (plan.outputWidth !== size.width || plan.outputHeight !== size.height) throw new Error('Unexpected decode plan')
@@ -190,7 +189,9 @@ async function browse(root: string, create: boolean, facts: string[]): Promise<L
     }
     const resources = await withMedia(library, entry, async (sibling: TroveMediaSession): Promise<number> => {
       const count = await withMedia(library, entry, preview)
-      if (!await trove_ffi.isImageSource(sibling)) throw new Error('Sibling became unreadable')
+      // No extension or MIME hint. Only a successful byte probe can identify the image.
+      const route = await sibling.selectReader({ name: 'sibling', mediaType: null, platformKind: null }, null)
+      if (route.tag !== 'Image') throw new Error('Sibling became unreadable')
       return count
     })
     facts.push(`PNG=2x2 pixels=4 resources=${resources} sibling=true`)

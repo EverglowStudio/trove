@@ -13,6 +13,7 @@ from apple_sources import ROOT, build_generator, metadata, owned_target, sources
 APP = ROOT / "apps/library-example"
 MANIFEST = ROOT / "crates/trove-ffi/Cargo.toml"
 FEATURES = ("library-example", "owned-byte-bindings")
+MOBILE_EXAMPLES = {"ios": "Example.swift", "android": "Example.kt", "harmony": "Example.ets"}
 
 
 def check_host(package: Path, engine: str, offline: bool, origin: dict) -> None:
@@ -33,24 +34,18 @@ def check_host(package: Path, engine: str, offline: bool, origin: dict) -> None:
 
 
 def generate(host: str, generator: Path, target: Path, env: dict) -> tuple[Path, str]:
-    package = target / "bindings" / f"library-{host}"
-    common = ["--manifest-path", MANIFEST, "--no-format", "--crate", "trove_ffi",
-              "--cargo-feature", ",".join(FEATURES)]
+    engine = {"electron": "napi", "wasm": "wasm", "harmony": "ohos"}[host]
+    # Keep the managed package separate from any unmarked build-ohos output.
+    package = target / "bindings" / ("library-ohos" if host == "harmony" else f"library-{host}")
+    command = [generator, "artifacts", "build", "--manifest-path", MANIFEST, "--no-format",
+               "--crate", "trove_ffi", "--cargo-feature", ",".join(FEATURES), "--target", host,
+               "--managed-layout", "--package-dir", package,
+               f"--{engine}-target-dir", target / "binding-cache" / f"library-{host}"]
     if host == "harmony":
-        har = package / "trove-sdk.har"
-        subprocess.run([generator, "javascript", "build-ohos", *common, "--metadata-no-deps",
-                        "--out-dir", package, "--dist-dir", package / "dist", "--target-dir", target,
-                        "--arch", "aarch", "--compatible-sdk-version", "6.0.0(20)",
-                        "--compatible-sdk-type", "HarmonyOS", "--har-out", har,
-                        "--package-name", "trove-sdk", "--package-version", "0.1.0"],
-                       cwd=ROOT, env=env, check=True)
-        return package, "ohos"
-
-    engine = "napi" if host == "electron" else "wasm"
-    subprocess.run([generator, "artifacts", "build", *common, "--target", host,
-                    "--managed-layout", "--package-dir", package,
-                    f"--{engine}-target-dir", target / "binding-cache" / f"library-{host}"],
-                   cwd=ROOT, env=env, check=True)
+        command.extend(["--metadata-no-deps", "--ohos-arch", "aarch", "--ohos-package-name", "trove-sdk",
+                        "--ohos-package-version", "0.1.0", "--ohos-compatible-sdk-type", "HarmonyOS",
+                        "--ohos-compatible-sdk-version", "6.0.0(20)"])
+    subprocess.run(command, cwd=ROOT, env=env, check=True)
     return package, engine
 
 
@@ -67,30 +62,28 @@ def build(host: str, cached_generator: bool, device: str | None) -> None:
     else:
         generator = build_generator(origin, env, ohos=host == "harmony")
     mobile = Path(origin["uniffi"]["root"]) / "tools/mobile"
-    if host == "android":
-        subprocess.run([sys.executable, "-B", mobile / "build.py", host, "--device", device,
-                        "--example", APP / "Example.kt", "--manifest-path", MANIFEST,
-                        "--generator", generator, "--features", ",".join(FEATURES)],
-                       cwd=ROOT, env=env, check=True)
-        return
-
-    package, engine = generate(host, generator, target, env)
-    check_host(package, engine, offline, origin)
-    if host == "harmony":
-        subprocess.run([sys.executable, "-B", mobile / "run.py", host, "--device", device,
-                        "--library", package / "trove-sdk.har", "--example", APP / "Example.ets"],
-                       cwd=ROOT, env=env, check=True)
+    if host in ("ios", "android"):
+        command = [mobile / "build.py", host, "--manifest-path", MANIFEST,
+                   "--generator", generator, "--features", ",".join(FEATURES)]
+    else:
+        package, engine = generate(host, generator, target, env)
+        check_host(package, engine, offline, origin)
+        if host != "harmony":
+            return
+        command = [mobile / "run.py", host, "--library", package / "artifacts/harmony/trove-sdk.har"]
+    subprocess.run([sys.executable, "-B", *command, "--device", device, "--example", APP / MOBILE_EXAMPLES[host]],
+                   cwd=ROOT, env=env, check=True)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("host", choices=("electron", "web", "android", "harmony"))
-    parser.add_argument("--device", help="Serial of a running Android emulator or local HarmonyOS emulator address")
+    parser.add_argument("host", choices=("electron", "web", *MOBILE_EXAMPLES))
+    parser.add_argument("--device", help="Booted iOS simulator UDID, Android serial or HarmonyOS loopback address")
     parser.add_argument("--cached-generator", action="store_true",
                         help="Use an already built debug generator in the pinned revision's cache")
     args = parser.parse_args()
-    if (args.host in ("android", "harmony")) != bool(args.device):
-        parser.error("--device is required for android and harmony only")
+    if (args.host in MOBILE_EXAMPLES) != bool(args.device):
+        parser.error("--device is required for iOS, Android and HarmonyOS only")
     build("wasm" if args.host == "web" else args.host, args.cached_generator, args.device)
     if args.host == "electron":
         with tempfile.TemporaryDirectory(dir=ROOT / "target") as profile:

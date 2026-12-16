@@ -42,7 +42,9 @@ async function draw(image, media, canvas, release) {
   surface.finish();
   image.configure({ width: bitmap.width, height: bitmap.height, frameCount: 1, loopCount: 1 });
   image.setView({ width: 2, height: 2, zoom: 1, centerX: 0.5, centerY: 0.5 });
-  const work = resources.adopt(image.beginFrame(image.nextPass()), release);
+  const work = image.nextFrame();
+  check(work, "Missing decode pass");
+  resources.adopt(work, release);
   const plan = work.request();
   check(plan.outputWidth === bitmap.width && plan.outputHeight === bitmap.height, "Unexpected decode plan");
   canvas.width = plan.outputWidth;
@@ -138,7 +140,9 @@ async function browse(api, { releaseReference: release }, { root, canvas, native
   refs.defer(() => sibling.close());
   const media = refs.adopt(sibling.media(), release);
   facts.preview = await preview(api, library, entry, canvas, release);
-  facts.siblingReadable = await api.isImageSource(media);
+  // No extension or MIME hint. Only a successful byte probe can identify the image.
+  const route = await media.selectReader({ name: "sibling", mediaType: null, platformKind: null }, null);
+  facts.siblingReadable = route.tag === "Image";
   check(facts.siblingReadable, "Closing one preview invalidated its sibling");
   const { frame } = facts.preview;
   show(`Pictures · ${frame.width} × ${frame.height} PNG · pixels verified`);
